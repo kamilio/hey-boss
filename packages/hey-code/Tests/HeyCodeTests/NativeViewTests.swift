@@ -517,17 +517,29 @@ final class NativeViewTests: XCTestCase {
                 try await store.write(["projects": (0..<160).map { ["id": "p\($0)", "title": String(format: "Zzz %03d", $0)] }])
             }
         }
+        let liveRows = table.subviews.compactMap { $0 as? NSTableRowView }
+        XCTAssertLessThanOrEqual(liveRows.count, table.rows(in: table.visibleRect).length + 8, "Picker styling must preserve native row reuse after browsing the full catalog")
     }
     @MainActor func testProjectSelectorKeyboardAndPendingSearchDoNotChooseStaleResults() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<180).map { ["id": "p\($0)", "title": $0 == 179 ? "Zebra needle" : String(format: "Project %03d", $0)] }])
         var chosen: [String?] = []
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { chosen.append($0?.id) })
-        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        let parent = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        parent.isReleasedWhenClosed = false; parent.center(); parent.makeKeyAndOrderFront(nil)
+        let popover = NSPopover(); popover.behavior = .transient; popover.contentSize = NSSize(width: 440, height: 460)
+        popover.contentViewController = NSHostingController(rootView: ProjectSelector(store: store, selected: nil) { chosen.append($0?.id) })
+        popover.show(relativeTo: NSRect(x: 40, y: 280, width: 28, height: 28), of: try XCTUnwrap(parent.contentView), preferredEdge: .maxX)
+        defer { popover.close(); parent.close() }
         try await Task.sleep(for: .milliseconds(300))
+        let window = try XCTUnwrap(popover.contentViewController?.view.window)
+        XCTAssertTrue(popover.isShown)
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first)
+        for _ in 0..<40 {
+            if table.numberOfRows > 1, window.firstResponder is NSTextView { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
         func key(_ characters: String, code: UInt16) throws {
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
             window.sendEvent(event)
@@ -557,6 +569,18 @@ final class NativeViewTests: XCTestCase {
         try key("\r", code: 36)
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(chosen.last ?? nil, "p179", "Search must find a project outside the first page")
+        window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        let rect = table.rect(ofRow: 0), beforeClick = chosen.count
+        let point = table.convert(NSPoint(x: rect.maxX - 16, y: rect.midY), to: nil)
+        func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+        }
+        NSApp.postEvent(try mouse(.leftMouseUp), atStart: true)
+        window.sendEvent(try mouse(.leftMouseDown))
+        if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { window.sendEvent(up) }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(chosen.count, beforeClick + 1, "A styled result must remain clickable while its search field has focus")
+        XCTAssertEqual(chosen.last ?? nil, "p179")
     }
     @MainActor func testSubagentPickerOpensSelectedChildWithReturn() async throws {
         _ = NSApplication.shared

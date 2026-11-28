@@ -16,6 +16,8 @@ The native composer starts compact and grows with its draft, scrolling internall
 
 Project and subagent pickers support Up/Down and Return while searching. Selection follows the keyboard into view; pending searches cannot open results from the previous query.
 
+Project, command, and subagent pickers keep reusable native list rows, with inset rounded highlights and aligned 14-point titles, 12-point details, and 16-point icons. Empty-search feedback appears beneath the input.
+
 The project picker pins the current project above the unfiltered catalog, even when it is beyond the first page. Rust fetches that one project by its indexed ID; catalog paging keeps its original cursor and excludes the pinned duplicate. Search results still contain only matches.
 
 Sidebar paging rows are native buttons with accessibility press actions. With the outline focused, Return or Space loads the selected paging row; Down continues into the newly loaded conversations without changing the open chat during paging.

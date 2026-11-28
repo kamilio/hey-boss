@@ -99,35 +99,36 @@ public struct CommandPalette: View {
                     .accessibilityIdentifier("command-palette-search")
                     .onKeyPress(.downArrow) { move(1); return .handled }
                     .onKeyPress(.upArrow) { move(-1); return .handled }
-            }.padding(.horizontal, 18).frame(height: 48)
+            }.padding(.horizontal, 16).frame(height: 48)
+            Divider().opacity(0.5).padding(.horizontal, 16)
             ScrollViewReader { scroll in
-                List(selection: $selection) {
+                List {
                     if !actions.isEmpty {
-                        Section("Actions") {
-                            if actions.contains(.newThread) { row(.newThread, title: "New thread", icon: CodeIcon.newThread, shortcut: "⌘N") }
-                            if actions.contains(.allProjects) { row(.allProjects, title: "All projects", icon: CodeIcon.folder) }
-                        }
+                        heading("Actions")
+                        if actions.contains(.newThread) { row(.newThread, title: "New thread", icon: CodeIcon.newThread, shortcut: "⌘N") }
+                        if actions.contains(.allProjects) { row(.allProjects, title: "All projects", icon: CodeIcon.folder) }
                     }
                     if !model.projects.isEmpty {
-                        Section("Projects") {
-                            ForEach(model.projects) { project in
-                                row(.project(project.id), title: project.title, detail: [project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.folder)
-                            }
-                            if model.moreProjects { row(.moreProjects, title: "More projects…", icon: CodeIcon.folder).disabled(model.loading) }
+                        heading("Projects")
+                        ForEach(model.projects) { project in
+                            row(.project(project.id), title: project.title, detail: [project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.folder)
                         }
+                        if model.moreProjects { row(.moreProjects, title: "More projects…", icon: CodeIcon.folder).disabled(model.loading) }
                     }
                     if !model.threads.isEmpty {
-                        Section(model.query.isEmpty ? "Recent Threads" : "Threads") {
-                            ForEach(model.threads) { thread in
-                                row(.thread(thread.id), title: thread.title, detail: [thread.projectTitle, thread.environment, thread.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.conversation)
-                            }
-                            if model.moreThreads { row(.moreThreads, title: "More threads…", icon: CodeIcon.conversation).disabled(model.loading) }
+                        heading(model.query.isEmpty ? "Recent Threads" : "Threads")
+                        ForEach(model.threads) { thread in
+                            row(.thread(thread.id), title: thread.title, detail: [thread.projectTitle, thread.environment, thread.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.conversation)
                         }
+                        if model.moreThreads { row(.moreThreads, title: "More threads…", icon: CodeIcon.conversation).disabled(model.loading) }
                     }
-                }.listStyle(.plain).scrollContentBackground(.hidden)
+                }.listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 28)
+                    .padding(.vertical, 8)
+                    .overlay(alignment: .top) {
+                        if model.resultsCurrent && choices.isEmpty { Text("No results found").font(.system(size: 14)).foregroundStyle(.secondary).padding(16) }
+                    }
                     .onChange(of: selection) { _, value in if let value { scroll.scrollTo(value) } }
             }
-            if model.resultsCurrent && choices.isEmpty { Text("No results found").font(.system(size: 14)).foregroundStyle(.secondary).padding(16) }
             if let error = model.error { Text(error).font(.system(size: 12)).foregroundStyle(.red).padding(12) }
             Divider().opacity(0.5)
             HStack(spacing: 5) {
@@ -136,7 +137,7 @@ public struct CommandPalette: View {
                 Button { dismiss() } label: { HStack(spacing: 4) { Text("Esc").padding(.horizontal, 4).background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 3)); Text("Close") } }.buttonStyle(.plain).keyboardShortcut(.cancelAction)
                 Spacer()
                 if model.loading { ProgressView().controlSize(.small) }
-            }.font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 16).frame(height: 40)
+            }.font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 16).frame(height: 40).background(.primary.opacity(0.025))
         }.frame(width: 576, height: 420).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
             .presentationBackground(.clear).presentationCornerRadius(12)
             .task { focused = true }
@@ -147,18 +148,28 @@ public struct CommandPalette: View {
             .onExitCommand { dismiss() }
             .accessibilityIdentifier("command-palette")
     }
+    private func heading(_ title: String) -> some View {
+        Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading).frame(height: 28)
+            .accessibilityAddTraits(.isHeader)
+            .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8)).listRowSeparator(.hidden)
+    }
     private func row(_ value: Selection, title: String, detail: String? = nil, icon: NSImage, shortcut: String? = nil) -> some View {
         Button { activate(value) } label: {
-            HStack(alignment: .top, spacing: 8) {
-                Image(nsImage: icon).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary).padding(.top, 2)
+            HStack(spacing: 8) {
+                Image(nsImage: icon).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.system(size: 14)).lineLimit(1)
                     if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
                 }
                 Spacer(minLength: 8)
                 if let shortcut { Text(shortcut).font(.system(size: 12)).foregroundStyle(.secondary) }
-            }.padding(.vertical, 4).contentShape(Rectangle())
-        }.buttonStyle(.plain).tag(value).id(value)
+            }.padding(.horizontal, 8).frame(maxWidth: .infinity, alignment: .leading).frame(height: detail == nil ? 32 : 50).contentShape(Rectangle())
+        }.buttonStyle(.plain).id(value)
+            .accessibilityAddTraits(selection == value ? .isSelected : [])
+            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
+            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == value ? 0.09 : 0)).padding(.horizontal, 8))
+            .onHover { inside in if inside && model.resultsCurrent { selection = value } }
     }
     private func move(_ direction: Int) {
         guard model.resultsCurrent, !choices.isEmpty else { return }

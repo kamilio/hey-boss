@@ -145,6 +145,9 @@ import HeyCode
         search.insertText("native", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(400))
         try await capture(palette, path: directory + "/native-command-search.png")
+        search.selectAll(nil); search.insertText("no-matching-fixture-result", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(300))
+        try await capture(palette, path: directory + "/native-command-empty.png")
         guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: palette.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { throw CodeError(message: "Could not close command palette") }
         palette.sendEvent(escape)
         try await Task.sleep(for: .milliseconds(400))
@@ -167,7 +170,14 @@ import HeyCode
         selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { _ in }.background(.regularMaterial))
         preparePreviewWindow(selector)
         selector.center(); selector.makeKeyAndOrderFront(nil)
-        try await Task.sleep(for: .milliseconds(600)); try await capture(selector, path: directory + "/native-project-selector.png"); selector.close()
+        try await Task.sleep(for: .milliseconds(600)); try await capture(selector, path: directory + "/native-project-selector.png")
+        if let field = selector.firstResponder as? NSTextView {
+            field.insertText("Poe", replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await Task.sleep(for: .milliseconds(300)); try await capture(selector, path: directory + "/native-project-search.png")
+            field.selectAll(nil); field.insertText("no-matching-fixture-result", replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await Task.sleep(for: .milliseconds(300)); try await capture(selector, path: directory + "/native-project-empty.png")
+        }
+        selector.close()
         if value("--fixture") != nil, let navigation, let conversation {
             let children = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             children.title = "Subagents"; children.appearance = NSAppearance(named: .darkAqua); children.isReleasedWhenClosed = false

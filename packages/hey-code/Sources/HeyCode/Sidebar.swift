@@ -81,31 +81,48 @@ public struct ProjectSelector: View {
     public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
     public var body: some View {
         VStack(spacing: 0) {
-            HStack { Text("Switch project").font(.system(size: 14, weight: .semibold)); Spacer() }.padding(18)
-            HStack { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary); TextField("Find a project…", text: $query).textFieldStyle(.plain).focused($focused).onSubmit(chooseSelection)
+            HStack { Text("Switch project").font(.system(size: 14, weight: .medium)); Spacer() }.padding(.horizontal, 16).frame(height: 44)
+            HStack(spacing: 8) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary); TextField("Find a project…", text: $query).textFieldStyle(.plain).font(.system(size: 14)).focused($focused).onSubmit(chooseSelection)
                     .onKeyPress(.downArrow) { moveSelection(1); return .handled }
                     .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
             }
-                .padding(10).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9)).padding(.horizontal, 14)
+                .padding(.horizontal, 16).frame(height: 40)
+            Divider().opacity(0.5).padding(.horizontal, 16)
             ScrollViewReader { scroll in
-                List(selection: $selection) {
-                    if query.isEmpty { Button { if resultsCurrent { choose(nil) } } label: { HStack(spacing: 8) { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16); Text("All projects").font(.system(size: 14)) }.padding(.vertical, 6) }.buttonStyle(.plain).tag(Selection.all).id(Selection.all) }
+                List {
+                    if query.isEmpty {
+                        Button { if resultsCurrent { choose(nil) } } label: {
+                            HStack(spacing: 8) { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary); Text("All projects").font(.system(size: 14)); Spacer() }
+                                .padding(.horizontal, 8).frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
+                        }.buttonStyle(.plain).id(Selection.all)
+                            .accessibilityAddTraits(selected == nil ? .isSelected : [])
+                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
+                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .all ? 0.09 : 0)).padding(.horizontal, 8))
+                            .onHover { inside in if inside && resultsCurrent { selection = .all } }
+                    }
                     ForEach(visibleProjects) { project in
                         Button { if resultsCurrent { choose(project) } } label: {
                             HStack(spacing: 8) {
                                 Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary)
-                                VStack(alignment: .leading, spacing: 3) { Text(project.title).font(.system(size: 14)); Text([project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
-                                Spacer(); if project.id == selected { Image(nsImage: CodeIcon.check).resizable().frame(width: 16, height: 16).foregroundStyle(.teal) }
-                            }.padding(.vertical, 5).contentShape(Rectangle())
-                        }.buttonStyle(.plain).tag(Selection.project(project.id)).id(Selection.project(project.id))
+                                VStack(alignment: .leading, spacing: 2) { Text(project.title).font(.system(size: 14)).lineLimit(1); Text([project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
+                                Spacer(minLength: 8); if project.id == selected { Image(nsImage: CodeIcon.check).resizable().frame(width: 14, height: 14).foregroundStyle(.secondary) }
+                            }.padding(.horizontal, 8).frame(maxWidth: .infinity, alignment: .leading).frame(height: 50).contentShape(Rectangle())
+                        }.buttonStyle(.plain).id(Selection.project(project.id))
+                            .accessibilityAddTraits(project.id == selected ? .isSelected : [])
+                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
+                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .project(project.id) ? 0.09 : project.id == selected ? 0.06 : 0)).padding(.horizontal, 8))
+                            .onHover { inside in if inside && resultsCurrent { selection = .project(project.id) } }
                     }
                     if hasMore { Button("More projects") { Task { await load(append: true) } }.buttonStyle(.plain).disabled(loading) }
-                }.listStyle(.plain).scrollContentBackground(.hidden)
+                }.listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 32)
+                .padding(.vertical, 8)
+                .overlay(alignment: .top) {
+                    if resultsCurrent && projects.isEmpty && !query.isEmpty { Text("No projects found").font(.system(size: 14)).foregroundStyle(.secondary).padding(16) }
+                }
                 .onChange(of: selection) { _, selection in if let selection { scroll.scrollTo(selection) } }
             }
-            if resultsCurrent && projects.isEmpty && !query.isEmpty { Text("No projects found").font(.caption).foregroundStyle(.secondary).padding(12) }
             if let error { Text(error).font(.caption).foregroundStyle(.red).padding(8) }
-            Divider(); Text("Search names, paths, and environments").font(.system(size: 12)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            Divider().opacity(0.5); Text("Search names, paths, and environments").font(.system(size: 12)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 12)
         }.task { focused = true }.task(id: query) {
             try? await Task.sleep(for: .milliseconds(100)); guard !Task.isCancelled else { return }; await load()
         }.accessibilityIdentifier("project-selector")
