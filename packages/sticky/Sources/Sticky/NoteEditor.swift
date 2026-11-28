@@ -1,90 +1,134 @@
 import AppKit
 
-private final class EditorWindow: NSWindow {
-    var save: (() -> Void)?
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command {
-            if event.charactersIgnoringModifiers == "s" { save?(); return true }
-            if event.charactersIgnoringModifiers == "w" { performClose(nil); return true }
+final class MarkdownTextView: NSTextView {
+    var finish: (() -> Void)?
+    override func cancelOperation(_ sender: Any?) { finish?() }
+
+    private func wrap(_ marker: String) {
+        let source = string as NSString
+        let selection = selectedRange()
+        let width = (marker as NSString).length
+        let selected = source.substring(with: selection)
+        var range = selection
+        let replacement: String
+        let caret: NSRange
+        if selection.length >= width * 2, selected.hasPrefix(marker), selected.hasSuffix(marker) {
+            replacement = (selected as NSString).substring(with: NSRange(location: width, length: selection.length - width * 2))
+            caret = NSRange(location: range.location, length: (replacement as NSString).length)
+        } else if selection.location >= width, NSMaxRange(selection) + width <= source.length,
+                  source.substring(with: NSRange(location: selection.location - width, length: width)) == marker,
+                  source.substring(with: NSRange(location: NSMaxRange(selection), length: width)) == marker {
+            range = NSRange(location: selection.location - width, length: selection.length + width * 2)
+            replacement = selected; caret = NSRange(location: range.location, length: selection.length)
+        } else {
+            replacement = marker + selected + marker
+            caret = NSRange(location: range.location + width, length: selection.length)
         }
-        return super.performKeyEquivalent(with: event)
+        breakUndoCoalescing()
+        insertText(replacement, replacementRange: range)
+        breakUndoCoalescing()
+        setSelectedRange(caret)
     }
+    @objc func bold(_ sender: Any?) { wrap("**") }
+    @objc func italic(_ sender: Any?) { wrap("_") }
+    @objc func strike(_ sender: Any?) { wrap("~~") }
+    @objc func code(_ sender: Any?) { wrap("`") }
+    @objc func link(_ sender: Any?) {
+        let selection = selectedRange()
+        let label = (string as NSString).substring(with: selection)
+        breakUndoCoalescing()
+        insertText("[\(label)](url)", replacementRange: selection)
+        breakUndoCoalescing()
+        setSelectedRange(NSRange(location: selection.location + selection.length + 3, length: 3))
+    }
+    private func lines(_ prefix: String, check: Bool = false) {
+        let source = string as NSString
+        let selection = selectedRange()
+        // A selection ending at the next line's start does not include that line.
+        let range = source.lineRange(for: NSRange(location: selection.location, length: max(0, selection.length - 1)))
+        let text = source.substring(with: range)
+        let trailingNewline = text.hasSuffix("\n")
+        var rows = text.components(separatedBy: "\n")
+        if trailingNewline { rows.removeLast() }
+        let pattern = try! NSRegularExpression(pattern: #"^(\s*)(?:[-+*] \[[ xX]\] |[-+*] |\d+\. |#{1,6} |> )?"#)
+        let parts = rows.map { row -> (String, String, String) in
+            let value = row as NSString
+            let match = pattern.firstMatch(in: row, range: NSRange(location: 0, length: value.length))!
+            let indent = value.substring(with: match.range(at: 1))
+            let marker = value.substring(with: NSRange(location: (indent as NSString).length, length: match.range.length - (indent as NSString).length))
+            return (indent, marker, value.substring(from: match.range.length))
+        }
+        let remove = !check && parts.allSatisfy {
+            prefix == "1. " ? $0.1.range(of: #"^\d+\. $"#, options: .regularExpression) != nil : $0.1 == prefix
+        }
+        let allChecked = parts.allSatisfy { $0.1.range(of: #"^[-+*] \[[xX]\] $"#, options: .regularExpression) != nil }
+        let replacement = parts.enumerated().map { index, part in
+            let marker = check ? (allChecked ? "- [ ] " : "- [x] ") : (remove ? "" : (prefix == "1. " ? "\(index + 1). " : prefix))
+            return part.0 + marker + part.2
+        }.joined(separator: "\n") + (trailingNewline ? "\n" : "")
+        breakUndoCoalescing()
+        insertText(replacement, replacementRange: range)
+        breakUndoCoalescing()
+        if selection.length > 0 {
+            setSelectedRange(NSRange(location: range.location, length: (replacement as NSString).length))
+        } else {
+            let delta = (replacement as NSString).length - range.length
+            setSelectedRange(NSRange(location: max(range.location, min(range.location + (replacement as NSString).length, selection.location + delta)), length: 0))
+        }
+    }
+    @objc func checklist(_ sender: Any?) { lines("- [ ] ") }
+    @objc func checkItem(_ sender: Any?) { lines("", check: true) }
+    @objc func bullets(_ sender: Any?) { lines("- ") }
+    @objc func numbers(_ sender: Any?) { lines("1. ") }
+    @objc func heading(_ sender: Any?) { lines("## ") }
+    @objc func quote(_ sender: Any?) { lines("> ") }
 }
 
-final class NoteEditor: NSObject, NSWindowDelegate {
-    let window: NSWindow
-    private let text = NSTextView()
+final class NoteEditor: NSScrollView, NSTextViewDelegate {
+    let text = MarkdownTextView()
     private var note: Note
     private let saveNote: (Note) throws -> Void
-    private let onClose: () -> Void
-    private var closing = false
+    private var pendingSave: DispatchWorkItem?
     var dirty: Bool { text.string != note.markdown }
-    init(note: Note, save: @escaping (Note) throws -> Void, close: @escaping () -> Void) {
-        self.note = note; saveNote = save; onClose = close
-        let panel = EditorWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 620), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window = panel
-        super.init()
-        panel.title = note.title + " — Markdown"
-        panel.titlebarAppearsTransparent = true; panel.titlebarSeparatorStyle = .none
-        panel.isReleasedWhenClosed = false; panel.minSize = NSSize(width: 480, height: 360)
-        panel.delegate = self; panel.save = { [weak self] in self?.save() }
-        let content = NSView(frame: NSRect(origin: .zero, size: panel.frame.size))
-        panel.contentView = content
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 56, width: 760, height: 564))
-        scroll.autoresizingMask = [.width, .height]; scroll.hasVerticalScroller = true
-        scroll.borderType = .noBorder
-        text.frame = scroll.contentView.bounds
-        text.minSize = NSSize(width: 0, height: 0)
+
+    init(note: Note, save: @escaping (Note) throws -> Void, finish: @escaping () -> Void) {
+        self.note = note; saveNote = save
+        super.init(frame: .zero)
+        hasVerticalScroller = true; borderType = .noBorder; drawsBackground = false
+        text.minSize = .zero
         text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         text.isVerticallyResizable = true; text.isHorizontallyResizable = false
         text.autoresizingMask = [.width]; text.textContainer?.widthTracksTextView = true
-        text.textContainerInset = NSSize(width: 28, height: 24)
+        text.textContainerInset = NSSize(width: 26, height: 12)
         text.font = .monospacedSystemFont(ofSize: 15, weight: .regular)
         text.isRichText = false; text.allowsUndo = true
         text.isAutomaticQuoteSubstitutionEnabled = false; text.isAutomaticDashSubstitutionEnabled = false
         text.isAutomaticTextReplacementEnabled = false; text.isAutomaticSpellingCorrectionEnabled = false
-        text.backgroundColor = .textBackgroundColor; text.textColor = .textColor; text.insertionPointColor = .textColor
+        text.drawsBackground = false; text.textColor = .labelColor; text.insertionPointColor = .labelColor
         text.setAccessibilityLabel("Note Markdown")
-        text.string = note.markdown
-        scroll.documentView = text; content.addSubview(scroll)
-        let hint = NSTextField(labelWithString: "Markdown · first heading becomes the note title")
-        hint.font = .systemFont(ofSize: 12); hint.textColor = .secondaryLabelColor
-        hint.frame = NSRect(x: 24, y: 20, width: 450, height: 17); hint.autoresizingMask = [.width]
-        content.addSubview(hint)
-        let button = NSButton(title: "Save", target: self, action: #selector(NoteEditor.save))
-        button.bezelStyle = .rounded; button.frame = NSRect(x: 650, y: 12, width: 88, height: 32)
-        button.autoresizingMask = [.minXMargin]; content.addSubview(button)
-        panel.center()
+        text.string = note.markdown; text.delegate = self; text.finish = finish
+        documentView = text
     }
-    func show() {
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil); window.makeFirstResponder(text)
-    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     func update(_ value: Note) {
-        note = value; text.string = value.markdown
-        window.title = value.title + " — Markdown"
+        note = value; text.string = value.markdown; text.undoManager?.removeAllActions()
     }
-    @objc private func save() {
+    func textDidChange(_ notification: Notification) {
+        pendingSave?.cancel()
+        let work = DispatchWorkItem { [weak self] in _ = self?.flush() }
+        pendingSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    }
+    @discardableResult func flush() -> Bool {
+        pendingSave?.cancel(); pendingSave = nil
+        guard dirty else { return true }
         do {
             let value = Note(id: note.id, markdown: text.string)
-            try saveNote(value)
-            note = value; window.title = value.title + " — Markdown"
+            try saveNote(value); note = value
+            return true
         } catch {
-            let alert = NSAlert(error: error); alert.beginSheetModal(for: window)
+            if let window, window.attachedSheet == nil { NSAlert(error: error).beginSheetModal(for: window) }
+            return false
         }
     }
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard dirty && !closing else { return true }
-        let alert = NSAlert(); alert.messageText = "Save changes to \(note.title)?"
-        alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Discard"); alert.addButton(withTitle: "Cancel")
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard let self else { return }
-            if response == .alertFirstButtonReturn {
-                self.save(); if self.dirty { return }
-            } else if response != .alertSecondButtonReturn { return }
-            self.closing = true; self.window.performClose(nil)
-        }
-        return false
-    }
-    func windowWillClose(_ notification: Notification) { onClose() }
 }

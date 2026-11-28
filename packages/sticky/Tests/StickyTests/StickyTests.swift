@@ -3,6 +3,104 @@ import AppKit
 @testable import Sticky
 
 final class StickyTests: XCTestCase {
+    @MainActor func testInlineEditingAutosavesAndKeepsUndoHistory() throws {
+        NSApplication.shared.setActivationPolicy(.accessory)
+        var saved: [String] = []
+        let note = try NoteWindow(note: Note(id: "editor-test", markdown: "# Focus\n\nOriginal"), position: 0, save: { saved.append($0.markdown) })
+        defer { note.invalidate() }
+        let surface = try XCTUnwrap(note.window.contentView as? NSGlassEffectView)
+        let header = try XCTUnwrap(surface.contentView?.subviews.first)
+        let button = try XCTUnwrap(header.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == "Edit note" })
+        button.performClick(nil)
+        let editor = try XCTUnwrap(surface.contentView?.subviews.compactMap { $0 as? NoteEditor }.first)
+        XCTAssertTrue(note.window.canBecomeKey)
+        XCTAssertFalse(editor.isHidden)
+        XCTAssertTrue(note.renderer.web.isHidden)
+        editor.text.setSelectedRange(NSRange(location: (editor.text.string as NSString).length, length: 0))
+        editor.text.insertText(" changed", replacementRange: editor.text.selectedRange())
+        XCTAssertTrue(note.dirty)
+        XCTAssertThrowsError(try note.update(Note(id: note.id, markdown: "Overwrite")))
+        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertEqual(saved, ["# Focus\n\nOriginal changed"])
+        XCTAssertFalse(note.dirty)
+        editor.text.breakUndoCoalescing()
+        editor.text.insertText(" again", replacementRange: editor.text.selectedRange())
+        editor.text.cancelOperation(nil)
+        XCTAssertEqual(saved.last, "# Focus\n\nOriginal changed again")
+        XCTAssertTrue(editor.isHidden)
+        XCTAssertFalse(note.window.canBecomeKey)
+        XCTAssertFalse(note.renderer.web.isHidden)
+        button.performClick(nil)
+        let undo = try XCTUnwrap(editor.text.undoManager)
+        XCTAssertTrue(undo.canUndo)
+        undo.undo()
+        XCTAssertEqual(editor.text.string, "# Focus\n\nOriginal changed")
+        undo.redo()
+        XCTAssertEqual(editor.text.string, "# Focus\n\nOriginal changed again")
+        editor.text.insertText(" hidden", replacementRange: editor.text.selectedRange())
+        note.hideNote()
+        XCTAssertEqual(saved.last, editor.text.string)
+        XCTAssertFalse(note.window.isVisible)
+    }
+
+    @MainActor func testFailedAutosaveRetainsEditsForRetry() {
+        _ = NSApplication.shared
+        var fail = true
+        var saved = ""
+        let editor = NoteEditor(note: Note(id: "save-test", markdown: "Original"), save: {
+            if fail { throw StickyError("Disk unavailable") }
+            saved = $0.markdown
+        }, finish: {})
+        editor.text.insertText("Changed", replacementRange: NSRange(location: 0, length: 8))
+        XCTAssertFalse(editor.flush())
+        XCTAssertTrue(editor.dirty)
+        XCTAssertEqual(editor.text.string, "Changed")
+        fail = false
+        XCTAssertTrue(editor.flush())
+        XCTAssertFalse(editor.dirty)
+        XCTAssertEqual(saved, "Changed")
+    }
+
+    @MainActor func testMarkdownFormattingAndChecklistActions() throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+        let editor = NoteEditor(note: Note(id: "format-test", markdown: "Hello 🚀"), save: { _ in }, finish: {})
+        window.contentView = editor; window.makeFirstResponder(editor.text)
+        let text = editor.text
+        text.setSelectedRange(NSRange(location: 6, length: 2))
+        text.bold(nil)
+        XCTAssertEqual(text.string, "Hello **🚀**")
+        text.bold(nil)
+        XCTAssertEqual(text.string, "Hello 🚀")
+        text.italic(nil); XCTAssertEqual(text.string, "Hello _🚀_")
+        text.italic(nil); text.strike(nil); XCTAssertEqual(text.string, "Hello ~~🚀~~")
+        text.strike(nil); text.code(nil); XCTAssertEqual(text.string, "Hello `🚀`")
+        text.code(nil); text.link(nil); XCTAssertEqual(text.string, "Hello [🚀](url)")
+        XCTAssertEqual((text.string as NSString).substring(with: text.selectedRange()), "url")
+        editor.update(Note(id: "format-test", markdown: "  - [ ] First\n  - [x] Second\nUntouched"))
+        text.setSelectedRange(NSRange(location: 0, length: 28))
+        text.checkItem(nil)
+        XCTAssertEqual(text.string, "  - [x] First\n  - [x] Second\nUntouched")
+        text.checkItem(nil)
+        XCTAssertEqual(text.string, "  - [ ] First\n  - [ ] Second\nUntouched")
+        text.checklist(nil)
+        XCTAssertEqual(text.string, "  First\n  Second\nUntouched")
+        text.numbers(nil)
+        XCTAssertEqual(text.string, "  1. First\n  2. Second\nUntouched")
+        text.numbers(nil)
+        XCTAssertEqual(text.string, "  First\n  Second\nUntouched")
+        text.bullets(nil); text.bullets(nil)
+        XCTAssertEqual(text.string, "  First\n  Second\nUntouched")
+        text.heading(nil); text.heading(nil); text.quote(nil); text.quote(nil)
+        XCTAssertEqual(text.string, "  First\n  Second\nUntouched")
+        editor.update(Note(id: "format-test", markdown: ""))
+        text.setSelectedRange(NSRange(location: 0, length: 0)); text.bold(nil)
+        XCTAssertEqual(text.selectedRange(), NSRange(location: 2, length: 0))
+        text.insertText("new", replacementRange: text.selectedRange())
+        XCTAssertEqual(text.string, "**new**")
+        XCTAssertTrue(editor.flush())
+    }
+
     @MainActor func testNoteShowsAndHidesWithoutTakingKeyboardFocus() throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)

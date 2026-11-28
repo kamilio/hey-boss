@@ -1,9 +1,16 @@
 import AppKit
 
-// Like the dictation pill: always visible when shown, never the keyboard target.
+// Reading stays passive; only explicit editing accepts keyboard focus.
 private final class StickyPanel: NSPanel {
-    override var canBecomeKey: Bool { false }
+    var editing = false
+    var finish: (() -> Void)?
+    override var canBecomeKey: Bool { editing }
     override var canBecomeMain: Bool { false }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if editing, event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+           event.charactersIgnoringModifiers == "w" { finish?(); return true }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 private final class NoteHeader: NSView {
     var moved: (() -> Void)?
@@ -32,6 +39,7 @@ final class NoteWindow: NSObject, NSWindowDelegate {
     let window: NSPanel
     let renderer = NoteRenderer()
     private let heading = NSTextField(labelWithString: "")
+    private let editButton = NSButton()
     private var note: Note
     private let saveNote: (Note) throws -> Void
     private var editor: NoteEditor?
@@ -53,6 +61,7 @@ final class NoteWindow: NSObject, NSWindowDelegate {
         panel.hasShadow = false
         panel.isReleasedWhenClosed = false
         panel.minSize = NSSize(width: 300, height: 240); panel.delegate = self
+        panel.finish = { [weak self] in self?.finishEditing() }
         let content = NSView(frame: NSRect(origin: .zero, size: panel.frame.size))
         content.autoresizingMask = [.width, .height]
         let glass = NSGlassEffectView(frame: content.bounds)
@@ -61,10 +70,17 @@ final class NoteWindow: NSObject, NSWindowDelegate {
         let header = NoteHeader(frame: NSRect(x: 0, y: 358, width: 400, height: 62))
         header.moved = { [weak self] in self?.saveFrame() }
         header.autoresizingMask = [.width, .minYMargin]; content.addSubview(header)
-        heading.frame = NSRect(x: 26, y: 17, width: 310, height: 27)
+        heading.frame = NSRect(x: 26, y: 17, width: 270, height: 27)
         heading.font = .systemFont(ofSize: 19, weight: .semibold); heading.textColor = .labelColor
         heading.lineBreakMode = .byTruncatingTail; heading.autoresizingMask = [.width]
         heading.isSelectable = false; header.addSubview(heading)
+        editButton.frame = NSRect(x: 307, y: 18, width: 30, height: 28)
+        editButton.image = NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: "Edit note")
+        editButton.imageScaling = .scaleProportionallyDown; editButton.isBordered = false
+        editButton.contentTintColor = .secondaryLabelColor; editButton.refusesFirstResponder = true
+        editButton.toolTip = "Edit note"; editButton.setAccessibilityLabel("Edit note")
+        editButton.target = self; editButton.action = #selector(edit); editButton.autoresizingMask = [.minXMargin]
+        header.addSubview(editButton)
         let close = NSButton(frame: NSRect(x: 345, y: 18, width: 30, height: 28))
         close.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Hide note")
         close.imageScaling = .scaleProportionallyDown; close.isBordered = false
@@ -90,20 +106,39 @@ final class NoteWindow: NSObject, NSWindowDelegate {
         try renderer.load(value.markdown)
     }
     func update(_ value: Note) throws {
-        guard !dirty else { throw StickyError("This note has unsaved edits. Save or discard them before replacing it.") }
+        guard !dirty else { throw StickyError("This note is being edited. Finish editing before replacing it.") }
         try render(value); editor?.update(value)
     }
-    func edit() {
+    @objc func edit() {
         if editor == nil {
             editor = NoteEditor(note: note, save: { [weak self] value in
                 guard let self else { throw StickyError("The note is no longer available.") }
-                try self.saveNote(value); try self.render(value)
-            }, close: { [weak self] in self?.editor = nil })
+                try self.saveNote(value); self.note = value
+            }, finish: { [weak self] in self?.finishEditing() })
+            editor!.frame = renderer.web.frame
+            editor!.autoresizingMask = [.width, .height]
+            renderer.web.superview?.addSubview(editor!, positioned: .above, relativeTo: renderer.web)
         }
-        editor?.show()
+        guard let editor else { return }
+        editor.isHidden = false; renderer.web.isHidden = true; editButton.isHidden = true
+        (window as? StickyPanel)?.editing = true
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil); window.makeFirstResponder(editor.text)
+    }
+    @discardableResult func finishEditing() -> Bool {
+        guard let editor, !editor.isHidden else { return true }
+        guard editor.flush() else { return false }
+        do { try render(note) } catch {
+            NSAlert(error: error).beginSheetModal(for: window); return false
+        }
+        window.makeFirstResponder(nil)
+        editor.isHidden = true; renderer.web.isHidden = false; editButton.isHidden = false
+        (window as? StickyPanel)?.editing = false
+        window.resignKey()
+        return true
     }
     func show() { restoreFrame(); window.orderFrontRegardless() }
-    @objc func hideNote() { window.orderOut(nil) }
+    @objc func hideNote() { if finishEditing() { window.orderOut(nil) } }
     func windowShouldClose(_ sender: NSWindow) -> Bool { hideNote(); return false }
     @objc private func screensChanged() {
         // Let AppKit finish moving windows after a display change before restoring ours.

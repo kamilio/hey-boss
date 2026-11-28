@@ -6,17 +6,24 @@ all notes without switching away from your current app. Sticky starts at login.
 
 One **Daily Focus** note is created by default. The first Markdown H1 becomes
 the window title; the rest renders as the document. Drag the header to move,
-resize from the bottom-right corner, and click **×** to hide. That is the only
-button. The note floats above other windows like the dictation pill, never takes
+resize from the bottom-right corner, and click **×** to hide. The note floats
+above other windows like the dictation pill. Reading never takes
 keyboard focus, and stays out of Command-Tab and the Dock. Clicking a link opens
 its destination app. Closing or hiding never deletes text. Positions and sizes persist
 separately for each display. Disconnecting a display uses the laptop position;
 reconnecting restores the preferred display. New positions start near the top-right.
 
-Everything else is on the CLI. `sticky edit` explicitly opens a separate, large
-Markdown editor. **⌘S** saves and updates the floating note; closing the editor
-asks to save or discard unsaved changes. Opening that editor is the only action
-that activates Sticky.
+Click the **Edit** pencil or run `sticky edit` to edit Markdown inside the note.
+Changes save automatically after a brief typing pause. **Escape** or **⌘W**
+saves immediately and returns to the rendered note. Hiding or quitting also saves.
+There is no Save button or saving indicator. Editing is the only action that
+activates Sticky; undo history survives leaving and reentering editing mode.
+
+The **Format** menu lists shortcuts. **⌘Z / ⇧⌘Z** undo/redo; **⌘B** bold,
+**⌘I** italic, **⇧⌘X** strikethrough, **⌘E** inline code, **⌘K** link,
+**⇧⌘H** heading, **⇧⌘7 / ⇧⌘8** bulleted/numbered list, **⇧⌘L** checklist,
+**⇧⌘U** check/uncheck, and **⇧⌘9** quote. Formatting acts on selected text;
+list and checklist actions use the current line or selected lines.
 
 ```sh
 packages/sticky/install.sh

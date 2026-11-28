@@ -6,7 +6,7 @@ Sticky — floating Markdown notes
   sticky set FILE [--id ID]             Replace Daily Focus (ID: focus)
   sticky new [FILE]                     Create an additional note
   sticky get [--id ID]                  Print the saved Markdown
-  sticky edit [--id ID]                 Open the large Markdown editor
+  sticky edit [--id ID]                 Edit Markdown inline; Escape finishes
   sticky list                          List notes as JSON
   sticky show|hide [--id ID]            Show/hide one note, or all notes
   sticky toggle                        Show/hide all notes (Hyper+N)
@@ -14,7 +14,7 @@ Sticky — floating Markdown notes
   sticky export --output PNG [--id ID] Export a saved note
       [--width 400] [--appearance light|dark]
   sticky status                        App and shortcut status as JSON
-  sticky quit                          Quit; refuses unsaved edits
+  sticky quit                          Save edits and quit
 
 Use FILE - to read Markdown from stdin. First # heading is the window title.
 Preview/export writes a 2× PNG, including the full document (up to 8192 points).

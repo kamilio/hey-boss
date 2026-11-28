@@ -67,7 +67,7 @@ final class StickyApp: NSObject, NSApplicationDelegate {
             case "set", "new":
                 guard let markdown = value["markdown"] as? String else { throw StickyError("Missing Markdown.") }
                 let note = Note(id: command == "new" ? UUID().uuidString.lowercased() : id, markdown: markdown)
-                if windows[note.id]?.dirty == true { throw StickyError("This note has unsaved edits. Save or cancel them before replacing it.") }
+                if windows[note.id]?.dirty == true { throw StickyError("This note is being edited. Finish editing before replacing it.") }
                 try store.save(note)
                 if let window = windows[note.id] { try window.update(note) }
                 try open(note).show()
@@ -78,7 +78,7 @@ final class StickyApp: NSObject, NSApplicationDelegate {
                 if value["id"] != nil { _ = try store.read(id); windows[id]?.hideNote() } else { hideAll() }
             case "toggle": toggleAll()
             case "quit":
-                guard !windows.values.contains(where: { $0.dirty }) else { throw StickyError("Save or cancel unsaved note edits before quitting.") }
+                guard windows.values.allSatisfy({ $0.finishEditing() }) else { throw StickyError("Could not save note edits. Sticky is still running.") }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { NSApp.terminate(nil) }
             default: throw StickyError("Unknown command: \(command)")
             }
@@ -92,10 +92,7 @@ final class StickyApp: NSObject, NSApplicationDelegate {
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showAll(); return true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if windows.values.contains(where: { $0.dirty }) {
-            let alert = NSAlert(); alert.messageText = "There are unsaved note edits."; alert.informativeText = "Save or cancel them before quitting Sticky."
-            alert.runModal(); return .terminateCancel
-        }
+        guard windows.values.allSatisfy({ $0.finishEditing() }) else { return .terminateCancel }
         windows.values.forEach { $0.invalidate() }
         return .terminateNow
     }
@@ -108,6 +105,21 @@ final class StickyApp: NSObject, NSApplicationDelegate {
         for (title, action, key) in [("Undo","undo:","z"),("Cut","cut:","x"),("Copy","copy:","c"),("Paste","paste:","v"),("Select All","selectAll:","a")] {
             edit.addItem(withTitle: title, action: Selector(action), keyEquivalent: key)
         }
-        editItem.submenu = edit; bar.addItem(editItem); NSApp.mainMenu = bar
+        let redo = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        redo.keyEquivalentModifierMask = [.command, .shift]; edit.insertItem(redo, at: 1)
+        editItem.submenu = edit; bar.addItem(editItem)
+        let formatItem = NSMenuItem(); let format = NSMenu(title: "Format")
+        for (title, action, key, shift) in [
+            ("Bold", "bold:", "b", false), ("Italic", "italic:", "i", false),
+            ("Strikethrough", "strike:", "x", true), ("Inline Code", "code:", "e", false),
+            ("Link", "link:", "k", false), ("Heading", "heading:", "h", true),
+            ("Bulleted List", "bullets:", "7", true), ("Numbered List", "numbers:", "8", true),
+            ("Checklist", "checklist:", "l", true), ("Check / Uncheck", "checkItem:", "u", true),
+            ("Quote", "quote:", "9", true)
+        ] {
+            let item = format.addItem(withTitle: title, action: Selector(action), keyEquivalent: key)
+            item.keyEquivalentModifierMask = shift ? [.command, .shift] : [.command]
+        }
+        formatItem.submenu = format; bar.addItem(formatItem); NSApp.mainMenu = bar
     }
 }
