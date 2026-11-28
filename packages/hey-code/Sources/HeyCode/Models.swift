@@ -209,6 +209,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     public private(set) var loading = false
     public var error: String?
     public var delivery = "steer"
+    var composerFocusRequest = 0
     public private(set) var draftSaveError: String?
     public private(set) var pending = Set<String>()
     @ObservationIgnored private var generation = 0

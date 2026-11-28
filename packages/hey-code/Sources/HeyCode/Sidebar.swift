@@ -4,11 +4,13 @@ import AppKit
 public struct ProjectSidebar: View {
     @Bindable var navigation: NavigationModel
     let open: (String) -> Void
+    let activate: (String) -> Void
     let newChat: () -> Void
     @State private var choosing = false
     @State private var searching = false
-    public init(navigation: NavigationModel, open: @escaping (String) -> Void, newChat: @escaping () -> Void) {
-        self.navigation = navigation; self.open = open; self.newChat = newChat
+    @State private var searchAction: (() -> Void)?
+    public init(navigation: NavigationModel, open: @escaping (String) -> Void, activate: ((String) -> Void)? = nil, newChat: @escaping () -> Void) {
+        self.navigation = navigation; self.open = open; self.activate = activate ?? open; self.newChat = newChat
     }
     public var body: some View {
         VStack(spacing: 0) {
@@ -40,12 +42,14 @@ public struct ProjectSidebar: View {
                 HStack { Text(project.title).lineLimit(1); Spacer(); Button("All projects") { Task { await navigation.refresh() } }.buttonStyle(.plain) }
                     .font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.bottom, 8)
             }
-            SidebarOutline(model: navigation, open: open).padding(.horizontal, 7)
+            SidebarOutline(model: navigation, open: open, activate: activate).padding(.horizontal, 7)
             if let error = navigation.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
             if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8).disabled(navigation.isLoading) }
         }.frame(minWidth: 230, idealWidth: 264, maxWidth: 330).background(.ultraThinMaterial)
-            .sheet(isPresented: $searching) {
-                CommandPalette(store: navigation.store, open: open, chooseProject: { project in Task { await navigation.refresh(project: project) } }, newThread: newChat)
+            .sheet(isPresented: $searching, onDismiss: {
+                let action = searchAction; searchAction = nil; action?()
+            }) {
+                CommandPalette(store: navigation.store, open: { id in searchAction = { activate(id) } }, chooseProject: { project in Task { await navigation.refresh(project: project) } }, newThread: { searchAction = newChat })
             }
             .task(id: navigation.search) {
                 try? await Task.sleep(for: .milliseconds(160)); guard !Task.isCancelled else { return }; await navigation.searchThreads()
@@ -169,6 +173,7 @@ public struct ProjectSelector: View {
 private struct SidebarOutline: NSViewRepresentable {
     let model: NavigationModel
     let open: (String) -> Void
+    let activate: (String) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
@@ -235,7 +240,23 @@ private struct SidebarOutline: NSViewRepresentable {
         } else { outline.deselectAll(nil) }
     }
     private final class Outline: NSOutlineView {
+        var clicking = false
+        override func mouseDown(with event: NSEvent) {
+            clicking = true
+            super.mouseDown(with: event)
+            clicking = false
+            let row = row(at: convert(event.locationInWindow, from: nil))
+            if row == selectedRow, let node = item(atRow: row) as? ThreadNode {
+                (delegate as? Coordinator)?.owner.activate(node.thread.id)
+            }
+        }
         override func keyDown(with event: NSEvent) {
+            if event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+               ["\r", "\u{3}"].contains(event.charactersIgnoringModifiers),
+               let node = item(atRow: selectedRow) as? ThreadNode {
+                (delegate as? Coordinator)?.owner.activate(node.thread.id)
+                return
+            }
             if event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
                ["\r", "\u{3}", " "].contains(event.charactersIgnoringModifiers),
                let more = item(atRow: selectedRow) as? MoreNode {
@@ -283,6 +304,7 @@ private struct SidebarOutline: NSViewRepresentable {
         }
         func outlineViewSelectionDidChange(_ notification: Notification) {
             guard !applying, let outline, let node = outline.item(atRow: outline.selectedRow) as? ThreadNode else { return }
+            guard (outline as? Outline)?.clicking != true else { return }
             if owner.model.selectedThreadID != node.thread.id { owner.open(node.thread.id) }
         }
         func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {

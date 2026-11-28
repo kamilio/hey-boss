@@ -4,6 +4,35 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testCreatingFirstThreadFocusesNewlyMountedComposer() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Empty project"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh()
+        conversation.actions.send = { _, _, _ in }
+        conversation.actions.newThread = { project in
+            try await store.write(["threads": [["id": "first", "projectId": project, "title": "First thread", "provider": "codex"]]])
+            return "first"
+        }
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        try await Task.sleep(for: .milliseconds(200))
+        let outline = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSOutlineView }.first)
+        XCTAssertTrue(window.makeFirstResponder(outline))
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "n", charactersIgnoringModifiers: "n", isARepeat: false, keyCode: 45))
+        XCTAssertTrue(window.performKeyEquivalent(with: event))
+        for _ in 0..<40 {
+            if (window.firstResponder as? NSTextView)?.accessibilityIdentifier() == "message-composer" { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(conversation.thread?.id, "first")
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        XCTAssertEqual(editor.accessibilityIdentifier(), "message-composer")
+        editor.insertText("Ready to start", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertEqual(conversation.draft, "Ready to start")
+    }
     @MainActor func testModelShortcutFromComposerAppliesSelectionAndKeepsDraft() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
@@ -37,7 +66,7 @@ final class NativeViewTests: XCTestCase {
         XCTAssertNil(conversation.thread?.effort, "An unsupported effort must fall back to the new model's default")
         XCTAssertEqual(conversation.draft, "An unfinished reply")
         XCTAssertFalse(picker.isVisible)
-        XCTAssertTrue(window.makeFirstResponder(editor))
+        XCTAssertTrue(window.firstResponder === editor, "Model selection must return focus to the input")
         let effortShortcut = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "E", charactersIgnoringModifiers: "e", isARepeat: false, keyCode: 14))
         XCTAssertTrue(window.performKeyEquivalent(with: effortShortcut))
         try await Task.sleep(for: .milliseconds(150))
@@ -50,6 +79,7 @@ final class NativeViewTests: XCTestCase {
         XCTAssertEqual(conversation.thread?.effort, "low")
         XCTAssertEqual(conversation.draft, "An unfinished reply")
         XCTAssertFalse(effortPicker.isVisible)
+        XCTAssertTrue(window.firstResponder === editor, "Effort selection must return focus to the input")
     }
     @MainActor func testModelPickerSearchAndKeyboardSelection() async throws {
         _ = NSApplication.shared
@@ -192,7 +222,13 @@ final class NativeViewTests: XCTestCase {
         }
         try await Task.sleep(for: .milliseconds(200))
         let composer = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
-        XCTAssertTrue(window.makeFirstResponder(composer))
+        for _ in 0..<40 {
+            if window.firstResponder === composer { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(window.firstResponder === composer, "The initial editable conversation should accept typing after its first layout")
+        let outline = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSOutlineView }.first)
+        XCTAssertTrue(window.makeFirstResponder(outline))
         try key(window, "k", code: 40, modifiers: .command)
         try await Task.sleep(for: .milliseconds(250))
         let palette = try XCTUnwrap(window.attachedSheet)
@@ -216,6 +252,8 @@ final class NativeViewTests: XCTestCase {
         }
         XCTAssertEqual(conversation.thread?.id, "child")
         XCTAssertNil(window.attachedSheet)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(window.firstResponder === composer, "Opening a search result must focus its input, even when search began in the sidebar")
         await conversation.open("t")
         XCTAssertEqual(conversation.draft, "Keep my unfinished reply")
         try key(window, "k", code: 40, modifiers: .command)
@@ -225,13 +263,53 @@ final class NativeViewTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertNil(window.attachedSheet)
         XCTAssertEqual(conversation.draft, "Keep my unfinished reply")
-        XCTAssertTrue(window.makeFirstResponder(composer))
+        XCTAssertTrue(window.firstResponder === composer, "Cancelling search returns to the previous responder")
+        XCTAssertTrue(window.makeFirstResponder(outline))
         try key(window, "n", code: 45, modifiers: .command)
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(created, ["p"])
         XCTAssertEqual(conversation.thread?.id, "new")
+        XCTAssertTrue(window.firstResponder === composer, "A new thread must be ready to type into")
         await conversation.open("t")
         XCTAssertEqual(conversation.draft, "Keep my unfinished reply")
+    }
+    @MainActor func testSidebarBrowsingRetainsFocusUntilThreadActivation() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": (0..<3).map { ["id": "t\($0)", "projectId": "p", "title": "Thread \($0)", "provider": "codex", "updatedAt": 3 - $0] as [String: Any] }])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        conversation.actions.send = { _, _, _ in }
+        await navigation.refresh(); await conversation.open("t0"); navigation.selectedThreadID = "t0"
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(150)) }
+        try await settle()
+        let views = descendants(try XCTUnwrap(window.contentView))
+        let outline = try XCTUnwrap(views.compactMap { $0 as? NSOutlineView }.first)
+        let editor = try XCTUnwrap(views.compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.makeFirstResponder(outline))
+        for id in ["t1", "t2"] {
+            let down = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125))
+            window.sendEvent(down); try await settle()
+            XCTAssertEqual(conversation.thread?.id, id)
+            XCTAssertTrue(window.firstResponder === outline, "Arrow browsing must not move focus into the conversation")
+        }
+        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        window.sendEvent(enter); try await settle()
+        XCTAssertTrue(window.firstResponder === editor)
+        editor.insertText("Keep this selection", replacementRange: NSRange(location: NSNotFound, length: 0))
+        editor.setSelectedRange(NSRange(location: 5, length: 4))
+        await conversation.refreshLatest(); try await settle()
+        XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 4))
+        XCTAssertTrue(window.makeFirstResponder(outline))
+        await conversation.refreshLatest(); try await settle()
+        XCTAssertTrue(window.firstResponder === outline, "Background refreshes must not steal keyboard focus")
+        conversation.actions.send = nil
+        window.sendEvent(enter); try await settle()
+        XCTAssertFalse(editor.isEditable)
+        XCTAssertTrue(window.firstResponder === outline, "A read-only conversation must not take input focus")
     }
     @MainActor func testSidebarPagesWithKeyboardAndAccessibleButton() async throws {
         _ = NSApplication.shared

@@ -14,10 +14,13 @@ private struct NativeWorkspace: NSViewRepresentable {
     let navigation: NavigationModel
     let conversation: ConversationModel
     private var sidebar: ProjectSidebar {
-        ProjectSidebar(navigation: navigation, open: open, newChat: {
+        ProjectSidebar(navigation: navigation, open: open, activate: activate, newChat: {
                 Task {
                     if let id = await navigation.createThread(using: conversation.actions.newThread), navigation.selectedThreadID == id {
                         await conversation.open(id)
+                        if navigation.selectedThreadID == id, conversation.thread?.id == id, !conversation.loading {
+                            conversation.composerFocusRequest += 1
+                        }
                     }
                 }
             })
@@ -26,7 +29,7 @@ private struct NativeWorkspace: NSViewRepresentable {
         let split = Split()
         split.isVertical = true; split.dividerStyle = .thin; split.delegate = split
         let sidebar = NSHostingView(rootView: sidebar)
-        let detail = NSHostingView(rootView: ConversationView(model: conversation, openSubagent: open))
+        let detail = NSHostingView(rootView: ConversationView(model: conversation, openSubagent: activate))
         sidebar.sizingOptions = []; sidebar.safeAreaRegions = []
         detail.sizingOptions = []; detail.safeAreaRegions = []
         split.addArrangedSubview(sidebar); split.addArrangedSubview(detail)
@@ -34,9 +37,17 @@ private struct NativeWorkspace: NSViewRepresentable {
     }
     func updateNSView(_ split: Split, context: Context) {
         (split.arrangedSubviews[0] as? NSHostingView<ProjectSidebar>)?.rootView = sidebar
-        (split.arrangedSubviews[1] as? NSHostingView<ConversationView>)?.rootView = ConversationView(model: conversation, openSubagent: open)
+        (split.arrangedSubviews[1] as? NSHostingView<ConversationView>)?.rootView = ConversationView(model: conversation, openSubagent: activate)
     }
     private func open(_ id: String) { navigation.selectedThreadID = id; Task { await conversation.open(id) } }
+    private func activate(_ id: String) {
+        navigation.selectedThreadID = id
+        Task {
+            if conversation.thread?.id != id || conversation.loading { await conversation.open(id) }
+            guard navigation.selectedThreadID == id, conversation.thread?.id == id, !conversation.loading else { return }
+            conversation.composerFocusRequest += 1
+        }
+    }
     final class Split: NSSplitView, NSSplitViewDelegate {
         override func drawDivider(in rect: NSRect) {
             NSColor.windowBackgroundColor.setFill(); rect.fill()

@@ -83,7 +83,7 @@ public struct ConversationView: View {
         let sending = model.pending.contains("send:\(model.thread?.id ?? "")")
         let showStop = model.active && !hasDraft && model.actions.stop != nil
         return VStack(spacing: 0) {
-            ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.actions.send != nil && model.thread != nil && !model.loading) { alternate in Task { await model.send(alternate: alternate) } }
+            ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.actions.send != nil && model.thread != nil && !model.loading, focusRequest: model.composerFocusRequest) { alternate in Task { await model.send(alternate: alternate) } }
                 .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 8)
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
@@ -121,11 +121,12 @@ private struct ComposerField: NSViewRepresentable {
     @Binding var text: String
     let threadID: String?
     let enabled: Bool
+    let focusRequest: Int
     let send: (Bool) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
-        let editor = Editor(); editor.drawsBackground = false; editor.isRichText = false; editor.font = .systemFont(ofSize: 14)
+        let editor = Editor(); editor.drawsBackground = false; editor.isRichText = false; editor.isEditable = enabled; editor.font = .systemFont(ofSize: 14)
         editor.insertionPointColor = .labelColor
         editor.allowsUndo = true
         editor.isAutomaticQuoteSubstitutionEnabled = false; editor.isAutomaticDashSubstitutionEnabled = false
@@ -143,13 +144,18 @@ private struct ComposerField: NSViewRepresentable {
         context.coordinator.owner = self
         guard let editor = scroll.documentView as? Editor else { return }
         if editor.threadID != threadID {
-            editor.threadID = threadID; editor.undoManager?.removeAllActions()
+            editor.threadID = threadID; editor.pendingFocus = false; editor.undoManager?.removeAllActions()
             editor.setSelectedRange(NSRange(location: 0, length: 0))
             scroll.contentView.scroll(to: .zero)
         }
         if editor.string != text { editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
         editor.isEditable = enabled; editor.send = send
         editor.placeholder = enabled ? "Ask anything…" : "Read-only conversation"
+        if editor.focusRequest != focusRequest {
+            editor.focusRequest = focusRequest
+            editor.pendingFocus = enabled
+        }
+        editor.focusWhenReady()
     }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView scroll: NSScrollView, context: Context) -> NSSize? {
         guard let width = proposal.width, let editor = scroll.documentView as? Editor, let container = editor.textContainer, let layout = editor.layoutManager else { return nil }
@@ -163,6 +169,26 @@ private struct ComposerField: NSViewRepresentable {
         private let inputUndo = UndoManager()
         override var undoManager: UndoManager? { inputUndo }
         var threadID: String?
+        var focusRequest = 0
+        var pendingFocus = false
+        private var initialFocus = true
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            focusWhenReady()
+        }
+        func focusWhenReady() {
+            guard isEditable, let window, pendingFocus || initialFocus else { return }
+            let request = focusRequest
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window, self.isEditable,
+                      self.focusRequest == request, window.attachedSheet == nil, self.pendingFocus || self.initialFocus else { return }
+                let explicit = self.pendingFocus
+                self.initialFocus = false; self.pendingFocus = false
+                if explicit || window.firstResponder == nil || window.firstResponder === window || window.firstResponder === window.contentView {
+                    window.makeFirstResponder(self)
+                }
+            }
+        }
         var placeholder = "Ask anything…" { didSet { if oldValue != placeholder { needsDisplay = true } } }
         var send: ((Bool) -> Void)?
         override func draw(_ dirtyRect: NSRect) {
