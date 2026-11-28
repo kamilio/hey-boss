@@ -29,8 +29,39 @@ final class NativeViewTests: XCTestCase {
         XCTAssertFalse(window.isOpaque)
         XCTAssertFalse(views.contains { String(describing: type(of: $0)).contains("WebView") })
         transcript.scrollRowToVisible(0)
+        let scroll = try XCTUnwrap(transcript.enclosingScrollView)
+        let firstVisible = transcript.rows(in: scroll.contentView.bounds).location
+        let anchor = conversation.items[firstVisible].id
+        let position = transcript.rect(ofRow: firstVisible).minY - scroll.contentView.bounds.minY
         await conversation.page(older: true)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertLessThanOrEqual(conversation.items.count, 160)
+        let anchorRow = try XCTUnwrap(conversation.items.firstIndex { $0.id == anchor })
+        XCTAssertEqual(transcript.rect(ofRow: anchorRow).minY - scroll.contentView.bounds.minY, position, accuracy: 1)
+        window.setContentSize(NSSize(width: 1000, height: 880))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(transcript.rect(ofRow: anchorRow).minY - scroll.contentView.bounds.minY, position, accuracy: 1)
+    }
+    @MainActor func testTruncationChangeWithIdenticalExcerptUpdatesNativeRow() async throws {
+        _ = NSApplication.shared
+        let store = try HistoryStore(path: ":memory:")
+        let text = String(repeating: "x", count: 8192)
+        try await store.write(["projects": [["id": "p", "title": "Native"]], "threads": [["id": "t", "projectId": "p", "title": "Streaming", "provider": "codex"]], "messages": [["threadId": "t", "id": "m", "kind": "assistant", "text": text]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await conversation.open("t")
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.orderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func fullMessageButtons() -> [NSButton] { window.contentView.map { descendants($0).compactMap { $0 as? NSButton }.filter { $0.title == "Show full message…" } } ?? [] }
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(fullMessageButtons().allSatisfy(\.isHidden))
+        try await store.write(["messages": [["threadId": "t", "id": "m", "kind": "assistant", "text": text + "tail"]]])
+        await conversation.refreshLatest()
+        for _ in 0..<50 {
+            if fullMessageButtons().contains(where: { !$0.isHidden }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(conversation.items.first?.text, text)
+        XCTAssertTrue(fullMessageButtons().contains(where: { !$0.isHidden }), "A newly truncated message must expose its full-text control even when the excerpt is unchanged")
     }
 }

@@ -41,6 +41,7 @@ Logs must be append-only. Detected truncation, replacement, or changes at the sa
 - Queries return 80 rows by default, with a hard maximum of 200. Swift retains at most 160 transcript rows.
 - Transcript pages carry an 8,192-character excerpt per item. Full text stays in SQLite; the core’s `item` operation retrieves up to 1 MiB for a focused detail view. The current UI marks excerpts explicitly.
 - Project and conversation lists load in pages. AppKit reuses visible cells. Transcripts never enter navigation state.
+- Swift uses CoreText to measure visible transcript rows and estimates offscreen heights. Text/height caches and expanded-tool state stay within the current history window; deferred measurements preserve the reader’s scroll anchor.
 - Rust queries and decoding run through a serial actor off the main UI actor. Markdown conversion is cached only for the bounded transcript window.
 - Search uses SQLite FTS5 across the full catalog, including projects not loaded in the sidebar. Database files are created with owner-only permissions.
 
@@ -52,6 +53,7 @@ The native components have host-controlled replies/goals/subagents and preserve 
 cargo test --locked -p hey-code-core
 packages/hey-code/build.sh
 swift test --package-path packages/hey-code
+swift test --package-path packages/hey-code -c release --filter NativePerformanceTests
 cargo run --locked --release -p hey-code-core --example benchmark -- "$PWD/out/hey-code-stress.db"
 cargo run --locked --release -p hey-code-core --example import_benchmark -- "$PWD/out/hey-code-import-stress"
 ```
@@ -59,5 +61,7 @@ cargo run --locked --release -p hey-code-core --example import_benchmark -- "$PW
 The benchmark requires a new path. It writes a disk-backed fixture with 1,000 projects, 50,000 conversations, and 100,000 messages in one conversation; reports 100 warm-query samples including JSON encoding. It measures core query latency, not end-to-end UI frame time. Remove the fixture after inspecting results.
 
 The import benchmark requires a new directory. It measures importing a 100,000-message JSONL file, repeated unchanged checks, and a one-record append. Remove that fixture directory after inspecting results.
+
+The native performance test opens real AppKit windows with 2,080 saved messages and maximum-length excerpts, then measures 20 streaming updates, resizes, scrolls, and conversation switches. Its `NATIVE_PERFORMANCE` JSON measures layout/display completion, not GPU presentation. Refresh timing includes the 16 ms coalescing delay; the initial measurement includes first-window construction. It also checks row reuse and text fit. Native regression tests verify paging/resize anchors and the full-text control when a streaming message first exceeds the excerpt limit.
 
 Layout reference: [T3 Code](https://github.com/pingdotgg/t3code). Its MIT notice is retained in [T3-LICENSE](T3-LICENSE).

@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import CoreText
 
 public struct ConversationView: View {
     @Bindable var model: ConversationModel
@@ -135,36 +136,45 @@ private struct TranscriptTable: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator; c.owner = self
         guard c.revision != model.revision, let table = c.table else { return }
-        let visible = table.rows(in: scroll.contentView.bounds)
         let oldItems = c.items
-        let anchor = visible.location < oldItems.count ? oldItems[visible.location].id : nil
-        let offset = visible.location < oldItems.count ? scroll.contentView.bounds.minY - table.rect(ofRow: visible.location).minY : 0
-        let atBottom = scroll.contentView.bounds.maxY >= table.bounds.maxY - 60
-        c.items = model.items; c.revision = model.revision
-        c.cache = c.cache.filter { key, _ in model.items.contains(where: { $0.id == key }) }
-        if oldItems.map(\.id) == model.items.map(\.id) {
-            let changed = IndexSet(model.items.indices.filter { oldItems[$0].text != model.items[$0].text || oldItems[$0].status != model.items[$0].status })
+        var position = c.position()
+        if model.scrollToLatest { position.bottom = true }
+        c.pendingPosition = position
+        let switchedThread = c.threadID != model.thread?.id
+        c.threadID = model.thread?.id; c.items = model.items; c.revision = model.revision
+        let ids = Set(model.items.map(\.id))
+        if switchedThread { c.cache.removeAll(); c.heights.removeAll(); c.expanded.removeAll() }
+        else {
+            c.cache = c.cache.filter { ids.contains($0.key) }; c.heights = c.heights.filter { ids.contains($0.key) }
+            c.expanded.formIntersection(ids)
+        }
+        if !switchedThread && oldItems.map(\.id) == model.items.map(\.id) {
+            let changed = IndexSet(model.items.indices.filter { oldItems[$0].text != model.items[$0].text || oldItems[$0].status != model.items[$0].status || oldItems[$0].kind != model.items[$0].kind || oldItems[$0].truncated != model.items[$0].truncated })
+            for row in changed { c.heights.removeValue(forKey: model.items[row].id) }
             if !changed.isEmpty {
                 table.noteHeightOfRows(withIndexesChanged: changed)
                 table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0))
             }
         } else { table.reloadData() }
-        if model.scrollToLatest || (atBottom && !model.hasNewer) {
-            if table.numberOfRows > 0 { table.scrollRowToVisible(table.numberOfRows - 1) }
-        } else if let anchor, let row = c.items.firstIndex(where: { $0.id == anchor }) {
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: table.rect(ofRow: row).minY + offset)); scroll.reflectScrolledClipView(scroll.contentView)
-        }
+        c.restore(position)
+        if !c.heightUpdateScheduled { c.pendingPosition = nil }
     }
     @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var owner: TranscriptTable
         weak var table: NSTableView?; weak var scroll: NSScrollView?
         var items: [TranscriptItem] = [], revision = -1, expanded = Set<String>()
-        var cache: [String: (String, NSAttributedString)] = [:]
+        var threadID: String?
+        var cache: [String: (source: String, kind: String, attributed: NSAttributedString)] = [:]
+        var heights: [String: (width: CGFloat, height: CGFloat, truncated: Bool)] = [:]
+        var pendingHeights = Set<String>(), heightUpdateScheduled = false
+        struct Position { var id: String?; var offset: CGFloat; var bottom: Bool }
+        var pendingPosition: Position?
+        var layoutWidth: CGFloat = 0
         var detailWindow: NSWindow?
         init(_ owner: TranscriptTable) { self.owner = owner }
         func numberOfRows(in tableView: NSTableView) -> Int { items.count }
         func text(_ item: TranscriptItem) -> NSAttributedString {
-            if let cached = cache[item.id], cached.0 == item.text { return cached.1 }
+            if let cached = cache[item.id], cached.source == item.text, cached.kind == item.kind { return cached.attributed }
             let value: NSMutableAttributedString
             if item.kind == "assistant", let parsed = try? AttributedString(markdown: item.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
                 value = NSMutableAttributedString(attributedString: NSAttributedString(parsed))
@@ -173,13 +183,72 @@ private struct TranscriptTable: NSViewRepresentable {
             value.addAttributes([.font: item.kind == "tool" ? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular) : NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor], range: range)
             let paragraph = NSMutableParagraphStyle(); paragraph.lineSpacing = 5
             value.addAttribute(.paragraphStyle, value: paragraph, range: range)
-            cache[item.id] = (item.text, value); return value
+            cache[item.id] = (item.text, item.kind, value); return value
         }
         func collapsed(_ item: TranscriptItem) -> Bool { ["tool", "reasoning"].contains(item.kind) && !expanded.contains(item.id) }
+        func width(_ table: NSTableView, for item: TranscriptItem) -> CGFloat {
+            max(100, min(740, (table.tableColumns.first?.width ?? table.bounds.width) - 64) - (item.kind == "user" ? 40 : 0))
+        }
+        func cachedHeight(_ item: TranscriptItem, width: CGFloat) -> CGFloat? {
+            guard let cached = heights[item.id], cached.width == width, cached.truncated == item.truncated,
+                  let rendered = cache[item.id], rendered.source == item.text, rendered.kind == item.kind else { return nil }
+            return cached.height
+        }
         func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
             let item = items[row]; if collapsed(item) { return 48 }
-            let width = max(100, min(740, tableView.bounds.width - 64) - (item.kind == "user" ? 40 : 0))
-            return max(40, ceil(text(item).boundingRect(with: NSSize(width: width, height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading]).height) + 30 + (item.truncated ? 22 : 0))
+            let width = width(tableView, for: item)
+            if let height = cachedHeight(item, width: width) { return height }
+            // Offscreen rows need only an estimate. Parse and typeset visible text below.
+            return max(48, ceil(CGFloat(item.text.utf8.count) / max(1, width / 7)) * 21 + 30)
+        }
+        func measure(_ item: TranscriptItem, in table: NSTableView) {
+            guard !collapsed(item) else { return }
+            let width = width(table, for: item)
+            guard cachedHeight(item, width: width) == nil else { return }
+            if pendingPosition == nil { pendingPosition = position() }
+            let framesetter = CTFramesetterCreateWithAttributedString(text(item))
+            let size = CTFramesetterSuggestFrameSizeWithConstraints(framesetter, CFRange(location: 0, length: 0), nil, CGSize(width: width, height: .greatestFiniteMagnitude), nil)
+            let height = max(40, ceil(size.height) + 30 + (item.truncated ? 22 : 0))
+            heights[item.id] = (width, height, item.truncated)
+            pendingHeights.insert(item.id)
+            guard !heightUpdateScheduled else { return }
+            heightUpdateScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.heightUpdateScheduled = false
+                let rows = IndexSet(self.items.indices.filter { self.pendingHeights.contains(self.items[$0].id) })
+                self.pendingHeights.removeAll(); self.reflow(rows)
+            }
+        }
+        func reflow(_ rows: IndexSet) {
+            guard let table, !rows.isEmpty else { pendingPosition = nil; return }
+            let position = pendingPosition ?? position()
+            table.noteHeightOfRows(withIndexesChanged: rows)
+            restore(position)
+            if !heightUpdateScheduled { pendingPosition = nil }
+        }
+        func position() -> Position {
+            guard let table, let scroll else { return Position(id: nil, offset: 0, bottom: true) }
+            let row = firstVisibleRow()
+            return Position(id: row.map { items[$0].id }, offset: row.map { scroll.contentView.bounds.minY - table.rect(ofRow: $0).minY } ?? 0,
+                            bottom: scroll.contentView.bounds.maxY >= table.bounds.maxY - 60)
+        }
+        func restore(_ position: Position) {
+            guard let table, let scroll else { return }
+            if position.bottom && !owner.model.hasNewer && table.numberOfRows > 0 { table.scrollRowToVisible(table.numberOfRows - 1) }
+            else if let id = position.id, let row = items.firstIndex(where: { $0.id == id }) {
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: table.rect(ofRow: row).minY + position.offset))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
+        }
+        func firstVisibleRow() -> Int? {
+            guard let table, let scroll else { return nil }
+            let visible = table.rows(in: scroll.contentView.bounds)
+            guard visible.location < items.count else { return nil }
+            // Ignore a preceding row when only its bottom padding remains visible.
+            return (visible.location..<min(items.count, NSMaxRange(visible))).first {
+                table.rect(ofRow: $0).maxY > scroll.contentView.bounds.minY + table.intercellSpacing.height + 15
+            }
         }
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             let id = NSUserInterfaceItemIdentifier("message")
@@ -208,18 +277,25 @@ private struct TranscriptTable: NSViewRepresentable {
             if collapsed(item) {
                 let label = "▸ \(item.kind == "reasoning" ? "Thinking" : "Tool activity")  ·  \(item.status)"
                 cell.configure(NSAttributedString(string: label, attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]), user: false, truncated: false)
-            } else { cell.configure(text(item), user: item.kind == "user", truncated: item.truncated) }
+            } else { measure(item, in: tableView); cell.configure(text(item), user: item.kind == "user", truncated: item.truncated) }
             return cell
         }
         func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
         func tableViewColumnDidResize(_ notification: Notification) {
-            if let table { table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<items.count)) }
+            guard let table, let column = table.tableColumns.first, layoutWidth != column.width else { return }
+            layoutWidth = column.width
+            reflow(IndexSet(integersIn: 0..<items.count))
+            let visible = table.rows(in: table.visibleRect)
+            if visible.location < items.count {
+                for row in visible.location..<min(items.count, NSMaxRange(visible)) { measure(items[row], in: table) }
+            }
         }
         @objc func clicked() {
             guard let table, table.clickedRow >= 0 else { return }
             let item = items[table.clickedRow]
             if ["tool", "reasoning"].contains(item.kind) {
                 if expanded.contains(item.id) { expanded.remove(item.id) } else { expanded.insert(item.id) }
+                heights.removeValue(forKey: item.id)
                 table.noteHeightOfRows(withIndexesChanged: IndexSet(integer: table.clickedRow)); table.reloadData(forRowIndexes: IndexSet(integer: table.clickedRow), columnIndexes: IndexSet(integer: 0))
             }
         }
