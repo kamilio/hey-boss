@@ -116,6 +116,13 @@ import HeyCode
             conversation.draft = "Continue the native input work. Keep the keyboard behavior consistent with T3."
             try await Task.sleep(for: .milliseconds(250))
             try await capture(window, path: directory + "/native-composer-draft.png")
+            conversation.delivery = "queue"
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-composer-queue.png")
+            conversation.delivery = "steer"
+            conversation.draft = "Continue the native input work.\nKeep the keyboard behavior consistent with T3."
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-composer-two-lines.png")
             conversation.draft = (1...12).map { "\($0). Check input sizing, keyboard focus, and draft recovery." }.joined(separator: "\n")
             try await Task.sleep(for: .milliseconds(250))
             try await capture(window, path: directory + "/native-composer-multiline.png")
@@ -123,6 +130,16 @@ import HeyCode
             await conversation.stop()
             try await Task.sleep(for: .milliseconds(250))
             try await capture(window, path: directory + "/native-composer-idle.png")
+            window.appearance = NSAppearance(named: .aqua)
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-composer-idle-light.png")
+            conversation.draft = "Start the next native interface pass."
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-composer-ready-light.png")
+            window.appearance = NSAppearance(named: .darkAqua)
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-composer-ready.png")
+            conversation.draft = ""
             try await store.write(["threads": [["id": "core-0", "projectId": "core", "title": "Project navigation", "provider": "codex", "status": "running"]]])
             await conversation.refreshLatest()
             if let navigation { await navigation.refresh() }

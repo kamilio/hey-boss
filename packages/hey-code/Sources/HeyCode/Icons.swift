@@ -9,6 +9,8 @@ enum CodeIcon {
     static let check = load("check")
     static let branch = load("git-branch")
     static let send = load("arrow-up")
+    static let steer = load("corner-up-right")
+    static let queue = load("list-plus")
     static let parent = load("corner-up-left")
     static let refresh = load("rotate-cw")
     static let more = load("ellipsis")

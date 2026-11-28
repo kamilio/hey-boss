@@ -82,6 +82,8 @@ public struct ConversationView: View {
         let stopping = model.pending.contains("stop:\(model.thread?.id ?? "")")
         let sending = model.pending.contains("send:\(model.thread?.id ?? "")")
         let showStop = model.active && !hasDraft && model.actions.stop != nil
+        let queue = model.active && (model.thread?.provider == "claude" || model.delivery == "queue")
+        let actionLabel = showStop ? (stopping ? "Stopping" : "Stop generation") : (queue ? "Queue message" : model.active ? "Steer message" : "Send message")
         return VStack(spacing: 0) {
             ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.actions.send != nil && model.thread != nil && !model.loading, focusRequest: model.composerFocusRequest) { alternate in Task { await model.send(alternate: alternate) } }
                 .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 8)
@@ -101,19 +103,39 @@ public struct ConversationView: View {
                 }
                 Button { Task { if showStop { await model.stop() } else { await model.send() } } } label: {
                     Group {
-                        if (showStop && stopping) || (!showStop && sending) { ProgressView().controlSize(.small).tint(showStop ? .white : Color(nsColor: .windowBackgroundColor)) }
+                        if (showStop && stopping) || (!showStop && sending) { ProgressView().controlSize(.small).tint(showStop ? .white : .secondary) }
                         else if showStop { RoundedRectangle(cornerRadius: 1.5).fill(.white).frame(width: 8, height: 8) }
-                        else { Image(nsImage: CodeIcon.send).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: .windowBackgroundColor)) }
-                    }.frame(width: 32, height: 32).background(showStop ? Color.red.opacity(0.9) : .primary, in: Circle())
-                }.buttonStyle(.plain)
+                        else { Image(nsImage: model.active ? (queue ? CodeIcon.queue : CodeIcon.steer) : CodeIcon.send).resizable().frame(width: model.active ? 16 : 14, height: model.active ? 16 : 14) }
+                    }
+                }.buttonStyle(ComposerActionStyle(stopping: showStop))
                     .accessibilityIdentifier("composer-primary-action")
-                    .accessibilityLabel(showStop ? (stopping ? "Stopping" : "Stop generation") : "Send message")
-                    .help(showStop ? "Stop generation" : "Send message (Return) · New line (Shift+Return)")
+                    .accessibilityLabel(actionLabel)
+                    .help(showStop ? actionLabel : "\(actionLabel) (Return) · New line (Shift+Return)")
                     .disabled(model.loading || (showStop ? stopping : model.actions.send == nil || !hasDraft || sending || model.configuringModel))
             }.frame(height: 32).padding(.horizontal, 8).padding(.bottom, 8)
         }.background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.09)))
             .accessibilityElement(children: .contain).accessibilityIdentifier("message-composer-surface")
+    }
+}
+
+private struct ComposerActionStyle: ButtonStyle {
+    let stopping: Bool
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+    func makeBody(configuration: Configuration) -> some View {
+        let color = stopping ? Color.red : Color.primary
+        let background = stopping ? color.opacity(hovering && enabled ? 1 : 0.9) : color.opacity(enabled ? (hovering ? 0.9 : 1) : 0.12)
+        configuration.label.frame(width: 32, height: 32)
+            .foregroundStyle(stopping ? .white : enabled ? Color(nsColor: .windowBackgroundColor) : Color(nsColor: .secondaryLabelColor))
+            .background(Circle().fill(background.shadow(.inner(color: enabled ? (configuration.isPressed ? .black.opacity(0.08) : .white.opacity(0.16)) : .clear, radius: 0.5, x: 0, y: 1))))
+            .shadow(color: enabled && !configuration.isPressed ? color.opacity(0.24) : .clear, radius: 1, x: 0, y: 1)
+            .opacity(stopping && !enabled ? 0.64 : 1)
+            .contentShape(Circle())
+            .scaleEffect(hovering && enabled && !stopping && !reduceMotion ? 1.05 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: hovering && enabled)
+            .onHover { hovering = $0 }
     }
 }
 
@@ -132,13 +154,16 @@ private struct ComposerField: NSViewRepresentable {
         editor.isAutomaticQuoteSubstitutionEnabled = false; editor.isAutomaticDashSubstitutionEnabled = false
         let paragraph = NSMutableParagraphStyle(); paragraph.minimumLineHeight = 23; paragraph.maximumLineHeight = 23
         editor.defaultParagraphStyle = paragraph
-        editor.typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .foregroundColor: NSColor.labelColor]
-        editor.textContainerInset = NSSize(width: 0, height: 4); editor.textContainer?.lineFragmentPadding = 0
+        // Split the extra line leading above/below the glyphs, as in T3's CSS line box.
+        editor.typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .foregroundColor: NSColor.labelColor, .baselineOffset: 3]
+        editor.textContainerInset = .zero; editor.textContainer?.lineFragmentPadding = 0
         editor.isHorizontallyResizable = false; editor.isVerticallyResizable = true; editor.autoresizingMask = [.width]
         editor.layoutManager?.allowsNonContiguousLayout = true
         editor.textContainer?.widthTracksTextView = true; editor.delegate = context.coordinator; editor.send = send
         editor.setAccessibilityLabel("Message"); editor.setAccessibilityIdentifier("message-composer")
-        scroll.documentView = editor; return scroll
+        scroll.documentView = editor
+        // NSTextView can move its origin while configuring itself before attachment.
+        editor.setFrameOrigin(.zero); return scroll
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.owner = self

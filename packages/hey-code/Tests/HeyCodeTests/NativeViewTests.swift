@@ -244,6 +244,7 @@ final class NativeViewTests: XCTestCase {
         XCTAssertEqual(split.bounds.height, content.bounds.height, accuracy: 1, "The minimum window size must not crop the input beneath the titlebar safe area")
         window.setContentSize(NSSize(width: 1260, height: 880)); try await settle()
         let compactHeight = scroll.frame.height
+        let initialTextOrigin = editor.convert(editor.textContainerOrigin, to: scroll)
         XCTAssertLessThanOrEqual(compactHeight, 54)
         XCTAssertTrue(window.makeFirstResponder(editor))
         func key(_ characters: String, code: UInt16 = 36, modifiers: NSEvent.ModifierFlags = []) throws {
@@ -256,6 +257,7 @@ final class NativeViewTests: XCTestCase {
         editor.insertText("Second line", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await settle()
         XCTAssertEqual(conversation.draft, "First line\nSecond line"); XCTAssertTrue(sent.isEmpty)
+        XCTAssertEqual(scroll.frame.height, compactHeight, accuracy: 1, "Two lines must fit in the composer's minimum height")
         try key("\r", modifiers: .command)
         try await settle()
         XCTAssertEqual(sent, [["a", "First line\nSecond line", "queue"]])
@@ -288,6 +290,7 @@ final class NativeViewTests: XCTestCase {
         XCTAssertFalse(editor.undoManager?.canUndo ?? true, "Undo must never restore another thread's message")
         conversation.draft = ""; try await settle()
         XCTAssertEqual(scroll.frame.height, compactHeight, accuracy: 1)
+        XCTAssertEqual(editor.convert(editor.textContainerOrigin, to: scroll).y, initialTextOrigin.y, accuracy: 1, "Clearing a long draft must not shift the placeholder vertically")
         editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
         let count = sent.count
         try key("\r"); try await settle()
@@ -577,7 +580,17 @@ final class NativeViewTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "p399") { chosen.append($0?.id) })
         window.makeKeyAndOrderFront(nil); defer { window.close() }
-        try await Task.sleep(for: .milliseconds(300))
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func waitForRows(_ count: Int) async throws {
+            for _ in 0..<80 {
+                if let content = window.contentView,
+                   descendants(content).compactMap({ $0 as? NSTableView }).first?.numberOfRows == count,
+                   window.firstResponder is NSTextView { return }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTFail("The project selector did not display \(count) rows")
+        }
+        try await waitForRows(83)
         func key(_ characters: String, code: UInt16) async throws {
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
             window.sendEvent(event)
@@ -590,13 +603,12 @@ final class NativeViewTests: XCTestCase {
         try await key("\u{f701}", code: 125); try await key("\u{f701}", code: 125); try await key("\r", code: 36)
         XCTAssertEqual(chosen.last ?? nil, "p0", "Catalog paging order must start after the pinned current project")
         let field = try XCTUnwrap(window.firstResponder as? NSTextView)
-        field.insertText("Project", replacementRange: NSRange(location: NSNotFound, length: 0))
-        try await Task.sleep(for: .milliseconds(180)); try await key("\r", code: 36)
-        XCTAssertEqual(chosen.last ?? nil, "p0", "The current project must not appear as a nonmatching search result")
+        field.insertText("Project 001", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await waitForRows(1); try await key("\r", code: 36)
+        XCTAssertEqual(chosen.last ?? nil, "p1", "The current project must not appear as a nonmatching search result")
         field.selectAll(nil); field.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
-        try await Task.sleep(for: .milliseconds(180)); try await key("\r", code: 36)
+        try await waitForRows(83); try await key("\r", code: 36)
         XCTAssertEqual(chosen.last ?? nil, "p399", "Clearing search restores the current project selection")
-        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         let views = descendants(try XCTUnwrap(window.contentView))
         let table = try XCTUnwrap(views.compactMap { $0 as? NSTableView }.first)
         XCTAssertEqual(table.numberOfRows, 83, "Only the first catalog page and current project should load")
