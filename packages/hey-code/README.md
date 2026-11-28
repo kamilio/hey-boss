@@ -42,6 +42,7 @@ Logs must be append-only. Detected truncation, replacement, or changes at the sa
 - Transcript pages carry an 8,192-character excerpt per item. Full text stays in SQLite; the core’s `item` operation retrieves up to 1 MiB for a focused detail view. The current UI marks excerpts explicitly.
 - Project and conversation lists load in pages. AppKit reuses visible cells. Transcripts never enter navigation state.
 - Swift uses CoreText to measure visible transcript rows and estimates offscreen heights. Text/height caches and expanded-tool state stay within the current history window; deferred measurements preserve the reader’s scroll anchor.
+- Live replies follow the bottom. Scrolling upward or paging into older history pins the current window while status, goals, subagents, and visible message edits keep updating. “Latest” resumes following. Metadata-only updates do not reload transcript rows, and pending refreshes cannot overwrite a newly selected conversation or an in-flight history page.
 - Rust queries and decoding run through a serial actor off the main UI actor. Markdown conversion is cached only for the bounded transcript window.
 - Search uses SQLite FTS5 across the full catalog, including projects not loaded in the sidebar. Database files are created with owner-only permissions.
 

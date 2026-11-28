@@ -21,7 +21,7 @@ public struct ThreadSummary: Codable, Identifiable, Sendable {
     public var updatedAt: Int64?
     public var goal: Goal?
 }
-public struct TranscriptItem: Codable, Identifiable, Sendable {
+public struct TranscriptItem: Codable, Identifiable, Sendable, Equatable {
     public var id: String
     public var sequence: Int64
     public var kind: String

@@ -84,6 +84,18 @@ import HeyCode
         selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { _ in })
         selector.center(); selector.makeKeyAndOrderFront(nil)
         try await Task.sleep(for: .milliseconds(600)); try await capture(selector, path: directory + "/native-project-selector.png"); selector.close()
+        if value("--fixture") != nil, let navigation, let conversation {
+            try await store.write(["threads": [["id": "history", "projectId": "core", "title": "Long-running session", "provider": "codex", "status": "running", "updatedAt": 200]], "messages": (0..<240).map { ["threadId": "history", "id": "history-\($0)", "kind": $0 % 4 == 0 ? "user" : "assistant", "text": $0 % 4 == 0 ? "Continue the native performance work." : "Checkpoint \($0): the history stays indexed in Rust. The native transcript retains a bounded window while older messages remain available."] }])
+            await navigation.refresh(); navigation.selectedThreadID = "history"; await conversation.open("history")
+            await conversation.page(older: true); await conversation.page(older: true)
+            try await store.write(["threads": [
+                ["id": "history", "projectId": "core", "title": "Long-running session", "provider": "codex", "status": "completed", "updatedAt": 200, "goal": ["objective": "Keep a multi-week session responsive.", "status": "complete"]],
+                ["id": "history-child", "projectId": "core", "parentId": "history", "title": "Check history recovery", "provider": "claude", "status": "completed"],
+            ], "messages": [["threadId": "history", "id": "history-new", "kind": "assistant", "text": "The latest pass is complete. Your earlier reading position stays in place."]]])
+            await conversation.refreshLatest(); await navigation.refresh()
+            try await Task.sleep(for: .milliseconds(400))
+            try await capture(window, path: directory + "/native-older-history.png")
+        }
     }
     func capture(_ window: NSWindow, path: String) async throws {
         guard let frame = window.contentView?.superview else { throw CodeError(message: "Native window has no frame") }

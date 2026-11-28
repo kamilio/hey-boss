@@ -97,6 +97,8 @@ import Observation
     private var drafts: [String: String] = [:]
     @ObservationIgnored private var refreshing = false
     @ObservationIgnored private var refreshAgain = false
+    @ObservationIgnored private var refreshAfterLoading = false
+    @ObservationIgnored var followsLatest = true
     public var draft: String {
         get { thread.flatMap { drafts[$0.id] } ?? "" }
         set { if let id = thread?.id { drafts[id] = newValue } }
@@ -106,22 +108,23 @@ import Observation
     public func open(_ id: String) async {
         generation += 1; let current = generation
         loading = true; error = nil
-        defer { if current == generation { loading = false } }
+        defer { finishLoading(current) }
         do {
             let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
             let page: TranscriptPage = try await store.call(["op": "messages", "threadId": id, "limit": 80])
             guard current == generation else { return }
             guard let thread = detail.thread else { throw CodeError(message: "This conversation is no longer available") }
             self.thread = thread; subagents = detail.subagents; items = page.items
-            hasOlder = page.hasOlder; hasNewer = page.hasNewer; scrollToLatest = true; revision += 1
+            hasOlder = page.hasOlder; hasNewer = page.hasNewer; followsLatest = true; scrollToLatest = true; revision += 1
             delivery = thread.provider == "codex" ? "steer" : "queue"
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
     /// Keep a maximum of 160 transcript rows in Swift, regardless of history size.
     public func page(older: Bool) async {
         guard let id = thread?.id, !loading else { return }
-        let current = generation; loading = true
-        defer { if current == generation { loading = false } }
+        generation += 1; let current = generation; loading = true
+        followsLatest = false
+        defer { finishLoading(current) }
         do {
             var request: [String: Any] = ["op": "messages", "threadId": id, "limit": 80]
             if older { request["before"] = items.first?.sequence ?? Int64.max }
@@ -138,28 +141,46 @@ import Observation
             scrollToLatest = false; revision += 1
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
+    private func finishLoading(_ current: Int) {
+        guard current == generation else { return }
+        loading = false
+        if refreshAfterLoading {
+            refreshAfterLoading = false
+            Task { await refreshLatest() }
+        }
+    }
     /// Host publishes persisted activity here; it does not refresh project navigation.
     public func refreshLatest() async {
         if refreshing { refreshAgain = true; return }
         refreshing = true
-        defer { refreshing = false }
+        defer {
+            refreshing = false
+            if refreshAgain { Task { await refreshLatest() } }
+        }
         repeat {
             refreshAgain = false
             // Coalesce token bursts before crossing the Rust/Swift boundary.
             try? await Task.sleep(for: .milliseconds(16))
+            guard !Task.isCancelled else { return }
             await readLatest()
         } while refreshAgain && !Task.isCancelled
     }
     private func readLatest() async {
-        guard let id = thread?.id, !hasNewer else { return }
-        let current = generation
+        guard let id = thread?.id else { return }
+        let current = generation, version = revision
         do {
-            let page: TranscriptPage = try await store.call(["op": "messages", "threadId": id, "limit": 80])
-            guard current == generation, !hasNewer else { return }
             let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
-            guard current == generation else { return }
-            items = page.items; hasOlder = page.hasOlder; hasNewer = page.hasNewer
-            thread = detail.thread; subagents = detail.subagents; scrollToLatest = false; revision += 1
+            guard current == generation, version == revision else { refreshAgain = refreshAgain || (thread?.id == id); return }
+            thread = detail.thread; subagents = detail.subagents
+            guard !loading else { refreshAfterLoading = true; return }
+            let follow = followsLatest && !hasNewer
+            var request: [String: Any] = ["op": "messages", "threadId": id, "limit": follow ? max(80, items.count) : max(1, items.count)]
+            if !follow, let first = items.first { request["after"] = first.sequence - 1 }
+            let page: TranscriptPage = try await store.call(request)
+            guard current == generation, version == revision else { refreshAgain = refreshAgain || (thread?.id == id); return }
+            guard follow == (followsLatest && !hasNewer) else { refreshAgain = true; return }
+            if items != page.items { items = page.items; revision += 1 }
+            hasOlder = page.hasOlder; hasNewer = page.hasNewer; scrollToLatest = false
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
     public func send() async {

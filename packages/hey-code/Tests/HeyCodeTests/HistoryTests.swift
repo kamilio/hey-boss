@@ -63,6 +63,73 @@ final class HistoryTests: XCTestCase {
         await model.send(); XCTAssertEqual(delivered, ["a", "Keep this", "steer"]); XCTAssertEqual(model.draft, "")
         await model.open("b"); XCTAssertEqual(model.draft, "Other draft")
     }
+    @MainActor func testRefreshKeepsTheLoadedHistoryWindow() async throws {
+        let store = try await seeded(), model = ConversationModel(store: store)
+        await model.open("a"); await model.page(older: true)
+        let ids = model.items.map(\.id)
+        XCTAssertEqual(ids.count, 160)
+        try await store.write(["messages": [["threadId": "a", "id": "new", "kind": "assistant", "text": "New reply"]]])
+        await model.refreshLatest()
+        XCTAssertEqual(model.items.map(\.id), ids)
+        XCTAssertTrue(model.hasNewer)
+    }
+    @MainActor func testOlderHistoryStillReceivesStatusGoalAndSubagentUpdates() async throws {
+        let store = try await seeded(), model = ConversationModel(store: store)
+        await model.open("a")
+        for _ in 0..<3 { await model.page(older: true) }
+        let ids = model.items.map(\.id)
+        XCTAssertTrue(model.hasNewer)
+        try await store.write(["threads": [
+            ["id": "a", "projectId": "p", "title": "First", "provider": "codex", "status": "completed", "goal": ["objective": "Finish the work", "status": "complete"]],
+            ["id": "child", "projectId": "p", "title": "Subagent", "provider": "claude", "status": "completed", "parentId": "a"],
+        ], "messages": [["threadId": "a", "id": ids[0], "kind": "assistant", "text": "Updated saved item"]]])
+        await model.refreshLatest()
+        XCTAssertEqual(model.items.map(\.id), ids)
+        XCTAssertEqual(model.items.first?.text, "Updated saved item")
+        XCTAssertEqual(model.thread?.status, "completed")
+        XCTAssertEqual(model.thread?.goal?.status, "complete")
+        XCTAssertEqual(model.subagents.map(\.id), ["child"])
+    }
+    @MainActor func testRefreshDuringPagingIsAppliedAfterThePageFinishes() async throws {
+        let store = try await seeded(), model = ConversationModel(store: store)
+        await model.open("a")
+        try await store.write(["threads": [["id": "a", "projectId": "p", "title": "First", "provider": "codex", "status": "completed"]], "messages": [["threadId": "a", "id": "new", "kind": "assistant", "text": "New reply"]]])
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        let paging = Task { await model.page(older: true) }
+        for _ in 0..<100 { if model.loading { break }; await Task.yield() }
+        XCTAssertTrue(model.loading)
+        let refresh = Task { await model.refreshLatest() }
+        try await Task.sleep(for: .milliseconds(30))
+        release.signal(); await held.value; await paging.value; await refresh.value
+        for _ in 0..<50 { if model.thread?.status == "completed" && model.hasNewer { break }; try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.thread?.status, "completed")
+        XCTAssertEqual(model.items.count, 160)
+        XCTAssertEqual(model.items.first?.id, "m2840")
+        XCTAssertEqual(model.items.last?.id, "m2999")
+        XCTAssertTrue(model.hasNewer)
+    }
+    @MainActor func testDelayedRefreshCannotReplaceAnotherConversation() async throws {
+        let store = try await seeded(), model = ConversationModel(store: store)
+        await model.open("a")
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        let refresh = Task { await model.refreshLatest() }
+        try await Task.sleep(for: .milliseconds(25))
+        let opening = Task { await model.open("b") }
+        for _ in 0..<100 { if model.loading { break }; await Task.yield() }
+        XCTAssertTrue(model.loading)
+        release.signal(); await held.value; await opening.value; await refresh.value
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(model.thread?.id, "b")
+        XCTAssertEqual(model.thread?.provider, "claude")
+        XCTAssertTrue(model.items.isEmpty)
+        XCTAssertFalse(model.active); XCTAssertNil(model.error)
+    }
     @MainActor func testNavigationDoesNotObserveStreamingModel() async throws {
         let store = try await seeded(), navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
         await navigation.refresh(); let revision = navigation.revision
@@ -95,5 +162,11 @@ final class HistoryTests: XCTestCase {
         XCTAssertTrue(navigation.groups[0].threads.isEmpty)
         navigation.search = ""; await navigation.searchThreads()
         XCTAssertEqual(navigation.groups[0].threads.count, 1)
+    }
+}
+
+private extension HistoryStore {
+    func holdForRaceTest(entered: DispatchSemaphore, release: DispatchSemaphore) {
+        entered.signal(); _ = release.wait(timeout: .now() + 2)
     }
 }

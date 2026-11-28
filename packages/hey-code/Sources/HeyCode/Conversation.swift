@@ -131,14 +131,17 @@ private struct TranscriptTable: NSViewRepresentable {
         table.target = context.coordinator; table.action = #selector(Coordinator.clicked)
         table.setAccessibilityIdentifier("conversation-transcript"); scroll.documentView = table
         context.coordinator.table = table; context.coordinator.scroll = scroll
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.viewportChanged), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         return scroll
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator; c.owner = self
         guard c.revision != model.revision, let table = c.table else { return }
+        let applying = c.applying; c.applying = true; defer { c.applying = applying }
         let oldItems = c.items
         var position = c.position()
-        if model.scrollToLatest { position.bottom = true }
+        position.bottom = model.scrollToLatest || (model.followsLatest && position.bottom)
         c.pendingPosition = position
         let switchedThread = c.threadID != model.thread?.id
         c.threadID = model.thread?.id; c.items = model.items; c.revision = model.revision
@@ -170,8 +173,21 @@ private struct TranscriptTable: NSViewRepresentable {
         struct Position { var id: String?; var offset: CGFloat; var bottom: Bool }
         var pendingPosition: Position?
         var layoutWidth: CGFloat = 0
+        var applying = false
+        var lastViewport: NSRect?
         var detailWindow: NSWindow?
         init(_ owner: TranscriptTable) { self.owner = owner }
+        deinit { NotificationCenter.default.removeObserver(self) }
+        @objc func viewportChanged() {
+            guard let scroll else { return }
+            let bounds = scroll.contentView.bounds, previous = lastViewport
+            lastViewport = bounds
+            guard !applying, previous?.size == bounds.size, previous?.origin != bounds.origin,
+                  revision == owner.model.revision, !owner.model.loading else { return }
+            let position = position()
+            owner.model.followsLatest = position.bottom && !owner.model.hasNewer
+            if pendingPosition != nil { pendingPosition = position }
+        }
         func numberOfRows(in tableView: NSTableView) -> Int { items.count }
         func text(_ item: TranscriptItem) -> NSAttributedString {
             if let cached = cache[item.id], cached.source == item.text, cached.kind == item.kind { return cached.attributed }
@@ -222,6 +238,7 @@ private struct TranscriptTable: NSViewRepresentable {
         }
         func reflow(_ rows: IndexSet) {
             guard let table, !rows.isEmpty else { pendingPosition = nil; return }
+            let wasApplying = applying; applying = true; defer { applying = wasApplying }
             let position = pendingPosition ?? position()
             table.noteHeightOfRows(withIndexesChanged: rows)
             restore(position)
@@ -235,6 +252,7 @@ private struct TranscriptTable: NSViewRepresentable {
         }
         func restore(_ position: Position) {
             guard let table, let scroll else { return }
+            let wasApplying = applying; applying = true; defer { applying = wasApplying }
             if position.bottom && !owner.model.hasNewer && table.numberOfRows > 0 { table.scrollRowToVisible(table.numberOfRows - 1) }
             else if let id = position.id, let row = items.firstIndex(where: { $0.id == id }) {
                 scroll.contentView.scroll(to: NSPoint(x: 0, y: table.rect(ofRow: row).minY + position.offset))

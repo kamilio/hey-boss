@@ -3,6 +3,47 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testStreamingFollowsTheBottomAndPreservesAnOlderReadingPosition() async throws {
+        _ = NSApplication.shared
+        let store = try HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Native"]], "threads": [["id": "t", "projectId": "p", "title": "Live history", "provider": "codex", "status": "running"]], "messages": (0..<200).map { ["threadId": "t", "id": "m\($0)", "kind": "assistant", "text": "Message \($0)\n\nA reply in a long conversation."] }])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await conversation.open("t")
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.orderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        try await Task.sleep(for: .milliseconds(150))
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first { !($0 is NSOutlineView) })
+        let scroll = try XCTUnwrap(table.enclosingScrollView)
+        XCTAssertTrue(conversation.followsLatest)
+        for batch in 0..<3 {
+            try await store.write(["messages": (0..<100).map { ["threadId": "t", "id": "live-\(batch)-\($0)", "kind": "assistant", "text": "Live reply \(batch)-\($0)"] }])
+            await conversation.refreshLatest(); try await Task.sleep(for: .milliseconds(60))
+            XCTAssertEqual(conversation.items.last?.id, "live-\(batch)-99")
+            XCTAssertLessThanOrEqual(conversation.items.count, 160)
+            XCTAssertTrue(conversation.followsLatest)
+            XCTAssertGreaterThanOrEqual(scroll.contentView.bounds.maxY, table.bounds.maxY - 60)
+        }
+        table.scrollRowToVisible(0)
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertFalse(conversation.followsLatest)
+        let ids = conversation.items.map(\.id), revision = conversation.revision
+        let offset = table.rect(ofRow: 0).minY - scroll.contentView.bounds.minY
+        try await store.write(["threads": [["id": "t", "projectId": "p", "title": "Live history", "provider": "codex", "status": "waiting", "goal": ["objective": "Finish the work", "status": "paused"]]], "messages": [["threadId": "t", "id": "newest", "kind": "assistant", "text": "A new reply while you read"]]])
+        await conversation.refreshLatest(); try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(conversation.items.map(\.id), ids)
+        XCTAssertEqual(conversation.revision, revision, "Metadata and offscreen arrivals must not reload the transcript")
+        XCTAssertEqual(table.rect(ofRow: 0).minY - scroll.contentView.bounds.minY, offset, accuracy: 1)
+        XCTAssertTrue(conversation.hasNewer)
+        XCTAssertEqual(conversation.thread?.status, "waiting")
+        XCTAssertEqual(conversation.thread?.goal?.status, "paused")
+        table.scrollRowToVisible(table.numberOfRows - 1)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertFalse(conversation.followsLatest, "The bottom of an older page must not jump across unloaded history")
+        await conversation.open("t"); try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(conversation.items.last?.id, "newest")
+        XCTAssertFalse(conversation.hasNewer); XCTAssertTrue(conversation.followsLatest)
+    }
     @MainActor func testNativeTablesReuseVisibleRowsAndKeepWindowRounded() async throws {
         _ = NSApplication.shared
         let store = try HistoryStore(path: ":memory:")
