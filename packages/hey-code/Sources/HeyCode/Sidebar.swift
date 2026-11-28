@@ -6,39 +6,47 @@ public struct ProjectSidebar: View {
     let open: (String) -> Void
     let newChat: () -> Void
     @State private var choosing = false
+    @State private var searching = false
     public init(navigation: NavigationModel, open: @escaping (String) -> Void, newChat: @escaping () -> Void) {
         self.navigation = navigation; self.open = open; self.newChat = newChat
     }
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 9) {
-                Text("h").font(.system(size: 18, weight: .semibold)).foregroundStyle(.background)
-                    .frame(width: 26, height: 26).background(.primary, in: RoundedRectangle(cornerRadius: 7))
-                Text("hey-code").font(.system(size: 17, weight: .semibold))
+            HStack {
+                Text("hey-code").font(.system(size: 14, weight: .semibold))
                 Spacer()
-            }.padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 18)
-            Button { choosing = true } label: {
-                HStack { Image(systemName: "folder").foregroundStyle(.secondary); Text(navigation.selectedProject?.title ?? "All projects").lineLimit(1); Spacer(); Image(systemName: "chevron.up.chevron.down").font(.system(size: 9)) }
-                    .contentShape(Rectangle()).padding(10)
-            }.buttonStyle(.plain).accessibilityIdentifier("project-selector-trigger")
-                .padding(.horizontal, 10).popover(isPresented: $choosing, arrowEdge: .trailing) {
-                    ProjectSelector(store: navigation.store, selected: navigation.selectedProject?.id) { project in
-                        choosing = false; Task { await navigation.refresh(project: project) }
-                    }.frame(width: 430, height: 430)
-                }
-            Button(action: newChat) {
-                Label(navigation.creatingThread ? "Creating…" : "New chat", systemImage: "square.and.pencil").frame(maxWidth: .infinity, alignment: .leading).padding(8)
-            }.buttonStyle(.bordered).controlSize(.large).padding(.horizontal, 16).padding(.vertical, 10)
-                .disabled(navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProject == nil && navigation.selectedThreadID == nil))
-            HStack { Image(systemName: "magnifyingglass").foregroundStyle(.secondary); TextField("Search conversations", text: $navigation.search).textFieldStyle(.plain) }
-                .font(.system(size: 12)).padding(8).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8)).padding(.horizontal, 16)
-            HStack { Text("PROJECTS").font(.system(size: 9, weight: .medium)).tracking(1.4).foregroundStyle(.secondary); Spacer() }.padding(.horizontal, 22).padding(.top, 22).padding(.bottom, 8)
+            }.padding(.horizontal, 18).frame(height: 36)
+            HStack(spacing: 4) {
+                Button { searching = true } label: {
+                    HStack(spacing: 8) {
+                        Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16)
+                        Text("Search"); Spacer(minLength: 0)
+                        Text("⌘K").font(.system(size: 11)).foregroundStyle(.tertiary)
+                    }.font(.system(size: 14, weight: .medium)).padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
+                }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Search commands, projects, and threads").help("Search commands, projects, and threads (⌘K)").keyboardShortcut("k", modifiers: .command)
+                Button { choosing = true } label: { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Projects").help(navigation.selectedProject?.title ?? "All projects")
+                    .accessibilityIdentifier("project-selector-trigger").popover(isPresented: $choosing, arrowEdge: .trailing) {
+                        ProjectSelector(store: navigation.store, selected: navigation.selectedProject?.id) { project in
+                            choosing = false; Task { await navigation.refresh(project: project) }
+                        }.frame(width: 430, height: 430)
+                    }
+                Button(action: newChat) { Image(nsImage: CodeIcon.newThread).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("New thread").help("New thread (⌘N)")
+                    .keyboardShortcut("n", modifiers: .command)
+                    .disabled(navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProject == nil && navigation.selectedThreadID == nil))
+            }.padding(.horizontal, 8).padding(.bottom, 8)
+            if let project = navigation.selectedProject {
+                HStack { Text(project.title).lineLimit(1); Spacer(); Button("All projects") { Task { await navigation.refresh() } }.buttonStyle(.plain) }
+                    .font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.bottom, 8)
+            }
             SidebarOutline(model: navigation, open: open).padding(.horizontal, 7)
             if let error = navigation.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
             if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8).disabled(navigation.isLoading) }
-            Divider().opacity(0.4)
-            HStack(spacing: 6) { Circle().fill(.secondary.opacity(0.5)).frame(width: 5, height: 5); Text("\(navigation.groups.count) projects loaded").font(.system(size: 10)).foregroundStyle(.secondary); Spacer() }.padding(16)
         }.frame(minWidth: 230, idealWidth: 264, maxWidth: 330).background(.ultraThinMaterial)
+            .sheet(isPresented: $searching) {
+                CommandPalette(store: navigation.store, open: open, chooseProject: { project in Task { await navigation.refresh(project: project) } }, newThread: newChat)
+            }
             .task(id: navigation.search) {
                 try? await Task.sleep(for: .milliseconds(160)); guard !Task.isCancelled else { return }; await navigation.searchThreads()
             }
@@ -70,21 +78,20 @@ public struct ProjectSelector: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack { Text("Switch project").font(.system(size: 14, weight: .semibold)); Spacer() }.padding(18)
-            HStack { Image(systemName: "magnifyingglass").foregroundStyle(.secondary); TextField("Find a project…", text: $query).textFieldStyle(.plain).focused($focused).onSubmit(chooseSelection)
+            HStack { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary); TextField("Find a project…", text: $query).textFieldStyle(.plain).focused($focused).onSubmit(chooseSelection)
                     .onKeyPress(.downArrow) { moveSelection(1); return .handled }
                     .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
             }
                 .padding(10).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9)).padding(.horizontal, 14)
             ScrollViewReader { scroll in
                 List(selection: $selection) {
-                    if query.isEmpty { Button { if resultsCurrent { choose(nil) } } label: { Label("All projects", systemImage: "square.grid.2x2").padding(.vertical, 6) }.buttonStyle(.plain).tag(Selection.all).id(Selection.all) }
+                    if query.isEmpty { Button { if resultsCurrent { choose(nil) } } label: { HStack(spacing: 8) { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16); Text("All projects").font(.system(size: 14)) }.padding(.vertical, 6) }.buttonStyle(.plain).tag(Selection.all).id(Selection.all) }
                     ForEach(visibleProjects) { project in
                         Button { if resultsCurrent { choose(project) } } label: {
-                            HStack(spacing: 12) {
-                                Text(String(project.title.prefix(1))).font(.system(size: 12, weight: .semibold)).foregroundStyle(.teal)
-                                    .frame(width: 28, height: 28).background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                                VStack(alignment: .leading, spacing: 3) { Text(project.title).font(.system(size: 13, weight: .medium)); Text([project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1) }
-                                Spacer(); if project.id == selected { Image(systemName: "checkmark").foregroundStyle(.teal) }
+                            HStack(spacing: 8) {
+                                Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 3) { Text(project.title).font(.system(size: 14)); Text([project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
+                                Spacer(); if project.id == selected { Image(nsImage: CodeIcon.check).resizable().frame(width: 16, height: 16).foregroundStyle(.teal) }
                             }.padding(.vertical, 5).contentShape(Rectangle())
                         }.buttonStyle(.plain).tag(Selection.project(project.id)).id(Selection.project(project.id))
                     }
@@ -94,7 +101,7 @@ public struct ProjectSelector: View {
             }
             if resultsCurrent && projects.isEmpty && !query.isEmpty { Text("No projects found").font(.caption).foregroundStyle(.secondary).padding(12) }
             if let error { Text(error).font(.caption).foregroundStyle(.red).padding(8) }
-            Divider(); Text("Search names, paths, and environments").font(.system(size: 10)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+            Divider(); Text("Search names, paths, and environments").font(.system(size: 12)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(12)
         }.task { focused = true }.task(id: query) {
             try? await Task.sleep(for: .milliseconds(100)); guard !Task.isCancelled else { return }; await load()
         }.accessibilityIdentifier("project-selector")
@@ -167,7 +174,7 @@ private struct SidebarOutline: NSViewRepresentable {
         let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true
         let outline = Outline(); outline.headerView = nil
         outline.style = .inset; outline.backgroundColor = .clear; outline.rowHeight = 34; outline.usesAutomaticRowHeights = false; outline.intercellSpacing = NSSize(width: 0, height: 2)
-        outline.indentationPerLevel = 14; outline.selectionHighlightStyle = .regular; outline.allowsEmptySelection = true
+        outline.indentationPerLevel = 22; outline.selectionHighlightStyle = .regular; outline.allowsEmptySelection = true
         let column = NSTableColumn(identifier: .init("conversation")); column.resizingMask = .autoresizingMask; outline.addTableColumn(column); outline.outlineTableColumn = column
         outline.delegate = context.coordinator; outline.dataSource = context.coordinator
         outline.setAccessibilityIdentifier("project-sidebar-tree"); scroll.documentView = outline; context.coordinator.outline = outline
@@ -284,7 +291,7 @@ private struct SidebarOutline: NSViewRepresentable {
                 button.font = .systemFont(ofSize: 12)
                 button.title = more.group?.loaded == true ? "More conversations…" : "Load conversations…"
                 button.setAccessibilityElement(true); button.setAccessibilityRole(.button); button.setAccessibilityLabel(button.title)
-                button.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil); button.imagePosition = .imageLeft
+                button.image = CodeIcon.more; button.imagePosition = .imageLeft
                 button.target = self; button.action = #selector(loadPageFromButton(_:))
                 return button
             }
@@ -292,10 +299,10 @@ private struct SidebarOutline: NSViewRepresentable {
             let cell = (outlineView.makeView(withIdentifier: identifier, owner: self) as? SidebarCell) ?? SidebarCell()
             cell.identifier = identifier
             if let group = item as? ProjectGroup {
-                cell.configure(title: group.project.title, symbol: "folder", status: nil, bold: true)
+                cell.configure(title: group.project.title, status: nil, bold: true)
                 cell.toolTip = [group.project.title, group.project.environment, group.project.path].joined(separator: "\n")
             } else if let node = item as? ThreadNode {
-                cell.configure(title: node.thread.title, symbol: node.thread.provider == "claude" ? "sparkle" : "command", status: node.thread.status, bold: false)
+                cell.configure(title: node.thread.title, status: node.thread.status, bold: false)
                 cell.toolTip = "\(node.thread.title)\n\(node.thread.provider) · \(node.thread.status)"
             }
             return cell
@@ -316,17 +323,18 @@ private final class SidebarCell: NSTableCellView {
     }
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
-    func configure(title: String, symbol: String, status: String?, bold: Bool) {
-        self.bold = bold; label.stringValue = title; label.font = .systemFont(ofSize: 12, weight: bold ? .medium : .regular)
+    func configure(title: String, status: String?, bold: Bool) {
+        self.bold = bold; label.stringValue = title; label.font = .systemFont(ofSize: 14, weight: bold ? .medium : .regular)
         label.textColor = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : (bold ? .labelColor : .secondaryLabelColor)
-        glyph.image = NSImage(systemSymbolName: symbol, accessibilityDescription: status); glyph.contentTintColor = .tertiaryLabelColor
+        glyph.image = bold ? CodeIcon.folder : nil; glyph.isHidden = !bold; glyph.contentTintColor = .secondaryLabelColor
         dot.isHidden = status == nil || status == "completed" || status == "idle"
         dot.layer?.backgroundColor = (status == "waiting" ? NSColor.systemOrange : status == "failed" ? .systemRed : .systemGreen).cgColor
         setAccessibilityLabel(status.map { "\(title), \($0)" } ?? title)
     }
     override func layout() {
-        super.layout(); glyph.frame = NSRect(x: 3, y: 10, width: 13, height: 13)
-        label.frame = NSRect(x: 24, y: 7, width: max(0, bounds.width - 42), height: 20)
+        super.layout(); glyph.frame = NSRect(x: 0, y: (bounds.height - 16) / 2, width: 16, height: 16)
+        let textX: CGFloat = bold ? 24 : 2
+        label.frame = NSRect(x: textX, y: (bounds.height - 20) / 2, width: max(0, bounds.width - textX - 18), height: 20)
         dot.frame = NSRect(x: bounds.width - 10, y: 14, width: 5, height: 5)
     }
 }

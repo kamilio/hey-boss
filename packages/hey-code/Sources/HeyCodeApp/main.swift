@@ -75,6 +75,17 @@ import HeyCode
             try await Task.sleep(for: .milliseconds(700))
             try await capture(window, path: directory + "/\(name).png")
         }
+        window.makeKeyAndOrderFront(nil)
+        guard let commandK = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40), window.performKeyEquivalent(with: commandK) else { throw CodeError(message: "Command palette shortcut is unavailable") }
+        try await Task.sleep(for: .milliseconds(500))
+        guard let palette = window.attachedSheet, let search = palette.firstResponder as? NSTextView else { throw CodeError(message: "Command palette search is unavailable") }
+        try await capture(palette, path: directory + "/native-command-palette.png")
+        search.insertText("native", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(400))
+        try await capture(palette, path: directory + "/native-command-search.png")
+        guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: palette.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { throw CodeError(message: "Could not close command palette") }
+        palette.sendEvent(escape)
+        try await Task.sleep(for: .milliseconds(400))
         if value("--fixture") != nil, let content = window.contentView {
             func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
             func toolDisclosure() -> NSButton? { descendants(content).compactMap { $0 as? NSButton }.first { $0.accessibilityIdentifier() == "disclosure-t" } }

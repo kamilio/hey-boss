@@ -2,7 +2,11 @@
 
 Native macOS conversation components. SwiftUI composes the window; AppKit owns the project outline, selectable transcript text, and reusable rows. Rust owns the SQLite catalog, full-text search, and history paging. There is no web implementation or webview.
 
-The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `ProjectSelector`, `ConversationView`, and `SubagentList`. The `hey-code` executable opens an indexed database; `--fixture` explicitly supplies a synthetic host for local checks.
+The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `ProjectSelector`, `CommandPalette`, `ConversationView`, and `SubagentList`. The `hey-code` executable opens an indexed database; `--fixture` explicitly supplies a synthetic host for local checks.
+
+Typography follows T3's macOS system-font stack: 14-point primary text, 12-point secondary labels, and 11-point hints. Lucide outlines are bundled as cached native PDF templates, with 16-point sidebar controls and aligned project/conversation labels. The upstream icon license is in `LUCIDE-LICENSE`.
+
+Cmd+K opens the command palette from the composer or sidebar. It offers New thread, All projects, matching projects, and conversations across the complete saved history, including message bodies and subagents. Up/Down selects, Return opens, and Escape closes without changing the composer draft. Cmd+N creates a thread in the active project. Searches debounce for 100 ms, reject stale results, and page projects and threads separately.
 
 Project and subagent pickers support Up/Down and Return while searching. Selection follows the keyboard into view; pending searches cannot open results from the previous query.
 
@@ -65,6 +69,7 @@ Logs must be append-only. Detected truncation, replacement, or changes at the sa
 - Refreshes send the retained message revisions to Rust. SQLite returns page order and only changed excerpts; Swift reuses the other messages. Both host writes and imported edits advance revisions. Existing databases migrate transactionally without replacing history.
 - Store initialization is asynchronous, keeping Rust schema upgrades and SQLite lock waits off the UI executor. Rust queries and decoding run through the serial store actor. Markdown conversion is cached only for the bounded transcript window.
 - Search uses SQLite FTS5 across the full catalog, including projects not loaded in the sidebar. Conversation search intersects the title with an exact project token in the index, avoiding global title-match lists for each project. Existing search indexes migrate transactionally. Database files are created with owner-only permissions.
+- Cmd+K indexes full message text in Rust without copying bodies into Swift. Existing databases build that FTS index on opening; text edits update it transactionally, while status-only updates leave it alone. Results use activity cursors and deduplicate conversations matching multiple sources. Broad queries still process all matching postings: common-word searches on the stress fixture measured 100–210 ms at the median, around 1.2 seconds for the first query, and tails above 2 seconds under load. The UI executor remains free, but other operations on that store wait for the query; reducing this latency remains necessary.
 
 The native components have host-controlled replies/goals/subagents and preserve drafts across conversation switches. Draft persistence across app restarts is not connected yet.
 
@@ -79,7 +84,7 @@ cargo run --locked --release -p hey-code-core --example benchmark -- "$PWD/out/h
 cargo run --locked --release -p hey-code-core --example import_benchmark -- "$PWD/out/hey-code-import-stress"
 ```
 
-The benchmark requires a new path. It writes a disk-backed fixture with 1,000 projects, 50,000 conversations (10,000 in one project), 10,000 subagents, 100,000 messages in one conversation, and 80 one-MiB tool outputs in another; reports 100 warm-query samples including JSON encoding. It covers common, rare, and missing title matches and measures core query latency, not end-to-end UI frame time. A Rust regression test separately evicts SQLite's cache and bounds file-page reads for large Unicode messages in both paging directions. Remove the fixture after inspecting results.
+The benchmark requires a new path. It writes a disk-backed fixture with 1,000 projects, 50,000 conversations (10,000 in one project), 10,000 subagents, 100,000 messages in one conversation, and 80 one-MiB tool outputs in another; reports the first query and percentiles over 100 samples including JSON encoding. It covers common, rare, and missing title matches plus command-palette title, project, and message matches. These are core query measurements, not end-to-end UI frame time; the freshly imported fixture is not a cold OS-cache test. A Rust regression test separately evicts SQLite's cache and bounds file-page reads for large Unicode messages in both paging directions. Remove the fixture after inspecting results.
 
 The import benchmark requires a new directory. It measures importing a 100,000-message JSONL file, repeated unchanged checks, and a one-record append. Remove that fixture directory after inspecting results.
 

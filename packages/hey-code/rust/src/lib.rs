@@ -58,6 +58,8 @@ impl Store {
           CREATE INDEX IF NOT EXISTS thread_root_order ON threads(project_id,updated_at DESC,id) WHERE parent_id IS NULL;
           DROP INDEX IF EXISTS thread_order;
           CREATE INDEX IF NOT EXISTS thread_parent ON threads(parent_id);
+          CREATE INDEX IF NOT EXISTS thread_activity_order ON threads(updated_at DESC,id);
+          CREATE INDEX IF NOT EXISTS thread_project ON threads(project_id,id);
           CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,thread_id TEXT NOT NULL REFERENCES threads(id),item_id TEXT NOT NULL,kind TEXT NOT NULL,text TEXT NOT NULL,text_chars INTEGER NOT NULL,status TEXT NOT NULL DEFAULT '',revision INTEGER NOT NULL DEFAULT 0,UNIQUE(thread_id,item_id));
           CREATE VIRTUAL TABLE IF NOT EXISTS project_search USING fts5(id UNINDEXED,title,path,environment);
           CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(id UNINDEXED,title,project_key);
@@ -85,6 +87,18 @@ impl Store {
         }
         // Serve transcript pages from bounded excerpts without reading large message bodies.
         tx.execute_batch("CREATE INDEX IF NOT EXISTS message_excerpt_page ON messages(thread_id,seq,item_id,kind,status,text_chars,revision,substr(text,1,8192)); DROP INDEX IF EXISTS message_page;")?;
+        let has_message_search: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='message_search')",
+            [],
+            |r| r.get(0),
+        )?;
+        tx.execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS message_search USING fts5(text,content='messages',content_rowid='seq');
+            CREATE TRIGGER IF NOT EXISTS message_search_insert AFTER INSERT ON messages BEGIN INSERT INTO message_search(rowid,text) VALUES(new.seq,new.text); END;
+            CREATE TRIGGER IF NOT EXISTS message_search_update AFTER UPDATE OF text ON messages WHEN old.text IS NOT new.text BEGIN INSERT INTO message_search(message_search,rowid,text) VALUES('delete',old.seq,old.text); INSERT INTO message_search(rowid,text) VALUES(new.seq,new.text); END;
+            CREATE TRIGGER IF NOT EXISTS message_search_delete AFTER DELETE ON messages BEGIN INSERT INTO message_search(message_search,rowid,text) VALUES('delete',old.seq,old.text); END;")?;
+        if !has_message_search {
+            tx.execute_batch("INSERT INTO message_search(message_search) VALUES('rebuild')")?;
+        }
         tx.commit()?;
         Ok(Self { db })
     }
@@ -98,6 +112,7 @@ impl Store {
                 Ok(json!({"project":project}))
             }
             "threads" => self.threads(request),
+            "searchThreads" => self.search_threads(request),
             "subagents" => self.subagents(request),
             "messages" => self.messages(request),
             "thread" => self.thread(string(request, "id")?),
@@ -152,6 +167,23 @@ impl Store {
         };
         let mut stmt = self.db.prepare_cached(sql)?;
         let items=stmt.query_map(params![string(v,"projectId")?,query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let more = items.len() > max;
+        Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
+    }
+    fn search_threads(&self, v: &Value) -> Result<Value> {
+        let query = search(&v["query"]);
+        let max = limit(v);
+        let sql = if query.is_empty() {
+            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment FROM threads t JOIN projects p ON p.id=t.project_id WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
+        } else {
+            "WITH matched(id) AS (
+                SELECT id FROM thread_search WHERE thread_search MATCH ('title: ('||?1||')')
+                UNION SELECT t.id FROM project_search CROSS JOIN threads t ON t.project_id=project_search.id WHERE project_search MATCH ?1
+                UNION SELECT m.thread_id FROM message_search CROSS JOIN messages m ON m.seq=message_search.rowid WHERE message_search MATCH ?1
+            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment FROM matched CROSS JOIN threads t ON t.id=matched.id JOIN projects p ON p.id=t.project_id WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
+        };
+        let mut stmt = self.db.prepare_cached(sql)?;
+        let items = stmt.query_map(params![query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"projectTitle":r.get::<_,String>(6)?,"path":r.get::<_,String>(7)?,"environment":r.get::<_,String>(8)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let more = items.len() > max;
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
     }
@@ -288,6 +320,68 @@ mod tests {
         s
     }
     #[test]
+    fn command_search_finds_titles_projects_messages_and_subagents_without_duplicates() {
+        let mut s = store();
+        s.call(&json!({"op":"write","projects":[{"id":"other","title":"Other project","path":"/work/special","environment":"Studio"}],"threads":[
+            {"id":"title","projectId":"p","title":"Needle title","provider":"codex","updatedAt":4},
+            {"id":"body","projectId":"p","title":"Unrelated title","provider":"claude","updatedAt":3},
+            {"id":"child","projectId":"other","title":"Nested worker","provider":"claude","parentId":"t","updatedAt":2}
+        ],"messages":[
+            {"threadId":"title","id":"m","kind":"assistant","text":"needle in both title and body"},
+            {"threadId":"body","id":"m1","kind":"tool","text":"needle from a tool"},
+            {"threadId":"body","id":"m2","kind":"assistant","text":"another needle"},
+            {"threadId":"child","id":"m","kind":"assistant","text":"needle from a subagent"}
+        ]})).unwrap();
+        let first = s
+            .call(&json!({"op":"searchThreads","query":"needle","limit":2}))
+            .unwrap();
+        assert_eq!(
+            first["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["title", "body"]
+        );
+        assert_eq!(first["hasMore"], true);
+        let second = s.call(&json!({"op":"searchThreads","query":"needle","limit":2,"afterTime":3,"afterId":"body"})).unwrap();
+        assert_eq!(second["items"][0]["id"], "child");
+        assert_eq!(second["items"][0]["projectTitle"], "Other project");
+        assert_eq!(second["items"][0]["environment"], "Studio");
+        assert_eq!(second["hasMore"], false);
+        for query in ["special", "Studio", "Other project"] {
+            let result = s
+                .call(&json!({"op":"searchThreads","query":query}))
+                .unwrap();
+            assert_eq!(result["items"].as_array().unwrap().len(), 1);
+            assert_eq!(result["items"][0]["id"], "child");
+        }
+        s.call(&json!({"op":"write","messages":[{"threadId":"child","id":"m","kind":"assistant","text":"Replacement content"}]})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"needle"}))
+                .unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"Replacement"}))
+                .unwrap()["items"][0]["id"],
+            "child"
+        );
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"no such content"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","limit":1})).unwrap()["items"][0]["id"],
+            "title"
+        );
+    }
+    #[test]
     fn pages_are_bounded_and_upserts_preserve_sequence() {
         let mut s = store();
         for batch in 0..12 {
@@ -387,6 +481,7 @@ mod tests {
             .db
             .execute_batch("DROP INDEX message_excerpt_page; CREATE INDEX message_page ON messages(thread_id,seq);
                 ALTER TABLE messages DROP COLUMN revision;
+                DROP TABLE message_search; DROP TRIGGER message_search_insert; DROP TRIGGER message_search_update; DROP TRIGGER message_search_delete;
                 DROP INDEX thread_root_order; CREATE INDEX thread_order ON threads(project_id,updated_at DESC,id);
                 DROP TRIGGER thread_insert; DROP TRIGGER thread_update; DROP TABLE thread_search;
                 CREATE VIRTUAL TABLE thread_search USING fts5(id UNINDEXED,title);
@@ -400,6 +495,12 @@ mod tests {
             .call(&json!({"op":"messages","threadId":"t"}))
             .unwrap();
         assert_eq!(old_page, new_page);
+        assert_eq!(
+            upgraded
+                .call(&json!({"op":"searchThreads","query":"history"}))
+                .unwrap()["items"][0]["id"],
+            "t"
+        );
         let found = upgraded
             .call(&json!({"op":"threads","projectId":"p","query":"Saved"}))
             .unwrap();

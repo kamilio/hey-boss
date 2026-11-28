@@ -4,6 +4,76 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testCommandKSearchAndNewThreadShortcutsPreserveComposerDraft() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Native project"]], "threads": [
+            ["id": "t", "projectId": "p", "title": "Older transcript", "provider": "codex", "updatedAt": 10],
+            ["id": "child", "projectId": "p", "title": "Worker result", "provider": "claude", "parentId": "t", "updatedAt": 20],
+        ], "messages": (0..<300).map { ["threadId": "t", "id": "m\($0)", "kind": "assistant", "text": $0 == 0 ? "hiddenneedle" : "Saved message \($0)"] }])
+        try await store.write(["messages": [["threadId": "child", "id": "result", "kind": "assistant", "text": "hiddenneedle"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await conversation.open("t"); navigation.selectedThreadID = "t"
+        conversation.actions.send = { _, _, _ in }
+        var created: [String] = []
+        conversation.actions.newThread = { project in
+            created.append(project)
+            try await store.write(["threads": [["id": "new", "projectId": project, "title": "New thread", "provider": "codex", "updatedAt": 30]]])
+            return "new"
+        }
+        conversation.draft = "Keep my unfinished reply"
+        XCTAssertFalse(conversation.items.contains { $0.text.contains("hiddenneedle") })
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func key(_ target: NSWindow, _ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: target.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            if !modifiers.isEmpty { XCTAssertTrue(target.performKeyEquivalent(with: event)) }
+            else { target.sendEvent(event) }
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        let composer = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.makeFirstResponder(composer))
+        try key(window, "k", code: 40, modifiers: .command)
+        try await Task.sleep(for: .milliseconds(250))
+        let palette = try XCTUnwrap(window.attachedSheet)
+        let field = try XCTUnwrap(palette.firstResponder as? NSTextView)
+        field.insertText("hiddenneedle", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try key(palette, "\r", code: 36)
+        XCTAssertTrue(created.isEmpty, "Return during a pending query must not run the previous selected action")
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNotNil(window.attachedSheet)
+        XCTAssertTrue(created.isEmpty)
+        let matches: Page<SearchThread> = try await store.call(["op": "searchThreads", "query": "hiddenneedle"])
+        XCTAssertEqual(matches.items.map(\.id), ["child", "t"])
+        try key(palette, "\u{f701}", code: 125)
+        try await Task.sleep(for: .milliseconds(20))
+        try key(palette, "\u{f700}", code: 126)
+        try await Task.sleep(for: .milliseconds(20))
+        try key(palette, "\r", code: 36)
+        for _ in 0..<40 {
+            if conversation.thread?.id == "child" && window.attachedSheet == nil { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(conversation.thread?.id, "child")
+        XCTAssertNil(window.attachedSheet)
+        await conversation.open("t")
+        XCTAssertEqual(conversation.draft, "Keep my unfinished reply")
+        try key(window, "k", code: 40, modifiers: .command)
+        try await Task.sleep(for: .milliseconds(200))
+        let reopened = try XCTUnwrap(window.attachedSheet)
+        try key(reopened, "\u{1b}", code: 53)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertNil(window.attachedSheet)
+        XCTAssertEqual(conversation.draft, "Keep my unfinished reply")
+        XCTAssertTrue(window.makeFirstResponder(composer))
+        try key(window, "n", code: 45, modifiers: .command)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(created, ["p"])
+        XCTAssertEqual(conversation.thread?.id, "new")
+        await conversation.open("t")
+        XCTAssertEqual(conversation.draft, "Keep my unfinished reply")
+    }
     @MainActor func testSidebarPagesWithKeyboardAndAccessibleButton() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

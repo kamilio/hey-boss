@@ -1,0 +1,22 @@
+import AppKit
+
+// The Lucide outlines used by T3, bundled as native vector images.
+enum CodeIcon {
+    static let search = load("search")
+    static let folder = load("folder")
+    static let newThread = load("square-pen")
+    static let conversation = load("message-square")
+    static let check = load("check")
+    static let branch = load("git-branch")
+    static let send = load("arrow-up")
+    static let parent = load("corner-up-left")
+    static let refresh = load("rotate-cw")
+    static let more = load("ellipsis")
+    static let goal = load("target")
+    private static func load(_ name: String) -> NSImage {
+        let image = NSImage(contentsOf: Bundle.module.url(forResource: name, withExtension: "pdf")!)!
+        image.size = NSSize(width: 24, height: 24)
+        image.isTemplate = true
+        return image
+    }
+}

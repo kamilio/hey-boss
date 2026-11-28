@@ -12,10 +12,10 @@ public struct SubagentList: View {
         VStack(spacing: 0) {
             HStack {
                 Text("Subagents").font(.system(size: 14, weight: .semibold)); Spacer()
-                Button { Task { await model.load() } } label: { Image(systemName: "arrow.clockwise") }
+                Button { Task { await model.load() } } label: { Image(nsImage: CodeIcon.refresh).resizable().frame(width: 16, height: 16) }
                     .buttonStyle(.plain).help("Refresh subagents").accessibilityLabel("Refresh subagents").disabled(model.loading)
             }.padding(18)
-            HStack { Image(systemName: "magnifyingglass").foregroundStyle(.secondary); TextField("Find a subagent…", text: $model.search).textFieldStyle(.plain).focused($searchFocused).onSubmit(chooseSelection)
+            HStack { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary); TextField("Find a subagent…", text: $model.search).textFieldStyle(.plain).focused($searchFocused).onSubmit(chooseSelection)
                     .onKeyPress(.downArrow) { moveSelection(1); return .handled }
                     .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
             }
@@ -25,10 +25,10 @@ public struct SubagentList: View {
                     ForEach(model.items) { child in
                         Button { if model.resultsCurrent { open(child.id) } } label: {
                             HStack(spacing: 10) {
-                                Image(systemName: "arrow.triangle.branch").foregroundStyle(.teal)
+                                Image(nsImage: CodeIcon.branch).resizable().frame(width: 16, height: 16).foregroundStyle(.teal)
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(child.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                                    Text("\(child.provider == "codex" ? "Codex" : "Claude") · \(child.status)").font(.system(size: 11)).foregroundStyle(.secondary)
+                                    Text(child.title).font(.system(size: 14, weight: .medium)).lineLimit(1)
+                                    Text("\(child.provider == "codex" ? "Codex" : "Claude") · \(child.status)").font(.system(size: 12)).foregroundStyle(.secondary)
                                 }
                                 Spacer()
                             }
@@ -43,7 +43,7 @@ public struct SubagentList: View {
             if let error = model.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
             Divider()
             HStack {
-                Text("\(model.items.count) loaded").font(.system(size: 10)).foregroundStyle(.secondary)
+                Text("\(model.items.count) loaded").font(.system(size: 12)).foregroundStyle(.secondary)
                 if model.loading { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Open", action: chooseSelection).keyboardShortcut(.defaultAction).disabled(model.items.isEmpty || !model.resultsCurrent)

@@ -3,6 +3,33 @@ import SQLite3
 @testable import HeyCode
 
 final class HistoryTests: XCTestCase {
+    @MainActor func testCommandPalettePagesProjectsAndThreadsWithoutLosingQueryScope() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<20).map { ["id": "p\($0)", "title": String(format: "Workspace %02d", $0)] },
+                               "threads": (0..<190).map { ["id": "t\($0)", "projectId": "p\($0 % 20)", "title": "Session \($0)", "provider": "codex", "updatedAt": $0 / 2] as [String: Any] }])
+        let model = CommandPaletteModel(store: store)
+        await model.load()
+        XCTAssertEqual(model.threads.count, 80); XCTAssertTrue(model.projects.isEmpty)
+        model.query = "Workspace"
+        XCTAssertFalse(model.resultsCurrent)
+        await model.load(more: .threads)
+        XCTAssertFalse(model.resultsCurrent, "Paging must not adopt stale results for a new query")
+        await model.load()
+        XCTAssertTrue(model.resultsCurrent); XCTAssertEqual(model.projects.count, 8); XCTAssertEqual(model.threads.count, 80)
+        await model.load(more: .projects)
+        XCTAssertEqual(model.projects.count, 16); XCTAssertEqual(model.threads.count, 80)
+        await model.load(more: .projects)
+        XCTAssertEqual(model.projects.count, 20); XCTAssertFalse(model.moreProjects)
+        await model.load(more: .threads); await model.load(more: .threads)
+        XCTAssertEqual(model.threads.count, 190); XCTAssertFalse(model.moreThreads)
+        XCTAssertEqual(Set(model.threads.map(\.id)).count, 190)
+        model.query = "Workspace 19"; await model.load()
+        XCTAssertEqual(model.projects.map(\.id), ["p19"])
+        XCTAssertTrue(model.threads.allSatisfy { $0.projectId == "p19" })
+        XCTAssertEqual(model.threads.count, 9)
+        model.query = "no-such-result"; await model.load()
+        XCTAssertTrue(model.resultsCurrent); XCTAssertTrue(model.projects.isEmpty); XCTAssertTrue(model.threads.isEmpty)
+    }
     @MainActor func testOpeningAContendedStoreDoesNotBlockTheUI() async throws {
         let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/open-store-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

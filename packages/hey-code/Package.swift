@@ -8,7 +8,7 @@ let package = Package(
     products: [.library(name: "HeyCode", targets: ["HeyCode"]), .executable(name: "hey-code", targets: ["HeyCodeApp"])],
     targets: [
         .systemLibrary(name: "HeyCodeCore"),
-        .target(name: "HeyCode", dependencies: ["HeyCodeCore"], linkerSettings: [.unsafeFlags(["-L", root + "/.build/rust/release"])]),
+        .target(name: "HeyCode", dependencies: ["HeyCodeCore"], resources: [.process("Resources")], linkerSettings: [.unsafeFlags(["-L", root + "/.build/rust/release"])]),
         .executableTarget(name: "HeyCodeApp", dependencies: ["HeyCode"]),
         .testTarget(name: "HeyCodeTests", dependencies: ["HeyCode"]),
     ], swiftLanguageModes: [.v5]

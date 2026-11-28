@@ -26,6 +26,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let import_ms = start.elapsed().as_secs_f64() * 1000.;
     let requests = [
+        ("command_palette_recent", json!({"op":"searchThreads"})),
+        (
+            "command_palette_titles",
+            json!({"op":"searchThreads","query":"Conversation"}),
+        ),
+        (
+            "command_palette_messages",
+            json!({"op":"searchThreads","query":"persisted"}),
+        ),
+        (
+            "command_palette_project",
+            json!({"op":"searchThreads","query":"Project 0999"}),
+        ),
         ("parent_metadata", json!({"op":"thread","id":"t0"})),
         ("subagent_page", json!({"op":"subagents","parentId":"t0"})),
         (
@@ -89,9 +102,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_or(0, Vec::len);
             bytes = encoded.len();
         }
+        let first = times[0];
         times.sort_by(f64::total_cmp);
-        results[name] =
-            json!({"p50Ms":times[50],"p95Ms":times[95],"rows":rows,"responseBytes":bytes});
+        results[name] = json!({"firstMs":first,"p50Ms":times[50],"p95Ms":times[95],"rows":rows,"responseBytes":bytes});
     }
     println!("{}", serde_json::to_string_pretty(&results)?);
     Ok(())
