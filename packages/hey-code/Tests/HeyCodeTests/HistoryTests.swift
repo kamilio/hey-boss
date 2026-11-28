@@ -21,6 +21,27 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(page.items.count, 80); XCTAssertEqual(page.items.last?.id, "m2999"); XCTAssertTrue(page.hasOlder)
         do { let _: StoreStats = try await store.call(["op": "missing"]); XCTFail("invalid operation accepted") } catch { XCTAssertTrue(error.localizedDescription.contains("Unknown operation")) }
     }
+    func testIncrementalProviderImportThroughBridge() async throws {
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/import-bridge-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("session.jsonl")
+        let records: [[String: Any]] = [
+            ["type": "session_meta", "payload": ["id": "saved", "cwd": "/work/native"]],
+            ["type": "response_item", "payload": ["type": "message", "role": "user", "content": [["type": "input_text", "text": "Saved conversation"]]]],
+        ]
+        var data = Data()
+        for record in records { data.append(try JSONSerialization.data(withJSONObject: record)); data.append(10) }
+        try data.write(to: source)
+        let store = try HistoryStore(path: directory.appendingPathComponent("history.db").path)
+        let request: [String: Any] = ["op": "import", "provider": "codex", "path": source.path]
+        let first: ImportProgress = try await store.call(request)
+        XCTAssertEqual(first.threadId, "codex:saved"); XCTAssertEqual(first.messages, 1); XCTAssertFalse(first.hasMore)
+        let unchanged: ImportProgress = try await store.call(request)
+        XCTAssertEqual(unchanged.bytesRead, 0)
+        let page: TranscriptPage = try await store.call(["op": "messages", "threadId": "codex:saved"])
+        XCTAssertEqual(page.items.first?.text, "Saved conversation")
+    }
     @MainActor func testLongHistoryRetainsOnlyBoundedWindow() async throws {
         let store = try await seeded(), model = ConversationModel(store: store)
         await model.open("a")

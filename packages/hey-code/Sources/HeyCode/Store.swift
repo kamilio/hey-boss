@@ -33,6 +33,14 @@ public struct Page<T: Decodable>: Decodable { public let items: [T]; public let 
 public struct TranscriptPage: Decodable { public let items: [TranscriptItem]; public let hasOlder: Bool; public let hasNewer: Bool }
 public struct ThreadDetail: Decodable { public let thread: ThreadSummary?; public let subagents: [ThreadSummary] }
 public struct StoreStats: Decodable { public let projects: Int; public let threads: Int; public let messages: Int }
+public struct ImportProgress: Decodable, Sendable {
+    public let threadId: String?
+    public let records: Int
+    public let messages: Int
+    public let bytesRead: Int64
+    public let offset: Int64
+    public let hasMore: Bool
+}
 public struct FullItem: Decodable { public struct Item: Decodable { public let text: String; public let truncated: Bool }; public let item: Item? }
 private struct Envelope<T: Decodable>: Decodable { let ok: Bool; let result: T?; let error: String? }
 public struct CodeError: LocalizedError {

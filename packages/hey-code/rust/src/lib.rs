@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+mod import;
 
 pub struct Store {
     db: Connection,
@@ -48,6 +49,7 @@ impl Store {
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+          CREATE TABLE IF NOT EXISTS imports(path TEXT PRIMARY KEY,provider TEXT NOT NULL,device INTEGER NOT NULL,inode INTEGER NOT NULL,offset INTEGER NOT NULL,length INTEGER NOT NULL,modified INTEGER NOT NULL,nanos INTEGER NOT NULL,anchor BLOB NOT NULL,thread_id TEXT UNIQUE,title_set INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,title TEXT NOT NULL,path TEXT NOT NULL DEFAULT '',environment TEXT NOT NULL DEFAULT '');
           CREATE INDEX IF NOT EXISTS project_order ON projects(title COLLATE NOCASE,id);
           CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),title TEXT NOT NULL,provider TEXT NOT NULL,status TEXT NOT NULL,updated_at INTEGER NOT NULL,goal TEXT,parent_id TEXT);
@@ -66,6 +68,7 @@ impl Store {
     pub fn call(&mut self, request: &Value) -> Result<Value> {
         match string(request, "op")? {
             "write" => self.write(request),
+            "import" => self.import(request),
             "projects" => self.projects(request),
             "threads" => self.threads(request),
             "messages" => self.messages(request),

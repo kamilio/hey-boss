@@ -17,7 +17,23 @@ Create a `HistoryStore`, `NavigationModel`, and `ConversationModel`, then pass t
 
 `HistoryStore.write` accepts native JSON-shaped `projects`, `threads`, and `messages` arrays. Projects have `id/title/path/environment`; threads have `id/projectId/title/provider/status/updatedAt`, optional `goal`, and optional `parentId` for subagents. Messages have `threadId/id/kind/text/status`; kinds are `user`, `assistant`, `tool`, or `reasoning`. Writes are transactional and message IDs are idempotent per thread. Stream by updating the same message ID, then call `conversation.refreshLatest()`. Refresh navigation only when its metadata changes.
 
-Rust’s C ABI is four functions (`hc_open`, `hc_call`, `hc_free`, `hc_close`), serialized by the Swift actor. It owns every allocation it returns. Errors cross the boundary as JSON, never as panics. The host still owns provider execution, importing native session files, approvals, and automatic goal continuation.
+Rust’s C ABI is four functions (`hc_open`, `hc_call`, `hc_free`, `hc_close`), serialized by the Swift actor. It owns every allocation it returns. Errors cross the boundary as JSON, never as panics. The host still owns provider execution, approvals, and automatic goal continuation.
+
+## Saved Codex and Claude conversations
+
+The build also produces a Rust importer. Pass specific files or provider session directories; source files stay read-only. Repeat the command to index newly appended records.
+
+```sh
+packages/hey-code/.build/rust/release/hey-code-import /absolute/path/history.db codex "$HOME/.codex/sessions"
+packages/hey-code/.build/rust/release/hey-code-import /absolute/path/history.db claude "$HOME/.claude/projects"
+packages/hey-code/.build/debug/hey-code --database /absolute/path/history.db
+```
+
+The importer groups sessions by working directory and keeps subagent transcripts separate. It reads public messages, tools, and reasoning; encrypted reasoning and binary attachments are not copied. Saved logs do not prove live execution, so imported sessions start idle. Existing host-owned status and goals survive imports.
+
+Hosts can import one bounded batch through `HistoryStore.call(["op": "import", "provider": "codex", "path": sourcePath], as: ImportProgress.self)`. Continue while `hasMore`, yielding between calls, then refresh the affected conversation/navigation. Each batch processes at most 128 records and stops after 8 MiB; a single record may reach 16 MiB. Cursor and messages commit together. Incomplete trailing records wait for a later append, unchanged files require no transcript reads, and native message IDs prevent replay duplicates. Malformed/oversized records roll back their batch with an explicit error.
+
+Logs must be append-only. Detected truncation, replacement, or changes at the saved cursor are rejected without deleting indexed history; import replacement logs into a new database. The cursor check is bounded, not a full-file integrity scan. Importing alone does not connect sending, execution, or background file watching.
 
 ## Performance boundaries
 
@@ -28,7 +44,7 @@ Rust’s C ABI is four functions (`hc_open`, `hc_call`, `hc_free`, `hc_close`), 
 - Rust queries and decoding run through a serial actor off the main UI actor. Markdown conversion is cached only for the bounded transcript window.
 - Search uses SQLite FTS5; database files are created with owner-only permissions.
 
-The first native version has host-controlled replies/goals/subagents and preserves drafts across conversation switches. Draft persistence across app restarts and raw provider-file ingestion are not connected yet.
+The native components have host-controlled replies/goals/subagents and preserve drafts across conversation switches. Draft persistence across app restarts is not connected yet.
 
 ## Checks
 
@@ -37,8 +53,11 @@ cargo test --locked -p hey-code-core
 packages/hey-code/build.sh
 swift test --package-path packages/hey-code
 cargo run --locked --release -p hey-code-core --example benchmark -- "$PWD/out/hey-code-stress.db"
+cargo run --locked --release -p hey-code-core --example import_benchmark -- "$PWD/out/hey-code-import-stress"
 ```
 
 The benchmark requires a new path. It writes a disk-backed fixture with 1,000 projects, 50,000 conversations, and 100,000 messages in one conversation; reports 100 warm-query samples including JSON encoding. It measures core query latency, not end-to-end UI frame time. Remove the fixture after inspecting results.
+
+The import benchmark requires a new directory. It measures importing a 100,000-message JSONL file, repeated unchanged checks, and a one-record append. Remove that fixture directory after inspecting results.
 
 Layout reference: [T3 Code](https://github.com/pingdotgg/t3code). Its MIT notice is retained in [T3-LICENSE](T3-LICENSE).
