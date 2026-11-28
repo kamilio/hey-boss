@@ -1,0 +1,183 @@
+import AppKit
+import Observation
+
+@MainActor public final class ProjectGroup: NSObject {
+    public let project: Project
+    public var threads: [ThreadNode] = []
+    public var loaded = false
+    public var hasMore = false
+    public var loading = false
+    var request = 0
+    var query: String?
+    lazy var more = MoreNode(self)
+    public init(_ project: Project) { self.project = project }
+}
+@MainActor public final class ThreadNode: NSObject {
+    public let thread: ThreadSummary
+    public init(_ thread: ThreadSummary) { self.thread = thread }
+}
+@MainActor final class MoreNode: NSObject { weak var group: ProjectGroup?; init(_ group: ProjectGroup) { self.group = group } }
+
+@MainActor @Observable public final class NavigationModel {
+    public let store: HistoryStore
+    public private(set) var groups: [ProjectGroup] = []
+    public private(set) var revision = 0
+    public var selectedThreadID: String?
+    public private(set) var selectedProject: Project?
+    public var error: String?
+    public var search = ""
+    public var hasMoreProjects = false
+    public var isLoading = false
+    @ObservationIgnored private var generation = 0
+    public init(store: HistoryStore) { self.store = store }
+    public func refresh(project: Project? = nil, append: Bool = false) async {
+        generation += 1; let current = generation
+        isLoading = true
+        defer { if current == generation { isLoading = false } }
+        do {
+            var request: [String: Any] = ["op": "projects", "limit": 80]
+            if append, let last = groups.last?.project { request["afterTitle"] = last.title; request["afterId"] = last.id }
+            let page: Page<Project> = try await store.call(request)
+            guard current == generation else { return }
+            selectedProject = project
+            let next = project.map { [ProjectGroup($0)] } ?? page.items.map(ProjectGroup.init)
+            if append { groups += next } else { groups = next }
+            hasMoreProjects = project == nil && page.hasMore; revision += 1; error = nil
+            // Populate only a small initial group set. Other groups load when expanded.
+            for group in groups.prefix(6) where !group.loaded { await load(group) }
+        } catch { if current == generation { self.error = error.localizedDescription } }
+    }
+    public func load(_ group: ProjectGroup, append: Bool = false) async {
+        let query = search
+        guard !group.loading || group.query != query else { return }
+        let appending = append && group.query == query
+        group.request += 1; let current = group.request
+        group.query = query; group.loading = true
+        defer { if group.request == current { group.loading = false } }
+        do {
+            var request: [String: Any] = ["op": "threads", "projectId": group.project.id, "query": query, "limit": 80]
+            if appending, let last = group.threads.last?.thread { request["afterTime"] = last.updatedAt ?? 0; request["afterId"] = last.id }
+            let page: Page<ThreadSummary> = try await store.call(request)
+            guard current == group.request, query == search, groups.contains(where: { $0 === group }) else { return }
+            if appending { group.threads += page.items.map(ThreadNode.init) } else { group.threads = page.items.map(ThreadNode.init) }
+            group.loaded = true; group.hasMore = page.hasMore; revision += 1
+        } catch { self.error = error.localizedDescription }
+    }
+    public func searchThreads() async {
+        for group in groups { guard !Task.isCancelled else { return }; await load(group) }
+    }
+}
+
+@MainActor public struct ChatActions {
+    public var send: ((String, String, String) async throws -> Void)?
+    public var stop: ((String) async throws -> Void)?
+    public var goal: ((String, String, String) async throws -> Void)?
+    public var newThread: ((String) async throws -> String)?
+    public init() {}
+}
+
+@MainActor @Observable public final class ConversationModel {
+    public let store: HistoryStore
+    public var actions = ChatActions()
+    public private(set) var thread: ThreadSummary?
+    public private(set) var subagents: [ThreadSummary] = []
+    public private(set) var items: [TranscriptItem] = []
+    public private(set) var hasOlder = false
+    public private(set) var hasNewer = false
+    public private(set) var revision = 0
+    public private(set) var scrollToLatest = true
+    public private(set) var loading = false
+    public var error: String?
+    public var delivery = "steer"
+    public private(set) var pending = Set<String>()
+    @ObservationIgnored private var generation = 0
+    private var drafts: [String: String] = [:]
+    @ObservationIgnored private var refreshing = false
+    @ObservationIgnored private var refreshAgain = false
+    public var draft: String {
+        get { thread.flatMap { drafts[$0.id] } ?? "" }
+        set { if let id = thread?.id { drafts[id] = newValue } }
+    }
+    public init(store: HistoryStore) { self.store = store }
+    public var active: Bool { ["running", "starting", "queued", "waiting"].contains(thread?.status ?? "") }
+    public func open(_ id: String) async {
+        generation += 1; let current = generation
+        loading = true; error = nil
+        defer { if current == generation { loading = false } }
+        do {
+            let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
+            let page: TranscriptPage = try await store.call(["op": "messages", "threadId": id, "limit": 80])
+            guard current == generation else { return }
+            guard let thread = detail.thread else { throw CodeError(message: "This conversation is no longer available") }
+            self.thread = thread; subagents = detail.subagents; items = page.items
+            hasOlder = page.hasOlder; hasNewer = page.hasNewer; scrollToLatest = true; revision += 1
+            delivery = thread.provider == "codex" ? "steer" : "queue"
+        } catch { if current == generation { self.error = error.localizedDescription } }
+    }
+    /// Keep a maximum of 160 transcript rows in Swift, regardless of history size.
+    public func page(older: Bool) async {
+        guard let id = thread?.id, !loading else { return }
+        let current = generation; loading = true
+        defer { if current == generation { loading = false } }
+        do {
+            var request: [String: Any] = ["op": "messages", "threadId": id, "limit": 80]
+            if older { request["before"] = items.first?.sequence ?? Int64.max }
+            else { request["after"] = items.last?.sequence ?? 0 }
+            let page: TranscriptPage = try await store.call(request)
+            guard current == generation else { return }
+            if older {
+                let combined = page.items + items; items = Array(combined.prefix(160))
+                hasOlder = page.hasOlder; hasNewer = hasNewer || combined.count > 160
+            } else {
+                let combined = items + page.items; items = Array(combined.suffix(160))
+                hasNewer = page.hasNewer; hasOlder = hasOlder || combined.count > 160
+            }
+            scrollToLatest = false; revision += 1
+        } catch { if current == generation { self.error = error.localizedDescription } }
+    }
+    /// Host publishes persisted activity here; it does not refresh project navigation.
+    public func refreshLatest() async {
+        if refreshing { refreshAgain = true; return }
+        refreshing = true
+        defer { refreshing = false }
+        repeat {
+            refreshAgain = false
+            // Coalesce token bursts before crossing the Rust/Swift boundary.
+            try? await Task.sleep(for: .milliseconds(16))
+            await readLatest()
+        } while refreshAgain && !Task.isCancelled
+    }
+    private func readLatest() async {
+        guard let id = thread?.id, !hasNewer else { return }
+        let current = generation
+        do {
+            let page: TranscriptPage = try await store.call(["op": "messages", "threadId": id, "limit": 80])
+            guard current == generation, !hasNewer else { return }
+            let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
+            guard current == generation else { return }
+            items = page.items; hasOlder = page.hasOlder; hasNewer = page.hasNewer
+            thread = detail.thread; subagents = detail.subagents; scrollToLatest = false; revision += 1
+        } catch { if current == generation { self.error = error.localizedDescription } }
+    }
+    public func send() async {
+        guard let thread, let send = actions.send, !pending.contains("send:\(thread.id)") else { return }
+        let text = draft; guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let lock = "send:\(thread.id)"; pending.insert(lock); defer { pending.remove(lock) }
+        let mode = active ? (thread.provider == "codex" ? delivery : "queue") : "send"
+        do {
+            try await send(thread.id, text, mode)
+            if drafts[thread.id] == text { drafts[thread.id] = "" }
+        } catch { if self.thread?.id == thread.id { self.error = error.localizedDescription } }
+    }
+    public func stop() async {
+        guard let id = thread?.id, let stop = actions.stop, !pending.contains("stop:\(id)") else { return }
+        let lock = "stop:\(id)"; pending.insert(lock); defer { pending.remove(lock) }
+        do { try await stop(id) } catch { if thread?.id == id { self.error = error.localizedDescription } }
+    }
+    public func setGoal(objective: String, status: String) async {
+        guard let id = thread?.id, let goal = actions.goal, !pending.contains("goal:\(id)") else { return }
+        let lock = "goal:\(id)"; pending.insert(lock); defer { pending.remove(lock) }
+        do { try await goal(id, objective, status); if thread?.id == id { await refreshLatest() } }
+        catch { if thread?.id == id { self.error = error.localizedDescription } }
+    }
+}

@@ -1,0 +1,206 @@
+import SwiftUI
+import AppKit
+
+public struct ProjectSidebar: View {
+    @Bindable var navigation: NavigationModel
+    let open: (String) -> Void
+    let newChat: (String) -> Void
+    @State private var choosing = false
+    public init(navigation: NavigationModel, open: @escaping (String) -> Void, newChat: @escaping (String) -> Void) {
+        self.navigation = navigation; self.open = open; self.newChat = newChat
+    }
+    public var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 9) {
+                Text("h").font(.system(size: 18, weight: .semibold)).foregroundStyle(.background)
+                    .frame(width: 26, height: 26).background(.primary, in: RoundedRectangle(cornerRadius: 7))
+                Text("hey-code").font(.system(size: 17, weight: .semibold))
+                Spacer()
+            }.padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 18)
+            Button { choosing = true } label: {
+                HStack { Image(systemName: "folder").foregroundStyle(.secondary); Text(navigation.selectedProject?.title ?? "All projects").lineLimit(1); Spacer(); Image(systemName: "chevron.up.chevron.down").font(.system(size: 9)) }
+                    .contentShape(Rectangle()).padding(10)
+            }.buttonStyle(.plain).accessibilityIdentifier("project-selector-trigger")
+                .padding(.horizontal, 10).popover(isPresented: $choosing, arrowEdge: .trailing) {
+                    ProjectSelector(store: navigation.store, selected: navigation.selectedProject?.id) { project in
+                        choosing = false; Task { await navigation.refresh(project: project) }
+                    }.frame(width: 430, height: 430)
+                }
+            Button {
+                if let id = navigation.selectedProject?.id ?? navigation.groups.first?.project.id { newChat(id) }
+            } label: {
+                Label("New chat", systemImage: "square.and.pencil").frame(maxWidth: .infinity, alignment: .leading).padding(8)
+            }.buttonStyle(.bordered).controlSize(.large).padding(.horizontal, 16).padding(.vertical, 10).disabled(navigation.groups.isEmpty)
+            HStack { Image(systemName: "magnifyingglass").foregroundStyle(.secondary); TextField("Search conversations", text: $navigation.search).textFieldStyle(.plain) }
+                .font(.system(size: 12)).padding(8).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8)).padding(.horizontal, 16)
+            HStack { Text("PROJECTS").font(.system(size: 9, weight: .medium)).tracking(1.4).foregroundStyle(.secondary); Spacer() }.padding(.horizontal, 22).padding(.top, 22).padding(.bottom, 8)
+            SidebarOutline(model: navigation, open: open).padding(.horizontal, 7)
+            if let error = navigation.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
+            if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8) }
+            Divider().opacity(0.4)
+            HStack(spacing: 6) { Circle().fill(.secondary.opacity(0.5)).frame(width: 5, height: 5); Text("\(navigation.groups.count) projects loaded").font(.system(size: 10)).foregroundStyle(.secondary); Spacer() }.padding(16)
+        }.frame(minWidth: 230, idealWidth: 264, maxWidth: 330).background(.ultraThinMaterial)
+            .task(id: navigation.search) {
+                try? await Task.sleep(for: .milliseconds(160)); guard !Task.isCancelled else { return }; await navigation.searchThreads()
+            }
+    }
+}
+
+public struct ProjectSelector: View {
+    let store: HistoryStore
+    let selected: String?
+    let choose: (Project?) -> Void
+    @State private var query = ""
+    @State private var projects: [Project] = []
+    @State private var selection: String?
+    @State private var hasMore = false
+    @State private var error: String?
+    @FocusState private var focused: Bool
+    public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
+    public var body: some View {
+        VStack(spacing: 0) {
+            HStack { Text("Switch project").font(.system(size: 14, weight: .semibold)); Spacer() }.padding(18)
+            HStack { Image(systemName: "magnifyingglass").foregroundStyle(.secondary); TextField("Find a project…", text: $query).textFieldStyle(.plain).focused($focused).onSubmit { if let project = projects.first(where: { $0.id == selection }) ?? projects.first { choose(project) } } }
+                .padding(10).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9)).padding(.horizontal, 14)
+            List(selection: $selection) {
+                if query.isEmpty { Button { choose(nil) } label: { Label("All projects", systemImage: "square.grid.2x2").padding(.vertical, 6) }.buttonStyle(.plain) }
+                ForEach(projects) { project in
+                    HStack(spacing: 12) {
+                        Text(String(project.title.prefix(1))).font(.system(size: 12, weight: .semibold)).foregroundStyle(.teal)
+                            .frame(width: 28, height: 28).background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                        VStack(alignment: .leading, spacing: 3) { Text(project.title).font(.system(size: 13, weight: .medium)); Text([project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1) }
+                        Spacer(); if project.id == selected { Image(systemName: "checkmark").foregroundStyle(.teal) }
+                    }.padding(.vertical, 5).contentShape(Rectangle()).onTapGesture { choose(project) }.tag(project.id)
+                }
+                if hasMore { Button("More projects") { Task { await load(append: true) } }.buttonStyle(.plain) }
+            }.listStyle(.plain).scrollContentBackground(.hidden)
+            if let error { Text(error).font(.caption).foregroundStyle(.red).padding(8) }
+            Divider(); Text("Search names, paths, and environments").font(.system(size: 10)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(12)
+        }.task { focused = true }.task(id: query) {
+            try? await Task.sleep(for: .milliseconds(100)); guard !Task.isCancelled else { return }; await load()
+        }.accessibilityIdentifier("project-selector")
+    }
+    private func load(append: Bool = false) async {
+        let current = query
+        do {
+            var request: [String: Any] = ["op": "projects", "query": current, "limit": 80]
+            if append, let last = projects.last { request["afterTitle"] = last.title; request["afterId"] = last.id }
+            let page: Page<Project> = try await store.call(request)
+            guard current == query, !Task.isCancelled else { return }
+            projects = append ? projects + page.items : page.items; hasMore = page.hasMore; error = nil
+        } catch { if current == query { self.error = error.localizedDescription } }
+    }
+}
+
+private struct SidebarOutline: NSViewRepresentable {
+    let model: NavigationModel
+    let open: (String) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true
+        let outline = NSOutlineView(); outline.headerView = nil; outline.backgroundColor = .clear
+        outline.style = .sourceList; outline.rowHeight = 34; outline.usesAutomaticRowHeights = false; outline.intercellSpacing = NSSize(width: 0, height: 2)
+        outline.indentationPerLevel = 14; outline.selectionHighlightStyle = .regular; outline.allowsEmptySelection = true
+        let column = NSTableColumn(identifier: .init("conversation")); column.resizingMask = .autoresizingMask; outline.addTableColumn(column); outline.outlineTableColumn = column
+        outline.delegate = context.coordinator; outline.dataSource = context.coordinator
+        outline.target = context.coordinator; outline.action = #selector(Coordinator.clicked)
+        outline.setAccessibilityIdentifier("project-sidebar-tree"); scroll.documentView = outline; context.coordinator.outline = outline
+        return scroll
+    }
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        let c = context.coordinator; c.owner = self
+        guard let outline = c.outline else { return }
+        c.applying = true; defer { c.applying = false }
+        if c.revision != model.revision {
+            let expanded = model.groups.filter { outline.isItemExpanded($0) }.map { $0.project.id }
+            let offset = scroll.contentView.bounds.origin
+            outline.reloadData()
+            for group in model.groups where expanded.contains(group.project.id) || (group.loaded && !c.collapsed.contains(group.project.id)) { outline.expandItem(group) }
+            scroll.contentView.scroll(to: offset); scroll.reflectScrolledClipView(scroll.contentView)
+            c.initialized = true; c.revision = model.revision
+        }
+        if let id = model.selectedThreadID {
+            for group in model.groups {
+                if let thread = group.threads.first(where: { $0.thread.id == id }) {
+                    let row = outline.row(forItem: thread)
+                    if row >= 0 && outline.selectedRow != row { outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+                    break
+                }
+            }
+        }
+    }
+    @MainActor final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
+        var owner: SidebarOutline
+        weak var outline: NSOutlineView?
+        var revision = -1, initialized = false, applying = false
+        var collapsed = Set<String>()
+        init(_ owner: SidebarOutline) { self.owner = owner }
+        func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+            guard let group = item as? ProjectGroup else { return owner.model.groups.count }
+            return group.threads.count + (group.hasMore || !group.loaded ? 1 : 0)
+        }
+        func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+            guard let group = item as? ProjectGroup else { return owner.model.groups[index] }
+            return index < group.threads.count ? group.threads[index] : group.more
+        }
+        func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool { item is ProjectGroup }
+        func outlineViewItemDidExpand(_ notification: Notification) {
+            guard !applying, let group = notification.userInfo?["NSObject"] as? ProjectGroup else { return }
+            collapsed.remove(group.project.id)
+            if !group.loaded { Task { await owner.model.load(group) } }
+        }
+        func outlineViewItemDidCollapse(_ notification: Notification) {
+            if !applying, let group = notification.userInfo?["NSObject"] as? ProjectGroup { collapsed.insert(group.project.id) }
+        }
+        func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool { !(item is ProjectGroup) }
+        @objc func clicked() {
+            guard !applying, let outline, outline.clickedRow >= 0 else { return }
+            if let more = outline.item(atRow: outline.clickedRow) as? MoreNode, let group = more.group { Task { await owner.model.load(group, append: group.loaded) } }
+        }
+        func outlineViewSelectionDidChange(_ notification: Notification) {
+            guard !applying, let outline, let node = outline.item(atRow: outline.selectedRow) as? ThreadNode else { return }
+            if owner.model.selectedThreadID != node.thread.id { owner.open(node.thread.id) }
+        }
+        func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+            let identifier = NSUserInterfaceItemIdentifier("row")
+            let cell = (outlineView.makeView(withIdentifier: identifier, owner: self) as? SidebarCell) ?? SidebarCell()
+            cell.identifier = identifier
+            if let group = item as? ProjectGroup {
+                cell.configure(title: group.project.title, symbol: "folder", status: nil, bold: true)
+                cell.toolTip = [group.project.title, group.project.environment, group.project.path].joined(separator: "\n")
+            } else if let node = item as? ThreadNode {
+                cell.configure(title: node.thread.title, symbol: node.thread.provider == "claude" ? "sparkle" : "command", status: node.thread.status, bold: false)
+                cell.toolTip = "\(node.thread.title)\n\(node.thread.provider) · \(node.thread.status)"
+            } else if let more = item as? MoreNode { cell.configure(title: more.group?.loaded == true ? "More conversations…" : "Load conversations…", symbol: "ellipsis", status: nil, bold: false) }
+            return cell
+        }
+    }
+}
+
+private final class SidebarCell: NSTableCellView {
+    let label = NSTextField(labelWithString: ""), glyph = NSImageView(), dot = NSView()
+    var bold = false
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { label.textColor = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : (bold ? .labelColor : .secondaryLabelColor) }
+    }
+    override init(frame: NSRect) {
+        super.init(frame: frame); label.lineBreakMode = .byTruncatingTail; label.maximumNumberOfLines = 1
+        dot.wantsLayer = true; dot.layer?.cornerRadius = 2.5
+        addSubview(glyph); addSubview(label); addSubview(dot); textField = label; imageView = glyph
+    }
+    convenience init() { self.init(frame: .zero) }
+    required init?(coder: NSCoder) { fatalError() }
+    func configure(title: String, symbol: String, status: String?, bold: Bool) {
+        self.bold = bold; label.stringValue = title; label.font = .systemFont(ofSize: 12, weight: bold ? .medium : .regular)
+        label.textColor = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : (bold ? .labelColor : .secondaryLabelColor)
+        glyph.image = NSImage(systemSymbolName: symbol, accessibilityDescription: status); glyph.contentTintColor = .tertiaryLabelColor
+        dot.isHidden = status == nil || status == "completed" || status == "idle"
+        dot.layer?.backgroundColor = (status == "waiting" ? NSColor.systemOrange : status == "failed" ? .systemRed : .systemGreen).cgColor
+        setAccessibilityLabel(status.map { "\(title), \($0)" } ?? title)
+    }
+    override func layout() {
+        super.layout(); glyph.frame = NSRect(x: 3, y: 10, width: 13, height: 13)
+        label.frame = NSRect(x: 24, y: 7, width: max(0, bounds.width - 42), height: 20)
+        dot.frame = NSRect(x: bounds.width - 10, y: 14, width: 5, height: 5)
+    }
+}

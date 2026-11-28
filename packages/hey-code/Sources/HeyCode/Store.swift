@@ -1,0 +1,65 @@
+import Foundation
+import HeyCodeCore
+
+public struct Project: Codable, Identifiable, Hashable, Sendable {
+    public var id: String
+    public var title: String
+    public var path: String
+    public var environment: String
+}
+public struct Goal: Codable, Sendable {
+    public var objective: String
+    public var status: String
+    public var tokensUsed: Int?
+}
+public struct ThreadSummary: Codable, Identifiable, Sendable {
+    public var id: String
+    public var projectId: String?
+    public var title: String
+    public var provider: String
+    public var status: String
+    public var updatedAt: Int64?
+    public var goal: Goal?
+}
+public struct TranscriptItem: Codable, Identifiable, Sendable {
+    public var id: String
+    public var sequence: Int64
+    public var kind: String
+    public var text: String
+    public var status: String
+    public var truncated: Bool
+}
+public struct Page<T: Decodable>: Decodable { public let items: [T]; public let hasMore: Bool }
+public struct TranscriptPage: Decodable { public let items: [TranscriptItem]; public let hasOlder: Bool; public let hasNewer: Bool }
+public struct ThreadDetail: Decodable { public let thread: ThreadSummary?; public let subagents: [ThreadSummary] }
+public struct StoreStats: Decodable { public let projects: Int; public let threads: Int; public let messages: Int }
+public struct FullItem: Decodable { public struct Item: Decodable { public let text: String; public let truncated: Bool }; public let item: Item? }
+private struct Envelope<T: Decodable>: Decodable { let ok: Bool; let result: T?; let error: String? }
+public struct CodeError: LocalizedError {
+    public let message: String
+    public init(message: String) { self.message = message }
+    public var errorDescription: String? { message }
+}
+
+/// Rust owns SQLite; this actor serializes its handle and keeps disk/query work off the UI thread.
+public actor HistoryStore {
+    private let handle: OpaquePointer
+    public init(path: String) throws {
+        guard let handle = path.withCString({ hc_open($0) }) else { throw CodeError(message: "Could not open the conversation index at \(path)") }
+        self.handle = handle
+    }
+    deinit { hc_close(handle) }
+    public func call<T: Decodable>(_ request: [String: Any], as type: T.Type = T.self) throws -> T {
+        let data = try JSONSerialization.data(withJSONObject: request)
+        guard let json = String(data: data, encoding: .utf8), let raw = json.withCString({ hc_call(handle, $0) }) else { throw CodeError(message: "The history core returned no response") }
+        defer { hc_free(raw) }
+        let envelope = try JSONDecoder().decode(Envelope<T>.self, from: Data(bytes: raw, count: strlen(raw)))
+        guard envelope.ok, let result = envelope.result else { throw CodeError(message: envelope.error ?? "The history operation failed") }
+        return result
+    }
+    public func write(_ request: [String: Any]) throws {
+        struct Written: Decodable { let written: Int }
+        var command = request; command["op"] = "write"
+        let _: Written = try call(command)
+    }
+}

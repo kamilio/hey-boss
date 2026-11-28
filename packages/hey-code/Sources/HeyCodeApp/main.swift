@@ -1,0 +1,102 @@
+import AppKit
+import SwiftUI
+import HeyCode
+
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
+    var window: HeyCodeWindow?
+    var navigation: NavigationModel?
+    var conversation: ConversationModel?
+    let args = CommandLine.arguments
+    func value(_ flag: String) -> String? { guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }; return args[i+1] }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Task { do {
+            guard let path = value("--database") ?? value("--fixture") else { throw CodeError(message: "Use hey-code --database PATH or --fixture PATH [--screenshots DIRECTORY]") }
+            let store = try HistoryStore(path: path)
+            if value("--fixture") != nil { try await seed(store) }
+            let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+            self.navigation = navigation; self.conversation = conversation
+            if value("--fixture") != nil {
+                conversation.actions.send = { id, text, _ in
+                    try await store.write(["messages": [["threadId": id, "id": UUID().uuidString, "kind": "user", "text": text]]])
+                    await conversation.refreshLatest()
+                }
+                conversation.actions.goal = { id, objective, status in
+                    let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
+                    guard let thread = detail.thread else { return }
+                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "status": thread.status, "updatedAt": thread.updatedAt ?? 0, "goal": ["objective": objective, "status": status]]]])
+                }
+                conversation.actions.stop = { id in
+                    let detail: ThreadDetail = try await store.call(["op": "thread", "id": id]); guard let thread = detail.thread else { return }
+                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "status": "interrupted", "updatedAt": thread.updatedAt ?? 0]]]); await conversation.refreshLatest()
+                }
+                conversation.actions.newThread = { project in
+                    let id = UUID().uuidString
+                    try await store.write(["threads": [["id": id, "projectId": project, "title": "New conversation", "provider": "codex", "status": "idle", "updatedAt": Int(Date().timeIntervalSince1970)]]]); return id
+                }
+            }
+            let window = HeyCodeWindow(navigation: navigation, conversation: conversation); self.window = window
+            window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+            await navigation.refresh()
+            if value("--fixture") != nil { navigation.selectedThreadID = "core-0"; await conversation.open("core-0") }
+            else if let first = navigation.groups.first?.threads.first?.thread { navigation.selectedThreadID = first.id; await conversation.open(first.id) }
+            print("hey-code window \(window.windowNumber)"); fflush(stdout)
+            if let output = value("--screenshots") { try await screenshots(output, store: store); NSApp.terminate(nil) }
+        } catch { fputs("hey-code: \(error.localizedDescription)\n", stderr); exit(EXIT_FAILURE) } }
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func seed(_ store: HistoryStore) async throws {
+        let titles = ["Orchestrator", "Poe", "Personal tools", "Design system"]
+        let ids = ["core", "poe", "tools", "design"]
+        let names = [["Project navigation", "Session recovery", "Subagent conversations", "Streaming performance"], ["Polish the composer", "Keyboard focus", "Safari scroll recovery"], ["Calendar sync", "Voice command routing", "Clipboard history"], ["Component colors", "Responsive navigation", "Typography cleanup"]]
+        try await store.write(["projects": zip(ids,titles).map { ["id": $0, "title": $1, "path": "~/Workspace/\($0)", "environment": $0 == "tools" ? "Studio" : "MacBook Pro"] }])
+        for (p, id) in ids.enumerated() {
+            for (i, title) in names[p].enumerated() {
+                let thread = "\(id)-\(i)"
+                var metadata: [String:Any] = ["id": thread, "projectId": id, "title": title, "provider": i % 2 == 0 ? "codex" : "claude", "status": i == 0 && p == 0 ? "running" : "completed", "updatedAt": 100-i]
+                if thread == "core-0" { metadata["goal"] = ["objective": "Build fast native project navigation for the agent orchestrator.", "status": "active", "tokensUsed": 14280] }
+                try await store.write(["threads": [metadata], "messages": [
+                    ["threadId": thread, "id": "u", "kind": "user", "text": "Build the project selector and sidebar natively. Long conversations and thousands of chats must stay fast."],
+                    ["threadId": thread, "id": "a", "kind": "assistant", "text": "I’m building the workspace with native macOS controls.\n\nRust indexes your projects and conversation history. Swift and AppKit handle the windows, selection, and visible rows."],
+                    ["threadId": thread, "id": "t", "kind": "tool", "text": "Inspect project navigation and transcript storage\nSQLite indexes · paged reads · native table row reuse", "status": "completed"],
+                    ["threadId": thread, "id": "b", "kind": "assistant", "text": "**Keeping the workspace responsive**\n\n• Only a bounded page of transcript text crosses into Swift.\n• AppKit reuses the rows visible on screen.\n• Streaming replies do not refresh the project catalog.\n\nOlder messages stay in the indexed history, ready to read when you scroll back."],
+                ]])
+            }
+        }
+        try await store.write(["threads": [["id": "child", "projectId": "core", "parentId": "core-0", "title": "Check history paging", "provider": "claude", "status": "completed", "updatedAt": 100]], "messages": [["threadId": "child", "id": "a", "kind": "assistant", "text": "History is fetched in indexed pages. The native transcript holds at most 160 rows."]]])
+    }
+    func screenshots(_ directory: String, store: HistoryStore) async throws {
+        guard let window else { return }
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        // Capture the actual native window, including its material and rounded system edge.
+        for (name, appearance) in [("native-workspace-light", NSAppearance.Name.aqua), ("native-workspace-dark", .darkAqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(700))
+            try await capture(window, path: directory + "/\(name).png")
+        }
+        let selector = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        selector.title = "Switch project"; selector.appearance = NSAppearance(named: .darkAqua); selector.isReleasedWhenClosed = false
+        selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { _ in })
+        selector.center(); selector.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(600)); try await capture(selector, path: directory + "/native-project-selector.png"); selector.close()
+    }
+    func capture(_ window: NSWindow, path: String) async throws {
+        guard let frame = window.contentView?.superview else { throw CodeError(message: "Native window has no frame") }
+        frame.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        guard let bitmap = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { throw CodeError(message: "Could not allocate native capture") }
+        frame.cacheDisplay(in: frame.bounds, to: bitmap)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else { throw CodeError(message: "Could not encode native capture") }
+        try data.write(to: URL(fileURLWithPath: path))
+    }
+}
+MainActor.assumeIsolated {
+let app = NSApplication.shared
+app.setActivationPolicy(.regular)
+let delegate = AppDelegate(); app.delegate = delegate
+let menu = NSMenu(), appItem = NSMenuItem(), appMenu = NSMenu()
+appMenu.addItem(withTitle: "Quit hey-code", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"); appItem.submenu = appMenu; menu.addItem(appItem)
+let editItem = NSMenuItem(), editMenu = NSMenu(title: "Edit")
+for (title, action, key) in [("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] { editMenu.addItem(withTitle: title, action: Selector(action), keyEquivalent: key) }
+editItem.submenu = editMenu; menu.addItem(editItem); app.mainMenu = menu
+if CommandLine.arguments.contains("--help") { print("hey-code --database PATH\nhey-code --fixture PATH [--screenshots DIRECTORY]") } else { app.run() }
+
+}

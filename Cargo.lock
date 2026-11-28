@@ -1540,6 +1540,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hey-code-core"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "serde_json",
+]
+
+[[package]]
 name = "hey-gh"
 version = "0.1.0"
 dependencies = [

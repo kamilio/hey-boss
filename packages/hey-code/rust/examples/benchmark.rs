@@ -1,0 +1,55 @@
+//! Reproducible disk-backed stress fixture; writes only to the supplied new path.
+use hey_code_core::Store;
+use serde_json::json;
+use std::{path::Path, time::Instant};
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = std::env::args()
+        .nth(1)
+        .ok_or("Pass a new fixture database path")?;
+    if Path::new(&path).exists() {
+        return Err("Fixture path already exists".into());
+    }
+    let mut store = Store::open(Path::new(&path))?;
+    let start = Instant::now();
+    store.call(&json!({"op":"write","projects":(0..1000).map(|i|json!({"id":format!("p{i}"),"title":format!("Project {i:04}"),"path":format!("/work/p{i}"),"environment":"Fixture"})).collect::<Vec<_>>()}))?;
+    for batch in 0..50 {
+        store.call(&json!({"op":"write","threads":(0..1000).map(|i|{let n=batch*1000+i;json!({"id":format!("t{n}"),"projectId":format!("p{}",n/50),"title":format!("Conversation {n:05}"),"provider":if n%2==0{"codex"}else{"claude"},"status":"completed","updatedAt":n})}).collect::<Vec<_>>()}))?;
+    }
+    for batch in 0..100 {
+        store.call(&json!({"op":"write","messages":(0..1000).map(|i|json!({"threadId":"t0","id":format!("m{}",batch*1000+i),"kind":"assistant","text":"A long-running conversation with persisted tool activity and replies. ".repeat(8)})).collect::<Vec<_>>()}))?;
+    }
+    let import_ms = start.elapsed().as_secs_f64() * 1000.;
+    let requests = [
+        ("latest", json!({"op":"messages","threadId":"t0"})),
+        (
+            "early_history",
+            json!({"op":"messages","threadId":"t0","before":1000}),
+        ),
+        ("projects", json!({"op":"projects"})),
+        ("project_search", json!({"op":"projects","query":"099"})),
+        ("threads", json!({"op":"threads","projectId":"p999"})),
+        (
+            "thread_search",
+            json!({"op":"threads","projectId":"p999","query":"Conversation 499"}),
+        ),
+    ];
+    let mut results = json!({"projects":1000,"threads":50000,"messages":100000,"importMs":import_ms,"fixture":path});
+    for (name, request) in requests {
+        let mut times = Vec::new();
+        let mut rows = 0;
+        let mut bytes = 0;
+        for _ in 0..100 {
+            let start = Instant::now();
+            let value = store.call(&request)?;
+            let encoded = serde_json::to_vec(&value)?;
+            times.push(start.elapsed().as_secs_f64() * 1000.);
+            rows = value["items"].as_array().map_or(0, Vec::len);
+            bytes = encoded.len();
+        }
+        times.sort_by(f64::total_cmp);
+        results[name] =
+            json!({"p50Ms":times[50],"p95Ms":times[95],"rows":rows,"responseBytes":bytes});
+    }
+    println!("{}", serde_json::to_string_pretty(&results)?);
+    Ok(())
+}
