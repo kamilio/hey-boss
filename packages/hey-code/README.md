@@ -50,6 +50,7 @@ Logs must be append-only. Detected truncation, replacement, or changes at the sa
 - A project switch updates its scope before disk reads, so delayed searches cannot restore the previous scope. A selected project queries its conversations directly without searching the full project catalog.
 - Initial conversation pages publish with their project groups in one update, avoiding a full native outline rebuild after every project query. Additional groups load only when expanded.
 - Refreshing or paging a project's conversations reloads only that native outline group. Other projects keep their existing rows and expansion state.
+- The sidebar anchors a visible project or conversation by ID while rows above it change, including same-scope refreshes when the row remains loaded. New searches and project scopes start at the top.
 - Repeating an already completed search preserves browsed pages, including when the sidebar mounts again. Hosts use `refresh` when catalog data changes.
 - Parent metadata fetches two subagent previews. The searchable native subagent picker loads 80 children per page; indexed creation-order cursors stay stable when children change status. Nested conversations link back to their parent.
 - Swift uses CoreText to measure visible transcript rows and estimates offscreen heights. Text/height caches and expanded-tool state stay within the current history window; deferred measurements preserve the reader’s scroll anchor.

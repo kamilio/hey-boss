@@ -4,6 +4,62 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testSidebarKeepsVisibleConversationWhenRowsAboveItChange() async throws {
+        _ = NSApplication.shared
+        let store = try HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<3).map { ["id": "p\($0)", "title": "Project \($0)"] }, "threads": (0..<300).map { i in
+            ["id": "t\(i)", "projectId": "p\(i / 100)", "title": "Conversation \(i)", "provider": "codex", "updatedAt": i] as [String: Any]
+        }])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); navigation.selectedThreadID = "t260"
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.orderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        try await Task.sleep(for: .milliseconds(200))
+        let outline = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSOutlineView }.first)
+        let scroll = try XCTUnwrap(outline.enclosingScrollView)
+        func anchorRow() throws -> Int {
+            let group = try XCTUnwrap(navigation.groups.first { $0.project.id == "p2" })
+            let node = try XCTUnwrap(group.threads.first { $0.thread.id == "t260" })
+            let row = outline.row(forItem: node)
+            XCTAssertGreaterThanOrEqual(row, 0)
+            return row
+        }
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: outline.rect(ofRow: try anchorRow()).minY + 7))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        let offset = outline.rect(ofRow: try anchorRow()).minY - scroll.contentView.bounds.minY
+        await navigation.load(navigation.groups[0], append: true)
+        try await Task.sleep(for: .milliseconds(60))
+        window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        XCTAssertEqual(outline.rect(ofRow: try anchorRow()).minY - scroll.contentView.bounds.minY, offset, accuracy: 1, "Paging an earlier project must not move the visible conversation")
+        try await store.write(["threads": [["id": "new", "projectId": "p2", "title": "New activity", "provider": "claude", "updatedAt": 1000]]])
+        await navigation.load(navigation.groups[2])
+        try await Task.sleep(for: .milliseconds(60))
+        window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        XCTAssertEqual(outline.rect(ofRow: try anchorRow()).minY - scroll.contentView.bounds.minY, offset, accuracy: 1, "A new conversation in the same project must not move the visible conversation")
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t260")
+        await navigation.refresh()
+        try await Task.sleep(for: .milliseconds(60))
+        window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        XCTAssertEqual(outline.rect(ofRow: try anchorRow()).minY - scroll.contentView.bounds.minY, offset, accuracy: 1, "Replacing project objects must preserve the visible conversation by ID")
+        let project = navigation.groups[2]
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: outline.rect(ofRow: outline.row(forItem: project)).minY + 7))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        await navigation.load(navigation.groups[0], append: true)
+        try await Task.sleep(for: .milliseconds(60))
+        window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        XCTAssertEqual(outline.rect(ofRow: outline.row(forItem: project)).minY - scroll.contentView.bounds.minY, -7, accuracy: 1, "A visible project header must also keep its position")
+        navigation.search = "Conversation"; await navigation.searchThreads()
+        try await Task.sleep(for: .milliseconds(60))
+        window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        XCTAssertEqual(scroll.contentView.bounds.minY, 0, accuracy: 1, "A new search starts at its first result")
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: outline.rect(ofRow: try anchorRow()).minY + 7))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        await navigation.refresh(project: project.project)
+        try await Task.sleep(for: .milliseconds(60))
+        window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        XCTAssertEqual(scroll.contentView.bounds.minY, 0, accuracy: 1, "Switching project scope starts at the top")
+    }
     @MainActor func testToolAndReasoningDisclosuresExposeNativeActionsAndPreservePosition() async throws {
         _ = NSApplication.shared
         let store = try HistoryStore(path: ":memory:")

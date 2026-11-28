@@ -148,7 +148,12 @@ private struct SidebarOutline: NSViewRepresentable {
         guard let outline = c.outline else { return }
         c.applying = true; defer { c.applying = false }
         if c.revision != model.revision {
-            let offset = scroll.contentView.bounds.origin
+            var offset = scroll.contentView.bounds.origin
+            let sameContext = c.projectID == model.selectedProject?.id && c.search == model.search
+            let visible = outline.rows(in: scroll.contentView.bounds)
+            let row = visible.location != NSNotFound && visible.length > 0 ? visible.location : -1
+            let anchor = sameContext && offset.y > 0 && row >= 0 ? outline.item(atRow: row) : nil
+            let inset = row >= 0 ? offset.y - outline.rect(ofRow: row).minY : 0
             if c.groups.elementsEqual(model.groups, by: { $0 === $1 }) {
                 for group in model.groups where c.groupRevisions[group.project.id] != group.revision {
                     outline.reloadItem(group, reloadChildren: true)
@@ -159,9 +164,23 @@ private struct SidebarOutline: NSViewRepresentable {
                 outline.reloadData()
                 for group in model.groups where expanded.contains(group.project.id) || (group.loaded && !c.collapsed.contains(group.project.id)) { outline.expandItem(group) }
             }
+            if !sameContext { offset.y = 0 }
+            else if let anchor {
+                let item: Any?
+                if let thread = anchor as? ThreadNode {
+                    item = model.groups.first { $0.project.id == thread.thread.projectId }?.threads.first { $0.thread.id == thread.thread.id }
+                } else if let group = anchor as? ProjectGroup {
+                    item = model.groups.first { $0.project.id == group.project.id }
+                } else { item = nil }
+                if let item {
+                    let restored = outline.row(forItem: item)
+                    if restored >= 0 { offset.y = outline.rect(ofRow: restored).minY + inset }
+                }
+            }
             scroll.contentView.scroll(to: offset); scroll.reflectScrolledClipView(scroll.contentView)
             c.groups = model.groups
             c.groupRevisions = Dictionary(uniqueKeysWithValues: model.groups.map { ($0.project.id, $0.revision) })
+            c.projectID = model.selectedProject?.id; c.search = model.search
             c.revision = model.revision
         }
         var selectedRow = -1
@@ -183,6 +202,7 @@ private struct SidebarOutline: NSViewRepresentable {
         var revision = -1, applying = false
         var groups: [ProjectGroup] = []
         var groupRevisions: [String: Int] = [:]
+        var projectID: String?, search = ""
         var collapsed = Set<String>()
         init(_ owner: SidebarOutline) { self.owner = owner }
         func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
