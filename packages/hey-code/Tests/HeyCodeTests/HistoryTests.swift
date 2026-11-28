@@ -3,6 +3,84 @@ import SQLite3
 @testable import HeyCode
 
 final class HistoryTests: XCTestCase {
+    @MainActor func testDraftsRecoverAcrossStoreReopenWithoutChangingHistory() async throws {
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/draft-recovery-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("history.db").path
+        let store = try await HistoryStore(path: path), model = ConversationModel(store: store)
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "a", "projectId": "p", "title": "First", "provider": "codex", "updatedAt": 7], ["id": "b", "projectId": "p", "title": "Second", "provider": "claude"]]])
+        await model.open("a")
+        for i in 0..<100 { model.draft = "Unfinished λ reply\nRevision \(i)" }
+        await model.open("b"); model.draft = "Other draft"
+        let revision = model.revision
+        try await model.flushDrafts()
+        XCTAssertEqual(model.revision, revision); XCTAssertNil(model.draftSaveError)
+        let reopened = try await HistoryStore(path: path), recovered = ConversationModel(store: reopened)
+        await recovered.open("a"); XCTAssertEqual(recovered.draft, "Unfinished λ reply\nRevision 99")
+        XCTAssertEqual(recovered.thread?.updatedAt, 7); XCTAssertTrue(recovered.items.isEmpty)
+        await recovered.open("b"); XCTAssertEqual(recovered.draft, "Other draft")
+        recovered.draft = ""; try await recovered.flushDrafts()
+        let again = ConversationModel(store: reopened)
+        await again.open("b"); XCTAssertEqual(again.draft, "")
+        await again.open("a"); XCTAssertEqual(again.draft, "Unfinished λ reply\nRevision 99")
+    }
+
+    @MainActor func testSendCompletionDoesNotClearANewerIdenticalDraft() async throws {
+        let store = try await seeded(), model = ConversationModel(store: store)
+        await model.open("a"); model.draft = "Repeat this"
+        var finish: CheckedContinuation<Void, Never>?
+        model.actions.send = { _, _, _ in await withCheckedContinuation { finish = $0 } }
+        let sending = Task { await model.send() }
+        for _ in 0..<100 { if finish != nil { break }; try await Task.sleep(for: .milliseconds(2)) }
+        let continuation = try XCTUnwrap(finish)
+        model.draft = ""; model.draft = "Repeat this"
+        await model.open("b"); model.draft = "Other draft"
+        continuation.resume(); await sending.value; try await model.flushDrafts()
+        let recovered = ConversationModel(store: store)
+        await recovered.open("a"); XCTAssertEqual(recovered.draft, "Repeat this")
+        await recovered.open("b"); XCTAssertEqual(recovered.draft, "Other draft")
+        await model.open("a"); model.actions.send = { _, _, _ in }
+        await model.send(); try await model.flushDrafts()
+        await recovered.open("b"); await recovered.open("a"); XCTAssertEqual(recovered.draft, "")
+        model.draft = "Retry this"
+        model.actions.send = { _, _, _ in throw CodeError(message: "Disconnected") }
+        await model.send(); try await model.flushDrafts()
+        await recovered.open("b"); await recovered.open("a"); XCTAssertEqual(recovered.draft, "Retry this")
+    }
+
+    @MainActor func testContendedDraftWriteKeepsInputResponsiveAndSavesNewestEdit() async throws {
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/draft-contention-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("history.db").path
+        let store = try await HistoryStore(path: path), model = ConversationModel(store: store)
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "a", "projectId": "p", "title": "First", "provider": "codex"]]])
+        await model.open("a")
+        var blocker: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &blocker), SQLITE_OK)
+        defer { sqlite3_close(blocker) }
+        XCTAssertEqual(sqlite3_exec(blocker, "BEGIN IMMEDIATE", nil, nil, nil), SQLITE_OK)
+        model.draft = "Before the write"
+        let start = ContinuousClock.now
+        try await Task.sleep(for: .milliseconds(350))
+        model.draft = "Typed during the write"
+        XCTAssertLessThan(start.duration(to: .now), .seconds(1), "Saving must not block input on the UI executor")
+        XCTAssertEqual(sqlite3_exec(blocker, "ROLLBACK", nil, nil, nil), SQLITE_OK)
+        try await model.flushDrafts()
+        let saved: DraftText = try await store.call(["op": "draft", "threadId": "a"])
+        XCTAssertEqual(saved.text, "Typed during the write")
+        XCTAssertEqual(model.draft, saved.text); XCTAssertNil(model.draftSaveError)
+        XCTAssertEqual(sqlite3_exec(blocker, "CREATE TRIGGER fail_draft BEFORE UPDATE ON drafts BEGIN SELECT RAISE(ABORT,'Disk unavailable'); END", nil, nil, nil), SQLITE_OK)
+        model.draft = "Keep after failure"
+        do { try await model.flushDrafts(); XCTFail("The write must fail") } catch {}
+        XCTAssertEqual(model.draft, "Keep after failure"); XCTAssertNotNil(model.draftSaveError)
+        XCTAssertEqual(sqlite3_exec(blocker, "DROP TRIGGER fail_draft", nil, nil, nil), SQLITE_OK)
+        try await model.flushDrafts()
+        let retry: DraftText = try await store.call(["op": "draft", "threadId": "a"])
+        XCTAssertEqual(retry.text, "Keep after failure"); XCTAssertNil(model.draftSaveError)
+    }
+
     @MainActor func testModelChangesPreserveDraftHistoryAndFailedSelections() async throws {
         let store = try await seeded(), model = ConversationModel(store: store)
         try await store.write(["threads": [["id": "a", "projectId": "p", "title": "First", "provider": "codex", "model": "first", "effort": "high"]]])

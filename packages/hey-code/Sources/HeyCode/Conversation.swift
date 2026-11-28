@@ -65,7 +65,7 @@ public struct ConversationView: View {
                     } else if model.actions.goal != nil && model.thread != nil {
                         HStack { Button { objective = ""; editingGoal = true } label: { HStack(spacing: 5) { Image(nsImage: CodeIcon.goal).resizable().frame(width: 14, height: 14); Text("Set a goal") } }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary); Spacer() }
                     }
-                    if let error = model.error { Text(error).font(.system(size: 12)).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
+                    if let error = model.draftSaveError ?? model.error { Text(error).font(.system(size: 12)).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
                     composer
                 }.frame(maxWidth: 736).padding(.horizontal, 48).padding(.bottom, 16).frame(maxWidth: .infinity)
             }

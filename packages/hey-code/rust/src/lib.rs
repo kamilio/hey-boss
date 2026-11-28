@@ -55,6 +55,7 @@ impl Store {
           CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,title TEXT NOT NULL,path TEXT NOT NULL DEFAULT '',environment TEXT NOT NULL DEFAULT '');
           CREATE INDEX IF NOT EXISTS project_order ON projects(title COLLATE NOCASE,id);
           CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),title TEXT NOT NULL,provider TEXT NOT NULL,status TEXT NOT NULL,updated_at INTEGER NOT NULL,goal TEXT,parent_id TEXT,model TEXT,effort TEXT,model_override INTEGER NOT NULL DEFAULT 0);
+          CREATE TABLE IF NOT EXISTS drafts(thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,text TEXT NOT NULL);
           CREATE INDEX IF NOT EXISTS thread_root_order ON threads(project_id,updated_at DESC,id) WHERE parent_id IS NULL;
           DROP INDEX IF EXISTS thread_order;
           CREATE INDEX IF NOT EXISTS thread_parent ON threads(parent_id);
@@ -131,6 +132,17 @@ impl Store {
             "searchThreads" => self.search_threads(request),
             "subagents" => self.subagents(request),
             "messages" => self.messages(request),
+            "draft" => {
+                let text: Option<String> = self
+                    .db
+                    .query_row(
+                        "SELECT text FROM drafts WHERE thread_id=?1",
+                        [string(request, "threadId")?],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(json!({"text":text.unwrap_or_default()}))
+            }
             "thread" => self.thread(string(request, "id")?),
             "item" => {
                 let item = self.db.query_row("SELECT substr(text,1,1048576),text_chars>1048576 FROM messages WHERE thread_id=?1 AND item_id=?2",params![string(request,"threadId")?, string(request,"itemId")?], |row| Ok(json!({"text":row.get::<_,String>(0)?,"truncated":row.get::<_,bool>(1)?}))).optional()?;
@@ -178,6 +190,17 @@ impl Store {
         }
         for m in messages {
             tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,status,text_chars) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(thread_id,item_id) DO UPDATE SET kind=excluded.kind,text=excluded.text,status=excluded.status,text_chars=excluded.text_chars,revision=messages.revision+1",params![string(m,"threadId")?,string(m,"id")?,string(m,"kind")?,m["text"].as_str().unwrap_or(""),m["status"].as_str().unwrap_or(""),m["text"].as_str().unwrap_or("").chars().count() as i64])?;
+        }
+        for draft in v["drafts"].as_array().into_iter().flatten() {
+            let id = string(draft, "threadId")?;
+            let text = draft["text"]
+                .as_str()
+                .ok_or("Draft text must be a string")?;
+            if text.is_empty() {
+                tx.execute("DELETE FROM drafts WHERE thread_id=?1", [id])?;
+            } else {
+                tx.execute("INSERT INTO drafts(thread_id,text) VALUES(?1,?2) ON CONFLICT(thread_id) DO UPDATE SET text=excluded.text WHERE drafts.text IS NOT excluded.text", params![id,text])?;
+            }
         }
         tx.commit()?;
         Ok(json!({"written":messages.len()}))
@@ -357,6 +380,43 @@ mod tests {
         let mut s = Store::open(Path::new(":memory:")).unwrap();
         s.call(&json!({"op":"write","projects":[{"id":"p","title":"Project","path":"/work/rust"}],"threads":[{"id":"t","projectId":"p","title":"Long conversation","provider":"codex","updatedAt":1}]})).unwrap();
         s
+    }
+    #[test]
+    fn drafts_are_private_to_threads_and_do_not_change_history_or_activity() {
+        let mut s = store();
+        let before = s.call(&json!({"op":"thread","id":"t"})).unwrap();
+        s.call(&json!({"op":"write","drafts":[{"threadId":"t","text":"Draftsecret λ\nUnfinished reply"}]})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"draft","threadId":"t"})).unwrap()["text"],
+            "Draftsecret λ\nUnfinished reply"
+        );
+        assert_eq!(s.call(&json!({"op":"thread","id":"t"})).unwrap(), before);
+        assert_eq!(s.call(&json!({"op":"stats"})).unwrap()["messages"], 0);
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"Draftsecret"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        assert!(s.call(&json!({"op":"write","drafts":[{"threadId":"t","text":"Replacement"},{"threadId":"missing","text":"Cannot save"}]})).is_err());
+        assert!(
+            s.call(&json!({"op":"write","drafts":[{"threadId":"t","text":null}]}))
+                .is_err()
+        );
+        assert_eq!(
+            s.call(&json!({"op":"draft","threadId":"t"})).unwrap()["text"],
+            "Draftsecret λ\nUnfinished reply"
+        );
+        s.call(&json!({"op":"write","drafts":[{"threadId":"t","text":""}]}))
+            .unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"draft","threadId":"t"})).unwrap()["text"],
+            ""
+        );
+        assert_eq!(
+            s.db.query_row("SELECT count(*) FROM drafts", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
     #[test]
     fn command_search_finds_titles_projects_messages_and_subagents_without_duplicates() {
@@ -559,7 +619,7 @@ mod tests {
             .unwrap();
         original
             .db
-            .execute_batch("DROP INDEX message_excerpt_page; DROP INDEX message_thread_lookup; CREATE INDEX message_page ON messages(thread_id,seq);
+            .execute_batch("DROP TABLE drafts; DROP INDEX message_excerpt_page; DROP INDEX message_thread_lookup; CREATE INDEX message_page ON messages(thread_id,seq);
                 ALTER TABLE messages DROP COLUMN revision;
                 ALTER TABLE threads DROP COLUMN model;
                 ALTER TABLE threads DROP COLUMN effort;
@@ -606,8 +666,17 @@ mod tests {
             "t"
         );
         upgraded.call(&json!({"op":"write","messages":[{"threadId":"t","id":"m","kind":"assistant","text":"Updated history"}]})).unwrap();
+        upgraded
+            .call(&json!({"op":"write","drafts":[{"threadId":"t","text":"Keep after reopening"}]}))
+            .unwrap();
         drop(upgraded);
         let mut reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .call(&json!({"op":"draft","threadId":"t"}))
+                .unwrap()["text"],
+            "Keep after reopening"
+        );
         assert_eq!(
             reopened.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["model"],
             "test-model"

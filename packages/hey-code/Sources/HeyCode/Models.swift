@@ -209,16 +209,54 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     public private(set) var loading = false
     public var error: String?
     public var delivery = "steer"
+    public private(set) var draftSaveError: String?
     public private(set) var pending = Set<String>()
     @ObservationIgnored private var generation = 0
-    private var drafts: [String: String] = [:]
+    private var drafts: [String: (text: String, revision: Int)] = [:]
+    @ObservationIgnored private var dirtyDrafts = Set<String>()
+    @ObservationIgnored private var draftSaveTask: Task<Void, Error>?
     @ObservationIgnored private var refreshing = false
     @ObservationIgnored private var refreshAgain = false
     @ObservationIgnored private var refreshAfterLoading = false
     @ObservationIgnored var followsLatest = true
     public var draft: String {
-        get { thread.flatMap { drafts[$0.id] } ?? "" }
-        set { if let id = thread?.id { drafts[id] = newValue } }
+        get { thread.flatMap { drafts[$0.id]?.text } ?? "" }
+        set { if let id = thread?.id { setDraft(newValue, for: id) } }
+    }
+    private func setDraft(_ text: String, for id: String) {
+        guard drafts[id]?.text != text else { return }
+        drafts[id] = (text, (drafts[id]?.revision ?? 0) + 1)
+        dirtyDrafts.insert(id); _ = saveDrafts()
+    }
+    private func discardSavedDraft(_ id: String) {
+        if thread?.id != id && !dirtyDrafts.contains(id) && !pending.contains("send:\(id)") { drafts.removeValue(forKey: id) }
+    }
+    private func saveDrafts() -> Task<Void, Error> {
+        if let draftSaveTask { return draftSaveTask }
+        let task = Task<Void, Error> {
+            defer { draftSaveTask = nil }
+            do {
+                // Coalesce input without waiting for the user to stop typing.
+                try await Task.sleep(for: .milliseconds(250))
+                while !dirtyDrafts.isEmpty {
+                    let snapshot = Dictionary(uniqueKeysWithValues: dirtyDrafts.compactMap { id in drafts[id].map { (id, $0) } })
+                    try await store.write(["drafts": snapshot.map { ["threadId": $0.key, "text": $0.value.text] }])
+                    for (id, saved) in snapshot {
+                        if drafts[id]?.revision == saved.revision { dirtyDrafts.remove(id) }
+                        discardSavedDraft(id)
+                    }
+                }
+                draftSaveError = nil
+            } catch {
+                draftSaveError = "Could not save draft: \(error.localizedDescription)"
+                throw error
+            }
+        }
+        draftSaveTask = task; return task
+    }
+    /// Hosts await this before closing their store or terminating the application.
+    public func flushDrafts() async throws {
+        while !dirtyDrafts.isEmpty || draftSaveTask != nil { try await saveDrafts().value }
     }
     public init(store: HistoryStore) { self.store = store }
     public var active: Bool { ["running", "starting", "queued", "waiting"].contains(thread?.status ?? "") }
@@ -227,13 +265,18 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     public func open(_ id: String) async {
         generation += 1; let current = generation
         loading = true; error = nil
+        if !dirtyDrafts.isEmpty { _ = saveDrafts() }
         defer { finishLoading(current) }
         do {
             let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
             let page: TranscriptPage = try await store.call(["op": "messages", "threadId": id, "limit": 80])
+            let saved: DraftText? = drafts[id] == nil ? try await store.call(["op": "draft", "threadId": id]) : nil
             guard current == generation else { return }
             guard let thread = detail.thread else { throw CodeError(message: "This conversation is no longer available") }
+            let previousID = self.thread?.id
             self.thread = thread; subagents = detail.subagents; hasMoreSubagents = detail.hasMoreSubagents; items = page.items
+            if drafts[id] == nil { drafts[id] = (saved?.text ?? "", 0) }
+            if let previousID { discardSavedDraft(previousID) }
             hasOlder = page.hasOlder; hasNewer = page.hasNewer; followsLatest = true; scrollToLatest = true; revision += 1
             delivery = thread.provider == "codex" ? "steer" : "queue"
         } catch { if current == generation { self.error = error.localizedDescription } }
@@ -312,12 +355,13 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     public func send(alternate: Bool = false) async {
         guard !loading, !configuringModel, let thread, let send = actions.send, !pending.contains("send:\(thread.id)") else { return }
         let text = draft; guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        let lock = "send:\(thread.id)"; pending.insert(lock); defer { pending.remove(lock) }
+        let draftRevision = drafts[thread.id]?.revision
+        let lock = "send:\(thread.id)"; pending.insert(lock); defer { pending.remove(lock); discardSavedDraft(thread.id) }
         let selectedDelivery = alternate ? (delivery == "queue" ? "steer" : "queue") : delivery
         let mode = active ? (thread.provider == "codex" ? selectedDelivery : "queue") : "send"
         do {
             try await send(thread.id, text, mode)
-            if drafts[thread.id] == text { drafts[thread.id] = "" }
+            if drafts[thread.id]?.revision == draftRevision { setDraft("", for: thread.id) }
         } catch { if self.thread?.id == thread.id { self.error = error.localizedDescription } }
     }
     public func stop() async {

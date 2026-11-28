@@ -53,6 +53,7 @@ public struct CodeError: LocalizedError {
     public init(message: String) { self.message = message }
     public var errorDescription: String? { message }
 }
+struct DraftText: Decodable { let text: String }
 
 /// Rust owns SQLite; this actor serializes its handle and keeps disk/query work off the UI thread.
 public actor HistoryStore {

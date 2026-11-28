@@ -31,11 +31,15 @@ Use `--fixture /absolute/path/new-fixture.db --screenshots /absolute/path/output
 
 Open the store with `try await HistoryStore(path: path)`, create `NavigationModel` and `ConversationModel`, then pass the models to `HeyCodeWindow`. Set `conversation.actions` to the orchestrator’s send, stop, goal, and new-thread handlers. Each action receives the exact conversation/project ID. Send delivery is `send`, `steer`, or `queue`; Claude active replies queue. Controls do not start providers themselves.
 
+Drafts save per conversation in SQLite, with input coalesced for 250 ms on the store actor. Hosts must await `conversation.flushDrafts()` before shutdown; the standalone app does this and cancels normal exit if saving fails. Failed saves retain the text for retry. Successful sends clear only the draft revision they sent, preserving edits made during the request.
+
 Supply the host's available `ChatModel` entries through `conversation.models` and set `actions.configureModel(threadID, modelID, effort)`. That handler configures the provider for the next request and persists `model` and `effort` before returning; `nil` effort means the provider default. The picker stays within the conversation's provider. Unsupported efforts reset to default when changing models. Sending is disabled during pending model changes; failed changes preserve the previous selection and draft. Settings refresh reads only metadata. Without a handler/catalog, the composer displays the recorded model without editable controls.
 
 `ProjectSidebar` reports new-chat intent through a parameterless callback. `NavigationModel.createThread(using:)` resolves the explicit project filter, then the selected conversation's project (including subagents), then the first loaded project. Duplicate creation is blocked while pending; a late result does not replace a newer navigation selection.
 
 `HistoryStore.write` accepts native JSON-shaped `projects`, `threads`, and `messages` arrays. Projects have `id/title/path/environment`; threads have `id/projectId/title/provider/status/updatedAt`, optional `goal`, and optional `parentId` for subagents. Messages have `threadId/id/kind/text/status`; kinds are `user`, `assistant`, `tool`, or `reasoning`. Writes are transactional and message IDs are idempotent per thread. Stream by updating the same message ID, then call `conversation.refreshLatest()`. Refresh navigation only when its metadata changes.
+
+`drafts` writes contain `threadId/text`; an empty string deletes the saved draft. Read with `{"op":"draft","threadId":"…"}`. Drafts do not enter search indexes, change activity order, or become transcript messages.
 
 On existing projects, omitted `path` and `environment` are preserved; on existing threads, omitted `status`, `updatedAt`, `goal`, `parentId`, `model`, and `effort` are preserved. Explicit values replace them, including empty project strings, `idle`, timestamp `0`, or `null` for goal/parent/model/effort. A goal or model edit therefore keeps the execution state and sidebar activity order. Changing a thread's provider clears any omitted model/effort so the old provider's settings cannot carry over.
 
@@ -79,7 +83,7 @@ Logs must be append-only. Detected truncation, replacement, or changes at the sa
 - Search uses SQLite FTS5 across the full catalog, including projects not loaded in the sidebar. Conversation search intersects the title with an exact project token in the index, avoiding global title-match lists for each project. Existing search indexes migrate transactionally. Database files are created with owner-only permissions.
 - Cmd+K indexes full message text in Rust without copying bodies into Swift. Existing databases build missing search indexes transactionally; text edits update FTS, while status-only updates leave it alone. Search matches internal row IDs, uses a compact message-owner index, and deduplicates and pages before loading display metadata. Activity cursors preserve ordering. Broad queries still process all matching postings: common-word searches on the stress fixture measured 39 ms median, 53 ms p95, and 256 ms for the first query. The UI executor remains free, but other operations on that store wait for the query.
 
-The native components have host-controlled replies/goals/subagents and preserve drafts across conversation switches. Draft persistence across app restarts is not connected yet.
+The native components have host-controlled replies/goals/subagents. Swift retains only the current, unsaved, and in-flight send drafts; other drafts recover from Rust storage when opened.
 
 ## Checks
 

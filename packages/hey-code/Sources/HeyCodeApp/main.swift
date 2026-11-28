@@ -53,6 +53,14 @@ import HeyCode
         } catch { fputs("hey-code: \(error.localizedDescription)\n", stderr); exit(EXIT_FAILURE) } }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let conversation else { return .terminateNow }
+        Task {
+            do { try await conversation.flushDrafts(); sender.reply(toApplicationShouldTerminate: true) }
+            catch { window?.makeKeyAndOrderFront(nil); sender.reply(toApplicationShouldTerminate: false) }
+        }
+        return .terminateLater
+    }
     func seed(_ store: HistoryStore) async throws {
         let titles = ["Orchestrator", "Poe", "Personal tools", "Design system"]
         let ids = ["core", "poe", "tools", "design"]
