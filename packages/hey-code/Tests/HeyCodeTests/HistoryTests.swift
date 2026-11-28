@@ -274,6 +274,36 @@ final class HistoryTests: XCTestCase {
         XCTAssertNil(missing); XCTAssertEqual(targets.count, 4)
         XCTAssertEqual(navigation.error, "The selected conversation is no longer available.")
     }
+    @MainActor func testProjectSwitchKeepsItsScopeWhenADelayedSearchStarts() async throws {
+        let store = try HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "a", "title": "First"], ["id": "b", "title": "Second"]], "threads": [
+            ["id": "ta", "projectId": "a", "title": "Work in first", "provider": "codex"],
+            ["id": "tb", "projectId": "b", "title": "Work in second", "provider": "claude"],
+        ]])
+        let navigation = NavigationModel(store: store)
+        await navigation.refresh()
+        let target = try XCTUnwrap(navigation.groups.first { $0.project.id == "b" }?.project)
+        for scope in [Optional(target), nil] {
+            let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+            let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+            defer { release.signal() }
+            XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+            let switching = Task { await navigation.refresh(project: scope) }
+            for _ in 0..<100 { if navigation.isLoading { break }; try await Task.sleep(for: .milliseconds(2)) }
+            XCTAssertTrue(navigation.isLoading)
+            XCTAssertEqual(navigation.selectedProject?.id, scope?.id, "Project intent must update before a query finishes")
+            XCTAssertTrue(navigation.groups.allSatisfy { $0.project.id == scope?.id }, "Previous project rows must not remain actionable under the new scope")
+            navigation.search = "Work"
+            var startedSearch = false
+            let searching = Task { startedSearch = true; await navigation.searchThreads() }
+            for _ in 0..<100 { if startedSearch { break }; try await Task.sleep(for: .milliseconds(2)) }
+            release.signal(); await held.value; await switching.value; await searching.value
+            XCTAssertEqual(navigation.selectedProject?.id, scope?.id)
+            XCTAssertEqual(navigation.groups.map(\.project.id), scope == nil ? ["a", "b"] : ["b"])
+            XCTAssertEqual(navigation.groups.flatMap { $0.threads.map(\.thread.id) }, scope == nil ? ["ta", "tb"] : ["tb"])
+            XCTAssertFalse(navigation.isLoading); XCTAssertNil(navigation.error)
+        }
+    }
     @MainActor func testDelayedCreationDoesNotDuplicateOrReplaceANewerSelection() async throws {
         let store = try await seeded(), navigation = NavigationModel(store: store)
         await navigation.refresh(); navigation.selectedThreadID = "a"

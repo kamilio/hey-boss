@@ -35,21 +35,30 @@ import Observation
     public init(store: HistoryStore) { self.store = store }
     public func refresh(project: Project? = nil, append: Bool = false) async {
         guard !append || !isLoading else { return }
-        if !append && project?.id != selectedProject?.id { navigationContext += 1 }
+        let changedScope = project?.id != selectedProject?.id
         generation += 1; let current = generation, query = search
-        let appending = append && loadedQuery == query && selectedProject?.id == project?.id
+        let appending = append && project == nil && loadedQuery == query && !changedScope
+        selectedProject = project
+        if changedScope {
+            navigationContext += 1
+            groups = []; hasMoreProjects = false; revision += 1
+        }
         isLoading = true
         defer { if current == generation { isLoading = false } }
         do {
-            var request: [String: Any] = ["op": "projects", "limit": 80, "threadQuery": query]
-            if appending, let last = groups.last?.project { request["afterTitle"] = last.title; request["afterId"] = last.id }
-            let page: Page<Project> = try await store.call(request)
+            let next: [ProjectGroup], more: Bool
+            if let project {
+                next = [ProjectGroup(project)]; more = false
+            } else {
+                var request: [String: Any] = ["op": "projects", "limit": 80, "threadQuery": query]
+                if appending, let last = groups.last?.project { request["afterTitle"] = last.title; request["afterId"] = last.id }
+                let page: Page<Project> = try await store.call(request)
+                next = page.items.map(ProjectGroup.init); more = page.hasMore
+            }
             guard current == generation, query == search, !Task.isCancelled else { return }
-            selectedProject = project
-            let next = project.map { [ProjectGroup($0)] } ?? page.items.map(ProjectGroup.init)
             if appending { groups += next } else { groups = next }
             loadedQuery = query
-            hasMoreProjects = project == nil && page.hasMore; revision += 1; error = nil
+            hasMoreProjects = more; revision += 1; error = nil
             // Populate only a small initial group set. Other groups load when expanded.
             for group in groups.prefix(6) where !group.loaded {
                 guard current == generation, !Task.isCancelled else { return }
@@ -71,7 +80,9 @@ import Observation
             guard current == group.request, query == search, groups.contains(where: { $0 === group }) else { return }
             if appending { group.threads += page.items.map(ThreadNode.init) } else { group.threads = page.items.map(ThreadNode.init) }
             group.loaded = true; group.hasMore = page.hasMore; revision += 1
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            if current == group.request, query == search, groups.contains(where: { $0 === group }) { self.error = error.localizedDescription }
+        }
     }
     public func searchThreads() async {
         await refresh(project: selectedProject)

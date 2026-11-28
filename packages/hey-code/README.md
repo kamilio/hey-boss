@@ -47,12 +47,13 @@ Logs must be append-only. Detected truncation, replacement, or changes at the sa
 - Queries return 80 rows by default, with a hard maximum of 200. Swift retains at most 160 transcript rows.
 - Transcript pages carry an 8,192-character excerpt per item. Full text stays in SQLite; the core’s `item` operation retrieves up to 1 MiB for a focused detail view. The current UI marks excerpts explicitly.
 - Project and conversation lists load in pages. AppKit reuses visible cells. Transcripts never enter navigation state.
+- A project switch updates its scope before disk reads, so delayed searches cannot restore the previous scope. A selected project queries its conversations directly without searching the full project catalog.
 - Parent metadata fetches two subagent previews. The searchable native subagent picker loads 80 children per page; indexed creation-order cursors stay stable when children change status. Nested conversations link back to their parent.
 - Swift uses CoreText to measure visible transcript rows and estimates offscreen heights. Text/height caches and expanded-tool state stay within the current history window; deferred measurements preserve the reader’s scroll anchor.
 - Live replies follow the bottom. Scrolling upward or paging into older history pins the current window while status, goals, subagents, and visible message edits keep updating. “Latest” resumes following. Metadata-only updates do not reload transcript rows, and pending refreshes cannot overwrite a newly selected conversation or an in-flight history page.
 - Refreshes send the retained message revisions to Rust. SQLite returns page order and only changed excerpts; Swift reuses the other messages. Both host writes and imported edits advance revisions. Existing databases migrate transactionally without replacing history.
 - Rust queries and decoding run through a serial actor off the main UI actor. Markdown conversion is cached only for the bounded transcript window.
-- Search uses SQLite FTS5 across the full catalog, including projects not loaded in the sidebar. Database files are created with owner-only permissions.
+- Search uses SQLite FTS5 across the full catalog, including projects not loaded in the sidebar. Conversation search intersects the title with an exact project token in the index, avoiding global title-match lists for each project. Existing search indexes migrate transactionally. Database files are created with owner-only permissions.
 
 The native components have host-controlled replies/goals/subagents and preserve drafts across conversation switches. Draft persistence across app restarts is not connected yet.
 
@@ -67,10 +68,12 @@ cargo run --locked --release -p hey-code-core --example benchmark -- "$PWD/out/h
 cargo run --locked --release -p hey-code-core --example import_benchmark -- "$PWD/out/hey-code-import-stress"
 ```
 
-The benchmark requires a new path. It writes a disk-backed fixture with 1,000 projects, 50,000 conversations, 10,000 subagents, and 100,000 messages in one conversation; reports 100 warm-query samples including JSON encoding. It measures core query latency, not end-to-end UI frame time. Remove the fixture after inspecting results.
+The benchmark requires a new path. It writes a disk-backed fixture with 1,000 projects, 50,000 conversations (10,000 in one project), 10,000 subagents, and 100,000 messages in one conversation; reports 100 warm-query samples including JSON encoding. It covers common, rare, and missing title matches and measures core query latency, not end-to-end UI frame time. Remove the fixture after inspecting results.
 
 The import benchmark requires a new directory. It measures importing a 100,000-message JSONL file, repeated unchanged checks, and a one-record append. Remove that fixture directory after inspecting results.
 
 The native performance test opens real AppKit windows with 2,080 saved messages and maximum-length excerpts, then measures 20 streaming updates, resizes, scrolls, and conversation switches. Its `NATIVE_PERFORMANCE` JSON measures layout/display completion, not GPU presentation. Refresh timing includes the 16 ms coalescing delay; the initial measurement includes first-window construction. It also compares full-page and changed-message reads, including Swift decoding, and checks row reuse and text fit. Native regression tests verify paging/resize anchors and the full-text control when a streaming message first exceeds the excerpt limit.
+
+The native catalog test indexes 1,000 projects and 50,000 chats, then measures 20 switches between all projects and one project with a broad conversation search. `NATIVE_CATALOG_PERFORMANCE` includes query and native outline layout/display completion. It verifies bounded loaded metadata and reuse of visible rows.
 
 Layout reference: [T3 Code](https://github.com/pingdotgg/t3code). Its MIT notice is retained in [T3-LICENSE](T3-LICENSE).

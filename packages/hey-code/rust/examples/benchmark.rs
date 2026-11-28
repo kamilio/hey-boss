@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     store.call(&json!({"op":"write","projects":(0..1000).map(|i|json!({"id":format!("p{i}"),"title":format!("Project {i:04}"),"path":format!("/work/p{i}"),"environment":"Fixture"})).collect::<Vec<_>>()}))?;
     for batch in 0..50 {
-        store.call(&json!({"op":"write","threads":(0..1000).map(|i|{let n=batch*1000+i;json!({"id":format!("t{n}"),"projectId":format!("p{}",n/50),"title":format!("Conversation {n:05}"),"provider":if n%2==0{"codex"}else{"claude"},"status":"completed","updatedAt":n})}).collect::<Vec<_>>()}))?;
+        store.call(&json!({"op":"write","threads":(0..1000).map(|i|{let n=batch*1000+i;json!({"id":format!("t{n}"),"projectId":format!("p{}",if n<10000 {0} else {n/50}),"title":format!("Conversation {n:05}"),"provider":if n%2==0{"codex"}else{"claude"},"status":"completed","updatedAt":n})}).collect::<Vec<_>>()}))?;
     }
     for batch in 0..100 {
         store.call(&json!({"op":"write","messages":(0..1000).map(|i|json!({"threadId":"t0","id":format!("m{}",batch*1000+i),"kind":"assistant","text":"A long-running conversation with persisted tool activity and replies. ".repeat(8)})).collect::<Vec<_>>()}))?;
@@ -49,8 +49,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "thread_search",
             json!({"op":"threads","projectId":"p999","query":"Conversation 499"}),
         ),
+        (
+            "thread_common_word",
+            json!({"op":"threads","projectId":"p999","query":"Conversation"}),
+        ),
+        (
+            "large_project_common",
+            json!({"op":"threads","projectId":"p0","query":"Conversation"}),
+        ),
+        (
+            "large_project_rare",
+            json!({"op":"threads","projectId":"p0","query":"Conversation 00000"}),
+        ),
+        (
+            "large_project_missing",
+            json!({"op":"threads","projectId":"p0","query":"No such title"}),
+        ),
     ];
-    let mut results = json!({"projectCount":1000,"conversationCount":50000,"subagentCount":10000,"messageCount":100000,"importMs":import_ms,"fixture":path});
+    let mut results = json!({"projectCount":1000,"conversationCount":50000,"largestProjectConversations":10000,"subagentCount":10000,"messageCount":100000,"importMs":import_ms,"fixture":path});
     for (name, request) in requests {
         let mut times = Vec::new();
         let mut rows = 0;

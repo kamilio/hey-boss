@@ -55,16 +55,25 @@ impl Store {
           CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,title TEXT NOT NULL,path TEXT NOT NULL DEFAULT '',environment TEXT NOT NULL DEFAULT '');
           CREATE INDEX IF NOT EXISTS project_order ON projects(title COLLATE NOCASE,id);
           CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),title TEXT NOT NULL,provider TEXT NOT NULL,status TEXT NOT NULL,updated_at INTEGER NOT NULL,goal TEXT,parent_id TEXT);
-          CREATE INDEX IF NOT EXISTS thread_order ON threads(project_id,updated_at DESC,id);
+          CREATE INDEX IF NOT EXISTS thread_root_order ON threads(project_id,updated_at DESC,id) WHERE parent_id IS NULL;
+          DROP INDEX IF EXISTS thread_order;
           CREATE INDEX IF NOT EXISTS thread_parent ON threads(parent_id);
           CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,thread_id TEXT NOT NULL REFERENCES threads(id),item_id TEXT NOT NULL,kind TEXT NOT NULL,text TEXT NOT NULL,text_chars INTEGER NOT NULL,status TEXT NOT NULL DEFAULT '',revision INTEGER NOT NULL DEFAULT 0,UNIQUE(thread_id,item_id));
           CREATE INDEX IF NOT EXISTS message_page ON messages(thread_id,seq);
           CREATE VIRTUAL TABLE IF NOT EXISTS project_search USING fts5(id UNINDEXED,title,path,environment);
-          CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(id UNINDEXED,title);
+          CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(id UNINDEXED,title,project_key);
           CREATE TRIGGER IF NOT EXISTS project_insert AFTER INSERT ON projects BEGIN INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;
-          CREATE TRIGGER IF NOT EXISTS project_update AFTER UPDATE ON projects BEGIN DELETE FROM project_search WHERE rowid=old.rowid; INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;
-          CREATE TRIGGER IF NOT EXISTS thread_insert AFTER INSERT ON threads BEGIN INSERT INTO thread_search(rowid,id,title) VALUES(new.rowid,new.id,new.title); END;
-          CREATE TRIGGER IF NOT EXISTS thread_update AFTER UPDATE OF title ON threads WHEN old.title != new.title BEGIN DELETE FROM thread_search WHERE rowid=old.rowid; INSERT INTO thread_search(rowid,id,title) VALUES(new.rowid,new.id,new.title); END;")?;
+          CREATE TRIGGER IF NOT EXISTS project_update AFTER UPDATE ON projects BEGIN DELETE FROM project_search WHERE rowid=old.rowid; INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;")?;
+        let scoped_search: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_search') WHERE name='project_key')", [], |r| r.get(0))?;
+        if !scoped_search {
+            tx.execute_batch("DROP TRIGGER IF EXISTS thread_insert; DROP TRIGGER IF EXISTS thread_update;
+                DROP TABLE thread_search;
+                CREATE VIRTUAL TABLE thread_search USING fts5(id UNINDEXED,title,project_key);
+                INSERT INTO thread_search(rowid,id,title,project_key) SELECT rowid,id,title,hex(project_id) FROM threads;")?;
+        }
+        // Hex keeps arbitrary project IDs in one exact FTS token, including punctuation-only IDs.
+        tx.execute_batch("CREATE TRIGGER IF NOT EXISTS thread_insert AFTER INSERT ON threads BEGIN INSERT INTO thread_search(rowid,id,title,project_key) VALUES(new.rowid,new.id,new.title,hex(new.project_id)); END;
+            CREATE TRIGGER IF NOT EXISTS thread_update AFTER UPDATE OF title,project_id ON threads WHEN old.title != new.title OR old.project_id != new.project_id BEGIN DELETE FROM thread_search WHERE rowid=old.rowid; INSERT INTO thread_search(rowid,id,title,project_key) VALUES(new.rowid,new.id,new.title,hex(new.project_id)); END;")?;
         let has_revision: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='revision')",
             [],
@@ -123,7 +132,7 @@ impl Store {
         let query = search(&v["query"]);
         let thread_query = search(&v["threadQuery"]);
         let max = limit(v);
-        let mut stmt=self.db.prepare_cached("SELECT id,title,path,environment FROM projects WHERE (?1='' OR id IN(SELECT id FROM project_search WHERE project_search MATCH ?1)) AND (?5='' OR id IN(SELECT t.project_id FROM thread_search JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ?5 AND t.parent_id IS NULL)) AND (title COLLATE NOCASE>?2 OR (title COLLATE NOCASE=?2 AND id>?3)) ORDER BY title COLLATE NOCASE,id LIMIT ?4")?;
+        let mut stmt=self.db.prepare_cached("SELECT id,title,path,environment FROM projects WHERE (?1='' OR id IN(SELECT id FROM project_search WHERE project_search MATCH ?1)) AND (?5='' OR id IN(SELECT t.project_id FROM thread_search JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('title: ('||?5||')') AND t.parent_id IS NULL)) AND (title COLLATE NOCASE>?2 OR (title COLLATE NOCASE=?2 AND id>?3)) ORDER BY title COLLATE NOCASE,id LIMIT ?4")?;
         let items=stmt.query_map(params![query,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,thread_query],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let more = items.len() > max;
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
@@ -131,7 +140,12 @@ impl Store {
     fn threads(&self, v: &Value) -> Result<Value> {
         let query = search(&v["query"]);
         let max = limit(v);
-        let mut stmt=self.db.prepare_cached("SELECT id,title,provider,status,updated_at,project_id FROM threads WHERE project_id=?1 AND parent_id IS NULL AND (?2='' OR id IN(SELECT id FROM thread_search WHERE thread_search MATCH ?2)) AND (updated_at<?3 OR (updated_at=?3 AND id>?4)) ORDER BY updated_at DESC,id LIMIT ?5")?;
+        let sql = if query.is_empty() {
+            "SELECT id,title,provider,status,updated_at,project_id FROM threads WHERE project_id=?1 AND parent_id IS NULL AND (updated_at<?3 OR (updated_at=?3 AND id>?4)) ORDER BY updated_at DESC,id LIMIT ?5"
+        } else {
+            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id FROM thread_search CROSS JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('project_key: \"'||hex(?1)||'\" AND title: ('||?2||')') AND t.project_id=?1 AND t.parent_id IS NULL AND (t.updated_at<?3 OR (t.updated_at=?3 AND t.id>?4)) ORDER BY t.updated_at DESC,t.id LIMIT ?5"
+        };
+        let mut stmt = self.db.prepare_cached(sql)?;
         let items=stmt.query_map(params![string(v,"projectId")?,query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let more = items.len() > max;
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
@@ -149,7 +163,7 @@ impl Store {
     fn subagents(&self, v: &Value) -> Result<Value> {
         let max = limit(v);
         // The parent index includes rowid. Creation order stays stable during status updates.
-        let mut stmt = self.db.prepare_cached("SELECT rowid,id,project_id,title,provider,status,updated_at FROM threads WHERE parent_id=?1 AND rowid<?2 AND (?3='' OR rowid IN(SELECT rowid FROM thread_search WHERE thread_search MATCH ?3)) ORDER BY rowid DESC LIMIT ?4")?;
+        let mut stmt = self.db.prepare_cached("SELECT rowid,id,project_id,title,provider,status,updated_at FROM threads WHERE parent_id=?1 AND rowid<?2 AND (?3='' OR rowid IN(SELECT rowid FROM thread_search WHERE thread_search MATCH ('title: ('||?3||')'))) ORDER BY rowid DESC LIMIT ?4")?;
         let items = stmt.query_map(params![string(v,"parentId")?,v["before"].as_i64().unwrap_or(i64::MAX),search(&v["query"]),(max+1) as i64], |r| Ok(json!({"sequence":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?,"projectId":r.get::<_,String>(2)?,"title":r.get::<_,String>(3)?,"provider":r.get::<_,String>(4)?,"status":r.get::<_,String>(5)?,"updatedAt":r.get::<_,i64>(6)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let more = items.len() > max;
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
@@ -349,7 +363,7 @@ mod tests {
         assert_eq!(pinned["hasNewer"], true);
     }
     #[test]
-    fn revision_migration_preserves_existing_history_and_sequence() {
+    fn schema_migrations_preserve_existing_history_and_sequence() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../.build/revision-migration-{}-{}.db",
             std::process::id(),
@@ -366,7 +380,13 @@ mod tests {
             .unwrap();
         original
             .db
-            .execute_batch("ALTER TABLE messages DROP COLUMN revision")
+            .execute_batch("ALTER TABLE messages DROP COLUMN revision;
+                DROP INDEX thread_root_order; CREATE INDEX thread_order ON threads(project_id,updated_at DESC,id);
+                DROP TRIGGER thread_insert; DROP TRIGGER thread_update; DROP TABLE thread_search;
+                CREATE VIRTUAL TABLE thread_search USING fts5(id UNINDEXED,title);
+                INSERT INTO thread_search(rowid,id,title) SELECT rowid,id,title FROM threads;
+                CREATE TRIGGER thread_insert AFTER INSERT ON threads BEGIN INSERT INTO thread_search(rowid,id,title) VALUES(new.rowid,new.id,new.title); END;
+                CREATE TRIGGER thread_update AFTER UPDATE OF title ON threads WHEN old.title != new.title BEGIN DELETE FROM thread_search WHERE rowid=old.rowid; INSERT INTO thread_search(rowid,id,title) VALUES(new.rowid,new.id,new.title); END;")
             .unwrap();
         drop(original);
         let mut upgraded = Store::open(&path).unwrap();
@@ -374,6 +394,23 @@ mod tests {
             .call(&json!({"op":"messages","threadId":"t"}))
             .unwrap();
         assert_eq!(old_page, new_page);
+        let found = upgraded
+            .call(&json!({"op":"threads","projectId":"p","query":"Saved"}))
+            .unwrap();
+        assert_eq!(found["items"][0]["id"], "t");
+        upgraded.call(&json!({"op":"write","threads":[{"id":"t","projectId":"p","title":"Renamed chat","provider":"codex"}]})).unwrap();
+        assert_eq!(
+            upgraded
+                .call(&json!({"op":"threads","projectId":"p","query":"Saved"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        assert_eq!(
+            upgraded
+                .call(&json!({"op":"threads","projectId":"p","query":"Renamed"}))
+                .unwrap()["items"][0]["id"],
+            "t"
+        );
         upgraded.call(&json!({"op":"write","messages":[{"threadId":"t","id":"m","kind":"assistant","text":"Updated history"}]})).unwrap();
         drop(upgraded);
         let mut reopened = Store::open(&path).unwrap();
@@ -385,6 +422,65 @@ mod tests {
         assert_eq!(updated["items"][0]["text"], "Updated history");
         drop(reopened);
         std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn title_search_preserves_exact_project_ownership_and_paging() {
+        let mut s = store();
+        let ids = ["A-b", "A/b", "!!!", "日本/🔧"];
+        for (i, id) in ids.iter().enumerate() {
+            s.call(&json!({"op":"write","projects":[{"id":id,"title":format!("Project {i}")}],"threads":[{"id":format!("s{i}"),"projectId":id,"title":"Shared topic","provider":"codex"}]})).unwrap();
+            let page = s
+                .call(&json!({"op":"threads","projectId":id,"query":"Sha top"}))
+                .unwrap();
+            assert_eq!(page["items"].as_array().unwrap().len(), 1);
+            assert_eq!(page["items"][0]["id"], format!("s{i}"));
+        }
+        s.call(&json!({"op":"write","threads":[{"id":"child","projectId":"A-b","parentId":"s0","title":"Worker","provider":"claude"}]})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"threads","projectId":"A-b","query":"412D62"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        assert_eq!(
+            s.call(&json!({"op":"projects","threadQuery":"412D62"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        assert_eq!(
+            s.call(&json!({"op":"subagents","parentId":"s0","query":"412D62"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        s.call(&json!({"op":"write","threads":[{"id":"s0","projectId":"A/b","title":"Shared topic","provider":"codex"}]})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"threads","projectId":"A-b","query":"Shared"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        assert_eq!(
+            s.call(&json!({"op":"threads","projectId":"A/b","query":"Shared"}))
+                .unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        s.call(&json!({"op":"write","threads":(0..300).map(|i|json!({"id":format!("page{i}"),"projectId":"!!!","title":format!("Paged match {i}"),"provider":"claude","updatedAt":i/3})).collect::<Vec<_>>()})).unwrap();
+        let mut request = json!({"op":"threads","projectId":"!!!","query":"Paged mat","limit":37});
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = s.call(&request).unwrap();
+            for item in page["items"].as_array().unwrap() {
+                assert!(seen.insert(item["id"].as_str().unwrap().to_owned()));
+            }
+            if page["hasMore"] != true {
+                break;
+            }
+            let last = page["items"].as_array().unwrap().last().unwrap();
+            request["afterTime"] = last["updatedAt"].clone();
+            request["afterId"] = last["id"].clone();
+        }
+        assert_eq!(seen.len(), 300);
     }
     #[test]
     fn search_and_transaction_failure() {
