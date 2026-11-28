@@ -138,9 +138,9 @@ final class NativePerformanceTests: XCTestCase {
         try await store.write(["projects": [["id": "p", "title": "Native stress"]], "threads": [["id": "t", "projectId": "p", "title": "Long native transcript", "provider": "codex", "status": "running"]]])
         let text = String(repeating: "**Native history** with `code` and selectable text. A paragraph that wraps across the window.\n\n", count: 100)
         for batch in 0..<2 {
-            try await store.write(["messages": (0..<1000).map { ["threadId": "t", "id": "m\(batch * 1000 + $0)", "kind": "assistant", "text": "Message \(batch * 1000 + $0)\n" + text] }])
+            try await store.write(["messages": (0..<1000).map { ["threadId": "t", "id": "m\(batch * 1000 + $0)", "kind": "assistant", "text": "Message \(batch * 1000 + $0)\n\n" + text] }])
         }
-        try await store.write(["threads": [["id": "other", "projectId": "p", "title": "Other conversation", "provider": "claude"]], "messages": (1920..<2000).map { ["threadId": "other", "id": "m\($0)", "kind": "assistant", "text": "Other \($0)\n" + text] }])
+        try await store.write(["threads": [["id": "other", "projectId": "p", "title": "Other conversation", "provider": "claude"]], "messages": (1920..<2000).map { ["threadId": "other", "id": "m\($0)", "kind": "assistant", "text": "Other \($0)\n\n" + text] }])
         let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
         await navigation.refresh(); await conversation.open("t")
         let start = ContinuousClock.now
@@ -150,7 +150,7 @@ final class NativePerformanceTests: XCTestCase {
         let firstPaint = milliseconds(start.duration(to: .now))
         var refresh: [Double] = [], refreshModel: [Double] = [], refreshLayout: [Double] = [], fullRead: [Double] = [], changedRead: [Double] = [], resize: [Double] = [], scroll: [Double] = [], switching: [Double] = []
         for sample in 0..<20 {
-            try await store.write(["messages": [["threadId": "t", "id": "m1999", "kind": "assistant", "text": "Update \(sample)\n" + text]]])
+            try await store.write(["messages": [["threadId": "t", "id": "m1999", "kind": "assistant", "text": "Update \(sample)\n\n" + text]]])
             let (full, fullMilliseconds) = try await store.measuredPage(["op": "messages", "threadId": "t"])
             fullRead.append(fullMilliseconds)
             let known = Dictionary(uniqueKeysWithValues: conversation.items.map { (String($0.sequence), $0.revision) })

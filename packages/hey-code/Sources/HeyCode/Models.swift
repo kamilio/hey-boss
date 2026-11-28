@@ -295,11 +295,12 @@ import Observation
             hasOlder = page.hasOlder; hasNewer = page.hasNewer; scrollToLatest = false
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
-    public func send() async {
-        guard let thread, let send = actions.send, !pending.contains("send:\(thread.id)") else { return }
+    public func send(alternate: Bool = false) async {
+        guard !loading, let thread, let send = actions.send, !pending.contains("send:\(thread.id)") else { return }
         let text = draft; guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let lock = "send:\(thread.id)"; pending.insert(lock); defer { pending.remove(lock) }
-        let mode = active ? (thread.provider == "codex" ? delivery : "queue") : "send"
+        let selectedDelivery = alternate ? (delivery == "queue" ? "steer" : "queue") : delivery
+        let mode = active ? (thread.provider == "codex" ? selectedDelivery : "queue") : "send"
         do {
             try await send(thread.id, text, mode)
             if drafts[thread.id] == text { drafts[thread.id] = "" }

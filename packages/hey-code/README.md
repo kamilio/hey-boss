@@ -6,7 +6,11 @@ The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `Proj
 
 Typography follows T3's macOS system-font stack: 14-point primary text, 12-point secondary labels, and 11-point hints. Lucide outlines are bundled as cached native PDF templates, with 16-point sidebar controls and aligned project/conversation labels. The upstream icon license is in `LUCIDE-LICENSE`.
 
+Assistant text uses native Markdown blocks with 10.4-point paragraph gaps, tighter list spacing, and preserved code whitespace. Rendering stays cached within the retained transcript window. The native split view keeps the sidebar width while the window resizes; selection and hover use rounded, subtle fills in both appearances.
+
 Cmd+K opens the command palette from the composer or sidebar. It offers New thread, All projects, matching projects, and conversations across the complete saved history, including message bodies and subagents. Up/Down selects, Return opens, and Escape closes without changing the composer draft. Cmd+N creates a thread in the active project. Searches debounce for 100 ms, reject stale results, and page projects and threads separately.
+
+The native composer starts compact and grows with its draft, scrolling internally above 208 points. Return sends; Shift+Return inserts a line; Cmd+Return uses the alternate Codex follow-up action without changing the preferred action. Input-method composition keeps Return for confirming candidates. The single primary button stops an active run when the draft is empty and sends when there is text. Drafts and undo stay isolated between conversations. Model/effort selection, attachments, and voice controls are not connected yet.
 
 Project and subagent pickers support Up/Down and Return while searching. Selection follows the keyboard into view; pending searches cannot open results from the previous query.
 

@@ -15,7 +15,7 @@ public struct ProjectSidebar: View {
             HStack {
                 Text("hey-code").font(.system(size: 14, weight: .semibold))
                 Spacer()
-            }.padding(.horizontal, 18).frame(height: 36)
+            }.padding(.leading, 84).padding(.trailing, 18).frame(height: 52)
             HStack(spacing: 4) {
                 Button { searching = true } label: {
                     HStack(spacing: 8) {
@@ -171,10 +171,11 @@ private struct SidebarOutline: NSViewRepresentable {
     let open: (String) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true
+        let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
         let outline = Outline(); outline.headerView = nil
         outline.style = .inset; outline.backgroundColor = .clear; outline.rowHeight = 34; outline.usesAutomaticRowHeights = false; outline.intercellSpacing = NSSize(width: 0, height: 2)
         outline.indentationPerLevel = 22; outline.selectionHighlightStyle = .regular; outline.allowsEmptySelection = true
+        outline.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         let column = NSTableColumn(identifier: .init("conversation")); column.resizingMask = .autoresizingMask; outline.addTableColumn(column); outline.outlineTableColumn = column
         outline.delegate = context.coordinator; outline.dataSource = context.coordinator
         outline.setAccessibilityIdentifier("project-sidebar-tree"); scroll.documentView = outline; context.coordinator.outline = outline
@@ -262,6 +263,7 @@ private struct SidebarOutline: NSViewRepresentable {
             return index < group.threads.count ? group.threads[index] : group.more
         }
         func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool { item is ProjectGroup }
+        func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? { SidebarRow() }
         func outlineViewItemDidExpand(_ notification: Notification) {
             guard !applying, let group = notification.userInfo?["NSObject"] as? ProjectGroup else { return }
             collapsed.remove(group.project.id)
@@ -310,11 +312,36 @@ private struct SidebarOutline: NSViewRepresentable {
     }
 }
 
+private final class SidebarRow: NSTableRowView {
+    private var hovered = false
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+    override func drawSelection(in dirtyRect: NSRect) {
+        let rect = NSRect(x: visibleRect.minX, y: bounds.minY, width: visibleRect.width, height: bounds.height).insetBy(dx: 0.5, dy: 1)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+        NSColor.labelColor.withAlphaComponent(0.07).setFill(); path.fill()
+        NSColor.separatorColor.withAlphaComponent(0.35).setStroke(); path.lineWidth = 0.5; path.stroke()
+    }
+    override func drawBackground(in dirtyRect: NSRect) {
+        if hovered && !isSelected {
+            NSColor.labelColor.withAlphaComponent(0.035).setFill()
+            let rect = NSRect(x: visibleRect.minX, y: bounds.minY, width: visibleRect.width, height: bounds.height).insetBy(dx: 0.5, dy: 1)
+            NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
+        }
+    }
+}
+
 private final class SidebarCell: NSTableCellView {
     let label = NSTextField(labelWithString: ""), glyph = NSImageView(), dot = NSView()
     var bold = false
     override var backgroundStyle: NSView.BackgroundStyle {
-        didSet { label.textColor = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : (bold ? .labelColor : .secondaryLabelColor) }
+        didSet { label.textColor = backgroundStyle == .emphasized || bold ? .labelColor : .secondaryLabelColor }
     }
     override init(frame: NSRect) {
         super.init(frame: frame); label.lineBreakMode = .byTruncatingTail; label.maximumNumberOfLines = 1
@@ -325,16 +352,17 @@ private final class SidebarCell: NSTableCellView {
     required init?(coder: NSCoder) { fatalError() }
     func configure(title: String, status: String?, bold: Bool) {
         self.bold = bold; label.stringValue = title; label.font = .systemFont(ofSize: 14, weight: bold ? .medium : .regular)
-        label.textColor = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : (bold ? .labelColor : .secondaryLabelColor)
+        label.textColor = backgroundStyle == .emphasized || bold ? .labelColor : .secondaryLabelColor
         glyph.image = bold ? CodeIcon.folder : nil; glyph.isHidden = !bold; glyph.contentTintColor = .secondaryLabelColor
-        dot.isHidden = status == nil || status == "completed" || status == "idle"
+        dot.isHidden = !["running", "starting", "queued", "waiting", "failed"].contains(status ?? "")
         dot.layer?.backgroundColor = (status == "waiting" ? NSColor.systemOrange : status == "failed" ? .systemRed : .systemGreen).cgColor
         setAccessibilityLabel(status.map { "\(title), \($0)" } ?? title)
     }
     override func layout() {
         super.layout(); glyph.frame = NSRect(x: 0, y: (bounds.height - 16) / 2, width: 16, height: 16)
         let textX: CGFloat = bold ? 24 : 2
-        label.frame = NSRect(x: textX, y: (bounds.height - 20) / 2, width: max(0, bounds.width - textX - 18), height: 20)
-        dot.frame = NSRect(x: bounds.width - 10, y: 14, width: 5, height: 5)
+        let trailing = min(bounds.maxX, visibleRect.maxX)
+        label.frame = NSRect(x: textX, y: (bounds.height - 20) / 2, width: max(0, trailing - textX - 22), height: 20)
+        dot.frame = NSRect(x: trailing - 14, y: 14, width: 5, height: 5)
     }
 }

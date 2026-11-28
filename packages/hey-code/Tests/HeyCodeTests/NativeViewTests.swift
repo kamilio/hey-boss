@@ -4,6 +4,90 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testComposerGrowsAndHandlesNewlinesAlternateSendAndIsolatedUndo() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Native project"]], "threads": [
+            ["id": "a", "projectId": "p", "title": "First", "provider": "codex", "status": "running"],
+            ["id": "b", "projectId": "p", "title": "Second", "provider": "claude", "status": "running"],
+        ], "messages": [["threadId": "a", "id": "reply", "kind": "assistant", "text": "Aligned response"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await conversation.open("a")
+        var sent: [[String]] = []
+        conversation.actions.send = { id, text, mode in sent.append([id, text, mode]) }
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(100))
+            window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        }
+        try await settle()
+        let editor = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        let scroll = try XCTUnwrap(editor.enclosingScrollView)
+        let reply = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.string == "Aligned response" })
+        let transcriptScroll = try XCTUnwrap(reply.enclosingScrollView)
+        for style in [NSScroller.Style.legacy, .overlay] {
+            transcriptScroll.scrollerStyle = style
+            try await settle()
+            XCTAssertEqual(reply.convert(.zero, to: window.contentView).x, editor.convert(.zero, to: window.contentView).x - 16, accuracy: 1, "The transcript and input must share a left edge regardless of scrollbar preference")
+        }
+        window.setContentSize(NSSize(width: 800, height: 550)); try await settle()
+        let content = try XCTUnwrap(window.contentView)
+        let split = try XCTUnwrap(descendants(content).compactMap { $0 as? NSSplitView }.first)
+        XCTAssertEqual(split.bounds.height, content.bounds.height, accuracy: 1, "The minimum window size must not crop the input beneath the titlebar safe area")
+        window.setContentSize(NSSize(width: 1260, height: 880)); try await settle()
+        let compactHeight = scroll.frame.height
+        XCTAssertLessThanOrEqual(compactHeight, 54)
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        func key(_ characters: String, code: UInt16 = 36, modifiers: NSEvent.ModifierFlags = []) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            if modifiers.contains(.command) { XCTAssertTrue(window.performKeyEquivalent(with: event)) }
+            else { window.sendEvent(event) }
+        }
+        editor.insertText("First line", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try key("\r", modifiers: .shift)
+        editor.insertText("Second line", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await settle()
+        XCTAssertEqual(conversation.draft, "First line\nSecond line"); XCTAssertTrue(sent.isEmpty)
+        try key("\r", modifiers: .command)
+        try await settle()
+        XCTAssertEqual(sent, [["a", "First line\nSecond line", "queue"]])
+        XCTAssertTrue(conversation.draft.isEmpty)
+        XCTAssertEqual(conversation.delivery, "steer", "Alternate send must not change the preferred action")
+        editor.insertText("Continue now", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try key("\r")
+        try await settle()
+        XCTAssertEqual(sent.last, ["a", "Continue now", "steer"])
+        let longDraft = (0..<30).map { "Draft line \($0)" }.joined(separator: "\n")
+        editor.insertText(longDraft, replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await settle()
+        XCTAssertGreaterThan(scroll.frame.height, compactHeight + 50)
+        XCTAssertLessThanOrEqual(scroll.frame.height, 208)
+        XCTAssertGreaterThan(editor.frame.height, scroll.contentSize.height, "Long drafts must scroll inside the bounded input")
+        XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertFalse(editor.isAutomaticQuoteSubstitutionEnabled); XCTAssertFalse(editor.isAutomaticDashSubstitutionEnabled)
+        await conversation.open("b"); try await settle()
+        XCTAssertEqual(editor.string, ""); XCTAssertFalse(editor.undoManager?.canUndo ?? true)
+        editor.insertText("Other draft", replacementRange: NSRange(location: NSNotFound, length: 0))
+        editor.breakUndoCoalescing()
+        XCTAssertTrue(editor.undoManager?.canUndo ?? false)
+        editor.undoManager?.undo(); try await settle()
+        XCTAssertEqual(conversation.draft, "")
+        editor.insertText("Queue for Claude", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try key("\r", modifiers: .command); try await settle()
+        XCTAssertEqual(sent.last, ["b", "Queue for Claude", "queue"])
+        await conversation.open("a"); try await settle()
+        XCTAssertEqual(editor.string, longDraft)
+        XCTAssertFalse(editor.undoManager?.canUndo ?? true, "Undo must never restore another thread's message")
+        conversation.draft = ""; try await settle()
+        XCTAssertEqual(scroll.frame.height, compactHeight, accuracy: 1)
+        editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        let count = sent.count
+        try key("\r"); try await settle()
+        XCTAssertEqual(sent.count, count, "Confirming an input-method candidate must not send the draft")
+        editor.unmarkText()
+    }
     @MainActor func testCommandKSearchAndNewThreadShortcutsPreserveComposerDraft() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

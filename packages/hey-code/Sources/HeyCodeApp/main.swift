@@ -27,7 +27,7 @@ import HeyCode
                 }
                 conversation.actions.stop = { id in
                     let detail: ThreadDetail = try await store.call(["op": "thread", "id": id]); guard let thread = detail.thread else { return }
-                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "status": "interrupted"]]]); await conversation.refreshLatest()
+                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "status": "interrupted"]]]); await conversation.refreshLatest(); await navigation.refresh()
                 }
                 conversation.actions.newThread = { project in
                     let id = UUID().uuidString
@@ -58,7 +58,7 @@ import HeyCode
                     ["threadId": thread, "id": "u", "kind": "user", "text": "Build the project selector and sidebar natively. Long conversations and thousands of chats must stay fast."],
                     ["threadId": thread, "id": "a", "kind": "assistant", "text": "I’m building the workspace with native macOS controls.\n\nRust indexes your projects and conversation history. Swift and AppKit handle the windows, selection, and visible rows."],
                     ["threadId": thread, "id": "t", "kind": "tool", "text": "Inspect project navigation and transcript storage\nSQLite indexes · paged reads · native table row reuse", "status": "completed"],
-                    ["threadId": thread, "id": "b", "kind": "assistant", "text": "**Keeping the workspace responsive**\n\n• Only a bounded page of transcript text crosses into Swift.\n• AppKit reuses the rows visible on screen.\n• Streaming replies do not refresh the project catalog.\n\nOlder messages stay in the indexed history, ready to read when you scroll back."],
+                    ["threadId": thread, "id": "b", "kind": "assistant", "text": "**Keeping the workspace responsive**\n\n- Only a bounded page of transcript text crosses into Swift.\n- AppKit reuses the rows visible on screen.\n- Streaming replies do not refresh the project catalog.\n\nOlder messages stay in the indexed history, ready to read when you scroll back."],
                 ]])
             }
         }
@@ -74,6 +74,25 @@ import HeyCode
             window.appearance = NSAppearance(named: appearance)
             try await Task.sleep(for: .milliseconds(700))
             try await capture(window, path: directory + "/\(name).png")
+        }
+        if value("--fixture") != nil, let conversation {
+            conversation.draft = "Continue the native input work. Keep the keyboard behavior consistent with T3."
+            try await Task.sleep(for: .milliseconds(250))
+            try await capture(window, path: directory + "/native-composer-draft.png")
+            conversation.draft = (1...12).map { "\($0). Check input sizing, keyboard focus, and draft recovery." }.joined(separator: "\n")
+            try await Task.sleep(for: .milliseconds(250))
+            try await capture(window, path: directory + "/native-composer-multiline.png")
+            conversation.draft = ""
+            await conversation.stop()
+            try await Task.sleep(for: .milliseconds(250))
+            try await capture(window, path: directory + "/native-composer-idle.png")
+            try await store.write(["threads": [["id": "core-0", "projectId": "core", "title": "Project navigation", "provider": "codex", "status": "running"]]])
+            await conversation.refreshLatest()
+            if let navigation { await navigation.refresh() }
+            window.setContentSize(NSSize(width: 800, height: 550))
+            try await Task.sleep(for: .milliseconds(250))
+            try await capture(window, path: directory + "/native-workspace-narrow.png")
+            window.setContentSize(NSSize(width: 1260, height: 880))
         }
         window.makeKeyAndOrderFront(nil)
         guard let commandK = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40), window.performKeyEquivalent(with: commandK) else { throw CodeError(message: "Command palette shortcut is unavailable") }

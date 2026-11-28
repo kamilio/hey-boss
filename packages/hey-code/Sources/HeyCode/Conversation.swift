@@ -32,12 +32,12 @@ public struct ConversationView: View {
                     if model.hasNewer { Button("Later messages") { Task { await model.page(older: false) } }; Button("Latest") { if let id = model.thread?.id { Task { await model.open(id) } } } }
                 }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 32).frame(height: model.hasOlder || model.hasNewer ? 34 : 10)
                 TranscriptTable(model: model)
-                VStack(spacing: 10) {
+                VStack(spacing: 8) {
                     if !model.subagents.isEmpty {
                         HStack { ForEach(model.subagents) { child in
-                            Button { openSubagent(child.id) } label: { HStack { Image(nsImage: CodeIcon.branch).resizable().frame(width: 16, height: 16).foregroundStyle(.teal); Text(child.title).lineLimit(1); Text(child.status).foregroundStyle(.secondary).font(.system(size: 12)) }.padding(8) }
-                                .buttonStyle(.plain).background(.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 9))
-                        }
+                            Button { openSubagent(child.id) } label: { HStack(spacing: 5) { Image(nsImage: CodeIcon.branch).resizable().frame(width: 14, height: 14); Text(child.title).lineLimit(1) } }
+                                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary).help("\(child.title) · \(child.status)")
+                        }.frame(height: 24)
                             if model.hasMoreSubagents {
                                 Button("All subagents…") { choosingSubagent = true }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary)
                                     .popover(isPresented: $choosingSubagent) {
@@ -51,23 +51,23 @@ public struct ConversationView: View {
                         }
                     }
                     if let goal = model.thread?.goal {
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 5) { Image(nsImage: CodeIcon.goal).resizable().frame(width: 12, height: 12); Text("Goal · \(goal.status)") }.font(.system(size: 11, weight: .medium)).foregroundStyle(.teal)
-                                Text(goal.objective).font(.system(size: 14)).lineLimit(3)
-                                if let used = goal.tokensUsed { Text("\(used.formatted()) tokens").font(.system(size: 12)).foregroundStyle(.secondary) }
-                            }; Spacer()
+                        HStack(spacing: 8) {
+                            Image(nsImage: CodeIcon.goal).resizable().frame(width: 14, height: 14).foregroundStyle(.secondary)
+                            Text("Goal \(goal.status)").fixedSize()
+                            if let used = goal.tokensUsed { Text("· \(used.formatted()) tokens").foregroundStyle(.secondary).fixedSize() }
+                            Text(goal.objective).foregroundStyle(.secondary).lineLimit(1).layoutPriority(-1).help(goal.objective)
+                            Spacer(minLength: 0)
                             if model.actions.goal != nil {
                                 Button(goal.status == "active" ? "Pause" : "Resume") { Task { await model.setGoal(objective: goal.objective, status: goal.status == "active" ? "paused" : "active") } }
                                 Button("Edit") { objective = goal.objective; editingGoal = true }
                             }
-                        }.controlSize(.small).padding(12).background(.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 11))
+                        }.font(.system(size: 12)).buttonStyle(.plain).frame(height: 28)
                     } else if model.actions.goal != nil && model.thread != nil {
                         HStack { Button { objective = ""; editingGoal = true } label: { HStack(spacing: 5) { Image(nsImage: CodeIcon.goal).resizable().frame(width: 14, height: 14); Text("Set a goal") } }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary); Spacer() }
                     }
                     if let error = model.error { Text(error).font(.system(size: 12)).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
                     composer
-                }.frame(maxWidth: 736).padding(.horizontal, 28).padding(.bottom, 16).frame(maxWidth: .infinity)
+                }.frame(maxWidth: 736).padding(.horizontal, 48).padding(.bottom, 16).frame(maxWidth: .infinity)
             }
         }.background(Color(nsColor: .windowBackgroundColor)).sheet(isPresented: $editingGoal) {
             VStack(alignment: .leading, spacing: 16) {
@@ -75,39 +75,66 @@ public struct ConversationView: View {
                 TextField("What should the agent accomplish?", text: $objective, axis: .vertical).lineLimit(3...6).textFieldStyle(.roundedBorder)
                 HStack { Button("Cancel") { editingGoal = false }; Spacer(); if model.thread?.goal != nil { Button("Complete goal") { let text = objective; editingGoal = false; Task { await model.setGoal(objective: text, status: "complete") } } }; Button("Start goal") { let text = objective; editingGoal = false; Task { await model.setGoal(objective: text, status: "active") } }.keyboardShortcut(.defaultAction).disabled(objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
             }.padding(24).frame(width: 460)
-        }.accessibilityIdentifier("conversation-window")
+        }.accessibilityElement(children: .contain).accessibilityIdentifier("conversation-window")
     }
     private var composer: some View {
-        VStack(spacing: 8) {
-            VStack(spacing: 0) {
-                ComposerField(text: $model.draft, enabled: model.actions.send != nil && model.thread != nil && !model.loading) { Task { await model.send() } }
-                    .frame(height: 78).padding(.horizontal, 13).padding(.top, 10)
-                HStack(spacing: 10) {
-                    Text(model.thread?.provider == "claude" ? "Claude" : "Codex").font(.system(size: 12)).foregroundStyle(.secondary)
-                    Spacer()
-                    if model.active && model.thread?.provider == "codex" {
-                        Picker("Delivery", selection: $model.delivery) { Text("Send now").tag("steer"); Text("Queue next turn").tag("queue") }.labelsHidden().frame(width: 132).controlSize(.small)
-                    } else if model.active { Text("Queue next turn").font(.system(size: 12)).foregroundStyle(.secondary) }
-                    if model.active && model.actions.stop != nil { Button("Stop") { Task { await model.stop() } }.controlSize(.small) }
-                    Button { Task { await model.send() } } label: { Image(nsImage: CodeIcon.send).resizable().frame(width: 16, height: 16).foregroundStyle(.background).frame(width: 29, height: 29).background(.primary, in: Circle()) }.buttonStyle(.plain).accessibilityLabel("Send message")
-                        .disabled(model.actions.send == nil || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.loading || model.pending.contains("send:\(model.thread?.id ?? "")"))
-                }.padding(.horizontal, 14).padding(.bottom, 12)
-            }.background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16)).overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.09)))
-            Text(model.actions.send == nil ? "Read-only conversation · connect host actions to reply" : "Return to send · Shift + Return for a new line").font(.system(size: 11)).foregroundStyle(.secondary)
-        }
+        let hasDraft = !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let stopping = model.pending.contains("stop:\(model.thread?.id ?? "")")
+        let sending = model.pending.contains("send:\(model.thread?.id ?? "")")
+        let showStop = model.active && !hasDraft && model.actions.stop != nil
+        return VStack(spacing: 0) {
+            ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.actions.send != nil && model.thread != nil && !model.loading) { alternate in Task { await model.send(alternate: alternate) } }
+                .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 8)
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                Text(model.thread?.provider == "claude" ? "Claude" : "Codex").font(.system(size: 14)).foregroundStyle(.secondary)
+                if model.active && hasDraft {
+                    if model.thread?.provider == "codex" {
+                        Menu {
+                            Picker("Follow-up behavior", selection: $model.delivery) {
+                                Text("Send now").tag("steer")
+                                Text("Queue next turn").tag("queue")
+                            }
+                        } label: { Text(model.delivery == "queue" ? "Queue" : "Send now").font(.system(size: 12)) }
+                            .menuStyle(.borderlessButton).fixedSize().help("Return uses this action; ⌘Return uses the other action")
+                    } else { Text("Queue").font(.system(size: 12)).foregroundStyle(.secondary) }
+                }
+                Button { Task { if showStop { await model.stop() } else { await model.send() } } } label: {
+                    Group {
+                        if (showStop && stopping) || (!showStop && sending) { ProgressView().controlSize(.small).tint(showStop ? .white : Color(nsColor: .windowBackgroundColor)) }
+                        else if showStop { RoundedRectangle(cornerRadius: 1.5).fill(.white).frame(width: 8, height: 8) }
+                        else { Image(nsImage: CodeIcon.send).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: .windowBackgroundColor)) }
+                    }.frame(width: 32, height: 32).background(showStop ? Color.red.opacity(0.9) : .primary, in: Circle())
+                }.buttonStyle(.plain)
+                    .accessibilityIdentifier("composer-primary-action")
+                    .accessibilityLabel(showStop ? (stopping ? "Stopping" : "Stop generation") : "Send message")
+                    .help(showStop ? "Stop generation" : "Send message (Return) · New line (Shift+Return)")
+                    .disabled(model.loading || (showStop ? stopping : model.actions.send == nil || !hasDraft || sending))
+            }.frame(height: 32).padding(.horizontal, 8).padding(.bottom, 8)
+        }.background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.09)))
+            .accessibilityElement(children: .contain).accessibilityIdentifier("message-composer-surface")
     }
 }
 
 private struct ComposerField: NSViewRepresentable {
     @Binding var text: String
+    let threadID: String?
     let enabled: Bool
-    let send: () -> Void
+    let send: (Bool) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true
+        let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
         let editor = Editor(); editor.drawsBackground = false; editor.isRichText = false; editor.font = .systemFont(ofSize: 14)
+        editor.insertionPointColor = .labelColor
+        editor.allowsUndo = true
+        editor.isAutomaticQuoteSubstitutionEnabled = false; editor.isAutomaticDashSubstitutionEnabled = false
+        let paragraph = NSMutableParagraphStyle(); paragraph.minimumLineHeight = 23; paragraph.maximumLineHeight = 23
+        editor.defaultParagraphStyle = paragraph
+        editor.typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .foregroundColor: NSColor.labelColor]
         editor.textContainerInset = NSSize(width: 0, height: 4); editor.textContainer?.lineFragmentPadding = 0
         editor.isHorizontallyResizable = false; editor.isVerticallyResizable = true; editor.autoresizingMask = [.width]
+        editor.layoutManager?.allowsNonContiguousLayout = true
         editor.textContainer?.widthTracksTextView = true; editor.delegate = context.coordinator; editor.send = send
         editor.setAccessibilityLabel("Message"); editor.setAccessibilityIdentifier("message-composer")
         scroll.documentView = editor; return scroll
@@ -115,18 +142,45 @@ private struct ComposerField: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.owner = self
         guard let editor = scroll.documentView as? Editor else { return }
-        if editor.string != text { editor.string = text; editor.needsDisplay = true }
+        if editor.threadID != threadID {
+            editor.threadID = threadID; editor.undoManager?.removeAllActions()
+            editor.setSelectedRange(NSRange(location: 0, length: 0))
+            scroll.contentView.scroll(to: .zero)
+        }
+        if editor.string != text { editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
         editor.isEditable = enabled; editor.send = send
+        editor.placeholder = enabled ? "Ask anything…" : "Read-only conversation"
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView scroll: NSScrollView, context: Context) -> NSSize? {
+        guard let width = proposal.width, let editor = scroll.documentView as? Editor, let container = editor.textContainer, let layout = editor.layoutManager else { return nil }
+        editor.setFrameSize(NSSize(width: width, height: max(46, editor.frame.height)))
+        container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
+        layout.ensureLayout(forBoundingRect: NSRect(x: 0, y: 0, width: width, height: 208), in: container)
+        let height = layout.usedRect(for: container).height + editor.textContainerInset.height * 2
+        return NSSize(width: width, height: min(208, max(46, ceil(height))))
     }
     final class Editor: NSTextView {
-        var send: (() -> Void)?
+        private let inputUndo = UndoManager()
+        override var undoManager: UndoManager? { inputUndo }
+        var threadID: String?
+        var placeholder = "Ask anything…" { didSet { if oldValue != placeholder { needsDisplay = true } } }
+        var send: ((Bool) -> Void)?
         override func draw(_ dirtyRect: NSRect) {
             super.draw(dirtyRect)
-            if string.isEmpty { NSAttributedString(string: "Ask anything…", attributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.placeholderTextColor]).draw(at: NSPoint(x: 0, y: 4)) }
+            if string.isEmpty { NSAttributedString(string: placeholder, attributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.placeholderTextColor]).draw(at: NSPoint(x: 0, y: 4)) }
         }
         override func keyDown(with event: NSEvent) {
-            if event.keyCode == 36 && !event.modifierFlags.contains(.shift) && !hasMarkedText() { if isEditable { send?() }; return }
+            if submit(event) { return }
             super.keyDown(with: event)
+        }
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            if event.modifierFlags.contains(.command), submit(event) { return true }
+            return super.performKeyEquivalent(with: event)
+        }
+        private func submit(_ event: NSEvent) -> Bool {
+            guard [36, 76].contains(event.keyCode), event.modifierFlags.intersection([.shift, .option, .control]).isEmpty, !hasMarkedText() else { return false }
+            if isEditable { send?(event.modifierFlags.contains(.command)) }
+            return true
         }
     }
     final class Coordinator: NSObject, NSTextViewDelegate {
@@ -139,7 +193,7 @@ private struct TranscriptTable: NSViewRepresentable {
     let model: ConversationModel
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true
+        let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
         let table = NSTableView(); table.headerView = nil; table.backgroundColor = .clear; table.selectionHighlightStyle = .none
         table.intercellSpacing = NSSize(width: 0, height: 8); table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         let column = NSTableColumn(identifier: .init("transcript")); column.resizingMask = .autoresizingMask; table.addTableColumn(column)
@@ -208,19 +262,12 @@ private struct TranscriptTable: NSViewRepresentable {
         func numberOfRows(in tableView: NSTableView) -> Int { items.count }
         func text(_ item: TranscriptItem) -> NSAttributedString {
             if let cached = cache[item.id], cached.source == item.text, cached.kind == item.kind { return cached.attributed }
-            let value: NSMutableAttributedString
-            if item.kind == "assistant", let parsed = try? AttributedString(markdown: item.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
-                value = NSMutableAttributedString(attributedString: NSAttributedString(parsed))
-            } else { value = NSMutableAttributedString(string: item.text) }
-            let range = NSRange(location: 0, length: value.length)
-            value.addAttributes([.font: item.kind == "tool" ? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular) : NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.labelColor], range: range)
-            let paragraph = NSMutableParagraphStyle(); paragraph.lineSpacing = 6
-            value.addAttribute(.paragraphStyle, value: paragraph, range: range)
+            let value = transcriptText(item.text, kind: item.kind)
             cache[item.id] = (item.text, item.kind, value); return value
         }
         func collapsed(_ item: TranscriptItem) -> Bool { ["tool", "reasoning"].contains(item.kind) && !expanded.contains(item.id) }
         func width(_ table: NSTableView, for item: TranscriptItem) -> CGFloat {
-            max(100, min(736, (table.tableColumns.first?.width ?? table.bounds.width) - 64) - (item.kind == "user" ? 40 : 0))
+            max(100, min(736, (scroll?.bounds.width ?? table.bounds.width) - 96) - (item.kind == "user" ? 24 : 0))
         }
         func cachedHeight(_ item: TranscriptItem, width: CGFloat) -> CGFloat? {
             guard let cached = heights[item.id], cached.width == width, cached.truncated == item.truncated,
@@ -228,11 +275,11 @@ private struct TranscriptTable: NSViewRepresentable {
             return cached.height
         }
         func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-            let item = items[row]; if collapsed(item) { return 48 }
+            let item = items[row]; if collapsed(item) { return 32 }
             let width = width(tableView, for: item)
             if let height = cachedHeight(item, width: width) { return height }
             // Offscreen rows need only an estimate. Parse and typeset visible text below.
-            return max(48, ceil(CGFloat(item.text.utf8.count) / max(1, width / 7)) * 23 + 30)
+            return max(32, ceil(CGFloat(item.text.utf8.count) / max(1, width / 7)) * 23 + (item.kind == "user" ? 30 : 16))
         }
         func measure(_ item: TranscriptItem, in table: NSTableView) {
             guard !collapsed(item) else { return }
@@ -241,7 +288,7 @@ private struct TranscriptTable: NSViewRepresentable {
             if pendingPosition == nil { pendingPosition = position() }
             let framesetter = CTFramesetterCreateWithAttributedString(text(item))
             let size = CTFramesetterSuggestFrameSizeWithConstraints(framesetter, CFRange(location: 0, length: 0), nil, CGSize(width: width, height: .greatestFiniteMagnitude), nil)
-            let height = max(40, ceil(size.height) + 30 + (item.truncated ? 22 : 0) + (["tool", "reasoning"].contains(item.kind) ? 28 : 0))
+            let height = max(32, ceil(size.height) + (item.kind == "user" ? 30 : 16) + (item.truncated ? 22 : 0) + (["tool", "reasoning"].contains(item.kind) ? 28 : 0))
             heights[item.id] = (width, height, item.truncated)
             pendingHeights.insert(item.id)
             guard !heightUpdateScheduled else { return }
@@ -381,12 +428,16 @@ private final class MessageCell: NSTableCellView {
         needsLayout = true
     }
     override func layout() {
-        super.layout(); let width = max(100, min(736, bounds.width - 64)), inset: CGFloat = user ? 20 : 0
-        let x = (bounds.width - width) / 2 + inset
-        bubble.frame = NSRect(x: x - 12, y: 3, width: width - inset + 12, height: bounds.height - 6)
-        body.frame = NSRect(x: x, y: note.isHidden ? 15 : 30, width: width - inset * 2, height: max(0, bounds.height - (note.isHidden ? 30 : 45) - (disclosure.isHidden ? 0 : 28)))
+        super.layout()
+        let viewportWidth = enclosingScrollView?.bounds.width ?? bounds.width
+        let width = max(100, min(736, viewportWidth - 96)), inset: CGFloat = user ? 12 : 0
+        let viewportX = enclosingScrollView.map { convert($0.bounds.origin, from: $0).x } ?? 0
+        let x = viewportX + (viewportWidth - width) / 2 + inset
+        bubble.frame = NSRect(x: x - inset, y: 3, width: width, height: bounds.height - 6)
+        let padding: CGFloat = user ? 15 : 8
+        body.frame = NSRect(x: x, y: padding + (note.isHidden ? 0 : 22), width: width - inset * 2, height: max(0, bounds.height - padding * 2 - (note.isHidden ? 0 : 22) - (disclosure.isHidden ? 0 : 28)))
         body.textContainer?.containerSize = NSSize(width: body.bounds.width, height: .greatestFiniteMagnitude)
         note.frame = NSRect(x: x, y: 6, width: width, height: 17)
-        disclosure.frame = NSRect(x: x, y: bounds.height - 32, width: width, height: 20)
+        disclosure.frame = NSRect(x: x, y: bounds.height - 26, width: width, height: 20)
     }
 }
