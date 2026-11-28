@@ -11,7 +11,7 @@ import HeyCode
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task { do {
             guard let path = value("--database") ?? value("--fixture") else { throw CodeError(message: "Use hey-code --database PATH or --fixture PATH [--screenshots DIRECTORY]") }
-            let store = try HistoryStore(path: path)
+            let store = try await HistoryStore(path: path)
             if value("--fixture") != nil { try await seed(store) }
             let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
             self.navigation = navigation; self.conversation = conversation

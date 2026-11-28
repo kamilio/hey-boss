@@ -6,7 +6,7 @@ final class NativePerformanceTests: XCTestCase {
     @MainActor private func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
     @MainActor func testNativeProjectNavigationWithLargeCatalog() async throws {
         _ = NSApplication.shared
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<1000).map { ["id": "p\($0)", "title": String(format: "Project %04d", $0)] }])
         for batch in 0..<50 {
             let threads: [[String: Any]] = (0..<1000).map { i in
@@ -63,7 +63,7 @@ final class NativePerformanceTests: XCTestCase {
     }
     @MainActor func testNativeSidebarAfterExtendedBrowsing() async throws {
         _ = NSApplication.shared
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<1000).map { ["id": "p\($0)", "title": String(format: "Project %04d", $0)] }])
         for batch in 0..<50 {
             try await store.write(["threads": (0..<1000).map { i in
@@ -134,7 +134,7 @@ final class NativePerformanceTests: XCTestCase {
     }
     @MainActor func testNativeTranscriptAtExcerptLimit() async throws {
         _ = NSApplication.shared
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "p", "title": "Native stress"]], "threads": [["id": "t", "projectId": "p", "title": "Long native transcript", "provider": "codex", "status": "running"]]])
         let text = String(repeating: "**Native history** with `code` and selectable text. A paragraph that wraps across the window.\n\n", count: 100)
         for batch in 0..<2 {

@@ -55,7 +55,7 @@ public struct CodeError: LocalizedError {
 /// Rust owns SQLite; this actor serializes its handle and keeps disk/query work off the UI thread.
 public actor HistoryStore {
     private let handle: OpaquePointer
-    public init(path: String) throws {
+    public init(path: String) async throws {
         guard let handle = path.withCString({ hc_open($0) }) else { throw CodeError(message: "Could not open the conversation index at \(path)") }
         self.handle = handle
     }

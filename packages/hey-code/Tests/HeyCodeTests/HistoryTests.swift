@@ -1,9 +1,56 @@
 import XCTest
+import SQLite3
 @testable import HeyCode
 
 final class HistoryTests: XCTestCase {
+    @MainActor func testOpeningAContendedStoreDoesNotBlockTheUI() async throws {
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/open-store-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("history.db").path
+        let original = try await HistoryStore(path: path)
+        try await original.write(["projects": [["id": "p", "title": "Preserved project"]]])
+        let ready = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let blocker = Task.detached {
+            var db: OpaquePointer?
+            guard sqlite3_open(path, &db) == SQLITE_OK else { throw CodeError(message: "Cannot open lock fixture") }
+            defer { sqlite3_close(db) }
+            guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { throw CodeError(message: "Cannot lock fixture") }
+            ready.signal()
+            _ = release.wait(timeout: .now() + 2)
+            guard sqlite3_exec(db, "ROLLBACK", nil, nil, nil) == SQLITE_OK else { throw CodeError(message: "Cannot unlock fixture") }
+        }
+        defer { release.signal() }
+        XCTAssertEqual(ready.wait(timeout: .now() + 2), .success)
+        var ticks = 0, longestGap = Duration.zero
+        let ticker = Task {
+            var previous = ContinuousClock.now
+            while !Task.isCancelled {
+                let now = ContinuousClock.now
+                longestGap = max(longestGap, previous.duration(to: now)); previous = now; ticks += 1
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        defer { ticker.cancel() }
+        while ticks == 0 { try await Task.sleep(for: .milliseconds(1)) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { release.signal() }
+        let start = ContinuousClock.now
+        let reopened = try await HistoryStore(path: path)
+        let opening = start.duration(to: .now)
+        try await Task.sleep(for: .milliseconds(20))
+        ticker.cancel(); await ticker.value; try await blocker.value
+        XCTAssertGreaterThan(opening, .milliseconds(200), "The fixture must exercise a contended open")
+        XCTAssertGreaterThan(ticks, 10, "The UI executor must run while Rust waits for the index")
+        XCTAssertLessThan(longestGap, .milliseconds(150), "Database opening must not stall the UI executor")
+        let page: Page<Project> = try await reopened.call(["op": "projects"])
+        XCTAssertEqual(page.items.map(\.title), ["Preserved project"])
+        do {
+            _ = try await HistoryStore(path: directory.path)
+            XCTFail("Opening a directory as a database must fail")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("Could not open the conversation index")) }
+    }
     func seeded() async throws -> HistoryStore {
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "p", "title": "Project", "path": "/work/native", "environment": "Mac"]], "threads": [
             ["id": "a", "projectId": "p", "title": "First", "provider": "codex", "status": "running", "updatedAt": 2],
             ["id": "b", "projectId": "p", "title": "Second", "provider": "claude", "status": "completed", "updatedAt": 1],
@@ -33,7 +80,7 @@ final class HistoryTests: XCTestCase {
         var data = Data()
         for record in records { data.append(try JSONSerialization.data(withJSONObject: record)); data.append(10) }
         try data.write(to: source)
-        let store = try HistoryStore(path: directory.appendingPathComponent("history.db").path)
+        let store = try await HistoryStore(path: directory.appendingPathComponent("history.db").path)
         let request: [String: Any] = ["op": "import", "provider": "codex", "path": source.path]
         let first: ImportProgress = try await store.call(request)
         XCTAssertEqual(first.threadId, "codex:saved"); XCTAssertEqual(first.messages, 1); XCTAssertFalse(first.hasMore)
@@ -209,7 +256,7 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(conversation.items.last?.text, "Streaming")
     }
     @MainActor func testSearchFindsConversationsInUnloadedProjects() async throws {
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<180).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }, "threads": (0..<180).map { ["id": "t\($0)", "projectId": "p\($0)", "title": $0 == 179 ? "Unique recovery fix" : "Other work", "provider": "codex"] }])
         let navigation = NavigationModel(store: store)
         await navigation.refresh()
@@ -249,7 +296,7 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(Set(paged.threads.map(\.thread.id)).count, 101)
     }
     @MainActor func testNewChatUsesActiveConversationProjectIncludingSubagents() async throws {
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "a", "title": "Alphabetic first"], ["id": "z", "title": "Working project"]], "threads": [
             ["id": "parent", "projectId": "z", "title": "Current conversation", "provider": "codex"],
             ["id": "child", "projectId": "z", "parentId": "parent", "title": "Current subagent", "provider": "claude"],
@@ -288,7 +335,7 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(navigation.error, "The selected conversation is no longer available.")
     }
     @MainActor func testProjectSwitchKeepsItsScopeWhenADelayedSearchStarts() async throws {
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "a", "title": "First"], ["id": "b", "title": "Second"]], "threads": [
             ["id": "ta", "projectId": "a", "title": "Work in first", "provider": "codex"],
             ["id": "tb", "projectId": "b", "title": "Work in second", "provider": "claude"],

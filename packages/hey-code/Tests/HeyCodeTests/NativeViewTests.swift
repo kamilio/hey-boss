@@ -6,7 +6,7 @@ import XCTest
 final class NativeViewTests: XCTestCase {
     @MainActor func testSidebarPagesWithKeyboardAndAccessibleButton() async throws {
         _ = NSApplication.shared
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "p", "title": "Native project"]], "threads": (0..<320).map { ["id": "t\($0)", "projectId": "p", "title": "Conversation \($0)", "provider": "codex", "updatedAt": $0] as [String: Any] }])
         let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
         await navigation.refresh()
@@ -50,7 +50,7 @@ final class NativeViewTests: XCTestCase {
     }
     @MainActor func testSidebarKeepsVisibleConversationWhenRowsAboveItChange() async throws {
         _ = NSApplication.shared
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<3).map { ["id": "p\($0)", "title": "Project \($0)"] }, "threads": (0..<300).map { i in
             ["id": "t\(i)", "projectId": "p\(i / 100)", "title": "Conversation \(i)", "provider": "codex", "updatedAt": i] as [String: Any]
         }])
@@ -106,7 +106,7 @@ final class NativeViewTests: XCTestCase {
     }
     @MainActor func testToolAndReasoningDisclosuresExposeNativeActionsAndPreservePosition() async throws {
         _ = NSApplication.shared
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         let toolText = String(repeating: "Tool output that wraps across the native transcript.\n", count: 140)
         try await store.write(["projects": [["id": "p", "title": "Native"]], "threads": [["id": "t", "projectId": "p", "title": "Tool activity", "provider": "codex", "status": "running"]], "messages": [
             ["threadId": "t", "id": "intro", "kind": "assistant", "text": "Inspecting the project."],
@@ -162,7 +162,7 @@ final class NativeViewTests: XCTestCase {
     }
     @MainActor func testProjectSelectorKeepsCurrentProjectBeyondFirstPage() async throws {
         _ = NSApplication.shared
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<180).map { ["id": "p\($0)", "title": $0 == 179 ? "Zebra workspace" : String(format: "Project %03d", $0)] }])
         var chosen: [String?] = []
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled], backing: .buffered, defer: false)
@@ -210,7 +210,7 @@ final class NativeViewTests: XCTestCase {
     }
     @MainActor func testProjectSelectorKeyboardAndPendingSearchDoNotChooseStaleResults() async throws {
         _ = NSApplication.shared
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<180).map { ["id": "p\($0)", "title": $0 == 179 ? "Zebra needle" : String(format: "Project %03d", $0)] }])
         var chosen: [String?] = []
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled], backing: .buffered, defer: false)
@@ -250,7 +250,7 @@ final class NativeViewTests: XCTestCase {
     }
     @MainActor func testSubagentPickerOpensSelectedChildWithReturn() async throws {
         _ = NSApplication.shared
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "p", "title": "Native"]], "threads": [
             ["id": "parent", "projectId": "p", "title": "Parent", "provider": "codex"],
             ["id": "child", "projectId": "p", "parentId": "parent", "title": "Review history", "provider": "claude"],
@@ -274,7 +274,7 @@ final class NativeViewTests: XCTestCase {
     }
     @MainActor func testStreamingFollowsTheBottomAndPreservesAnOlderReadingPosition() async throws {
         _ = NSApplication.shared
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "p", "title": "Native"]], "threads": [["id": "t", "projectId": "p", "title": "Live history", "provider": "codex", "status": "running"]], "messages": (0..<200).map { ["threadId": "t", "id": "m\($0)", "kind": "assistant", "text": "Message \($0)\n\nA reply in a long conversation."] }])
         let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
         await navigation.refresh(); await conversation.open("t")
@@ -315,7 +315,7 @@ final class NativeViewTests: XCTestCase {
     }
     @MainActor func testNativeTablesReuseVisibleRowsAndKeepWindowRounded() async throws {
         _ = NSApplication.shared
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "p", "title": "Native project"]], "threads": [["id": "t", "projectId": "p", "title": "Long chat", "provider": "codex", "status": "running"]], "messages": (0..<1000).map { ["threadId": "t", "id": "m\($0)", "kind": "assistant", "text": "A native message with enough text to occupy a full row.\n\nSecond paragraph."] }])
         let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
         await navigation.refresh(); await conversation.open("t")
@@ -354,7 +354,7 @@ final class NativeViewTests: XCTestCase {
     }
     @MainActor func testTruncationChangeWithIdenticalExcerptUpdatesNativeRow() async throws {
         _ = NSApplication.shared
-        let store = try HistoryStore(path: ":memory:")
+        let store = try await HistoryStore(path: ":memory:")
         let text = String(repeating: "x", count: 8192)
         try await store.write(["projects": [["id": "p", "title": "Native"]], "threads": [["id": "t", "projectId": "p", "title": "Streaming", "provider": "codex"]], "messages": [["threadId": "t", "id": "m", "kind": "assistant", "text": text]]])
         let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)

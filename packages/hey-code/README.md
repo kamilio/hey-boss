@@ -21,7 +21,7 @@ Use `--fixture /absolute/path/new-fixture.db --screenshots /absolute/path/output
 
 ## Host integration
 
-Create a `HistoryStore`, `NavigationModel`, and `ConversationModel`, then pass the models to `HeyCodeWindow`. Set `conversation.actions` to the orchestrator’s send, stop, goal, and new-thread handlers. Each action receives the exact conversation/project ID. Send delivery is `send`, `steer`, or `queue`; Claude active replies queue. Controls do not start providers themselves.
+Open the store with `try await HistoryStore(path: path)`, create `NavigationModel` and `ConversationModel`, then pass the models to `HeyCodeWindow`. Set `conversation.actions` to the orchestrator’s send, stop, goal, and new-thread handlers. Each action receives the exact conversation/project ID. Send delivery is `send`, `steer`, or `queue`; Claude active replies queue. Controls do not start providers themselves.
 
 `ProjectSidebar` reports new-chat intent through a parameterless callback. `NavigationModel.createThread(using:)` resolves the explicit project filter, then the selected conversation's project (including subagents), then the first loaded project. Duplicate creation is blocked while pending; a late result does not replace a newer navigation selection.
 
@@ -60,7 +60,7 @@ Logs must be append-only. Detected truncation, replacement, or changes at the sa
 - Swift uses CoreText to measure visible transcript rows and estimates offscreen heights. Text/height caches and expanded-tool state stay within the current history window; deferred measurements preserve the reader’s scroll anchor.
 - Live replies follow the bottom. Scrolling upward or paging into older history pins the current window while status, goals, subagents, and visible message edits keep updating. “Latest” resumes following. Metadata-only updates do not reload transcript rows, and pending refreshes cannot overwrite a newly selected conversation or an in-flight history page.
 - Refreshes send the retained message revisions to Rust. SQLite returns page order and only changed excerpts; Swift reuses the other messages. Both host writes and imported edits advance revisions. Existing databases migrate transactionally without replacing history.
-- Rust queries and decoding run through a serial actor off the main UI actor. Markdown conversion is cached only for the bounded transcript window.
+- Store initialization is asynchronous, keeping Rust schema upgrades and SQLite lock waits off the UI executor. Rust queries and decoding run through the serial store actor. Markdown conversion is cached only for the bounded transcript window.
 - Search uses SQLite FTS5 across the full catalog, including projects not loaded in the sidebar. Conversation search intersects the title with an exact project token in the index, avoiding global title-match lists for each project. Existing search indexes migrate transactionally. Database files are created with owner-only permissions.
 
 The native components have host-controlled replies/goals/subagents and preserve drafts across conversation switches. Draft persistence across app restarts is not connected yet.
