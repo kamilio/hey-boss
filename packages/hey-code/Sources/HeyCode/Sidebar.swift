@@ -58,7 +58,7 @@ public struct ProjectSidebar: View {
 }
 
 public struct ProjectSelector: View {
-    private enum Selection: Hashable { case all, project(String) }
+    private enum Selection: Hashable { case all, project(String), more }
     let store: HistoryStore
     let selected: String?
     let choose: (Project?) -> Void
@@ -67,6 +67,7 @@ public struct ProjectSelector: View {
     @State private var currentProject: Project?
     @State private var cursor: Project?
     @State private var selection: Selection?
+    @State private var scrollRequest = 0
     @State private var loadedQuery: String?
     @State private var hasMore = false
     @State private var loading = false
@@ -113,13 +114,22 @@ public struct ProjectSelector: View {
                             .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .project(project.id) ? 0.09 : project.id == selected ? 0.06 : 0)).padding(.horizontal, 8))
                             .onHover { inside in if inside && resultsCurrent { selection = .project(project.id) } }
                     }
-                    if hasMore { Button("More projects") { Task { await load(append: true) } }.buttonStyle(.plain).disabled(loading) }
+                    if hasMore {
+                        Button { Task { await load(append: true) } } label: {
+                            HStack(spacing: 8) { Image(nsImage: CodeIcon.more).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary); Text("More projects").font(.system(size: 14)); Spacer() }
+                                .padding(.horizontal, 8).frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
+                        }.buttonStyle(.plain).disabled(loading || !resultsCurrent).id(Selection.more)
+                            .accessibilityAddTraits(selection == .more ? .isSelected : [])
+                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
+                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .more ? 0.09 : 0)).padding(.horizontal, 8))
+                            .onHover { inside in if inside && resultsCurrent { selection = .more } }
+                    }
                 }.listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 32)
                 .padding(.vertical, 8)
                 .overlay(alignment: .top) {
                     if resultsCurrent && projects.isEmpty && !query.isEmpty { Text("No projects found").font(.system(size: 14)).foregroundStyle(.secondary).padding(16) }
                 }
-                .onChange(of: selection) { _, selection in if let selection { scroll.scrollTo(selection) } }
+                .onChange(of: scrollRequest) { _, _ in if let selection { scroll.scrollTo(selection) } }
             }
             if let error { Text(error).font(.caption).foregroundStyle(.red).padding(8) }
             Divider().opacity(0.5); Text("Search names, paths, and environments").font(.system(size: 12)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 12)
@@ -132,18 +142,20 @@ public struct ProjectSelector: View {
         switch selection {
         case .all: if query.isEmpty { choose(nil) }
         case .project(let id): if let project = visibleProjects.first(where: { $0.id == id }) { choose(project) }
+        case .more: Task { await load(append: true) }
         case nil: break
         }
     }
     private func moveSelection(_ direction: Int) {
         guard resultsCurrent else { return }
-        let choices: [Selection] = (query.isEmpty ? [.all] : []) + visibleProjects.map { .project($0.id) }
+        let choices: [Selection] = (query.isEmpty ? [.all] : []) + visibleProjects.map { .project($0.id) } + (hasMore ? [.more] : [])
         guard !choices.isEmpty else { return }
         let index = selection.flatMap { choices.firstIndex(of: $0) } ?? (direction > 0 ? -1 : choices.count)
         selection = choices[min(max(0, index + direction), choices.count - 1)]
+        scrollRequest += 1
     }
     private func load(append: Bool = false) async {
-        guard !append || !loading else { return }
+        guard !append || (!loading && resultsCurrent) else { return }
         requestGeneration += 1; let generation = requestGeneration, current = query
         let appending = append && loadedQuery == current
         loading = true
@@ -168,12 +180,16 @@ public struct ProjectSelector: View {
             }
             guard generation == requestGeneration, current == query, !Task.isCancelled else { return }
             currentProject = picked
+            var firstAdded: String?
             if appending {
                 let existing = Dictionary(uniqueKeysWithValues: projects.enumerated().map { ($0.element.id, $0.offset) })
                 var merged = projects
                 for project in page.items {
                     if let index = existing[project.id] { merged[index] = project }
-                    else { merged.append(project) }
+                    else {
+                        merged.append(project)
+                        if firstAdded == nil, project.id != picked?.id { firstAdded = project.id }
+                    }
                 }
                 projects = merged
             } else { projects = page.items }
@@ -182,6 +198,11 @@ public struct ProjectSelector: View {
             if !appending {
                 if current.isEmpty { selection = currentProject.map { .project($0.id) } ?? .all }
                 else { selection = projects.first.map { .project($0.id) } }
+                scrollRequest += 1
+            } else if selection == .more {
+                if let firstAdded { selection = .project(firstAdded) }
+                else if !hasMore { selection = visibleProjects.last.map { .project($0.id) } }
+                scrollRequest += 1
             }
         } catch { if generation == requestGeneration, current == query { self.error = error.localizedDescription } }
     }

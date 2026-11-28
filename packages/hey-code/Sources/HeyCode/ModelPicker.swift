@@ -93,6 +93,7 @@ public struct ModelPicker: View {
     let choose: (ChatModel) -> Void
     @State private var query = ""
     @State private var highlighted: String?
+    @State private var scrollRequest = 0
     @FocusState private var focused: Bool
     private var matches: [ChatModel] { models.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.id.localizedStandardContains(query) } }
     public init(models: [ChatModel], selected: String?, choose: @escaping (ChatModel) -> Void) {
@@ -128,15 +129,16 @@ public struct ModelPicker: View {
                     }.padding(4)
                 }.overlay(alignment: .top) {
                     if matches.isEmpty { Text("No models found").font(.system(size: 14)).foregroundStyle(.secondary).padding(12) }
-                }.onChange(of: highlighted) { _, id in if let id { scroll.scrollTo(id) } }
+                }.onChange(of: scrollRequest) { _, _ in if let highlighted { scroll.scrollTo(highlighted) } }
             }
-        }.onAppear { focused = true; highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id }
-            .onChange(of: query) { _, _ in highlighted = matches.first?.id }
+        }.onAppear { focused = true; highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id; scrollRequest += 1 }
+            .onChange(of: query) { _, _ in highlighted = matches.first?.id; scrollRequest += 1 }
     }
     private func move(_ direction: Int) {
         guard !matches.isEmpty else { return }
         let index = matches.firstIndex { $0.id == highlighted } ?? (direction > 0 ? -1 : matches.count)
         highlighted = matches[min(max(0, index + direction), matches.count - 1)].id
+        scrollRequest += 1
     }
     private func chooseHighlighted() { if let choice = matches.first(where: { $0.id == highlighted }) { choose(choice) } }
 }

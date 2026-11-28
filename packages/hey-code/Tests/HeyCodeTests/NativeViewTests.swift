@@ -4,6 +4,107 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testPickerFinalPageWithPinnedDuplicateAndCommandProjects() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<81).map { ["id": String(format: "p%03d", $0), "title": String(format: "Project %03d", $0)] }])
+        var picked: [String] = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 576, height: 460), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "p080") { picked.append($0?.id ?? "all") })
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func key(_ characters: String, code: UInt16, times: Int = 1) throws {
+            for _ in 0..<times {
+                let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+                window.sendEvent(event)
+            }
+        }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func table() -> NSTableView? { window.contentView.flatMap { descendants($0).compactMap { $0 as? NSTableView }.first } }
+        func waitForRows(_ count: Int) async throws {
+            for _ in 0..<60 {
+                if table()?.numberOfRows == count, window.firstResponder is NSTextView { return }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertEqual(table()?.numberOfRows, count)
+        }
+        try await waitForRows(83)
+        try key("\u{f701}", code: 125, times: 81)
+        // The last page contains only the project already pinned at the top.
+        try key("\r", code: 36); try await waitForRows(82)
+        XCTAssertTrue(picked.isEmpty)
+        try key("\r", code: 36); try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(picked, ["p079"], "A duplicate-only final page must leave a valid keyboard selection")
+
+        try await store.write(["projects": (0..<9).map { ["id": "w\($0)", "title": "Workspace \($0)"] }])
+        picked = []
+        window.contentView = NSHostingView(rootView: CommandPalette(store: store, open: { picked.append($0) }, chooseProject: { picked.append($0?.id ?? "all") }, newThread: { picked.append("new") }))
+        try await waitForRows(3)
+        let search = try XCTUnwrap(window.firstResponder as? NSTextView)
+        search.insertText("Workspace", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await waitForRows(10)
+        try key("\u{f701}", code: 125, times: 8)
+        try key("\r", code: 36)
+        // One project replaces the More row, so the native row count stays the same.
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(picked.isEmpty)
+        try key("\r", code: 36); try await Task.sleep(for: .milliseconds(25))
+        XCTAssertEqual(picked, ["w8"], "Cmd+K must select the newly loaded project")
+    }
+    @MainActor func testPickersPageFromKeyboardAndKeepNavigationDuringLoading() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<180).map { ["id": String(format: "p%03d", $0), "title": String(format: "Project %03d", $0)] }, "threads": [["id": "parent", "projectId": "p000", "title": "Parent", "provider": "codex", "updatedAt": -1]]])
+        try await store.write(["threads": (0..<180).map { ["id": String(format: "c%03d", $0), "projectId": "p000", "parentId": "parent", "title": String(format: "Worker %03d", $0), "provider": "codex", "updatedAt": $0] as [String: Any] }])
+        var picked: [String] = []
+        func check<Content: View>(_ content: Content, initialRows: Int, down: Int, next: String, previous: String, finalRows: Int) async throws {
+            picked = []
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 576, height: 460), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false; window.contentView = NSHostingView(rootView: content)
+            window.makeKeyAndOrderFront(nil); defer { window.close() }
+            try await Task.sleep(for: .milliseconds(200))
+            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+            let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first)
+            func waitForRows(_ count: Int) async throws {
+                for _ in 0..<60 {
+                    if table.numberOfRows == count, window.firstResponder is NSTextView { break }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                XCTAssertEqual(table.numberOfRows, count)
+                XCTAssertTrue(window.firstResponder is NSTextView, "Paging must keep typing focus in search")
+            }
+            func key(_ characters: String, code: UInt16, times: Int = 1) throws {
+                for _ in 0..<times {
+                    let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+                    window.sendEvent(event)
+                }
+            }
+            try await waitForRows(initialRows)
+            try key("\u{f701}", code: 125, times: down)
+            try await Task.sleep(for: .milliseconds(75))
+            XCTAssertTrue(table.visibleRect.intersects(table.rect(ofRow: table.numberOfRows - 1)), "Keyboard navigation must bring the paging action into view")
+            try key("\r", code: 36); try await waitForRows(initialRows + 80)
+            XCTAssertTrue(picked.isEmpty, "Loading another page must not open a result")
+            try key("\r", code: 36); try await Task.sleep(for: .milliseconds(25))
+            XCTAssertEqual(picked, [next], "The first new result should be ready to open after paging")
+            try key("\u{f701}", code: 125, times: 80)
+            let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+            let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+            defer { release.signal() }
+            XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+            try key("\r", code: 36); try await Task.sleep(for: .milliseconds(25))
+            try key("\u{f700}", code: 126)
+            release.signal(); await held.value
+            try await waitForRows(finalRows)
+            XCTAssertEqual(picked, [next])
+            try key("\r", code: 36); try await Task.sleep(for: .milliseconds(25))
+            XCTAssertEqual(picked, [next, previous], "A completed page must not replace a newer keyboard selection")
+            XCTAssertLessThanOrEqual(table.subviews.compactMap { $0 as? NSTableRowView }.count, table.rows(in: table.visibleRect).length + 8)
+        }
+        try await check(ProjectSelector(store: store, selected: nil) { picked.append($0?.id ?? "all") }, initialRows: 82, down: 81, next: "p080", previous: "p159", finalRows: 181)
+        try await check(SubagentList(store: store, parentID: "parent") { picked.append($0) }, initialRows: 81, down: 80, next: "c099", previous: "c020", finalRows: 180)
+        try await check(CommandPalette(store: store, open: { picked.append($0) }, chooseProject: { picked.append($0?.id ?? "all") }, newThread: { picked.append("new") }), initialRows: 85, down: 82, next: "c099", previous: "c020", finalRows: 185)
+    }
     @MainActor func testCreatingFirstThreadFocusesNewlyMountedComposer() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

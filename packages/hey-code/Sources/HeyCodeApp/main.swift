@@ -212,7 +212,17 @@ import HeyCode
             selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "catalog-199") { _ in }.background(.regularMaterial))
             selector.makeKeyAndOrderFront(nil)
             try await Task.sleep(for: .milliseconds(600))
-            try await capture(selector, path: directory + "/native-project-selector-current.png"); selector.close()
+            try await capture(selector, path: directory + "/native-project-selector-current.png")
+            for _ in 0..<81 {
+                guard let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125) else { throw CodeError(message: "Could not navigate project picker") }
+                selector.sendEvent(down)
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(selector, path: directory + "/native-project-selector-more.png")
+            guard let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) else { throw CodeError(message: "Could not page project picker") }
+            selector.sendEvent(enter)
+            try await Task.sleep(for: .milliseconds(300))
+            try await capture(selector, path: directory + "/native-project-selector-next-page.png"); selector.close()
         }
     }
     func preparePreviewWindow(_ window: NSWindow) {

@@ -72,6 +72,7 @@ public struct CommandPalette: View {
     private enum Selection: Hashable { case newThread, allProjects, project(String), thread(String), moreProjects, moreThreads }
     @State private var model: CommandPaletteModel
     @State private var selection: Selection?
+    @State private var scrollRequest = 0
     @FocusState private var focused: Bool
     @Environment(\.dismiss) private var dismiss
     private let open: (String) -> Void
@@ -127,7 +128,7 @@ public struct CommandPalette: View {
                     .overlay(alignment: .top) {
                         if model.resultsCurrent && choices.isEmpty { Text("No results found").font(.system(size: 14)).foregroundStyle(.secondary).padding(16) }
                     }
-                    .onChange(of: selection) { _, value in if let value { scroll.scrollTo(value) } }
+                    .onChange(of: scrollRequest) { _, _ in if let selection { scroll.scrollTo(selection) } }
             }
             if let error = model.error { Text(error).font(.system(size: 12)).foregroundStyle(.red).padding(12) }
             Divider().opacity(0.5)
@@ -143,7 +144,7 @@ public struct CommandPalette: View {
             .task { focused = true }
             .task(id: model.query) {
                 try? await Task.sleep(for: .milliseconds(100)); guard !Task.isCancelled else { return }
-                await model.load(); guard model.resultsCurrent, !Task.isCancelled else { return }; selection = choices.first
+                await model.load(); guard model.resultsCurrent, !Task.isCancelled else { return }; selection = choices.first; scrollRequest += 1
             }
             .onExitCommand { dismiss() }
             .accessibilityIdentifier("command-palette")
@@ -172,9 +173,11 @@ public struct CommandPalette: View {
             .onHover { inside in if inside && model.resultsCurrent { selection = value } }
     }
     private func move(_ direction: Int) {
-        guard model.resultsCurrent, !choices.isEmpty else { return }
-        let index = selection.flatMap { choices.firstIndex(of: $0) } ?? (direction > 0 ? -1 : choices.count)
-        selection = choices[min(max(0, index + direction), choices.count - 1)]
+        guard model.resultsCurrent else { return }
+        let entries = choices
+        guard !entries.isEmpty else { return }
+        let index = selection.flatMap { entries.firstIndex(of: $0) } ?? (direction > 0 ? -1 : entries.count)
+        selection = entries[min(max(0, index + direction), entries.count - 1)]; scrollRequest += 1
     }
     private func activateSelection() { if let selection { activate(selection) } }
     private func activate(_ selection: Selection) {
@@ -184,8 +187,25 @@ public struct CommandPalette: View {
         case .allProjects: dismiss(); chooseProject(nil)
         case .project(let id): if let project = model.projects.first(where: { $0.id == id }) { dismiss(); chooseProject(project) }
         case .thread(let id): if model.threads.contains(where: { $0.id == id }) { dismiss(); open(id) }
-        case .moreProjects: Task { await model.load(more: .projects) }
-        case .moreThreads: Task { await model.load(more: .threads) }
+        case .moreProjects: loadMore(.projects)
+        case .moreThreads: loadMore(.threads)
+        }
+    }
+    private func loadMore(_ more: CommandPaletteModel.More) {
+        Task {
+            guard model.resultsCurrent, !model.loading else { return }
+            let query = model.query, count = more == .projects ? model.projects.count : model.threads.count
+            let loadingRow: Selection = more == .projects ? .moreProjects : .moreThreads
+            let index = choices.firstIndex(of: loadingRow) ?? 0
+            await model.load(more: more)
+            guard model.resultsCurrent, model.query == query, selection == loadingRow else { return }
+            if more == .projects, model.projects.count > count { selection = .project(model.projects[count].id) }
+            else if more == .threads, model.threads.count > count { selection = .thread(model.threads[count].id) }
+            else {
+                let entries = choices
+                if !entries.contains(loadingRow) { selection = entries.isEmpty ? nil : entries[min(index, entries.count - 1)] }
+            }
+            scrollRequest += 1
         }
     }
 }

@@ -14,7 +14,7 @@ Opening a conversation by click, Return in the sidebar, or a search result focus
 
 The native composer starts compact and grows with its draft, scrolling internally above 208 points. Return sends; Shift+Return inserts a line; Cmd+Return uses the alternate Codex follow-up action without changing the preferred action. Input-method composition keeps Return for confirming candidates. The single primary button stops an active run when the draft is empty and sends when there is text. Drafts and undo stay isolated between conversations. Shift+Cmd+M opens the searchable model picker; Shift+Cmd+E opens reasoning effort. Attachments and voice controls are not connected yet.
 
-Project and subagent pickers support Up/Down and Return while searching. Selection follows the keyboard into view; pending searches cannot open results from the previous query.
+Project and subagent pickers support Up/Down and Return while searching. In all three pickers, Return on “More” loads the next page and selects its first new result without opening it. Navigation during loading keeps the newer selection. Keyboard selection scrolls into view; hovering does not request a scroll, and pending searches cannot open results from the previous query.
 
 Project, command, and subagent pickers keep reusable native list rows, with inset rounded highlights and aligned 14-point titles, 12-point details, and 16-point icons. Empty-search feedback appears beneath the input.
 
