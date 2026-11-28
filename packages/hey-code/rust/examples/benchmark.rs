@@ -27,6 +27,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         ("projects", json!({"op":"projects"})),
         ("project_search", json!({"op":"projects","query":"099"})),
+        (
+            "catalog_thread_search",
+            json!({"op":"projects","threadQuery":"Conversation 499"}),
+        ),
+        (
+            "catalog_common_word",
+            json!({"op":"projects","threadQuery":"Conversation"}),
+        ),
         ("threads", json!({"op":"threads","projectId":"p999"})),
         (
             "thread_search",

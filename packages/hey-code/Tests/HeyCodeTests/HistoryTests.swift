@@ -72,4 +72,28 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(navigation.revision, revision)
         XCTAssertEqual(conversation.items.last?.text, "Streaming")
     }
+    @MainActor func testSearchFindsConversationsInUnloadedProjects() async throws {
+        let store = try HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<180).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }, "threads": (0..<180).map { ["id": "t\($0)", "projectId": "p\($0)", "title": $0 == 179 ? "Unique recovery fix" : "Other work", "provider": "codex"] }])
+        let navigation = NavigationModel(store: store)
+        await navigation.refresh()
+        XCTAssertEqual(navigation.groups.count, 80)
+        XCTAssertFalse(navigation.groups.contains { $0.project.id == "p179" })
+        navigation.search = "recovery"; await navigation.searchThreads()
+        XCTAssertEqual(navigation.groups.map(\.project.id), ["p179"])
+        XCTAssertEqual(navigation.groups.first?.threads.first?.thread.id, "t179")
+        XCTAssertFalse(navigation.hasMoreProjects)
+        navigation.search = "Other"; await navigation.searchThreads()
+        XCTAssertEqual(navigation.groups.count, 80); XCTAssertTrue(navigation.hasMoreProjects)
+        await navigation.refresh(append: true)
+        XCTAssertEqual(navigation.groups.count, 160)
+        XCTAssertEqual(Set(navigation.groups.map(\.project.id)).count, 160)
+        let selected = navigation.groups[0].project
+        await navigation.refresh(project: selected)
+        navigation.search = "recovery"; await navigation.searchThreads()
+        XCTAssertEqual(navigation.groups.map(\.project.id), [selected.id])
+        XCTAssertTrue(navigation.groups[0].threads.isEmpty)
+        navigation.search = ""; await navigation.searchThreads()
+        XCTAssertEqual(navigation.groups[0].threads.count, 1)
+    }
 }

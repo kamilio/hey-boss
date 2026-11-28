@@ -20,7 +20,7 @@ fn limit(v: &Value) -> usize {
     v["limit"].as_u64().unwrap_or(80).clamp(1, 200) as usize
 }
 fn search(value: &Value) -> String {
-    value["query"]
+    value
         .as_str()
         .unwrap_or("")
         .chars()
@@ -106,15 +106,16 @@ impl Store {
         Ok(json!({"written":messages.len()}))
     }
     fn projects(&self, v: &Value) -> Result<Value> {
-        let query = search(v);
+        let query = search(&v["query"]);
+        let thread_query = search(&v["threadQuery"]);
         let max = limit(v);
-        let mut stmt=self.db.prepare_cached("SELECT id,title,path,environment FROM projects WHERE (?1='' OR id IN(SELECT id FROM project_search WHERE project_search MATCH ?1)) AND (title COLLATE NOCASE>?2 OR (title COLLATE NOCASE=?2 AND id>?3)) ORDER BY title COLLATE NOCASE,id LIMIT ?4")?;
-        let items=stmt.query_map(params![query,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let mut stmt=self.db.prepare_cached("SELECT id,title,path,environment FROM projects WHERE (?1='' OR id IN(SELECT id FROM project_search WHERE project_search MATCH ?1)) AND (?5='' OR id IN(SELECT t.project_id FROM thread_search JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ?5 AND t.parent_id IS NULL)) AND (title COLLATE NOCASE>?2 OR (title COLLATE NOCASE=?2 AND id>?3)) ORDER BY title COLLATE NOCASE,id LIMIT ?4")?;
+        let items=stmt.query_map(params![query,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,thread_query],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let more = items.len() > max;
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
     }
     fn threads(&self, v: &Value) -> Result<Value> {
-        let query = search(v);
+        let query = search(&v["query"]);
         let max = limit(v);
         let mut stmt=self.db.prepare_cached("SELECT id,title,provider,status,updated_at,project_id FROM threads WHERE project_id=?1 AND parent_id IS NULL AND (?2='' OR id IN(SELECT id FROM thread_search WHERE thread_search MATCH ?2)) AND (updated_at<?3 OR (updated_at=?3 AND id>?4)) ORDER BY updated_at DESC,id LIMIT ?5")?;
         let items=stmt.query_map(params![string(v,"projectId")?,query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;

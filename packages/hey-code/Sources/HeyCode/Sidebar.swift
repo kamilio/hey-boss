@@ -54,6 +54,8 @@ public struct ProjectSelector: View {
     @State private var projects: [Project] = []
     @State private var selection: String?
     @State private var hasMore = false
+    @State private var loading = false
+    @State private var requestGeneration = 0
     @State private var error: String?
     @FocusState private var focused: Bool
     public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
@@ -72,7 +74,7 @@ public struct ProjectSelector: View {
                         Spacer(); if project.id == selected { Image(systemName: "checkmark").foregroundStyle(.teal) }
                     }.padding(.vertical, 5).contentShape(Rectangle()).onTapGesture { choose(project) }.tag(project.id)
                 }
-                if hasMore { Button("More projects") { Task { await load(append: true) } }.buttonStyle(.plain) }
+                if hasMore { Button("More projects") { Task { await load(append: true) } }.buttonStyle(.plain).disabled(loading) }
             }.listStyle(.plain).scrollContentBackground(.hidden)
             if let error { Text(error).font(.caption).foregroundStyle(.red).padding(8) }
             Divider(); Text("Search names, paths, and environments").font(.system(size: 10)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(12)
@@ -81,14 +83,17 @@ public struct ProjectSelector: View {
         }.accessibilityIdentifier("project-selector")
     }
     private func load(append: Bool = false) async {
-        let current = query
+        guard !append || !loading else { return }
+        requestGeneration += 1; let generation = requestGeneration, current = query
+        loading = true
+        defer { if generation == requestGeneration { loading = false } }
         do {
             var request: [String: Any] = ["op": "projects", "query": current, "limit": 80]
             if append, let last = projects.last { request["afterTitle"] = last.title; request["afterId"] = last.id }
             let page: Page<Project> = try await store.call(request)
-            guard current == query, !Task.isCancelled else { return }
+            guard generation == requestGeneration, current == query, !Task.isCancelled else { return }
             projects = append ? projects + page.items : page.items; hasMore = page.hasMore; error = nil
-        } catch { if current == query { self.error = error.localizedDescription } }
+        } catch { if generation == requestGeneration, current == query { self.error = error.localizedDescription } }
     }
 }
 
@@ -98,8 +103,8 @@ private struct SidebarOutline: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true
-        let outline = NSOutlineView(); outline.headerView = nil; outline.backgroundColor = .clear
-        outline.style = .sourceList; outline.rowHeight = 34; outline.usesAutomaticRowHeights = false; outline.intercellSpacing = NSSize(width: 0, height: 2)
+        let outline = NSOutlineView(); outline.headerView = nil
+        outline.style = .sourceList; outline.backgroundColor = .clear; outline.rowHeight = 34; outline.usesAutomaticRowHeights = false; outline.intercellSpacing = NSSize(width: 0, height: 2)
         outline.indentationPerLevel = 14; outline.selectionHighlightStyle = .regular; outline.allowsEmptySelection = true
         let column = NSTableColumn(identifier: .init("conversation")); column.resizingMask = .autoresizingMask; outline.addTableColumn(column); outline.outlineTableColumn = column
         outline.delegate = context.coordinator; outline.dataSource = context.coordinator
@@ -119,15 +124,18 @@ private struct SidebarOutline: NSViewRepresentable {
             scroll.contentView.scroll(to: offset); scroll.reflectScrolledClipView(scroll.contentView)
             c.initialized = true; c.revision = model.revision
         }
+        var selectedRow = -1
         if let id = model.selectedThreadID {
             for group in model.groups {
                 if let thread = group.threads.first(where: { $0.thread.id == id }) {
-                    let row = outline.row(forItem: thread)
-                    if row >= 0 && outline.selectedRow != row { outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+                    selectedRow = outline.row(forItem: thread)
                     break
                 }
             }
         }
+        if selectedRow >= 0 {
+            if outline.selectedRow != selectedRow { outline.selectRowIndexes(IndexSet(integer: selectedRow), byExtendingSelection: false) }
+        } else { outline.deselectAll(nil) }
     }
     @MainActor final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
         var owner: SidebarOutline

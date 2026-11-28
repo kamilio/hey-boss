@@ -31,20 +31,23 @@ import Observation
     @ObservationIgnored private var generation = 0
     public init(store: HistoryStore) { self.store = store }
     public func refresh(project: Project? = nil, append: Bool = false) async {
-        generation += 1; let current = generation
+        generation += 1; let current = generation, query = search
         isLoading = true
         defer { if current == generation { isLoading = false } }
         do {
-            var request: [String: Any] = ["op": "projects", "limit": 80]
+            var request: [String: Any] = ["op": "projects", "limit": 80, "threadQuery": query]
             if append, let last = groups.last?.project { request["afterTitle"] = last.title; request["afterId"] = last.id }
             let page: Page<Project> = try await store.call(request)
-            guard current == generation else { return }
+            guard current == generation, query == search, !Task.isCancelled else { return }
             selectedProject = project
             let next = project.map { [ProjectGroup($0)] } ?? page.items.map(ProjectGroup.init)
             if append { groups += next } else { groups = next }
             hasMoreProjects = project == nil && page.hasMore; revision += 1; error = nil
             // Populate only a small initial group set. Other groups load when expanded.
-            for group in groups.prefix(6) where !group.loaded { await load(group) }
+            for group in groups.prefix(6) where !group.loaded {
+                guard current == generation, !Task.isCancelled else { return }
+                await load(group)
+            }
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
     public func load(_ group: ProjectGroup, append: Bool = false) async {
@@ -64,7 +67,7 @@ import Observation
         } catch { self.error = error.localizedDescription }
     }
     public func searchThreads() async {
-        for group in groups { guard !Task.isCancelled else { return }; await load(group) }
+        await refresh(project: selectedProject)
     }
 }
 

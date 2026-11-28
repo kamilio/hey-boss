@@ -73,6 +73,12 @@ import HeyCode
             try await Task.sleep(for: .milliseconds(700))
             try await capture(window, path: directory + "/\(name).png")
         }
+        if let navigation {
+            navigation.search = "Typography"; await navigation.searchThreads()
+            try await Task.sleep(for: .milliseconds(400))
+            try await capture(window, path: directory + "/native-conversation-search.png")
+            navigation.search = ""; await navigation.searchThreads()
+        }
         let selector = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         selector.title = "Switch project"; selector.appearance = NSAppearance(named: .darkAqua); selector.isReleasedWhenClosed = false
         selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { _ in })

@@ -42,7 +42,7 @@ Logs must be append-only. Detected truncation, replacement, or changes at the sa
 - Transcript pages carry an 8,192-character excerpt per item. Full text stays in SQLite; the core’s `item` operation retrieves up to 1 MiB for a focused detail view. The current UI marks excerpts explicitly.
 - Project and conversation lists load in pages. AppKit reuses visible cells. Transcripts never enter navigation state.
 - Rust queries and decoding run through a serial actor off the main UI actor. Markdown conversion is cached only for the bounded transcript window.
-- Search uses SQLite FTS5; database files are created with owner-only permissions.
+- Search uses SQLite FTS5 across the full catalog, including projects not loaded in the sidebar. Database files are created with owner-only permissions.
 
 The native components have host-controlled replies/goals/subagents and preserve drafts across conversation switches. Draft persistence across app restarts is not connected yet.
 
