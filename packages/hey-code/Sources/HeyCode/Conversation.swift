@@ -144,7 +144,6 @@ private struct TranscriptTable: NSViewRepresentable {
         table.intercellSpacing = NSSize(width: 0, height: 8); table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         let column = NSTableColumn(identifier: .init("transcript")); column.resizingMask = .autoresizingMask; table.addTableColumn(column)
         table.delegate = context.coordinator; table.dataSource = context.coordinator
-        table.target = context.coordinator; table.action = #selector(Coordinator.clicked)
         table.setAccessibilityIdentifier("conversation-transcript"); scroll.documentView = table
         context.coordinator.table = table; context.coordinator.scroll = scroll
         scroll.contentView.postsBoundsChangedNotifications = true
@@ -169,10 +168,12 @@ private struct TranscriptTable: NSViewRepresentable {
         }
         if !switchedThread && oldItems.map(\.id) == model.items.map(\.id) {
             let changed = IndexSet(model.items.indices.filter { oldItems[$0].text != model.items[$0].text || oldItems[$0].status != model.items[$0].status || oldItems[$0].kind != model.items[$0].kind || oldItems[$0].truncated != model.items[$0].truncated })
-            for row in changed { c.heights.removeValue(forKey: model.items[row].id) }
+            for row in changed {
+                c.heights.removeValue(forKey: model.items[row].id)
+                if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? MessageCell { c.configure(cell, row: row, in: table) }
+            }
             if !changed.isEmpty {
                 table.noteHeightOfRows(withIndexesChanged: changed)
-                table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integer: 0))
             }
         } else { table.reloadData() }
         c.restore(position)
@@ -240,7 +241,7 @@ private struct TranscriptTable: NSViewRepresentable {
             if pendingPosition == nil { pendingPosition = position() }
             let framesetter = CTFramesetterCreateWithAttributedString(text(item))
             let size = CTFramesetterSuggestFrameSizeWithConstraints(framesetter, CFRange(location: 0, length: 0), nil, CGSize(width: width, height: .greatestFiniteMagnitude), nil)
-            let height = max(40, ceil(size.height) + 30 + (item.truncated ? 22 : 0))
+            let height = max(40, ceil(size.height) + 30 + (item.truncated ? 22 : 0) + (["tool", "reasoning"].contains(item.kind) ? 28 : 0))
             heights[item.id] = (width, height, item.truncated)
             pendingHeights.insert(item.id)
             guard !heightUpdateScheduled else { return }
@@ -308,11 +309,17 @@ private struct TranscriptTable: NSViewRepresentable {
                     } catch { if self.owner.model.thread?.id == threadID { self.owner.model.error = error.localizedDescription } }
                 }
             }
-            if collapsed(item) {
-                let label = "▸ \(item.kind == "reasoning" ? "Thinking" : "Tool activity")  ·  \(item.status)"
-                cell.configure(NSAttributedString(string: label, attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor]), user: false, truncated: false)
-            } else { measure(item, in: tableView); cell.configure(text(item), user: item.kind == "user", truncated: item.truncated) }
+            cell.toggleDisclosure = { [weak self] in
+                guard let self, self.threadID == threadID else { return }
+                self.toggle(item.id)
+            }
+            configure(cell, row: row, in: tableView)
             return cell
+        }
+        func configure(_ cell: MessageCell, row: Int, in table: NSTableView) {
+            let item = items[row]
+            if !collapsed(item) { measure(item, in: table) }
+            cell.configure(collapsed(item) ? nil : text(item), item: item, expanded: expanded.contains(item.id))
         }
         func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
         func tableViewColumnDidResize(_ notification: Notification) {
@@ -324,35 +331,52 @@ private struct TranscriptTable: NSViewRepresentable {
                 for row in visible.location..<min(items.count, NSMaxRange(visible)) { measure(items[row], in: table) }
             }
         }
-        @objc func clicked() {
-            guard let table, table.clickedRow >= 0 else { return }
-            let item = items[table.clickedRow]
-            if ["tool", "reasoning"].contains(item.kind) {
-                if expanded.contains(item.id) { expanded.remove(item.id) } else { expanded.insert(item.id) }
-                heights.removeValue(forKey: item.id)
-                table.noteHeightOfRows(withIndexesChanged: IndexSet(integer: table.clickedRow)); table.reloadData(forRowIndexes: IndexSet(integer: table.clickedRow), columnIndexes: IndexSet(integer: 0))
-            }
+        func toggle(_ id: String) {
+            guard let table, let row = items.firstIndex(where: { $0.id == id }) else { return }
+            let wasApplying = applying; applying = true; defer { applying = wasApplying }
+            var position = position(); position.bottom = false; pendingPosition = position
+            if expanded.contains(id) { expanded.remove(id) } else { expanded.insert(id) }
+            heights.removeValue(forKey: id)
+            if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? MessageCell { configure(cell, row: row, in: table) }
+            table.noteHeightOfRows(withIndexesChanged: IndexSet(integer: row))
+            restore(position)
+            owner.model.followsLatest = self.position().bottom && !owner.model.hasNewer
+            if !heightUpdateScheduled { pendingPosition = nil }
         }
     }
 }
 
 private final class MessageCell: NSTableCellView {
     let body = NSTextView(), bubble = NSView(), note = NSButton(title: "Show full message…", target: nil, action: nil)
+    let disclosure = NSButton(title: "", target: nil, action: nil)
     var user = false
     var showFull: (() -> Void)?
+    var toggleDisclosure: (() -> Void)?
     override init(frame: NSRect) {
         super.init(frame: frame); bubble.wantsLayer = true; bubble.layer?.cornerRadius = 13
         body.isEditable = false; body.isSelectable = true; body.drawsBackground = false
         body.textContainerInset = .zero; body.textContainer?.lineFragmentPadding = 0; body.isHorizontallyResizable = false
         note.font = .systemFont(ofSize: 10); note.isBordered = false; note.contentTintColor = .secondaryLabelColor
         note.target = self; note.action = #selector(openFull)
-        addSubview(bubble); addSubview(body); addSubview(note)
+        disclosure.font = .systemFont(ofSize: 11); disclosure.isBordered = false; disclosure.alignment = .left
+        disclosure.contentTintColor = .secondaryLabelColor; disclosure.target = self; disclosure.action = #selector(toggle)
+        disclosure.setAccessibilityElement(true); disclosure.setAccessibilityRole(.disclosureTriangle)
+        addSubview(bubble); addSubview(body); addSubview(note); addSubview(disclosure)
     }
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
     @objc private func openFull() { showFull?() }
-    func configure(_ text: NSAttributedString, user: Bool, truncated: Bool) {
-        self.user = user; body.textStorage?.setAttributedString(text); bubble.isHidden = !user; note.isHidden = !truncated
+    @objc private func toggle() { toggleDisclosure?() }
+    func configure(_ text: NSAttributedString?, item: TranscriptItem, expanded: Bool) {
+        user = item.kind == "user"; body.textStorage?.setAttributedString(text ?? NSAttributedString(string: ""))
+        body.isHidden = text == nil; bubble.isHidden = !user; note.isHidden = text == nil || !item.truncated
+        disclosure.isHidden = !["tool", "reasoning"].contains(item.kind)
+        let label = item.kind == "reasoning" ? "Thinking" : "Tool activity"
+        disclosure.title = "\(expanded ? "▾" : "▸") \(label)\(item.status.isEmpty ? "" : "  ·  \(item.status)")"
+        disclosure.setAccessibilityIdentifier("disclosure-\(item.id)")
+        disclosure.setAccessibilityLabel(label + (item.status.isEmpty ? "" : ", " + item.status))
+        disclosure.setAccessibilityExpanded(expanded)
+        disclosure.setAccessibilityHelp(expanded ? "Collapse \(label.lowercased())" : "Expand \(label.lowercased())")
         bubble.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.09).cgColor
         needsLayout = true
     }
@@ -360,8 +384,9 @@ private final class MessageCell: NSTableCellView {
         super.layout(); let width = max(100, min(740, bounds.width - 64)), inset: CGFloat = user ? 20 : 0
         let x = (bounds.width - width) / 2 + inset
         bubble.frame = NSRect(x: x - 12, y: 3, width: width - inset + 12, height: bounds.height - 6)
-        body.frame = NSRect(x: x, y: note.isHidden ? 15 : 30, width: width - inset * 2, height: bounds.height - (note.isHidden ? 30 : 45))
+        body.frame = NSRect(x: x, y: note.isHidden ? 15 : 30, width: width - inset * 2, height: max(0, bounds.height - (note.isHidden ? 30 : 45) - (disclosure.isHidden ? 0 : 28)))
         body.textContainer?.containerSize = NSSize(width: body.bounds.width, height: .greatestFiniteMagnitude)
         note.frame = NSRect(x: x, y: 6, width: width, height: 17)
+        disclosure.frame = NSRect(x: x, y: bounds.height - 32, width: width, height: 20)
     }
 }

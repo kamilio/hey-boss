@@ -4,6 +4,62 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testToolAndReasoningDisclosuresExposeNativeActionsAndPreservePosition() async throws {
+        _ = NSApplication.shared
+        let store = try HistoryStore(path: ":memory:")
+        let toolText = String(repeating: "Tool output that wraps across the native transcript.\n", count: 140)
+        try await store.write(["projects": [["id": "p", "title": "Native"]], "threads": [["id": "t", "projectId": "p", "title": "Tool activity", "provider": "codex", "status": "running"]], "messages": [
+            ["threadId": "t", "id": "intro", "kind": "assistant", "text": "Inspecting the project."],
+            ["threadId": "t", "id": "tool", "kind": "tool", "text": toolText, "status": "running"],
+            ["threadId": "t", "id": "reason", "kind": "reasoning", "text": "Check the native interaction.", "status": "completed"],
+        ]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await conversation.open("t")
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func disclosure(_ id: String) throws -> NSButton {
+            try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSButton }.first { $0.accessibilityIdentifier() == "disclosure-\(id)" })
+        }
+        try await Task.sleep(for: .milliseconds(180))
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first { !($0 is NSOutlineView) })
+        let scroll = try XCTUnwrap(table.enclosingScrollView)
+        let offset = table.rect(ofRow: 0).minY - scroll.contentView.bounds.minY
+        let button = try disclosure("tool")
+        let collapsedHeight = table.rect(ofRow: 1).height
+        XCTAssertEqual(button.accessibilityRole(), .disclosureTriangle)
+        XCTAssertFalse(button.isAccessibilityExpanded())
+        button.performClick(nil)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(try disclosure("tool").isAccessibilityExpanded())
+        XCTAssertGreaterThan(table.rect(ofRow: 1).height, 1000)
+        XCTAssertEqual(table.rect(ofRow: 0).minY - scroll.contentView.bounds.minY, offset, accuracy: 1)
+        XCTAssertFalse(conversation.followsLatest)
+        let body = try XCTUnwrap(descendants(table).compactMap { $0 as? NSTextView }.first { !$0.isHidden && $0.string == toolText })
+        let container = try XCTUnwrap(body.textContainer), layout = try XCTUnwrap(body.layoutManager)
+        layout.ensureLayout(for: container)
+        XCTAssertLessThanOrEqual(layout.usedRect(for: container).height, body.bounds.height + 1)
+        try await store.write(["messages": [["threadId": "t", "id": "tool", "kind": "tool", "text": toolText + "Finished.", "status": "completed"]]])
+        await conversation.refreshLatest(); try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(try disclosure("tool").isAccessibilityExpanded())
+        XCTAssertTrue(try disclosure("tool").title.contains("completed"))
+        _ = try disclosure("tool").accessibilityPerformPress()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(table.rect(ofRow: 1).height, collapsedHeight)
+        XCTAssertFalse(try disclosure("tool").isAccessibilityExpanded())
+        let reasoning = try disclosure("reason")
+        XCTAssertTrue(window.makeFirstResponder(reasoning))
+        let space = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49))
+        window.sendEvent(space)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(try disclosure("reason").isAccessibilityExpanded())
+        try await store.write(["messages": [["threadId": "t", "id": "reason", "kind": "reasoning", "text": "Native controls retain keyboard focus.", "status": "completed"]]])
+        await conversation.refreshLatest(); try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(window.firstResponder === reasoning)
+        window.sendEvent(space)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertFalse(try disclosure("reason").isAccessibilityExpanded(), "Keyboard focus must survive row replacement")
+    }
     @MainActor func testProjectSelectorKeyboardAndPendingSearchDoNotChooseStaleResults() async throws {
         _ = NSApplication.shared
         let store = try HistoryStore(path: ":memory:")

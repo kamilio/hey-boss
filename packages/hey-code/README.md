@@ -6,6 +6,8 @@ The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `Proj
 
 Project and subagent pickers support Up/Down and Return while searching. Selection follows the keyboard into view; pending searches cannot open results from the previous query.
 
+Tool and reasoning rows use native disclosure buttons. Space toggles a focused disclosure; expanded output keeps its collapse control. Visible cells update in place, preserving keyboard focus and the reader's position during live updates.
+
 ```sh
 packages/hey-code/build.sh
 packages/hey-code/.build/debug/hey-code --database /absolute/path/history.db
