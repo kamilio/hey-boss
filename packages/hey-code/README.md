@@ -4,7 +4,7 @@ Native macOS conversation components. SwiftUI composes the window; AppKit owns t
 
 The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `ProjectSelector`, `CommandPalette`, `ModelPicker`, `ConversationView`, and `SubagentList`. The `hey-code` executable opens an indexed database; `--fixture` explicitly supplies a synthetic host for local checks.
 
-Typography follows T3's macOS system-font stack: 14-point primary text, 12-point secondary labels, and 11-point hints. Lucide outlines are bundled as cached native PDF templates, with 16-point sidebar controls and aligned project/conversation labels. The upstream icon license is in `LUCIDE-LICENSE`.
+Typography follows T3's macOS system-font stack: 14-point primary text, 12-point secondary labels, and 11-point hints. Control and provider icons are cached native PDF templates, including T3's send arrow, with 16-point sidebar controls and aligned project/conversation labels. Upstream notices are in `LUCIDE-LICENSE` and `T3-LICENSE`.
 
 Assistant text uses native Markdown blocks with 10.4-point paragraph gaps, tighter list spacing, and preserved code whitespace. Rendering stays cached within the retained transcript window. The native split view keeps the sidebar width while the window resizes; selection and hover use rounded, subtle fills in both appearances.
 

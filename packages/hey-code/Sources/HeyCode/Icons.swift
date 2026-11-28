@@ -1,6 +1,6 @@
 import AppKit
 
-// T3's Lucide controls and provider marks, bundled as native vector images.
+// T3's controls and provider marks, bundled as native vector images.
 enum CodeIcon {
     static let search = load("search")
     static let folder = load("folder")

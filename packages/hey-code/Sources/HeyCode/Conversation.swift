@@ -167,7 +167,10 @@ private struct ComposerField: NSViewRepresentable {
         var send: ((Bool) -> Void)?
         override func draw(_ dirtyRect: NSRect) {
             super.draw(dirtyRect)
-            if string.isEmpty { NSAttributedString(string: placeholder, attributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.placeholderTextColor]).draw(at: NSPoint(x: 0, y: 4)) }
+            if string.isEmpty {
+                var attributes = typingAttributes; attributes[.foregroundColor] = NSColor.placeholderTextColor
+                NSAttributedString(string: placeholder, attributes: attributes).draw(in: NSRect(origin: textContainerOrigin, size: NSSize(width: textContainer?.containerSize.width ?? bounds.width, height: 23)))
+            }
         }
         override func keyDown(with event: NSEvent) {
             if submit(event) { return }

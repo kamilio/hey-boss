@@ -98,6 +98,9 @@ import HeyCode
             window.makeKeyAndOrderFront(nil)
         }
         if value("--fixture") != nil, let conversation {
+            conversation.draft = "Ask anything…"
+            try await Task.sleep(for: .milliseconds(250))
+            try await capture(window, path: directory + "/native-composer-first-line.png")
             conversation.draft = "Continue the native input work. Keep the keyboard behavior consistent with T3."
             try await Task.sleep(for: .milliseconds(250))
             try await capture(window, path: directory + "/native-composer-draft.png")
