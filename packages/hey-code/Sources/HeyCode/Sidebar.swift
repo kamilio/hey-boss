@@ -104,7 +104,7 @@ private struct SidebarOutline: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true
         let outline = NSOutlineView(); outline.headerView = nil
-        outline.style = .sourceList; outline.backgroundColor = .clear; outline.rowHeight = 34; outline.usesAutomaticRowHeights = false; outline.intercellSpacing = NSSize(width: 0, height: 2)
+        outline.style = .inset; outline.backgroundColor = .clear; outline.rowHeight = 34; outline.usesAutomaticRowHeights = false; outline.intercellSpacing = NSSize(width: 0, height: 2)
         outline.indentationPerLevel = 14; outline.selectionHighlightStyle = .regular; outline.allowsEmptySelection = true
         let column = NSTableColumn(identifier: .init("conversation")); column.resizingMask = .autoresizingMask; outline.addTableColumn(column); outline.outlineTableColumn = column
         outline.delegate = context.coordinator; outline.dataSource = context.coordinator
