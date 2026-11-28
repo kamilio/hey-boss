@@ -305,9 +305,13 @@ fn publish_to(
                 .arg("-o")
                 .arg(temp.0.join("daemon")),
         )?;
+        // The packager generates a Cargo.lock. Keep the fleet snapshot immutable.
+        let packager = temp.0.join("package_hey_boss.swift");
+        fs::copy(snapshot.join("package_hey_boss.swift"), &packager)?;
+        copy_tree(&snapshot.join("assets"), &temp.0.join("assets"))?;
         output(
             Command::new("/usr/bin/swift")
-                .arg(snapshot.join("package_hey_boss.swift"))
+                .arg(packager)
                 .arg(temp.0.join("daemon"))
                 .arg(&staged_app),
         )?;
