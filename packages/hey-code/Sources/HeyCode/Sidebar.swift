@@ -53,6 +53,7 @@ public struct ProjectSelector: View {
     @State private var query = ""
     @State private var projects: [Project] = []
     @State private var currentProject: Project?
+    @State private var cursor: Project?
     @State private var selection: Selection?
     @State private var loadedQuery: String?
     @State private var hasMore = false
@@ -121,10 +122,11 @@ public struct ProjectSelector: View {
         defer { if generation == requestGeneration { loading = false } }
         do {
             var request: [String: Any] = ["op": "projects", "query": current, "limit": 80]
-            if appending, let last = projects.last { request["afterTitle"] = last.title; request["afterId"] = last.id }
+            if appending, let last = cursor { request["afterTitle"] = last.title; request["afterId"] = last.id }
             let page: Page<Project> = try await store.call(request)
             guard generation == requestGeneration, current == query, !Task.isCancelled else { return }
             var picked = currentProject
+            if appending, let updated = page.items.first(where: { $0.id == currentProject?.id }) { picked = updated }
             if !appending {
                 picked = nil
                 if current.isEmpty, let selected {
@@ -138,7 +140,17 @@ public struct ProjectSelector: View {
             }
             guard generation == requestGeneration, current == query, !Task.isCancelled else { return }
             currentProject = picked
-            projects = appending ? projects + page.items : page.items; hasMore = page.hasMore; error = nil; loadedQuery = current
+            if appending {
+                let existing = Dictionary(uniqueKeysWithValues: projects.enumerated().map { ($0.element.id, $0.offset) })
+                var merged = projects
+                for project in page.items {
+                    if let index = existing[project.id] { merged[index] = project }
+                    else { merged.append(project) }
+                }
+                projects = merged
+            } else { projects = page.items }
+            cursor = page.items.last ?? (appending ? cursor : nil)
+            hasMore = page.hasMore; error = nil; loadedQuery = current
             if !appending {
                 if current.isEmpty { selection = currentProject.map { .project($0.id) } ?? .all }
                 else { selection = projects.first.map { .project($0.id) } }

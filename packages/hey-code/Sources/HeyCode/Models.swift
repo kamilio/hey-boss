@@ -2,7 +2,7 @@ import AppKit
 import Observation
 
 @MainActor public final class ProjectGroup: NSObject {
-    public let project: Project
+    public internal(set) var project: Project
     public var threads: [ThreadNode] = []
     public var loaded = false
     public var hasMore = false
@@ -10,6 +10,7 @@ import Observation
     var revision = 0
     var request = 0
     var query: String?
+    var cursor: ThreadSummary?
     lazy var more = MoreNode(self)
     public init(_ project: Project) { self.project = project }
 }
@@ -31,6 +32,7 @@ import Observation
     public var isLoading = false
     public private(set) var creatingThread = false
     private var loadedQuery: String?
+    private var projectCursor: Project?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var navigationContext = 0
     public init(store: HistoryStore) { self.store = store }
@@ -47,14 +49,15 @@ import Observation
         isLoading = true
         defer { if current == generation { isLoading = false } }
         do {
-            let next: [ProjectGroup], more: Bool
+            let next: [ProjectGroup], more: Bool, cursor: Project?
             if let project {
-                next = [ProjectGroup(project)]; more = false
+                next = [ProjectGroup(project)]; more = false; cursor = nil
             } else {
                 var request: [String: Any] = ["op": "projects", "limit": 80, "threadQuery": query]
-                if appending, let last = groups.last?.project { request["afterTitle"] = last.title; request["afterId"] = last.id }
+                if appending, let last = projectCursor { request["afterTitle"] = last.title; request["afterId"] = last.id }
                 let page: Page<Project> = try await store.call(request)
                 next = page.items.map(ProjectGroup.init); more = page.hasMore
+                cursor = page.items.last ?? (appending ? projectCursor : nil)
             }
             // Publish the initial groups together, avoiding an outline rebuild after each query.
             // Additional project pages stay lazy until the user expands them.
@@ -63,11 +66,22 @@ import Observation
                     guard current == generation, query == search, !Task.isCancelled else { return }
                     let page: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": group.project.id, "query": query, "limit": 80])
                     group.threads = page.items.map(ThreadNode.init)
+                    group.cursor = page.items.last
                     group.loaded = true; group.hasMore = page.hasMore; group.query = query
                 }
             }
             guard current == generation, query == search, !Task.isCancelled else { return }
-            if appending { groups += next } else { groups = next }
+            if appending {
+                let existing = Dictionary(uniqueKeysWithValues: groups.map { ($0.project.id, $0) })
+                var additions: [ProjectGroup] = []
+                for group in next {
+                    if let loaded = existing[group.project.id] {
+                        if loaded.project != group.project { loaded.project = group.project; loaded.revision += 1 }
+                    } else { additions.append(group) }
+                }
+                groups += additions
+            } else { groups = next }
+            projectCursor = cursor
             loadedQuery = query
             hasMoreProjects = more; revision += 1; error = nil
         } catch { if current == generation { self.error = error.localizedDescription } }
@@ -81,10 +95,17 @@ import Observation
         defer { if group.request == current { group.loading = false } }
         do {
             var request: [String: Any] = ["op": "threads", "projectId": group.project.id, "query": query, "limit": 80]
-            if appending, let last = group.threads.last?.thread { request["afterTime"] = last.updatedAt ?? 0; request["afterId"] = last.id }
+            if appending, let last = group.cursor { request["afterTime"] = last.updatedAt ?? 0; request["afterId"] = last.id }
             let page: Page<ThreadSummary> = try await store.call(request)
             guard current == group.request, query == search, groups.contains(where: { $0 === group }) else { return }
-            if appending { group.threads += page.items.map(ThreadNode.init) } else { group.threads = page.items.map(ThreadNode.init) }
+            if appending {
+                let existing = Dictionary(uniqueKeysWithValues: group.threads.enumerated().map { ($0.element.thread.id, $0.offset) })
+                for thread in page.items {
+                    if let index = existing[thread.id] { group.threads[index] = ThreadNode(thread) }
+                    else { group.threads.append(ThreadNode(thread)) }
+                }
+            } else { group.threads = page.items.map(ThreadNode.init) }
+            group.cursor = page.items.last ?? (appending ? group.cursor : nil)
             group.loaded = true; group.hasMore = page.hasMore; group.revision += 1; revision += 1
         } catch {
             if current == group.request, query == search, groups.contains(where: { $0 === group }) { self.error = error.localizedDescription }

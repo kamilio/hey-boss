@@ -255,6 +255,35 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(navigation.revision, revision)
         XCTAssertEqual(conversation.items.last?.text, "Streaming")
     }
+    @MainActor func testCatalogPagingMergesMovedRowsAndAdvancesThroughDuplicatePages() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<400).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }, "threads": (0..<400).map { ["id": "t\($0)", "projectId": "p0", "title": "Conversation \($0)", "provider": "codex", "updatedAt": $0] as [String: Any] }])
+        let navigation = NavigationModel(store: store)
+        await navigation.refresh(); await navigation.refresh(append: true)
+        let group = try XCTUnwrap(navigation.groups.first)
+        await navigation.load(group, append: true)
+        XCTAssertEqual(navigation.groups.count, 160); XCTAssertEqual(group.threads.count, 160)
+        try await store.write(["projects": (0..<160).map { ["id": "p\($0)", "title": String(format: "Zed %03d", $0)] }, "threads": (240..<400).map { ["id": "t\($0)", "projectId": "p0", "title": "Conversation \($0)", "provider": "codex", "status": "waiting", "updatedAt": -1] as [String: Any] }])
+        for _ in 0..<10 where navigation.hasMoreProjects {
+            await navigation.refresh(append: true)
+            XCTAssertEqual(Set(navigation.groups.map(\.project.id)).count, navigation.groups.count, "Renaming a project must not duplicate its sidebar group")
+        }
+        XCTAssertFalse(navigation.hasMoreProjects, "Paging must advance even when a whole page contains existing projects")
+        XCTAssertEqual(navigation.groups.count, 400)
+        XCTAssertTrue(navigation.groups.first === group, "Updating project metadata must retain its loaded conversations")
+        XCTAssertEqual(group.project.title, "Zed 000"); XCTAssertEqual(group.threads.count, 160)
+        for _ in 0..<10 where group.hasMore {
+            await navigation.load(group, append: true)
+            XCTAssertEqual(Set(group.threads.map(\.thread.id)).count, group.threads.count, "Activity changes must not duplicate a loaded conversation")
+        }
+        XCTAssertFalse(group.hasMore, "Paging must advance even when a whole page contains existing conversations")
+        XCTAssertEqual(group.threads.count, 400)
+        XCTAssertTrue(group.threads.prefix(160).allSatisfy { $0.thread.status == "waiting" })
+        for _ in 0..<2 { await navigation.refresh(append: true); await navigation.load(group, append: true) }
+        XCTAssertEqual(navigation.groups.count, 400); XCTAssertEqual(group.threads.count, 400)
+        XCTAssertFalse(navigation.hasMoreProjects); XCTAssertFalse(group.hasMore)
+        XCTAssertNil(navigation.error)
+    }
     @MainActor func testSearchFindsConversationsInUnloadedProjects() async throws {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<180).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }, "threads": (0..<180).map { ["id": "t\($0)", "projectId": "p\($0)", "title": $0 == 179 ? "Unique recovery fix" : "Other work", "provider": "codex"] }])
