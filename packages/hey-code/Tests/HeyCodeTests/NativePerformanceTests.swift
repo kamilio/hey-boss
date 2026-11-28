@@ -35,12 +35,22 @@ final class NativePerformanceTests: XCTestCase {
         window.orderFront(nil); defer { window.close() }
         let table = try await waitForPaint(window, containing: "Message 1999")
         let firstPaint = milliseconds(start.duration(to: .now))
-        var refresh: [Double] = [], resize: [Double] = [], scroll: [Double] = [], switching: [Double] = []
+        var refresh: [Double] = [], refreshModel: [Double] = [], refreshLayout: [Double] = [], fullRead: [Double] = [], changedRead: [Double] = [], resize: [Double] = [], scroll: [Double] = [], switching: [Double] = []
         for sample in 0..<20 {
             try await store.write(["messages": [["threadId": "t", "id": "m1999", "kind": "assistant", "text": "Update \(sample)\n" + text]]])
+            let (full, fullMilliseconds) = try await store.measuredPage(["op": "messages", "threadId": "t"])
+            fullRead.append(fullMilliseconds)
+            let known = Dictionary(uniqueKeysWithValues: conversation.items.map { (String($0.sequence), $0.revision) })
+            let (changed, changedMilliseconds) = try await store.measuredPage(["op": "messages", "threadId": "t", "known": known])
+            changedRead.append(changedMilliseconds)
+            XCTAssertEqual(full.items.count, 80); XCTAssertEqual(changed.items.count, 1)
+            XCTAssertEqual(changed.order, full.order)
             let start = ContinuousClock.now
             await conversation.refreshLatest()
+            let modelFinished = ContinuousClock.now
+            refreshModel.append(milliseconds(start.duration(to: modelFinished)))
             _ = try await waitForPaint(window, containing: "Update \(sample)\n")
+            refreshLayout.append(milliseconds(modelFinished.duration(to: .now)))
             refresh.append(milliseconds(start.duration(to: .now)))
         }
         var visibleText = "Update 19\n"
@@ -71,8 +81,17 @@ final class NativePerformanceTests: XCTestCase {
         #else
         let configuration = "release"
         #endif
-        let metrics: [String: Any] = ["configuration": configuration, "measurement": "AppKit layout/display completion, excluding GPU presentation; refresh includes 16 ms coalescing", "samplesPerOperation": 20, "initialNativePaintMs": firstPaint, "refreshToNativePaintP95Ms": p95(refresh), "resizeLayoutP95Ms": p95(resize), "scrollLayoutP95Ms": p95(scroll), "switchToNativePaintP95Ms": p95(switching), "storedMessages": 2080, "retainedMessages": conversation.items.count, "liveNativeRows": liveRows, "excerptCharacters": 8192]
+        let metrics: [String: Any] = ["configuration": configuration, "measurement": "AppKit layout/display completion, excluding GPU presentation; refresh/model includes 16 ms coalescing; layout is time after model refresh returns; page reads time Rust query and Swift decoding within the store actor, excluding actor scheduling", "samplesPerOperation": 20, "initialNativePaintMs": firstPaint, "refreshToNativePaintP95Ms": p95(refresh), "refreshModelP95Ms": p95(refreshModel), "refreshLayoutP95Ms": p95(refreshLayout), "fullPageReadP95Ms": p95(fullRead), "changedPageReadP95Ms": p95(changedRead), "resizeLayoutP95Ms": p95(resize), "scrollLayoutP95Ms": p95(scroll), "switchToNativePaintP95Ms": p95(switching), "storedMessages": 2080, "retainedMessages": conversation.items.count, "liveNativeRows": liveRows, "excerptCharacters": 8192]
         print("NATIVE_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: metrics, options: [.sortedKeys]), as: UTF8.self))
     }
     private func milliseconds(_ duration: Duration) -> Double { Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15 }
+}
+
+private extension HistoryStore {
+    func measuredPage(_ request: [String: Any]) throws -> (TranscriptPage, Double) {
+        let start = ContinuousClock.now
+        let page: TranscriptPage = try call(request)
+        let elapsed = start.duration(to: .now)
+        return (page, Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15)
+    }
 }

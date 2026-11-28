@@ -46,16 +46,18 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
         }
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(2))?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch("
           CREATE TABLE IF NOT EXISTS imports(path TEXT PRIMARY KEY,provider TEXT NOT NULL,device INTEGER NOT NULL,inode INTEGER NOT NULL,offset INTEGER NOT NULL,length INTEGER NOT NULL,modified INTEGER NOT NULL,nanos INTEGER NOT NULL,anchor BLOB NOT NULL,thread_id TEXT UNIQUE,title_set INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,title TEXT NOT NULL,path TEXT NOT NULL DEFAULT '',environment TEXT NOT NULL DEFAULT '');
           CREATE INDEX IF NOT EXISTS project_order ON projects(title COLLATE NOCASE,id);
           CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),title TEXT NOT NULL,provider TEXT NOT NULL,status TEXT NOT NULL,updated_at INTEGER NOT NULL,goal TEXT,parent_id TEXT);
           CREATE INDEX IF NOT EXISTS thread_order ON threads(project_id,updated_at DESC,id);
           CREATE INDEX IF NOT EXISTS thread_parent ON threads(parent_id);
-          CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,thread_id TEXT NOT NULL REFERENCES threads(id),item_id TEXT NOT NULL,kind TEXT NOT NULL,text TEXT NOT NULL,text_chars INTEGER NOT NULL,status TEXT NOT NULL DEFAULT '',UNIQUE(thread_id,item_id));
+          CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,thread_id TEXT NOT NULL REFERENCES threads(id),item_id TEXT NOT NULL,kind TEXT NOT NULL,text TEXT NOT NULL,text_chars INTEGER NOT NULL,status TEXT NOT NULL DEFAULT '',revision INTEGER NOT NULL DEFAULT 0,UNIQUE(thread_id,item_id));
           CREATE INDEX IF NOT EXISTS message_page ON messages(thread_id,seq);
           CREATE VIRTUAL TABLE IF NOT EXISTS project_search USING fts5(id UNINDEXED,title,path,environment);
           CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(id UNINDEXED,title);
@@ -63,6 +65,17 @@ impl Store {
           CREATE TRIGGER IF NOT EXISTS project_update AFTER UPDATE ON projects BEGIN DELETE FROM project_search WHERE rowid=old.rowid; INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;
           CREATE TRIGGER IF NOT EXISTS thread_insert AFTER INSERT ON threads BEGIN INSERT INTO thread_search(rowid,id,title) VALUES(new.rowid,new.id,new.title); END;
           CREATE TRIGGER IF NOT EXISTS thread_update AFTER UPDATE OF title ON threads WHEN old.title != new.title BEGIN DELETE FROM thread_search WHERE rowid=old.rowid; INSERT INTO thread_search(rowid,id,title) VALUES(new.rowid,new.id,new.title); END;")?;
+        let has_revision: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='revision')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_revision {
+            tx.execute_batch(
+                "ALTER TABLE messages ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        tx.commit()?;
         Ok(Self { db })
     }
     pub fn call(&mut self, request: &Value) -> Result<Value> {
@@ -101,7 +114,7 @@ impl Store {
             return Err("Write at most 1000 messages per batch".into());
         }
         for m in messages {
-            tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,status,text_chars) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(thread_id,item_id) DO UPDATE SET kind=excluded.kind,text=excluded.text,status=excluded.status,text_chars=excluded.text_chars",params![string(m,"threadId")?,string(m,"id")?,string(m,"kind")?,m["text"].as_str().unwrap_or(""),m["status"].as_str().unwrap_or(""),m["text"].as_str().unwrap_or("").chars().count() as i64])?;
+            tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,status,text_chars) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(thread_id,item_id) DO UPDATE SET kind=excluded.kind,text=excluded.text,status=excluded.status,text_chars=excluded.text_chars,revision=messages.revision+1",params![string(m,"threadId")?,string(m,"id")?,string(m,"kind")?,m["text"].as_str().unwrap_or(""),m["status"].as_str().unwrap_or(""),m["text"].as_str().unwrap_or("").chars().count() as i64])?;
         }
         tx.commit()?;
         Ok(json!({"written":messages.len()}))
@@ -143,33 +156,47 @@ impl Store {
     }
     fn messages(&self, v: &Value) -> Result<Value> {
         let id = string(v, "threadId")?;
+        let tx = self.db.unchecked_transaction()?;
         let max = limit(v);
         let after = v["after"].as_i64();
+        let known = v["known"].as_object().map_or_else(
+            || "{}".to_owned(),
+            |known| Value::Object(known.clone()).to_string(),
+        );
         let sql = if after.is_some() {
-            "SELECT seq,item_id,kind,substr(text,1,8192),status,text_chars>8192 FROM messages WHERE thread_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3"
+            "SELECT seq,item_id,kind,CASE WHEN revision=json_extract(?4,'$.\"'||seq||'\"') THEN NULL ELSE substr(text,1,8192) END,status,text_chars>8192,revision FROM messages WHERE thread_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3"
         } else {
-            "SELECT seq,item_id,kind,substr(text,1,8192),status,text_chars>8192 FROM messages WHERE thread_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3"
+            "SELECT seq,item_id,kind,CASE WHEN revision=json_extract(?4,'$.\"'||seq||'\"') THEN NULL ELSE substr(text,1,8192) END,status,text_chars>8192,revision FROM messages WHERE thread_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3"
         };
-        let mut stmt = self.db.prepare_cached(sql)?;
-        let mut items=stmt.query_map(params![id,after.unwrap_or_else(||v["before"].as_i64().unwrap_or(i64::MAX)) ,max as i64],|r|Ok(json!({"sequence":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"text":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"truncated":r.get::<_,bool>(5)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let mut stmt = tx.prepare_cached(sql)?;
+        let mut rows = stmt.query_map(params![id,after.unwrap_or_else(||v["before"].as_i64().unwrap_or(i64::MAX)),max as i64,known], |r| {
+            let sequence: i64 = r.get(0)?;
+            let text: Option<String> = r.get(3)?;
+            let item = if let Some(text) = text { Some(json!({"sequence":sequence,"id":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"text":text,"status":r.get::<_,String>(4)?,"truncated":r.get::<_,bool>(5)?,"revision":r.get::<_,i64>(6)?})) } else { None };
+            Ok((sequence, item))
+        })?.collect::<std::result::Result<Vec<_>,_>>()?;
         if after.is_none() {
-            items.reverse();
+            rows.reverse();
         }
         let mut older = false;
         let mut newer = false;
-        if let (Some(first), Some(last)) = (items.first(), items.last()) {
-            older = self.db.query_row(
+        if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+            older = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_id=?1 AND seq<?2)",
-                params![id, first["sequence"].as_i64()],
+                params![id, first.0],
                 |r| r.get(0),
             )?;
-            newer = self.db.query_row(
+            newer = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM messages WHERE thread_id=?1 AND seq>?2)",
-                params![id, last["sequence"].as_i64()],
+                params![id, last.0],
                 |r| r.get(0),
             )?;
         }
-        Ok(json!({"items":items,"hasOlder":older,"hasNewer":newer}))
+        let order: Vec<_> = rows.iter().map(|r| r.0).collect();
+        let items: Vec<_> = rows.into_iter().filter_map(|r| r.1).collect();
+        drop(stmt);
+        tx.commit()?;
+        Ok(json!({"items":items,"order":order,"hasOlder":older,"hasNewer":newer}))
     }
 }
 fn response(result: Result<Value>) -> *mut c_char {
@@ -263,6 +290,101 @@ mod tests {
         let earlier=s.call(&json!({"op":"messages","threadId":"t","before":page["items"][0]["sequence"],"limit":80})).unwrap();
         assert_eq!(earlier["items"][79]["id"], "m11799");
         assert_eq!(earlier["hasNewer"], true);
+    }
+    #[test]
+    fn refresh_returns_only_changed_text_and_preserves_page_membership() {
+        let mut s = store();
+        s.call(&json!({"op":"write","messages":(0..200).map(|i|json!({"threadId":"t","id":format!("m{i}"),"kind":"assistant","text":"x".repeat(8192)})).collect::<Vec<_>>()})).unwrap();
+        let initial = s.call(&json!({"op":"messages","threadId":"t"})).unwrap();
+        let known: serde_json::Map<String, Value> = initial["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| (item["sequence"].to_string(), item["revision"].clone()))
+            .collect();
+        let unchanged = s
+            .call(&json!({"op":"messages","threadId":"t","known":known}))
+            .unwrap();
+        assert_eq!(unchanged["items"], json!([]));
+        assert_eq!(unchanged["order"], initial["order"]);
+        assert_eq!(unchanged["hasOlder"], true);
+        assert!(unchanged.to_string().len() < 1024);
+        s.call(&json!({"op":"write","messages":[
+            {"threadId":"t","id":"m199","kind":"assistant","text":"y".repeat(8192)},
+            {"threadId":"t","id":"m150","kind":"tool","status":"failed","text":"x".repeat(8192)},
+            {"threadId":"t","id":"m200","kind":"assistant","text":""}
+        ]}))
+        .unwrap();
+        let refreshed = s
+            .call(&json!({"op":"messages","threadId":"t","known":known}))
+            .unwrap();
+        assert_eq!(refreshed["items"].as_array().unwrap().len(), 3);
+        assert_eq!(refreshed["items"][0]["status"], "failed");
+        assert_eq!(refreshed["items"][1]["text"], "y".repeat(8192));
+        assert_eq!(refreshed["items"][1]["revision"], 1);
+        assert_eq!(refreshed["items"][2]["text"], "");
+        assert!(refreshed.to_string().len() < initial.to_string().len() / 30);
+        let mut cached: std::collections::HashMap<i64, Value> = initial["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| (item["sequence"].as_i64().unwrap(), item.clone()))
+            .collect();
+        for item in refreshed["items"].as_array().unwrap() {
+            cached.insert(item["sequence"].as_i64().unwrap(), item.clone());
+        }
+        let merged: Vec<_> = refreshed["order"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|seq| cached[&seq.as_i64().unwrap()].clone())
+            .collect();
+        assert_eq!(
+            json!(merged),
+            s.call(&json!({"op":"messages","threadId":"t"})).unwrap()["items"]
+        );
+        let pinned = s.call(&json!({"op":"messages","threadId":"t","known":known,"after":initial["order"][0].as_i64().unwrap()-1})).unwrap();
+        assert_eq!(pinned["order"], initial["order"]);
+        assert_eq!(pinned["items"].as_array().unwrap().len(), 2);
+        assert_eq!(pinned["hasNewer"], true);
+    }
+    #[test]
+    fn revision_migration_preserves_existing_history_and_sequence() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../.build/revision-migration-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut original = Store::open(&path).unwrap();
+        original.call(&json!({"op":"write","projects":[{"id":"p","title":"Saved project"}],"threads":[{"id":"t","projectId":"p","title":"Saved chat","provider":"codex"}],"messages":[{"threadId":"t","id":"m","kind":"assistant","text":"Saved history"}]})).unwrap();
+        let old_page = original
+            .call(&json!({"op":"messages","threadId":"t"}))
+            .unwrap();
+        original
+            .db
+            .execute_batch("ALTER TABLE messages DROP COLUMN revision")
+            .unwrap();
+        drop(original);
+        let mut upgraded = Store::open(&path).unwrap();
+        let new_page = upgraded
+            .call(&json!({"op":"messages","threadId":"t"}))
+            .unwrap();
+        assert_eq!(old_page, new_page);
+        upgraded.call(&json!({"op":"write","messages":[{"threadId":"t","id":"m","kind":"assistant","text":"Updated history"}]})).unwrap();
+        drop(upgraded);
+        let mut reopened = Store::open(&path).unwrap();
+        let updated = reopened
+            .call(&json!({"op":"messages","threadId":"t"}))
+            .unwrap();
+        assert_eq!(updated["order"], old_page["order"]);
+        assert_eq!(updated["items"][0]["revision"], 1);
+        assert_eq!(updated["items"][0]["text"], "Updated history");
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn search_and_transaction_failure() {

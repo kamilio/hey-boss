@@ -212,10 +212,17 @@ import Observation
             let follow = followsLatest && !hasNewer
             var request: [String: Any] = ["op": "messages", "threadId": id, "limit": follow ? max(80, items.count) : max(1, items.count)]
             if !follow, let first = items.first { request["after"] = first.sequence - 1 }
+            request["known"] = Dictionary(uniqueKeysWithValues: items.map { (String($0.sequence), $0.revision) })
             let page: TranscriptPage = try await store.call(request)
             guard current == generation, version == revision else { refreshAgain = refreshAgain || (thread?.id == id); return }
             guard follow == (followsLatest && !hasNewer) else { refreshAgain = true; return }
-            if items != page.items { items = page.items; revision += 1 }
+            var merged = Dictionary(uniqueKeysWithValues: items.map { ($0.sequence, $0) })
+            for item in page.items { merged[item.sequence] = item }
+            let next = try page.order.map { sequence in
+                guard let item = merged[sequence] else { throw CodeError(message: "The history refresh is missing a message") }
+                return item
+            }
+            if items != next { items = next; revision += 1 }
             hasOlder = page.hasOlder; hasNewer = page.hasNewer; scrollToLatest = false
         } catch { if current == generation { self.error = error.localizedDescription } }
     }

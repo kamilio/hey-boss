@@ -117,6 +117,31 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(model.items.map(\.id), ids)
         XCTAssertTrue(model.hasNewer)
     }
+    @MainActor func testRefreshDeltaIncludesEarlierEditsAndEmptyNewMessages() async throws {
+        let store = try await seeded(), model = ConversationModel(store: store)
+        await model.open("a")
+        let known = Dictionary(uniqueKeysWithValues: model.items.map { (String($0.sequence), $0.revision) })
+        let unchanged: TranscriptPage = try await store.call(["op": "messages", "threadId": "a", "known": known])
+        XCTAssertTrue(unchanged.items.isEmpty)
+        XCTAssertEqual(unchanged.order, model.items.map(\.sequence))
+        try await store.write(["messages": [
+            ["threadId": "a", "id": "m2950", "kind": "tool", "status": "completed", "text": "Edited earlier item"],
+            ["threadId": "a", "id": "empty", "kind": "assistant", "text": ""],
+        ]])
+        let changed: TranscriptPage = try await store.call(["op": "messages", "threadId": "a", "known": known])
+        XCTAssertEqual(changed.items.map(\.id), ["m2950", "empty"])
+        XCTAssertEqual(changed.order.count, 80)
+        await model.refreshLatest()
+        XCTAssertEqual(model.items.count, 80); XCTAssertEqual(Set(model.items.map(\.id)).count, 80)
+        XCTAssertEqual(model.items.first?.id, "m2921")
+        XCTAssertEqual(model.items.last?.id, "empty"); XCTAssertEqual(model.items.last?.text, "")
+        XCTAssertEqual(model.items.first { $0.id == "m2950" }?.kind, "tool")
+        XCTAssertEqual(model.items.first { $0.id == "m2950" }?.text, "Edited earlier item")
+        let revision = model.revision
+        await model.refreshLatest()
+        XCTAssertEqual(model.revision, revision, "Unchanged messages must not invalidate native rows")
+        XCTAssertNil(model.error)
+    }
     @MainActor func testOlderHistoryStillReceivesStatusGoalAndSubagentUpdates() async throws {
         let store = try await seeded(), model = ConversationModel(store: store)
         await model.open("a")

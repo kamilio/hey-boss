@@ -157,7 +157,7 @@ impl Store {
                     let item_id = native_id
                         .map(|s| format!("history:id:{s}:{index}"))
                         .unwrap_or_else(|| format!("history:offset:{}:{index}", cursor.offset));
-                    tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,text_chars) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(thread_id,item_id) DO UPDATE SET kind=excluded.kind,text=excluded.text,text_chars=excluded.text_chars",params![id,item_id,kind,text,text.chars().count() as i64])?;
+                    tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,text_chars) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(thread_id,item_id) DO UPDATE SET kind=excluded.kind,text=excluded.text,text_chars=excluded.text_chars,revision=messages.revision+1",params![id,item_id,kind,text,text.chars().count() as i64])?;
                     messages += 1;
                 }
             } else if !items(provider, &record).is_empty() {
@@ -540,6 +540,21 @@ mod tests {
             .unwrap();
         assert_eq!(child["items"][0]["kind"], "reasoning");
         assert_eq!(child["items"][1]["text"], "Child result");
+        let known: serde_json::Map<String, Value> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| (item["sequence"].to_string(), item["revision"].clone()))
+            .collect();
+        f.record("parent.jsonl",json!({"type":"assistant","uuid":"a","message":{"content":[{"type":"text","text":"Revised"},{"type":"tool_use","name":"Read","input":{"file":"Cargo.toml"}}]}}));
+        f.import(&mut store, "claude", "parent.jsonl").unwrap();
+        let delta = store
+            .call(&json!({"op":"messages","threadId":"claude:parent","known":known}))
+            .unwrap();
+        assert_eq!(delta["order"], page["order"]);
+        assert_eq!(delta["items"].as_array().unwrap().len(), 2);
+        assert_eq!(delta["items"][0]["text"], "Revised");
+        assert_eq!(delta["items"][0]["revision"], 2);
     }
 
     #[test]

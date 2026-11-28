@@ -26,13 +26,14 @@ public struct ThreadSummary: Codable, Identifiable, Sendable {
 public struct TranscriptItem: Codable, Identifiable, Sendable, Equatable {
     public var id: String
     public var sequence: Int64
+    public var revision: Int64
     public var kind: String
     public var text: String
     public var status: String
     public var truncated: Bool
 }
 public struct Page<T: Decodable>: Decodable { public let items: [T]; public let hasMore: Bool }
-public struct TranscriptPage: Decodable { public let items: [TranscriptItem]; public let hasOlder: Bool; public let hasNewer: Bool }
+public struct TranscriptPage: Decodable { public let items: [TranscriptItem]; public let order: [Int64]; public let hasOlder: Bool; public let hasNewer: Bool }
 public struct ThreadDetail: Decodable { public let thread: ThreadSummary?; public let subagents: [ThreadSummary]; public let hasMoreSubagents: Bool }
 public struct StoreStats: Decodable { public let projects: Int; public let threads: Int; public let messages: Int }
 public struct ImportProgress: Decodable, Sendable {

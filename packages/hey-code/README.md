@@ -46,6 +46,7 @@ Logs must be append-only. Detected truncation, replacement, or changes at the sa
 - Parent metadata fetches two subagent previews. The searchable native subagent picker loads 80 children per page; indexed creation-order cursors stay stable when children change status. Nested conversations link back to their parent.
 - Swift uses CoreText to measure visible transcript rows and estimates offscreen heights. Text/height caches and expanded-tool state stay within the current history window; deferred measurements preserve the reader’s scroll anchor.
 - Live replies follow the bottom. Scrolling upward or paging into older history pins the current window while status, goals, subagents, and visible message edits keep updating. “Latest” resumes following. Metadata-only updates do not reload transcript rows, and pending refreshes cannot overwrite a newly selected conversation or an in-flight history page.
+- Refreshes send the retained message revisions to Rust. SQLite returns page order and only changed excerpts; Swift reuses the other messages. Both host writes and imported edits advance revisions. Existing databases migrate transactionally without replacing history.
 - Rust queries and decoding run through a serial actor off the main UI actor. Markdown conversion is cached only for the bounded transcript window.
 - Search uses SQLite FTS5 across the full catalog, including projects not loaded in the sidebar. Database files are created with owner-only permissions.
 
@@ -66,6 +67,6 @@ The benchmark requires a new path. It writes a disk-backed fixture with 1,000 pr
 
 The import benchmark requires a new directory. It measures importing a 100,000-message JSONL file, repeated unchanged checks, and a one-record append. Remove that fixture directory after inspecting results.
 
-The native performance test opens real AppKit windows with 2,080 saved messages and maximum-length excerpts, then measures 20 streaming updates, resizes, scrolls, and conversation switches. Its `NATIVE_PERFORMANCE` JSON measures layout/display completion, not GPU presentation. Refresh timing includes the 16 ms coalescing delay; the initial measurement includes first-window construction. It also checks row reuse and text fit. Native regression tests verify paging/resize anchors and the full-text control when a streaming message first exceeds the excerpt limit.
+The native performance test opens real AppKit windows with 2,080 saved messages and maximum-length excerpts, then measures 20 streaming updates, resizes, scrolls, and conversation switches. Its `NATIVE_PERFORMANCE` JSON measures layout/display completion, not GPU presentation. Refresh timing includes the 16 ms coalescing delay; the initial measurement includes first-window construction. It also compares full-page and changed-message reads, including Swift decoding, and checks row reuse and text fit. Native regression tests verify paging/resize anchors and the full-text control when a streaming message first exceeds the excerpt limit.
 
 Layout reference: [T3 Code](https://github.com/pingdotgg/t3code). Its MIT notice is retained in [T3-LICENSE](T3-LICENSE).
