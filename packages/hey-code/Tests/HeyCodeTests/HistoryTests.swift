@@ -199,6 +199,9 @@ final class HistoryTests: XCTestCase {
         await navigation.refresh(append: true)
         XCTAssertEqual(navigation.groups.count, 160)
         XCTAssertEqual(Set(navigation.groups.map(\.project.id)).count, 160)
+        navigation.search = "recovery"; await navigation.refresh(append: true)
+        XCTAssertEqual(navigation.groups.map(\.project.id), ["p179"], "A pending search must not append using the previous search's cursor")
+        navigation.search = "Other"; await navigation.searchThreads()
         let selected = navigation.groups[0].project
         await navigation.refresh(project: selected)
         navigation.search = "recovery"; await navigation.searchThreads()
@@ -209,7 +212,7 @@ final class HistoryTests: XCTestCase {
     }
 }
 
-private extension HistoryStore {
+extension HistoryStore {
     func holdForRaceTest(entered: DispatchSemaphore, release: DispatchSemaphore) {
         entered.signal(); _ = release.wait(timeout: .now() + 2)
     }

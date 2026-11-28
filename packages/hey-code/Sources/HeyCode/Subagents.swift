@@ -15,24 +15,30 @@ public struct SubagentList: View {
                 Button { Task { await model.load() } } label: { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.plain).help("Refresh subagents").accessibilityLabel("Refresh subagents").disabled(model.loading)
             }.padding(18)
-            HStack { Image(systemName: "magnifyingglass").foregroundStyle(.secondary); TextField("Find a subagent…", text: $model.search).textFieldStyle(.plain).focused($searchFocused).onSubmit(chooseSelection) }
+            HStack { Image(systemName: "magnifyingglass").foregroundStyle(.secondary); TextField("Find a subagent…", text: $model.search).textFieldStyle(.plain).focused($searchFocused).onSubmit(chooseSelection)
+                    .onKeyPress(.downArrow) { moveSelection(1); return .handled }
+                    .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
+            }
                 .padding(10).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9)).padding(.horizontal, 14)
-            List(selection: $selection) {
-                ForEach(model.items) { child in
-                    Button { if model.resultsCurrent { open(child.id) } } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "arrow.triangle.branch").foregroundStyle(.teal)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(child.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                                Text("\(child.provider == "codex" ? "Codex" : "Claude") · \(child.status)").font(.system(size: 11)).foregroundStyle(.secondary)
+            ScrollViewReader { scroll in
+                List(selection: $selection) {
+                    ForEach(model.items) { child in
+                        Button { if model.resultsCurrent { open(child.id) } } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "arrow.triangle.branch").foregroundStyle(.teal)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(child.title).font(.system(size: 13, weight: .medium)).lineLimit(1)
+                                    Text("\(child.provider == "codex" ? "Codex" : "Claude") · \(child.status)").font(.system(size: 11)).foregroundStyle(.secondary)
+                                }
+                                Spacer()
                             }
-                            Spacer()
-                        }
-                        .padding(.vertical, 6).contentShape(Rectangle())
-                    }.buttonStyle(.plain).tag(child.id).accessibilityIdentifier("subagent-\(child.id)")
-                }
-                if model.hasMore { Button("More subagents") { Task { await model.load(append: true) } }.disabled(model.loading) }
-            }.listStyle(.plain).scrollContentBackground(.hidden)
+                            .padding(.vertical, 6).contentShape(Rectangle())
+                        }.buttonStyle(.plain).tag(child.id).accessibilityIdentifier("subagent-\(child.id)")
+                    }
+                    if model.hasMore { Button("More subagents") { Task { await model.load(append: true) } }.disabled(model.loading) }
+                }.listStyle(.plain).scrollContentBackground(.hidden)
+                .onChange(of: selection) { _, selection in if let selection { scroll.scrollTo(selection) } }
+            }
             if model.resultsCurrent && model.items.isEmpty && !model.loading && model.error == nil { Text("No subagents found").font(.caption).foregroundStyle(.secondary).padding(12) }
             if let error = model.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
             Divider()
@@ -46,6 +52,11 @@ public struct SubagentList: View {
             try? await Task.sleep(for: .milliseconds(100)); guard !Task.isCancelled else { return }
             await model.load(); selection = model.items.first?.id
         }.accessibilityIdentifier("subagent-selector")
+    }
+    private func moveSelection(_ direction: Int) {
+        guard model.resultsCurrent, !model.items.isEmpty else { return }
+        let index = model.items.firstIndex { $0.id == selection } ?? (direction > 0 ? -1 : model.items.count)
+        selection = model.items[min(max(0, index + direction), model.items.count - 1)].id
     }
     private func chooseSelection() {
         guard model.resultsCurrent else { return }

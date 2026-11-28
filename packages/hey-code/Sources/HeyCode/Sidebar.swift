@@ -36,7 +36,7 @@ public struct ProjectSidebar: View {
             HStack { Text("PROJECTS").font(.system(size: 9, weight: .medium)).tracking(1.4).foregroundStyle(.secondary); Spacer() }.padding(.horizontal, 22).padding(.top, 22).padding(.bottom, 8)
             SidebarOutline(model: navigation, open: open).padding(.horizontal, 7)
             if let error = navigation.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
-            if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8) }
+            if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8).disabled(navigation.isLoading) }
             Divider().opacity(0.4)
             HStack(spacing: 6) { Circle().fill(.secondary.opacity(0.5)).frame(width: 5, height: 5); Text("\(navigation.groups.count) projects loaded").font(.system(size: 10)).foregroundStyle(.secondary); Spacer() }.padding(16)
         }.frame(minWidth: 230, idealWidth: 264, maxWidth: 330).background(.ultraThinMaterial)
@@ -47,52 +47,84 @@ public struct ProjectSidebar: View {
 }
 
 public struct ProjectSelector: View {
+    private enum Selection: Hashable { case all, project(String) }
     let store: HistoryStore
     let selected: String?
     let choose: (Project?) -> Void
     @State private var query = ""
     @State private var projects: [Project] = []
-    @State private var selection: String?
+    @State private var selection: Selection?
+    @State private var loadedQuery: String?
     @State private var hasMore = false
     @State private var loading = false
     @State private var requestGeneration = 0
     @State private var error: String?
     @FocusState private var focused: Bool
+    private var resultsCurrent: Bool { loadedQuery == query }
     public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
     public var body: some View {
         VStack(spacing: 0) {
             HStack { Text("Switch project").font(.system(size: 14, weight: .semibold)); Spacer() }.padding(18)
-            HStack { Image(systemName: "magnifyingglass").foregroundStyle(.secondary); TextField("Find a project…", text: $query).textFieldStyle(.plain).focused($focused).onSubmit { if let project = projects.first(where: { $0.id == selection }) ?? projects.first { choose(project) } } }
+            HStack { Image(systemName: "magnifyingglass").foregroundStyle(.secondary); TextField("Find a project…", text: $query).textFieldStyle(.plain).focused($focused).onSubmit(chooseSelection)
+                    .onKeyPress(.downArrow) { moveSelection(1); return .handled }
+                    .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
+            }
                 .padding(10).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9)).padding(.horizontal, 14)
-            List(selection: $selection) {
-                if query.isEmpty { Button { choose(nil) } label: { Label("All projects", systemImage: "square.grid.2x2").padding(.vertical, 6) }.buttonStyle(.plain) }
-                ForEach(projects) { project in
-                    HStack(spacing: 12) {
-                        Text(String(project.title.prefix(1))).font(.system(size: 12, weight: .semibold)).foregroundStyle(.teal)
-                            .frame(width: 28, height: 28).background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                        VStack(alignment: .leading, spacing: 3) { Text(project.title).font(.system(size: 13, weight: .medium)); Text([project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1) }
-                        Spacer(); if project.id == selected { Image(systemName: "checkmark").foregroundStyle(.teal) }
-                    }.padding(.vertical, 5).contentShape(Rectangle()).onTapGesture { choose(project) }.tag(project.id)
-                }
-                if hasMore { Button("More projects") { Task { await load(append: true) } }.buttonStyle(.plain).disabled(loading) }
-            }.listStyle(.plain).scrollContentBackground(.hidden)
+            ScrollViewReader { scroll in
+                List(selection: $selection) {
+                    if query.isEmpty { Button { if resultsCurrent { choose(nil) } } label: { Label("All projects", systemImage: "square.grid.2x2").padding(.vertical, 6) }.buttonStyle(.plain).tag(Selection.all).id(Selection.all) }
+                    ForEach(projects) { project in
+                        Button { if resultsCurrent { choose(project) } } label: {
+                            HStack(spacing: 12) {
+                                Text(String(project.title.prefix(1))).font(.system(size: 12, weight: .semibold)).foregroundStyle(.teal)
+                                    .frame(width: 28, height: 28).background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                                VStack(alignment: .leading, spacing: 3) { Text(project.title).font(.system(size: 13, weight: .medium)); Text([project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1) }
+                                Spacer(); if project.id == selected { Image(systemName: "checkmark").foregroundStyle(.teal) }
+                            }.padding(.vertical, 5).contentShape(Rectangle())
+                        }.buttonStyle(.plain).tag(Selection.project(project.id)).id(Selection.project(project.id))
+                    }
+                    if hasMore { Button("More projects") { Task { await load(append: true) } }.buttonStyle(.plain).disabled(loading) }
+                }.listStyle(.plain).scrollContentBackground(.hidden)
+                .onChange(of: selection) { _, selection in if let selection { scroll.scrollTo(selection) } }
+            }
+            if resultsCurrent && projects.isEmpty && !query.isEmpty { Text("No projects found").font(.caption).foregroundStyle(.secondary).padding(12) }
             if let error { Text(error).font(.caption).foregroundStyle(.red).padding(8) }
             Divider(); Text("Search names, paths, and environments").font(.system(size: 10)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(12)
         }.task { focused = true }.task(id: query) {
             try? await Task.sleep(for: .milliseconds(100)); guard !Task.isCancelled else { return }; await load()
         }.accessibilityIdentifier("project-selector")
     }
+    private func chooseSelection() {
+        guard resultsCurrent else { return }
+        switch selection {
+        case .all: if query.isEmpty { choose(nil) }
+        case .project(let id): if let project = projects.first(where: { $0.id == id }) { choose(project) }
+        case nil: break
+        }
+    }
+    private func moveSelection(_ direction: Int) {
+        guard resultsCurrent else { return }
+        let choices: [Selection] = (query.isEmpty ? [.all] : []) + projects.map { .project($0.id) }
+        guard !choices.isEmpty else { return }
+        let index = selection.flatMap { choices.firstIndex(of: $0) } ?? (direction > 0 ? -1 : choices.count)
+        selection = choices[min(max(0, index + direction), choices.count - 1)]
+    }
     private func load(append: Bool = false) async {
         guard !append || !loading else { return }
         requestGeneration += 1; let generation = requestGeneration, current = query
+        let appending = append && loadedQuery == current
         loading = true
         defer { if generation == requestGeneration { loading = false } }
         do {
             var request: [String: Any] = ["op": "projects", "query": current, "limit": 80]
-            if append, let last = projects.last { request["afterTitle"] = last.title; request["afterId"] = last.id }
+            if appending, let last = projects.last { request["afterTitle"] = last.title; request["afterId"] = last.id }
             let page: Page<Project> = try await store.call(request)
             guard generation == requestGeneration, current == query, !Task.isCancelled else { return }
-            projects = append ? projects + page.items : page.items; hasMore = page.hasMore; error = nil
+            projects = appending ? projects + page.items : page.items; hasMore = page.hasMore; error = nil; loadedQuery = current
+            if !appending {
+                if current.isEmpty { selection = projects.contains { $0.id == selected } ? selected.map(Selection.project) : .all }
+                else { selection = projects.first.map { .project($0.id) } }
+            }
         } catch { if generation == requestGeneration, current == query { self.error = error.localizedDescription } }
     }
 }

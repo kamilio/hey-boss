@@ -4,6 +4,8 @@ Native macOS conversation components. SwiftUI composes the window; AppKit owns t
 
 The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `ProjectSelector`, `ConversationView`, and `SubagentList`. The `hey-code` executable opens an indexed database; `--fixture` explicitly supplies a synthetic host for local checks.
 
+Project and subagent pickers support Up/Down and Return while searching. Selection follows the keyboard into view; pending searches cannot open results from the previous query.
+
 ```sh
 packages/hey-code/build.sh
 packages/hey-code/.build/debug/hey-code --database /absolute/path/history.db

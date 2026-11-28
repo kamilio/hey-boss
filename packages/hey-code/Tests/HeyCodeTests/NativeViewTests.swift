@@ -4,12 +4,53 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testProjectSelectorKeyboardAndPendingSearchDoNotChooseStaleResults() async throws {
+        _ = NSApplication.shared
+        let store = try HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<180).map { ["id": "p\($0)", "title": $0 == 179 ? "Zebra needle" : String(format: "Project %03d", $0)] }])
+        var chosen: [String?] = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { chosen.append($0?.id) })
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(300))
+        func key(_ characters: String, code: UInt16) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            window.sendEvent(event)
+        }
+        try key("\r", code: 36)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(chosen, [nil])
+        try key("\u{f701}", code: 125); try key("\u{f701}", code: 125)
+        try key("\r", code: 36)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(chosen.last ?? nil, "p1")
+        try key("\u{f700}", code: 126); try key("\r", code: 36)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(chosen.last ?? nil, "p0")
+        let field = try XCTUnwrap(window.firstResponder as? NSTextView)
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        field.insertText("needle", replacementRange: NSRange(location: NSNotFound, length: 0))
+        let count = chosen.count
+        try key("\r", code: 36)
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(chosen.count, count, "Return must not choose a row belonging to the previous query")
+        release.signal(); await held.value
+        try await Task.sleep(for: .milliseconds(150))
+        try key("\r", code: 36)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(chosen.last ?? nil, "p179", "Search must find a project outside the first page")
+    }
     @MainActor func testSubagentPickerOpensSelectedChildWithReturn() async throws {
         _ = NSApplication.shared
         let store = try HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "p", "title": "Native"]], "threads": [
             ["id": "parent", "projectId": "p", "title": "Parent", "provider": "codex"],
             ["id": "child", "projectId": "p", "parentId": "parent", "title": "Review history", "provider": "claude"],
+            ["id": "child2", "projectId": "p", "parentId": "parent", "title": "Check native UI", "provider": "codex"],
         ]])
         var opened: String?
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled], backing: .buffered, defer: false)
@@ -20,6 +61,10 @@ final class NativeViewTests: XCTestCase {
         window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
         let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
         window.sendEvent(event)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(opened, "child2")
+        let down = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125))
+        window.sendEvent(down); window.sendEvent(event)
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(opened, "child")
     }

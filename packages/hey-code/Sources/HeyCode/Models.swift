@@ -28,20 +28,24 @@ import Observation
     public var search = ""
     public var hasMoreProjects = false
     public var isLoading = false
+    private var loadedQuery: String?
     @ObservationIgnored private var generation = 0
     public init(store: HistoryStore) { self.store = store }
     public func refresh(project: Project? = nil, append: Bool = false) async {
+        guard !append || !isLoading else { return }
         generation += 1; let current = generation, query = search
+        let appending = append && loadedQuery == query && selectedProject?.id == project?.id
         isLoading = true
         defer { if current == generation { isLoading = false } }
         do {
             var request: [String: Any] = ["op": "projects", "limit": 80, "threadQuery": query]
-            if append, let last = groups.last?.project { request["afterTitle"] = last.title; request["afterId"] = last.id }
+            if appending, let last = groups.last?.project { request["afterTitle"] = last.title; request["afterId"] = last.id }
             let page: Page<Project> = try await store.call(request)
             guard current == generation, query == search, !Task.isCancelled else { return }
             selectedProject = project
             let next = project.map { [ProjectGroup($0)] } ?? page.items.map(ProjectGroup.init)
-            if append { groups += next } else { groups = next }
+            if appending { groups += next } else { groups = next }
+            loadedQuery = query
             hasMoreProjects = project == nil && page.hasMore; revision += 1; error = nil
             // Populate only a small initial group set. Other groups load when expanded.
             for group in groups.prefix(6) where !group.loaded {
