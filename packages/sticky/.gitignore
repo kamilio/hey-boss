@@ -4,3 +4,5 @@ renderer/target/
 web/node_modules/
 Sources/Sticky/Resources/diagrams.js
 Sources/Sticky/Resources/diagrams.js.LEGAL.txt
+Sources/Sticky/Resources/editor.js
+Sources/Sticky/Resources/editor.js.LEGAL.txt

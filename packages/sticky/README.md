@@ -13,7 +13,10 @@ its destination app. Closing or hiding never deletes text. Positions and sizes p
 separately for each display. Disconnecting a display uses the laptop position;
 reconnecting restores the preferred display. New positions start near the top-right.
 
-Click the **Edit** pencil or run `sticky edit` to edit Markdown inside the note.
+Click the **Edit** pencil or run `sticky edit` to edit the rendered document inside
+the note. Headings, bold, italic, strikethrough, lists, and tables stay formatted
+while you type. Links show their labels; **⌘K** edits the text and destination in
+a small popup. **⌘click** opens a link. Notes remain Markdown files.
 Changes save automatically after a brief typing pause. **Escape** or **⌘W**
 saves immediately and returns to the rendered note. Hiding or quitting also saves.
 There is no Save button or saving indicator. Editing is the only action that
@@ -21,9 +24,10 @@ activates Sticky; undo history survives leaving and reentering editing mode.
 
 The **Format** menu lists shortcuts. **⌘Z / ⇧⌘Z** undo/redo; **⌘B** bold,
 **⌘I** italic, **⇧⌘X** strikethrough, **⌘E** inline code, **⌘K** link,
-**⇧⌘H** heading, **⇧⌘7 / ⇧⌘8** bulleted/numbered list, **⇧⌘L** checklist,
-**⇧⌘U** check/uncheck, and **⇧⌘9** quote. Formatting acts on selected text;
-list and checklist actions use the current line or selected lines.
+**⇧⌘H** heading, **⇧⌘8 / ⇧⌘7** bulleted/numbered list, **⇧⌘L** checklist,
+**⌘Return** (also **⇧⌘U**) check/uncheck, and **⇧⌘9** quote. **⌘1–6** sets
+heading levels. Click a task box to toggle it; Return continues a list and Tab
+indents an item. Formatting acts on the selection or where you are typing.
 
 ```sh
 packages/sticky/install.sh
@@ -39,7 +43,7 @@ sticky --help
 ```
 
 `set` replaces the default `focus` note; `--id` selects another note. `new`
-returns the new ID. Updates refuse to replace a note with unsaved editor changes.
+returns the new ID. Updates refuse to replace a note while it is being edited.
 Notes are private UTF-8 Markdown files under
 `~/Library/Application Support/Sticky/Notes/`. Use `sticky set` for live updates;
 `sticky get` returns the saved source. The CLI uses a user-only local socket.
@@ -60,12 +64,18 @@ native Liquid Glass. `--width` accepts 300–1200 points; maximum export height 
 8192 content points. macOS with a logged-in desktop session is required.
 
 Build requires Swift 6.2+, Rust, and Node/npm. Rust handles Markdown parsing;
-AppKit owns windows, editing, persistence, global shortcuts, and PNG export.
+AppKit owns windows, persistence, global shortcuts, and PNG export. The bundled
+ProseMirror editor runs locally in WebKit, is prepared before editing opens, and
+keeps its document and undo history between sessions. Opening and closing without
+changes preserves the original Markdown exactly; edits preserve untouched blocks.
+Metadata and footnote/reference definitions stay as source blocks so editing prose
+does not discard them. No remote scripts or editor services are used.
 Build output is local to this package. Installation only updates Sticky.
 
 ```sh
 cargo test --manifest-path packages/sticky/renderer/Cargo.toml
 # After build.sh has built the Rust library and diagram bundle:
 (cd packages/sticky && swift test)
+(cd packages/sticky/web && npm test)
 packages/sticky/test-integration.sh
 ```

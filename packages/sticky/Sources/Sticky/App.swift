@@ -67,7 +67,7 @@ final class StickyApp: NSObject, NSApplicationDelegate {
             case "set", "new":
                 guard let markdown = value["markdown"] as? String else { throw StickyError("Missing Markdown.") }
                 let note = Note(id: command == "new" ? UUID().uuidString.lowercased() : id, markdown: markdown)
-                if windows[note.id]?.dirty == true { throw StickyError("This note is being edited. Finish editing before replacing it.") }
+                if windows[note.id]?.editing == true || windows[note.id]?.dirty == true { throw StickyError("This note is being edited. Finish editing before replacing it.") }
                 try store.save(note)
                 if let window = windows[note.id] { try window.update(note) }
                 try open(note).show()
@@ -78,8 +78,8 @@ final class StickyApp: NSObject, NSApplicationDelegate {
                 if value["id"] != nil { _ = try store.read(id); windows[id]?.hideNote() } else { hideAll() }
             case "toggle": toggleAll()
             case "quit":
-                guard windows.values.allSatisfy({ $0.finishEditing() }) else { throw StickyError("Could not save note edits. Sticky is still running.") }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { NSApp.terminate(nil) }
+                // A main-queue block cannot drain WebKit callbacks inside AppKit's termination loop.
+                Timer.scheduledTimer(withTimeInterval: 0.1, repeats: false) { _ in NSApp.terminate(nil) }
             default: throw StickyError("Unknown command: \(command)")
             }
             return ["ok":true]
@@ -92,9 +92,19 @@ final class StickyApp: NSObject, NSApplicationDelegate {
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showAll(); return true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard windows.values.allSatisfy({ $0.finishEditing() }) else { return .terminateCancel }
-        windows.values.forEach { $0.invalidate() }
-        return .terminateNow
+        guard windows.values.contains(where: { $0.editing }) else {
+            windows.values.forEach { $0.invalidate() }; return .terminateNow
+        }
+        let group = DispatchGroup()
+        var saved = true
+        for window in windows.values {
+            group.enter(); window.finishEditing { success in saved = saved && success; group.leave() }
+        }
+        group.notify(queue: .main) {
+            if saved { self.windows.values.forEach { $0.invalidate() } }
+            sender.reply(toApplicationShouldTerminate: saved)
+        }
+        return .terminateLater
     }
     private func installMenus() {
         let bar = NSMenu()
@@ -102,10 +112,10 @@ final class StickyApp: NSObject, NSApplicationDelegate {
         appMenu.addItem(withTitle: "Quit Sticky", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu; bar.addItem(appItem)
         let editItem = NSMenuItem(); let edit = NSMenu(title: "Edit")
-        for (title, action, key) in [("Undo","undo:","z"),("Cut","cut:","x"),("Copy","copy:","c"),("Paste","paste:","v"),("Select All","selectAll:","a")] {
+        for (title, action, key) in [("Undo","undoEdit:","z"),("Cut","cut:","x"),("Copy","copy:","c"),("Paste","paste:","v"),("Select All","selectAll:","a")] {
             edit.addItem(withTitle: title, action: Selector(action), keyEquivalent: key)
         }
-        let redo = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+        let redo = NSMenuItem(title: "Redo", action: Selector(("redoEdit:")), keyEquivalent: "z")
         redo.keyEquivalentModifierMask = [.command, .shift]; edit.insertItem(redo, at: 1)
         editItem.submenu = edit; bar.addItem(editItem)
         let formatItem = NSMenuItem(); let format = NSMenu(title: "Format")
@@ -113,8 +123,8 @@ final class StickyApp: NSObject, NSApplicationDelegate {
             ("Bold", "bold:", "b", false), ("Italic", "italic:", "i", false),
             ("Strikethrough", "strike:", "x", true), ("Inline Code", "code:", "e", false),
             ("Link", "link:", "k", false), ("Heading", "heading:", "h", true),
-            ("Bulleted List", "bullets:", "7", true), ("Numbered List", "numbers:", "8", true),
-            ("Checklist", "checklist:", "l", true), ("Check / Uncheck", "checkItem:", "u", true),
+            ("Bulleted List", "bullets:", "8", true), ("Numbered List", "numbers:", "7", true),
+            ("Checklist", "checklist:", "l", true), ("Check / Uncheck", "checkItem:", "\r", false),
             ("Quote", "quote:", "9", true)
         ] {
             let item = format.addItem(withTitle: title, action: Selector(action), keyEquivalent: key)

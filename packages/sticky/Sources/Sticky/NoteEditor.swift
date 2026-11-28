@@ -1,134 +1,102 @@
 import AppKit
+import WebKit
 
-final class MarkdownTextView: NSTextView {
-    var finish: (() -> Void)?
-    override func cancelOperation(_ sender: Any?) { finish?() }
-
-    private func wrap(_ marker: String) {
-        let source = string as NSString
-        let selection = selectedRange()
-        let width = (marker as NSString).length
-        let selected = source.substring(with: selection)
-        var range = selection
-        let replacement: String
-        let caret: NSRange
-        if selection.length >= width * 2, selected.hasPrefix(marker), selected.hasSuffix(marker) {
-            replacement = (selected as NSString).substring(with: NSRange(location: width, length: selection.length - width * 2))
-            caret = NSRange(location: range.location, length: (replacement as NSString).length)
-        } else if selection.location >= width, NSMaxRange(selection) + width <= source.length,
-                  source.substring(with: NSRange(location: selection.location - width, length: width)) == marker,
-                  source.substring(with: NSRange(location: NSMaxRange(selection), length: width)) == marker {
-            range = NSRange(location: selection.location - width, length: selection.length + width * 2)
-            replacement = selected; caret = NSRange(location: range.location, length: selection.length)
-        } else {
-            replacement = marker + selected + marker
-            caret = NSRange(location: range.location + width, length: selection.length)
-        }
-        breakUndoCoalescing()
-        insertText(replacement, replacementRange: range)
-        breakUndoCoalescing()
-        setSelectedRange(caret)
-    }
-    @objc func bold(_ sender: Any?) { wrap("**") }
-    @objc func italic(_ sender: Any?) { wrap("_") }
-    @objc func strike(_ sender: Any?) { wrap("~~") }
-    @objc func code(_ sender: Any?) { wrap("`") }
-    @objc func link(_ sender: Any?) {
-        let selection = selectedRange()
-        let label = (string as NSString).substring(with: selection)
-        breakUndoCoalescing()
-        insertText("[\(label)](url)", replacementRange: selection)
-        breakUndoCoalescing()
-        setSelectedRange(NSRange(location: selection.location + selection.length + 3, length: 3))
-    }
-    private func lines(_ prefix: String, check: Bool = false) {
-        let source = string as NSString
-        let selection = selectedRange()
-        // A selection ending at the next line's start does not include that line.
-        let range = source.lineRange(for: NSRange(location: selection.location, length: max(0, selection.length - 1)))
-        let text = source.substring(with: range)
-        let trailingNewline = text.hasSuffix("\n")
-        var rows = text.components(separatedBy: "\n")
-        if trailingNewline { rows.removeLast() }
-        let pattern = try! NSRegularExpression(pattern: #"^(\s*)(?:[-+*] \[[ xX]\] |[-+*] |\d+\. |#{1,6} |> )?"#)
-        let parts = rows.map { row -> (String, String, String) in
-            let value = row as NSString
-            let match = pattern.firstMatch(in: row, range: NSRange(location: 0, length: value.length))!
-            let indent = value.substring(with: match.range(at: 1))
-            let marker = value.substring(with: NSRange(location: (indent as NSString).length, length: match.range.length - (indent as NSString).length))
-            return (indent, marker, value.substring(from: match.range.length))
-        }
-        let remove = !check && parts.allSatisfy {
-            prefix == "1. " ? $0.1.range(of: #"^\d+\. $"#, options: .regularExpression) != nil : $0.1 == prefix
-        }
-        let allChecked = parts.allSatisfy { $0.1.range(of: #"^[-+*] \[[xX]\] $"#, options: .regularExpression) != nil }
-        let replacement = parts.enumerated().map { index, part in
-            let marker = check ? (allChecked ? "- [ ] " : "- [x] ") : (remove ? "" : (prefix == "1. " ? "\(index + 1). " : prefix))
-            return part.0 + marker + part.2
-        }.joined(separator: "\n") + (trailingNewline ? "\n" : "")
-        breakUndoCoalescing()
-        insertText(replacement, replacementRange: range)
-        breakUndoCoalescing()
-        if selection.length > 0 {
-            setSelectedRange(NSRange(location: range.location, length: (replacement as NSString).length))
-        } else {
-            let delta = (replacement as NSString).length - range.length
-            setSelectedRange(NSRange(location: max(range.location, min(range.location + (replacement as NSString).length, selection.location + delta)), length: 0))
-        }
-    }
-    @objc func checklist(_ sender: Any?) { lines("- [ ] ") }
-    @objc func checkItem(_ sender: Any?) { lines("", check: true) }
-    @objc func bullets(_ sender: Any?) { lines("- ") }
-    @objc func numbers(_ sender: Any?) { lines("1. ") }
-    @objc func heading(_ sender: Any?) { lines("## ") }
-    @objc func quote(_ sender: Any?) { lines("> ") }
-}
-
-final class NoteEditor: NSScrollView, NSTextViewDelegate {
-    let text = MarkdownTextView()
+final class NoteEditor: WKWebView, WKScriptMessageHandler, WKNavigationDelegate {
     private var note: Note
+    private(set) var markdown: String
     private let saveNote: (Note) throws -> Void
+    private let finish: () -> Void
     private var pendingSave: DispatchWorkItem?
-    var dirty: Bool { text.string != note.markdown }
+    private(set) var ready = false
+    private var wantsFocus = false
+    var dirty: Bool { markdown != note.markdown }
 
-    init(note: Note, save: @escaping (Note) throws -> Void, finish: @escaping () -> Void) {
-        self.note = note; saveNote = save
-        super.init(frame: .zero)
-        hasVerticalScroller = true; borderType = .noBorder; drawsBackground = false
-        text.minSize = .zero
-        text.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        text.isVerticallyResizable = true; text.isHorizontallyResizable = false
-        text.autoresizingMask = [.width]; text.textContainer?.widthTracksTextView = true
-        text.textContainerInset = NSSize(width: 26, height: 12)
-        text.font = .monospacedSystemFont(ofSize: 15, weight: .regular)
-        text.isRichText = false; text.allowsUndo = true
-        text.isAutomaticQuoteSubstitutionEnabled = false; text.isAutomaticDashSubstitutionEnabled = false
-        text.isAutomaticTextReplacementEnabled = false; text.isAutomaticSpellingCorrectionEnabled = false
-        text.drawsBackground = false; text.textColor = .labelColor; text.insertionPointColor = .labelColor
-        text.setAccessibilityLabel("Note Markdown")
-        text.string = note.markdown; text.delegate = self; text.finish = finish
-        documentView = text
+    init(note: Note, save: @escaping (Note) throws -> Void, finish: @escaping () -> Void) throws {
+        self.note = note; markdown = note.markdown; saveNote = save; self.finish = finish
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.userContentController.addUserScript(WKUserScript(source: try resource("editor.js"), injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        super.init(frame: .zero, configuration: config)
+        setValue(false, forKey: "drawsBackground")
+        navigationDelegate = self
+        config.userContentController.add(self, name: "editor")
+        setAccessibilityLabel("Note editor")
+        let html = """
+        <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:; base-uri 'none'; form-action 'none'">
+        <style>\(try resource("note.css"))\n\(try resource("editor.css"))</style></head><body><div id="editor"></div></body></html>
+        """
+        loadHTMLString(html, baseURL: nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    func update(_ value: Note) {
-        note = value; text.string = value.markdown; text.undoManager?.removeAllActions()
+    func focus() {
+        wantsFocus = true
+        window?.makeFirstResponder(self)
+        if ready { evaluateJavaScript("stickyEditor.focus()", completionHandler: nil) }
     }
-    func textDidChange(_ notification: Notification) {
-        pendingSave?.cancel()
-        let work = DispatchWorkItem { [weak self] in _ = self?.flush() }
-        pendingSave = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+    func update(_ value: Note) {
+        pendingSave?.cancel(); pendingSave = nil
+        note = value; markdown = value.markdown
+        if ready { callAsyncJavaScript("stickyEditor.replace(markdown)", arguments: ["markdown": markdown], in: nil, in: .page, completionHandler: nil) }
+    }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame, let value = message.body as? [String: Any] else { return }
+        switch value["type"] as? String {
+        case "ready":
+            ready = true; update(note)
+            if wantsFocus { focus() }
+        case "change", "finish":
+            guard let text = value["markdown"] as? String else { return }
+            markdown = text
+            pendingSave?.cancel()
+            if value["type"] as? String == "finish" { if flush() { finish() } }
+            else {
+                let work = DispatchWorkItem { [weak self] in _ = self?.flush() }
+                pendingSave = work; DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+            }
+        case "open":
+            if let value = value["url"] as? String, let url = URL(string: value),
+               ["https", "http", "mailto", "file", "t3", "slack", "obsidian"].contains(url.scheme?.lowercased() ?? "") { NSWorkspace.shared.open(url) }
+        default: break
+        }
+    }
+    // Capture from WebKit before hiding/quitting, including a keystroke whose change message is still in flight.
+    func capture(_ completion: @escaping (Bool) -> Void) {
+        guard ready else { completion(flush()); return }
+        evaluateJavaScript("stickyEditor.content()") { [weak self] value, error in
+            guard let self else { completion(false); return }
+            guard let text = value as? String, error == nil else {
+                if let window = self.window, window.attachedSheet == nil { NSAlert(error: error ?? StickyError("Could not read the latest edit. The note is still open.")).beginSheetModal(for: window) }
+                completion(false); return
+            }
+            self.markdown = text; completion(self.flush())
+        }
     }
     @discardableResult func flush() -> Bool {
         pendingSave?.cancel(); pendingSave = nil
         guard dirty else { return true }
-        do {
-            let value = Note(id: note.id, markdown: text.string)
-            try saveNote(value); note = value
-            return true
-        } catch {
-            if let window, window.attachedSheet == nil { NSAlert(error: error).beginSheetModal(for: window) }
-            return false
-        }
+        do { let value = Note(id: note.id, markdown: markdown); try saveNote(value); note = value; return true }
+        catch { if let window, window.attachedSheet == nil { NSAlert(error: error).beginSheetModal(for: window) }; return false }
     }
+    private func command(_ name: String) {
+        guard ready else { return }
+        callAsyncJavaScript("stickyEditor.command(name)", arguments: ["name": name], in: nil, in: .page, completionHandler: nil)
+    }
+    @objc func bold(_ sender: Any?) { command("bold") }
+    @objc func italic(_ sender: Any?) { command("italic") }
+    @objc func strike(_ sender: Any?) { command("strike") }
+    @objc func code(_ sender: Any?) { command("code") }
+    @objc func link(_ sender: Any?) { command("link") }
+    @objc func checklist(_ sender: Any?) { command("checklist") }
+    @objc func checkItem(_ sender: Any?) { command("checkItem") }
+    @objc func bullets(_ sender: Any?) { command("bullets") }
+    @objc func numbers(_ sender: Any?) { command("numbers") }
+    @objc func heading(_ sender: Any?) { command("heading") }
+    @objc func quote(_ sender: Any?) { command("quote") }
+    @objc func undoEdit(_ sender: Any?) { command("undo") }
+    @objc func redoEdit(_ sender: Any?) { command("redo") }
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(action.navigationType != .linkActivated && action.request.url?.absoluteString == "about:blank" ? .allow : .cancel)
+    }
+    func invalidate() { pendingSave?.cancel(); stopLoading(); configuration.userContentController.removeScriptMessageHandler(forName: "editor") }
 }

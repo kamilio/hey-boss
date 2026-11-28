@@ -45,6 +45,7 @@ final class NoteWindow: NSObject, NSWindowDelegate {
     private var editor: NoteEditor?
     private let placement: NotePlacement
     var dirty: Bool { editor?.dirty ?? false }
+    var editing: Bool { editor.map { !$0.isHidden } ?? false }
     var id: String { note.id }
     init(note: Note, position: Int, save: @escaping (Note) throws -> Void) throws {
         self.note = note; self.saveNote = save
@@ -97,6 +98,7 @@ final class NoteWindow: NSObject, NSWindowDelegate {
             if case .failure(let error) = result { self?.heading.toolTip = error.localizedDescription }
         }
         try render(note)
+        try prepareEditor()
         restoreFrame()
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
     }
@@ -106,39 +108,41 @@ final class NoteWindow: NSObject, NSWindowDelegate {
         try renderer.load(value.markdown)
     }
     func update(_ value: Note) throws {
-        guard !dirty else { throw StickyError("This note is being edited. Finish editing before replacing it.") }
+        guard !editing && !dirty else { throw StickyError("This note is being edited. Finish editing before replacing it.") }
         try render(value); editor?.update(value)
     }
+    private func prepareEditor() throws {
+        let editor = try NoteEditor(note: note, save: { [weak self] value in
+            guard let self else { throw StickyError("The note is no longer available.") }
+            try self.saveNote(value); self.note = value
+        }, finish: { [weak self] in self?.finishEditing() })
+        self.editor = editor
+        editor.frame = renderer.web.frame; editor.autoresizingMask = [.width, .height]
+        editor.isHidden = true
+        renderer.web.superview?.addSubview(editor, positioned: .above, relativeTo: renderer.web)
+    }
     @objc func edit() {
-        if editor == nil {
-            editor = NoteEditor(note: note, save: { [weak self] value in
-                guard let self else { throw StickyError("The note is no longer available.") }
-                try self.saveNote(value); self.note = value
-            }, finish: { [weak self] in self?.finishEditing() })
-            editor!.frame = renderer.web.frame
-            editor!.autoresizingMask = [.width, .height]
-            renderer.web.superview?.addSubview(editor!, positioned: .above, relativeTo: renderer.web)
-        }
         guard let editor else { return }
-        editor.isHidden = false; renderer.web.isHidden = true; editButton.isHidden = true
+        editor.isHidden = false; renderer.web.isHidden = true; editButton.isHidden = true; heading.isHidden = true
         (window as? StickyPanel)?.editing = true
         NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil); window.makeFirstResponder(editor.text)
+        window.makeKeyAndOrderFront(nil); editor.focus()
     }
-    @discardableResult func finishEditing() -> Bool {
-        guard let editor, !editor.isHidden else { return true }
-        guard editor.flush() else { return false }
-        do { try render(note) } catch {
-            NSAlert(error: error).beginSheetModal(for: window); return false
+    func finishEditing(completion: @escaping (Bool) -> Void = { _ in }) {
+        guard let editor, !editor.isHidden else { completion(true); return }
+        editor.capture { [weak self] saved in
+            guard let self, saved else { completion(false); return }
+            do { try self.render(self.note) } catch {
+                NSAlert(error: error).beginSheetModal(for: self.window); completion(false); return
+            }
+            self.window.makeFirstResponder(nil)
+            editor.isHidden = true; self.renderer.web.isHidden = false; self.editButton.isHidden = false; self.heading.isHidden = false
+            (self.window as? StickyPanel)?.editing = false
+            self.window.resignKey(); completion(true)
         }
-        window.makeFirstResponder(nil)
-        editor.isHidden = true; renderer.web.isHidden = false; editButton.isHidden = false
-        (window as? StickyPanel)?.editing = false
-        window.resignKey()
-        return true
     }
     func show() { restoreFrame(); window.orderFrontRegardless() }
-    @objc func hideNote() { if finishEditing() { window.orderOut(nil) } }
+    @objc func hideNote() { finishEditing { [weak self] saved in if saved { self?.window.orderOut(nil) } } }
     func windowShouldClose(_ sender: NSWindow) -> Bool { hideNote(); return false }
     @objc private func screensChanged() {
         // Let AppKit finish moving windows after a display change before restoring ours.
@@ -151,5 +155,5 @@ final class NoteWindow: NSObject, NSWindowDelegate {
         // Only user drags/resizes save positions; AppKit's disconnect fallback must not overwrite them.
         placement.save(window.frame, on: NoteScreen.current)
     }
-    func invalidate() { NotificationCenter.default.removeObserver(self); renderer.invalidate(); window.orderOut(nil) }
+    func invalidate() { NotificationCenter.default.removeObserver(self); renderer.invalidate(); editor?.invalidate(); window.orderOut(nil) }
 }

@@ -1,12 +1,25 @@
 {
-  "name": "sticky-diagrams",
+  "name": "sticky-web",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "test": "node --test editor.test.mjs"
   },
   "devDependencies": {
     "esbuild": "0.25.12",
     "mermaid": "11.17.2"
+  },
+  "dependencies": {
+    "markdown-it": "15.0.3",
+    "prosemirror-commands": "1.7.2",
+    "prosemirror-history": "1.5.2",
+    "prosemirror-inputrules": "1.7.0",
+    "prosemirror-keymap": "1.2.3",
+    "prosemirror-markdown": "1.14.0",
+    "prosemirror-model": "1.25.13",
+    "prosemirror-schema-list": "1.6.1",
+    "prosemirror-state": "1.4.4",
+    "prosemirror-view": "1.44.0"
   }
 }
