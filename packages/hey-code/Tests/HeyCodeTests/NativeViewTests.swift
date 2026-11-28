@@ -4,6 +4,50 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testSidebarPagesWithKeyboardAndAccessibleButton() async throws {
+        _ = NSApplication.shared
+        let store = try HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Native project"]], "threads": (0..<320).map { ["id": "t\($0)", "projectId": "p", "title": "Conversation \($0)", "provider": "codex", "updatedAt": $0] as [String: Any] }])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh()
+        let group = try XCTUnwrap(navigation.groups.first)
+        navigation.selectedThreadID = group.threads.last?.thread.id
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        try await Task.sleep(for: .milliseconds(200))
+        let outline = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSOutlineView }.first)
+        func key(_ characters: String, code: UInt16) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            window.sendEvent(event)
+        }
+        for (characters, code, count) in [("\r", UInt16(36), 160), (" ", UInt16(49), 240)] {
+            let last = try XCTUnwrap(group.threads.last)
+            navigation.selectedThreadID = last.thread.id
+            outline.selectRowIndexes(IndexSet(integer: outline.row(forItem: last)), byExtendingSelection: false)
+            outline.scrollRowToVisible(outline.selectedRow)
+            XCTAssertTrue(window.makeFirstResponder(outline))
+            try key("\u{f701}", code: 125)
+            XCTAssertTrue(outline.item(atRow: outline.selectedRow) is MoreNode)
+            try key(characters, code: code)
+            try await Task.sleep(for: .milliseconds(150))
+            window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            XCTAssertEqual(group.threads.count, count, "The selected paging row must respond to Return and Space")
+            guard group.threads.count == count else { return }
+            XCTAssertEqual(navigation.selectedThreadID, last.thread.id, "Loading a page must not open another conversation")
+            XCTAssertTrue(window.firstResponder === outline)
+            try key("\u{f701}", code: 125)
+            XCTAssertEqual(navigation.selectedThreadID, group.threads[count - 80].thread.id, "Down continues into the newly loaded page")
+        }
+        outline.scrollRowToVisible(outline.numberOfRows - 1)
+        window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        let button = try XCTUnwrap(descendants(outline).compactMap { $0 as? NSButton }.first { $0.title == "More conversations…" })
+        XCTAssertEqual(button.accessibilityRole(), .button)
+        _ = button.accessibilityPerformPress()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(group.threads.count, 320); XCTAssertFalse(group.hasMore)
+        XCTAssertEqual(Set(group.threads.map(\.thread.id)).count, 320)
+    }
     @MainActor func testSidebarKeepsVisibleConversationWhenRowsAboveItChange() async throws {
         _ = NSApplication.shared
         let store = try HistoryStore(path: ":memory:")

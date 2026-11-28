@@ -134,12 +134,11 @@ private struct SidebarOutline: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true
-        let outline = NSOutlineView(); outline.headerView = nil
+        let outline = Outline(); outline.headerView = nil
         outline.style = .inset; outline.backgroundColor = .clear; outline.rowHeight = 34; outline.usesAutomaticRowHeights = false; outline.intercellSpacing = NSSize(width: 0, height: 2)
         outline.indentationPerLevel = 14; outline.selectionHighlightStyle = .regular; outline.allowsEmptySelection = true
         let column = NSTableColumn(identifier: .init("conversation")); column.resizingMask = .autoresizingMask; outline.addTableColumn(column); outline.outlineTableColumn = column
         outline.delegate = context.coordinator; outline.dataSource = context.coordinator
-        outline.target = context.coordinator; outline.action = #selector(Coordinator.clicked)
         outline.setAccessibilityIdentifier("project-sidebar-tree"); scroll.documentView = outline; context.coordinator.outline = outline
         return scroll
     }
@@ -196,6 +195,17 @@ private struct SidebarOutline: NSViewRepresentable {
             if outline.selectedRow != selectedRow { outline.selectRowIndexes(IndexSet(integer: selectedRow), byExtendingSelection: false) }
         } else { outline.deselectAll(nil) }
     }
+    private final class Outline: NSOutlineView {
+        override func keyDown(with event: NSEvent) {
+            if event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+               ["\r", "\u{3}", " "].contains(event.charactersIgnoringModifiers),
+               let more = item(atRow: selectedRow) as? MoreNode {
+                (delegate as? Coordinator)?.loadPage(more)
+                return
+            }
+            super.keyDown(with: event)
+        }
+    }
     @MainActor final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
         var owner: SidebarOutline
         weak var outline: NSOutlineView?
@@ -223,15 +233,30 @@ private struct SidebarOutline: NSViewRepresentable {
             if !applying, let group = notification.userInfo?["NSObject"] as? ProjectGroup { collapsed.insert(group.project.id) }
         }
         func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool { !(item is ProjectGroup) }
-        @objc func clicked() {
-            guard !applying, let outline, outline.clickedRow >= 0 else { return }
-            if let more = outline.item(atRow: outline.clickedRow) as? MoreNode, let group = more.group { Task { await owner.model.load(group, append: group.loaded) } }
+        func loadPage(_ more: MoreNode) {
+            guard !applying, let group = more.group else { return }
+            Task { await owner.model.load(group, append: group.loaded) }
+        }
+        @objc func loadPageFromButton(_ sender: NSButton) {
+            guard let outline, let more = outline.item(atRow: outline.row(for: sender)) as? MoreNode else { return }
+            loadPage(more)
         }
         func outlineViewSelectionDidChange(_ notification: Notification) {
             guard !applying, let outline, let node = outline.item(atRow: outline.selectedRow) as? ThreadNode else { return }
             if owner.model.selectedThreadID != node.thread.id { owner.open(node.thread.id) }
         }
         func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+            if let more = item as? MoreNode {
+                let identifier = NSUserInterfaceItemIdentifier("more-conversations")
+                let button = (outlineView.makeView(withIdentifier: identifier, owner: self) as? NSButton) ?? NSButton(title: "", target: nil, action: nil)
+                button.identifier = identifier; button.isBordered = false; button.alignment = .left
+                button.font = .systemFont(ofSize: 12)
+                button.title = more.group?.loaded == true ? "More conversations…" : "Load conversations…"
+                button.setAccessibilityElement(true); button.setAccessibilityRole(.button); button.setAccessibilityLabel(button.title)
+                button.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil); button.imagePosition = .imageLeft
+                button.target = self; button.action = #selector(loadPageFromButton(_:))
+                return button
+            }
             let identifier = NSUserInterfaceItemIdentifier("row")
             let cell = (outlineView.makeView(withIdentifier: identifier, owner: self) as? SidebarCell) ?? SidebarCell()
             cell.identifier = identifier
@@ -241,7 +266,7 @@ private struct SidebarOutline: NSViewRepresentable {
             } else if let node = item as? ThreadNode {
                 cell.configure(title: node.thread.title, symbol: node.thread.provider == "claude" ? "sparkle" : "command", status: node.thread.status, bold: false)
                 cell.toolTip = "\(node.thread.title)\n\(node.thread.provider) · \(node.thread.status)"
-            } else if let more = item as? MoreNode { cell.configure(title: more.group?.loaded == true ? "More conversations…" : "Load conversations…", symbol: "ellipsis", status: nil, bold: false) }
+            }
             return cell
         }
     }

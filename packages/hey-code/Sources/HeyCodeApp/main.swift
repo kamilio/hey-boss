@@ -112,6 +112,17 @@ import HeyCode
             await conversation.refreshLatest(); await navigation.refresh()
             try await Task.sleep(for: .milliseconds(400))
             try await capture(window, path: directory + "/native-older-history.png")
+            try await store.write(["threads": (0..<200).map { ["id": "archive-\($0)", "projectId": "core", "title": "Session \($0 + 1) · Performance checks", "provider": $0 % 2 == 0 ? "codex" : "claude", "status": "completed", "updatedAt": -$0] as [String: Any] }])
+            let project = navigation.groups.first { $0.project.id == "core" }?.project
+            await navigation.refresh(project: project)
+            try await Task.sleep(for: .milliseconds(200))
+            if let content = window.contentView {
+                func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+                let outline = descendants(content).compactMap { $0 as? NSOutlineView }.first
+                if let outline { outline.scrollRowToVisible(outline.numberOfRows - 1) }
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-sidebar-paging.png")
         }
     }
     func capture(_ window: NSWindow, path: String) async throws {
