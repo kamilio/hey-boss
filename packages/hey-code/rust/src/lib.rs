@@ -113,14 +113,14 @@ impl Store {
     fn write(&mut self, v: &Value) -> Result<Value> {
         let tx = self.db.transaction()?;
         for p in v["projects"].as_array().into_iter().flatten() {
-            tx.execute("INSERT INTO projects(id,title,path,environment) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET title=excluded.title,path=excluded.path,environment=excluded.environment",params![string(p,"id")?,string(p,"title")?,p["path"].as_str().unwrap_or(""),p["environment"].as_str().unwrap_or("")])?;
+            tx.execute("INSERT INTO projects(id,title,path,environment) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET title=excluded.title,path=CASE WHEN ?5 THEN excluded.path ELSE projects.path END,environment=CASE WHEN ?6 THEN excluded.environment ELSE projects.environment END",params![string(p,"id")?,string(p,"title")?,p["path"].as_str().unwrap_or(""),p["environment"].as_str().unwrap_or(""),p.get("path").is_some(),p.get("environment").is_some()])?;
         }
         for t in v["threads"].as_array().into_iter().flatten() {
             let provider = string(t, "provider")?;
             if !["codex", "claude"].contains(&provider) {
                 return Err("Unknown provider".into());
             }
-            tx.execute("INSERT INTO threads(id,project_id,title,provider,status,updated_at,goal,parent_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,title=excluded.title,provider=excluded.provider,status=excluded.status,updated_at=excluded.updated_at,goal=CASE WHEN ?9 THEN excluded.goal ELSE threads.goal END,parent_id=CASE WHEN ?10 THEN excluded.parent_id ELSE threads.parent_id END",params![string(t,"id")?,string(t,"projectId")?,string(t,"title")?,provider,t["status"].as_str().unwrap_or("idle"),t["updatedAt"].as_i64().unwrap_or(0),t.get("goal").filter(|g|!g.is_null()).map(Value::to_string),t["parentId"].as_str(),t.get("goal").is_some(),t.get("parentId").is_some()])?;
+            tx.execute("INSERT INTO threads(id,project_id,title,provider,status,updated_at,goal,parent_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,title=excluded.title,provider=excluded.provider,status=CASE WHEN ?11 THEN excluded.status ELSE threads.status END,updated_at=CASE WHEN ?12 THEN excluded.updated_at ELSE threads.updated_at END,goal=CASE WHEN ?9 THEN excluded.goal ELSE threads.goal END,parent_id=CASE WHEN ?10 THEN excluded.parent_id ELSE threads.parent_id END",params![string(t,"id")?,string(t,"projectId")?,string(t,"title")?,provider,t["status"].as_str().unwrap_or("idle"),t["updatedAt"].as_i64().unwrap_or(0),t.get("goal").filter(|g|!g.is_null()).map(Value::to_string),t["parentId"].as_str(),t.get("goal").is_some(),t.get("parentId").is_some(),t.get("status").is_some(),t.get("updatedAt").is_some()])?;
         }
         let messages = v["messages"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         if messages.len() > 1000 {
@@ -585,6 +585,47 @@ mod metadata_tests {
                 .len(),
             200
         );
+    }
+    #[test]
+    fn omitted_metadata_is_preserved_and_explicit_defaults_still_replace_it() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        store.call(&json!({"op":"write","projects":[{"id":"p","title":"Project","path":"/work/native","environment":"Mac"}],"threads":[{"id":"t","projectId":"p","title":"Chat","provider":"codex","status":"running","updatedAt":42}]})).unwrap();
+        store.call(&json!({"op":"write","projects":[{"id":"p","title":"Renamed"}],"threads":[{"id":"t","projectId":"p","title":"Chat","provider":"codex","goal":{"objective":"Finish","status":"paused"}}]})).unwrap();
+        let project = store.call(&json!({"op":"project","id":"p"})).unwrap();
+        assert_eq!(project["project"]["title"], "Renamed");
+        assert_eq!(project["project"]["path"], "/work/native");
+        assert_eq!(project["project"]["environment"], "Mac");
+        assert_eq!(
+            store
+                .call(&json!({"op":"projects","query":"native"}))
+                .unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let thread = store.call(&json!({"op":"thread","id":"t"})).unwrap();
+        assert_eq!(thread["thread"]["status"], "running");
+        assert_eq!(thread["thread"]["updatedAt"], 42);
+        assert_eq!(thread["thread"]["goal"]["status"], "paused");
+        store.call(&json!({"op":"write","projects":[{"id":"p","title":"Renamed","path":"","environment":""}],"threads":[{"id":"t","projectId":"p","title":"Chat","provider":"codex","status":"idle","updatedAt":0}]})).unwrap();
+        let project = store.call(&json!({"op":"project","id":"p"})).unwrap();
+        assert_eq!(project["project"]["path"], "");
+        assert_eq!(project["project"]["environment"], "");
+        assert_eq!(
+            store
+                .call(&json!({"op":"projects","query":"native"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        let thread = store.call(&json!({"op":"thread","id":"t"})).unwrap();
+        assert_eq!(thread["thread"]["status"], "idle");
+        assert_eq!(thread["thread"]["updatedAt"], 0);
+        assert_eq!(thread["thread"]["goal"]["status"], "paused");
+        store.call(&json!({"op":"write","projects":[{"id":"new","title":"New project"}],"threads":[{"id":"new","projectId":"new","title":"New chat","provider":"claude"}]})).unwrap();
+        let thread = store.call(&json!({"op":"thread","id":"new"})).unwrap();
+        assert_eq!(thread["thread"]["status"], "idle");
+        assert_eq!(thread["thread"]["updatedAt"], 0);
     }
     #[test]
     fn status_updates_preserve_goals_and_subagent_identity() {

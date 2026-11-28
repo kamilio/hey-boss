@@ -23,11 +23,11 @@ import HeyCode
                 conversation.actions.goal = { id, objective, status in
                     let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
                     guard let thread = detail.thread else { return }
-                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "status": thread.status, "updatedAt": thread.updatedAt ?? 0, "goal": ["objective": objective, "status": status]]]])
+                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "goal": ["objective": objective, "status": status]]]])
                 }
                 conversation.actions.stop = { id in
                     let detail: ThreadDetail = try await store.call(["op": "thread", "id": id]); guard let thread = detail.thread else { return }
-                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "status": "interrupted", "updatedAt": thread.updatedAt ?? 0]]]); await conversation.refreshLatest()
+                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "status": "interrupted"]]]); await conversation.refreshLatest()
                 }
                 conversation.actions.newThread = { project in
                     let id = UUID().uuidString

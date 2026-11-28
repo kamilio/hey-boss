@@ -27,6 +27,8 @@ Open the store with `try await HistoryStore(path: path)`, create `NavigationMode
 
 `HistoryStore.write` accepts native JSON-shaped `projects`, `threads`, and `messages` arrays. Projects have `id/title/path/environment`; threads have `id/projectId/title/provider/status/updatedAt`, optional `goal`, and optional `parentId` for subagents. Messages have `threadId/id/kind/text/status`; kinds are `user`, `assistant`, `tool`, or `reasoning`. Writes are transactional and message IDs are idempotent per thread. Stream by updating the same message ID, then call `conversation.refreshLatest()`. Refresh navigation only when its metadata changes.
 
+On existing projects, omitted `path` and `environment` are preserved; on existing threads, omitted `status`, `updatedAt`, `goal`, and `parentId` are preserved. Explicit values replace them, including empty project strings, `idle`, timestamp `0`, or `null` for goal/parent. A goal edit therefore keeps the execution state and sidebar activity order.
+
 Rust’s C ABI is four functions (`hc_open`, `hc_call`, `hc_free`, `hc_close`), serialized by the Swift actor. It owns every allocation it returns. Errors cross the boundary as JSON, never as panics. The host still owns provider execution, approvals, and automatic goal continuation.
 
 ## Saved Codex and Claude conversations

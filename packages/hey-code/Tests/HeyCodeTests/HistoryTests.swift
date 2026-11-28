@@ -142,6 +142,30 @@ final class HistoryTests: XCTestCase {
         await model.page(older: false); XCTAssertGreaterThan(model.items.first!.sequence, oldFirst)
         await model.open("b"); XCTAssertEqual(model.items.count, 0); XCTAssertEqual(model.thread?.provider, "claude")
     }
+    @MainActor func testGoalUpdatesKeepRunningChatAndSidebarOrder() async throws {
+        let store = try await seeded(), navigation = NavigationModel(store: store), model = ConversationModel(store: store)
+        await navigation.refresh(); await model.open("a")
+        model.actions.goal = { id, objective, status in
+            try await store.write(["threads": [["id": id, "projectId": "p", "title": "First", "provider": "codex", "goal": ["objective": objective, "status": status]]]])
+        }
+        await model.setGoal(objective: "Finish the work", status: "paused")
+        try await store.write(["projects": [["id": "p", "title": "Renamed project"]]])
+        await navigation.refresh()
+        XCTAssertTrue(model.active); XCTAssertEqual(model.thread?.status, "running")
+        XCTAssertEqual(model.thread?.updatedAt, 2); XCTAssertEqual(model.thread?.goal?.status, "paused")
+        XCTAssertEqual(navigation.groups[0].threads.map(\.thread.id), ["a", "b"])
+        XCTAssertEqual(navigation.groups[0].project.path, "/work/native")
+        XCTAssertEqual(navigation.groups[0].project.environment, "Mac")
+        var delivery: String?
+        model.actions.send = { _, _, mode in delivery = mode }
+        model.draft = "Keep going"; await model.send()
+        XCTAssertEqual(delivery, "steer", "Editing a goal must not change a live reply into a fresh send")
+        try await store.write(["threads": [["id": "a", "projectId": "p", "title": "First", "provider": "codex", "status": "interrupted"]]])
+        await model.refreshLatest(); await navigation.refresh()
+        XCTAssertFalse(model.active); XCTAssertEqual(model.thread?.updatedAt, 2)
+        XCTAssertEqual(model.thread?.goal?.status, "paused")
+        XCTAssertEqual(navigation.groups[0].threads.map(\.thread.id), ["a", "b"])
+    }
     @MainActor func testDraftIsolationAndFailedSend() async throws {
         let store = try await seeded(), model = ConversationModel(store: store)
         await model.open("a"); model.draft = "Keep this"
