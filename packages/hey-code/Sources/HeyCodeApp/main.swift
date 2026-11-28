@@ -49,7 +49,11 @@ import HeyCode
             if value("--fixture") != nil { navigation.selectedThreadID = "core-0"; await conversation.open("core-0") }
             else if let first = navigation.groups.first?.threads.first?.thread { navigation.selectedThreadID = first.id; await conversation.open(first.id) }
             print("hey-code window \(window.windowNumber)"); fflush(stdout)
-            if let output = value("--screenshots") { try await screenshots(output, store: store); NSApp.terminate(nil) }
+            if let output = value("--screenshots") {
+                try await screenshots(output, store: store)
+                // Leave the task's dispatch frame before AppKit waits for asynchronous termination.
+                RunLoop.main.perform { NSApp.terminate(nil) }
+            }
         } catch { fputs("hey-code: \(error.localizedDescription)\n", stderr); exit(EXIT_FAILURE) } }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
