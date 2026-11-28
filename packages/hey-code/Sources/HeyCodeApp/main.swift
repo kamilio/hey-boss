@@ -123,6 +123,11 @@ import HeyCode
             }
             try await Task.sleep(for: .milliseconds(200))
             try await capture(window, path: directory + "/native-sidebar-paging.png")
+            try await store.write(["projects": (0..<200).map { ["id": "catalog-\($0)", "title": String(format: "Workspace %03d", $0), "path": "~/Workspace/catalog-\($0)", "environment": "Local"] }])
+            selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "catalog-199") { _ in })
+            selector.makeKeyAndOrderFront(nil)
+            try await Task.sleep(for: .milliseconds(600))
+            try await capture(selector, path: directory + "/native-project-selector-current.png"); selector.close()
         }
     }
     func capture(_ window: NSWindow, path: String) async throws {

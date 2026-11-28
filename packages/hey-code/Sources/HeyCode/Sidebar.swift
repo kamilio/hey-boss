@@ -52,6 +52,7 @@ public struct ProjectSelector: View {
     let choose: (Project?) -> Void
     @State private var query = ""
     @State private var projects: [Project] = []
+    @State private var currentProject: Project?
     @State private var selection: Selection?
     @State private var loadedQuery: String?
     @State private var hasMore = false
@@ -60,6 +61,10 @@ public struct ProjectSelector: View {
     @State private var error: String?
     @FocusState private var focused: Bool
     private var resultsCurrent: Bool { loadedQuery == query }
+    private var visibleProjects: [Project] {
+        guard query.isEmpty, let currentProject else { return projects }
+        return [currentProject] + projects.filter { $0.id != currentProject.id }
+    }
     public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
     public var body: some View {
         VStack(spacing: 0) {
@@ -72,7 +77,7 @@ public struct ProjectSelector: View {
             ScrollViewReader { scroll in
                 List(selection: $selection) {
                     if query.isEmpty { Button { if resultsCurrent { choose(nil) } } label: { Label("All projects", systemImage: "square.grid.2x2").padding(.vertical, 6) }.buttonStyle(.plain).tag(Selection.all).id(Selection.all) }
-                    ForEach(projects) { project in
+                    ForEach(visibleProjects) { project in
                         Button { if resultsCurrent { choose(project) } } label: {
                             HStack(spacing: 12) {
                                 Text(String(project.title.prefix(1))).font(.system(size: 12, weight: .semibold)).foregroundStyle(.teal)
@@ -97,13 +102,13 @@ public struct ProjectSelector: View {
         guard resultsCurrent else { return }
         switch selection {
         case .all: if query.isEmpty { choose(nil) }
-        case .project(let id): if let project = projects.first(where: { $0.id == id }) { choose(project) }
+        case .project(let id): if let project = visibleProjects.first(where: { $0.id == id }) { choose(project) }
         case nil: break
         }
     }
     private func moveSelection(_ direction: Int) {
         guard resultsCurrent else { return }
-        let choices: [Selection] = (query.isEmpty ? [.all] : []) + projects.map { .project($0.id) }
+        let choices: [Selection] = (query.isEmpty ? [.all] : []) + visibleProjects.map { .project($0.id) }
         guard !choices.isEmpty else { return }
         let index = selection.flatMap { choices.firstIndex(of: $0) } ?? (direction > 0 ? -1 : choices.count)
         selection = choices[min(max(0, index + direction), choices.count - 1)]
@@ -119,9 +124,23 @@ public struct ProjectSelector: View {
             if appending, let last = projects.last { request["afterTitle"] = last.title; request["afterId"] = last.id }
             let page: Page<Project> = try await store.call(request)
             guard generation == requestGeneration, current == query, !Task.isCancelled else { return }
+            var picked = currentProject
+            if !appending {
+                picked = nil
+                if current.isEmpty, let selected {
+                    picked = page.items.first { $0.id == selected }
+                    if picked == nil {
+                        struct Lookup: Decodable { let project: Project? }
+                        let lookup: Lookup = try await store.call(["op": "project", "id": selected])
+                        picked = lookup.project
+                    }
+                }
+            }
+            guard generation == requestGeneration, current == query, !Task.isCancelled else { return }
+            currentProject = picked
             projects = appending ? projects + page.items : page.items; hasMore = page.hasMore; error = nil; loadedQuery = current
             if !appending {
-                if current.isEmpty { selection = projects.contains { $0.id == selected } ? selected.map(Selection.project) : .all }
+                if current.isEmpty { selection = currentProject.map { .project($0.id) } ?? .all }
                 else { selection = projects.first.map { .project($0.id) } }
             }
         } catch { if generation == requestGeneration, current == query { self.error = error.localizedDescription } }

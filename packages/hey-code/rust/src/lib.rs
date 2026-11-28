@@ -92,6 +92,10 @@ impl Store {
             "write" => self.write(request),
             "import" => self.import(request),
             "projects" => self.projects(request),
+            "project" => {
+                let project = self.db.query_row("SELECT id,title,path,environment FROM projects WHERE id=?1", [string(request, "id")?], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?}))).optional()?;
+                Ok(json!({"project":project}))
+            }
             "threads" => self.threads(request),
             "subagents" => self.subagents(request),
             "messages" => self.messages(request),
@@ -485,6 +489,11 @@ mod tests {
     #[test]
     fn search_and_transaction_failure() {
         let mut s = store();
+        assert_eq!(
+            s.call(&json!({"op":"project","id":"p"})).unwrap()["project"],
+            json!({"id":"p","title":"Project","path":"/work/rust","environment":""})
+        );
+        assert!(s.call(&json!({"op":"project","id":"p*"})).unwrap()["project"].is_null());
         assert_eq!(
             s.call(&json!({"op":"projects","query":"rus"})).unwrap()["items"]
                 .as_array()

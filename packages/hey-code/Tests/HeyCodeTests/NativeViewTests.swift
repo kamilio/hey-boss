@@ -160,6 +160,54 @@ final class NativeViewTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertFalse(try disclosure("reason").isAccessibilityExpanded(), "Keyboard focus must survive row replacement")
     }
+    @MainActor func testProjectSelectorKeepsCurrentProjectBeyondFirstPage() async throws {
+        _ = NSApplication.shared
+        let store = try HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<180).map { ["id": "p\($0)", "title": $0 == 179 ? "Zebra workspace" : String(format: "Project %03d", $0)] }])
+        var chosen: [String?] = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "p179") { chosen.append($0?.id) })
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(300))
+        func key(_ characters: String, code: UInt16) async throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            window.sendEvent(event)
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await key("\r", code: 36)
+        XCTAssertEqual(chosen, ["p179"], "Return must keep the current project even when its catalog page has not loaded")
+        try await key("\u{f700}", code: 126); try await key("\r", code: 36)
+        XCTAssertNil(chosen.last ?? nil, "All projects stays reachable above the current project")
+        try await key("\u{f701}", code: 125); try await key("\u{f701}", code: 125); try await key("\r", code: 36)
+        XCTAssertEqual(chosen.last ?? nil, "p0", "Catalog paging order must start after the pinned current project")
+        let field = try XCTUnwrap(window.firstResponder as? NSTextView)
+        field.insertText("Project", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(180)); try await key("\r", code: 36)
+        XCTAssertEqual(chosen.last ?? nil, "p0", "The current project must not appear as a nonmatching search result")
+        field.selectAll(nil); field.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(180)); try await key("\r", code: 36)
+        XCTAssertEqual(chosen.last ?? nil, "p179", "Clearing search restores the current project selection")
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let views = descendants(try XCTUnwrap(window.contentView))
+        let table = try XCTUnwrap(views.compactMap { $0 as? NSTableView }.first)
+        XCTAssertEqual(table.numberOfRows, 83, "Only the first catalog page and current project should load")
+        for rows in [163, 181] {
+            table.scrollRowToVisible(table.numberOfRows - 1)
+            window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            let rect = table.rect(ofRow: table.numberOfRows - 1)
+            let point = table.convert(NSPoint(x: rect.minX + 50, y: rect.midY), to: nil)
+            func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+            }
+            NSApp.postEvent(try mouse(.leftMouseUp), atStart: true)
+            window.sendEvent(try mouse(.leftMouseDown))
+            if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { window.sendEvent(up) }
+            try await Task.sleep(for: .milliseconds(150))
+            window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            XCTAssertEqual(table.numberOfRows, rows, "The pinned project must not skip catalog pages or appear twice")
+        }
+    }
     @MainActor func testProjectSelectorKeyboardAndPendingSearchDoNotChooseStaleResults() async throws {
         _ = NSApplication.shared
         let store = try HistoryStore(path: ":memory:")
