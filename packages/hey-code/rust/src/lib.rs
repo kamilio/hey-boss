@@ -59,7 +59,6 @@ impl Store {
           DROP INDEX IF EXISTS thread_order;
           CREATE INDEX IF NOT EXISTS thread_parent ON threads(parent_id);
           CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,thread_id TEXT NOT NULL REFERENCES threads(id),item_id TEXT NOT NULL,kind TEXT NOT NULL,text TEXT NOT NULL,text_chars INTEGER NOT NULL,status TEXT NOT NULL DEFAULT '',revision INTEGER NOT NULL DEFAULT 0,UNIQUE(thread_id,item_id));
-          CREATE INDEX IF NOT EXISTS message_page ON messages(thread_id,seq);
           CREATE VIRTUAL TABLE IF NOT EXISTS project_search USING fts5(id UNINDEXED,title,path,environment);
           CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(id UNINDEXED,title,project_key);
           CREATE TRIGGER IF NOT EXISTS project_insert AFTER INSERT ON projects BEGIN INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;
@@ -84,6 +83,8 @@ impl Store {
                 "ALTER TABLE messages ADD COLUMN revision INTEGER NOT NULL DEFAULT 0",
             )?;
         }
+        // Serve transcript pages from bounded excerpts without reading large message bodies.
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS message_excerpt_page ON messages(thread_id,seq,item_id,kind,status,text_chars,revision,substr(text,1,8192)); DROP INDEX IF EXISTS message_page;")?;
         tx.commit()?;
         Ok(Self { db })
     }
@@ -384,7 +385,8 @@ mod tests {
             .unwrap();
         original
             .db
-            .execute_batch("ALTER TABLE messages DROP COLUMN revision;
+            .execute_batch("DROP INDEX message_excerpt_page; CREATE INDEX message_page ON messages(thread_id,seq);
+                ALTER TABLE messages DROP COLUMN revision;
                 DROP INDEX thread_root_order; CREATE INDEX thread_order ON threads(project_id,updated_at DESC,id);
                 DROP TRIGGER thread_insert; DROP TRIGGER thread_update; DROP TABLE thread_search;
                 CREATE VIRTUAL TABLE thread_search USING fts5(id UNINDEXED,title);
@@ -511,6 +513,73 @@ mod tests {
         );
         assert!(s.call(&json!({"op":"write","projects":[{"id":"bad","title":"Bad"}],"threads":[{"id":"bad","projectId":"bad","title":"Bad","provider":"other"}]})).is_err());
         assert_eq!(s.call(&json!({"op":"stats"})).unwrap()["projects"], 1);
+    }
+    #[test]
+    fn paging_large_messages_reads_only_bounded_excerpts_from_disk() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../.build/excerpt-paging-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut s = Store::open(&path).unwrap();
+        s.call(&json!({"op":"write","projects":[{"id":"p","title":"Project"}],"threads":[{"id":"t","projectId":"p","title":"Large outputs","provider":"codex"}]})).unwrap();
+        for i in 0..80 {
+            s.call(&json!({"op":"write","messages":[{"threadId":"t","id":format!("m{i}"),"kind":"tool","text":"λ".repeat(128*1024)}]})).unwrap();
+        }
+        let page_size: i64 =
+            s.db.query_row("PRAGMA page_size", [], |r| r.get(0))
+                .unwrap();
+        let mut disk_bytes = Vec::new();
+        for request in [
+            json!({"op":"messages","threadId":"t"}),
+            json!({"op":"messages","threadId":"t","after":0}),
+        ] {
+            // Evict SQLite's cache: timing warm OS reads alone can hide full-body I/O.
+            s.db.execute_batch("PRAGMA shrink_memory").unwrap();
+            let (mut misses, mut high) = (0, 0);
+            assert_eq!(
+                unsafe {
+                    rusqlite::ffi::sqlite3_db_status(
+                        s.db.handle(),
+                        rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS,
+                        &mut misses,
+                        &mut high,
+                        1,
+                    )
+                },
+                rusqlite::ffi::SQLITE_OK
+            );
+            let page = s.call(&request).unwrap();
+            assert_eq!(
+                unsafe {
+                    rusqlite::ffi::sqlite3_db_status(
+                        s.db.handle(),
+                        rusqlite::ffi::SQLITE_DBSTATUS_CACHE_MISS,
+                        &mut misses,
+                        &mut high,
+                        0,
+                    )
+                },
+                rusqlite::ffi::SQLITE_OK
+            );
+            disk_bytes.push(i64::from(misses) * page_size);
+            assert_eq!(page["items"].as_array().unwrap().len(), 80);
+            assert_eq!(page["items"][0]["text"], "λ".repeat(8192));
+            assert_eq!(page["items"][79]["id"], "m79");
+            assert_eq!(page["items"][79]["truncated"], true);
+        }
+        drop(s);
+        std::fs::remove_file(path).unwrap();
+        for bytes in disk_bytes {
+            assert!(
+                bytes < 4 * 1024 * 1024,
+                "An excerpt page read {bytes} bytes from a 20 MiB transcript"
+            );
+        }
     }
     #[test]
     fn giant_messages_are_bounded_without_losing_stored_text() {

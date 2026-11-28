@@ -49,7 +49,7 @@ Logs must be append-only. Detected truncation, replacement, or changes at the sa
 
 ## Performance boundaries
 
-- Indexed sequence cursors page through history without loading or skipping prior transcript text.
+- Indexed sequence cursors page through history without loading or skipping prior transcript text. A covering SQLite index stores each excerpt with its row metadata, so paging never reads the full bodies of large tool outputs. Existing databases build it transactionally on opening; it adds up to 8,192 cached characters per message on disk.
 - Queries return 80 rows by default, with a hard maximum of 200. Swift retains at most 160 transcript rows.
 - Transcript pages carry an 8,192-character excerpt per item. Full text stays in SQLite; the core’s `item` operation retrieves up to 1 MiB for a focused detail view. The current UI marks excerpts explicitly.
 - Project and conversation lists load in pages. AppKit reuses visible cells. Transcripts never enter navigation state.
@@ -79,7 +79,7 @@ cargo run --locked --release -p hey-code-core --example benchmark -- "$PWD/out/h
 cargo run --locked --release -p hey-code-core --example import_benchmark -- "$PWD/out/hey-code-import-stress"
 ```
 
-The benchmark requires a new path. It writes a disk-backed fixture with 1,000 projects, 50,000 conversations (10,000 in one project), 10,000 subagents, and 100,000 messages in one conversation; reports 100 warm-query samples including JSON encoding. It covers common, rare, and missing title matches and measures core query latency, not end-to-end UI frame time. Remove the fixture after inspecting results.
+The benchmark requires a new path. It writes a disk-backed fixture with 1,000 projects, 50,000 conversations (10,000 in one project), 10,000 subagents, 100,000 messages in one conversation, and 80 one-MiB tool outputs in another; reports 100 warm-query samples including JSON encoding. It covers common, rare, and missing title matches and measures core query latency, not end-to-end UI frame time. A Rust regression test separately evicts SQLite's cache and bounds file-page reads for large Unicode messages in both paging directions. Remove the fixture after inspecting results.
 
 The import benchmark requires a new directory. It measures importing a 100,000-message JSONL file, repeated unchanged checks, and a one-record append. Remove that fixture directory after inspecting results.
 

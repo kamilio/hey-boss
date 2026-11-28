@@ -21,6 +21,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for batch in 0..10 {
         store.call(&json!({"op":"write","threads":(0..1000).map(|i|{let n=batch*1000+i;json!({"id":format!("child{n}"),"projectId":"p0","parentId":"t0","title":format!("Worker {n:05}"),"provider":"claude","status":"completed","updatedAt":n})}).collect::<Vec<_>>()}))?;
     }
+    for i in 0..80 {
+        store.call(&json!({"op":"write","messages":[{"threadId":"t1","id":format!("large{i}"),"kind":"tool","text":"x".repeat(1024*1024)}]}))?;
+    }
     let import_ms = start.elapsed().as_secs_f64() * 1000.;
     let requests = [
         ("parent_metadata", json!({"op":"thread","id":"t0"})),
@@ -30,6 +33,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             json!({"op":"subagents","parentId":"t0","query":"Worker 000"}),
         ),
         ("latest", json!({"op":"messages","threadId":"t0"})),
+        (
+            "large_output_page",
+            json!({"op":"messages","threadId":"t1"}),
+        ),
         (
             "early_history",
             json!({"op":"messages","threadId":"t0","before":1000}),
@@ -66,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             json!({"op":"threads","projectId":"p0","query":"No such title"}),
         ),
     ];
-    let mut results = json!({"projectCount":1000,"conversationCount":50000,"largestProjectConversations":10000,"subagentCount":10000,"messageCount":100000,"importMs":import_ms,"fixture":path});
+    let mut results = json!({"projectCount":1000,"conversationCount":50000,"largestProjectConversations":10000,"subagentCount":10000,"messageCount":100080,"largestConversationMessages":100000,"largeOutputMessages":80,"largeOutputMessageBytes":1048576,"importMs":import_ms,"fixture":path});
     for (name, request) in requests {
         let mut times = Vec::new();
         let mut rows = 0;
