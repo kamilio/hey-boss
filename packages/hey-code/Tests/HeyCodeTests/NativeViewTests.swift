@@ -4,6 +4,81 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testModelShortcutFromComposerAppliesSelectionAndKeepsDraft() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex", "model": "first", "effort": "high"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        conversation.models = [ChatModel(id: "first", provider: "codex", title: "First model", efforts: ["high"]), ChatModel(id: "second", provider: "codex", title: "Second model", efforts: ["low"])]
+        conversation.actions.send = { _, _, _ in }
+        conversation.actions.configureModel = { id, model, effort in
+            try await store.write(["threads": [["id": id, "projectId": "p", "title": "Chat", "provider": "codex", "model": model, "effort": effort as Any? ?? NSNull()]]])
+        }
+        await navigation.refresh(); await conversation.open("t"); conversation.draft = "An unfinished reply"
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        try await Task.sleep(for: .milliseconds(200))
+        let editor = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        let shortcut = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "M", charactersIgnoringModifiers: "m", isARepeat: false, keyCode: 46))
+        XCTAssertTrue(window.performKeyEquivalent(with: shortcut))
+        try await Task.sleep(for: .milliseconds(200))
+        let picker = try XCTUnwrap(NSApp.windows.first { candidate in
+            candidate !== window && candidate.isVisible && candidate.contentView.map { descendants($0).compactMap { $0 as? NSTextField }.contains { $0.placeholderString == "Search models…" } } == true
+        })
+        let search = try XCTUnwrap(picker.firstResponder as? NSTextView)
+        search.insertText("second", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(50))
+        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: picker.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        picker.sendEvent(enter)
+        for _ in 0..<40 { if conversation.thread?.model == "second" { break }; try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(conversation.thread?.model, "second")
+        XCTAssertNil(conversation.thread?.effort, "An unsupported effort must fall back to the new model's default")
+        XCTAssertEqual(conversation.draft, "An unfinished reply")
+        XCTAssertFalse(picker.isVisible)
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        let effortShortcut = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "E", charactersIgnoringModifiers: "e", isARepeat: false, keyCode: 14))
+        XCTAssertTrue(window.performKeyEquivalent(with: effortShortcut))
+        try await Task.sleep(for: .milliseconds(150))
+        let effortPicker = try XCTUnwrap(NSApp.windows.first { $0 !== window && $0.isVisible && $0.frame.width < 250 })
+        for (characters, code) in [("\u{f701}", UInt16(125)), ("\r", UInt16(36))] {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: effortPicker.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            effortPicker.sendEvent(event)
+        }
+        for _ in 0..<40 { if conversation.thread?.effort == "low" { break }; try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(conversation.thread?.effort, "low")
+        XCTAssertEqual(conversation.draft, "An unfinished reply")
+        XCTAssertFalse(effortPicker.isVisible)
+    }
+    @MainActor func testModelPickerSearchAndKeyboardSelection() async throws {
+        _ = NSApplication.shared
+        let choices = [ChatModel(id: "first", provider: "codex", title: "First model", efforts: []), ChatModel(id: "second", provider: "codex", title: "Second model", efforts: ["high"])]
+        var selected: [String] = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 346), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ModelPicker(models: choices, selected: "second") { selected.append($0.id) })
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(200))
+        let field = try XCTUnwrap(window.firstResponder as? NSTextView)
+        func key(_ characters: String, code: UInt16) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            window.sendEvent(event)
+        }
+        try key("\r", code: 36); try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(selected, ["second"])
+        try key("\u{f700}", code: 126); try key("\r", code: 36); try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(selected.last, "first")
+        field.insertText("second", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(50))
+        try key("\r", code: 36); try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(selected.last, "second")
+        field.insertText(" missing", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(50))
+        let count = selected.count
+        try key("\r", code: 36); try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(selected.count, count)
+    }
     @MainActor func testComposerGrowsAndHandlesNewlinesAlternateSendAndIsolatedUndo() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

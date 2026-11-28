@@ -149,7 +149,18 @@ import Observation
     public var stop: ((String) async throws -> Void)?
     public var goal: ((String, String, String) async throws -> Void)?
     public var newThread: ((String) async throws -> String)?
+    public var configureModel: ((String, String, String?) async throws -> Void)?
     public init() {}
+}
+
+public struct ChatModel: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let provider: String
+    public let title: String
+    public let efforts: [String]
+    public init(id: String, provider: String, title: String, efforts: [String]) {
+        self.id = id; self.provider = provider; self.title = title; self.efforts = efforts
+    }
 }
 
 @MainActor @Observable public final class SubagentListModel {
@@ -186,6 +197,7 @@ import Observation
 @MainActor @Observable public final class ConversationModel {
     public let store: HistoryStore
     public var actions = ChatActions()
+    public var models: [ChatModel] = []
     public private(set) var thread: ThreadSummary?
     public private(set) var subagents: [ThreadSummary] = []
     public private(set) var hasMoreSubagents = false
@@ -210,6 +222,8 @@ import Observation
     }
     public init(store: HistoryStore) { self.store = store }
     public var active: Bool { ["running", "starting", "queued", "waiting"].contains(thread?.status ?? "") }
+    public var availableModels: [ChatModel] { models.filter { $0.provider == thread?.provider } }
+    public var configuringModel: Bool { pending.contains("model:\(thread?.id ?? "")") }
     public func open(_ id: String) async {
         generation += 1; let current = generation
         loading = true; error = nil
@@ -296,7 +310,7 @@ import Observation
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
     public func send(alternate: Bool = false) async {
-        guard !loading, let thread, let send = actions.send, !pending.contains("send:\(thread.id)") else { return }
+        guard !loading, !configuringModel, let thread, let send = actions.send, !pending.contains("send:\(thread.id)") else { return }
         let text = draft; guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let lock = "send:\(thread.id)"; pending.insert(lock); defer { pending.remove(lock) }
         let selectedDelivery = alternate ? (delivery == "queue" ? "steer" : "queue") : delivery
@@ -310,6 +324,20 @@ import Observation
         guard let id = thread?.id, let stop = actions.stop, !pending.contains("stop:\(id)") else { return }
         let lock = "stop:\(id)"; pending.insert(lock); defer { pending.remove(lock) }
         do { try await stop(id) } catch { if thread?.id == id { self.error = error.localizedDescription } }
+    }
+    public func configureModel(id: String, effort: String?) async {
+        guard !loading, !configuringModel, let thread, !pending.contains("send:\(thread.id)"),
+              let configure = actions.configureModel,
+              let choice = availableModels.first(where: { $0.id == id }),
+              effort.map(choice.efforts.contains) ?? true else { return }
+        guard thread.model != id || thread.effort != effort else { return }
+        let lock = "model:\(thread.id)"; pending.insert(lock); defer { pending.remove(lock) }
+        do {
+            try await configure(thread.id, id, effort)
+            let detail: ThreadDetail = try await store.call(["op": "thread", "id": thread.id])
+            guard let updated = detail.thread else { throw CodeError(message: "This conversation is no longer available") }
+            if self.thread?.id == thread.id { self.thread = updated; error = nil }
+        } catch { if self.thread?.id == thread.id { self.error = error.localizedDescription } }
     }
     public func setGoal(objective: String, status: String) async {
         guard let id = thread?.id, let goal = actions.goal, !pending.contains("goal:\(id)") else { return }

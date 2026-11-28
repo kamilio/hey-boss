@@ -16,6 +16,15 @@ import HeyCode
             let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
             self.navigation = navigation; self.conversation = conversation
             if value("--fixture") != nil {
+                conversation.models = [
+                    ChatModel(id: "gpt-6-astra", provider: "codex", title: "6 Astra", efforts: ["low", "medium", "high"]),
+                    ChatModel(id: "gpt-6.1-sol", provider: "codex", title: "6.1 Sol", efforts: ["low", "medium", "high"]),
+                    ChatModel(id: "claude-opus-5-5", provider: "claude", title: "Opus 5.5", efforts: ["low", "medium", "high", "max"]),
+                ]
+                conversation.actions.configureModel = { id, model, effort in
+                    let detail: ThreadDetail = try await store.call(["op": "thread", "id": id]); guard let thread = detail.thread else { return }
+                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "model": model, "effort": effort as Any? ?? NSNull()]]])
+                }
                 conversation.actions.send = { id, text, _ in
                     try await store.write(["messages": [["threadId": id, "id": UUID().uuidString, "kind": "user", "text": text]]])
                     await conversation.refreshLatest()
@@ -53,6 +62,7 @@ import HeyCode
             for (i, title) in names[p].enumerated() {
                 let thread = "\(id)-\(i)"
                 var metadata: [String:Any] = ["id": thread, "projectId": id, "title": title, "provider": i % 2 == 0 ? "codex" : "claude", "status": i == 0 && p == 0 ? "running" : "completed", "updatedAt": 100-i]
+                metadata["model"] = i % 2 == 0 ? "gpt-6-astra" : "claude-opus-5-5"; metadata["effort"] = "medium"
                 if thread == "core-0" { metadata["goal"] = ["objective": "Build fast native project navigation for the agent orchestrator.", "status": "active", "tokensUsed": 14280] }
                 try await store.write(["threads": [metadata], "messages": [
                     ["threadId": thread, "id": "u", "kind": "user", "text": "Build the project selector and sidebar natively. Long conversations and thousands of chats must stay fast."],
@@ -75,6 +85,18 @@ import HeyCode
             try await Task.sleep(for: .milliseconds(700))
             try await capture(window, path: directory + "/\(name).png")
         }
+        if let conversation, !conversation.availableModels.isEmpty {
+            let picker = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 346), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            picker.title = "Models"; picker.isReleasedWhenClosed = false; picker.appearance = NSAppearance(named: .darkAqua)
+            picker.contentView = NSHostingView(rootView: ModelPicker(models: conversation.availableModels, selected: conversation.thread?.model) { _ in }.background(.regularMaterial))
+            preparePreviewWindow(picker); picker.center(); picker.makeKeyAndOrderFront(nil)
+            try await Task.sleep(for: .milliseconds(250))
+            try await capture(picker, path: directory + "/native-model-picker.png")
+            if let search = picker.firstResponder as? NSTextView { search.insertText("sol", replacementRange: NSRange(location: NSNotFound, length: 0)) }
+            try await Task.sleep(for: .milliseconds(100))
+            try await capture(picker, path: directory + "/native-model-search.png"); picker.close()
+            window.makeKeyAndOrderFront(nil)
+        }
         if value("--fixture") != nil, let conversation {
             conversation.draft = "Continue the native input work. Keep the keyboard behavior consistent with T3."
             try await Task.sleep(for: .milliseconds(250))
@@ -93,6 +115,12 @@ import HeyCode
             try await Task.sleep(for: .milliseconds(250))
             try await capture(window, path: directory + "/native-workspace-narrow.png")
             window.setContentSize(NSSize(width: 1260, height: 880))
+            if let navigation {
+                navigation.selectedThreadID = "core-1"; await conversation.open("core-1")
+                try await Task.sleep(for: .milliseconds(250))
+                try await capture(window, path: directory + "/native-composer-claude.png")
+                navigation.selectedThreadID = "core-0"; await conversation.open("core-0")
+            }
         }
         window.makeKeyAndOrderFront(nil)
         guard let commandK = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40), window.performKeyEquivalent(with: commandK) else { throw CodeError(message: "Command palette shortcut is unavailable") }

@@ -81,6 +81,7 @@ impl Store {
         let mut records = 0;
         let mut messages = 0;
         let mut pending = false;
+        let mut imported_model = None;
         let mut line = Vec::new();
         while records < BATCH_RECORDS && cursor.offset - start < BATCH_BYTES {
             line.clear();
@@ -128,6 +129,23 @@ impl Store {
                 cursor.thread = Some(id);
             }
             if let Some(id) = &cursor.thread {
+                let configuration = if provider == "codex" && record["type"] == "turn_context" {
+                    Some((&record["payload"]["model"], &record["payload"]["effort"]))
+                } else if provider == "claude"
+                    && record["type"] == "assistant"
+                    && record["parent_tool_use_id"].is_null()
+                {
+                    Some((&record["message"]["model"], &record["effort"]))
+                } else {
+                    None
+                };
+                if let Some((model, effort)) = configuration
+                    && let Some(model) = model
+                        .as_str()
+                        .filter(|s| !s.is_empty() && !s.starts_with('<'))
+                {
+                    imported_model = Some((model.to_owned(), effort.as_str().map(str::to_owned)));
+                }
                 if provider == "claude"
                     && record["type"] == "custom-title"
                     && let Some(title) = record["customTitle"].as_str().filter(|s| !s.is_empty())
@@ -182,6 +200,10 @@ impl Store {
         if let Some(id) = &cursor.thread
             && records > 0
         {
+            // Publish once per bounded batch. A host choice is authoritative over imported logs.
+            if let Some((model, effort)) = imported_model {
+                tx.execute("UPDATE threads SET model=?2,effort=?3 WHERE id=?1 AND model_override=0 AND (model IS NOT ?2 OR effort IS NOT ?3)", params![id,model,effort])?;
+            }
             tx.execute(
                 "UPDATE threads SET updated_at=max(updated_at,?2) WHERE id=?1",
                 params![id, meta.mtime()],
@@ -388,6 +410,62 @@ mod tests {
     }
     fn count(store: &mut Store) -> Value {
         store.call(&json!({"op":"stats"})).unwrap()["messages"].clone()
+    }
+
+    #[test]
+    fn imported_models_follow_records_without_overwriting_host_settings() {
+        let f = Fixture::new();
+        f.record("models.jsonl", header("models"));
+        f.record(
+            "models.jsonl",
+            json!({"type":"turn_context","payload":{"model":"first","effort":"high"}}),
+        );
+        let mut store = Store::open(&f.path("index.db")).unwrap();
+        f.import(&mut store, "codex", "models.jsonl").unwrap();
+        let t = store
+            .call(&json!({"op":"thread","id":"codex:models"}))
+            .unwrap();
+        assert_eq!(t["thread"]["model"], "first");
+        assert_eq!(t["thread"]["effort"], "high");
+        f.record(
+            "models.jsonl",
+            json!({"type":"turn_context","payload":{"model":"second"}}),
+        );
+        f.import(&mut store, "codex", "models.jsonl").unwrap();
+        let t = store
+            .call(&json!({"op":"thread","id":"codex:models"}))
+            .unwrap();
+        assert_eq!(t["thread"]["model"], "second");
+        assert!(t["thread"]["effort"].is_null());
+        store.call(&json!({"op":"write","threads":[{"id":"codex:models","projectId":"local:/work/native","title":"Host choice","provider":"codex","model":"host-model","effort":"medium"}]})).unwrap();
+        f.record(
+            "models.jsonl",
+            json!({"type":"turn_context","payload":{"model":"older-log-model","effort":"low"}}),
+        );
+        f.import(&mut store, "codex", "models.jsonl").unwrap();
+        let t = store
+            .call(&json!({"op":"thread","id":"codex:models"}))
+            .unwrap();
+        assert_eq!(t["thread"]["model"], "host-model");
+        assert_eq!(t["thread"]["effort"], "medium");
+        f.record("claude-models.jsonl", json!({"type":"assistant","uuid":"a","sessionId":"models","cwd":"/work/native","effort":"high","message":{"model":"claude-model","content":[{"type":"text","text":"Saved reply"}]}}));
+        f.record("claude-models.jsonl", json!({"type":"assistant","uuid":"b","parent_tool_use_id":"worker","message":{"model":"child-model","content":[]}}));
+        f.record(
+            "claude-models.jsonl",
+            json!({"type":"assistant","uuid":"c","message":{"model":"<synthetic>","content":[]}}),
+        );
+        f.import(&mut store, "claude", "claude-models.jsonl")
+            .unwrap();
+        let t = store
+            .call(&json!({"op":"thread","id":"claude:models"}))
+            .unwrap();
+        assert_eq!(t["thread"]["model"], "claude-model");
+        assert_eq!(t["thread"]["effort"], "high");
+        assert_eq!(
+            f.import(&mut store, "claude", "claude-models.jsonl")
+                .unwrap()["bytesRead"],
+            0
+        );
     }
 
     #[test]

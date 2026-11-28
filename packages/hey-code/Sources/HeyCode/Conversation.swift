@@ -87,7 +87,7 @@ public struct ConversationView: View {
                 .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 8)
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
-                Text(model.thread?.provider == "claude" ? "Claude" : "Codex").font(.system(size: 14)).foregroundStyle(.secondary)
+                ModelControl(model: model)
                 if model.active && hasDraft {
                     if model.thread?.provider == "codex" {
                         Menu {
@@ -109,7 +109,7 @@ public struct ConversationView: View {
                     .accessibilityIdentifier("composer-primary-action")
                     .accessibilityLabel(showStop ? (stopping ? "Stopping" : "Stop generation") : "Send message")
                     .help(showStop ? "Stop generation" : "Send message (Return) · New line (Shift+Return)")
-                    .disabled(model.loading || (showStop ? stopping : model.actions.send == nil || !hasDraft || sending))
+                    .disabled(model.loading || (showStop ? stopping : model.actions.send == nil || !hasDraft || sending || model.configuringModel))
             }.frame(height: 32).padding(.horizontal, 8).padding(.bottom, 8)
         }.background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.09)))

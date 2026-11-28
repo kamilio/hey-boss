@@ -2,7 +2,7 @@
 
 Native macOS conversation components. SwiftUI composes the window; AppKit owns the project outline, selectable transcript text, and reusable rows. Rust owns the SQLite catalog, full-text search, and history paging. There is no web implementation or webview.
 
-The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `ProjectSelector`, `CommandPalette`, `ConversationView`, and `SubagentList`. The `hey-code` executable opens an indexed database; `--fixture` explicitly supplies a synthetic host for local checks.
+The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `ProjectSelector`, `CommandPalette`, `ModelPicker`, `ConversationView`, and `SubagentList`. The `hey-code` executable opens an indexed database; `--fixture` explicitly supplies a synthetic host for local checks.
 
 Typography follows T3's macOS system-font stack: 14-point primary text, 12-point secondary labels, and 11-point hints. Lucide outlines are bundled as cached native PDF templates, with 16-point sidebar controls and aligned project/conversation labels. The upstream icon license is in `LUCIDE-LICENSE`.
 
@@ -10,7 +10,7 @@ Assistant text uses native Markdown blocks with 10.4-point paragraph gaps, tight
 
 Cmd+K opens the command palette from the composer or sidebar. It offers New thread, All projects, matching projects, and conversations across the complete saved history, including message bodies and subagents. Up/Down selects, Return opens, and Escape closes without changing the composer draft. Cmd+N creates a thread in the active project. Searches debounce for 100 ms, reject stale results, and page projects and threads separately.
 
-The native composer starts compact and grows with its draft, scrolling internally above 208 points. Return sends; Shift+Return inserts a line; Cmd+Return uses the alternate Codex follow-up action without changing the preferred action. Input-method composition keeps Return for confirming candidates. The single primary button stops an active run when the draft is empty and sends when there is text. Drafts and undo stay isolated between conversations. Model/effort selection, attachments, and voice controls are not connected yet.
+The native composer starts compact and grows with its draft, scrolling internally above 208 points. Return sends; Shift+Return inserts a line; Cmd+Return uses the alternate Codex follow-up action without changing the preferred action. Input-method composition keeps Return for confirming candidates. The single primary button stops an active run when the draft is empty and sends when there is text. Drafts and undo stay isolated between conversations. Shift+Cmd+M opens the searchable model picker; Shift+Cmd+E opens reasoning effort. Attachments and voice controls are not connected yet.
 
 Project and subagent pickers support Up/Down and Return while searching. Selection follows the keyboard into view; pending searches cannot open results from the previous query.
 
@@ -31,11 +31,13 @@ Use `--fixture /absolute/path/new-fixture.db --screenshots /absolute/path/output
 
 Open the store with `try await HistoryStore(path: path)`, create `NavigationModel` and `ConversationModel`, then pass the models to `HeyCodeWindow`. Set `conversation.actions` to the orchestrator’s send, stop, goal, and new-thread handlers. Each action receives the exact conversation/project ID. Send delivery is `send`, `steer`, or `queue`; Claude active replies queue. Controls do not start providers themselves.
 
+Supply the host's available `ChatModel` entries through `conversation.models` and set `actions.configureModel(threadID, modelID, effort)`. That handler configures the provider for the next request and persists `model` and `effort` before returning; `nil` effort means the provider default. The picker stays within the conversation's provider. Unsupported efforts reset to default when changing models. Sending is disabled during pending model changes; failed changes preserve the previous selection and draft. Settings refresh reads only metadata. Without a handler/catalog, the composer displays the recorded model without editable controls.
+
 `ProjectSidebar` reports new-chat intent through a parameterless callback. `NavigationModel.createThread(using:)` resolves the explicit project filter, then the selected conversation's project (including subagents), then the first loaded project. Duplicate creation is blocked while pending; a late result does not replace a newer navigation selection.
 
 `HistoryStore.write` accepts native JSON-shaped `projects`, `threads`, and `messages` arrays. Projects have `id/title/path/environment`; threads have `id/projectId/title/provider/status/updatedAt`, optional `goal`, and optional `parentId` for subagents. Messages have `threadId/id/kind/text/status`; kinds are `user`, `assistant`, `tool`, or `reasoning`. Writes are transactional and message IDs are idempotent per thread. Stream by updating the same message ID, then call `conversation.refreshLatest()`. Refresh navigation only when its metadata changes.
 
-On existing projects, omitted `path` and `environment` are preserved; on existing threads, omitted `status`, `updatedAt`, `goal`, and `parentId` are preserved. Explicit values replace them, including empty project strings, `idle`, timestamp `0`, or `null` for goal/parent. A goal edit therefore keeps the execution state and sidebar activity order.
+On existing projects, omitted `path` and `environment` are preserved; on existing threads, omitted `status`, `updatedAt`, `goal`, `parentId`, `model`, and `effort` are preserved. Explicit values replace them, including empty project strings, `idle`, timestamp `0`, or `null` for goal/parent/model/effort. A goal or model edit therefore keeps the execution state and sidebar activity order. Changing a thread's provider clears any omitted model/effort so the old provider's settings cannot carry over.
 
 Rust’s C ABI is four functions (`hc_open`, `hc_call`, `hc_free`, `hc_close`), serialized by the Swift actor. It owns every allocation it returns. Errors cross the boundary as JSON, never as panics. The host still owns provider execution, approvals, and automatic goal continuation.
 
@@ -50,6 +52,8 @@ packages/hey-code/.build/debug/hey-code --database /absolute/path/history.db
 ```
 
 The importer groups sessions by working directory and keeps subagent transcripts separate. It reads public messages, tools, and reasoning; encrypted reasoning and binary attachments are not copied. Saved logs do not prove live execution, so imported sessions start idle. Existing host-owned status and goals survive imports.
+
+Newly read Codex turn-context records and Claude assistant records supply their model and effort. The importer publishes the latest settings once per batch and ignores forwarded child/synthetic model metadata. An explicit host model/effort write takes ownership of both settings, preventing later imports from undoing the user's choice. Existing indexed files gain this metadata when new records arrive; unchanged logs are not rescanned by the schema migration.
 
 Hosts can import one bounded batch through `HistoryStore.call(["op": "import", "provider": "codex", "path": sourcePath], as: ImportProgress.self)`. Continue while `hasMore`, yielding between calls, then refresh the affected conversation/navigation. Each batch processes at most 128 records and stops after 8 MiB; a single record may reach 16 MiB. Cursor and messages commit together. Incomplete trailing records wait for a later append, unchanged files require no transcript reads, and native message IDs prevent replay duplicates. Malformed/oversized records roll back their batch with an explicit error.
 

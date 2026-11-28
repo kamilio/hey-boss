@@ -3,6 +3,58 @@ import SQLite3
 @testable import HeyCode
 
 final class HistoryTests: XCTestCase {
+    @MainActor func testModelChangesPreserveDraftHistoryAndFailedSelections() async throws {
+        let store = try await seeded(), model = ConversationModel(store: store)
+        try await store.write(["threads": [["id": "a", "projectId": "p", "title": "First", "provider": "codex", "model": "first", "effort": "high"]]])
+        model.models = [ChatModel(id: "first", provider: "codex", title: "First model", efforts: ["high"]), ChatModel(id: "second", provider: "codex", title: "Second model", efforts: ["low"]), ChatModel(id: "claude", provider: "claude", title: "Claude model", efforts: [])]
+        await model.open("a"); model.draft = "Keep my draft"
+        let revision = model.revision, items = model.items
+        var calls = 0
+        model.actions.configureModel = { _, _, _ in calls += 1; throw CodeError(message: "Model unavailable") }
+        await model.configureModel(id: "claude", effort: nil)
+        await model.configureModel(id: "second", effort: "high")
+        XCTAssertEqual(calls, 0, "Only this provider's supported choices may reach the host")
+        await model.configureModel(id: "second", effort: "low")
+        XCTAssertEqual(model.thread?.model, "first"); XCTAssertEqual(model.thread?.effort, "high")
+        XCTAssertEqual(model.error, "Model unavailable"); XCTAssertEqual(model.draft, "Keep my draft")
+        model.actions.configureModel = { id, choice, effort in
+            try await store.write(["threads": [["id": id, "projectId": "p", "title": "First", "provider": "codex", "model": choice, "effort": effort as Any? ?? NSNull()]]])
+        }
+        await model.configureModel(id: "second", effort: nil)
+        XCTAssertEqual(model.thread?.model, "second"); XCTAssertNil(model.thread?.effort); XCTAssertNil(model.error)
+        XCTAssertTrue(model.active); XCTAssertEqual(model.thread?.updatedAt, 2)
+        XCTAssertEqual(model.revision, revision); XCTAssertEqual(model.items, items, "Changing settings must not reload transcript text")
+        XCTAssertEqual(model.draft, "Keep my draft")
+        await model.open("b"); XCTAssertEqual(model.availableModels.map(\.id), ["claude"])
+        await model.open("a"); XCTAssertEqual(model.thread?.model, "second"); XCTAssertNil(model.thread?.effort)
+    }
+
+    @MainActor func testPendingModelChangeBlocksSendAndDoesNotFollowNavigation() async throws {
+        let store = try await seeded(), model = ConversationModel(store: store)
+        model.models = [ChatModel(id: "next", provider: "codex", title: "Next model", efforts: [])]
+        await model.open("a"); model.draft = "Wait for the model change"
+        var finish: CheckedContinuation<Void, Never>?, configured = 0, sent = 0
+        model.actions.send = { _, _, _ in sent += 1 }
+        model.actions.configureModel = { id, choice, _ in
+            configured += 1
+            await withCheckedContinuation { finish = $0 }
+            try await store.write(["threads": [["id": id, "projectId": "p", "title": "First", "provider": "codex", "model": choice]]])
+        }
+        let pending = Task { await model.configureModel(id: "next", effort: nil) }
+        for _ in 0..<100 { if finish != nil { break }; try await Task.sleep(for: .milliseconds(2)) }
+        let continuation = try XCTUnwrap(finish)
+        XCTAssertTrue(model.configuringModel)
+        await model.send(); await model.configureModel(id: "next", effort: nil)
+        XCTAssertEqual(sent, 0); XCTAssertEqual(configured, 1)
+        await model.open("b"); model.draft = "Other thread"
+        continuation.resume(); await pending.value
+        XCTAssertEqual(model.thread?.id, "b"); XCTAssertNil(model.thread?.model)
+        XCTAssertEqual(model.draft, "Other thread"); XCTAssertFalse(model.configuringModel)
+        await model.open("a")
+        XCTAssertEqual(model.thread?.model, "next"); XCTAssertEqual(model.draft, "Wait for the model change")
+        await model.send(); XCTAssertEqual(sent, 1)
+    }
+
     @MainActor func testCommandPalettePagesProjectsAndThreadsWithoutLosingQueryScope() async throws {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<20).map { ["id": "p\($0)", "title": String(format: "Workspace %02d", $0)] },

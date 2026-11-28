@@ -1,6 +1,6 @@
 import AppKit
 
-// The Lucide outlines used by T3, bundled as native vector images.
+// T3's Lucide controls and provider marks, bundled as native vector images.
 enum CodeIcon {
     static let search = load("search")
     static let folder = load("folder")
@@ -13,6 +13,8 @@ enum CodeIcon {
     static let refresh = load("rotate-cw")
     static let more = load("ellipsis")
     static let goal = load("target")
+    static let openAI = load("openai")
+    static let claude = load("claude")
     private static func load(_ name: String) -> NSImage {
         let image = NSImage(contentsOf: Bundle.module.url(forResource: name, withExtension: "pdf")!)!
         image.size = NSSize(width: 24, height: 24)

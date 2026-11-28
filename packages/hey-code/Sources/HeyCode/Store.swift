@@ -22,6 +22,8 @@ public struct ThreadSummary: Codable, Identifiable, Sendable {
     public var goal: Goal?
     public var parentId: String?
     public var sequence: Int64?
+    public var model: String?
+    public var effort: String?
 }
 public struct TranscriptItem: Codable, Identifiable, Sendable, Equatable {
     public var id: String

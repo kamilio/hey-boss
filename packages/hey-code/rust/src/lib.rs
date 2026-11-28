@@ -54,7 +54,7 @@ impl Store {
           CREATE TABLE IF NOT EXISTS imports(path TEXT PRIMARY KEY,provider TEXT NOT NULL,device INTEGER NOT NULL,inode INTEGER NOT NULL,offset INTEGER NOT NULL,length INTEGER NOT NULL,modified INTEGER NOT NULL,nanos INTEGER NOT NULL,anchor BLOB NOT NULL,thread_id TEXT UNIQUE,title_set INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,title TEXT NOT NULL,path TEXT NOT NULL DEFAULT '',environment TEXT NOT NULL DEFAULT '');
           CREATE INDEX IF NOT EXISTS project_order ON projects(title COLLATE NOCASE,id);
-          CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),title TEXT NOT NULL,provider TEXT NOT NULL,status TEXT NOT NULL,updated_at INTEGER NOT NULL,goal TEXT,parent_id TEXT);
+          CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),title TEXT NOT NULL,provider TEXT NOT NULL,status TEXT NOT NULL,updated_at INTEGER NOT NULL,goal TEXT,parent_id TEXT,model TEXT,effort TEXT,model_override INTEGER NOT NULL DEFAULT 0);
           CREATE INDEX IF NOT EXISTS thread_root_order ON threads(project_id,updated_at DESC,id) WHERE parent_id IS NULL;
           DROP INDEX IF EXISTS thread_order;
           CREATE INDEX IF NOT EXISTS thread_parent ON threads(parent_id);
@@ -65,6 +65,18 @@ impl Store {
           CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(id UNINDEXED,title,project_key);
           CREATE TRIGGER IF NOT EXISTS project_insert AFTER INSERT ON projects BEGIN INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;
           CREATE TRIGGER IF NOT EXISTS project_update AFTER UPDATE ON projects BEGIN DELETE FROM project_search WHERE rowid=old.rowid; INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;")?;
+        let has_model: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='model')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_model {
+            tx.execute_batch(
+                "ALTER TABLE threads ADD COLUMN model TEXT;
+                ALTER TABLE threads ADD COLUMN effort TEXT;
+                ALTER TABLE threads ADD COLUMN model_override INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
         let scoped_search: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_search') WHERE name='project_key')", [], |r| r.get(0))?;
         if !scoped_search {
             tx.execute_batch("DROP TRIGGER IF EXISTS thread_insert; DROP TRIGGER IF EXISTS thread_update;
@@ -136,7 +148,25 @@ impl Store {
             if !["codex", "claude"].contains(&provider) {
                 return Err("Unknown provider".into());
             }
-            tx.execute("INSERT INTO threads(id,project_id,title,provider,status,updated_at,goal,parent_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,title=excluded.title,provider=excluded.provider,status=CASE WHEN ?11 THEN excluded.status ELSE threads.status END,updated_at=CASE WHEN ?12 THEN excluded.updated_at ELSE threads.updated_at END,goal=CASE WHEN ?9 THEN excluded.goal ELSE threads.goal END,parent_id=CASE WHEN ?10 THEN excluded.parent_id ELSE threads.parent_id END",params![string(t,"id")?,string(t,"projectId")?,string(t,"title")?,provider,t["status"].as_str().unwrap_or("idle"),t["updatedAt"].as_i64().unwrap_or(0),t.get("goal").filter(|g|!g.is_null()).map(Value::to_string),t["parentId"].as_str(),t.get("goal").is_some(),t.get("parentId").is_some(),t.get("status").is_some(),t.get("updatedAt").is_some()])?;
+            for key in ["model", "effort"] {
+                if let Some(value) = t.get(key)
+                    && !value.is_null()
+                    && !value.is_string()
+                {
+                    return Err(format!("{key} must be a string or null").into());
+                }
+            }
+            tx.execute("INSERT INTO threads(id,project_id,title,provider,status,updated_at,goal,parent_id,model,effort,model_override)
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?13,?14,?17)
+                ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,title=excluded.title,provider=excluded.provider,
+                status=CASE WHEN ?11 THEN excluded.status ELSE threads.status END,
+                updated_at=CASE WHEN ?12 THEN excluded.updated_at ELSE threads.updated_at END,
+                goal=CASE WHEN ?9 THEN excluded.goal ELSE threads.goal END,
+                parent_id=CASE WHEN ?10 THEN excluded.parent_id ELSE threads.parent_id END,
+                model=CASE WHEN ?15 THEN excluded.model WHEN threads.provider!=excluded.provider THEN NULL ELSE threads.model END,
+                effort=CASE WHEN ?16 THEN excluded.effort WHEN threads.provider!=excluded.provider THEN NULL ELSE threads.effort END,
+                model_override=CASE WHEN ?17 OR threads.provider!=excluded.provider THEN 1 ELSE threads.model_override END",
+                params![string(t,"id")?,string(t,"projectId")?,string(t,"title")?,provider,t["status"].as_str().unwrap_or("idle"),t["updatedAt"].as_i64().unwrap_or(0),t.get("goal").filter(|g|!g.is_null()).map(Value::to_string),t["parentId"].as_str(),t.get("goal").is_some(),t.get("parentId").is_some(),t.get("status").is_some(),t.get("updatedAt").is_some(),t["model"].as_str(),t["effort"].as_str(),t.get("model").is_some(),t.get("effort").is_some(),t.get("model").is_some()||t.get("effort").is_some()])?;
         }
         let messages = v["messages"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         if messages.len() > 1000 {
@@ -188,9 +218,9 @@ impl Store {
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
     }
     fn thread(&self, id: &str) -> Result<Value> {
-        let value=self.db.query_row("SELECT id,project_id,title,provider,status,updated_at,goal,parent_id FROM threads WHERE id=?1",[id],|r|{
+        let value=self.db.query_row("SELECT id,project_id,title,provider,status,updated_at,goal,parent_id,model,effort FROM threads WHERE id=?1",[id],|r|{
             let goal:Option<String>=r.get(6)?;
-            Ok(json!({"id":r.get::<_,String>(0)?,"projectId":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"provider":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"updatedAt":r.get::<_,i64>(5)?,"goal":goal.and_then(|g|serde_json::from_str::<Value>(&g).ok()),"parentId":r.get::<_,Option<String>>(7)?}))
+            Ok(json!({"id":r.get::<_,String>(0)?,"projectId":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"provider":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"updatedAt":r.get::<_,i64>(5)?,"goal":goal.and_then(|g|serde_json::from_str::<Value>(&g).ok()),"parentId":r.get::<_,Option<String>>(7)?,"model":r.get::<_,Option<String>>(8)?,"effort":r.get::<_,Option<String>>(9)?}))
         }).optional()?;
         let children = self.subagents(&json!({"parentId":id,"limit":2}))?;
         Ok(
@@ -481,6 +511,9 @@ mod tests {
             .db
             .execute_batch("DROP INDEX message_excerpt_page; CREATE INDEX message_page ON messages(thread_id,seq);
                 ALTER TABLE messages DROP COLUMN revision;
+                ALTER TABLE threads DROP COLUMN model;
+                ALTER TABLE threads DROP COLUMN effort;
+                ALTER TABLE threads DROP COLUMN model_override;
                 DROP TABLE message_search; DROP TRIGGER message_search_insert; DROP TRIGGER message_search_update; DROP TRIGGER message_search_delete;
                 DROP INDEX thread_root_order; CREATE INDEX thread_order ON threads(project_id,updated_at DESC,id);
                 DROP TRIGGER thread_insert; DROP TRIGGER thread_update; DROP TABLE thread_search;
@@ -495,6 +528,10 @@ mod tests {
             .call(&json!({"op":"messages","threadId":"t"}))
             .unwrap();
         assert_eq!(old_page, new_page);
+        assert!(
+            upgraded.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["model"].is_null()
+        );
+        upgraded.call(&json!({"op":"write","threads":[{"id":"t","projectId":"p","title":"Saved chat","provider":"codex","model":"test-model","effort":"high"}]})).unwrap();
         assert_eq!(
             upgraded
                 .call(&json!({"op":"searchThreads","query":"history"}))
@@ -521,6 +558,10 @@ mod tests {
         upgraded.call(&json!({"op":"write","messages":[{"threadId":"t","id":"m","kind":"assistant","text":"Updated history"}]})).unwrap();
         drop(upgraded);
         let mut reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["model"],
+            "test-model"
+        );
         let updated = reopened
             .call(&json!({"op":"messages","threadId":"t"}))
             .unwrap();
@@ -755,6 +796,31 @@ mod metadata_tests {
                 .len(),
             200
         );
+    }
+    #[test]
+    fn model_settings_preserve_omitted_values_and_accept_explicit_nulls() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        s.call(&json!({"op":"write","projects":[{"id":"p","title":"Project"}]}))
+            .unwrap();
+        s.call(&json!({"op":"write","threads":[{"id":"t","projectId":"p","title":"Chat","provider":"codex","status":"running","updatedAt":42,"model":"first","effort":"high"}]})).unwrap();
+        s.call(&json!({"op":"write","threads":[{"id":"t","projectId":"p","title":"Chat","provider":"codex","goal":{"objective":"Finish","status":"active"}}]})).unwrap();
+        let t = s.call(&json!({"op":"thread","id":"t"})).unwrap();
+        assert_eq!(t["thread"]["model"], "first");
+        assert_eq!(t["thread"]["effort"], "high");
+        assert!(s.call(&json!({"op":"write","threads":[{"id":"t","projectId":"p","title":"Invalid","provider":"codex","model":false}]})).is_err());
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["title"],
+            "Chat"
+        );
+        s.call(&json!({"op":"write","threads":[{"id":"t","projectId":"p","title":"Chat","provider":"codex","model":"second","effort":null}]})).unwrap();
+        let t = s.call(&json!({"op":"thread","id":"t"})).unwrap();
+        assert_eq!(t["thread"]["model"], "second");
+        assert!(t["thread"]["effort"].is_null());
+        assert_eq!(t["thread"]["status"], "running");
+        assert_eq!(t["thread"]["updatedAt"], 42);
+        assert_eq!(t["thread"]["goal"]["status"], "active");
+        s.call(&json!({"op":"write","threads":[{"id":"t","projectId":"p","title":"Chat","provider":"claude"}]})).unwrap();
+        assert!(s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["model"].is_null());
     }
     #[test]
     fn omitted_metadata_is_preserved_and_explicit_defaults_still_replace_it() {
