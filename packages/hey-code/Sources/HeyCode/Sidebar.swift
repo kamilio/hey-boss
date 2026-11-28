@@ -148,12 +148,21 @@ private struct SidebarOutline: NSViewRepresentable {
         guard let outline = c.outline else { return }
         c.applying = true; defer { c.applying = false }
         if c.revision != model.revision {
-            let expanded = model.groups.filter { outline.isItemExpanded($0) }.map { $0.project.id }
             let offset = scroll.contentView.bounds.origin
-            outline.reloadData()
-            for group in model.groups where expanded.contains(group.project.id) || (group.loaded && !c.collapsed.contains(group.project.id)) { outline.expandItem(group) }
+            if c.groups.elementsEqual(model.groups, by: { $0 === $1 }) {
+                for group in model.groups where c.groupRevisions[group.project.id] != group.revision {
+                    outline.reloadItem(group, reloadChildren: true)
+                    if group.loaded && !c.collapsed.contains(group.project.id) { outline.expandItem(group) }
+                }
+            } else {
+                let expanded = Set(model.groups.filter { outline.isItemExpanded($0) }.map { $0.project.id })
+                outline.reloadData()
+                for group in model.groups where expanded.contains(group.project.id) || (group.loaded && !c.collapsed.contains(group.project.id)) { outline.expandItem(group) }
+            }
             scroll.contentView.scroll(to: offset); scroll.reflectScrolledClipView(scroll.contentView)
-            c.initialized = true; c.revision = model.revision
+            c.groups = model.groups
+            c.groupRevisions = Dictionary(uniqueKeysWithValues: model.groups.map { ($0.project.id, $0.revision) })
+            c.revision = model.revision
         }
         var selectedRow = -1
         if let id = model.selectedThreadID {
@@ -171,7 +180,9 @@ private struct SidebarOutline: NSViewRepresentable {
     @MainActor final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
         var owner: SidebarOutline
         weak var outline: NSOutlineView?
-        var revision = -1, initialized = false, applying = false
+        var revision = -1, applying = false
+        var groups: [ProjectGroup] = []
+        var groupRevisions: [String: Int] = [:]
         var collapsed = Set<String>()
         init(_ owner: SidebarOutline) { self.owner = owner }
         func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {

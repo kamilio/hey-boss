@@ -7,6 +7,7 @@ import Observation
     public var loaded = false
     public var hasMore = false
     public var loading = false
+    var revision = 0
     var request = 0
     var query: String?
     lazy var more = MoreNode(self)
@@ -84,7 +85,7 @@ import Observation
             let page: Page<ThreadSummary> = try await store.call(request)
             guard current == group.request, query == search, groups.contains(where: { $0 === group }) else { return }
             if appending { group.threads += page.items.map(ThreadNode.init) } else { group.threads = page.items.map(ThreadNode.init) }
-            group.loaded = true; group.hasMore = page.hasMore; revision += 1
+            group.loaded = true; group.hasMore = page.hasMore; group.revision += 1; revision += 1
         } catch {
             if current == group.request, query == search, groups.contains(where: { $0 === group }) { self.error = error.localizedDescription }
         }

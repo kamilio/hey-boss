@@ -75,6 +75,7 @@ final class NativePerformanceTests: XCTestCase {
         await navigation.refresh()
         while navigation.hasMoreProjects { await navigation.refresh(append: true) }
         for group in navigation.groups where !group.loaded { await navigation.load(group) }
+        navigation.selectedThreadID = "t49990"
         let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
         window.orderFront(nil); defer { window.close() }
         try await Task.sleep(for: .milliseconds(250))
@@ -97,10 +98,24 @@ final class NativePerformanceTests: XCTestCase {
             XCTAssertTrue(outline.item(atRow: 50950) as? ThreadNode === group.threads.first)
             updates.append(milliseconds(start.duration(to: .now)))
             XCTAssertEqual(outline.numberOfRows, 51000)
+            XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t49990")
             XCTAssertLessThan(descendants(outline).filter { $0 is NSTableRowView }.count, 40)
         }
-        let metrics: [String: Any] = ["storedProjects": 1000, "loadedConversations": 50000, "outlineRows": outline.numberOfRows, "samples": 10, "groupUpdateP95Ms": updates.sorted()[9], "measurement": "One project update through native outline layout/display completion after browsing the full catalog, excluding GPU presentation"]
+        #if DEBUG
+        let configuration = "debug"
+        #else
+        let configuration = "release"
+        #endif
+        let metrics: [String: Any] = ["configuration": configuration, "storedProjects": 1000, "loadedConversations": 50000, "outlineRows": outline.numberOfRows, "samples": 10, "groupUpdateP95Ms": updates.sorted()[9], "measurement": "One project update through native outline layout/display completion after browsing the full catalog, excluding GPU presentation"]
         print("NATIVE_BROWSED_CATALOG_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: metrics, options: [.sortedKeys]), as: UTF8.self))
+        let collapsed = try XCTUnwrap(navigation.groups.first)
+        outline.collapseItem(collapsed)
+        await navigation.load(collapsed)
+        try await Task.sleep(for: .milliseconds(40))
+        window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        XCTAssertFalse(outline.isItemExpanded(collapsed))
+        XCTAssertEqual(outline.numberOfRows, 50950)
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t49990")
     }
     @MainActor private func waitForPaint(_ window: NSWindow, containing text: String) async throws -> NSTableView {
         let deadline = Date().addingTimeInterval(5)
