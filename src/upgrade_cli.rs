@@ -1550,6 +1550,15 @@ mod tests {
                 fs::write(path, name).unwrap();
             }
         }
+        for name in [
+            "src/issues/web/components.css",
+            "src/issues/web/commit-review.css",
+            "src/issues/web/git-review/fixture",
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, name).unwrap();
+        }
         git(root, &["init", "-b", "main"]).unwrap();
         git(root, &["add", "."]).unwrap();
         git(
