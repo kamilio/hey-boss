@@ -22,17 +22,20 @@ import Observation
     public let store: HistoryStore
     public private(set) var groups: [ProjectGroup] = []
     public private(set) var revision = 0
-    public var selectedThreadID: String?
+    public var selectedThreadID: String? { didSet { if oldValue != selectedThreadID { navigationContext += 1 } } }
     public private(set) var selectedProject: Project?
     public var error: String?
-    public var search = ""
+    public var search = "" { didSet { if oldValue != search { navigationContext += 1 } } }
     public var hasMoreProjects = false
     public var isLoading = false
+    public private(set) var creatingThread = false
     private var loadedQuery: String?
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var navigationContext = 0
     public init(store: HistoryStore) { self.store = store }
     public func refresh(project: Project? = nil, append: Bool = false) async {
         guard !append || !isLoading else { return }
+        if !append && project?.id != selectedProject?.id { navigationContext += 1 }
         generation += 1; let current = generation, query = search
         let appending = append && loadedQuery == query && selectedProject?.id == project?.id
         isLoading = true
@@ -72,6 +75,33 @@ import Observation
     }
     public func searchThreads() async {
         await refresh(project: selectedProject)
+    }
+    public func createThread(using create: ((String) async throws -> String)?) async -> String? {
+        guard !creatingThread else { return nil }
+        guard let create else { error = "Connect the orchestrator to create conversations."; return nil }
+        creatingThread = true; error = nil
+        defer { creatingThread = false }
+        let scope = selectedProject, selection = selectedThreadID, fallback = groups.first?.project.id
+        var context = navigationContext
+        do {
+            var projectID = scope?.id
+            if projectID == nil, let selection {
+                let detail: ThreadDetail = try await store.call(["op": "thread", "id": selection])
+                guard let id = detail.thread?.projectId else { throw CodeError(message: "The selected conversation is no longer available.") }
+                projectID = id
+            }
+            guard let projectID = projectID ?? fallback else { throw CodeError(message: "Choose a project before starting a conversation.") }
+            let id = try await create(projectID)
+            guard navigationContext == context else { return nil }
+            search = ""; context = navigationContext
+            await refresh(project: scope)
+            guard navigationContext == context else { return nil }
+            selectedThreadID = id
+            return id
+        } catch {
+            if navigationContext == context { self.error = error.localizedDescription }
+            return nil
+        }
     }
 }
 

@@ -4,9 +4,9 @@ import AppKit
 public struct ProjectSidebar: View {
     @Bindable var navigation: NavigationModel
     let open: (String) -> Void
-    let newChat: (String) -> Void
+    let newChat: () -> Void
     @State private var choosing = false
-    public init(navigation: NavigationModel, open: @escaping (String) -> Void, newChat: @escaping (String) -> Void) {
+    public init(navigation: NavigationModel, open: @escaping (String) -> Void, newChat: @escaping () -> Void) {
         self.navigation = navigation; self.open = open; self.newChat = newChat
     }
     public var body: some View {
@@ -26,11 +26,10 @@ public struct ProjectSidebar: View {
                         choosing = false; Task { await navigation.refresh(project: project) }
                     }.frame(width: 430, height: 430)
                 }
-            Button {
-                if let id = navigation.selectedProject?.id ?? navigation.groups.first?.project.id { newChat(id) }
-            } label: {
-                Label("New chat", systemImage: "square.and.pencil").frame(maxWidth: .infinity, alignment: .leading).padding(8)
-            }.buttonStyle(.bordered).controlSize(.large).padding(.horizontal, 16).padding(.vertical, 10).disabled(navigation.groups.isEmpty)
+            Button(action: newChat) {
+                Label(navigation.creatingThread ? "Creating…" : "New chat", systemImage: "square.and.pencil").frame(maxWidth: .infinity, alignment: .leading).padding(8)
+            }.buttonStyle(.bordered).controlSize(.large).padding(.horizontal, 16).padding(.vertical, 10)
+                .disabled(navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProject == nil && navigation.selectedThreadID == nil))
             HStack { Image(systemName: "magnifyingglass").foregroundStyle(.secondary); TextField("Search conversations", text: $navigation.search).textFieldStyle(.plain) }
                 .font(.system(size: 12)).padding(8).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8)).padding(.horizontal, 16)
             HStack { Text("PROJECTS").font(.system(size: 9, weight: .medium)).tracking(1.4).foregroundStyle(.secondary); Spacer() }.padding(.horizontal, 22).padding(.top, 22).padding(.bottom, 8)

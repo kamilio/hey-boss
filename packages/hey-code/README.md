@@ -19,6 +19,8 @@ Use `--fixture /absolute/path/new-fixture.db --screenshots /absolute/path/output
 
 Create a `HistoryStore`, `NavigationModel`, and `ConversationModel`, then pass the models to `HeyCodeWindow`. Set `conversation.actions` to the orchestrator’s send, stop, goal, and new-thread handlers. Each action receives the exact conversation/project ID. Send delivery is `send`, `steer`, or `queue`; Claude active replies queue. Controls do not start providers themselves.
 
+`ProjectSidebar` reports new-chat intent through a parameterless callback. `NavigationModel.createThread(using:)` resolves the explicit project filter, then the selected conversation's project (including subagents), then the first loaded project. Duplicate creation is blocked while pending; a late result does not replace a newer navigation selection.
+
 `HistoryStore.write` accepts native JSON-shaped `projects`, `threads`, and `messages` arrays. Projects have `id/title/path/environment`; threads have `id/projectId/title/provider/status/updatedAt`, optional `goal`, and optional `parentId` for subagents. Messages have `threadId/id/kind/text/status`; kinds are `user`, `assistant`, `tool`, or `reasoning`. Writes are transactional and message IDs are idempotent per thread. Stream by updating the same message ID, then call `conversation.refreshLatest()`. Refresh navigation only when its metadata changes.
 
 Rust’s C ABI is four functions (`hc_open`, `hc_call`, `hc_free`, `hc_close`), serialized by the Swift actor. It owns every allocation it returns. Errors cross the boundary as JSON, never as panics. The host still owns provider execution, approvals, and automatic goal continuation.

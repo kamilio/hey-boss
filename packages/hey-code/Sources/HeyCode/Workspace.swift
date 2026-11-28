@@ -7,9 +7,12 @@ public struct HeyCodeWorkspace: View {
     public init(navigation: NavigationModel, conversation: ConversationModel) { self.navigation = navigation; self.conversation = conversation }
     public var body: some View {
         HSplitView {
-            ProjectSidebar(navigation: navigation, open: open, newChat: { project in
-                guard let create = conversation.actions.newThread else { navigation.error = "Connect the orchestrator to create conversations."; return }
-                Task { do { let id = try await create(project); await navigation.refresh(project: navigation.selectedProject); open(id) } catch { navigation.error = error.localizedDescription } }
+            ProjectSidebar(navigation: navigation, open: open, newChat: {
+                Task {
+                    if let id = await navigation.createThread(using: conversation.actions.newThread), navigation.selectedThreadID == id {
+                        await conversation.open(id)
+                    }
+                }
             }).frame(width: 264)
             ConversationView(model: conversation, openSubagent: open).frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
         }.ignoresSafeArea().frame(minWidth: 800, minHeight: 550)

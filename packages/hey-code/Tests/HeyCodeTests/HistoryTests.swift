@@ -235,6 +235,80 @@ final class HistoryTests: XCTestCase {
         navigation.search = ""; await navigation.searchThreads()
         XCTAssertEqual(navigation.groups[0].threads.count, 1)
     }
+    @MainActor func testNewChatUsesActiveConversationProjectIncludingSubagents() async throws {
+        let store = try HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "a", "title": "Alphabetic first"], ["id": "z", "title": "Working project"]], "threads": [
+            ["id": "parent", "projectId": "z", "title": "Current conversation", "provider": "codex"],
+            ["id": "child", "projectId": "z", "parentId": "parent", "title": "Current subagent", "provider": "claude"],
+        ]])
+        let navigation = NavigationModel(store: store)
+        await navigation.refresh()
+        XCTAssertEqual(navigation.groups.first?.project.id, "a")
+        var targets: [String] = []
+        let create: (String) async throws -> String = { project in
+            targets.append(project)
+            let id = "created-\(targets.count)"
+            try await store.write(["threads": [["id": id, "projectId": project, "title": "New conversation", "provider": "codex"]]])
+            return id
+        }
+        navigation.selectedThreadID = "parent"
+        let parent = await navigation.createThread(using: create)
+        XCTAssertEqual(parent, "created-1"); XCTAssertEqual(targets, ["z"])
+        navigation.selectedThreadID = "child"
+        navigation.search = "Current"; await navigation.searchThreads()
+        let child = await navigation.createThread(using: create)
+        XCTAssertEqual(child, "created-2"); XCTAssertEqual(targets, ["z", "z"])
+        XCTAssertEqual(navigation.search, "", "A successful creation clears the previous conversation filter")
+        let explicit = try XCTUnwrap(navigation.groups.first { $0.project.id == "a" }?.project)
+        await navigation.refresh(project: explicit)
+        navigation.selectedThreadID = "child"
+        _ = await navigation.createThread(using: create)
+        XCTAssertEqual(targets, ["z", "z", "a"], "An explicit project filter overrides the visible conversation")
+        await navigation.refresh(); navigation.selectedThreadID = nil
+        _ = await navigation.createThread(using: create)
+        XCTAssertEqual(targets, ["z", "z", "a", "a"])
+        XCTAssertEqual(navigation.selectedThreadID, "created-4")
+        XCTAssertFalse(navigation.creatingThread); XCTAssertNil(navigation.error)
+        navigation.selectedThreadID = "missing"
+        let missing = await navigation.createThread(using: create)
+        XCTAssertNil(missing); XCTAssertEqual(targets.count, 4)
+        XCTAssertEqual(navigation.error, "The selected conversation is no longer available.")
+    }
+    @MainActor func testDelayedCreationDoesNotDuplicateOrReplaceANewerSelection() async throws {
+        let store = try await seeded(), navigation = NavigationModel(store: store)
+        await navigation.refresh(); navigation.selectedThreadID = "a"
+        var finish: CheckedContinuation<String, Error>?
+        var calls = 0
+        let create: (String) async throws -> String = { project in
+            XCTAssertEqual(project, "p"); calls += 1
+            return try await withCheckedThrowingContinuation { finish = $0 }
+        }
+        let pending = Task { await navigation.createThread(using: create) }
+        for _ in 0..<100 { if finish != nil { break }; try await Task.sleep(for: .milliseconds(2)) }
+        let continuation = try XCTUnwrap(finish)
+        XCTAssertTrue(navigation.creatingThread)
+        let duplicate = await navigation.createThread(using: create)
+        XCTAssertNil(duplicate); XCTAssertEqual(calls, 1)
+        navigation.selectedThreadID = "b"
+        try await store.write(["threads": [["id": "new", "projectId": "p", "title": "New conversation", "provider": "codex"]]])
+        continuation.resume(returning: "new")
+        let result = await pending.value
+        XCTAssertNil(result); XCTAssertEqual(navigation.selectedThreadID, "b")
+        XCTAssertFalse(navigation.creatingThread)
+        let failed = await navigation.createThread { _ in throw CodeError(message: "Disconnected") }
+        XCTAssertNil(failed); XCTAssertEqual(navigation.error, "Disconnected"); XCTAssertFalse(navigation.creatingThread)
+        finish = nil
+        let retry = Task { await navigation.createThread(using: create) }
+        for _ in 0..<100 { if finish != nil { break }; try await Task.sleep(for: .milliseconds(2)) }
+        let retryContinuation = try XCTUnwrap(finish)
+        try await store.write(["threads": [["id": "retry", "projectId": "p", "title": "New conversation", "provider": "codex"]]])
+        await navigation.refresh()
+        retryContinuation.resume(returning: "retry")
+        let retried = await retry.value
+        XCTAssertEqual(retried, "retry", "A metadata refresh must not cancel the original navigation intent")
+        XCTAssertEqual(navigation.selectedThreadID, "retry")
+        XCTAssertNil(navigation.error); XCTAssertFalse(navigation.creatingThread)
+    }
 }
 
 extension HistoryStore {
