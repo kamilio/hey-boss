@@ -7,10 +7,15 @@ public struct ConversationView: View {
     let openSubagent: (String) -> Void
     @State private var editingGoal = false
     @State private var objective = ""
+    @State private var choosingSubagent = false
     public init(model: ConversationModel, openSubagent: @escaping (String) -> Void) { self.model = model; self.openSubagent = openSubagent }
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
+                if let parent = model.thread?.parentId {
+                    Button { openSubagent(parent) } label: { Image(systemName: "arrow.turn.up.left") }
+                        .buttonStyle(.plain).help("Parent conversation").accessibilityLabel("Parent conversation")
+                }
                 Text(model.thread?.title ?? "Choose a conversation").font(.system(size: 14, weight: .semibold)).lineLimit(1)
                 if let thread = model.thread { Text(thread.provider == "codex" ? "Codex" : "Claude").font(.system(size: 11)).foregroundStyle(.secondary) }
                 Spacer()
@@ -29,10 +34,21 @@ public struct ConversationView: View {
                 TranscriptTable(model: model)
                 VStack(spacing: 10) {
                     if !model.subagents.isEmpty {
-                        HStack { ForEach(model.subagents.prefix(4)) { child in
+                        HStack { ForEach(model.subagents) { child in
                             Button { openSubagent(child.id) } label: { HStack { Image(systemName: "arrow.triangle.branch").foregroundStyle(.teal); Text(child.title).lineLimit(1); Text(child.status).foregroundStyle(.secondary).font(.system(size: 10)) }.padding(8) }
                                 .buttonStyle(.plain).background(.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 9))
-                        }; Spacer(minLength: 0) }
+                        }
+                            if model.hasMoreSubagents {
+                                Button("All subagents…") { choosingSubagent = true }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.secondary)
+                                    .popover(isPresented: $choosingSubagent) {
+                                        if let id = model.thread?.id {
+                                            SubagentList(store: model.store, parentID: id) { child in choosingSubagent = false; openSubagent(child) }
+                                                .id(id).frame(width: 440, height: 460)
+                                        }
+                                    }
+                            }
+                            Spacer(minLength: 0)
+                        }
                     }
                     if let goal = model.thread?.goal {
                         HStack(spacing: 10) {

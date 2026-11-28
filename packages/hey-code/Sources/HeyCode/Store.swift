@@ -20,6 +20,8 @@ public struct ThreadSummary: Codable, Identifiable, Sendable {
     public var status: String
     public var updatedAt: Int64?
     public var goal: Goal?
+    public var parentId: String?
+    public var sequence: Int64?
 }
 public struct TranscriptItem: Codable, Identifiable, Sendable, Equatable {
     public var id: String
@@ -31,7 +33,7 @@ public struct TranscriptItem: Codable, Identifiable, Sendable, Equatable {
 }
 public struct Page<T: Decodable>: Decodable { public let items: [T]; public let hasMore: Bool }
 public struct TranscriptPage: Decodable { public let items: [TranscriptItem]; public let hasOlder: Bool; public let hasNewer: Bool }
-public struct ThreadDetail: Decodable { public let thread: ThreadSummary?; public let subagents: [ThreadSummary] }
+public struct ThreadDetail: Decodable { public let thread: ThreadSummary?; public let subagents: [ThreadSummary]; public let hasMoreSubagents: Bool }
 public struct StoreStats: Decodable { public let projects: Int; public let threads: Int; public let messages: Int }
 public struct ImportProgress: Decodable, Sendable {
     public let threadId: String?

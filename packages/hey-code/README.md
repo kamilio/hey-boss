@@ -2,7 +2,7 @@
 
 Native macOS conversation components. SwiftUI composes the window; AppKit owns the project outline, selectable transcript text, and reusable rows. Rust owns the SQLite catalog, full-text search, and history paging. There is no web implementation or webview.
 
-The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `ProjectSelector`, and `ConversationView`. The `hey-code` executable opens an indexed database; `--fixture` explicitly supplies a synthetic host for local checks.
+The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `ProjectSelector`, `ConversationView`, and `SubagentList`. The `hey-code` executable opens an indexed database; `--fixture` explicitly supplies a synthetic host for local checks.
 
 ```sh
 packages/hey-code/build.sh
@@ -41,6 +41,7 @@ Logs must be append-only. Detected truncation, replacement, or changes at the sa
 - Queries return 80 rows by default, with a hard maximum of 200. Swift retains at most 160 transcript rows.
 - Transcript pages carry an 8,192-character excerpt per item. Full text stays in SQLite; the core’s `item` operation retrieves up to 1 MiB for a focused detail view. The current UI marks excerpts explicitly.
 - Project and conversation lists load in pages. AppKit reuses visible cells. Transcripts never enter navigation state.
+- Parent metadata fetches two subagent previews. The searchable native subagent picker loads 80 children per page; indexed creation-order cursors stay stable when children change status. Nested conversations link back to their parent.
 - Swift uses CoreText to measure visible transcript rows and estimates offscreen heights. Text/height caches and expanded-tool state stay within the current history window; deferred measurements preserve the reader’s scroll anchor.
 - Live replies follow the bottom. Scrolling upward or paging into older history pins the current window while status, goals, subagents, and visible message edits keep updating. “Latest” resumes following. Metadata-only updates do not reload transcript rows, and pending refreshes cannot overwrite a newly selected conversation or an in-flight history page.
 - Rust queries and decoding run through a serial actor off the main UI actor. Markdown conversion is cached only for the bounded transcript window.
@@ -59,7 +60,7 @@ cargo run --locked --release -p hey-code-core --example benchmark -- "$PWD/out/h
 cargo run --locked --release -p hey-code-core --example import_benchmark -- "$PWD/out/hey-code-import-stress"
 ```
 
-The benchmark requires a new path. It writes a disk-backed fixture with 1,000 projects, 50,000 conversations, and 100,000 messages in one conversation; reports 100 warm-query samples including JSON encoding. It measures core query latency, not end-to-end UI frame time. Remove the fixture after inspecting results.
+The benchmark requires a new path. It writes a disk-backed fixture with 1,000 projects, 50,000 conversations, 10,000 subagents, and 100,000 messages in one conversation; reports 100 warm-query samples including JSON encoding. It measures core query latency, not end-to-end UI frame time. Remove the fixture after inspecting results.
 
 The import benchmark requires a new directory. It measures importing a 100,000-message JSONL file, repeated unchanged checks, and a one-record append. Remove that fixture directory after inspecting results.
 

@@ -1,8 +1,28 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testSubagentPickerOpensSelectedChildWithReturn() async throws {
+        _ = NSApplication.shared
+        let store = try HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Native"]], "threads": [
+            ["id": "parent", "projectId": "p", "title": "Parent", "provider": "codex"],
+            ["id": "child", "projectId": "p", "parentId": "parent", "title": "Review history", "provider": "claude"],
+        ]])
+        var opened: String?
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: SubagentList(store: store, parentID: "parent") { opened = $0 })
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(300))
+        window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        window.sendEvent(event)
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(opened, "child")
+    }
     @MainActor func testStreamingFollowsTheBottomAndPreservesAnOlderReadingPosition() async throws {
         _ = NSApplication.shared
         let store = try HistoryStore(path: ":memory:")

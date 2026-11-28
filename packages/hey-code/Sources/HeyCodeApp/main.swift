@@ -63,6 +63,8 @@ import HeyCode
             }
         }
         try await store.write(["threads": [["id": "child", "projectId": "core", "parentId": "core-0", "title": "Check history paging", "provider": "claude", "status": "completed", "updatedAt": 100]], "messages": [["threadId": "child", "id": "a", "kind": "assistant", "text": "History is fetched in indexed pages. The native transcript holds at most 160 rows."]]])
+        let workers = ["Check keyboard navigation", "Measure catalog search", "Profile transcript layout", "Verify scroll recovery", "Check goal controls", "Test large messages", "Inspect row reuse", "Verify project switching", "Check native window corners", "Review accessibility"]
+        try await store.write(["threads": workers.enumerated().map { i, title in ["id": "worker-\(i)", "projectId": "core", "parentId": "core-0", "title": title, "provider": i % 2 == 0 ? "codex" : "claude", "status": i > 7 ? "running" : "completed", "updatedAt": 101+i] }])
     }
     func screenshots(_ directory: String, store: HistoryStore) async throws {
         guard let window else { return }
@@ -85,6 +87,13 @@ import HeyCode
         selector.center(); selector.makeKeyAndOrderFront(nil)
         try await Task.sleep(for: .milliseconds(600)); try await capture(selector, path: directory + "/native-project-selector.png"); selector.close()
         if value("--fixture") != nil, let navigation, let conversation {
+            let children = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            children.title = "Subagents"; children.appearance = NSAppearance(named: .darkAqua); children.isReleasedWhenClosed = false
+            children.contentView = NSHostingView(rootView: SubagentList(store: store, parentID: "core-0") { _ in })
+            children.center(); children.makeKeyAndOrderFront(nil)
+            try await Task.sleep(for: .milliseconds(600)); try await capture(children, path: directory + "/native-subagent-selector.png"); children.close()
+            navigation.selectedThreadID = "child"; await conversation.open("child")
+            try await Task.sleep(for: .milliseconds(400)); try await capture(window, path: directory + "/native-subagent-chat.png")
             try await store.write(["threads": [["id": "history", "projectId": "core", "title": "Long-running session", "provider": "codex", "status": "running", "updatedAt": 200]], "messages": (0..<240).map { ["threadId": "history", "id": "history-\($0)", "kind": $0 % 4 == 0 ? "user" : "assistant", "text": $0 % 4 == 0 ? "Continue the native performance work." : "Checkpoint \($0): the history stays indexed in Rust. The native transcript retains a bounded window while older messages remain available."] }])
             await navigation.refresh(); navigation.selectedThreadID = "history"; await conversation.open("history")
             await conversation.page(older: true); await conversation.page(older: true)

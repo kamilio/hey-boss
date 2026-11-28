@@ -71,6 +71,7 @@ impl Store {
             "import" => self.import(request),
             "projects" => self.projects(request),
             "threads" => self.threads(request),
+            "subagents" => self.subagents(request),
             "messages" => self.messages(request),
             "thread" => self.thread(string(request, "id")?),
             "item" => {
@@ -123,13 +124,22 @@ impl Store {
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
     }
     fn thread(&self, id: &str) -> Result<Value> {
-        let value=self.db.query_row("SELECT id,project_id,title,provider,status,updated_at,goal FROM threads WHERE id=?1",[id],|r|{
+        let value=self.db.query_row("SELECT id,project_id,title,provider,status,updated_at,goal,parent_id FROM threads WHERE id=?1",[id],|r|{
             let goal:Option<String>=r.get(6)?;
-            Ok(json!({"id":r.get::<_,String>(0)?,"projectId":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"provider":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"updatedAt":r.get::<_,i64>(5)?,"goal":goal.and_then(|g|serde_json::from_str::<Value>(&g).ok())}))
+            Ok(json!({"id":r.get::<_,String>(0)?,"projectId":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"provider":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"updatedAt":r.get::<_,i64>(5)?,"goal":goal.and_then(|g|serde_json::from_str::<Value>(&g).ok()),"parentId":r.get::<_,Option<String>>(7)?}))
         }).optional()?;
-        let mut stmt=self.db.prepare_cached("SELECT id,title,provider,status FROM threads WHERE parent_id=?1 ORDER BY updated_at DESC,id LIMIT 200")?;
-        let children=stmt.query_map([id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
-        Ok(json!({"thread":value,"subagents":children}))
+        let children = self.subagents(&json!({"parentId":id,"limit":2}))?;
+        Ok(
+            json!({"thread":value,"subagents":children["items"],"hasMoreSubagents":children["hasMore"]}),
+        )
+    }
+    fn subagents(&self, v: &Value) -> Result<Value> {
+        let max = limit(v);
+        // The parent index includes rowid. Creation order stays stable during status updates.
+        let mut stmt = self.db.prepare_cached("SELECT rowid,id,project_id,title,provider,status,updated_at FROM threads WHERE parent_id=?1 AND rowid<?2 AND (?3='' OR rowid IN(SELECT rowid FROM thread_search WHERE thread_search MATCH ?3)) ORDER BY rowid DESC LIMIT ?4")?;
+        let items = stmt.query_map(params![string(v,"parentId")?,v["before"].as_i64().unwrap_or(i64::MAX),search(&v["query"]),(max+1) as i64], |r| Ok(json!({"sequence":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?,"projectId":r.get::<_,String>(2)?,"title":r.get::<_,String>(3)?,"provider":r.get::<_,String>(4)?,"status":r.get::<_,String>(5)?,"updatedAt":r.get::<_,i64>(6)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let more = items.len() > max;
+        Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
     }
     fn messages(&self, v: &Value) -> Result<Value> {
         let id = string(v, "threadId")?;
@@ -300,6 +310,55 @@ mod tests {
 #[cfg(test)]
 mod metadata_tests {
     use super::*;
+    #[test]
+    fn all_subagents_are_reachable_with_stable_bounded_pages() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        store.call(&json!({"op":"write","projects":[{"id":"p","title":"Project"}],"threads":[{"id":"parent","projectId":"p","title":"Parent","provider":"codex"}]})).unwrap();
+        store.call(&json!({"op":"write","threads":(0..1000).map(|i|json!({"id":format!("child{i}"),"projectId":"p","parentId":"parent","title":if i==7 {"Needle".into()} else {format!("Worker {i}")},"provider":"claude","updatedAt":i})).collect::<Vec<_>>()})).unwrap();
+        store.call(&json!({"op":"write","threads":[{"id":"grandchild","projectId":"p","parentId":"child7","title":"Needle grandchild","provider":"codex"}]})).unwrap();
+        let detail = store.call(&json!({"op":"thread","id":"parent"})).unwrap();
+        assert_eq!(detail["subagents"].as_array().unwrap().len(), 2);
+        assert_eq!(detail["hasMoreSubagents"], true);
+        assert_eq!(
+            store.call(&json!({"op":"thread","id":"child7"})).unwrap()["thread"]["parentId"],
+            "parent"
+        );
+        let mut before = i64::MAX;
+        let mut ids = std::collections::HashSet::new();
+        loop {
+            let page = store
+                .call(&json!({"op":"subagents","parentId":"parent","before":before,"limit":37}))
+                .unwrap();
+            let items = page["items"].as_array().unwrap();
+            assert!(items.len() <= 37);
+            for item in items {
+                assert!(ids.insert(item["id"].as_str().unwrap().to_owned()));
+            }
+            if before == i64::MAX {
+                store.call(&json!({"op":"write","threads":[{"id":"child500","projectId":"p","title":"Worker 500","provider":"claude","status":"running","updatedAt":999999}]})).unwrap();
+            }
+            if page["hasMore"] != true {
+                break;
+            }
+            before = items.last().unwrap()["sequence"].as_i64().unwrap();
+        }
+        assert_eq!(ids.len(), 1000);
+        assert!(!ids.contains("grandchild"));
+        let search = store
+            .call(&json!({"op":"subagents","parentId":"parent","query":"Needle"}))
+            .unwrap();
+        assert_eq!(search["items"].as_array().unwrap().len(), 1);
+        assert_eq!(search["items"][0]["id"], "child7");
+        assert_eq!(
+            store
+                .call(&json!({"op":"subagents","parentId":"parent","limit":99999}))
+                .unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            200
+        );
+    }
     #[test]
     fn status_updates_preserve_goals_and_subagent_identity() {
         let mut store = Store::open(Path::new(":memory:")).unwrap();

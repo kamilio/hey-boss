@@ -79,11 +79,43 @@ import Observation
     public init() {}
 }
 
+@MainActor @Observable public final class SubagentListModel {
+    public let store: HistoryStore
+    public let parentID: String
+    public var search = ""
+    public private(set) var items: [ThreadSummary] = []
+    public private(set) var hasMore = false
+    public private(set) var loading = false
+    public private(set) var error: String?
+    private var loadedQuery: String?
+    public var resultsCurrent: Bool { loadedQuery == search }
+    @ObservationIgnored private var generation = 0
+    public init(store: HistoryStore, parentID: String) { self.store = store; self.parentID = parentID }
+    public func load(append: Bool = false) async {
+        guard !append || !loading else { return }
+        generation += 1; let current = generation, query = search
+        let appending = append && loadedQuery == query
+        loading = true
+        defer { if current == generation { loading = false } }
+        do {
+            var request: [String: Any] = ["op": "subagents", "parentId": parentID, "query": query, "limit": 80]
+            if appending, let last = items.last {
+                guard let sequence = last.sequence else { throw CodeError(message: "Subagent paging cursor is unavailable") }
+                request["before"] = sequence
+            }
+            let page: Page<ThreadSummary> = try await store.call(request)
+            guard current == generation, query == search, !Task.isCancelled else { return }
+            items = appending ? items + page.items : page.items; hasMore = page.hasMore; loadedQuery = query; error = nil
+        } catch { if current == generation { self.error = error.localizedDescription } }
+    }
+}
+
 @MainActor @Observable public final class ConversationModel {
     public let store: HistoryStore
     public var actions = ChatActions()
     public private(set) var thread: ThreadSummary?
     public private(set) var subagents: [ThreadSummary] = []
+    public private(set) var hasMoreSubagents = false
     public private(set) var items: [TranscriptItem] = []
     public private(set) var hasOlder = false
     public private(set) var hasNewer = false
@@ -114,7 +146,7 @@ import Observation
             let page: TranscriptPage = try await store.call(["op": "messages", "threadId": id, "limit": 80])
             guard current == generation else { return }
             guard let thread = detail.thread else { throw CodeError(message: "This conversation is no longer available") }
-            self.thread = thread; subagents = detail.subagents; items = page.items
+            self.thread = thread; subagents = detail.subagents; hasMoreSubagents = detail.hasMoreSubagents; items = page.items
             hasOlder = page.hasOlder; hasNewer = page.hasNewer; followsLatest = true; scrollToLatest = true; revision += 1
             delivery = thread.provider == "codex" ? "steer" : "queue"
         } catch { if current == generation { self.error = error.localizedDescription } }
@@ -171,7 +203,7 @@ import Observation
         do {
             let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
             guard current == generation, version == revision else { refreshAgain = refreshAgain || (thread?.id == id); return }
-            thread = detail.thread; subagents = detail.subagents
+            thread = detail.thread; subagents = detail.subagents; hasMoreSubagents = detail.hasMoreSubagents
             guard !loading else { refreshAfterLoading = true; return }
             let follow = followsLatest && !hasNewer
             var request: [String: Any] = ["op": "messages", "threadId": id, "limit": follow ? max(80, items.count) : max(1, items.count)]

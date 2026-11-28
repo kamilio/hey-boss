@@ -42,6 +42,50 @@ final class HistoryTests: XCTestCase {
         let page: TranscriptPage = try await store.call(["op": "messages", "threadId": "codex:saved"])
         XCTAssertEqual(page.items.first?.text, "Saved conversation")
     }
+    @MainActor func testSubagentsPageSearchAndNavigateWithoutLoadingTheirTranscripts() async throws {
+        let store = try await seeded()
+        try await store.write(["threads": (0..<503).map { ["id": "child\($0)", "projectId": "p", "parentId": "a", "title": $0 == 7 ? "Unique recovery worker" : "Worker \($0)", "provider": "claude", "updatedAt": $0] }])
+        try await store.write(["threads": [["id": "nested", "projectId": "p", "parentId": "child7", "title": "Unique nested worker", "provider": "codex"]]])
+        let conversation = ConversationModel(store: store), children = SubagentListModel(store: store, parentID: "a")
+        await conversation.open("a")
+        XCTAssertEqual(conversation.subagents.count, 2); XCTAssertTrue(conversation.hasMoreSubagents)
+        await children.load()
+        XCTAssertEqual(children.items.count, 80); XCTAssertTrue(children.hasMore)
+        try await store.write(["threads": [["id": "child100", "projectId": "p", "title": "Worker 100", "provider": "claude", "status": "running", "updatedAt": 999999]]])
+        while children.hasMore { await children.load(append: true) }
+        XCTAssertEqual(children.items.count, 503); XCTAssertEqual(Set(children.items.map(\.id)).count, 503)
+        XCTAssertFalse(children.items.contains { $0.id == "nested" })
+        children.search = "recovery"
+        XCTAssertFalse(children.resultsCurrent)
+        await children.load(append: true)
+        XCTAssertEqual(children.items.map(\.id), ["child7"]); XCTAssertTrue(children.resultsCurrent)
+        children.search = "Worker"; await children.load()
+        XCTAssertEqual(children.items.count, 80); XCTAssertTrue(children.hasMore)
+        await conversation.open("child7")
+        XCTAssertEqual(conversation.thread?.parentId, "a")
+        XCTAssertEqual(conversation.subagents.map(\.id), ["nested"]); XCTAssertFalse(conversation.hasMoreSubagents)
+        await conversation.open("nested")
+        XCTAssertEqual(conversation.thread?.parentId, "child7")
+        XCTAssertTrue(conversation.items.isEmpty)
+    }
+    @MainActor func testObsoleteSubagentSearchCannotReplaceCurrentResults() async throws {
+        let store = try await seeded(), children = SubagentListModel(store: store, parentID: "a")
+        try await store.write(["threads": [["id": "child", "projectId": "p", "parentId": "a", "title": "Recovery", "provider": "claude"]]])
+        await children.load()
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        children.search = "missing"
+        let old = Task { await children.load() }
+        for _ in 0..<100 { if children.loading { break }; await Task.yield() }
+        XCTAssertTrue(children.loading); XCTAssertFalse(children.resultsCurrent)
+        children.search = "Recovery"
+        let current = Task { await children.load() }
+        release.signal(); await held.value; await old.value; await current.value
+        XCTAssertEqual(children.items.map(\.id), ["child"])
+        XCTAssertTrue(children.resultsCurrent); XCTAssertFalse(children.loading); XCTAssertNil(children.error)
+    }
     @MainActor func testLongHistoryRetainsOnlyBoundedWindow() async throws {
         let store = try await seeded(), model = ConversationModel(store: store)
         await model.open("a")

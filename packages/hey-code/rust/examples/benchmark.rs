@@ -18,8 +18,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for batch in 0..100 {
         store.call(&json!({"op":"write","messages":(0..1000).map(|i|json!({"threadId":"t0","id":format!("m{}",batch*1000+i),"kind":"assistant","text":"A long-running conversation with persisted tool activity and replies. ".repeat(8)})).collect::<Vec<_>>()}))?;
     }
+    for batch in 0..10 {
+        store.call(&json!({"op":"write","threads":(0..1000).map(|i|{let n=batch*1000+i;json!({"id":format!("child{n}"),"projectId":"p0","parentId":"t0","title":format!("Worker {n:05}"),"provider":"claude","status":"completed","updatedAt":n})}).collect::<Vec<_>>()}))?;
+    }
     let import_ms = start.elapsed().as_secs_f64() * 1000.;
     let requests = [
+        ("parent_metadata", json!({"op":"thread","id":"t0"})),
+        ("subagent_page", json!({"op":"subagents","parentId":"t0"})),
+        (
+            "subagent_search",
+            json!({"op":"subagents","parentId":"t0","query":"Worker 000"}),
+        ),
         ("latest", json!({"op":"messages","threadId":"t0"})),
         (
             "early_history",
@@ -41,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             json!({"op":"threads","projectId":"p999","query":"Conversation 499"}),
         ),
     ];
-    let mut results = json!({"projects":1000,"threads":50000,"messages":100000,"importMs":import_ms,"fixture":path});
+    let mut results = json!({"projectCount":1000,"conversationCount":50000,"subagentCount":10000,"messageCount":100000,"importMs":import_ms,"fixture":path});
     for (name, request) in requests {
         let mut times = Vec::new();
         let mut rows = 0;
@@ -51,7 +60,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let value = store.call(&request)?;
             let encoded = serde_json::to_vec(&value)?;
             times.push(start.elapsed().as_secs_f64() * 1000.);
-            rows = value["items"].as_array().map_or(0, Vec::len);
+            rows = value["items"]
+                .as_array()
+                .or_else(|| value["subagents"].as_array())
+                .map_or(0, Vec::len);
             bytes = encoded.len();
         }
         times.sort_by(f64::total_cmp);
