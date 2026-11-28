@@ -91,13 +91,15 @@ import HeyCode
         }
         let selector = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         selector.title = "Switch project"; selector.appearance = NSAppearance(named: .darkAqua); selector.isReleasedWhenClosed = false
-        selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { _ in })
+        selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { _ in }.background(.regularMaterial))
+        preparePreviewWindow(selector)
         selector.center(); selector.makeKeyAndOrderFront(nil)
         try await Task.sleep(for: .milliseconds(600)); try await capture(selector, path: directory + "/native-project-selector.png"); selector.close()
         if value("--fixture") != nil, let navigation, let conversation {
             let children = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             children.title = "Subagents"; children.appearance = NSAppearance(named: .darkAqua); children.isReleasedWhenClosed = false
-            children.contentView = NSHostingView(rootView: SubagentList(store: store, parentID: "core-0") { _ in })
+            children.contentView = NSHostingView(rootView: SubagentList(store: store, parentID: "core-0") { _ in }.background(.regularMaterial))
+            preparePreviewWindow(children)
             children.center(); children.makeKeyAndOrderFront(nil)
             try await Task.sleep(for: .milliseconds(600)); try await capture(children, path: directory + "/native-subagent-selector.png"); children.close()
             navigation.selectedThreadID = "child"; await conversation.open("child")
@@ -124,11 +126,16 @@ import HeyCode
             try await Task.sleep(for: .milliseconds(200))
             try await capture(window, path: directory + "/native-sidebar-paging.png")
             try await store.write(["projects": (0..<200).map { ["id": "catalog-\($0)", "title": String(format: "Workspace %03d", $0), "path": "~/Workspace/catalog-\($0)", "environment": "Local"] }])
-            selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "catalog-199") { _ in })
+            selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "catalog-199") { _ in }.background(.regularMaterial))
             selector.makeKeyAndOrderFront(nil)
             try await Task.sleep(for: .milliseconds(600))
             try await capture(selector, path: directory + "/native-project-selector-current.png"); selector.close()
         }
+    }
+    func preparePreviewWindow(_ window: NSWindow) {
+        window.isOpaque = false; window.backgroundColor = .clear
+        let frame = window.contentView?.superview
+        frame?.wantsLayer = true; frame?.layer?.cornerRadius = 12; frame?.layer?.masksToBounds = true
     }
     func capture(_ window: NSWindow, path: String) async throws {
         guard let frame = window.contentView?.superview else { throw CodeError(message: "Native window has no frame") }
