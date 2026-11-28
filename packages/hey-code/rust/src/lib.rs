@@ -99,6 +99,10 @@ impl Store {
         }
         // Serve transcript pages from bounded excerpts without reading large message bodies.
         tx.execute_batch("CREATE INDEX IF NOT EXISTS message_excerpt_page ON messages(thread_id,seq,item_id,kind,status,text_chars,revision,substr(text,1,8192)); DROP INDEX IF EXISTS message_page;")?;
+        // Full-text hits need only the owner, without loading large message bodies.
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS message_thread_lookup ON messages(seq,thread_id)",
+        )?;
         let has_message_search: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='message_search')",
             [],
@@ -206,11 +210,16 @@ impl Store {
         let sql = if query.is_empty() {
             "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment FROM threads t JOIN projects p ON p.id=t.project_id WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
         } else {
-            "WITH matched(id) AS (
-                SELECT id FROM thread_search WHERE thread_search MATCH ('title: ('||?1||')')
-                UNION SELECT t.id FROM project_search CROSS JOIN threads t ON t.project_id=project_search.id WHERE project_search MATCH ?1
-                UNION SELECT m.thread_id FROM message_search CROSS JOIN messages m ON m.seq=message_search.rowid WHERE message_search MATCH ?1
-            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment FROM matched CROSS JOIN threads t ON t.id=matched.id JOIN projects p ON p.id=t.project_id WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
+            "WITH matched(rowid) AS (
+                SELECT rowid FROM thread_search WHERE thread_search MATCH ('title: ('||?1||')')
+                UNION SELECT t.rowid FROM project_search CROSS JOIN threads t ON t.project_id=project_search.id WHERE project_search MATCH ?1
+                UNION SELECT rowid FROM threads WHERE id IN (
+                    SELECT m.thread_id FROM message_search CROSS JOIN messages m INDEXED BY message_thread_lookup ON m.seq=message_search.rowid WHERE message_search MATCH ?1
+                )
+            ), page AS MATERIALIZED (
+                SELECT t.rowid FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
+                WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4
+            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id"
         };
         let mut stmt = self.db.prepare_cached(sql)?;
         let items = stmt.query_map(params![query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"projectTitle":r.get::<_,String>(6)?,"path":r.get::<_,String>(7)?,"environment":r.get::<_,String>(8)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
@@ -412,6 +421,47 @@ mod tests {
         );
     }
     #[test]
+    fn command_search_pages_tied_matches_and_searches_complete_messages() {
+        let mut s = store();
+        s.call(&json!({"op":"write","projects":[{"id":"matched","title":"Needle project"}],
+            "threads":(0..120).map(|i|json!({"id":format!("thread-{i:03}"),"projectId":if i%3==2 {"matched"} else {"p"},"title":if i%3==0 {"Needle title"} else {"Saved chat"},"provider":"codex","updatedAt":7,"parentId":if i%5==0 {Some("t")} else {None}})).collect::<Vec<_>>(),
+            "messages":(0..120).flat_map(|i|(0..2).map(move |j|json!({"threadId":format!("thread-{i:03}"),"id":format!("m{j}"),"kind":"assistant","text":format!("{}needle", "padding ".repeat(if i==1 {2048} else {1}))}))).collect::<Vec<_>>()
+        })).unwrap();
+        let mut request = json!({"op":"searchThreads","query":"needle","limit":17});
+        let mut found = Vec::new();
+        for _ in 0..10 {
+            let page = s.call(&request).unwrap();
+            let items = page["items"].as_array().unwrap();
+            assert!(items.len() <= 17);
+            found.extend(items.iter().map(|t| t["id"].as_str().unwrap().to_owned()));
+            if page["hasMore"] == false {
+                break;
+            }
+            let last = items.last().unwrap();
+            request["afterTime"] = last["updatedAt"].clone();
+            request["afterId"] = last["id"].clone();
+        }
+        assert_eq!(
+            found,
+            (0..120)
+                .map(|i| format!("thread-{i:03}"))
+                .collect::<Vec<_>>()
+        );
+        s.call(&json!({"op":"write","messages":[{"threadId":"thread-001","id":"tail","kind":"tool","text":format!("{}farendtoken", "padding ".repeat(2048))}]})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"farendtoken"}))
+                .unwrap()["items"][0]["id"],
+            "thread-001"
+        );
+        // Terms in different messages must not become a single matching document.
+        s.call(&json!({"op":"write","messages":[{"threadId":"thread-001","id":"other","kind":"assistant","text":"secondtoken"}]})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"farendtoken secondtoken"}))
+                .unwrap()["items"],
+            json!([])
+        );
+    }
+    #[test]
     fn pages_are_bounded_and_upserts_preserve_sequence() {
         let mut s = store();
         for batch in 0..12 {
@@ -509,7 +559,7 @@ mod tests {
             .unwrap();
         original
             .db
-            .execute_batch("DROP INDEX message_excerpt_page; CREATE INDEX message_page ON messages(thread_id,seq);
+            .execute_batch("DROP INDEX message_excerpt_page; DROP INDEX message_thread_lookup; CREATE INDEX message_page ON messages(thread_id,seq);
                 ALTER TABLE messages DROP COLUMN revision;
                 ALTER TABLE threads DROP COLUMN model;
                 ALTER TABLE threads DROP COLUMN effort;

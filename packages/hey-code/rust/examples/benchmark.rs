@@ -39,6 +39,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "command_palette_project",
             json!({"op":"searchThreads","query":"Project 0999"}),
         ),
+        (
+            "command_palette_missing",
+            json!({"op":"searchThreads","query":"missingtoken"}),
+        ),
+        (
+            "command_palette_deep_titles",
+            json!({"op":"searchThreads","query":"Conversation","afterTime":1000,"afterId":"t1000"}),
+        ),
         ("parent_metadata", json!({"op":"thread","id":"t0"})),
         ("subagent_page", json!({"op":"subagents","parentId":"t0"})),
         (
