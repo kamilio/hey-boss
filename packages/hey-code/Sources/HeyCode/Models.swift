@@ -41,7 +41,7 @@ import Observation
         selectedProject = project
         if changedScope {
             navigationContext += 1
-            groups = []; hasMoreProjects = false; revision += 1
+            groups = []; loadedQuery = nil; hasMoreProjects = false; revision += 1
         }
         isLoading = true
         defer { if current == generation { isLoading = false } }
@@ -90,6 +90,7 @@ import Observation
         }
     }
     public func searchThreads() async {
+        guard loadedQuery != search || isLoading || error != nil else { return }
         await refresh(project: selectedProject)
     }
     public func createThread(using create: ((String) async throws -> String)?) async -> String? {

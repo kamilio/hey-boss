@@ -224,6 +224,8 @@ final class HistoryTests: XCTestCase {
         await navigation.refresh(append: true)
         XCTAssertEqual(navigation.groups.count, 160)
         XCTAssertEqual(Set(navigation.groups.map(\.project.id)).count, 160)
+        await navigation.searchThreads()
+        XCTAssertEqual(navigation.groups.count, 160, "A delayed duplicate search must preserve already browsed pages")
         XCTAssertTrue(navigation.groups.dropFirst(6).allSatisfy { !$0.loaded && $0.threads.isEmpty })
         let lazy = navigation.groups[100]
         await navigation.load(lazy)

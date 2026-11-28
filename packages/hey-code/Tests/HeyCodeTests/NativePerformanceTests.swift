@@ -61,6 +61,47 @@ final class NativePerformanceTests: XCTestCase {
         let metrics: [String: Any] = ["configuration": configuration, "measurement": "Navigation query through native outline layout/display completion, excluding GPU presentation", "samplesPerOperation": 20, "storedProjects": 1000, "storedConversations": 50000, "query": "Conversation", "allProjectsP95Ms": p95(allProjects), "allProjectsModelP95Ms": p95(allModel), "allProjectsLayoutP95Ms": p95(allLayout), "selectedProjectP95Ms": p95(selectedProject), "loadedProjectsInAllView": 80, "loadedConversationsInAllView": 300]
         print("NATIVE_CATALOG_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: metrics, options: [.sortedKeys]), as: UTF8.self))
     }
+    @MainActor func testNativeSidebarAfterExtendedBrowsing() async throws {
+        _ = NSApplication.shared
+        let store = try HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<1000).map { ["id": "p\($0)", "title": String(format: "Project %04d", $0)] }])
+        for batch in 0..<50 {
+            try await store.write(["threads": (0..<1000).map { i in
+                let n = batch * 1000 + i
+                return ["id": "t\(n)", "projectId": "p\(n / 50)", "title": "Conversation \(n)", "provider": "codex", "updatedAt": n] as [String: Any]
+            }])
+        }
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh()
+        while navigation.hasMoreProjects { await navigation.refresh(append: true) }
+        for group in navigation.groups where !group.loaded { await navigation.load(group) }
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.orderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(250))
+        window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        let outline = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSOutlineView }.first)
+        XCTAssertEqual(outline.numberOfRows, 51000)
+        let group = try XCTUnwrap(navigation.groups.last)
+        outline.scrollRowToVisible(outline.numberOfRows - 10)
+        var updates: [Double] = []
+        for sample in 0..<10 {
+            try await store.write(["threads": [["id": "t49999", "projectId": "p999", "title": "Updated \(sample)", "provider": "codex", "updatedAt": 49999]]])
+            let start = ContinuousClock.now
+            await navigation.load(group)
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline {
+                window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                if outline.item(atRow: 50950) as? ThreadNode === group.threads.first { break }
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            XCTAssertTrue(outline.item(atRow: 50950) as? ThreadNode === group.threads.first)
+            updates.append(milliseconds(start.duration(to: .now)))
+            XCTAssertEqual(outline.numberOfRows, 51000)
+            XCTAssertLessThan(descendants(outline).filter { $0 is NSTableRowView }.count, 40)
+        }
+        let metrics: [String: Any] = ["storedProjects": 1000, "loadedConversations": 50000, "outlineRows": outline.numberOfRows, "samples": 10, "groupUpdateP95Ms": updates.sorted()[9], "measurement": "One project update through native outline layout/display completion after browsing the full catalog, excluding GPU presentation"]
+        print("NATIVE_BROWSED_CATALOG_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: metrics, options: [.sortedKeys]), as: UTF8.self))
+    }
     @MainActor private func waitForPaint(_ window: NSWindow, containing text: String) async throws -> NSTableView {
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
