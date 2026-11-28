@@ -55,15 +55,20 @@ import Observation
                 let page: Page<Project> = try await store.call(request)
                 next = page.items.map(ProjectGroup.init); more = page.hasMore
             }
+            // Publish the initial groups together, avoiding an outline rebuild after each query.
+            // Additional project pages stay lazy until the user expands them.
+            if !appending {
+                for group in next.prefix(6) {
+                    guard current == generation, query == search, !Task.isCancelled else { return }
+                    let page: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": group.project.id, "query": query, "limit": 80])
+                    group.threads = page.items.map(ThreadNode.init)
+                    group.loaded = true; group.hasMore = page.hasMore; group.query = query
+                }
+            }
             guard current == generation, query == search, !Task.isCancelled else { return }
             if appending { groups += next } else { groups = next }
             loadedQuery = query
             hasMoreProjects = more; revision += 1; error = nil
-            // Populate only a small initial group set. Other groups load when expanded.
-            for group in groups.prefix(6) where !group.loaded {
-                guard current == generation, !Task.isCancelled else { return }
-                await load(group)
-            }
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
     public func load(_ group: ProjectGroup, append: Bool = false) async {

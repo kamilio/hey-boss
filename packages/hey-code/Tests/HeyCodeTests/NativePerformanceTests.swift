@@ -33,12 +33,15 @@ final class NativePerformanceTests: XCTestCase {
             throw CodeError(message: "The native project outline did not display the current catalog page")
         }
         _ = try await paint(rows: 380)
-        var allProjects: [Double] = [], selectedProject: [Double] = []
+        var allProjects: [Double] = [], allModel: [Double] = [], allLayout: [Double] = [], selectedProject: [Double] = []
         for _ in 0..<20 {
             let allStart = ContinuousClock.now
             await navigation.refresh()
+            let modelFinished = ContinuousClock.now
+            allModel.append(milliseconds(allStart.duration(to: modelFinished)))
             let outline = try await paint(rows: 380)
             allProjects.append(milliseconds(allStart.duration(to: .now)))
+            allLayout.append(milliseconds(modelFinished.duration(to: .now)))
             XCTAssertEqual(navigation.groups.count, 80)
             XCTAssertEqual(navigation.groups.reduce(0) { $0 + $1.threads.count }, 300)
             XCTAssertLessThan(descendants(outline).filter { $0 is NSTableRowView }.count, 40)
@@ -55,7 +58,7 @@ final class NativePerformanceTests: XCTestCase {
         #else
         let configuration = "release"
         #endif
-        let metrics: [String: Any] = ["configuration": configuration, "measurement": "Navigation query through native outline layout/display completion, excluding GPU presentation", "samplesPerOperation": 20, "storedProjects": 1000, "storedConversations": 50000, "query": "Conversation", "allProjectsP95Ms": p95(allProjects), "selectedProjectP95Ms": p95(selectedProject), "loadedProjectsInAllView": 80, "loadedConversationsInAllView": 300]
+        let metrics: [String: Any] = ["configuration": configuration, "measurement": "Navigation query through native outline layout/display completion, excluding GPU presentation", "samplesPerOperation": 20, "storedProjects": 1000, "storedConversations": 50000, "query": "Conversation", "allProjectsP95Ms": p95(allProjects), "allProjectsModelP95Ms": p95(allModel), "allProjectsLayoutP95Ms": p95(allLayout), "selectedProjectP95Ms": p95(selectedProject), "loadedProjectsInAllView": 80, "loadedConversationsInAllView": 300]
         print("NATIVE_CATALOG_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: metrics, options: [.sortedKeys]), as: UTF8.self))
     }
     @MainActor private func waitForPaint(_ window: NSWindow, containing text: String) async throws -> NSTableView {

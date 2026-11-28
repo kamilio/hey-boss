@@ -224,6 +224,10 @@ final class HistoryTests: XCTestCase {
         await navigation.refresh(append: true)
         XCTAssertEqual(navigation.groups.count, 160)
         XCTAssertEqual(Set(navigation.groups.map(\.project.id)).count, 160)
+        XCTAssertTrue(navigation.groups.dropFirst(6).allSatisfy { !$0.loaded && $0.threads.isEmpty })
+        let lazy = navigation.groups[100]
+        await navigation.load(lazy)
+        XCTAssertEqual(lazy.threads.map(\.thread.id), ["t100"])
         navigation.search = "recovery"; await navigation.refresh(append: true)
         XCTAssertEqual(navigation.groups.map(\.project.id), ["p179"], "A pending search must not append using the previous search's cursor")
         navigation.search = "Other"; await navigation.searchThreads()
@@ -234,6 +238,13 @@ final class HistoryTests: XCTestCase {
         XCTAssertTrue(navigation.groups[0].threads.isEmpty)
         navigation.search = ""; await navigation.searchThreads()
         XCTAssertEqual(navigation.groups[0].threads.count, 1)
+        try await store.write(["threads": (0..<100).map { ["id": "extra\($0)", "projectId": selected.id, "title": "Other paged work", "provider": "claude"] }])
+        navigation.search = "Other"; await navigation.searchThreads()
+        let paged = navigation.groups[0]
+        XCTAssertEqual(paged.threads.count, 80); XCTAssertTrue(paged.hasMore)
+        await navigation.load(paged, append: true)
+        XCTAssertEqual(paged.threads.count, 101); XCTAssertFalse(paged.hasMore)
+        XCTAssertEqual(Set(paged.threads.map(\.thread.id)).count, 101)
     }
     @MainActor func testNewChatUsesActiveConversationProjectIncludingSubagents() async throws {
         let store = try HistoryStore(path: ":memory:")
