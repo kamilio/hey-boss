@@ -339,7 +339,6 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
             if drafts[id] == nil { drafts[id] = (saved?.text ?? "", 0) }
             if let previousID { discardSavedDraft(previousID) }
             hasOlder = page.hasOlder; hasNewer = page.hasNewer; followsLatest = true; scrollToLatest = true; revision += 1
-            delivery = thread.provider == "codex" ? "steer" : "queue"
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
     /// Keep a maximum of 160 transcript rows in Swift, regardless of history size.

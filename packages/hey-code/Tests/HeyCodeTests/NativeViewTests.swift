@@ -102,18 +102,6 @@ final class NativeViewTests: XCTestCase {
         try await tab(.option)
         XCTAssertEqual(conversation.draft, "Keep \t draft.")
         XCTAssertTrue(window.firstResponder === editor)
-        let delivery = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityIdentifier() == "delivery-picker-trigger" })
-        XCTAssertEqual(delivery.numberOfItems, 3)
-        XCTAssertTrue(window.makeFirstResponder(delivery))
-        for (index, value, title) in [(2, "queue", "Queue"), (1, "steer", "Send now")] {
-            delivery.selectItem(at: index)
-            XCTAssertTrue(delivery.sendAction(try XCTUnwrap(delivery.action), to: delivery.target))
-            try await Task.sleep(for: .milliseconds(75))
-            XCTAssertEqual(conversation.delivery, value)
-            XCTAssertEqual(delivery.item(at: 0)?.title, title)
-            XCTAssertEqual(delivery.item(at: index)?.state, .on)
-            XCTAssertEqual(conversation.draft, "Keep \t draft.")
-        }
     }
     @MainActor func testComposerModelAndEffortSharePopupAndPreserveDraftThroughChanges() async throws {
         _ = NSApplication.shared

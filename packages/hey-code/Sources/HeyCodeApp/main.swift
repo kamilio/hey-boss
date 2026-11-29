@@ -184,6 +184,12 @@ import HeyCode
             conversation.draft = "Continue the native input work. Keep the keyboard behavior consistent with T3."
             try await Task.sleep(for: .milliseconds(250))
             try await capture(window, path: directory + "/native-composer-draft.png")
+            for (modifiers, name) in [(NSEvent.ModifierFlags.command, "native-composer-command"), ([], "native-composer-released")] {
+                guard let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 55) else { throw CodeError(message: "Could not change composer modifier") }
+                NSApp.sendEvent(event)
+                try await Task.sleep(for: .milliseconds(200))
+                try await capture(window, path: directory + "/\(name).png")
+            }
             conversation.delivery = "queue"
             try await Task.sleep(for: .milliseconds(200))
             try await capture(window, path: directory + "/native-composer-queue.png")

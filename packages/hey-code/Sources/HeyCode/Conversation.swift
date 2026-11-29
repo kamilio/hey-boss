@@ -9,6 +9,7 @@ public struct ConversationView: View {
     @State private var editingGoal = false
     @State private var objective = ""
     @State private var choosingSubagent = false
+    @State private var alternateSend = false
     public init(model: ConversationModel, openSubagent: @escaping (String) -> Void) { self.model = model; self.openSubagent = openSubagent }
     public var body: some View {
         VStack(spacing: 0) {
@@ -83,22 +84,20 @@ public struct ConversationView: View {
         let stopping = model.pending.contains("stop:\(model.thread?.id ?? "")")
         let sending = model.pending.contains("send:\(model.thread?.id ?? "")")
         let showStop = model.active && !hasDraft && model.actions.stop != nil
-        let queue = model.active && (model.thread?.provider == "claude" || model.delivery == "queue")
+        let queue = model.active && (model.thread?.provider == "claude" || (alternateSend ? model.delivery != "queue" : model.delivery == "queue"))
         let actionLabel = showStop ? (stopping ? "Stopping" : "Stop generation") : (queue ? "Queue message" : model.active ? "Steer message" : "Send message")
         let actionDisabled = model.loading || (showStop ? stopping : model.actions.send == nil || !hasDraft || sending || model.configuringModel)
-        let performAction: () -> Void = { Task { if showStop { await model.stop() } else { await model.send() } } }
+        let performAction: (Bool) -> Void = { alternate in
+            model.composerFocusRequest += 1
+            Task { if showStop { await model.stop() } else { await model.send(alternate: alternate) } }
+        }
         return VStack(spacing: 0) {
             ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.actions.send != nil && model.thread != nil && !model.loading, focusRequest: model.composerFocusRequest) { alternate in Task { await model.send(alternate: alternate) } }
                 .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 8)
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
                 ModelControl(model: model)
-                if model.active && hasDraft {
-                    if model.thread?.provider == "codex" {
-                        DeliveryControl(delivery: $model.delivery).fixedSize()
-                    } else { Text("Queue").font(.system(size: 12)).foregroundStyle(.secondary) }
-                }
-                Button { performAction() } label: {
+                Button { performAction(NSApp.currentEvent?.modifierFlags.intersection([.command, .control]).isEmpty == false) } label: {
                     Group {
                         if (showStop && stopping) || (!showStop && sending) { ProgressView().controlSize(.small).tint(showStop ? .white : .secondary) }
                         else if showStop { RoundedRectangle(cornerRadius: 1.5).fill(.white).frame(width: 8, height: 8) }
@@ -106,10 +105,10 @@ public struct ConversationView: View {
                     }
                 }.buttonStyle(ComposerActionStyle(stopping: showStop))
                     .focusable(interactions: .edit)
-                    .onKeyPress(keys: [.space, .return]) { _ in guard !actionDisabled else { return .ignored }; performAction(); return .handled }
+                    .onKeyPress(keys: [.space, .return]) { event in guard !actionDisabled else { return .ignored }; performAction(!event.modifiers.intersection([.command, .control]).isEmpty); return .handled }
                     .accessibilityIdentifier("composer-primary-action")
                     .accessibilityLabel(actionLabel)
-                    .help(showStop ? actionLabel : "\(actionLabel) (Return) · New line (Shift+Return)")
+                    .help(showStop ? actionLabel : model.active && model.thread?.provider == "codex" ? "\(model.delivery == "queue" ? "Queue" : "Steer") (Return) · \(model.delivery == "queue" ? "Steer" : "Queue") (⌘Return or ⌘click)" : "\(actionLabel) (Return) · New line (Shift+Return)")
                     .disabled(actionDisabled)
             }.frame(height: 32).padding(.horizontal, 8).padding(.bottom, 8)
         }.background {
@@ -118,40 +117,40 @@ public struct ConversationView: View {
                 .shadow(color: colorScheme == .light ? .black.opacity(0.05) : .clear, radius: 1, x: 0, y: 1)
         }
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(colorScheme == .dark ? .white.opacity(0.05) : .black.opacity(0.08)))
+            .background(ComposerModifiers(alternate: $alternateSend))
             .accessibilityElement(children: .contain).accessibilityIdentifier("message-composer-surface")
     }
 }
 
-private struct DeliveryControl: NSViewRepresentable {
-    @Binding var delivery: String
-    func makeNSView(context: Context) -> Button {
-        let button = Button(frame: .zero, pullsDown: true)
-        button.isBordered = false; button.font = .systemFont(ofSize: 12)
-        button.addItems(withTitles: ["", "Send now", "Queue next turn"])
-        button.setAccessibilityLabel("Follow-up behavior")
-        button.setAccessibilityIdentifier("delivery-picker-trigger")
-        button.toolTip = "Return uses this action; ⌘Return uses the other action"
-        button.target = button; button.action = #selector(Button.choose)
-        return button
-    }
-    func updateNSView(_ button: Button, context: Context) {
-        button.chooseDelivery = { delivery = $0 }
-        let title = delivery == "queue" ? "Queue" : "Send now"
-        if button.item(at: 0)?.title != title {
-            button.item(at: 0)?.title = title; button.invalidateIntrinsicContentSize()
+private struct ComposerModifiers: NSViewRepresentable {
+    @Binding var alternate: Bool
+    func makeNSView(context: Context) -> ModifierView { ModifierView() }
+    func updateNSView(_ view: ModifierView, context: Context) { view.changed = { alternate = $0 } }
+    static func dismantleNSView(_ view: ModifierView, coordinator: ()) { view.stop(); view.changed = nil }
+    final class ModifierView: NSView {
+        var changed: ((Bool) -> Void)?
+        private var monitor: Any?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow(); stop()
+            if let window {
+                monitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
+                    guard let self, let window = self.window,
+                          event.window === window || (event.window == nil && window.isKeyWindow) else { return event }
+                    self.changed?(!event.modifierFlags.intersection([.command, .control]).isEmpty)
+                    return event
+                }
+                NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: NSWindow.didBecomeKeyNotification, object: window)
+                NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: NSWindow.didResignKeyNotification, object: window)
+            }
+            DispatchQueue.main.async { [weak self] in self?.refresh() }
         }
-        button.item(at: 1)?.state = delivery == "steer" ? .on : .off
-        button.item(at: 2)?.state = delivery == "queue" ? .on : .off
-    }
-    final class Button: NSPopUpButton {
-        var chooseDelivery: ((String) -> Void)?
-        override var acceptsFirstResponder: Bool { true }
-        override var canBecomeKeyView: Bool { isEnabled && !isHiddenOrHasHiddenAncestor }
-        override func keyDown(with event: NSEvent) {
-            if [36, 49, 76].contains(event.keyCode), event.modifierFlags.intersection([.command, .control, .option]).isEmpty { performClick(nil) }
-            else { super.keyDown(with: event) }
+        @objc private func refresh() { changed?(window?.isKeyWindow == true && !NSEvent.modifierFlags.intersection([.command, .control]).isEmpty) }
+        func stop() {
+            if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+            NotificationCenter.default.removeObserver(self)
         }
-        @objc func choose() { if indexOfSelectedItem > 0 { chooseDelivery?(indexOfSelectedItem == 2 ? "queue" : "steer") } }
+        deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
     }
 }
 
