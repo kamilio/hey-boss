@@ -115,6 +115,110 @@ final class NativeViewTests: XCTestCase {
             XCTAssertEqual(conversation.draft, "Keep \t draft.")
         }
     }
+    @MainActor func testComposerModelAndEffortSharePopupAndPreserveDraftThroughChanges() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex", "model": "first", "effort": "low"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        conversation.models = [ChatModel(id: "first", provider: "codex", title: "First model", efforts: ["low", "high"]), ChatModel(id: "second", provider: "codex", title: "Second model", efforts: ["low", "high"]), ChatModel(id: "plain", provider: "codex", title: "Plain model", efforts: []), ChatModel(id: "claude", provider: "claude", title: "Claude model", efforts: [])]
+        conversation.actions.send = { _, _, _ in }
+        var configured: [(String, String?)] = [], reject = false
+        conversation.actions.configureModel = { id, model, effort in
+            configured.append((model, effort))
+            try await Task.sleep(for: .milliseconds(100))
+            if reject { throw CodeError(message: "Settings unavailable") }
+            try await store.write(["threads": [["id": id, "projectId": "p", "title": "Chat", "provider": "codex", "model": model, "effort": effort as Any? ?? NSNull()]]])
+        }
+        await navigation.refresh(); await conversation.open("t"); conversation.draft = "Keep this draft."
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle(_ milliseconds: Int = 160) async throws { try await Task.sleep(for: .milliseconds(milliseconds)); window.contentView?.layoutSubtreeIfNeeded() }
+        func key(_ target: NSWindow, _ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: target.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters.lowercased(), isARepeat: false, keyCode: code))
+            if modifiers.contains(.command) { XCTAssertTrue(target.performKeyEquivalent(with: event), "Shortcut \(characters) should be handled") }
+            else { target.sendEvent(event) }
+        }
+        func popup() throws -> NSWindow {
+            try XCTUnwrap(NSApp.windows.first { candidate in
+                candidate !== window && candidate.isVisible && candidate.contentView.map { descendants($0).compactMap { $0 as? NSTextField }.contains { $0.placeholderString == "Search models…" } } == true
+            })
+        }
+        try await settle(250)
+        let editor = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.makeFirstResponder(editor)); editor.setSelectedRange(NSRange(location: 5, length: 4))
+        try key(window, "M", code: 46, modifiers: [.command, .shift]); try await settle()
+        let picker = try popup(), search = try XCTUnwrap(try popup().firstResponder as? NSTextView)
+        try key(picker, "\u{f701}", code: 125); try await settle(30)
+        for modifiers: NSEvent.ModifierFlags in [.shift, .option, .command, .control] {
+            let arrow = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: picker.windowNumber, context: nil, characters: "\u{f703}", charactersIgnoringModifiers: "\u{f703}", isARepeat: false, keyCode: 124))
+            picker.sendEvent(arrow); try await settle(30)
+            XCTAssertTrue(configured.isEmpty, "Modified Right-arrow must remain text navigation")
+            XCTAssertTrue(picker.firstResponder === search)
+        }
+        try key(picker, "\r", code: 36); try await settle(25)
+        XCTAssertTrue(conversation.configuringModel); XCTAssertEqual(conversation.thread?.model, "first")
+        try key(picker, "\r", code: 36); try await settle()
+        XCTAssertEqual(configured.count, 1, "Pending model changes must not repeat")
+        XCTAssertEqual(conversation.thread?.model, "second")
+        XCTAssertTrue(try popup() === picker, "Choosing a model must keep the same options popup open")
+        XCTAssertFalse(picker.firstResponder === search, "Choosing a model should focus its effort choices")
+        XCTAssertTrue(picker.makeFirstResponder(search)); try await settle(30)
+        try key(picker, "E", code: 14, modifiers: [.command, .shift]); try await settle(30)
+        XCTAssertFalse(picker.firstResponder === search, "Effort focus must recover after a pointer or native focus change back to search")
+        try key(picker, "\u{f701}", code: 125); try key(picker, "\r", code: 36); try await settle()
+        XCTAssertEqual(conversation.thread?.effort, "high")
+        XCTAssertTrue(try popup() === picker, "Changing effort must leave the popup open")
+        let searchField = try XCTUnwrap(descendants(try XCTUnwrap(picker.contentView)).compactMap { $0 as? NSTextField }.first { $0.placeholderString == "Search models…" })
+        let point = searchField.convert(NSPoint(x: searchField.bounds.midX, y: searchField.bounds.midY), to: nil)
+        func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: picker.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+        }
+        NSApp.postEvent(try mouse(.leftMouseUp), atStart: true)
+        picker.sendEvent(try mouse(.leftMouseDown))
+        if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { picker.sendEvent(up) }
+        try await settle(30)
+        XCTAssertTrue(picker.firstResponder === search, "Clicking model search must leave the effort pane and restore text input")
+        try key(picker, "x", code: 7); try await settle(30)
+        XCTAssertTrue(search.string.contains("x"), "Typing after clicking search must edit the query")
+        try key(picker, "E", code: 14, modifiers: [.command, .shift]); try await settle(30)
+        try key(picker, "\u{f702}", code: 123); try await settle(30)
+        XCTAssertTrue(picker.firstResponder === search)
+        try key(picker, "E", code: 14, modifiers: [.command, .shift]); try await settle(30)
+        XCTAssertTrue(try popup() === picker)
+        XCTAssertFalse(picker.firstResponder === search, "The effort shortcut should focus the existing popup without closing it")
+        try key(picker, "\u{f702}", code: 123); try await settle(30)
+        search.selectAll(nil); search.insertText("First", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle(30)
+        reject = true; try key(picker, "\r", code: 36); try await settle()
+        XCTAssertEqual(conversation.thread?.model, "second"); XCTAssertEqual(conversation.thread?.effort, "high")
+        XCTAssertEqual(conversation.error, "Settings unavailable")
+        XCTAssertTrue(picker.firstResponder === search, "A failed model change must not move focus to unrelated effort choices")
+        reject = false
+        try key(picker, "\r", code: 36); try await settle(25)
+        XCTAssertTrue(conversation.configuringModel)
+        search.selectAll(nil); search.insertText("Plain", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        XCTAssertEqual(conversation.thread?.model, "first")
+        XCTAssertTrue(picker.firstResponder === search, "A completed model change must not steal focus after a newer search edit")
+        XCTAssertEqual(search.string, "Plain")
+        try key(picker, "\r", code: 36); try await settle()
+        XCTAssertEqual(conversation.thread?.model, "plain"); XCTAssertNil(conversation.thread?.effort)
+        XCTAssertTrue(try popup() === picker)
+        XCTAssertTrue(picker.firstResponder === search, "Models without effort levels keep model search ready")
+        try key(picker, "\u{1b}", code: 53); try await settle()
+        XCTAssertFalse(picker.isVisible)
+        XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 4)); XCTAssertEqual(conversation.draft, "Keep this draft.")
+        await conversation.configureModel(id: "second", effort: "low"); try await settle(30)
+        try key(window, "E", code: 0, modifiers: [.command, .shift]); try await settle()
+        let effortPopup = try popup()
+        XCTAssertFalse(effortPopup.firstResponder is NSTextView, "The effort shortcut opens the shared popup at its effort pane")
+        try key(effortPopup, "\u{f701}", code: 125); try key(effortPopup, "\r", code: 36); try await settle()
+        XCTAssertEqual(conversation.thread?.effort, "high")
+        try key(effortPopup, "M", code: 0, modifiers: [.command, .shift]); try await settle()
+        XCTAssertFalse(effortPopup.isVisible, "The model shortcut toggles an already open options popup closed")
+        XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertEqual(conversation.draft, "Keep this draft.")
+    }
     @MainActor func testPickerFinalPageWithPinnedDuplicateAndCommandProjects() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
@@ -277,21 +381,21 @@ final class NativeViewTests: XCTestCase {
         XCTAssertEqual(conversation.thread?.model, "second")
         XCTAssertNil(conversation.thread?.effort, "An unsupported effort must fall back to the new model's default")
         XCTAssertEqual(conversation.draft, "An unfinished reply")
-        XCTAssertFalse(picker.isVisible)
-        XCTAssertTrue(window.firstResponder === editor, "Model selection must return focus to the input")
-        let effortShortcut = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "E", charactersIgnoringModifiers: "e", isARepeat: false, keyCode: 14))
-        XCTAssertTrue(window.performKeyEquivalent(with: effortShortcut))
+        XCTAssertTrue(picker.isVisible, "A model choice keeps its effort options available")
         try await Task.sleep(for: .milliseconds(150))
-        let effortPicker = try XCTUnwrap(NSApp.windows.first { $0 !== window && $0.isVisible && $0.frame.width < 250 })
+        XCTAssertFalse(picker.firstResponder === search, "Successful model selection moves focus to effort")
         for (characters, code) in [("\u{f701}", UInt16(125)), ("\r", UInt16(36))] {
-            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: effortPicker.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
-            effortPicker.sendEvent(event)
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: picker.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            picker.sendEvent(event)
         }
         for _ in 0..<40 { if conversation.thread?.effort == "low" { break }; try await Task.sleep(for: .milliseconds(25)) }
         XCTAssertEqual(conversation.thread?.effort, "low")
         XCTAssertEqual(conversation.draft, "An unfinished reply")
-        XCTAssertFalse(effortPicker.isVisible)
-        XCTAssertTrue(window.firstResponder === editor, "Effort selection must return focus to the input")
+        XCTAssertTrue(picker.isVisible)
+        let escape = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: picker.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53))
+        picker.sendEvent(escape); try await Task.sleep(for: .milliseconds(150))
+        XCTAssertFalse(picker.isVisible)
+        XCTAssertTrue(window.firstResponder === editor, "Closing model options must return focus to the input")
     }
     @MainActor func testModelPickerSearchAndKeyboardSelection() async throws {
         _ = NSApplication.shared

@@ -1,6 +1,10 @@
 import AppKit
 
 enum CodeColor {
+    static let popover = NSColor(name: nil) { appearance in
+        let value: CGFloat = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 17/255 : 1
+        return NSColor(srgbRed: value, green: value, blue: value, alpha: 1)
+    }
     static let sidebar = NSColor(name: nil) { appearance in
         let value: CGFloat = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 0 : 250/255
         return NSColor(srgbRed: value, green: value, blue: value, alpha: 1)

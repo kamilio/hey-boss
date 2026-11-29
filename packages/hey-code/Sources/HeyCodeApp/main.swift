@@ -100,6 +100,7 @@ import HeyCode
     }
     func screenshots(_ directory: String, store: HistoryStore) async throws {
         guard let window else { return }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         // Capture the actual native window, including its material and rounded system edge.
         for (name, appearance) in [("native-workspace-light", NSAppearance.Name.aqua), ("native-workspace-dark", .darkAqua)] {
@@ -124,6 +125,19 @@ import HeyCode
             try await Task.sleep(for: .milliseconds(100))
             try await capture(picker, path: directory + "/native-model-search.png"); picker.close()
             window.makeKeyAndOrderFront(nil)
+            guard let shortcut = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "M", charactersIgnoringModifiers: "m", isARepeat: false, keyCode: 46), window.performKeyEquivalent(with: shortcut) else { throw CodeError(message: "Model picker shortcut is unavailable") }
+            try await Task.sleep(for: .milliseconds(250))
+            guard let composerPicker = NSApp.windows.first(where: { candidate in
+                candidate !== window && candidate.isVisible && candidate.contentView.map { descendants($0).compactMap { $0 as? NSTextField }.contains { $0.placeholderString == "Search models…" } } == true
+            }) else { throw CodeError(message: "Composer model picker is unavailable") }
+            try await capture(composerPicker, path: directory + "/native-composer-model-picker.png")
+            guard let modelSearch = composerPicker.firstResponder as? NSTextView else { throw CodeError(message: "Composer model search did not receive focus") }
+            modelSearch.insertText("sol", replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await Task.sleep(for: .milliseconds(100))
+            try await capture(composerPicker, path: directory + "/native-composer-model-search.png")
+            guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: composerPicker.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { throw CodeError(message: "Could not close model picker") }
+            composerPicker.sendEvent(escape)
+            try await Task.sleep(for: .milliseconds(150))
         }
         if value("--fixture") != nil, let conversation {
             conversation.draft = "Ask anything…"
@@ -162,6 +176,14 @@ import HeyCode
             window.setContentSize(NSSize(width: 800, height: 550))
             try await Task.sleep(for: .milliseconds(250))
             try await capture(window, path: directory + "/native-workspace-narrow.png")
+            let models = conversation.models
+            conversation.models = models.map { model in
+                ChatModel(id: model.id, provider: model.provider, title: model.id == conversation.thread?.model ? "Workspace inference / GPT-6 Astra / Long model alias" : model.title, efforts: model.efforts)
+            }
+            conversation.draft = "Continue with the next native interface pass."
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-composer-long-model.png")
+            conversation.models = models; conversation.draft = ""
             window.setContentSize(NSSize(width: 1260, height: 880))
             if let navigation {
                 navigation.selectedThreadID = "core-1"; await conversation.open("core-1")
@@ -188,7 +210,6 @@ import HeyCode
         palette.sendEvent(escape)
         try await Task.sleep(for: .milliseconds(400))
         if value("--fixture") != nil, let content = window.contentView {
-            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
             func toolDisclosure() -> NSButton? { descendants(content).compactMap { $0 as? NSButton }.first { $0.accessibilityIdentifier() == "disclosure-t" } }
             guard let disclosure = toolDisclosure() else { throw CodeError(message: "Fixture tool disclosure is unavailable") }
             disclosure.performClick(nil)
@@ -238,7 +259,6 @@ import HeyCode
             await navigation.refresh(project: project)
             try await Task.sleep(for: .milliseconds(200))
             if let content = window.contentView {
-                func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
                 let outline = descendants(content).compactMap { $0 as? NSOutlineView }.first
                 if let outline { outline.scrollRowToVisible(outline.numberOfRows - 1) }
             }
