@@ -3,6 +3,47 @@ import XCTest
 @testable import HeyCode
 
 final class ComposerHistoryTests: XCTestCase {
+    @MainActor func testRecallSkipsMixedTruncatedDuplicatesAndBlankPromptsInBothDirections() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        let blank = String(repeating: " ", count: 9000), repeated = "Repeated prompt"
+        let cases = [[repeated, blank + repeated], [blank + repeated, repeated], [repeated, blank, repeated]]
+        var messages: [[String: Any]] = []
+        for (index, prompts) in cases.enumerated() {
+            for (position, text) in (["Older anchor"] + prompts + ["Newer anchor"]).enumerated() {
+                messages.append(["threadId": "t\(index)", "id": "m\(position)", "kind": "user", "text": text])
+            }
+        }
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": cases.indices.map {
+            ["id": "t\($0)", "projectId": "p", "title": "Case \($0)", "provider": "codex"]
+        }, "messages": messages])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        conversation.actions.send = { _, _, _ in }
+        await navigation.refresh(); await conversation.open("t0")
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(120))
+            window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        }
+        try await settle()
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let editor = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        for index in cases.indices {
+            if index > 0 { await conversation.open("t\(index)"); try await settle() }
+            XCTAssertTrue(conversation.items.contains { $0.truncated }, "Case \(index) must exercise full-text loading")
+            XCTAssertTrue(window.makeFirstResponder(editor))
+            for (up, expectedPrompts) in [(true, ["Newer anchor", repeated, "Older anchor"]), (false, [repeated, "Newer anchor", ""])] {
+                for expected in expectedPrompts {
+                    let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: up ? "\u{f700}" : "\u{f701}", charactersIgnoringModifiers: up ? "\u{f700}" : "\u{f701}", isARepeat: false, keyCode: up ? 126 : 125))
+                    window.sendEvent(event); try await settle()
+                    XCTAssertEqual(conversation.draft, expected, "Case \(index), \(up ? "Up" : "Down") skips duplicates after full-text cleanup")
+                    XCTAssertEqual(editor.selectedRange(), NSRange(location: expected.utf16.count, length: 0))
+                }
+            }
+        }
+    }
+
     @MainActor func testRecallKeepsVisualArrowNavigationAndIsolatesDrafts() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

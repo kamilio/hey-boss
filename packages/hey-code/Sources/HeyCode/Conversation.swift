@@ -452,7 +452,14 @@ private struct ComposerField: NSViewRepresentable {
             guard index >= 0 else { return false }
             guard index < prompts.count else { replacePrompt("", id: nil); return true }
             let item = prompts[index].item
-            if !item.truncated { replacePrompt(prompts[index].text, id: item.id); return true }
+            if !item.truncated {
+                // Full-text cleanup can expose a duplicate across an excerpt or blank prompt.
+                if prompts[index].text == recalled?.text {
+                    recalled = (item.id, string)
+                    return recall(backward: backward)
+                }
+                replacePrompt(prompts[index].text, id: item.id); return true
+            }
             guard let readPrompt else { return false }
             let previousText = string, previousSelection = selectedRange()
             recallTask = Task { [weak self] in
