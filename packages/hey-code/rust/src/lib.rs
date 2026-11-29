@@ -232,12 +232,12 @@ impl Store {
         let query = search(&v["query"]);
         let max = limit(v);
         let sql = if query.is_empty() {
-            "SELECT id,title,provider,status,updated_at,project_id FROM threads WHERE project_id=?1 AND parent_id IS NULL AND (updated_at<?3 OR (updated_at=?3 AND id>?4)) ORDER BY updated_at DESC,id LIMIT ?5"
+            "SELECT id,title,provider,status,updated_at,project_id,CASE WHEN json_type(goal,'$.status')='text' THEN json_extract(goal,'$.status') END FROM threads WHERE project_id=?1 AND parent_id IS NULL AND (updated_at<?3 OR (updated_at=?3 AND id>?4)) ORDER BY updated_at DESC,id LIMIT ?5"
         } else {
-            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id FROM thread_search CROSS JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('project_key: \"'||hex(?1)||'\" AND title: ('||?2||')') AND t.project_id=?1 AND t.parent_id IS NULL AND (t.updated_at<?3 OR (t.updated_at=?3 AND t.id>?4)) ORDER BY t.updated_at DESC,t.id LIMIT ?5"
+            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,CASE WHEN json_type(t.goal,'$.status')='text' THEN json_extract(t.goal,'$.status') END FROM thread_search CROSS JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('project_key: \"'||hex(?1)||'\" AND title: ('||?2||')') AND t.project_id=?1 AND t.parent_id IS NULL AND (t.updated_at<?3 OR (t.updated_at=?3 AND t.id>?4)) ORDER BY t.updated_at DESC,t.id LIMIT ?5"
         };
         let mut stmt = self.db.prepare_cached(sql)?;
-        let items=stmt.query_map(params![string(v,"projectId")?,query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let items=stmt.query_map(params![string(v,"projectId")?,query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"goalStatus":r.get::<_,Option<String>>(6)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let more = items.len() > max;
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
     }
@@ -1136,6 +1136,37 @@ mod metadata_tests {
                 .unwrap()["project"]["iconPath"],
             "brand.png"
         );
+    }
+    #[test]
+    fn thread_pages_project_goal_phase_without_objectives_or_invalid_types() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        store
+            .call(&json!({"op":"write","projects":[{"id":"p","title":"Project"}]}))
+            .unwrap();
+        for phase in [
+            json!("active"),
+            json!("paused"),
+            Value::Null,
+            json!(1),
+            json!({"phase":"active"}),
+        ] {
+            store.call(&json!({"op":"write","threads":[{"id":"t","projectId":"p","title":"Chat","provider":"codex","status":"running","updatedAt":42,"goal":{"objective":"g".repeat(8192),"status":phase}}]})).unwrap();
+            for query in ["", "Chat"] {
+                let page = store
+                    .call(&json!({"op":"threads","projectId":"p","query":query}))
+                    .unwrap();
+                assert_eq!(page["items"][0]["goalStatus"], json!(phase.as_str()));
+                assert_eq!(page["items"][0]["updatedAt"], 42);
+                assert!(page["items"][0].get("goal").is_none());
+                assert!(page.to_string().len() < 512);
+            }
+        }
+        store.call(&json!({"op":"write","threads":[{"id":"t","projectId":"p","title":"Chat","provider":"codex","goal":null}]})).unwrap();
+        let page = store
+            .call(&json!({"op":"threads","projectId":"p"}))
+            .unwrap();
+        assert!(page["items"][0]["goalStatus"].is_null());
+        assert_eq!(page["items"][0]["status"], "running");
     }
     #[test]
     fn omitted_metadata_is_preserved_and_explicit_defaults_still_replace_it() {

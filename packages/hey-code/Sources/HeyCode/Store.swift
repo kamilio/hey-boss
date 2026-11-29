@@ -21,6 +21,7 @@ public struct ThreadSummary: Codable, Identifiable, Sendable {
     public var status: String
     public var updatedAt: Int64?
     public var goal: Goal?
+    public var goalStatus: String?
     public var parentId: String?
     public var sequence: Int64?
     public var model: String?

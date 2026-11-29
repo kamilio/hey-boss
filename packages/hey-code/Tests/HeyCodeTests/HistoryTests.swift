@@ -392,6 +392,10 @@ final class HistoryTests: XCTestCase {
         XCTAssertTrue(model.active); XCTAssertEqual(model.thread?.status, "running")
         XCTAssertEqual(model.thread?.updatedAt, 2); XCTAssertEqual(model.thread?.goal?.status, "paused")
         XCTAssertEqual(navigation.groups[0].threads.map(\.thread.id), ["a", "b"])
+        XCTAssertEqual(navigation.groups[0].threads[0].thread.goalStatus, "paused")
+        XCTAssertNil(navigation.groups[0].threads[0].thread.goal, "Sidebar pages carry the phase, not the full objective")
+        let matches: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": "p", "query": "First"])
+        XCTAssertEqual(matches.items.first?.goalStatus, "paused")
         XCTAssertEqual(navigation.groups[0].project.path, "/work/native")
         XCTAssertEqual(navigation.groups[0].project.environment, "Mac")
         var delivery: String?

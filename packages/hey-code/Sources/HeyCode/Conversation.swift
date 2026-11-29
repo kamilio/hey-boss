@@ -24,7 +24,6 @@ public struct ConversationView: View {
                 if let thread = model.thread { Text(thread.provider == "codex" ? "Codex" : "Claude").font(.system(size: 12)).foregroundStyle(.secondary) }
                 Spacer()
                 if model.loading { ProgressView().controlSize(.small) }
-                if let thread = model.thread { Circle().fill(model.active ? .green : .secondary.opacity(0.5)).frame(width: 6, height: 6); Text(thread.status).font(.system(size: 12)).foregroundStyle(.secondary) }
             }.padding(.horizontal, 24).padding(.top, 17).padding(.bottom, 18)
             Divider().opacity(0.5)
             if model.thread == nil && !model.loading {

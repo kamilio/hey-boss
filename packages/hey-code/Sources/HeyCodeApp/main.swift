@@ -106,6 +106,11 @@ import HeyCode
         for (name, appearance) in [("native-workspace-light", NSAppearance.Name.aqua), ("native-workspace-dark", .darkAqua)] {
             window.appearance = NSAppearance(named: appearance)
             try await Task.sleep(for: .milliseconds(700))
+            guard let content = window.contentView,
+                  let outline = descendants(content).compactMap({ $0 as? NSOutlineView }).first,
+                  let node = navigation?.groups.first(where: { $0.project.id == "core" })?.threads.first(where: { $0.thread.id == "core-0" }),
+                  let cell = outline.view(atColumn: 0, row: outline.row(forItem: node), makeIfNecessary: false),
+                  descendants(cell).compactMap({ $0 as? NSTextField }).contains(where: { $0.accessibilityIdentifier() == "sidebar-thread-status" && $0.stringValue == "Goal" && !$0.isHiddenOrHasHiddenAncestor }) else { throw CodeError(message: "The running goal has no native sidebar badge") }
             try await capture(window, path: directory + "/\(name).png")
         }
         if let content = window.contentView, let conversation,
@@ -861,6 +866,71 @@ import HeyCode
                 window.appearance = NSAppearance(named: appearance)
                 try await Task.sleep(for: .milliseconds(150))
                 try await capture(window, path: directory + "/native-sidebar-retained-refresh-after-\(theme).png")
+            }
+            let statusFixtures = [
+                ("poe-0", "Composer", "running"), ("poe-refresh", "Input polish", "waiting"),
+                ("poe-queued", "Next reply", "queued"), ("poe-starting", "Preparing", "starting"),
+                ("poe-1", "Focus check", "failed"), ("poe-2", "Scroll recovery", "completed"),
+                ("poe-idle", "Saved draft", "idle"),
+            ]
+            try await store.write(["threads": statusFixtures.enumerated().map { index, fixture in
+                ["id": fixture.0, "projectId": "poe", "title": fixture.1, "provider": "codex", "status": fixture.2, "updatedAt": 2000 - index] as [String: Any]
+            }])
+            await navigation.refresh()
+            navigation.selectedThreadID = "poe-0"; await conversation.open("poe-0")
+            try await Task.sleep(for: .milliseconds(150))
+            guard let statusProject = navigation.groups.first(where: { $0.project.id == "poe" }),
+                  let split = descendants(content).compactMap({ $0 as? NSSplitView }).first else { throw CodeError(message: "Sidebar status fixture is unavailable") }
+            for group in navigation.groups { outline.collapseItem(group) }
+            outline.expandItem(statusProject)
+            sidebarScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, outline.rect(ofRow: outline.row(forItem: statusProject)).minY - 12)))
+            sidebarScroll.reflectScrolledClipView(sidebarScroll.contentView)
+            let normalSidebarWidth = split.arrangedSubviews[0].frame.width
+            func verifyStatusRows(_ states: [String: String]) throws {
+                guard let group = navigation.groups.first(where: { $0.project.id == "poe" }), outline.isItemExpanded(group),
+                      outline.visibleRect.insetBy(dx: 0, dy: -1 / window.backingScaleFactor).contains(outline.rect(ofRow: outline.row(forItem: group))) else { throw CodeError(message: "Status project header is not visible") }
+                let tolerance = 1 / window.backingScaleFactor
+                for (id, state) in states {
+                    guard let node = group.threads.first(where: { $0.thread.id == id }), node.thread.status == state,
+                          let cell = outline.view(atColumn: 0, row: outline.row(forItem: node), makeIfNecessary: false) as? NSTableCellView,
+                          let title = cell.textField else { throw CodeError(message: "Status fixture row is not rendered") }
+                    let children = descendants(cell)
+                    let badge = children.compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-thread-status" }
+                    let icon = children.first { $0.accessibilityIdentifier() == "sidebar-thread-status-icon" }
+                    let expected = state == "failed" ? "Failed" : ["queued", "starting", "running", "waiting"].contains(state) ? "Working" : nil
+                    let titleRect = title.convert(title.bounds, to: cell), bounds = cell.bounds.insetBy(dx: -tolerance, dy: -tolerance)
+                    guard bounds.contains(titleRect), title.bounds.width + tolerance >= title.intrinsicContentSize.width else { throw CodeError(message: "Sidebar status clips the fixture title") }
+                    if let expected {
+                        guard let badge, let icon, !badge.isHiddenOrHasHiddenAncestor, !icon.isHiddenOrHasHiddenAncestor,
+                              badge.stringValue == expected, badge.bounds.width + tolerance >= badge.intrinsicContentSize.width,
+                              abs(icon.bounds.width - 12) <= tolerance, abs(icon.bounds.height - 12) <= tolerance else { throw CodeError(message: "Sidebar status text or 12-point icon is incorrect") }
+                        let badgeRect = badge.convert(badge.bounds, to: cell), iconRect = icon.convert(icon.bounds, to: cell)
+                        guard bounds.contains(badgeRect), bounds.contains(iconRect), titleRect.maxX <= min(badgeRect.minX, iconRect.minX) + tolerance,
+                              iconRect.maxX <= badgeRect.minX + tolerance else { throw CodeError(message: "Sidebar title and status overlap or clip") }
+                    } else if badge?.isHiddenOrHasHiddenAncestor == false || icon?.isHiddenOrHasHiddenAncestor == false {
+                        throw CodeError(message: "An inactive conversation retained its previous status badge")
+                    }
+                }
+            }
+            let expectedStatuses = Dictionary(uniqueKeysWithValues: statusFixtures.map { ($0.0, $0.2) })
+            for width: CGFloat in [230, 330] {
+                split.setPosition(width, ofDividerAt: 0)
+                try await Task.sleep(for: .milliseconds(150)); content.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                guard abs(split.arrangedSubviews[0].frame.width - width) <= 1 else { throw CodeError(message: "Sidebar width fixture did not resize") }
+                try verifyStatusRows(expectedStatuses)
+            }
+            split.setPosition(normalSidebarWidth, ofDividerAt: 0)
+            try await store.write(["threads": [["id": "poe-1", "projectId": "poe", "title": "Focus check", "provider": "codex", "status": "completed"]]])
+            await navigation.refresh(); try await Task.sleep(for: .milliseconds(150))
+            var completedStatuses = expectedStatuses; completedStatuses["poe-1"] = "completed"
+            try verifyStatusRows(completedStatuses)
+            try await store.write(["threads": [["id": "poe-1", "projectId": "poe", "title": "Focus check", "provider": "codex", "status": "failed"]]])
+            await navigation.refresh(); try await Task.sleep(for: .milliseconds(150))
+            try verifyStatusRows(expectedStatuses)
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(150))
+                try await capture(window, path: directory + "/native-sidebar-status-\(theme).png")
             }
         }
     }

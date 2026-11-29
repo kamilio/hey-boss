@@ -6,6 +6,8 @@ The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `Proj
 
 Typography follows T3's macOS system-font stack: 14-point primary text, 12-point secondary labels, and 11-point hints. Control and provider icons are cached native PDF templates, including T3's send arrow, with 16-point sidebar controls and aligned project/conversation labels. Upstream notices are in `LUCIDE-LICENSE` and `T3-LICENSE`.
 
+Folder rows use T3's 12-point status icon and label: active phases (`queued`, `starting`, `running`, `waiting`) show blue “Working,” or “Goal” with an active goal; `failed` shows red “Failed.” Saved `idle` and `completed` chats have no badge. Approval, blocked-wait, and unread states are not inferred from these phases.
+
 Project icons use a host-supplied `iconPath`, a local repository icon, then a stable colored monogram. They appear in the sidebar, selected-project button, project selector, and Cmd+K project results. Absolute and project-relative image paths work, including native SVG, PNG, ICO, and ICNS. Discovery follows T3's ordered file candidates, including Next.js `app/icon` files, `assets/icon` and `assets/logo`, and Mac `AppIcon.icns`. Previously supported favicon locations remain as fallbacks, followed by `web/favicon.png`. Discovery does not parse source files or `t3.json`, or query an external favicon service.
 
 Assistant text uses native Markdown blocks with 10.4-point paragraph gaps, tighter list spacing, and preserved code whitespace. Rendering stays cached within the retained transcript window. The native split view keeps the sidebar width while the window resizes; selection and hover use rounded, subtle fills in both appearances.

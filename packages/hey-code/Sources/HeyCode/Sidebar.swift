@@ -628,12 +628,12 @@ private struct SidebarOutline: NSViewRepresentable {
             let cell = (outlineView.makeView(withIdentifier: identifier, owner: self) as? SidebarCell) ?? SidebarCell()
             cell.identifier = identifier
             if let group = item as? ProjectGroup {
-                cell.configure(title: group.project.title, status: nil, project: group.project)
+                cell.configure(project: group.project)
                 cell.newThreadButton?.target = self; cell.newThreadButton?.action = #selector(newThread(_:))
                 cell.newThreadButton?.isEnabled = canCreate
                 cell.toolTip = [group.project.title, group.project.environment, group.project.path].joined(separator: "\n")
             } else if let node = item as? ThreadNode {
-                cell.configure(title: node.thread.title, status: node.thread.status)
+                cell.configure(thread: node.thread)
                 cell.toolTip = "\(node.thread.title)\n\(node.thread.provider) · \(node.thread.status)"
             }
             return cell
@@ -714,16 +714,22 @@ final class SidebarLabel: NSTextField {
 }
 
 private final class SidebarCell: NSTableCellView {
-    let label = SidebarLabel(labelWithString: ""), glyph = ProjectIconView(), dot = NSView()
+    let label = SidebarLabel(labelWithString: ""), glyph = ProjectIconView()
+    let statusLabel = SidebarLabel(labelWithString: ""), statusIcon = NSImageView()
     var newThreadButton: ProjectNewThreadButton?
-    var bold = false, active = false, attention = false
+    var bold = false, attention = false
+    private var statusWidth: CGFloat = 0
     override var backgroundStyle: NSView.BackgroundStyle {
-        didSet { updateTextColor() }
+        didSet { updateTextColor(); statusIcon.cell?.backgroundStyle = .normal }
     }
     override init(frame: NSRect) {
         super.init(frame: frame); label.lineBreakMode = .byTruncatingTail; label.maximumNumberOfLines = 1
-        dot.wantsLayer = true; dot.layer?.cornerRadius = 2.5
-        addSubview(glyph); addSubview(label); addSubview(dot); textField = label; imageView = glyph
+        statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        statusLabel.setAccessibilityIdentifier("sidebar-thread-status")
+        statusIcon.setAccessibilityIdentifier("sidebar-thread-status-icon")
+        statusLabel.setAccessibilityElement(false); statusIcon.setAccessibilityElement(false)
+        statusIcon.imageScaling = .scaleProportionallyUpOrDown
+        addSubview(glyph); addSubview(label); addSubview(statusLabel); addSubview(statusIcon); textField = label; imageView = glyph
     }
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
@@ -731,9 +737,16 @@ private final class SidebarCell: NSTableCellView {
         if newSuperview == nil { newThreadButton?.resetHover() }
         super.viewWillMove(toSuperview: newSuperview)
     }
-    func configure(title: String, status: String?, project: Project? = nil) {
-        bold = project != nil; active = ["running", "starting", "queued", "waiting", "failed"].contains(status ?? "")
-        attention = ["waiting", "failed"].contains(status ?? ""); label.stringValue = title
+    func configure(project: Project? = nil, thread: ThreadSummary? = nil) {
+        let title = project?.title ?? thread?.title ?? "", status = thread?.status
+        bold = project != nil; attention = status == "failed"; label.stringValue = title
+        let working = ["running", "starting", "queued", "waiting"].contains(status ?? "")
+        statusLabel.stringValue = working ? ((thread?.goal?.status ?? thread?.goalStatus) == "active" ? "Goal" : "Working") : attention ? "Failed" : ""
+        statusLabel.textColor = attention ? CodeColor.failed : CodeColor.working
+        statusIcon.image = working ? CodeIcon.working : attention ? CodeIcon.failed : nil
+        statusIcon.contentTintColor = statusLabel.textColor
+        statusLabel.isHidden = statusLabel.stringValue.isEmpty; statusIcon.isHidden = statusLabel.isHidden
+        statusWidth = statusLabel.isHidden ? 0 : statusLabel.intrinsicContentSize.width + 16
         updateTextColor()
         glyph.isHidden = !bold
         if let project {
@@ -746,9 +759,8 @@ private final class SidebarCell: NSTableCellView {
             newThreadButton?.toolTip = "New thread in \(title)"
         }
         else { glyph.reset() }
-        dot.isHidden = !active
-        dot.layer?.backgroundColor = (status == "waiting" ? NSColor.systemOrange : status == "failed" ? .systemRed : .systemGreen).cgColor
         setAccessibilityLabel(status.map { "\(title), \($0)" } ?? title)
+        needsLayout = true
     }
     private func updateTextColor() {
         label.font = .systemFont(ofSize: 14, weight: bold || attention || (superview as? SidebarRow)?.isCurrent == true ? .medium : .regular)
@@ -758,9 +770,12 @@ private final class SidebarCell: NSTableCellView {
         super.layout(); glyph.frame = NSRect(x: 10, y: (bounds.height - 16) / 2, width: 16, height: 16)
         let trailing = min(bounds.maxX, visibleRect.maxX)
         let height = label.alignmentRect(forFrame: NSRect(origin: .zero, size: label.intrinsicContentSize)).height
-        label.frame = label.frame(forAlignmentRect: NSRect(x: 36, y: (bounds.height - height) / 2, width: max(0, trailing - 36 - (bold ? 28 : active ? 24 : 10)), height: height))
+        label.frame = label.frame(forAlignmentRect: NSRect(x: 36, y: (bounds.height - height) / 2, width: max(0, trailing - 36 - (bold ? 28 : statusWidth > 0 ? statusWidth + 18 : 10)), height: height))
         newThreadButton?.frame = NSRect(x: trailing - 24, y: (bounds.height - 24) / 2, width: 24, height: 24)
-        dot.frame = NSRect(x: trailing - 15, y: (bounds.height - 5) / 2, width: 5, height: 5)
+        guard statusWidth > 0 else { return }
+        statusIcon.frame = NSRect(x: trailing - 10 - statusWidth, y: (bounds.height - 12) / 2, width: 12, height: 12)
+        let statusHeight = statusLabel.alignmentRect(forFrame: NSRect(origin: .zero, size: statusLabel.intrinsicContentSize)).height
+        statusLabel.frame = statusLabel.frame(forAlignmentRect: NSRect(x: statusIcon.frame.maxX + 4, y: (bounds.height - statusHeight) / 2, width: max(0, statusWidth - 16), height: statusHeight))
     }
 }
 

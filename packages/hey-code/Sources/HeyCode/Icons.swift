@@ -16,6 +16,8 @@ enum CodeIcon {
     static let refresh = load("rotate-cw")
     static let more = load("ellipsis")
     static let goal = load("target")
+    static let working = load("circle-dashed")
+    static let failed = load("circle-alert")
     static let openAI = load("openai")
     static let claude = load("claude")
     private static func load(_ name: String) -> NSImage {

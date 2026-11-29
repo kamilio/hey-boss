@@ -209,7 +209,7 @@ private final class SearchCell: NSTableCellView {
     required init?(coder: NSCoder) { fatalError() }
     func configure(_ result: SearchThread) {
         title.stringValue = result.title; settled = ["completed", "idle"].contains(result.status)
-        attention = ["waiting", "failed"].contains(result.status); updateAppearance()
+        attention = result.status == "failed"; updateAppearance()
         let detail = [result.projectTitle, result.environment, result.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · ")
         toolTip = [result.title, detail, result.path].filter { !$0.isEmpty }.joined(separator: "\n")
         setAccessibilityLabel(result.title); setAccessibilityHelp(detail)
