@@ -484,7 +484,7 @@ private struct SidebarOutline: NSViewRepresentable {
         var clicking = false, keyboardFocus = true
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .shift],
-                  !event.isARepeat, window?.attachedSheet == nil,
+                  !event.isARepeat, event.window == nil || event.window === window, window?.attachedSheet == nil,
                   (window?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return super.performKeyEquivalent(with: event) }
             let direction: Int
             switch event.charactersIgnoringModifiers {

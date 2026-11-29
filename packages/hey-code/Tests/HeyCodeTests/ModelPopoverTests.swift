@@ -54,6 +54,13 @@ final class ModelPopoverTests: XCTestCase {
         XCTAssertFalse(first.isOpaque); XCTAssertEqual(first.contentView?.layer?.cornerRadius, 8)
         let search = try XCTUnwrap(first.firstResponder as? NSTextView)
         search.insertText("Fir", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        let nextThread = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0,
+            windowNumber: first.windowNumber, context: nil, characters: "}", charactersIgnoringModifiers: "}", isARepeat: false, keyCode: 30))
+        XCTAssertTrue(nextThread.window === first)
+        XCTAssertFalse(first.performKeyEquivalent(with: nextThread), "A model picker must not forward conversation navigation into its parent workspace")
+        try await settle()
+        XCTAssertTrue(first.isVisible); XCTAssertTrue(first.firstResponder === search); XCTAssertEqual(search.string, "Fir")
+        XCTAssertNil(navigation.selectedThreadID); XCTAssertEqual(conversation.draft, "Keep this draft.")
         window.setFrameOrigin(NSPoint(x: originalFrame.minX + 12, y: originalFrame.minY)); try await settle()
         XCTAssertEqual(first.frame.maxX, try triggerFrame().maxX, accuracy: 1)
         XCTAssertEqual(search.string, "Fir", "Repositioning keeps the same search and editor")
