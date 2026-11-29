@@ -50,7 +50,7 @@ private struct NativeWorkspace: NSViewRepresentable {
     }
     final class Split: NSSplitView, NSSplitViewDelegate {
         override func drawDivider(in rect: NSRect) {
-            NSColor.windowBackgroundColor.setFill(); rect.fill()
+            CodeColor.canvas.setFill(); rect.fill()
             NSColor.separatorColor.setFill(); rect.fill()
         }
         override func resizeSubviews(withOldSize oldSize: NSSize) {
@@ -64,7 +64,7 @@ private struct NativeWorkspace: NSViewRepresentable {
     }
 }
 
-/// The native material owns the window's rounded edge. No backing outside its bounds.
+/// The native surface owns the window's rounded edge. No backing outside its bounds.
 @MainActor public final class HeyCodeWindow: NSWindow {
     public init(navigation: NavigationModel, conversation: ConversationModel) {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 1260, height: 880), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)

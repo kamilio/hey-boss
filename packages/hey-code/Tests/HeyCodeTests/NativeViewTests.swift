@@ -4,6 +4,33 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testAppearanceChangesUpdateExistingMessageSurfaceWithoutReloadingText() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex"]], "messages": [["threadId": "t", "id": "m", "kind": "user", "text": "Keep this selection"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await conversation.open("t")
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.appearance = NSAppearance(named: .aqua)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(200))
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first { !($0 is NSOutlineView) })
+        let cell = try XCTUnwrap(table.view(atColumn: 0, row: 0, makeIfNecessary: false))
+        let text = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSTextView }.first)
+        let bubble = try XCTUnwrap(cell.subviews.first { $0.layer?.cornerRadius == 13 })
+        text.setSelectedRange(NSRange(location: 5, length: 4))
+        for name in [NSAppearance.Name.darkAqua, .aqua] {
+            window.appearance = NSAppearance(named: name)
+            try await Task.sleep(for: .milliseconds(150))
+            window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            XCTAssertTrue(table.view(atColumn: 0, row: 0, makeIfNecessary: false) === cell)
+            XCTAssertEqual(text.selectedRange(), NSRange(location: 5, length: 4))
+            let color = try XCTUnwrap(NSColor(cgColor: try XCTUnwrap(bubble.layer?.backgroundColor))?.usingColorSpace(.sRGB))
+            if name == .darkAqua { XCTAssertLessThan(color.redComponent, 0.2) }
+            else { XCTAssertGreaterThan(color.redComponent, 0.8) }
+        }
+    }
     @MainActor func testComposerKeyboardControlsPreserveDraft() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

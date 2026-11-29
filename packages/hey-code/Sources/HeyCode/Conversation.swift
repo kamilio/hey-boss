@@ -4,6 +4,7 @@ import CoreText
 
 public struct ConversationView: View {
     @Bindable var model: ConversationModel
+    @Environment(\.colorScheme) private var colorScheme
     let openSubagent: (String) -> Void
     @State private var editingGoal = false
     @State private var objective = ""
@@ -69,7 +70,7 @@ public struct ConversationView: View {
                     composer
                 }.frame(maxWidth: 736).padding(.horizontal, 48).padding(.bottom, 16).frame(maxWidth: .infinity)
             }
-        }.background(Color(nsColor: .windowBackgroundColor)).sheet(isPresented: $editingGoal) {
+        }.foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.canvas)).sheet(isPresented: $editingGoal) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Conversation goal").font(.headline)
                 TextField("What should the agent accomplish?", text: $objective, axis: .vertical).lineLimit(3...6).textFieldStyle(.roundedBorder)
@@ -111,8 +112,12 @@ public struct ConversationView: View {
                     .help(showStop ? actionLabel : "\(actionLabel) (Return) · New line (Shift+Return)")
                     .disabled(actionDisabled)
             }.frame(height: 32).padding(.horizontal, 8).padding(.bottom, 8)
-        }.background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.09)))
+        }.background {
+            RoundedRectangle(cornerRadius: 16)
+                .fill(Color(nsColor: CodeColor.composer).shadow(.inner(color: colorScheme == .dark ? .white.opacity(0.03) : .clear, radius: 0.5, x: 0, y: 1)))
+                .shadow(color: colorScheme == .light ? .black.opacity(0.05) : .clear, radius: 1, x: 0, y: 1)
+        }
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(colorScheme == .dark ? .white.opacity(0.05) : .black.opacity(0.08)))
             .accessibilityElement(children: .contain).accessibilityIdentifier("message-composer-surface")
     }
 }
@@ -156,10 +161,10 @@ private struct ComposerActionStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
     func makeBody(configuration: Configuration) -> some View {
-        let color = stopping ? Color.red : Color.primary
+        let color = stopping ? Color.red : Color(nsColor: CodeColor.text)
         let background = stopping ? color.opacity(hovering && enabled ? 1 : 0.9) : color.opacity(enabled ? (hovering ? 0.9 : 1) : 0.12)
         configuration.label.frame(width: 32, height: 32)
-            .foregroundStyle(stopping ? .white : enabled ? Color(nsColor: .windowBackgroundColor) : Color(nsColor: .secondaryLabelColor))
+            .foregroundStyle(stopping ? .white : enabled ? Color(nsColor: CodeColor.canvas) : Color(nsColor: .secondaryLabelColor))
             .background(Circle().fill(background.shadow(.inner(color: enabled ? (configuration.isPressed ? .black.opacity(0.08) : .white.opacity(0.16)) : .clear, radius: 0.5, x: 0, y: 1))))
             .shadow(color: enabled && !configuration.isPressed ? color.opacity(0.24) : .clear, radius: 1, x: 0, y: 1)
             .opacity(stopping && !enabled ? 0.64 : 1)
@@ -180,13 +185,13 @@ private struct ComposerField: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
         let editor = Editor(); editor.drawsBackground = false; editor.isRichText = false; editor.isEditable = enabled; editor.font = .systemFont(ofSize: 14)
-        editor.insertionPointColor = .labelColor
+        editor.insertionPointColor = CodeColor.text
         editor.allowsUndo = true
         editor.isAutomaticQuoteSubstitutionEnabled = false; editor.isAutomaticDashSubstitutionEnabled = false
         let paragraph = NSMutableParagraphStyle(); paragraph.minimumLineHeight = 23; paragraph.maximumLineHeight = 23
         editor.defaultParagraphStyle = paragraph
         // Split the extra line leading above/below the glyphs, as in T3's CSS line box.
-        editor.typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .foregroundColor: NSColor.labelColor, .baselineOffset: 3]
+        editor.typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .foregroundColor: CodeColor.text, .baselineOffset: 3]
         editor.textContainerInset = .zero; editor.textContainer?.lineFragmentPadding = 0
         editor.isHorizontallyResizable = false; editor.isVerticallyResizable = true; editor.autoresizingMask = [.width]
         editor.layoutManager?.allowsNonContiguousLayout = true
@@ -514,8 +519,12 @@ private final class MessageCell: NSTableCellView {
         disclosure.setAccessibilityLabel(label + (item.status.isEmpty ? "" : ", " + item.status))
         disclosure.setAccessibilityExpanded(expanded)
         disclosure.setAccessibilityHelp(expanded ? "Collapse \(label.lowercased())" : "Expand \(label.lowercased())")
-        bubble.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.09).cgColor
+        updateBubbleColor()
         needsLayout = true
+    }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); updateBubbleColor() }
+    private func updateBubbleColor() {
+        effectiveAppearance.performAsCurrentDrawingAppearance { bubble.layer?.backgroundColor = CodeColor.message.cgColor }
     }
     override func layout() {
         super.layout()

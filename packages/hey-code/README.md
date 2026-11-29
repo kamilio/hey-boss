@@ -16,6 +16,8 @@ The native composer starts compact and grows with its draft, scrolling internall
 
 The input keeps the same text origin after clearing a long draft, and two lines fit before it grows. The primary action uses T3's send, steer, and queue icons, with a subdued disabled surface and hover/pressed feedback. Reduce Motion disables its hover scaling.
 
+Native colors follow T3's default light/dark canvas, text, message, and input surfaces. The input has a light-mode shadow and a subtle dark-mode highlight. Its glass color is precomposited over the canvas, avoiding live background blur; the shadow belongs only to the rounded shape. Appearance changes update existing message layers without replacing rows or text selections.
+
 Tab moves from the draft through model, reasoning effort, follow-up delivery, and the primary action; Shift+Tab moves back. Space or Return activates the focused control. Option+Tab inserts a literal tab, and input-method composition keeps its own Tab handling. Keyboard navigation and delivery changes preserve the draft and its selection.
 
 Project and subagent pickers support Up/Down and Return while searching. In all three pickers, Return on “More” loads the next page and selects its first new result without opening it. Navigation during loading keeps the newer selection. Keyboard selection scrolls into view; hovering does not request a scroll, and pending searches cannot open results from the previous query.

@@ -45,7 +45,7 @@ public struct ProjectSidebar: View {
             SidebarOutline(model: navigation, open: open, activate: activate).padding(.horizontal, 7)
             if let error = navigation.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
             if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8).disabled(navigation.isLoading) }
-        }.frame(minWidth: 230, idealWidth: 264, maxWidth: 330).background(.ultraThinMaterial)
+        }.frame(minWidth: 230, idealWidth: 264, maxWidth: 330).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.sidebar))
             .sheet(isPresented: $searching, onDismiss: {
                 let action = searchAction; searchAction = nil; action?()
             }) {
@@ -401,7 +401,7 @@ private final class SidebarCell: NSTableCellView {
     let label = NSTextField(labelWithString: ""), glyph = NSImageView(), dot = NSView()
     var bold = false
     override var backgroundStyle: NSView.BackgroundStyle {
-        didSet { label.textColor = backgroundStyle == .emphasized || bold ? .labelColor : .secondaryLabelColor }
+        didSet { label.textColor = backgroundStyle == .emphasized || bold ? CodeColor.text : .secondaryLabelColor }
     }
     override init(frame: NSRect) {
         super.init(frame: frame); label.lineBreakMode = .byTruncatingTail; label.maximumNumberOfLines = 1
@@ -412,7 +412,7 @@ private final class SidebarCell: NSTableCellView {
     required init?(coder: NSCoder) { fatalError() }
     func configure(title: String, status: String?, bold: Bool) {
         self.bold = bold; label.stringValue = title; label.font = .systemFont(ofSize: 14, weight: bold ? .medium : .regular)
-        label.textColor = backgroundStyle == .emphasized || bold ? .labelColor : .secondaryLabelColor
+        label.textColor = backgroundStyle == .emphasized || bold ? CodeColor.text : .secondaryLabelColor
         glyph.image = bold ? CodeIcon.folder : nil; glyph.isHidden = !bold; glyph.contentTintColor = .secondaryLabelColor
         dot.isHidden = !["running", "starting", "queued", "waiting", "failed"].contains(status ?? "")
         dot.layer?.backgroundColor = (status == "waiting" ? NSColor.systemOrange : status == "failed" ? .systemRed : .systemGreen).cgColor

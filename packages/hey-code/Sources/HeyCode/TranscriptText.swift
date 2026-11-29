@@ -6,7 +6,7 @@ func transcriptText(_ source: String, kind: String) -> NSAttributedString {
     paragraph.lineSpacing = 6
     let base: [NSAttributedString.Key: Any] = [
         .font: kind == "tool" ? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular) : NSFont.systemFont(ofSize: 14),
-        .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph,
+        .foregroundColor: CodeColor.text, .paragraphStyle: paragraph,
     ]
     guard kind == "assistant", let parsed = try? AttributedString(markdown: source) else {
         return NSAttributedString(string: source, attributes: base)
