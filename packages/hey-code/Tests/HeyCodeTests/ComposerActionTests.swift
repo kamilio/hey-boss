@@ -27,6 +27,59 @@ final class ComposerActionTests: XCTestCase {
         if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { NSApp.sendEvent(up) }
     }
 
+    @MainActor func testCommandReturnOnlySendsFromTheFocusedComposer() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex", "model": "first"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        conversation.models = [ChatModel(id: "first", provider: "codex", title: "First model", efforts: [])]
+        conversation.actions.configureModel = { _, _, _ in }
+        var sent: [String] = []
+        conversation.actions.send = { _, text, _ in sent.append(text) }
+        await navigation.refresh(); await conversation.open("t")
+        conversation.draft = "Keep this unfinished reply"
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(160)); window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func key(_ target: NSWindow, _ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = .command) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: target.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters.lowercased(), isARepeat: false, keyCode: code))
+        }
+        try await settle()
+        let content = try XCTUnwrap(window.contentView)
+        let editor = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        let sidebarSearch = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
+        XCTAssertTrue(window.makeFirstResponder(sidebarSearch)); try await settle()
+        XCTAssertTrue(window.firstResponder === sidebarSearch.currentEditor())
+        _ = window.performKeyEquivalent(with: try key(window, "\r", code: 36))
+        try await settle()
+        XCTAssertTrue(sent.isEmpty, "Cmd+Return in sidebar search must not submit the background composer")
+        XCTAssertEqual(conversation.draft, "Keep this unfinished reply")
+
+        sent.removeAll(); conversation.draft = "Keep this unfinished reply"
+        XCTAssertTrue(window.makeFirstResponder(editor)); try await settle()
+        XCTAssertTrue(window.performKeyEquivalent(with: try key(window, "M", code: 46, modifiers: [.command, .shift])))
+        try await settle()
+        let picker = try XCTUnwrap(window.childWindows?.first { $0 is ModelPopover.Panel })
+        let pickerSearch = try XCTUnwrap(descendants(try XCTUnwrap(picker.contentView)).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "model-picker-search" })
+        XCTAssertTrue(picker.makeFirstResponder(pickerSearch)); try await settle()
+        XCTAssertTrue(picker.firstResponder === pickerSearch.currentEditor())
+        XCTAssertTrue(window.firstResponder === editor, "The parent retains its composer responder while the picker has keyboard focus")
+        _ = picker.performKeyEquivalent(with: try key(picker, "\r", code: 36))
+        try await settle()
+        XCTAssertTrue(sent.isEmpty, "A child picker must not forward Cmd+Return into its parent's draft")
+        XCTAssertEqual(conversation.draft, "Keep this unfinished reply")
+
+        picker.cancelOperation(nil); try await settle()
+        sent.removeAll(); conversation.draft = "Send this reply"
+        window.makeKeyAndOrderFront(nil)
+        XCTAssertTrue(window.makeFirstResponder(editor)); try await settle()
+        XCTAssertTrue(window.performKeyEquivalent(with: try key(window, "\r", code: 36)))
+        try await settle()
+        XCTAssertEqual(sent, ["Send this reply"], "Cmd+Return must still submit when the composer itself has focus")
+        XCTAssertTrue(conversation.draft.isEmpty)
+    }
+
     @MainActor func testModifiersUpdateActionAndClicksUseTheDisplayedDelivery() async throws {
         _ = NSApplication.shared
         NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))

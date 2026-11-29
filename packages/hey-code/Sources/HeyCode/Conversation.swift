@@ -498,7 +498,8 @@ private struct ComposerField: NSViewRepresentable {
             recalled = id.map { ($0, text) }
         }
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
-            if event.modifierFlags.contains(.command), submit(event) { return true }
+            if window?.firstResponder === self, event.window === window,
+               event.modifierFlags.contains(.command), submit(event) { return true }
             return super.performKeyEquivalent(with: event)
         }
         private func replaceText(in range: NSRange, with text: String, selection: NSRange) {

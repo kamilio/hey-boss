@@ -514,7 +514,7 @@ final class NativeViewTests: XCTestCase {
         for style in [NSScroller.Style.legacy, .overlay] {
             transcriptScroll.scrollerStyle = style
             try await settle()
-            XCTAssertEqual(reply.convert(.zero, to: window.contentView).x, editor.convert(.zero, to: window.contentView).x - 16, accuracy: 1, "The transcript and input must share a left edge regardless of scrollbar preference")
+            XCTAssertEqual(reply.convert(.zero, to: window.contentView).x, editor.convert(.zero, to: window.contentView).x - 17, accuracy: 1, "Composer text keeps its 17-point shell inset relative to the transcript, regardless of scrollbar preference")
         }
         window.setContentSize(NSSize(width: 800, height: 550)); try await settle()
         let content = try XCTUnwrap(window.contentView)
