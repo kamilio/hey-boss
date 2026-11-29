@@ -222,7 +222,8 @@ private struct ComposerField: NSViewRepresentable {
         // Split the extra line leading above/below the glyphs, as in T3's CSS line box.
         editor.typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .foregroundColor: CodeColor.text, .baselineOffset: 3]
         editor.textContainerInset = .zero; editor.textContainer?.lineFragmentPadding = 0
-        editor.isHorizontallyResizable = false; editor.isVerticallyResizable = true; editor.autoresizingMask = [.width]
+        // sizeThatFits owns width; clip-view autoresizing can reenter text layout during measurement.
+        editor.isHorizontallyResizable = false; editor.isVerticallyResizable = true
         editor.layoutManager?.allowsNonContiguousLayout = true
         editor.textContainer?.widthTracksTextView = true; editor.delegate = context.coordinator; editor.send = send
         editor.setAccessibilityLabel("Message"); editor.setAccessibilityIdentifier("message-composer")
@@ -239,7 +240,7 @@ private struct ComposerField: NSViewRepresentable {
             editor.setSelectedRange(NSRange(location: 0, length: 0))
             scroll.contentView.scroll(to: .zero)
         }
-        if editor.string != text { editor.endRecall(); editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
+        if editor.string != text { editor.endRecall(); editor.selectionChanged(); editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
         editor.history = history; editor.readPrompt = readPrompt
         if !enabled { editor.endRecall() }
         editor.isEditable = enabled; editor.send = send
@@ -266,6 +267,8 @@ private struct ComposerField: NSViewRepresentable {
         var readPrompt: ((String, String) async -> String?)?
         private var recalled: (id: String, text: String)?
         private var recallTask: Task<Void, Never>?
+        private var lineSelection: (anchor: Int, head: Int, affinity: NSSelectionAffinity)?
+        private var movingToLineBoundary = false
         var focusRequest = 0
         var pendingFocus = false
         private var initialFocus = true
@@ -300,6 +303,27 @@ private struct ComposerField: NSViewRepresentable {
         }
         override func keyDown(with event: NSEvent) {
             let flags = event.modifierFlags
+            if [115, 119].contains(event.keyCode), flags.intersection([.command, .control, .option]).isEmpty, !hasMarkedText() {
+                movingToLineBoundary = true
+                defer { movingToLineBoundary = false }
+                let extending = flags.contains(.shift), range = selectedRange()
+                let anchor = lineSelection?.anchor ?? (selectionAffinity == .upstream ? NSMaxRange(range) : range.location)
+                if extending {
+                    let head = lineSelection?.head ?? (selectionAffinity == .upstream ? range.location : NSMaxRange(range))
+                    setSelectedRange(NSRange(location: head, length: 0), affinity: lineSelection?.affinity ?? selectionAffinity, stillSelecting: false)
+                }
+                if event.keyCode == 115 { moveToBeginningOfLine(nil) }
+                else { moveToEndOfLine(nil) }
+                let head = selectedRange().location, affinity = selectionAffinity
+                if extending {
+                    // Keep the original anchor when reversing direction, including at soft wraps.
+                    setSelectedRange(NSRange(location: min(anchor, head), length: abs(head - anchor)), affinity: head == anchor ? affinity : head < anchor ? .upstream : .downstream, stillSelecting: true)
+                    lineSelection = (anchor, head, affinity)
+                } else { lineSelection = nil }
+                scrollRangeToVisible(NSRange(location: head, length: 0))
+                return
+            }
+            lineSelection = nil
             if [125, 126].contains(event.keyCode), flags.intersection([.command, .control, .option, .shift]).isEmpty,
                !hasMarkedText(), recall(backward: event.keyCode == 126) { return }
             let tab = event.keyCode == 48 && flags.intersection([.command, .option, .control]).isEmpty
@@ -322,6 +346,7 @@ private struct ComposerField: NSViewRepresentable {
             super.keyDown(with: event)
         }
         func endRecall() { recalled = nil; recallTask?.cancel(); recallTask = nil }
+        func selectionChanged() { if !movingToLineBoundary { lineSelection = nil } }
         private func recall(backward: Bool) -> Bool {
             guard isEditable, let threadID, selectedRange().length == 0,
                   (recalled?.text == string || string.isEmpty), onVisualEdge(start: backward) else { return false }
@@ -403,7 +428,8 @@ private struct ComposerField: NSViewRepresentable {
     }
     final class Coordinator: NSObject, NSTextViewDelegate {
         var owner: ComposerField; init(_ owner: ComposerField) { self.owner = owner }
-        func textDidChange(_ notification: Notification) { if let view = notification.object as? Editor { view.endRecall(); owner.text = view.string } }
+        func textDidChange(_ notification: Notification) { if let view = notification.object as? Editor { view.endRecall(); view.selectionChanged(); owner.text = view.string } }
+        func textViewDidChangeSelection(_ notification: Notification) { (notification.object as? Editor)?.selectionChanged() }
     }
 }
 

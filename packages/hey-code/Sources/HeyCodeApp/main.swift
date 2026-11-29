@@ -272,6 +272,19 @@ import HeyCode
             window.appearance = NSAppearance(named: .aqua)
             try await Task.sleep(for: .milliseconds(150)); try await capture(window, path: directory + "/native-composer-newline-light.png")
             window.appearance = NSAppearance(named: .darkAqua)
+            conversation.draft = "Keep the native input precise.\nHome and End follow the current visual line.\nShift preserves the original selection anchor."
+            try await Task.sleep(for: .milliseconds(150))
+            let selectedLine = (editor.string as NSString).range(of: "Home and End follow the current visual line.")
+            editor.setSelectedRange(NSRange(location: selectedLine.location + 12, length: 0))
+            guard let home = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f729}", charactersIgnoringModifiers: "\u{f729}", isARepeat: false, keyCode: 115),
+                  let selectEnd = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72b}", charactersIgnoringModifiers: "\u{f72b}", isARepeat: false, keyCode: 119) else { throw CodeError(message: "Could not navigate the native input") }
+            window.sendEvent(home); window.sendEvent(selectEnd)
+            guard editor.selectedRange() == selectedLine else { throw CodeError(message: "Home and Shift-End did not select the current line") }
+            for (name, appearance) in [("native-composer-line-selection", NSAppearance.Name.darkAqua), ("native-composer-line-selection-light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(150)); try await capture(window, path: directory + "/\(name).png")
+            }
+            window.appearance = NSAppearance(named: .darkAqua)
             conversation.draft = (1...12).map { "\($0). Check input sizing, keyboard focus, and draft recovery." }.joined(separator: "\n")
             try await Task.sleep(for: .milliseconds(250))
             try await capture(window, path: directory + "/native-composer-multiline.png")
