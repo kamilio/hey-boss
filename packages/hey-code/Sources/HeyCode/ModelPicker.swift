@@ -266,6 +266,10 @@ public struct ModelPicker: View {
             }
         }.foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.modelPicker))
             .onAppear { if searchFocus == nil { focused = true }; highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id; scrollRequest += 1 }
+            .onChange(of: models) { previous, _ in
+                guard let index = Self.matchingModels(previous, query: query).firstIndex(where: { $0.id == highlighted }) else { return }
+                highlighted = matches.indices.contains(index) ? matches[index].id : nil
+            }
             .onChange(of: query) { _, _ in
                 keyboardPointerPosition = NSEvent.mouseLocation
                 onSearchInteraction?()
