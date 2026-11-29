@@ -197,6 +197,23 @@ import HeyCode
             conversation.draft = "Continue the native input work.\nKeep the keyboard behavior consistent with T3."
             try await Task.sleep(for: .milliseconds(200))
             try await capture(window, path: directory + "/native-composer-two-lines.png")
+            conversation.draft = "1. Verify keyboard navigation.\n   7. Keep the caret with the edited item.\n2. Check draft recovery."
+            try await Task.sleep(for: .milliseconds(200))
+            window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            guard let content = window.contentView,
+                  let editor = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }),
+                  window.makeFirstResponder(editor),
+                  let backTab = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48) else { throw CodeError(message: "Could not edit the native list fixture") }
+            let item = (editor.string as NSString).range(of: "   7. Keep the caret with the edited item.")
+            guard item.location != NSNotFound else { throw CodeError(message: "Native list fixture did not reach the composer") }
+            editor.setSelectedRange(NSRange(location: NSMaxRange(item), length: 0))
+            try await capture(window, path: directory + "/native-composer-list-before.png")
+            window.sendEvent(backTab); try await Task.sleep(for: .milliseconds(150))
+            guard conversation.draft == "1. Verify keyboard navigation.\n2. Keep the caret with the edited item.\n3. Check draft recovery.", window.firstResponder === editor else { throw CodeError(message: "Native list outdent did not preserve editing focus") }
+            try await capture(window, path: directory + "/native-composer-list.png")
+            window.appearance = NSAppearance(named: .aqua)
+            try await Task.sleep(for: .milliseconds(150)); try await capture(window, path: directory + "/native-composer-list-light.png")
+            window.appearance = NSAppearance(named: .darkAqua)
             conversation.draft = (1...12).map { "\($0). Check input sizing, keyboard focus, and draft recovery." }.joined(separator: "\n")
             try await Task.sleep(for: .milliseconds(250))
             try await capture(window, path: directory + "/native-composer-multiline.png")

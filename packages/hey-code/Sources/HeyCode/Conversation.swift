@@ -280,6 +280,12 @@ private struct ComposerField: NSViewRepresentable {
         }
         override func keyDown(with event: NSEvent) {
             if event.keyCode == 48, event.modifierFlags.intersection([.command, .option, .control]).isEmpty, !hasMarkedText() {
+                if isEditable, let edit = ComposerList.edit(string as NSString, selection: selectedRange(), outdent: event.modifierFlags.contains(.shift)) {
+                    breakUndoCoalescing()
+                    replaceListText(in: edit.range, with: edit.replacement, selection: NSRange(location: edit.cursor, length: 0))
+                    breakUndoCoalescing()
+                    return
+                }
                 if event.modifierFlags.contains(.shift) { window?.selectPreviousKeyView(self) }
                 else { window?.selectNextKeyView(self) }
                 return
@@ -290,6 +296,18 @@ private struct ComposerField: NSViewRepresentable {
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             if event.modifierFlags.contains(.command), submit(event) { return true }
             return super.performKeyEquivalent(with: event)
+        }
+        private func replaceListText(in range: NSRange, with text: String, selection: NSRange) {
+            // NSTextView's range replacement undo selects the prefix instead of restoring the caret.
+            let previousSelection = selectedRange(), previousText = (string as NSString).substring(with: range)
+            let inserted = NSRange(location: range.location, length: text.utf16.count)
+            inputUndo.registerUndo(withTarget: self) { editor in
+                editor.replaceListText(in: inserted, with: previousText, selection: previousSelection)
+            }
+            inputUndo.disableUndoRegistration()
+            insertText(text, replacementRange: range)
+            inputUndo.enableUndoRegistration()
+            setSelectedRange(selection); scrollRangeToVisible(selection)
         }
         private func submit(_ event: NSEvent) -> Bool {
             guard [36, 76].contains(event.keyCode), event.modifierFlags.intersection([.shift, .option, .control]).isEmpty, !hasMarkedText() else { return false }
