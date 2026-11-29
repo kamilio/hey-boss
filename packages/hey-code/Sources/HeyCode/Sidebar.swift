@@ -392,9 +392,13 @@ private struct SidebarOutline: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator; c.owner = self
         guard let outline = c.outline else { return }
+        let focusedAction = outline.window?.firstResponder as? ProjectNewThreadButton
+        let focusedActionProject = focusedAction.flatMap { (outline.item(atRow: outline.row(for: $0)) as? ProjectGroup)?.project.id }
         let canCreate = !model.creatingThread && !model.isLoading
-        if c.canCreate != canCreate {
+        let creationChanged = c.canCreate != canCreate
+        if creationChanged {
             c.canCreate = canCreate
+            if model.isLoading, let focusedActionProject { c.refreshActionFocus = focusedActionProject }
             // Disabling the focused control can rebuild AppKit's key loop. Let the hosting update finish first.
             DispatchQueue.main.async { [weak c] in
                 guard let c else { return }
@@ -408,6 +412,7 @@ private struct SidebarOutline: NSViewRepresentable {
         let focusedItem = outline.item(atRow: outline.selectedRow), focusedRow = outline.selectedRow
         let focusedProjectID = (focusedItem as? ThreadNode)?.thread.projectId ?? (focusedItem as? MoreNode)?.group?.project.id
         let sameContext = c.projectID == model.selectedProject?.id
+        if !sameContext { c.refreshActionFocus = nil }
         var navigationChanged = false
         var offset = scroll.contentView.bounds.origin
         c.applying = true; defer { c.applying = false }
@@ -450,7 +455,7 @@ private struct SidebarOutline: NSViewRepresentable {
             c.projectID = model.selectedProject?.id
             c.revision = model.revision
         }
-        guard changed || activeChanged || reveal else { return }
+        guard changed || activeChanged || reveal || creationChanged else { return }
         c.selectedID = model.selectedThreadID
         c.revealRequest = model.revealRequest
         var selectedRow = -1
@@ -483,6 +488,26 @@ private struct SidebarOutline: NSViewRepresentable {
         }
         (outline as? Outline)?.updateFocusAppearance()
         if navigationChanged { c.rebuildThreadNavigation() }
+        let actionProject = focusedActionProject ?? c.refreshActionFocus
+        if !model.isLoading { c.refreshActionFocus = nil }
+        if canCreate, changed || creationChanged, sameContext, let id = actionProject,
+           let window = outline.window,
+           window.firstResponder === window || window.firstResponder === focusedAction {
+            let responder = window.firstResponder, scope = c.projectID
+            // Reloading a row removes its focused control. Restore after the hosting update,
+            // only if no intervening interaction has moved focus or changed project scope.
+            DispatchQueue.main.async { [weak window, weak outline, weak c] in
+                guard let window, let outline, let c, window.firstResponder === responder,
+                      c.canCreate, c.projectID == scope,
+                      let group = c.groups.first(where: { $0.project.id == id }) else { return }
+                let row = outline.row(forItem: group)
+                guard row >= 0 else { return }
+                outline.scrollRowToVisible(row)
+                guard let button = (outline.view(atColumn: 0, row: row, makeIfNecessary: true) as? SidebarCell)?.newThreadButton,
+                      button.window === window, button.isEnabled else { return }
+                window.makeFirstResponder(button)
+            }
+        }
     }
     private final class Outline: NSOutlineView {
         var clicking = false, keyboardFocus = true
@@ -583,6 +608,7 @@ private struct SidebarOutline: NSViewRepresentable {
         weak var outline: NSOutlineView?
         var revision = -1, applying = false
         var canCreate = true
+        var refreshActionFocus: String?
         var groups: [ProjectGroup] = []
         var groupRevisions: [String: Int] = [:]
         var selectedID: String?
