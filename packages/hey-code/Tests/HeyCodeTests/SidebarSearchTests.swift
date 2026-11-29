@@ -4,6 +4,69 @@ import XCTest
 @testable import HeyCode
 
 final class SidebarSearchTests: XCTestCase {
+    @MainActor func testPointerHighlightPreservesTypingAndRestoresProjectIcons() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": (0..<85).map {
+            ["id": "t\($0)", "projectId": "p", "title": "Match \($0)", "provider": "codex", "status": $0 == 3 ? "running" : "completed", "updatedAt": 85 - $0] as [String: Any]
+        }])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await conversation.open("t2"); navigation.selectedThreadID = "t2"
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(180)); window.contentView?.layoutSubtreeIfNeeded() }
+        try await settle()
+        let content = try XCTUnwrap(window.contentView)
+        let field = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        editor.insertText("Match", replacementRange: NSRange(location: 0, length: editor.string.utf16.count)); try await settle()
+        let table = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "sidebar-search-results" })
+        func cell(_ row: Int) throws -> NSTableCellView { try XCTUnwrap(table.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView) }
+        func move(_ row: Int) throws {
+            let rect = table.rect(ofRow: row), point = table.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
+            table.mouseMoved(with: try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)))
+        }
+        XCTAssertTrue(table.trackingAreas.contains { $0.owner === table && $0.options.contains([.mouseMoved, .activeInKeyWindow, .inVisibleRect]) })
+        let firstCell = try cell(0), mutedCell = try cell(1), currentCell = try cell(2), runningCell = try cell(3)
+        XCTAssertEqual(firstCell.imageView?.alphaValue, 1)
+        XCTAssertEqual(mutedCell.imageView?.alphaValue, 0.4)
+        XCTAssertEqual((mutedCell.imageView as? ProjectIconView)?.isGrayscale, true)
+        XCTAssertEqual(currentCell.imageView?.alphaValue, 1)
+        XCTAssertEqual(runningCell.imageView?.alphaValue, 1)
+        let revision = navigation.searchResultsRevision, offset = table.enclosingScrollView?.contentView.bounds.origin
+        let row = try XCTUnwrap(table.rowView(atRow: 1, makeIfNecessary: true))
+        row.mouseEntered(with: try XCTUnwrap(NSEvent.enterExitEvent(with: .mouseEntered, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)))
+        XCTAssertEqual(table.selectedRow, 0, "A row moving under a stationary pointer must not replace the keyboard target")
+        XCTAssertEqual(mutedCell.imageView?.alphaValue, 1)
+        XCTAssertEqual((mutedCell.imageView as? ProjectIconView)?.isGrayscale, false)
+        try move(1); try await settle()
+        XCTAssertEqual(table.selectedRow, 1)
+        XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertEqual(conversation.thread?.id, "t2")
+        XCTAssertEqual(table.enclosingScrollView?.contentView.bounds.origin, offset)
+        XCTAssertEqual(navigation.searchResultsRevision, revision)
+        XCTAssertTrue(try cell(0) === firstCell)
+        XCTAssertTrue(try cell(1) === mutedCell)
+        XCTAssertEqual(firstCell.imageView?.alphaValue, 0.4)
+        XCTAssertEqual(currentCell.imageView?.alphaValue, 1)
+        window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125)))
+        try await settle()
+        XCTAssertEqual(table.selectedRow, 2, "Arrow navigation must continue from the pointer-highlighted result")
+        navigation.search = "pending"
+        try move(3)
+        XCTAssertEqual(table.selectedRow, 2, "Pointer motion must ignore stale search results")
+        navigation.search = "Match"
+        table.scrollRowToVisible(80); try await settle()
+        let bottom = table.enclosingScrollView?.contentView.bounds.origin
+        try move(80); try await settle()
+        XCTAssertEqual(table.selectedRow, 80)
+        XCTAssertEqual(navigation.searchResults.count, 80, "Hovering More must not fetch a page")
+        XCTAssertEqual(table.enclosingScrollView?.contentView.bounds.origin, bottom)
+        XCTAssertTrue(window.firstResponder === editor)
+    }
+
     @MainActor func testFocusAndMarkedTextSurviveViewUpdates() async throws {
         _ = NSApplication.shared
         var text = "Match", focused = false

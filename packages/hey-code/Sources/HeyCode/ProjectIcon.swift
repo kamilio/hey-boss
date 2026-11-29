@@ -13,7 +13,7 @@ actor ProjectIconCache {
         let iconPath: String?
         init(_ project: Project) { path = project.path; iconPath = project.iconPath }
     }
-    struct Entry { let image: CGImage?; let expires: TimeInterval; var used: TimeInterval }
+    struct Entry { let image: CGImage?; let grayscale: CGImage?; let expires: TimeInterval; var used: TimeInterval }
     nonisolated private let entries = OSAllocatedUnfairLock(initialState: [Key: Entry]())
     nonisolated func cached(for key: Key) -> Entry? {
         entries.withLock { entries in
@@ -22,16 +22,32 @@ actor ProjectIconCache {
             entry.used = now; entries[key] = entry; return entry
         }
     }
-    func image(for key: Key) -> CGImage? {
+    func entry(for key: Key) -> Entry? {
         guard !Task.isCancelled else { return nil }
-        if let entry = cached(for: key) { return entry.image }
+        if let entry = cached(for: key) { return entry }
         let image = Self.candidates(key).lazy.compactMap(Self.load).first
-        entries.withLock { entries in
+        let grayscale = image.flatMap(Self.grayscale)
+        return entries.withLock { entries in
             let now = ProcessInfo.processInfo.systemUptime
-            entries[key] = Entry(image: image, expires: now + 60, used: now)
+            let entry = Entry(image: image, grayscale: grayscale, expires: now + 60, used: now)
+            entries[key] = entry
             if entries.count > 512, let oldest = entries.min(by: { $0.value.used < $1.value.used })?.key { entries.removeValue(forKey: oldest) }
+            return entry
         }
-        return image
+    }
+    private static func grayscale(_ image: CGImage) -> CGImage? {
+        guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        context.setBlendMode(.copy)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        // CSS grayscale weights sRGB channels; ColorSync gray conversion changes their brightness.
+        for offset in stride(from: 0, to: image.width * image.height * 4, by: 4) {
+            let red = Double(pixels[offset]), green = Double(pixels[offset + 1]), blue = Double(pixels[offset + 2])
+            let gray = UInt8((red * 0.2126 + green * 0.7152 + blue * 0.0722).rounded())
+            pixels[offset] = gray; pixels[offset + 1] = gray; pixels[offset + 2] = gray
+        }
+        return context.makeImage()
     }
     private static func candidates(_ key: Key) -> [URL] {
         let root = (key.path as NSString).expandingTildeInPath
@@ -98,8 +114,13 @@ struct ProjectIcon: NSViewRepresentable {
 }
 
 final class ProjectIconView: NSImageView {
+    var isGrayscale = false {
+        didSet { if isGrayscale != oldValue { image = isGrayscale ? grayscaleImage : colorImage; needsDisplay = true } }
+    }
     private var key: ProjectIconCache.Key?
     private var task: Task<Void, Never>?
+    private var colorImage: NSImage?
+    private var grayscaleImage: NSImage?
     private var requestedAt: TimeInterval = 0
     private var monogram = "PR"
     private var colorIndex = 11
@@ -121,28 +142,35 @@ final class ProjectIconView: NSImageView {
         }
         guard key != next || now - requestedAt >= 60 else { return }
         task?.cancel(); task = nil
-        if key != next { image = nil }
+        if key != next { apply(nil) }
         key = next; requestedAt = now; contentTintColor = nil; needsDisplay = true
         if let cached = ProjectIconCache.shared.cached(for: next) {
-            image = cached.image.map { NSImage(cgImage: $0, size: .zero) }
+            apply(cached)
             return
         }
         task = Task { [weak self] in
-            let bitmap = await ProjectIconCache.shared.image(for: next)
+            let entry = await ProjectIconCache.shared.entry(for: next)
             guard !Task.isCancelled, let self, self.key == next else { return }
-            self.image = bitmap.map { NSImage(cgImage: $0, size: .zero) }
-            self.needsDisplay = true
+            self.apply(entry)
         }
     }
+    private func apply(_ entry: ProjectIconCache.Entry?) {
+        colorImage = entry?.image.map { NSImage(cgImage: $0, size: .zero) }
+        grayscaleImage = entry?.grayscale.map { NSImage(cgImage: $0, size: .zero) }
+        image = isGrayscale ? grayscaleImage : colorImage
+        needsDisplay = true
+    }
     func reset() {
-        task?.cancel(); task = nil; key = nil; image = nil; needsDisplay = true
+        task?.cancel(); task = nil; key = nil; apply(nil)
     }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
     override func draw(_ dirtyRect: NSRect) {
         if image != nil || key == nil { super.draw(dirtyRect); return }
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let hex = (dark ? Self.darkColors : Self.lightColors)[colorIndex]
-        let color = NSColor(srgbRed: CGFloat((hex >> 16) & 255) / 255, green: CGFloat((hex >> 8) & 255) / 255, blue: CGFloat(hex & 255) / 255, alpha: 1)
+        let red = CGFloat((hex >> 16) & 255) / 255, green = CGFloat((hex >> 8) & 255) / 255, blue = CGFloat(hex & 255) / 255
+        let gray = red * 0.2126 + green * 0.7152 + blue * 0.0722
+        let color = NSColor(srgbRed: isGrayscale ? gray : red, green: isGrayscale ? gray : green, blue: isGrayscale ? gray : blue, alpha: 1)
         color.withAlphaComponent(0.14).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: bounds.width / 4, yRadius: bounds.height / 4).fill()
         guard let context = NSGraphicsContext.current?.cgContext else { return }

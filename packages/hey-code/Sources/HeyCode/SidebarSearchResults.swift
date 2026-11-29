@@ -75,6 +75,20 @@ struct SidebarSearchResults: NSViewRepresentable {
     }
 
     private final class Table: NSTableView {
+        private var pointerTracking: NSTrackingArea?
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let pointerTracking { removeTrackingArea(pointerTracking) }
+            // Enter events also fire when keyboard scrolling moves rows under a stationary pointer.
+            let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self)
+            addTrackingArea(area); pointerTracking = area
+        }
+        override func mouseMoved(with event: NSEvent) {
+            guard let coordinator = delegate as? Coordinator, coordinator.current, !coordinator.applying else { return }
+            let row = row(at: convert(event.locationInWindow, from: nil))
+            guard row >= 0, row < numberOfRows, row != selectedRow else { return }
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
         override func mouseDown(with event: NSEvent) {
             super.mouseDown(with: event)
             let row = row(at: convert(event.locationInWindow, from: nil))
@@ -170,9 +184,15 @@ private final class SearchCell: NSTableCellView {
     private let title = NSTextField(labelWithString: ""), glyph = ProjectIconView()
     var press: (() -> Bool)?
     private var settled = false
-    override var backgroundStyle: NSView.BackgroundStyle { didSet { updateTextColor() } }
-    private func updateTextColor() {
-        title.textColor = settled && backgroundStyle != .emphasized ? CodeColor.sidebarSecondaryText.withAlphaComponent(0.7) : CodeColor.sidebarText
+    override var backgroundStyle: NSView.BackgroundStyle { didSet { updateAppearance() } }
+    private func updateAppearance() {
+        let subdued = settled && backgroundStyle != .emphasized
+        title.textColor = subdued ? CodeColor.sidebarSecondaryText.withAlphaComponent(0.7) : CodeColor.sidebarText
+        let opacity: CGFloat = subdued ? 0.4 : 1
+        if glyph.alphaValue != opacity {
+            glyph.alphaValue = opacity
+            glyph.isGrayscale = subdued
+        }
     }
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -185,7 +205,7 @@ private final class SearchCell: NSTableCellView {
     required init?(coder: NSCoder) { fatalError() }
     func configure(_ result: SearchThread) {
         title.stringValue = result.title; settled = ["completed", "idle"].contains(result.status)
-        title.font = .systemFont(ofSize: 14, weight: settled ? .regular : .medium); updateTextColor()
+        title.font = .systemFont(ofSize: 14, weight: settled ? .regular : .medium); updateAppearance()
         let detail = [result.projectTitle, result.environment, result.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · ")
         toolTip = [result.title, detail, result.path].filter { !$0.isEmpty }.joined(separator: "\n")
         setAccessibilityLabel(result.title); setAccessibilityHelp(detail)

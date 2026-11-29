@@ -11,11 +11,12 @@ final class ProjectIconTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         return root
     }
-    private func png(_ url: URL, red: CGFloat, green: CGFloat, size: Int = 128, height: Int? = nil) throws {
+    private func png(_ url: URL, red: CGFloat, green: CGFloat, alpha: CGFloat = 1, size: Int = 128, height: Int? = nil) throws {
         let height = height ?? size
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let context = try XCTUnwrap(CGContext(data: nil, width: size, height: height, bitsPerComponent: 8, bytesPerRow: size * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-        context.setFillColor(CGColor(red: red, green: green, blue: 0, alpha: 1)); context.fill(CGRect(x: 0, y: 0, width: size, height: height))
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let context = try XCTUnwrap(CGContext(data: nil, width: size, height: height, bitsPerComponent: 8, bytesPerRow: size * 4, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(try XCTUnwrap(CGColor(colorSpace: space, components: [red, green, 0, alpha]))); context.fill(CGRect(x: 0, y: 0, width: size, height: height))
         let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil))
         CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
@@ -26,7 +27,7 @@ final class ProjectIconTests: XCTestCase {
     private func pixel(_ image: CGImage) throws -> [UInt8] {
         var bytes = [UInt8](repeating: 0, count: 4)
         try bytes.withUnsafeMutableBytes { data in
-            let context = try XCTUnwrap(CGContext(data: data.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            let context = try XCTUnwrap(CGContext(data: data.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
             context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         }
         return bytes
@@ -37,28 +38,28 @@ final class ProjectIconTests: XCTestCase {
         try png(root.appendingPathComponent("public/favicon.png"), red: 0, green: 1)
         let cache = ProjectIconCache()
         for path in ["custom.png", root.appendingPathComponent("custom.png").path] {
-            let image = await cache.image(for: .init(project(root, icon: path)))
+            let image = await cache.entry(for: .init(project(root, icon: path)))?.image
             let bitmap = try XCTUnwrap(image)
             XCTAssertEqual(bitmap.width, 48); XCTAssertEqual(bitmap.height, 24)
             XCTAssertGreaterThan(try pixel(bitmap)[0], 240)
         }
-        let image = await cache.image(for: .init(project(root, icon: "missing.png")))
+        let image = await cache.entry(for: .init(project(root, icon: "missing.png")))?.image
         XCTAssertGreaterThan(try pixel(XCTUnwrap(image))[1], 240)
-        let empty = await cache.image(for: .init(project(root.appendingPathComponent("missing"))))
+        let empty = await cache.entry(for: .init(project(root.appendingPathComponent("missing"))))?.image
         XCTAssertNil(empty)
     }
     func testNativeSVGAndInvalidOrOversizedIcons() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 512 256\"><rect width=\"512\" height=\"256\" fill=\"#00ff00\"/></svg>"
         try Data(svg.utf8).write(to: root.appendingPathComponent("favicon.svg"))
-        let image = await ProjectIconCache().image(for: .init(project(root)))
+        let image = await ProjectIconCache().entry(for: .init(project(root)))?.image
         let bitmap = try XCTUnwrap(image)
         XCTAssertEqual(bitmap.width, 48); XCTAssertEqual(bitmap.height, 24)
         XCTAssertGreaterThan(try pixel(bitmap)[1], 240)
         try Data("not an image".utf8).write(to: root.appendingPathComponent("invalid.png"))
         try Data(repeating: 0, count: 2 * 1024 * 1024 + 1).write(to: root.appendingPathComponent("oversized.png"))
         for name in ["invalid.png", "oversized.png"] {
-            let fallback = await ProjectIconCache().image(for: .init(project(root, icon: name)))
+            let fallback = await ProjectIconCache().entry(for: .init(project(root, icon: name)))?.image
             XCTAssertGreaterThan(try pixel(XCTUnwrap(fallback))[1], 240)
         }
     }
@@ -76,7 +77,7 @@ final class ProjectIconTests: XCTestCase {
         }
         try Data("not an SVG".utf8).write(to: root.appendingPathComponent("app/icon.svg"))
         for (path, green) in candidates {
-            let image = await ProjectIconCache().image(for: .init(project(root)))
+            let image = await ProjectIconCache().entry(for: .init(project(root)))?.image
             let sample = try pixel(XCTUnwrap(image))
             XCTAssertGreaterThan(sample[green ? 1 : 0], 240, "Expected \(path) before later fallback locations")
             XCTAssertGreaterThan(Int(sample[green ? 1 : 0]) - Int(sample[green ? 0 : 1]), 200)
@@ -88,7 +89,7 @@ final class ProjectIconTests: XCTestCase {
         for (preferred, fallback) in [("app/favicon.png", "app/icon.png"), ("assets/icon.png", "assets/logo.png")] {
             try png(root.appendingPathComponent(preferred), red: 1, green: 0)
             try png(root.appendingPathComponent(fallback), red: 0, green: 1)
-            let image = await ProjectIconCache().image(for: .init(project(root)))
+            let image = await ProjectIconCache().entry(for: .init(project(root)))?.image
             XCTAssertGreaterThan(try pixel(XCTUnwrap(image))[0], 240, "Expected \(preferred) to win")
             try FileManager.default.removeItem(at: root.appendingPathComponent(preferred))
             try FileManager.default.removeItem(at: root.appendingPathComponent(fallback))
@@ -103,7 +104,7 @@ final class ProjectIconTests: XCTestCase {
             let target = root.appendingPathComponent(path)
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try FileManager.default.copyItem(at: fixture, to: target)
-            let image = await ProjectIconCache().image(for: .init(project(root)))
+            let image = await ProjectIconCache().entry(for: .init(project(root)))?.image
             let bitmap = try XCTUnwrap(image, "Expected native ICNS decoding from \(path)")
             XCTAssertLessThanOrEqual(max(bitmap.width, bitmap.height), 48)
             try FileManager.default.removeItem(at: target)
@@ -115,25 +116,87 @@ final class ProjectIconTests: XCTestCase {
         try png(root.appendingPathComponent("favicon.png"), red: 1, green: 0)
         let cancelled = Task {
             withUnsafeCurrentTask { $0?.cancel() }
-            return await cache.image(for: key)
+            return await cache.entry(for: key)?.image
         }
         let cancelledImage = await cancelled.value; XCTAssertNil(cancelledImage)
         let images = await withTaskGroup(of: CGImage?.self, returning: [CGImage?].self) { group in
-            for _ in 0..<20 { group.addTask { await cache.image(for: key) } }
+            for _ in 0..<20 { group.addTask { await cache.entry(for: key)?.image } }
             var values: [CGImage?] = []; for await image in group { values.append(image) }; return values
         }
         let first = try XCTUnwrap(images.first ?? nil)
         XCTAssertTrue(images.allSatisfy { $0 === first }, "Concurrent consumers should share a decoded thumbnail")
         try FileManager.default.removeItem(at: root.appendingPathComponent("favicon.png"))
-        let cached = await cache.image(for: key)
+        let cached = await cache.entry(for: key)?.image
         XCTAssertTrue(cached === first, "Hot scrolling must not reopen icon files")
         let missingRoot = root.appendingPathComponent("missing0"), missingKey = ProjectIconCache.Key(project(missingRoot))
-        let missing = await cache.image(for: missingKey); XCTAssertNil(missing)
+        let missing = await cache.entry(for: missingKey)?.image; XCTAssertNil(missing)
         try png(missingRoot.appendingPathComponent("favicon.png"), red: 0, green: 1)
-        let negativeHit = await cache.image(for: missingKey); XCTAssertNil(negativeHit, "Missing files should also be cached")
-        for index in 1...512 { _ = await cache.image(for: .init(project(root.appendingPathComponent("missing\(index)")))) }
-        let evicted = await cache.image(for: missingKey)
+        let negativeHit = await cache.entry(for: missingKey)?.image; XCTAssertNil(negativeHit, "Missing files should also be cached")
+        for index in 1...512 { _ = await cache.entry(for: .init(project(root.appendingPathComponent("missing\(index)"))))?.image }
+        let evicted = await cache.entry(for: missingKey)?.image
         XCTAssertNotNil(evicted, "The oldest miss must be evicted once the cache reaches its bound")
+    }
+    func testGrayscaleThumbnailsPreserveAlphaAndShareTheCacheEntry() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let cache = ProjectIconCache()
+        for (name, alpha) in [("partial.png", CGFloat(0.5)), ("transparent.png", CGFloat(0))] {
+            try png(root.appendingPathComponent(name), red: 1, green: 0, alpha: alpha, height: 64)
+            let key = ProjectIconCache.Key(project(root, icon: name))
+            let loaded = await cache.entry(for: key)
+            let entry = try XCTUnwrap(loaded), image = try XCTUnwrap(entry.image), grayscale = try XCTUnwrap(entry.grayscale)
+            XCTAssertEqual(grayscale.width, 48); XCTAssertEqual(grayscale.height, 24)
+            let original = try pixel(image), gray = try pixel(grayscale)
+            XCTAssertLessThanOrEqual(abs(Int(gray[0]) - Int(gray[1])), 1)
+            XCTAssertLessThanOrEqual(abs(Int(gray[1]) - Int(gray[2])), 1)
+            XCTAssertLessThanOrEqual(abs(Int(gray[3]) - Int(original[3])), 1, "Grayscale must preserve icon transparency")
+            if alpha > 0 {
+                XCTAssertGreaterThan(Int(original[0]) - Int(original[1]), 100)
+                XCTAssertGreaterThan(gray[0], 0); XCTAssertLessThan(gray[0], gray[3])
+                XCTAssertEqual(Int(gray[0]), 27, accuracy: 1, "Half-transparent red must use CSS grayscale brightness (0.2126 × 128)")
+            } else { XCTAssertEqual(gray[3], 0) }
+            try FileManager.default.removeItem(at: root.appendingPathComponent(name))
+            let reused = await cache.entry(for: key)
+            XCTAssertTrue(reused?.image === image)
+            XCTAssertTrue(reused?.grayscale === grayscale, "Hover consumers must reuse the same decoded grayscale thumbnail")
+        }
+    }
+    @MainActor func testGrayscaleSwitchingAndReuseDoNotReloadOrRestoreOldImages() async throws {
+        _ = NSApplication.shared
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        try png(root.appendingPathComponent("red.png"), red: 1, green: 0)
+        try png(root.appendingPathComponent("green.png"), red: 0, green: 1, height: 64)
+        for name in ["red.png", "green.png"] {
+            _ = await ProjectIconCache.shared.entry(for: .init(project(root, icon: name)))
+            try FileManager.default.removeItem(at: root.appendingPathComponent(name))
+        }
+        let view = ProjectIconView(frame: NSRect(x: 0, y: 0, width: 16, height: 16))
+        defer { view.reset() }
+        XCTAssertFalse(view.isGrayscale)
+        view.configure(project(root, icon: "red.png"))
+        let red = try XCTUnwrap(view.image)
+        view.isGrayscale = true
+        let gray = try XCTUnwrap(view.image)
+        XCTAssertFalse(gray === red)
+        var rect = view.bounds
+        let sample = try pixel(XCTUnwrap(gray.cgImage(forProposedRect: &rect, context: nil, hints: nil)))
+        XCTAssertLessThanOrEqual(abs(Int(sample[0]) - Int(sample[1])), 1)
+        XCTAssertLessThanOrEqual(abs(Int(sample[1]) - Int(sample[2])), 1)
+        for _ in 0..<5 {
+            view.isGrayscale = false; XCTAssertTrue(view.image === red)
+            view.isGrayscale = true; XCTAssertTrue(view.image === gray)
+        }
+        view.configure(project(root, icon: "green.png"))
+        let greenGray = try XCTUnwrap(view.image)
+        XCTAssertEqual(greenGray.size.width, greenGray.size.height * 2, accuracy: 0.01)
+        view.isGrayscale = false
+        let green = try XCTUnwrap(view.image?.cgImage(forProposedRect: &rect, context: nil, hints: nil))
+        XCTAssertGreaterThan(try pixel(green)[1], 240)
+        view.reset()
+        view.isGrayscale = true; XCTAssertNil(view.image)
+        view.isGrayscale = false; XCTAssertNil(view.image, "Reset must clear both image variants")
+        view.configure(project(root, icon: "missing.png"))
+        view.isGrayscale = true
+        XCTAssertNil(view.image, "A reused missing-icon row must not reveal either previous thumbnail")
     }
     @MainActor func testMonogramsAndReusedViewsRejectStaleIconLoads() async throws {
         _ = NSApplication.shared
@@ -182,6 +245,15 @@ final class ProjectIconTests: XCTestCase {
         XCTAssertGreaterThan(textRows.count, 15, "Both initials must draw fully inside the icon")
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(textRows.first), 16)
         XCTAssertLessThanOrEqual(try XCTUnwrap(textRows.last), 48)
+        view.isGrayscale = true
+        let gray = try render(.identity)
+        for offset in stride(from: 0, to: gray.count, by: 4) where gray[offset + 3] > 0 {
+            XCTAssertLessThanOrEqual(abs(Int(gray[offset]) - Int(gray[offset + 1])), 1)
+            XCTAssertLessThanOrEqual(abs(Int(gray[offset + 1]) - Int(gray[offset + 2])), 1)
+        }
+        XCTAssertTrue(stride(from: 3, to: gray.count, by: 4).contains { gray[$0] > 128 }, "Grayscale must retain visible initials")
+        view.isGrayscale = false
+        XCTAssertEqual(try render(.identity), expected, "Leaving grayscale must restore the original monogram colors")
     }
 
     @MainActor func testSVGIconDrawsAtOneAndTwoBackingScales() async throws {
@@ -213,7 +285,7 @@ final class ProjectIconTests: XCTestCase {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         try png(root.appendingPathComponent("custom.png"), red: 0, green: 1)
         let project = project(root, icon: "custom.png")
-        let cached = await ProjectIconCache.shared.image(for: .init(project))
+        let cached = await ProjectIconCache.shared.entry(for: .init(project))?.image
         XCTAssertNotNil(cached)
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [
