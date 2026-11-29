@@ -199,6 +199,7 @@ public struct ProjectSelector: View {
     let choose: (Project?) -> Void
     var maximumHeight: CGFloat = 368
     @State private var query = ""
+    @State private var searchFocused = true
     @State private var projects: [Project] = []
     @State private var projectIndices: [String: Int] = [:]
     @State private var projectsRevision = 0
@@ -218,11 +219,12 @@ public struct ProjectSelector: View {
     public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText))
-                PickerSearchField(text: $query, label: "Search projects", identifier: "project-selector-search", command: searchCommand).frame(maxWidth: .infinity)
+            HStack(spacing: 4) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText).opacity(0.55)).offset(y: 1)
+                PickerSearchField(text: $query, label: "Search projects", identifier: "project-selector-search", focused: $searchFocused, command: searchCommand).frame(maxWidth: .infinity)
             }
-                .frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6)
-            Divider().opacity(0.5).frame(height: 1).padding(.horizontal, 12)
+                .frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6).offset(y: -1)
+            Rectangle().fill(Color(nsColor: searchFocused ? CodeColor.pickerFocusRing : CodeColor.pickerBorder))
+                .frame(height: 1).padding(.horizontal, 12).offset(y: -1)
             ProjectSelectorRows(projects: projects, indices: projectIndices, revision: projectsRevision,
                 selected: selected, selection: selection, showsAll: loadedQuery?.isEmpty == true,
                 hasMore: hasMore, error: error?.message, loading: loading, resultsCurrent: resultsCurrent,
