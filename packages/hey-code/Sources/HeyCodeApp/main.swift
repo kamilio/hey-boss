@@ -329,7 +329,7 @@ import HeyCode
         }
         if let navigation {
             if let content = window.contentView,
-               let field = descendants(content).compactMap({ $0 as? NSTextField }).first(where: { $0.placeholderString == "Search" }) { window.makeFirstResponder(field) }
+               let field = descendants(content).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "sidebar-search" }) { window.makeFirstResponder(field) }
             navigation.search = "Typography"; await navigation.searchThreads()
             try await Task.sleep(for: .milliseconds(300))
             try await capture(window, path: directory + "/native-conversation-search.png")

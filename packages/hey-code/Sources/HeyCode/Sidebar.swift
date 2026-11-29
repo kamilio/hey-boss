@@ -10,7 +10,7 @@ public struct ProjectSidebar: View {
     @State private var searchSelection: String?
     @State private var searchScrollRequest = 0
     @State private var searchHovered = false
-    @FocusState private var searchFocused: Bool
+    @State private var searchFocused = false
     @FocusState private var projectFocused: Bool
     @State private var projectKeyboardFocus = true
     @State private var projectHovered = false
@@ -32,16 +32,7 @@ public struct ProjectSidebar: View {
             HStack(spacing: 4) {
                 HStack(spacing: 8) {
                     Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText))
-                    TextField("Search", text: $navigation.search, prompt: Text("Search").foregroundStyle(Color(nsColor: CodeColor.mutedText))).textFieldStyle(.plain)
-                        .font(.system(size: 14, weight: .medium)).focused($searchFocused)
-                        .accessibilityLabel("Search threads").accessibilityIdentifier("sidebar-search")
-                        .onSubmit(activateSearchSelection)
-                        .onKeyPress(.downArrow) { moveSearchSelection(1); return .handled }
-                        .onKeyPress(.upArrow) { moveSearchSelection(-1); return .handled }
-                        .onKeyPress(.escape) {
-                            guard !navigation.search.isEmpty else { return .ignored }
-                            navigation.search = ""; return .handled
-                        }
+                    SidebarSearchField(text: $navigation.search, focused: $searchFocused, command: searchCommand).frame(maxWidth: .infinity)
                     if !navigation.search.isEmpty {
                         Button { navigation.search = ""; searchFocused = true } label: {
                             Image(systemName: "xmark").resizable().frame(width: 12, height: 12)
@@ -129,6 +120,19 @@ public struct ProjectSidebar: View {
                 if page.items.count == 1, !page.hasMore { newChat(page.items[0].id) }
                 else { palette = .projects }
             } catch { if request == newThreadRequest { navigation.error = error.localizedDescription } }
+        }
+    }
+    private func searchCommand(_ command: Selector) -> Bool {
+        switch command {
+        case #selector(NSResponder.moveDown(_:)), #selector(NSResponder.moveUp(_:)):
+            guard navigation.searchResultsCurrent, !navigation.searchResults.isEmpty else { return false }
+            moveSearchSelection(command == #selector(NSResponder.moveDown(_:)) ? 1 : -1); return true
+        case #selector(NSResponder.insertNewline(_:)):
+            activateSearchSelection(); return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            guard !navigation.search.isEmpty else { return false }
+            navigation.search = ""; return true
+        default: return false
         }
     }
     private func moveSearchSelection(_ direction: Int) {

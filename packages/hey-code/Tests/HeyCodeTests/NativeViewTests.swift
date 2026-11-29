@@ -771,7 +771,7 @@ final class NativeViewTests: XCTestCase {
         }
         try await settle()
         let content = try XCTUnwrap(window.contentView)
-        let field = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.placeholderString == "Search" })
+        let field = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
         XCTAssertEqual(field.font?.pointSize, 14)
         XCTAssertTrue(window.makeFirstResponder(field))
         let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
@@ -846,7 +846,7 @@ final class NativeViewTests: XCTestCase {
         }
         try await settle()
         let content = try XCTUnwrap(window.contentView)
-        let field = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.placeholderString == "Search" })
+        let field = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
         XCTAssertTrue(window.makeFirstResponder(field))
         let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
         editor.insertText("Match", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()

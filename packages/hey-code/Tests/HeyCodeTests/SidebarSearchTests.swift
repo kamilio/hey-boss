@@ -1,0 +1,71 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import HeyCode
+
+final class SidebarSearchTests: XCTestCase {
+    @MainActor func testFocusAndMarkedTextSurviveViewUpdates() async throws {
+        _ = NSApplication.shared
+        var text = "Match", focused = false
+        func search() -> SidebarSearchField {
+            SidebarSearchField(text: Binding(get: { text }, set: { text = $0 }), focused: Binding(get: { focused }, set: { focused = $0 }), command: { _ in false })
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 80), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: search()); window.contentView = host
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(100))
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let field = try XCTUnwrap(descendants(host).compactMap { $0 as? NSTextField }.first)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        XCTAssertTrue(focused, "Focus styling must update before the user types")
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        XCTAssertFalse(focused, "Leaving an untouched search field must clear its focus styling")
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        editor.insertText("x", replacementRange: NSRange(location: 5, length: 0))
+        XCTAssertEqual(text, "Matchx")
+        text = "Match"; host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(editor.string, "Match", "A reset before the next view update must replace the native edit")
+        editor.setMarkedText("候補", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: 5, length: 0))
+        host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(editor.hasMarkedText(), "An unrelated view update must preserve composition")
+        XCTAssertEqual(editor.string, "Match候補")
+        editor.unmarkText(); XCTAssertTrue(window.makeFirstResponder(nil))
+        XCTAssertFalse(focused)
+        focused = true; host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(window.firstResponder === field.currentEditor(), "Clear-button focus requests must return to the search editor")
+    }
+
+    @MainActor func testCompositionKeepsSearchCommandsInTheTextEditor() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": (0..<3).map { ["id": "t\($0)", "projectId": "p", "title": "Match \($0)", "provider": "codex", "updatedAt": 3 - $0] as [String: Any] }])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await conversation.open("t2"); navigation.selectedThreadID = "t2"
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(180)); window.contentView?.layoutSubtreeIfNeeded() }
+        try await settle()
+        let content = try XCTUnwrap(window.contentView)
+        let field = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
+        for (characters, code) in [("\u{f701}", UInt16(125)), ("\u{f700}", 126), ("\r", 36), ("\u{1b}", 53)] {
+            navigation.search = ""; try await settle()
+            XCTAssertTrue(window.makeFirstResponder(field))
+            let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+            editor.insertText("Match", replacementRange: NSRange(location: 0, length: editor.string.utf16.count)); try await settle()
+            let table = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "sidebar-search-results" })
+            XCTAssertEqual(table.selectedRow, 0)
+            editor.setMarkedText("Match", selectedRange: NSRange(location: 5, length: 0), replacementRange: NSRange(location: 0, length: 5))
+            XCTAssertTrue(editor.hasMarkedText())
+            let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            window.sendEvent(key); try await settle()
+            XCTAssertEqual(navigation.search, "Match", "Key \(code) must not clear the query while composing")
+            XCTAssertEqual(table.selectedRow, 0, "Key \(code) must not move the search highlight while composing")
+            XCTAssertEqual(conversation.thread?.id, "t2", "Key \(code) must not open a search result while composing")
+            XCTAssertTrue(window.firstResponder === editor)
+            editor.unmarkText()
+        }
+    }
+}
