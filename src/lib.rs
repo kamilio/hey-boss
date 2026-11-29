@@ -4,6 +4,7 @@ pub mod agent_conversations;
 pub mod agent_guidance;
 pub(crate) mod agent_process;
 pub mod agent_runtime;
+pub mod agent_sessions;
 mod agent_transcript;
 pub mod agents;
 pub mod artifacts;

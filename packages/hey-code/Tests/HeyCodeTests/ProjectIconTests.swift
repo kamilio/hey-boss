@@ -48,6 +48,19 @@ final class ProjectIconTests: XCTestCase {
         let empty = await cache.entry(for: .init(project(root.appendingPathComponent("missing"))))?.image
         XCTAssertNil(empty)
     }
+    func testRemoteProjectCannotReadMatchingLocalCheckoutFavicon() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        try png(root.appendingPathComponent("favicon.png"), red: 1, green: 0)
+        var remote = project(root, icon: "favicon.png"); remote.localFilesAvailable = false
+        let remoteImage = await ProjectIconCache().entry(for: .init(remote))?.image
+        XCTAssertNil(remoteImage)
+        remote.iconPath = root.appendingPathComponent("favicon.png").path
+        let cached = await ProjectIconCache().entry(for: .init(remote))?.image
+        XCTAssertNotNil(cached, "An explicit locally cached icon remains usable")
+        remote.iconPath = nil; remote.localFilesAvailable = true
+        let local = await ProjectIconCache().entry(for: .init(remote))?.image
+        XCTAssertNotNil(local)
+    }
     func testNativeSVGAndInvalidOrOversizedIcons() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 512 256\"><rect width=\"512\" height=\"256\" fill=\"#00ff00\"/></svg>"

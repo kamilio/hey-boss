@@ -1,0 +1,1252 @@
+//! Durable execution bindings, command receipts, and bounded transcript projection.
+use super::*;
+use rusqlite::Transaction;
+
+pub(super) fn schema(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS execution_targets (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id), host TEXT NOT NULL,
+        node_id TEXT NOT NULL, cwd TEXT NOT NULL, repository TEXT NOT NULL,
+        available INTEGER NOT NULL DEFAULT 1, error TEXT, local_files INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS imported_sessions (
+        thread_id TEXT PRIMARY KEY REFERENCES threads(id), cwd TEXT NOT NULL, reference TEXT);
+        CREATE TABLE IF NOT EXISTS executions (
+        thread_id TEXT PRIMARY KEY REFERENCES threads(id), host TEXT NOT NULL, node_id TEXT NOT NULL,
+        session TEXT NOT NULL, launch TEXT NOT NULL, state TEXT NOT NULL DEFAULT '{}',
+        cursor INTEGER NOT NULL DEFAULT 0, assistant_id TEXT, final_id TEXT,
+        requests TEXT NOT NULL DEFAULT '[]', phase TEXT, error TEXT, active INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(node_id,host,session));
+        CREATE INDEX IF NOT EXISTS execution_active ON executions(thread_id) WHERE active=1;
+        CREATE TABLE IF NOT EXISTS execution_commands (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL REFERENCES executions(thread_id),
+        request_id TEXT NOT NULL, action TEXT NOT NULL, payload TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending', receipt TEXT, UNIQUE(thread_id,request_id));
+        CREATE TABLE IF NOT EXISTS execution_drafts (
+        thread_id TEXT PRIMARY KEY REFERENCES drafts(thread_id) ON DELETE CASCADE, request_id TEXT NOT NULL,
+        FOREIGN KEY(thread_id,request_id) REFERENCES execution_commands(thread_id,request_id));
+        CREATE TABLE IF NOT EXISTS execution_subagents (
+        thread_id TEXT NOT NULL REFERENCES executions(thread_id), provider_id TEXT NOT NULL,
+        child_id TEXT NOT NULL UNIQUE REFERENCES threads(id), parent_provider_id TEXT, run_id TEXT,
+        PRIMARY KEY(thread_id,provider_id));
+        CREATE INDEX IF NOT EXISTS execution_subagent_parent ON execution_subagents(thread_id,parent_provider_id);
+        CREATE INDEX IF NOT EXISTS execution_pending ON execution_commands(sequence)
+        WHERE status IN ('pending','queued','running','uncertain');
+        CREATE INDEX IF NOT EXISTS execution_thread_pending ON execution_commands(thread_id,sequence)
+        WHERE status IN ('pending','queued','running','uncertain');
+        CREATE TRIGGER IF NOT EXISTS execution_target_insert AFTER INSERT ON execution_targets BEGIN
+            INSERT INTO project_revisions(id,revision) VALUES(new.project_id,(SELECT COALESCE(MAX(revision),0)+1 FROM project_revisions)) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision;
+        END;
+        CREATE TRIGGER IF NOT EXISTS execution_target_local_update AFTER UPDATE OF local_files ON execution_targets WHEN old.local_files IS NOT new.local_files BEGIN
+            INSERT INTO project_revisions(id,revision) VALUES(new.project_id,(SELECT COALESCE(MAX(revision),0)+1 FROM project_revisions)) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision;
+        END;")?;
+    Ok(())
+}
+fn parse(text: String) -> Value {
+    serde_json::from_str(&text).unwrap_or(Value::Null)
+}
+fn binding(db: &Connection, id: &str) -> Result<Option<Value>> {
+    Ok(db.query_row("SELECT host,node_id,session,launch,state,cursor,requests,phase,error,active FROM executions WHERE thread_id=?1", [id], |r| Ok(json!({
+        "threadId":id,"host":r.get::<_,String>(0)?,"nodeId":r.get::<_,String>(1)?,"session":r.get::<_,String>(2)?,
+        "launch":parse(r.get(3)?),"state":parse(r.get(4)?),"cursor":r.get::<_,i64>(5)?,"requests":parse(r.get(6)?),
+        "phase":r.get::<_,Option<String>>(7)?,"error":r.get::<_,Option<String>>(8)?,"active":r.get::<_,bool>(9)?
+    }))).optional()?)
+}
+fn command(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(
+        json!({"threadId":r.get::<_,String>(0)?,"requestId":r.get::<_,String>(1)?,"action":r.get::<_,String>(2)?,"payload":parse(r.get(3)?),"status":r.get::<_,String>(4)?,"receipt":r.get::<_,Option<String>>(5)?.map(parse),"sequence":r.get::<_,i64>(6)?}),
+    )
+}
+fn target(db: &Connection, id: &str) -> Result<Option<Value>> {
+    Ok(db.query_row("SELECT host,node_id,cwd,repository,available,error,local_files FROM execution_targets WHERE project_id=?1",[id],|r| Ok(json!({"host":r.get::<_,String>(0)?,"nodeId":r.get::<_,String>(1)?,"cwd":r.get::<_,String>(2)?,"repository":r.get::<_,String>(3)?,"available":r.get::<_,bool>(4)?,"error":r.get::<_,Option<String>>(5)?,"localFilesAvailable":r.get::<_,bool>(6)?}))).optional()?)
+}
+impl Store {
+    pub(super) fn project_local_files(&self, project: &mut Value, id_key: &str) -> Result<()> {
+        if let Some(id) = project[id_key].as_str() {
+            let local: Option<bool> = self
+                .db
+                .prepare_cached("SELECT local_files FROM execution_targets WHERE project_id=?1")?
+                .query_row([id], |r| r.get(0))
+                .optional()?;
+            if let Some(local) = local {
+                project["localFilesAvailable"] = json!(local);
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn execution(&mut self, v: &Value) -> Result<Value> {
+        match string(v, "op")? {
+            "executionTargets" => {
+                let items = v["items"]
+                    .as_array()
+                    .or_else(|| v["targets"].as_array())
+                    .ok_or("Missing targets")?;
+                if items.len() > 1000 {
+                    return Err("Write at most 1000 targets per batch".into());
+                }
+                let tx = self.db.transaction()?;
+                let mut ids = Vec::with_capacity(items.len());
+                for t in items {
+                    let id = string(t, "id")?;
+                    let host = string(t, "host")?;
+                    let node = string(t, "node_id")?;
+                    let cwd = string(t, "cwd")?;
+                    if !Path::new(cwd).is_absolute() {
+                        return Err("Target cwd must be resolved on its owning machine".into());
+                    }
+                    let title = t["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(cwd);
+                    tx.execute("INSERT INTO projects(id,title,path,environment) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET title=excluded.title,path=excluded.path,environment=excluded.environment WHERE title IS NOT excluded.title OR path IS NOT excluded.path OR environment IS NOT excluded.environment",params![id,title,cwd,if host=="local" {""} else {host}])?;
+                    tx.execute("INSERT INTO execution_targets(project_id,host,node_id,cwd,repository,available,error,local_files) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(project_id) DO UPDATE SET host=excluded.host,node_id=excluded.node_id,cwd=excluded.cwd,repository=excluded.repository,available=excluded.available,error=excluded.error,local_files=excluded.local_files",params![id,host,node,cwd,t["repository"].as_str().unwrap_or(""),t["available"].as_bool().unwrap_or(true),t["error"].as_str(),t["local"].as_bool().unwrap_or(false)])?;
+                    ids.push(id);
+                }
+                tx.commit()?;
+                Ok(json!({"ids":ids}))
+            }
+            "executionTarget" => Ok(json!({"target":target(&self.db,string(v,"projectId")?)?})),
+            "threadExecution" => {
+                let id = string(v, "threadId")?;
+                let owner: Option<String> = self
+                    .db
+                    .query_row(
+                        "SELECT thread_id FROM execution_subagents WHERE child_id=?1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                Ok(json!({"execution":binding(&self.db,id)?,"ownerThreadId":owner}))
+            }
+            "bindExecution" => self.bind_execution(v),
+            "enqueueExecution" => self.enqueue_execution(v),
+            "executionCommands" => {
+                let mut stmt=self.db.prepare_cached("SELECT thread_id,request_id,action,payload,status,receipt,sequence FROM execution_commands WHERE status IN ('pending','queued','running','uncertain') AND (?1 IS NULL OR thread_id=?1) AND sequence>?3 ORDER BY sequence LIMIT ?2")?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            v["threadId"].as_str(),
+                            (limit(v) + 1) as i64,
+                            v["after"].as_i64().unwrap_or(0)
+                        ],
+                        command,
+                    )?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(
+                    json!({"hasMore":rows.len()>limit(v),"commands":rows.into_iter().take(limit(v)).collect::<Vec<_>>()}),
+                )
+            }
+            "executionActive" => {
+                let mut stmt=self.db.prepare_cached("SELECT thread_id FROM executions WHERE active=1 AND thread_id>?1 ORDER BY thread_id LIMIT ?2")?;
+                let ids = stmt
+                    .query_map(
+                        params![
+                            v["afterThreadId"].as_str().unwrap_or(""),
+                            (limit(v) + 1) as i64
+                        ],
+                        |r| r.get::<_, String>(0),
+                    )?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let more = ids.len() > limit(v);
+                let executions = ids
+                    .into_iter()
+                    .take(limit(v))
+                    .map(|id| binding(&self.db, &id))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!({"executions":executions,"hasMore":more}))
+            }
+            "executionReceipt" => {
+                let id = string(v, "threadId")?;
+                let request = string(v, "requestId")?;
+                let tx = self.db.transaction()?;
+                apply_receipt(&tx, id, request, &v["receipt"])?;
+                refresh_activity(&tx, id)?;
+                tx.commit()?;
+                Ok(json!({"execution":binding(&self.db,id)?}))
+            }
+            "executionDraftCommand" => Ok(
+                json!({"command":draft_command(&self.db,string(v,"threadId")?,v["text"].as_str())?}),
+            ),
+            "acknowledgeExecution" => {
+                let id = string(v, "threadId")?;
+                let request = string(v, "requestId")?;
+                let tx = self.db.transaction()?;
+                let accepted:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM execution_commands WHERE thread_id=?1 AND request_id=?2 AND status IN ('queued','running','completed'))",params![id,request],|r|r.get(0))?;
+                if !accepted {
+                    return Err("The draft command has not been accepted".into());
+                }
+                let cleared = if v["clearDraft"] != false {
+                    tx.execute("DELETE FROM drafts WHERE thread_id=?1 AND EXISTS(SELECT 1 FROM execution_drafts WHERE thread_id=?1 AND request_id=?2)",params![id,request])?>0
+                } else {
+                    false
+                };
+                tx.execute(
+                    "DELETE FROM execution_drafts WHERE thread_id=?1 AND request_id=?2",
+                    params![id, request],
+                )?;
+                tx.commit()?;
+                Ok(json!({"cleared":cleared}))
+            }
+            "applyExecutionEvents" => self.apply_execution_events(v),
+            _ => unreachable!(),
+        }
+    }
+    fn bind_execution(&mut self, v: &Value) -> Result<Value> {
+        let id = string(v, "threadId")?;
+        if let Some(execution) = binding(&self.db, id)? {
+            return Ok(json!({"execution":execution}));
+        }
+        let session = string(v, "session")?;
+        if session.len() > 512 || session.chars().any(char::is_control) {
+            return Err("Invalid execution session".into());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (project, provider, model, effort, overridden,parent): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            bool,
+            Option<String>,
+        ) = tx.query_row(
+            "SELECT project_id,provider,model,effort,model_override,parent_id FROM threads WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,r.get(5)?)),
+        )?;
+        if effort.is_some() && overridden && provider != "codex" {
+            return Err("This provider does not support a reasoning effort selection".into());
+        }
+        let imported: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT cwd,reference FROM imported_sessions WHERE thread_id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if parent.is_some() && imported.is_none() {
+            return Err("This subagent has no independently verified resume identity".into());
+        }
+        let (host, node, cwd, resume) = if let Some((cwd, reference)) = imported {
+            let reference = reference
+                .ok_or("This imported subagent cannot be resumed as its parent session")?;
+            ("local".to_owned(), String::new(), cwd, parse(reference))
+        } else {
+            let t = target(&tx, &project)?
+                .ok_or("Select a configured execution project before starting this chat")?;
+            if !t["available"].as_bool().unwrap_or(false) {
+                return Err(t["error"]
+                    .as_str()
+                    .unwrap_or("The execution host is unavailable")
+                    .into());
+            }
+            let node = t["nodeId"].as_str().unwrap_or("");
+            let host = if node.is_empty() {
+                string(&t, "host")?
+            } else {
+                node
+            };
+            (
+                host.to_owned(),
+                node.to_owned(),
+                string(&t, "cwd")?.to_owned(),
+                Value::Null,
+            )
+        };
+        if !Path::new(&cwd).is_absolute() {
+            return Err("Execution cwd must be absolute on its owning machine".into());
+        }
+        let mut launch = json!({"provider":provider,"cwd":cwd});
+        if let Some(model) = model {
+            launch["model"] = json!({"id":model});
+        }
+        if provider == "codex" {
+            if let Some(effort) = effort {
+                launch["effort"] = json!(effort);
+            }
+        }
+        if !resume.is_null() {
+            launch["resume"] = resume;
+        }
+        tx.execute(
+            "INSERT INTO executions(thread_id,host,node_id,session,launch) VALUES(?1,?2,?3,?4,?5)",
+            params![id, host, node, session, launch.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(json!({"execution":binding(&self.db,id)?}))
+    }
+    fn enqueue_execution(&mut self, v: &Value) -> Result<Value> {
+        let id = string(v, "threadId")?;
+        let request = string(v, "requestId")?;
+        let action = string(v, "action")?;
+        if ![
+            "start",
+            "prompt",
+            "steer",
+            "queue",
+            "interrupt",
+            "decide",
+            "input",
+            "goal",
+            "stop",
+        ]
+        .contains(&action)
+        {
+            return Err("Unknown execution action".into());
+        }
+        let payload = v["payload"]
+            .as_object()
+            .ok_or("Command payload must be an object")?;
+        if ["kind", "host", "session", "action", "request_id", "id"]
+            .iter()
+            .any(|k| payload.contains_key(*k))
+        {
+            return Err("Command payload contains reserved routing fields".into());
+        }
+        let payload = Value::Object(payload.clone()).to_string();
+        if payload.len() > 8 * 1024 * 1024 {
+            return Err("Command payload exceeds 8 MiB".into());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let old=tx.query_row("SELECT thread_id,request_id,action,payload,status,receipt,sequence FROM execution_commands WHERE thread_id=?1 AND request_id=?2",params![id,request],command).optional()?;
+        if let Some(old) = old {
+            if old["action"] != action || old["payload"].to_string() != payload {
+                return Err("Request identity already belongs to a different command".into());
+            }
+            return Ok(json!({"command":old}));
+        }
+        let user_command = ["prompt", "steer", "queue"].contains(&action);
+        if user_command
+            && let Some(text) = v["payload"]["text"].as_str()
+            && let Some(saved) = draft_command(&tx, id, Some(text))?
+        {
+            return Ok(json!({"command":saved}));
+        }
+        tx.execute("INSERT INTO execution_commands(thread_id,request_id,action,payload) VALUES(?1,?2,?3,?4)",params![id,request,action,payload])?;
+        if user_command && let Some(text) = v["payload"]["text"].as_str() {
+            tx.execute("INSERT INTO execution_drafts(thread_id,request_id) SELECT thread_id,?2 FROM drafts WHERE thread_id=?1 AND text=?3 ON CONFLICT(thread_id) DO NOTHING",params![id,request,text])?;
+        }
+        refresh_activity(&tx, id)?;
+        let result=tx.query_row("SELECT thread_id,request_id,action,payload,status,receipt,sequence FROM execution_commands WHERE thread_id=?1 AND request_id=?2",params![id,request],command)?;
+        tx.commit()?;
+        Ok(json!({"command":result}))
+    }
+    fn apply_execution_events(&mut self, v: &Value) -> Result<Value> {
+        let id = string(v, "threadId")?;
+        let response = &v["response"];
+        let events = response["events"]
+            .as_array()
+            .ok_or("Missing execution events")?;
+        if events.len() > 200 {
+            return Err("Apply at most 200 execution events per batch".into());
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let session: String = tx.query_row(
+            "SELECT session FROM executions WHERE thread_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        if response["session"] != session {
+            return Err("Execution response belongs to a different session".into());
+        }
+        let (mut cursor, mut assistant, mut final_id, requests): (
+            i64,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = tx.query_row(
+            "SELECT cursor,assistant_id,final_id,requests FROM executions WHERE thread_id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let saved_cursor = cursor;
+        let mut requests = serde_json::from_str::<Vec<Value>>(&requests)?;
+        let mut applied = 0;
+        let mut delta: Option<(i64, String)> = None;
+        for envelope in events {
+            let sequence = envelope["sequence"]
+                .as_i64()
+                .filter(|s| *s > 0)
+                .ok_or("Invalid event sequence")?;
+            if sequence <= cursor {
+                continue;
+            }
+            if sequence != cursor + 1 {
+                return Err("Execution events contain a gap; fetch from the saved cursor".into());
+            }
+            if let Some(text) = envelope["event"]["TextDelta"]["text"].as_str() {
+                delta
+                    .get_or_insert_with(|| (sequence, String::new()))
+                    .1
+                    .push_str(text);
+            } else {
+                if let Some((first, text)) = delta.take() {
+                    project_event(
+                        &tx,
+                        id,
+                        first,
+                        &json!({"TextDelta":{"text":text}}),
+                        &mut assistant,
+                        &mut final_id,
+                        &mut requests,
+                    )?;
+                }
+                project_event(
+                    &tx,
+                    id,
+                    sequence,
+                    &envelope["event"],
+                    &mut assistant,
+                    &mut final_id,
+                    &mut requests,
+                )?;
+            }
+            cursor = sequence;
+            applied += 1;
+        }
+        if let Some((first, text)) = delta {
+            project_event(
+                &tx,
+                id,
+                first,
+                &json!({"TextDelta":{"text":text}}),
+                &mut assistant,
+                &mut final_id,
+                &mut requests,
+            )?;
+        }
+        if let Some(remote_cursor) = response["cursor"].as_i64() {
+            if remote_cursor > cursor {
+                return Err("Event cursor advances beyond supplied events".into());
+            }
+        }
+        let previous: String = tx.query_row(
+            "SELECT state FROM executions WHERE thread_id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        let fresh = response["cursor"]
+            .as_i64()
+            .is_none_or(|c| c >= saved_cursor);
+        let state = response
+            .get("state")
+            .filter(|s| s.is_object() && fresh)
+            .cloned()
+            .unwrap_or_else(|| parse(previous));
+        // Snapshot state can be ahead of this bounded page. Keep payloads only while
+        // their request still exists; later pages will supply any unseen live request.
+        if response["has_more"] != true
+            && fresh
+            && let Some(pending) = state["pending_requests"].as_array()
+        {
+            requests.retain(|r| pending.contains(&r["id"]));
+        }
+        tx.execute("UPDATE executions SET cursor=?2,assistant_id=?3,final_id=?4,requests=?5,state=?6,phase=CASE WHEN ?9 THEN coalesce(?7,phase) ELSE phase END,error=CASE WHEN ?9 THEN ?8 ELSE error END WHERE thread_id=?1",params![id,cursor,assistant,final_id,serde_json::to_string(&requests)?,state.to_string(),response["phase"].as_str(),response["error"].as_str(),fresh])?;
+        refresh_activity(&tx, id)?;
+        if let Some(goal) = state.get("goal").filter(|g| g.is_object()) {
+            tx.execute(
+                "UPDATE threads SET goal=?2 WHERE id=?1 AND goal IS NOT ?2",
+                params![id, goal.to_string()],
+            )?;
+        }
+        if applied > 0 {
+            tx.execute(
+                "UPDATE threads SET updated_at=unixepoch() WHERE id=?1",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(json!({"execution":binding(&self.db,id)?,"applied":applied}))
+    }
+}
+fn draft_command(db: &Connection, id: &str, text: Option<&str>) -> Result<Option<Value>> {
+    Ok(db.query_row("SELECT c.thread_id,c.request_id,c.action,c.payload,c.status,c.receipt,c.sequence FROM execution_drafts d JOIN drafts draft ON draft.thread_id=d.thread_id JOIN execution_commands c ON c.thread_id=d.thread_id AND c.request_id=d.request_id WHERE d.thread_id=?1 AND (?2 IS NULL OR draft.text=?2)",params![id,text],command).optional()?)
+}
+fn refresh_activity(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    let (state, waiting): (String, bool) = tx.query_row(
+        "SELECT state,json_array_length(requests)>0 FROM executions WHERE thread_id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let state = parse(state);
+    // Preserve the exact partial-index predicate, then exclude uncertain deliveries.
+    let queued:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM execution_commands WHERE thread_id=?1 AND status IN ('pending','queued','running','uncertain') AND status!='uncertain')",[id],|r|r.get(0))?;
+    let active = queued
+        || (state["outcome_uncertain"] != true
+            && state["stopped"] != true
+            && (state["turn"].is_string() || waiting || state["goal"]["status"] == "active"));
+    let status = if state["outcome_uncertain"] == true {
+        "failed"
+    } else if waiting {
+        "waiting"
+    } else if state["turn"].is_string() {
+        "running"
+    } else if queued {
+        "queued"
+    } else {
+        "idle"
+    };
+    tx.execute(
+        "UPDATE executions SET active=?2 WHERE thread_id=?1 AND active IS NOT ?2",
+        params![id, active],
+    )?;
+    tx.execute(
+        "UPDATE threads SET status=?2 WHERE id=?1 AND status IS NOT ?2",
+        params![id, status],
+    )?;
+    Ok(())
+}
+fn put(
+    tx: &Transaction<'_>,
+    thread: &str,
+    id: &str,
+    kind: &str,
+    text: &str,
+    status: &str,
+) -> Result<()> {
+    tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,text_chars,status) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(thread_id,item_id) DO UPDATE SET kind=excluded.kind,text=excluded.text,text_chars=excluded.text_chars,status=excluded.status,revision=messages.revision+1 WHERE kind IS NOT excluded.kind OR text IS NOT excluded.text OR status IS NOT excluded.status",params![thread,id,kind,text,text.chars().count() as i64,status])?;
+    Ok(())
+}
+fn apply_receipt(tx: &Transaction<'_>, id: &str, request: &str, receipt: &Value) -> Result<()> {
+    let status = string(receipt, "status")?;
+    if ![
+        "pending",
+        "queued",
+        "running",
+        "completed",
+        "failed",
+        "uncertain",
+        "cancelled",
+    ]
+    .contains(&status)
+    {
+        return Err("Invalid command receipt status".into());
+    }
+    if let Some(receipt_id) = receipt["request_id"].as_str() {
+        if receipt_id != request {
+            return Err("Receipt belongs to a different request".into());
+        }
+    }
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT status FROM execution_commands WHERE thread_id=?1 AND request_id=?2",
+            params![id, request],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if previous
+        .as_deref()
+        .is_some_and(|old| ["completed", "failed", "cancelled"].contains(&old) && old != status)
+    {
+        return Ok(());
+    }
+    tx.execute("UPDATE execution_commands SET status=?3,receipt=?4 WHERE thread_id=?1 AND request_id=?2 AND (status NOT IN ('completed','failed','cancelled') OR status=?3)",params![id,request,status,receipt.to_string()])?;
+    if ["failed", "cancelled"].contains(&status) {
+        tx.execute(
+            "DELETE FROM execution_drafts WHERE thread_id=?1 AND request_id=?2",
+            params![id, request],
+        )?;
+    }
+    tx.execute("UPDATE messages SET status=?3,revision=revision+1 WHERE thread_id=?1 AND item_id=?2 AND status IS NOT ?3 AND status NOT IN ('','failed','cancelled')",params![id,format!("execution:user:{request}"),if status=="completed" {""} else {status}])?;
+    Ok(())
+}
+fn project_event(
+    tx: &Transaction<'_>,
+    thread: &str,
+    sequence: i64,
+    event: &Value,
+    assistant: &mut Option<String>,
+    final_id: &mut Option<String>,
+    requests: &mut Vec<Value>,
+) -> Result<()> {
+    if let Some(reference) = event.get("Session").filter(|r| r.is_object()) {
+        tx.execute(
+            "UPDATE executions SET state=json_set(state,'$.session',json(?2)) WHERE thread_id=?1",
+            params![thread, reference.to_string()],
+        )?;
+    }
+    if let Some(child) = event.get("Subagent") {
+        project_subagent(tx, thread, child)?;
+    }
+    if event.get("TurnStarted").is_some() {
+        *assistant = None;
+        *final_id = None;
+    }
+    if let Some(delta) = event.get("TextDelta") {
+        let id = assistant.get_or_insert_with(|| format!("execution:assistant:{sequence}"));
+        let text = delta["text"].as_str().ok_or("Invalid text delta")?;
+        tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,text_chars,status) VALUES(?1,?2,'assistant',?3,?4,'streaming') ON CONFLICT(thread_id,item_id) DO UPDATE SET text=text||excluded.text,text_chars=text_chars+excluded.text_chars,revision=revision+1",params![thread,id.as_str(),text,text.chars().count() as i64])?;
+        *final_id = Some(id.clone());
+    }
+    if let Some(message) = event.get("Message") {
+        let role = string(message, "role")?;
+        let text = message["text"].as_str().ok_or("Invalid message text")?;
+        if role == "assistant" {
+            let id = assistant
+                .take()
+                .unwrap_or_else(|| format!("execution:assistant:{sequence}"));
+            put(tx, thread, &id, "assistant", text, "")?;
+            *final_id = Some(id);
+        } else if role == "user" {
+            let id = message["request_id"]
+                .as_str()
+                .map(|r| format!("execution:user:{r}"))
+                .unwrap_or_else(|| format!("execution:user:{sequence}"));
+            put(
+                tx,
+                thread,
+                &id,
+                "user",
+                text,
+                message["status"].as_str().unwrap_or(""),
+            )?;
+        }
+    }
+    if let Some(tool) = event.get("ToolStarted") {
+        let id = format!("execution:tool:{}", string(tool, "id")?);
+        let text = format!(
+            "{}\n{}",
+            tool["name"].as_str().unwrap_or("Tool"),
+            tool["input"]
+        );
+        put(tx, thread, &id, "tool", &text, "running")?;
+        *assistant = None;
+    }
+    if let Some(tool) = event.get("ToolCompleted") {
+        let id = format!("execution:tool:{}", string(tool, "id")?);
+        let text = tool["output"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| tool["output"].to_string());
+        put(
+            tx,
+            thread,
+            &id,
+            "tool",
+            &text,
+            if tool["failed"] == true {
+                "failed"
+            } else {
+                "completed"
+            },
+        )?;
+    }
+    for (tag, kind) in [("Approval", "approval"), ("Input", "input")] {
+        if let Some(request) = event.get(tag) {
+            let id = string(request, "id")?;
+            requests.retain(|r| r["id"] != id);
+            requests.push(json!({"id":id,"kind":kind,"payload":request["payload"],"approvalKind":request["kind"]}));
+        }
+    }
+    if let Some(cancelled) = event.get("RequestCancelled") {
+        requests.retain(|r| r["id"] != cancelled["id"]);
+    }
+    if let Some(turn) = event.get("TurnCompleted") {
+        let output = turn["output"].as_str().unwrap_or("");
+        let block = assistant.take().or_else(|| final_id.clone());
+        if let Some(block) = block {
+            if !output.is_empty() {
+                put(tx, thread, &block, "assistant", output, "")?;
+            } else {
+                tx.execute("UPDATE messages SET status='',revision=revision+1 WHERE thread_id=?1 AND item_id=?2 AND status!=''",params![thread,block])?;
+            }
+        } else if !output.is_empty() {
+            put(
+                tx,
+                thread,
+                &format!("execution:assistant:{sequence}"),
+                "assistant",
+                output,
+                "",
+            )?;
+        }
+        *final_id = None;
+        requests.clear();
+    }
+    if let Some(goal) = event.get("Goal") {
+        if goal.is_object() {
+            tx.execute(
+                "UPDATE threads SET goal=?2 WHERE id=?1",
+                params![thread, goal.to_string()],
+            )?;
+        }
+    }
+    if let Some(receipt) = event.get("Command") {
+        if let Some(request) = receipt["request_id"].as_str() {
+            apply_receipt(tx, thread, request, receipt)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn setup() -> Store {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        s.call(&json!({"op":"executionTargets","items":[{"id":"target","host":"local","node_id":"server-node","cwd":"/srv/repo","repository":"owner/repo","title":"Repo"}]})).unwrap();
+        s.call(&json!({"op":"write","threads":[{"id":"t","projectId":"target","provider":"codex","title":"Chat"}]})).unwrap();
+        s.call(&json!({"op":"bindExecution","threadId":"t","session":"owned-chat"}))
+            .unwrap();
+        s
+    }
+    fn project(s: &mut Store, events: Value) -> Value {
+        let events = events.as_array().unwrap();
+        let cursor = events.last().unwrap()["sequence"].clone();
+        s.call(&json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"owned-chat","events":events,"cursor":cursor}})).unwrap()
+    }
+    fn items(s: &mut Store) -> Vec<Value> {
+        s.call(&json!({"op":"messages","threadId":"t"})).unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+    #[test]
+    fn binding_routes_by_node_and_freezes_project_provider_model() {
+        let mut s = setup();
+        let e = s
+            .call(&json!({"op":"threadExecution","threadId":"t"}))
+            .unwrap()["execution"]
+            .clone();
+        assert_eq!(e["host"], "server-node");
+        assert_eq!(e["launch"], json!({"provider":"codex","cwd":"/srv/repo"}));
+        s.call(&json!({"op":"executionTargets","items":[{"id":"target","host":"new-alias","node_id":"new-node","cwd":"/other","repository":"owner/repo","title":"Repo","available":false,"error":"Offline"}]})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"bindExecution","threadId":"t","session":"other"}))
+                .unwrap()["execution"],
+            e
+        );
+        assert!(s.call(&json!({"op":"write","threads":[{"id":"t","projectId":"target","provider":"claude","title":"Chat"}]})).is_err());
+        assert!(s.call(&json!({"op":"write","threads":[{"id":"t","projectId":"target","provider":"codex","model":"other","title":"Chat"}]})).is_err());
+        s.call(&json!({"op":"write","threads":[{"id":"other","projectId":"target","provider":"codex","title":"New"}]})).unwrap();
+        assert!(
+            s.call(&json!({"op":"bindExecution","threadId":"other","session":"other"}))
+                .is_err()
+        );
+    }
+    #[test]
+    fn outbox_deduplicates_identity_and_preserves_intentional_repeated_prompts() {
+        let mut s = setup();
+        let enqueue = |request: &str| json!({"op":"enqueueExecution","threadId":"t","requestId":request,"action":"prompt","payload":{"text":"again"}});
+        let command = s.call(&enqueue("one")).unwrap()["command"].clone();
+        assert_eq!(command["status"], "pending");
+        assert_eq!(s.call(&enqueue("one")).unwrap()["command"], command);
+        assert!(s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"one","action":"prompt","payload":{"text":"different"}})).is_err());
+        s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"one","receipt":{"request_id":"one","status":"uncertain"}})).unwrap();
+        assert_eq!(
+            s.call(&enqueue("one")).unwrap()["command"]["requestId"],
+            "one"
+        );
+        assert_eq!(
+            s.call(&json!({"op":"executionCommands"})).unwrap()["commands"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"one","receipt":{"request_id":"one","status":"completed"}})).unwrap();
+        assert_eq!(
+            s.call(&enqueue("two")).unwrap()["command"]["requestId"],
+            "two"
+        );
+        // Delayed queued receipt cannot resurrect a terminal command.
+        s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"one","receipt":{"request_id":"one","status":"queued"}})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"executionCommands"})).unwrap()["commands"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    #[test]
+    fn event_pages_deduplicate_streaming_messages_tools_and_turn_output() {
+        let mut s = setup();
+        let page = json!([
+            {"sequence":1,"event":{"Message":{"role":"user","text":"Hello","request_id":"prompt-1","status":"queued"}}},
+            {"sequence":2,"event":{"TurnStarted":{"id":"turn-1"}}},
+            {"sequence":3,"event":{"TextDelta":{"text":"First"}}}
+        ]);
+        assert_eq!(project(&mut s, page.clone())["applied"], 3);
+        assert_eq!(project(&mut s, page)["applied"], 0);
+        project(
+            &mut s,
+            json!([
+                {"sequence":4,"event":{"TextDelta":{"text":" reply"}}},
+                {"sequence":5,"event":{"Message":{"role":"assistant","text":"First reply"}}},
+                {"sequence":6,"event":{"ToolStarted":{"id":"tool","name":"Read","input":{"file":"a"}}}},
+                {"sequence":7,"event":{"ToolCompleted":{"id":"tool","output":"contents","failed":false}}},
+                {"sequence":8,"event":{"TextDelta":{"text":"Final"}}}
+            ]),
+        );
+        project(
+            &mut s,
+            json!([
+                {"sequence":9,"event":{"Message":{"role":"assistant","text":"Final answer"}}},
+                {"sequence":10,"event":{"TurnCompleted":{"id":"turn-1","status":"Completed","output":"Final answer"}}},
+                {"sequence":11,"event":{"Command":{"request_id":"prompt-1","status":"completed"}}}
+            ]),
+        );
+        let result = items(&mut s);
+        assert_eq!(result.len(), 4);
+        assert_eq!(result[0]["status"], "");
+        assert_eq!(result[1]["text"], "First reply");
+        assert_eq!(result[2]["text"], "contents");
+        assert_eq!(result[3]["text"], "Final answer");
+    }
+    #[test]
+    fn event_gap_rolls_back_messages_and_cursor_together() {
+        let mut s = setup();
+        assert!(
+            s.call(
+                &json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"owned-chat","events":[
+            {"sequence":1,"event":{"TextDelta":{"text":"Must roll back"}}},
+            {"sequence":3,"event":{"TextDelta":{"text":"Gap"}}}
+        ],"cursor":3}})
+            )
+            .is_err()
+        );
+        assert!(items(&mut s).is_empty());
+        assert_eq!(
+            s.call(&json!({"op":"threadExecution","threadId":"t"}))
+                .unwrap()["execution"]["cursor"],
+            0
+        );
+        assert!(s.call(&json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"owned-chat","events":[],"cursor":1}})).is_err());
+    }
+    #[test]
+    fn pending_controls_and_exact_provider_reference_survive_page_boundaries() {
+        let mut s = setup();
+        let reference = json!({"provider":"codex","id":"opaque:/not-a-ui-id","path":null,"model":{"id":"m","route":"proxy"}});
+        let response = json!({"session":"owned-chat","events":[{"sequence":1,"event":{"Approval":{"id":"a","kind":"command","payload":{"command":"pwd"}}}}],"cursor":1,"state":{"session":reference,"pending_requests":["a"],"turn":"turn"},"phase":"ready"});
+        let e = s
+            .call(&json!({"op":"applyExecutionEvents","threadId":"t","response":response}))
+            .unwrap()["execution"]
+            .clone();
+        assert_eq!(e["state"]["session"], reference);
+        assert_eq!(e["requests"][0]["payload"]["command"], "pwd");
+        let e=s.call(&json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"owned-chat","events":[],"cursor":1,"state":{"session":reference,"pending_requests":[],"turn":"turn"}}})).unwrap()["execution"].clone();
+        assert_eq!(e["requests"], json!([]));
+    }
+    #[test]
+    fn codex_launch_preserves_selected_effort_and_claude_rejects_unsupported_effort() {
+        let mut s = setup();
+        for provider in ["codex", "claude"] {
+            s.call(&json!({"op":"write","threads":[{"id":provider,"projectId":"target","provider":provider,"title":"Chat","model":"m","effort":"high"}]})).unwrap();
+            let e = s.call(&json!({"op":"bindExecution","threadId":provider,"session":provider}));
+            if provider == "codex" {
+                assert_eq!(e.unwrap()["execution"]["launch"]["effort"], "high");
+            } else {
+                assert!(e.is_err());
+            }
+        }
+    }
+    #[test]
+    fn deltas_are_coalesced_before_fts_writes_and_stale_snapshots_do_not_regress_state() {
+        let mut s = setup();
+        let events: Vec<_> = (1..=200)
+            .map(|sequence| json!({"sequence":sequence,"event":{"TextDelta":{"text":"word "}}}))
+            .collect();
+        let page = json!({"session":"owned-chat","events":events,"cursor":200,"state":{"turn":"current","pending_requests":[]},"phase":"ready"});
+        s.call(&json!({"op":"applyExecutionEvents","threadId":"t","response":page}))
+            .unwrap();
+        assert_eq!(items(&mut s)[0]["revision"], 0);
+        assert_eq!(items(&mut s)[0]["text"].as_str().unwrap().len(), 1000);
+        let stale = json!({"session":"owned-chat","events":[{"sequence":1,"event":{"TextDelta":{"text":"word "}}}],"cursor":1,"state":{"turn":null},"phase":"stopped"});
+        let result = s
+            .call(&json!({"op":"applyExecutionEvents","threadId":"t","response":stale}))
+            .unwrap();
+        assert_eq!(result["execution"]["state"]["turn"], "current");
+        assert_eq!(result["execution"]["phase"], "ready");
+        assert_eq!(items(&mut s)[0]["revision"], 0);
+        assert!(s.call(&json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"another-chat","events":[],"cursor":200}})).is_err());
+    }
+    #[test]
+    fn pending_command_pages_reach_later_chats_without_settling_old_receipts() {
+        let mut s = setup();
+        for n in 0..205 {
+            s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":format!("r{n}"),"action":"queue","payload":{"text":"same intentional text"}})).unwrap();
+        }
+        let mut after = 0;
+        let mut count = 0;
+        loop {
+            let page = s
+                .call(&json!({"op":"executionCommands","after":after,"limit":80}))
+                .unwrap();
+            let commands = page["commands"].as_array().unwrap();
+            assert!(commands.len() <= 80);
+            after = commands.last().unwrap()["sequence"].as_i64().unwrap();
+            count += commands.len();
+            if page["hasMore"] == false {
+                break;
+            }
+        }
+        assert_eq!(count, 205);
+    }
+    #[test]
+    fn remote_icon_paths_are_not_treated_as_local_and_locality_changes_are_revisioned() {
+        let mut s = setup();
+        let before = s.call(&json!({"op":"projects"})).unwrap();
+        assert_eq!(before["items"][0]["localFilesAvailable"], false);
+        s.call(&json!({"op":"executionTargets","items":[{"id":"target","host":"local","node_id":"server-node","cwd":"/srv/repo","repository":"owner/repo","title":"Repo","local":true}]})).unwrap();
+        let changes = s
+            .call(&json!({"op":"projectChanges","afterRevision":before["revision"]}))
+            .unwrap();
+        assert_eq!(changes["items"][0]["project"]["localFilesAvailable"], true);
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["project"]["localFilesAvailable"],
+            true
+        );
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"Chat"}))
+                .unwrap()["items"][0]["localFilesAvailable"],
+            true
+        );
+    }
+    #[test]
+    fn reopened_index_continues_one_assistant_block_and_same_pending_command() {
+        let mut s = setup();
+        s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"durable-id","action":"prompt","payload":{"text":"remember"}})).unwrap();
+        project(
+            &mut s,
+            json!([{"sequence":1,"event":{"TextDelta":{"text":"Partial "}}}]),
+        );
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../.build/execution-tests/{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("index.db");
+        s.db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let mut reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened.call(&json!({"op":"executionCommands"})).unwrap()["commands"][0]["requestId"],
+            "durable-id"
+        );
+        project(
+            &mut reopened,
+            json!([
+                {"sequence":2,"event":{"TextDelta":{"text":"answer"}}},
+                {"sequence":3,"event":{"Message":{"role":"assistant","text":"Partial answer"}}},
+                {"sequence":4,"event":{"TurnCompleted":{"output":"Partial answer","status":"Completed"}}}
+            ]),
+        );
+        let messages = items(&mut reopened);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["id"], "execution:assistant:1");
+        assert_eq!(messages[0]["text"], "Partial answer");
+        drop(reopened);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn live_subagents_require_owned_spawn_keep_nested_parent_and_are_read_only() {
+        let mut s = setup();
+        project(
+            &mut s,
+            json!([
+                {"sequence":1,"event":{"Session":{"provider":"codex","id":"provider-root","path":null}}},
+                {"sequence":2,"event":{"Subagent":{"id":"unrelated","status":"completed"}}},
+                {"sequence":3,"event":{"Subagent":{"id":"grandchild","parent_id":"child","title":"Nested research","status":"running"}}},
+                {"sequence":4,"event":{"Subagent":{"id":"child","parent_id":"provider-root","title":"Research","status":"running"}}},
+                {"sequence":5,"event":{"Subagent":{"id":"grandchild","status":"completed","output":"Found result"}}}
+            ]),
+        );
+        let children = s.call(&json!({"op":"subagents","parentId":"t"})).unwrap()["items"].clone();
+        assert_eq!(children.as_array().unwrap().len(), 1);
+        let child = children[0]["id"].clone();
+        let nested = s.call(&json!({"op":"subagents","parentId":child})).unwrap()["items"].clone();
+        assert_eq!(nested.as_array().unwrap().len(), 1);
+        assert_eq!(nested[0]["title"], "Nested research");
+        assert_eq!(nested[0]["status"], "completed");
+        let grandchild = nested[0]["id"].clone();
+        assert_eq!(
+            s.call(&json!({"op":"threadExecution","threadId":grandchild}))
+                .unwrap()["ownerThreadId"],
+            "t"
+        );
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":grandchild})).unwrap()["thread"]["canExecute"],
+            false
+        );
+        assert!(
+            s.call(
+                &json!({"op":"bindExecution","threadId":grandchild,"session":"must-not-launch"})
+            )
+            .is_err()
+        );
+        assert_eq!(
+            s.call(&json!({"op":"messages","threadId":grandchild}))
+                .unwrap()["items"][0]["text"],
+            "Found result"
+        );
+        assert!(items(&mut s).is_empty());
+    }
+    #[test]
+    fn older_claude_subagent_runs_cannot_overwrite_latest_output() {
+        let mut s = setup();
+        s.db.execute("UPDATE threads SET provider='claude' WHERE id='t'", [])
+            .unwrap();
+        project(
+            &mut s,
+            json!([
+                {"sequence":1,"event":{"Subagent":{"id":"child","parent_id":"root","run_id":"002","status":"completed","output":"Latest"}}},
+                {"sequence":2,"event":{"Subagent":{"id":"child","parent_id":"root","run_id":"001","status":"running","output":"Stale"}}}
+            ]),
+        );
+        let child = s.call(&json!({"op":"subagents","parentId":"t"})).unwrap()["items"][0].clone();
+        assert_eq!(child["status"], "completed");
+        assert_eq!(
+            s.call(&json!({"op":"messages","threadId":child["id"]}))
+                .unwrap()["items"][0]["text"],
+            "Latest"
+        );
+    }
+    #[test]
+    fn active_execution_pages_use_index_and_stop_tracking_completed_chats() {
+        let mut s = setup();
+        let response = |state| json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"owned-chat","events":[],"cursor":0,"state":state}});
+        assert_eq!(
+            s.call(&json!({"op":"executionActive"})).unwrap()["executions"],
+            json!([])
+        );
+        s.call(&response(json!({"turn":"turn"}))).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"executionActive"})).unwrap()["executions"][0]["threadId"],
+            "t"
+        );
+        assert_eq!(
+            s.call(&json!({"op":"executionActive","afterThreadId":"t"}))
+                .unwrap()["executions"],
+            json!([])
+        );
+        let plan:String=s.db.query_row("EXPLAIN QUERY PLAN SELECT thread_id FROM executions WHERE active=1 AND thread_id>'a' ORDER BY thread_id LIMIT 20",[],|r|r.get(3)).unwrap();
+        assert!(plan.contains("execution_active"), "{plan}");
+        s.call(&response(json!({"turn":null}))).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"executionActive"})).unwrap()["executions"],
+            json!([])
+        );
+        s.call(&response(json!({"goal":{"status":"active"}})))
+            .unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"executionActive"})).unwrap()["executions"][0]["threadId"],
+            "t"
+        );
+        s.call(&response(
+            json!({"goal":{"status":"active"},"outcome_uncertain":true}),
+        ))
+        .unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"executionActive"})).unwrap()["executions"],
+            json!([])
+        );
+    }
+    #[test]
+    fn delayed_submit_receipt_cannot_restore_queued_bubble_after_completion() {
+        let mut s = setup();
+        for local in [true, false] {
+            let request = if local { "local" } else { "external" };
+            if local {
+                s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":request,"action":"prompt","payload":{"text":"hello"}})).unwrap();
+            }
+            let sequence = if local { 1 } else { 3 };
+            project(
+                &mut s,
+                json!([
+                    {"sequence":sequence,"event":{"Message":{"role":"user","request_id":request,"text":"hello","status":"queued"}}},
+                    {"sequence":sequence+1,"event":{"Command":{"request_id":request,"status":"completed"}}}
+                ]),
+            );
+            s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":request,"receipt":{"request_id":request,"status":"queued"}})).unwrap();
+            assert!(items(&mut s).iter().all(|message| message["status"] == ""));
+        }
+    }
+    #[test]
+    fn unhandled_prompt_stays_queued_until_receipt_completes_and_uncertain_is_not_queued() {
+        let mut s = setup();
+        let enqueue = |request: &str| json!({"op":"enqueueExecution","threadId":"t","requestId":request,"action":"prompt","payload":{"text":"hello"}});
+        s.call(&enqueue("one")).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "queued"
+        );
+        let observed=s.call(&json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"owned-chat","cursor":0,"events":[],"state":{"turn":null,"pending_requests":[]}}})).unwrap();
+        assert_eq!(observed["execution"]["active"], true);
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "queued"
+        );
+        s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"one","receipt":{"status":"completed"}})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "idle"
+        );
+        assert_eq!(
+            s.call(&json!({"op":"threadExecution","threadId":"t"}))
+                .unwrap()["execution"]["active"],
+            false
+        );
+        s.call(&enqueue("two")).unwrap();
+        s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"two","receipt":{"status":"uncertain"}})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"threadExecution","threadId":"t"}))
+                .unwrap()["execution"]["active"],
+            false
+        );
+        let plan:String=s.db.query_row("EXPLAIN QUERY PLAN SELECT 1 FROM execution_commands WHERE thread_id='t' AND status IN ('pending','queued','running','uncertain') AND status!='uncertain'",[],|r|r.get(3)).unwrap();
+        assert!(plan.contains("execution_thread_pending"), "{plan}");
+    }
+    #[test]
+    fn draft_retry_retains_completed_identity_until_ack_and_preserves_newer_edits() {
+        let mut s = setup();
+        let draft = |text: &str| json!({"op":"write","drafts":[{"threadId":"t","text":text}]});
+        let enqueue = |request: &str| json!({"op":"enqueueExecution","threadId":"t","requestId":request,"action":"prompt","payload":{"text":"hello"}});
+        s.call(&draft("hello")).unwrap();
+        s.call(&enqueue("first")).unwrap();
+        // Reply was lost; background recovery learns completion before the user retries.
+        s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"first","receipt":{"status":"completed"}})).unwrap();
+        let retry = s
+            .call(&json!({"op":"executionDraftCommand","threadId":"t","text":"hello"}))
+            .unwrap();
+        assert_eq!(retry["command"]["requestId"], "first");
+        assert_eq!(retry["command"]["status"], "completed");
+        assert_eq!(
+            s.call(&enqueue("accidental-new-id")).unwrap()["command"]["requestId"],
+            "first"
+        );
+        let acknowledged = s
+            .call(&json!({"op":"acknowledgeExecution","threadId":"t","requestId":"first"}))
+            .unwrap();
+        assert_eq!(acknowledged["cleared"], true);
+        assert_eq!(
+            s.call(&json!({"op":"draft","threadId":"t"})).unwrap()["text"],
+            ""
+        );
+        s.call(&draft("hello")).unwrap();
+        assert_eq!(
+            s.call(&enqueue("second")).unwrap()["command"]["requestId"],
+            "second"
+        );
+        s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"second","receipt":{"status":"queued"}})).unwrap();
+        s.call(&draft("newer text")).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"acknowledgeExecution","threadId":"t","requestId":"second"}))
+                .unwrap()["cleared"],
+            false
+        );
+        assert_eq!(
+            s.call(&json!({"op":"draft","threadId":"t"})).unwrap()["text"],
+            "newer text"
+        );
+        // Editing away and back is a fresh intent, even when the text repeats.
+        s.call(&draft("hello")).unwrap();
+        assert!(
+            s.call(&json!({"op":"executionDraftCommand","threadId":"t"}))
+                .unwrap()["command"]
+                .is_null()
+        );
+        assert_eq!(
+            s.call(&enqueue("third")).unwrap()["command"]["requestId"],
+            "third"
+        );
+        s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"third","receipt":{"status":"failed"}})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"draft","threadId":"t"})).unwrap()["text"],
+            "hello"
+        );
+        assert!(
+            s.call(&json!({"op":"executionDraftCommand","threadId":"t"}))
+                .unwrap()["command"]
+                .is_null()
+        );
+    }
+}
+
+fn project_subagent(tx: &Transaction<'_>, root: &str, event: &Value) -> Result<()> {
+    let provider_id = string(event, "id")?;
+    let (project, provider): (String, String) = tx.query_row(
+        "SELECT project_id,provider FROM threads WHERE id=?1",
+        [root],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let existing:Option<(String,Option<String>,Option<String>)>=tx.query_row("SELECT child_id,parent_provider_id,run_id FROM execution_subagents WHERE thread_id=?1 AND provider_id=?2",params![root,provider_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+    // Wait/send/list references alone do not prove that a session is this chat's child.
+    if existing.is_none() && event["parent_id"].as_str().is_none() {
+        return Ok(());
+    }
+    let root_provider_id:Option<String>=tx.query_row("SELECT coalesce(json_extract(state,'$.session.id'),json_extract(launch,'$.resume.id')) FROM executions WHERE thread_id=?1",[root],|r|r.get(0))?;
+    if root_provider_id.as_deref() == Some(provider_id) {
+        return Ok(());
+    }
+    let next_run = event["run_id"].as_str();
+    if provider == "claude"
+        && let Some((_, _, Some(previous))) = &existing
+        && next_run.is_some_and(|next| next < previous.as_str())
+    {
+        return Ok(());
+    }
+    let child = existing
+        .as_ref()
+        .map(|e| e.0.clone())
+        .unwrap_or_else(|| format!("execution:subagent:{}", json!([root, provider_id])));
+    let parent_provider = event["parent_id"]
+        .as_str()
+        .filter(|p| *p != provider_id)
+        .map(str::to_owned)
+        .or_else(|| existing.as_ref().and_then(|e| e.1.clone()));
+    let parent = parent_provider
+        .as_ref()
+        .map(|p| {
+            tx.query_row(
+                "SELECT child_id FROM execution_subagents WHERE thread_id=?1 AND provider_id=?2",
+                params![root, p],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        })
+        .transpose()?
+        .flatten()
+        .unwrap_or_else(|| root.to_owned());
+    let title = event["title"].as_str().filter(|s| !s.is_empty()).map(|s| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect::<String>()
+    });
+    let status = event["status"].as_str().filter(|s| {
+        [
+            "starting",
+            "running",
+            "completed",
+            "failed",
+            "interrupted",
+            "idle",
+        ]
+        .contains(s)
+    });
+    tx.execute("INSERT INTO threads(id,project_id,title,provider,status,updated_at,parent_id) VALUES(?1,?2,?3,?4,?5,unixepoch(),?6) ON CONFLICT(id) DO UPDATE SET title=CASE WHEN ?7 THEN excluded.title ELSE threads.title END,status=CASE WHEN ?8 THEN excluded.status ELSE threads.status END,parent_id=excluded.parent_id,updated_at=excluded.updated_at",params![child,project,title.as_deref().unwrap_or("Subagent"),provider,status.unwrap_or("starting"),parent,title.is_some(),status.is_some()])?;
+    tx.execute("INSERT INTO execution_subagents(thread_id,provider_id,child_id,parent_provider_id,run_id) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(thread_id,provider_id) DO UPDATE SET parent_provider_id=excluded.parent_provider_id,run_id=coalesce(excluded.run_id,execution_subagents.run_id)",params![root,provider_id,child,parent_provider,next_run])?;
+    // A nested spawn can arrive before its parent's summary.
+    tx.execute("UPDATE threads SET parent_id=?2 WHERE id IN(SELECT child_id FROM execution_subagents WHERE thread_id=?1 AND parent_provider_id=?3) AND id!=?2 AND parent_id IS NOT ?2",params![root,child,provider_id])?;
+    if let Some(output) = event["output"].as_str().filter(|s| !s.is_empty()) {
+        let run = next_run
+            .or_else(|| existing.as_ref().and_then(|e| e.2.as_deref()))
+            .unwrap_or("");
+        put(
+            tx,
+            &child,
+            &format!("execution:subagent:output:{run}"),
+            "assistant",
+            output,
+            "",
+        )?;
+    }
+    Ok(())
+}

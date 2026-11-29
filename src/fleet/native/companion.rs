@@ -232,6 +232,7 @@ impl Incoming {
             input,
             replies,
             github,
+            None,
             stop,
             observe,
             Arc::new(Mutex::new(std::io::sink())),
@@ -241,10 +242,36 @@ impl Incoming {
         input: R,
         replies: mpsc::SyncSender<Value>,
         github: Option<super::github_relay::Replies>,
+        sessions: Option<Context>,
         stop: Arc<AtomicBool>,
         mut observe: impl FnMut(bool) -> Result<()> + Send + 'static,
         output: Arc<Mutex<W>>,
     ) -> Self {
+        // Chat reads and durable command receipts must not wait for replica
+        // writes. Bound this queue independently of the bulk-transfer queue.
+        let sessions = sessions.map(|ctx| {
+            let (commands, incoming) = mpsc::sync_channel::<Value>(2);
+            let output = output.clone();
+            std::thread::spawn(move || {
+                while let Ok(message) = incoming.recv() {
+                    let result = (if message["node_id"] != ctx.node {
+                        Err(std::io::Error::other("Chat owning machine identity does not match this connection; nothing was executed."))
+                    } else {
+                        crate::agent_sessions::request(&ctx.state, &ctx.binary, &message)
+                    })
+                        .unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}));
+                    if send(
+                        &mut *output.lock().unwrap(),
+                        json!({"kind":"agent_session","id":message["id"],"result":result}),
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            commands
+        });
         let (messages, received) = mpsc::sync_channel(4);
         let ping = Arc::new(AtomicBool::new(false));
         let pending_ping = ping.clone();
@@ -269,6 +296,21 @@ impl Incoming {
                     }
                 });
                 if let Ok(Some(message)) = &frame {
+                    if message["kind"] == "agent_session" {
+                        let queued = sessions
+                            .as_ref()
+                            .is_some_and(|commands| commands.try_send(message.clone()).is_ok());
+                        if !queued {
+                            let _ = send(
+                                &mut *output.lock().unwrap(),
+                                json!({
+                                    "kind":"agent_session","id":message["id"],
+                                    "result":{"ok":false,"error":"Chat control queue is unavailable. Retry with the same request_id."}
+                                }),
+                            );
+                        }
+                        continue;
+                    }
                     if message["kind"] == "utility" {
                         let output = output.clone();
                         let message = frame.unwrap().unwrap();
@@ -426,7 +468,7 @@ pub(super) fn stdio(ctx: Context, startup: super::handshake::Progress) -> Result
     let mut incremental_history = false;
     startup.phase("snapshot");
     let chief_ownership = crate::chief_ownership::read(&db)?;
-    let hello = json!({"kind":"hello","capabilities":{"peer_sync_v1":true,"distributed_v1":true,"utils_v1":true,"worker_history_v1":true,"job_execution":true,"pull_gzip_chunks":true,"issue_archives":true,"github_reads_v1":github.is_some()},"node":ctx.node,"hostname":crate::issues::identity::host(),"build":Context::running_build(),"projects":replica::rows(&db,"SELECT * FROM projects",&[])?,"local_config":local_config(&ctx)?,"chief_ownership":chief_ownership,"workers":workers,"cursor":replica::state_get(&db,"cursor",Value::Null)?,"revision":replica::state_get(&db,"revision",Value::Null)?,"pending":count(&db,"fleet_outbox")?});
+    let hello = json!({"kind":"hello","capabilities":{"agent_sessions_v1":true,"peer_sync_v1":true,"distributed_v1":true,"utils_v1":true,"worker_history_v1":true,"job_execution":true,"pull_gzip_chunks":true,"issue_archives":true,"github_reads_v1":github.is_some()},"node":ctx.node,"hostname":crate::issues::identity::host(),"build":Context::running_build(),"projects":replica::rows(&db,"SELECT * FROM projects",&[])?,"local_config":local_config(&ctx)?,"chief_ownership":chief_ownership,"project_checkouts":super::projects::resolved(&ctx)?,"workers":workers,"cursor":replica::state_get(&db,"cursor",Value::Null)?,"revision":replica::state_get(&db,"revision",Value::Null)?,"pending":count(&db,"fleet_outbox")?});
     let status = Arc::new(Mutex::new(ConnectionStatus::new(
         ctx.clone(),
         replica::state_get(&db, "last_sync", Value::Null)?,
@@ -457,6 +499,7 @@ pub(super) fn stdio(ctx: Context, startup: super::handshake::Progress) -> Result
         input,
         relay.replies(),
         github.as_ref().map(|relay| relay.replies()),
+        Some(ctx.clone()),
         ctx.stop.clone(),
         move |connected| observed.lock().unwrap().observe(connected),
         output.clone(),
@@ -796,6 +839,60 @@ mod tests {
     }
 
     #[test]
+    fn agent_sessions_reply_while_replication_is_blocked() {
+        let root = tempfile::Builder::new()
+            .prefix(".hb-chat-transport-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let ctx = Context {
+            home: root.path().to_owned(),
+            state: root.path().to_owned(),
+            desired: root.path().join("fleet.json"),
+            binary: std::env::current_exe().unwrap(),
+            path: root.path().join("issues.db"),
+            node: "peer".into(),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let request = json!({"kind":"agent_session","host":"peer-alias","node_id":"peer","session":"absent","action":"inspect","id":"transport-id","request_id":"stable-id"});
+        let expected = crate::agent_sessions::request(&ctx.state, &ctx.binary, &request)
+            .unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}));
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (replies, _) = mpsc::sync_channel(2);
+        let (frames, received) = mpsc::channel();
+        let mut input = Incoming::with_output(
+            reader,
+            replies,
+            None,
+            Some(ctx),
+            Arc::new(AtomicBool::new(false)),
+            |_| Ok(()),
+            Arc::new(Mutex::new(Recording {
+                bytes: vec![],
+                frames,
+            })),
+        );
+        send(&mut writer, json!({"kind":"pull"})).unwrap();
+        send(&mut writer, request.clone()).unwrap();
+        let result = received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(result["kind"], "agent_session");
+        assert_eq!(result["id"], "transport-id");
+        assert_eq!(result["result"], expected);
+        let mut wrong_owner = request;
+        wrong_owner["node_id"] = json!("another-node");
+        send(&mut writer, wrong_owner).unwrap();
+        let refused = received.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            refused["result"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("nothing was executed")
+        );
+        drop(writer);
+        assert_eq!(input.next().unwrap().unwrap()["kind"], "pull");
+        drop(input);
+    }
+
+    #[test]
     fn utilities_execute_while_replication_is_blocked() {
         let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
         let (replies, _) = mpsc::sync_channel(2);
@@ -803,6 +900,7 @@ mod tests {
         let mut input = Incoming::with_output(
             reader,
             replies,
+            None,
             None,
             Arc::new(AtomicBool::new(false)),
             |_| Ok(()),

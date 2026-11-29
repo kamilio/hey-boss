@@ -7,6 +7,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     public var path: String
     public var environment: String
     public var iconPath: String?
+    public var localFilesAvailable: Bool?
 }
 public struct Goal: Codable, Sendable, Equatable {
     public var objective: String
@@ -26,6 +27,7 @@ public struct ThreadSummary: Codable, Identifiable, Sendable, Equatable {
     public var sequence: Int64?
     public var model: String?
     public var effort: String?
+    public var canExecute: Bool?
 }
 public struct TranscriptItem: Codable, Identifiable, Sendable, Equatable {
     public var id: String
@@ -69,12 +71,20 @@ public actor HistoryStore {
         self.handle = handle
     }
     deinit { hc_close(handle) }
-    public func call<T: Decodable>(_ request: [String: Any], as type: T.Type = T.self) throws -> T {
+    private func response(_ request: [String: Any]) throws -> Data {
         try Task.checkCancellation()
         let data = try JSONSerialization.data(withJSONObject: request)
         guard let json = String(data: data, encoding: .utf8), let raw = json.withCString({ hc_call(handle, $0) }) else { throw CodeError(message: "The history core returned no response") }
         defer { hc_free(raw) }
-        let envelope = try JSONDecoder().decode(Envelope<T>.self, from: Data(bytes: raw, count: strlen(raw)))
+        return Data(bytes: raw, count: strlen(raw))
+    }
+    public func json(_ request: [String: Any]) throws -> [String: Any] {
+        let envelope = try JSONSerialization.jsonObject(with: response(request)) as? [String: Any] ?? [:]
+        guard envelope["ok"] as? Bool == true, let result = envelope["result"] as? [String: Any] else { throw CodeError(message: envelope["error"] as? String ?? "The history operation failed") }
+        return result
+    }
+    public func call<T: Decodable>(_ request: [String: Any], as type: T.Type = T.self) throws -> T {
+        let envelope = try JSONDecoder().decode(Envelope<T>.self, from: response(request))
         guard envelope.ok, let result = envelope.result else { throw CodeError(message: envelope.error ?? "The history operation failed") }
         return result
     }

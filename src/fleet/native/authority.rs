@@ -63,14 +63,16 @@ pub(in crate::fleet) fn call_cancellable(
     if result["ok"] == false {
         let mut error: Error =
             serde_json::from_value(result["error"].clone()).map_err(unavailable)?;
-        if matches!(kind.as_str(), "capabilities" | "issue_metadata")
-            && error.code == "invalid_input"
+        if matches!(
+            kind.as_str(),
+            "capabilities" | "issue_metadata" | "agent_session"
+        ) && error.code == "invalid_input"
             && error.message == "Unsupported authority request"
         {
-            let operation = if kind == "capabilities" {
-                "capability discovery"
-            } else {
-                "guarded issue metadata"
+            let operation = match kind.as_str() {
+                "capabilities" => "capability discovery",
+                "agent_session" => "detached chat sessions",
+                _ => "guarded issue metadata",
             };
             error = Error::new(
                 "fleet_capability_unsupported",
@@ -149,7 +151,7 @@ pub(super) fn failure(error: Error) -> Value {
 }
 
 pub(super) fn capabilities() -> Value {
-    json!({"utils_v1":true,"scheduled_jobs":true,"exec_v1":true,"github_reads_v1":true,"authority_rpc":true,"issue_numbers":true,"issue_metadata":true,"issue_status":true,"issue_detail_compact":true,"issue_request_status":true,"issue_pr_attachments":true,"issue_draft":true,"issue_undraft":true,"issue_move":true,"issue_matching":true,"issue_reopen":true,"issue_close":true,"issue_dependencies":true,"issue_ready":true,"issue_finish_plan":true,"issue_ready_keep_draft":true,"issue_requirements_handoff":true,"issue_assignment":true,"issue_reviewed_github_handoff":true,"issue_github_refresh":true,"issue_archives":true})
+    json!({"agent_sessions_v1":true,"utils_v1":true,"scheduled_jobs":true,"exec_v1":true,"github_reads_v1":true,"authority_rpc":true,"issue_numbers":true,"issue_metadata":true,"issue_status":true,"issue_detail_compact":true,"issue_request_status":true,"issue_pr_attachments":true,"issue_draft":true,"issue_undraft":true,"issue_move":true,"issue_matching":true,"issue_reopen":true,"issue_close":true,"issue_dependencies":true,"issue_ready":true,"issue_finish_plan":true,"issue_ready_keep_draft":true,"issue_requirements_handoff":true,"issue_assignment":true,"issue_reviewed_github_handoff":true,"issue_github_refresh":true,"issue_archives":true})
 }
 
 pub(super) fn capability_report(route: &str, capabilities: Value, build: Value) -> Value {
@@ -239,6 +241,7 @@ impl Relay {
                     if request["request"]["kind"] == "capabilities" {
                         let flags = json!({
                             "utils_v1": message["capabilities"]["utils_v1"] == true,
+                            "agent_sessions_v1": message["capabilities"]["agent_sessions_v1"] == true,
                             "scheduled_jobs": message["capabilities"]["scheduled_jobs"] == true,
                             "authority_rpc": message["capabilities"]["authority_rpc"] == true,
                             "issue_numbers": message["capabilities"]["issue_numbers"] == true,
@@ -326,6 +329,11 @@ impl Relay {
                     if message["capabilities"]["authority_rpc"] != true {
                         return Err(unsupported("authority_rpc", &message["build"]).into());
                     }
+                    if request["request"]["kind"] == "agent_session"
+                        && message["capabilities"]["agent_sessions_v1"] != true
+                    {
+                        return Err(unsupported("agent_sessions_v1", &message["build"]).into());
+                    }
                     if request["request"]["kind"] == "resource"
                         && request["request"]["request"]["operation"]["action"] == "job"
                         && message["capabilities"]["scheduled_jobs"] != true {
@@ -340,7 +348,7 @@ impl Relay {
                     if !matches!(
                         request["request"]["kind"].as_str(),
                         Some(
-                            "resource" | "status" | "overview" | "issue_numbers" | "issue_metadata" | "configuration" | "broadcast" | "worker_signal" | "chief_run" | "issue_archive" | "utils_resolve" | "utils_start" | "utils_poll"
+                            "resource" | "status" | "overview" | "issue_numbers" | "issue_metadata" | "configuration" | "broadcast" | "worker_signal" | "chief_run" | "issue_archive" | "utils_resolve" | "utils_start" | "utils_poll" | "agent_session"
                         )
                     ) {
                         return Err(Error::invalid("Unsupported authority request").into());
@@ -443,8 +451,8 @@ mod tests {
     use super::*;
 
     pub(super) fn test_context() -> (std::path::PathBuf, Context, crate::issues::Store) {
-        let root = std::path::PathBuf::from("/tmp").join(format!(
-            "hb-authority-{}",
+        let root = std::env::current_dir().unwrap().join(format!(
+            ".hb-a-{}",
             super::super::context::id().unwrap()
         ));
         fs::create_dir(&root).unwrap();
@@ -553,6 +561,79 @@ mod tests {
     }
 
     #[test]
+    fn agent_sessions_negotiate_capability_and_preserve_remote_commands() {
+        let (root, ctx, store) = test_context();
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let relay = Relay::start(&ctx, output.clone()).unwrap();
+        let request = json!({"kind":"agent_session","host":"remote-node","session":"chat-id","action":"prompt","request_id":"once","text":"hello"});
+        relay.configure(&json!({"capabilities":{"authority_rpc":true}}));
+        let error = call(&ctx.state, &ctx.path, request.clone()).unwrap_err();
+        assert_eq!(error.code, "fleet_capability_unsupported");
+        assert_eq!(
+            error.details.unwrap()["required_capability"],
+            "agent_sessions_v1"
+        );
+        assert!(output.lock().unwrap().is_empty());
+        relay.configure(&json!({"capabilities":{"authority_rpc":true,"agent_sessions_v1":true}}));
+        assert_eq!(
+            call(&ctx.state, &ctx.path, json!({"kind":"capabilities"})).unwrap()["capabilities"]["agent_sessions_v1"],
+            true
+        );
+        let sent = request.clone();
+        let client_ctx = ctx.clone();
+        let client =
+            thread::spawn(move || super::super::distributed::local_request(&client_ctx, &sent));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let envelope = loop {
+            if let Ok(value) = serde_json::from_slice::<Value>(&output.lock().unwrap()) {
+                break value;
+            }
+            assert!(!client.is_finished());
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(envelope["request"], request);
+        let result = json!({"ok":true,"session":"chat-id","receipt":{"request_id":"once","status":"queued"}});
+        relay.receive(json!({"id":envelope["id"],"result":result}));
+        assert_eq!(client.join().unwrap().unwrap(), result);
+        assert_eq!(
+            ctx.db()
+                .unwrap()
+                .query_row("SELECT count(*) FROM issue_workers", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(relay);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn agent_sessions_local_reads_do_not_require_an_authority_relay() {
+        let (root, ctx, store) = test_context();
+        for host in ["local", ctx.node.as_str(), &crate::issues::identity::host()] {
+            let request =
+                json!({"kind":"agent_session","host":host,"session":"absent","action":"inspect"});
+            let expected = crate::agent_sessions::request(&ctx.state, &ctx.binary, &request)
+                .map_err(|error| error.to_string());
+            let actual =
+                super::super::local_request(&ctx, request).map_err(|error| error.to_string());
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(
+            ctx.db()
+                .unwrap()
+                .query_row("SELECT count(*) FROM worker_runs", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn legacy_relay_rejection_explains_required_fleet_upgrade() {
         let (root, ctx, store) = test_context();
         let listener = UnixListener::bind(ctx.state.join(SOCKET)).unwrap();
@@ -567,10 +648,15 @@ mod tests {
                 .unwrap();
             }
         });
-        for kind in ["capabilities", "issue_metadata", "resource"]
-            .into_iter()
-            .cycle()
-            .take(300)
+        for kind in [
+            "capabilities",
+            "issue_metadata",
+            "resource",
+            "agent_session",
+        ]
+        .into_iter()
+        .cycle()
+        .take(300)
         {
             let error = call(&ctx.state, &ctx.path, json!({"kind":kind})).unwrap_err();
             if kind == "resource" {

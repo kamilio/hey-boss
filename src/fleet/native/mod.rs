@@ -1,4 +1,5 @@
 //! Native fleet implementation. Protocol-v1 and durable filenames stay stable.
+mod agent_targets;
 mod archive;
 mod authority;
 mod companion;
@@ -248,6 +249,12 @@ fn run_inner(action: &super::Action) -> Result<()> {
 }
 
 fn local_request(ctx: &Context, mut value: Value) -> Result<Value> {
+    if value["kind"] == "agent_session" && value["action"] == "targets" {
+        return agent_targets::offline(ctx);
+    }
+    if value["kind"] == "agent_session" {
+        return distributed::local_request(ctx, &value);
+    }
     if ctx
         .db()?
         .query_row("SELECT role='peer' FROM fleet_meta WHERE id=1", [], |r| {

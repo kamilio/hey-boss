@@ -166,6 +166,49 @@ pub(super) fn input_response(
     value: &Value,
     answer: Option<&str>,
 ) -> io::Result<Value> {
+    if provider == Provider::Codex {
+        if matches!(
+            value["method"].as_str(),
+            Some("tool/requestUserInput" | "item/tool/requestUserInput")
+        ) {
+            let result = if let Some(answer) = answer {
+                if answer.len() > 32000 {
+                    return Err(io::Error::other("Input answers exceed 32000 bytes"));
+                }
+                let answers: BTreeMap<String, String> = serde_json::from_str(answer)?;
+                let questions = value["params"]["questions"]
+                    .as_array()
+                    .filter(|q| !q.is_empty() && q.len() <= 20)
+                    .ok_or_else(|| io::Error::other("Invalid Codex questions"))?;
+                let mut keys = BTreeSet::new();
+                let mut response = serde_json::Map::new();
+                for question in questions {
+                    let key = required(question, "id")?;
+                    if !keys.insert(key.clone())
+                        || question["isSecret"] == true
+                        || answers.get(&key).is_none_or(|v| v.trim().is_empty())
+                    {
+                        return Err(io::Error::other(
+                            "Missing, duplicate or secret Codex input question",
+                        ));
+                    }
+                    response.insert(key.clone(), json!({"answers":[answers[&key]]}));
+                }
+                if keys.len() != answers.len() {
+                    return Err(io::Error::other(
+                        "Answers must match the owned questions exactly",
+                    ));
+                }
+                json!({"answers":response})
+            } else {
+                json!({"answers":{}})
+            };
+            return Ok(json!({"id":value["id"],"result":result}));
+        }
+        if value["method"] == "mcpServer/elicitation/request" && answer.is_none() {
+            return Ok(json!({"id":value["id"],"result":{"action":"cancel","content":null}}));
+        }
+    }
     if provider == Provider::Claude
         && value["request"]["subtype"] == "can_use_tool"
         && value["request"]["tool_name"] == "AskUserQuestion"
@@ -247,7 +290,69 @@ fn text(content: &Value) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+fn subagent_status(status: &str) -> Option<String> {
+    Some(
+        match status {
+            "pendingInit" | "pending" => "starting",
+            "running" => "running",
+            "completed" => "completed",
+            "interrupted" | "stopped" | "killed" => "interrupted",
+            "errored" | "failed" | "notFound" => "failed",
+            "shutdown" | "paused" => "idle",
+            _ => return None,
+        }
+        .into(),
+    )
+}
+fn subagent_title(text: Option<&str>) -> Option<String> {
+    text.filter(|text| !text.trim().is_empty()).map(|text| {
+        text.split_whitespace()
+            .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+            .take(120)
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    })
+}
 impl AgentSession {
+    fn codex_subagents(&mut self, item: &Value) {
+        // Only a spawn proves parentage. Wait/send/list may target another
+        // branch; those observations can update an already-known child only.
+        let parent = (item["tool"] == "spawnAgent")
+            .then(|| item["senderThreadId"].as_str())
+            .flatten()
+            .filter(|id| !id.is_empty());
+        let receivers: BTreeSet<_> = item["receiverThreadIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let mut ids = receivers.clone();
+        ids.extend(
+            item["agentsStates"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(id, _)| id.as_str()),
+        );
+        for id in ids {
+            if id.is_empty() || self.session.as_ref().is_some_and(|s| s.id == id) {
+                continue;
+            }
+            let parent = parent.filter(|_| receivers.contains(id));
+            let state = &item["agentsStates"][id];
+            self.events.push_back(Event::Subagent {
+                id: id.into(),
+                parent_id: parent.map(str::to_owned),
+                title: subagent_title(parent.and_then(|_| item["prompt"].as_str())),
+                status: state["status"].as_str().and_then(subagent_status),
+                output: state["message"].as_str().map(str::to_owned),
+                run_id: None,
+            });
+        }
+    }
+
     fn text_delta(&mut self, text: &str) {
         // Backlogged streaming fragments need not occupy one event each. Keep
         // tool/message boundaries and cap each merged fragment at 32 KiB.
@@ -380,7 +485,12 @@ impl AgentSession {
                     | "item/fileChange/requestApproval"
                     | "item/permissions/requestApproval"
             ) || codex_confirmation(&value);
-            if approval {
+            if approval
+                || matches!(
+                    method,
+                    "tool/requestUserInput" | "item/tool/requestUserInput"
+                )
+            {
                 required(params, "threadId")?;
                 required(params, "turnId")?;
             }
@@ -402,6 +512,7 @@ impl AgentSession {
             "item/started" => {
                 let item = &params["item"];
                 match item["type"].as_str() {
+                    Some("collabAgentToolCall") => self.codex_subagents(item),
                     Some("commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall") => {
                         self.events.push_back(Event::ToolStarted {
                             id: item["id"].as_str().unwrap_or("").into(),
@@ -414,7 +525,9 @@ impl AgentSession {
             }
             "item/completed" => {
                 let item = &params["item"];
-                if item["type"] == "agentMessage" {
+                if item["type"] == "collabAgentToolCall" {
+                    self.codex_subagents(item);
+                } else if item["type"] == "agentMessage" {
                     self.output = item["text"].as_str().unwrap_or("").into();
                     self.events.push_back(Event::Message {
                         role: "assistant".into(),
@@ -475,16 +588,54 @@ impl AgentSession {
         if let Some(id) = value["session_id"].as_str() {
             self.attach(id.into(), None)?;
         }
+        // SDK child assistant, streaming and tool-result frames share the
+        // parent's session_id. Their parent_tool_use_id/agent_id is the boundary,
+        // not that session ID; never append child content to the parent's reply.
+        if matches!(
+            value["type"].as_str(),
+            Some("assistant" | "stream_event" | "user")
+        ) && (!value["parent_tool_use_id"].is_null() || value["agent_id"].is_string())
+        {
+            self.events.push_back(Event::Other(value));
+            return Ok(());
+        }
         match value["type"].as_str() {
             Some("system") => {
-                if let Some(id) = value["task_id"].as_str() {
+                if let Some(id) = value["task_id"].as_str().filter(|id| !id.is_empty()) {
+                    let run = value["run_id"].as_str();
+                    // A resumed Claude task retains its task_id. Older run
+                    // notifications must not remove the currently active run.
+                    if self
+                        .tasks
+                        .get(id)
+                        .and_then(Option::as_deref)
+                        .zip(run)
+                        .is_some_and(|(current, incoming)| incoming < current)
+                    {
+                        return Ok(());
+                    }
                     if value["subtype"] == "task_started"
                         && matches!(
                             value["task_type"].as_str(),
                             Some("local_agent" | "local_workflow")
                         )
                     {
-                        self.tasks.insert(id.into());
+                        self.tasks.insert(id.into(), run.map(str::to_owned));
+                        if value["task_type"] == "local_agent" {
+                            self.events.push_back(Event::Subagent {
+                                id: id.into(),
+                                parent_id: value["parent_task_id"]
+                                    .as_str()
+                                    .filter(|id| !id.is_empty())
+                                    .map(str::to_owned)
+                                    .or_else(|| self.session.as_ref().map(|s| s.id.clone())),
+                                title: subagent_title(value["description"].as_str()),
+                                status: Some("running".into()),
+                                output: None,
+                                run_id: run.map(str::to_owned),
+                            });
+                            return Ok(());
+                        }
                     } else if value["subtype"] == "task_notification"
                         || (value["subtype"] == "task_updated"
                             && matches!(
@@ -493,6 +644,31 @@ impl AgentSession {
                             ))
                     {
                         self.tasks.remove(id);
+                    }
+                    if matches!(
+                        value["subtype"].as_str(),
+                        Some("task_progress" | "task_notification" | "task_updated")
+                    ) {
+                        let patch = &value["patch"];
+                        self.events.push_back(Event::Subagent {
+                            id: id.into(),
+                            parent_id: None,
+                            title: subagent_title(
+                                patch["description"]
+                                    .as_str()
+                                    .or_else(|| value["description"].as_str()),
+                            ),
+                            status: patch["status"]
+                                .as_str()
+                                .or_else(|| value["status"].as_str())
+                                .and_then(subagent_status),
+                            output: value["summary"]
+                                .as_str()
+                                .or_else(|| patch["error"].as_str())
+                                .map(str::to_owned),
+                            run_id: run.map(str::to_owned),
+                        });
+                        return Ok(());
                     }
                 }
                 self.events.push_back(Event::Other(value));
@@ -505,11 +681,6 @@ impl AgentSession {
                 }
             }
             Some("assistant") => {
-                // Forwarded subagent messages cannot overwrite the parent result.
-                if !value["parent_tool_use_id"].is_null() {
-                    self.events.push_back(Event::Other(value));
-                    return Ok(());
-                }
                 let content = &value["message"]["content"];
                 let message = text(content);
                 if !message.is_empty() {

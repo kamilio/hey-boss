@@ -26,6 +26,20 @@ use status::status_text;
 pub fn saved_workers(config_only: bool) -> std::io::Result<Value> {
     native::saved_workers(config_only)
 }
+/// Configured chat checkouts, with owning-node paths and explicit availability.
+pub fn agent_targets() -> crate::issues::Result<Value> {
+    let mut result = call(&serde_json::json!({"kind":"agent_session","action":"targets"}))
+        .map_err(|error| {
+            if error.message == "Unknown supervisor request" {
+                crate::issues::Error::new("fleet_capability_unsupported", "The running Hey Boss supervisor does not support chat destinations. Upgrade and restart it to list configured chat checkouts.")
+            } else { error }
+        })?;
+    let node = crate::issues::identity::machine()?;
+    for target in result["targets"].as_array_mut().into_iter().flatten() {
+        target["local"] = serde_json::json!(target["node_id"] == node);
+    }
+    Ok(result)
+}
 /// Verify local worker executables and safely replace outdated running workers.
 pub fn rollout_workers(build: &str, apply: bool) -> std::io::Result<Value> {
     native::rollout_workers(build, apply)

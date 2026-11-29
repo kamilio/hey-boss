@@ -1,0 +1,326 @@
+import Foundation
+import Darwin
+
+public struct AgentQuestion: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let text: String
+    public let options: [String]
+}
+public struct AgentRequest: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let kind: String
+    public let title: String
+    public let detail: String
+    public let questions: [AgentQuestion]
+    public let canAnswer: Bool
+    public let canCancel: Bool
+    public let canAllow: Bool
+    public let canDecline: Bool
+
+    static func parse(_ value: [String: Any], provider: String) -> AgentRequest? {
+        guard let id = value["id"] as? String, let kind = value["kind"] as? String else { return nil }
+        let payload = value["payload"] as? [String: Any] ?? [:]
+        let request = payload["request"] as? [String: Any] ?? [:]
+        let params = payload["params"] as? [String: Any] ?? [:]
+        let input = request["input"] as? [String: Any] ?? [:]
+        let raw = (provider == "claude" ? input["questions"] : params["questions"]) as? [[String: Any]] ?? []
+        let questions = raw.compactMap { question -> AgentQuestion? in
+            guard question["isSecret"] as? Bool != true,
+                  let text = question["question"] as? String,
+                  let key = provider == "claude" ? text : question["id"] as? String else { return nil }
+            let options = (question["options"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
+            return AgentQuestion(id: key, text: text, options: options)
+        }
+        let method = payload["method"] as? String ?? ""
+        let questionMethod = provider == "claude" ? request["subtype"] as? String == "can_use_tool" && request["tool_name"] as? String == "AskUserQuestion" : ["tool/requestUserInput", "item/tool/requestUserInput"].contains(method)
+        let decisions = params["availableDecisions"] as? [String]
+        let approvalMethod = provider == "claude" ? request["subtype"] as? String == "can_use_tool" && request["tool_name"] as? String != "AskUserQuestion" : ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval", "mcpServer/elicitation/request"].contains(method)
+        var details = [params["command"], params["cwd"], params["reason"], params["message"], params["grantRoot"], params["serverName"], request["tool_name"], input["command"], input["file_path"], input["path"], input["url"], input["pattern"], payload["command"], payload["reason"]].compactMap { $0 as? String }
+        for key in ["permissions", "networkAccess"] {
+            if let value = params[key], JSONSerialization.isValidJSONObject(value), let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]), let text = String(data: data, encoding: .utf8) { details.append(text) }
+        }
+        if let command = params["command"] as? [String] { details.insert(command.joined(separator: " "), at: 0) }
+        let detail = details.joined(separator: "\n"), truncated = detail.count > 16000
+        return AgentRequest(id: id, kind: kind, title: kind == "approval" ? "Approval requested" : "The agent has a question", detail: truncated ? String(detail.prefix(16000)) + "\nThis request is too large to approve here." : detail,
+                            questions: questions, canAnswer: questionMethod && !raw.isEmpty && raw.count <= 20 && raw.count == questions.count && Set(questions.map(\.id)).count == questions.count,
+                            canCancel: questionMethod || provider == "codex" && method == "mcpServer/elicitation/request",
+                            canAllow: !truncated && approvalMethod && (decisions?.contains("accept") ?? true), canDecline: approvalMethod && (decisions?.contains("decline") ?? true))
+    }
+}
+public struct ExecutionSnapshot: Sendable {
+    public let requests: [AgentRequest]
+    public let active: Bool
+    public let hasMore: Bool
+    public let canSetGoal: Bool
+    public let canResume: Bool
+    public let error: String?
+}
+
+/// Detached provider owners live in Hey Boss. This actor only transports bounded pages and durable commands.
+public actor NativeAgentExecution {
+    let store: HistoryStore
+    let executable: URL
+    private var activeCursor: String?
+    private var recoveryCursor: Int64 = 0
+    private var recovering = false
+    private var readyTasks: [String: Task<[String: Any], Error>] = [:]
+    private var refreshTasks: [String: Task<ExecutionSnapshot?, Error>] = [:]
+    public init(store: HistoryStore, executable: URL? = nil) {
+        self.store = store
+        let paths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init) + [NSHomeDirectory() + "/.local/bin", NSHomeDirectory() + "/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin"]
+        self.executable = executable ?? paths.map { URL(fileURLWithPath: $0).appendingPathComponent("hey-boss") }.first { FileManager.default.isExecutableFile(atPath: $0.path) } ?? URL(fileURLWithPath: "/opt/homebrew/bin/hey-boss")
+    }
+    public func synchronizeTargets() async throws {
+        let result = try await run(["agent", "targets"], input: [:])
+        let targets = result["targets"] as? [[String: Any]] ?? []
+        for offset in stride(from: 0, to: targets.count, by: 1000) {
+            _ = try await store.json(["op": "executionTargets", "items": Array(targets[offset..<min(offset + 1000, targets.count)])])
+        }
+    }
+    public func newThread(project: String) async throws -> String {
+        let lookup = try await store.json(["op": "executionTarget", "projectId": project])
+        guard let target = lookup["target"] as? [String: Any], target["available"] as? Bool == true else { throw CodeError(message: "This project has no available execution host. Configure it with hey-boss first.") }
+        let id = UUID().uuidString
+        try await store.write(["threads": [["id": id, "projectId": project, "title": "New conversation", "provider": "codex", "status": "idle", "updatedAt": Int(Date().timeIntervalSince1970)]]])
+        return id
+    }
+    func binding(_ id: String, create: Bool = false) async throws -> [String: Any]? {
+        let result = try await store.json(["op": "threadExecution", "threadId": id])
+        if let execution = result["execution"] as? [String: Any] { return execution }
+        guard create else { return nil }
+        return try await store.json(["op": "bindExecution", "threadId": id, "session": UUID().uuidString])["execution"] as? [String: Any]
+    }
+    static func route(_ execution: [String: Any]) throws -> String {
+        if let node = execution["nodeId"] as? String, !node.isEmpty { return node }
+        if execution["host"] as? String == "local" { return "local" }
+        throw CodeError(message: "This chat has no immutable execution node. Its command was not sent.")
+    }
+    func call(_ execution: [String: Any], action: String, payload: [String: Any]) async throws -> [String: Any] {
+        guard let session = execution["session"] as? String else { throw CodeError(message: "Execution session is missing") }
+        return try await run(["agent", "session", "--host", Self.route(execution), "--session", session, action], input: payload)
+    }
+    func record(_ id: String, request: String, response: [String: Any]) async throws -> [String: Any]? {
+        guard let receipt = response["receipt"] as? [String: Any] else { return nil }
+        _ = try await store.json(["op": "executionReceipt", "threadId": id, "requestId": request, "receipt": receipt])
+        return receipt
+    }
+    func submit(_ id: String, execution: [String: Any], command: [String: Any]) async throws -> [String: Any] {
+        guard let request = command["requestId"] as? String, let action = command["action"] as? String, var payload = command["payload"] as? [String: Any] else { throw CodeError(message: "Saved command is incomplete") }
+        if command["status"] as? String == "uncertain" { throw CodeError(message: "The previous command's outcome is uncertain. It has not been replayed.") }
+        if let receipt = command["receipt"] as? [String: Any] {
+            if ["completed", "queued", "running"].contains(command["status"] as? String ?? "") { return receipt }
+            if ["failed", "cancelled"].contains(command["status"] as? String ?? "") { throw CodeError(message: receipt["error"] as? String ?? "The agent command failed") }
+        }
+        payload["request_id"] = request
+        let response = try await call(execution, action: action, payload: payload)
+        guard let receipt = try await record(id, request: request, response: response) else { throw CodeError(message: "The host returned no command receipt. Retry to reconcile this same request.") }
+        if ["failed", "cancelled", "uncertain"].contains(receipt["status"] as? String ?? "") { throw CodeError(message: receipt["error"] as? String ?? "The agent command did not complete") }
+        return receipt
+    }
+    @discardableResult func mutate(_ id: String, execution: [String: Any], action: String, payload: [String: Any]) async throws -> [String: Any] {
+        // An unacknowledged delivery is retried with its durable identity, even after app restart.
+        // Acknowledged queued/running deliveries do not consume a later deliberate repeated Send.
+        let saved = try await store.json(["op": "executionCommands", "threadId": id, "limit": 80])
+        if !["prompt", "queue", "steer"].contains(action), let existing = (saved["commands"] as? [[String: Any]])?.first(where: {
+            $0["status"] as? String == "pending" && $0["action"] as? String == action &&
+            ($0["payload"] as? NSDictionary)?.isEqual(to: payload) == true
+        }) { return try await submit(id, execution: execution, command: existing) }
+        let result = try await store.json(["op": "enqueueExecution", "threadId": id, "requestId": UUID().uuidString, "action": action, "payload": payload])
+        guard let command = result["command"] as? [String: Any] else { throw CodeError(message: "Could not persist this command") }
+        return try await submit(id, execution: execution, command: command)
+    }
+    func ready(_ id: String, resume: Bool = false) async throws -> [String: Any] {
+        if let task = readyTasks[id] { return try await task.value }
+        let task = Task { try await prepare(id, resume: resume) }
+        readyTasks[id] = task
+        defer { readyTasks[id] = nil }
+        return try await task.value
+    }
+    public func resume(_ id: String) async throws { _ = try await ready(id, resume: true) }
+    private func prepare(_ id: String, resume: Bool) async throws -> [String: Any] {
+        guard let execution = try await binding(id, create: true) else { throw CodeError(message: "Could not bind this conversation") }
+        let state = execution["state"] as? [String: Any] ?? [:], phase = execution["phase"] as? String ?? ""
+        let uncertain = state["outcome_uncertain"] as? Bool == true || phase == "uncertain"
+        if uncertain && !resume { throw CodeError(message: "The previous agent stopped with an uncertain outcome. Resume the session to send a new message; the old command will not be replayed.") }
+        if state["provider"] != nil && phase != "stopped" && !uncertain { return execution }
+        var launch = execution["launch"] as? [String: Any] ?? [:]
+        if let session = state["session"] as? [String: Any] { launch["resume"] = session }
+        try await mutate(id, execution: execution, action: "start", payload: ["launch": launch])
+        // The owner durably queues the prompt behind startup; provider launch need not block the composer.
+        _ = try await refresh(id)
+        return try await binding(id) ?? execution
+    }
+    public func acknowledgeSend(_ id: String, text: String, clearDraft: Bool) async throws {
+        let saved = try await store.json(["op": "executionDraftCommand", "threadId": id, "text": text])
+        guard let command = saved["command"] as? [String: Any], let request = command["requestId"] as? String else { return }
+        _ = try await store.json(["op": "acknowledgeExecution", "threadId": id, "requestId": request, "clearDraft": clearDraft])
+    }
+    public func send(_ id: String, text: String, mode: String) async throws {
+        let saved = try await store.json(["op": "executionDraftCommand", "threadId": id, "text": text])
+        if let command = saved["command"] as? [String: Any], let execution = try await binding(id) {
+            _ = try await submit(id, execution: execution, command: command)
+            return
+        }
+        let execution = try await ready(id)
+        let state = execution["state"] as? [String: Any] ?? [:]
+        var payload: [String: Any] = ["text": text]
+        let action = mode == "send" ? "prompt" : mode
+        if action == "steer" {
+            guard let turn = state["turn"] as? String else { throw CodeError(message: "This turn has ended. Send your message again as a new turn.") }
+            payload["expected_turn"] = turn
+        }
+        try await mutate(id, execution: execution, action: action, payload: payload)
+    }
+    public func interrupt(_ id: String) async throws {
+        guard let execution = try await binding(id) else { throw CodeError(message: "This conversation has no running native session") }
+        try await mutate(id, execution: execution, action: "interrupt", payload: [:])
+    }
+    public func goal(_ id: String, objective: String, status: String) async throws {
+        let execution = try await ready(id)
+        let state = execution["state"] as? [String: Any] ?? [:], capabilities = state["capabilities"] as? [String: Any] ?? [:]
+        guard capabilities["native_goal"] as? Bool == true else { throw CodeError(message: "This provider does not support native goals") }
+        try await mutate(id, execution: execution, action: "goal", payload: ["objective": objective, "status": status])
+    }
+    public func respond(_ id: String, request: String, allow: Bool? = nil, answer: String? = nil) async throws {
+        guard let execution = try await binding(id) else { throw CodeError(message: "This conversation has no execution session") }
+        if let allow { try await mutate(id, execution: execution, action: "decide", payload: ["approval_id": request, "allow": allow]) }
+        else { try await mutate(id, execution: execution, action: "input", payload: ["input_id": request, "answer": answer as Any? ?? NSNull()]) }
+    }
+    public func refresh(_ id: String) async throws -> ExecutionSnapshot? {
+        if let task = refreshTasks[id] { return try await task.value }
+        let task = Task { try await fetchPage(id) }
+        refreshTasks[id] = task
+        defer { refreshTasks[id] = nil }
+        return try await task.value
+    }
+    private func fetchPage(_ id: String) async throws -> ExecutionSnapshot? {
+        let lookup = try await store.json(["op": "threadExecution", "threadId": id])
+        guard var execution = lookup["execution"] as? [String: Any] else {
+            guard let root = lookup["ownerThreadId"] as? String, root != id, let snapshot = try await refresh(root) else { return nil }
+            return ExecutionSnapshot(requests: [], active: snapshot.active, hasMore: snapshot.hasMore, canSetGoal: false, canResume: false, error: snapshot.error)
+        }
+        let response = try await call(execution, action: "events", payload: ["after": execution["cursor"] ?? 0, "limit": 200])
+        let result = try await store.json(["op": "applyExecutionEvents", "threadId": id, "response": response])
+        execution = result["execution"] as? [String: Any] ?? execution
+        let state = execution["state"] as? [String: Any] ?? [:], capabilities = state["capabilities"] as? [String: Any] ?? [:]
+        let requests = (execution["requests"] as? [[String: Any]] ?? []).compactMap { AgentRequest.parse($0, provider: state["provider"] as? String ?? "") }
+        let phase = execution["phase"] as? String ?? ""
+        return ExecutionSnapshot(requests: requests, active: execution["active"] as? Bool == true, hasMore: response["has_more"] as? Bool == true,
+                                 canSetGoal: capabilities["native_goal"] as? Bool == true, canResume: phase == "stopped" || state["outcome_uncertain"] as? Bool == true || phase == "uncertain", error: execution["error"] as? String ?? (state["outcome_uncertain"] as? Bool == true ? "The agent connection ended with an uncertain outcome." : nil))
+    }
+    @discardableResult public func reconcilePending() async throws -> [ThreadSummary] {
+        guard !recovering else { return [] }
+        recovering = true; defer { recovering = false }
+        let result = try await store.json(["op": "executionCommands", "after": recoveryCursor, "limit": 80])
+        let commands = result["commands"] as? [[String: Any]] ?? []
+        recoveryCursor = result["hasMore"] as? Bool == true ? (commands.last?["sequence"] as? NSNumber)?.int64Value ?? 0 : 0
+        var routes: [String: [(String, [String: Any], [String: Any])]] = [:]
+        for command in commands {
+            guard command["status"] as? String != "uncertain", let id = command["threadId"] as? String,
+                  let execution = try await binding(id), let route = try? Self.route(execution) else { continue }
+            routes[route, default: []].append((id, execution, command))
+        }
+        var activeQuery: [String: Any] = ["op": "executionActive", "limit": 20]
+        if let activeCursor { activeQuery["afterThreadId"] = activeCursor }
+        let activePage = try await store.json(activeQuery)
+        let active = activePage["executions"] as? [[String: Any]] ?? []
+        activeCursor = activePage["hasMore"] as? Bool == true ? active.last?["threadId"] as? String : nil
+        for execution in active {
+            guard let id = execution["threadId"] as? String, let route = try? Self.route(execution) else { continue }
+            if routes[route]?.contains(where: { $0.0 == id }) != true { routes[route, default: []].append((id, execution, [:])) }
+        }
+        let groups = Array(routes.values)
+        // One unreachable host cannot occupy every recovery worker.
+        return await withTaskGroup(of: [ThreadSummary].self) { group in
+            var changed: [ThreadSummary] = []
+            var index = 0
+            for _ in 0..<min(4, groups.count) {
+                let batch = groups[index]; index += 1
+                group.addTask { await self.reconcileHost(batch) }
+            }
+            while let threads = await group.next() {
+                changed.append(contentsOf: threads)
+                if index < groups.count {
+                    let batch = groups[index]; index += 1
+                    group.addTask { await self.reconcileHost(batch) }
+                }
+            }
+            return changed
+        }
+    }
+    private func reconcileHost(_ batch: [(String, [String: Any], [String: Any])]) async -> [ThreadSummary] {
+        var changed: [ThreadSummary] = []
+        var refreshed = Set<String>()
+        for (id, execution, command) in batch {
+            guard !Task.isCancelled else { return changed }
+            do {
+                if let request = command["requestId"] as? String {
+                    let response = try await call(execution, action: "inspect", payload: ["request_id": request])
+                    if try await record(id, request: request, response: response) == nil { _ = try await submit(id, execution: execution, command: command) }
+                }
+                if refreshed.insert(id).inserted {
+                    _ = try await refresh(id)
+                    let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
+                    if let thread = detail.thread { changed.append(thread) }
+                }
+            } catch {
+                // A never-acknowledged start can legitimately have no owner yet. Retrying its ID is idempotent.
+                if command["status"] as? String == "pending", command["action"] as? String == "start", error.localizedDescription.contains("Session is not started") {
+                    _ = try? await submit(id, execution: execution, command: command)
+                }
+                return changed
+            }
+        }
+        return changed
+    }
+    func run(_ arguments: [String], input: [String: Any]) async throws -> [String: Any] {
+        let data = try JSONSerialization.data(withJSONObject: input), executable = executable
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                do {
+                    let process = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
+                    process.executableURL = executable; process.arguments = arguments
+                    process.standardInput = stdin; process.standardOutput = stdout; process.standardError = stderr
+                    try process.run()
+                    let timeout = DispatchWorkItem {
+                        guard process.isRunning else { return }
+                        process.terminate()
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                        }
+                    }
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30, execute: timeout)
+                    defer {
+                        timeout.cancel()
+                        try? stdin.fileHandleForWriting.close()
+                        if process.isRunning { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }
+                    }
+                    let group = DispatchGroup(), output = LockedProcessOutput()
+                    for (pipe, isError) in [(stdout, false), (stderr, true)] {
+                        group.enter(); DispatchQueue.global(qos: .utility).async {
+                            var bytes = Data()
+                            while let chunk = try? pipe.fileHandleForReading.read(upToCount: 65536), !chunk.isEmpty {
+                                if bytes.count < 16 * 1024 * 1024 { bytes.append(chunk) }
+                            }
+                            output.set(bytes, error: isError); group.leave()
+                        }
+                    }
+                    try stdin.fileHandleForWriting.write(contentsOf: data); try stdin.fileHandleForWriting.close()
+                    process.waitUntilExit(); timeout.cancel(); group.wait()
+                    let (out, err) = output.get()
+                    guard process.terminationStatus == 0 else { throw CodeError(message: String(data: err, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).nonempty ?? "Could not contact the execution host; the saved request will be reconciled on reconnect.") }
+                    guard let value = try JSONSerialization.jsonObject(with: out) as? [String: Any] else { throw CodeError(message: "The execution host returned invalid JSON") }
+                    guard value["ok"] as? Bool != false else { throw CodeError(message: value["error"] as? String ?? "The execution host rejected this request") }
+                    continuation.resume(returning: value)
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+}
+private final class LockedProcessOutput: @unchecked Sendable {
+    private let lock = NSLock()
+    private var output = Data(), error = Data()
+    func set(_ data: Data, error: Bool) { lock.lock(); defer { lock.unlock() }; if error { self.error = data } else { output = data } }
+    func get() -> (Data, Data) { lock.lock(); defer { lock.unlock() }; return (output, error) }
+}
+private extension String { var nonempty: String? { isEmpty ? nil : self } }

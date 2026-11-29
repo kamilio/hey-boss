@@ -1,5 +1,6 @@
 mod admin_cli;
 mod agent_permissions;
+mod agent_session_cli;
 mod artifact_cli;
 mod attachment_cli;
 mod autoconnect;
@@ -17,8 +18,8 @@ mod job_cli;
 mod lookup_cli;
 mod notif_cli;
 mod project_cli;
-mod publish_cli;
 mod proxy_cli;
+mod publish_cli;
 mod review_audio;
 mod secret_cli;
 mod secrets_cli;
@@ -327,6 +328,17 @@ enum Command {
 
 #[derive(Subcommand)]
 enum AgentAction {
+    /// List configured local and remote chat checkouts as JSON.
+    Targets,
+    /// Control an owned local or remote chat, independent of worker capacity.
+    Session(agent_session_cli::Options),
+    #[command(hide = true)]
+    SessionOwner {
+        #[arg(long)]
+        state: std::path::PathBuf,
+        #[arg(long)]
+        id: String,
+    },
     /// Run a turn in a desktop Sol conversation.
     Exec(conversation_cli::Exec),
     /// List and manage saved desktop conversations.
@@ -507,6 +519,17 @@ fn run() -> std::io::Result<()> {
     let cli = Cli::parse_from(args).canonicalize();
     // Dispatch utilities and private review captures before database service setup.
     match &cli.command {
+        Command::Agent(AgentAction::Targets) => {
+            println!(
+                "{}",
+                hey_boss::fleet::agent_targets().map_err(std::io::Error::other)?
+            );
+            return Ok(());
+        }
+        Command::Agent(AgentAction::Session(options)) => return options.run(),
+        Command::Agent(AgentAction::SessionOwner { state, id }) => {
+            return hey_boss::agent_sessions::serve(state, id);
+        }
         Command::Agent(AgentAction::Exec(exec)) => return exec.run(),
         Command::Agent(AgentAction::Chats(action)) => return action.run(),
         Command::WorkspaceChat { resume, provider } => {
@@ -605,8 +628,11 @@ fn run() -> std::io::Result<()> {
         }
         Command::Pages(options) => {
             if let Err(error) = publish_cli::run(options) {
-                if options.json { println!("{}", serde_json::json!({"ok":false,"error":error})); }
-                else { eprintln!("hey-boss pages: {error}"); }
+                if options.json {
+                    println!("{}", serde_json::json!({"ok":false,"error":error}));
+                } else {
+                    eprintln!("hey-boss pages: {error}");
+                }
                 std::process::exit(error.exit_code());
             }
             return Ok(());
@@ -1008,6 +1034,18 @@ mod tests {
     fn agent_commands_are_grouped_and_legacy_names_still_parse() {
         for args in [
             vec!["agent", "list", "--json"],
+            vec!["agent", "targets"],
+            vec!["agent", "session", "--session", "chat-1", "inspect"],
+            vec!["agent", "session", "--session", "chat-1", "queue"],
+            vec![
+                "agent",
+                "session",
+                "--host",
+                "studio",
+                "--session",
+                "chat-1",
+                "events",
+            ],
             vec![
                 "agent",
                 "models",

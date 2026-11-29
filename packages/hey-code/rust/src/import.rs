@@ -46,11 +46,42 @@ impl Store {
             if c.device != meta.dev() || c.inode != meta.ino() || meta.len() < c.length {
                 return Err("Source was replaced or truncated; existing history was preserved. Import the replacement into a new index.".into());
             }
+            // Older indexes did not retain the raw resume identity. Read only the bounded
+            // source prefix once; never reconstruct a provider ID from a display ID.
+            if let Some(id) = &c.thread
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM imported_sessions WHERE thread_id=?1)",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                let mut prefix = BufReader::new(file.by_ref().take(BATCH_BYTES));
+                let mut line = Vec::new();
+                for _ in 0..BATCH_RECORDS {
+                    line.clear();
+                    let read = prefix.read_until(b'\n', &mut line)?;
+                    bytes_read += read as u64;
+                    if read == 0 || line.last() != Some(&b'\n') {
+                        break;
+                    }
+                    let record: Value = serde_json::from_slice(&line)?;
+                    if let Some((found, cwd, parent)) = identity(provider, &record, &path) {
+                        if &found != id {
+                            return Err(
+                                "Imported source no longer matches its saved identity".into()
+                            );
+                        }
+                        remember_session(&tx, provider, id, cwd, parent.as_deref(), &record)?;
+                        break;
+                    }
+                }
+            }
             // A complete unchanged source, including a pending partial line, needs no reads.
             if meta.len() == c.length && meta.mtime() == c.modified && meta.mtime_nsec() == c.nanos
             {
+                tx.commit()?;
                 return Ok(
-                    json!({"threadId":c.thread,"records":0,"messages":0,"bytesRead":0,"offset":c.offset,"hasMore":false}),
+                    json!({"threadId":c.thread,"records":0,"messages":0,"bytesRead":bytes_read,"offset":c.offset,"hasMore":false}),
                 );
             }
             file.seek(SeekFrom::Start(c.offset - c.anchor.len() as u64))?;
@@ -126,6 +157,7 @@ impl Store {
                     .unwrap_or(cwd);
                 tx.execute("INSERT INTO projects(id,title,path) VALUES(?1,?2,?3) ON CONFLICT(id) DO NOTHING", params![project,title,cwd])?;
                 tx.execute("INSERT INTO threads(id,project_id,title,provider,status,updated_at,parent_id) VALUES(?1,?2,?3,?4,'idle',?5,?6) ON CONFLICT(id) DO NOTHING", params![id,project,format!("{} conversation",if provider=="codex" {"Codex"} else {"Claude"}),provider,meta.mtime(),parent])?;
+                remember_session(&tx, provider, &id, cwd, parent.as_deref(), &record)?;
                 cursor.thread = Some(id);
             }
             if let Some(id) = &cursor.thread {
@@ -202,7 +234,7 @@ impl Store {
         {
             // Publish once per bounded batch. A host choice is authoritative over imported logs.
             if let Some((model, effort)) = imported_model {
-                tx.execute("UPDATE threads SET model=?2,effort=?3 WHERE id=?1 AND model_override=0 AND (model IS NOT ?2 OR effort IS NOT ?3)", params![id,model,effort])?;
+                tx.execute("UPDATE threads SET model=?2,effort=?3 WHERE id=?1 AND model_override=0 AND NOT EXISTS(SELECT 1 FROM executions WHERE thread_id=?1) AND (model IS NOT ?2 OR effort IS NOT ?3)", params![id,model,effort])?;
             }
             tx.execute(
                 "UPDATE threads SET updated_at=max(updated_at,?2) WHERE id=?1",
@@ -215,6 +247,29 @@ impl Store {
             json!({"threadId":cursor.thread,"records":records,"messages":messages,"bytesRead":bytes_read,"offset":cursor.offset,"hasMore":more}),
         )
     }
+}
+
+fn remember_session(
+    tx: &rusqlite::Transaction<'_>,
+    provider: &str,
+    id: &str,
+    cwd: &str,
+    parent: Option<&str>,
+    record: &Value,
+) -> Result<()> {
+    let raw = if provider == "codex" {
+        record["payload"]["id"].as_str()
+    } else {
+        record["sessionId"].as_str()
+    };
+    let reference = raw
+        .filter(|_| provider != "claude" || parent.is_none())
+        .map(|id| json!({"provider":provider,"id":id,"path":null}).to_string());
+    tx.execute("INSERT INTO imported_sessions(thread_id,cwd,reference) VALUES(?1,?2,?3) ON CONFLICT(thread_id) DO NOTHING",params![id,cwd,reference])?;
+    if Path::new(cwd).is_absolute() {
+        tx.execute("INSERT INTO execution_targets(project_id,host,node_id,cwd,repository,local_files) SELECT project_id,'local','',?2,'',1 FROM threads WHERE id=?1 ON CONFLICT(project_id) DO NOTHING",params![id,cwd])?;
+    }
+    Ok(())
 }
 
 fn identity<'a>(
@@ -410,6 +465,63 @@ mod tests {
     }
     fn count(store: &mut Store) -> Value {
         store.call(&json!({"op":"stats"})).unwrap()["messages"].clone()
+    }
+
+    #[test]
+    fn imported_execution_uses_raw_identity_and_backfills_existing_unchanged_logs() {
+        let f = Fixture::new();
+        f.record("session.jsonl", header("raw:opaque/session"));
+        f.record("session.jsonl", message("user", "Saved chat"));
+        let mut s = Store::open(&f.path("index.db")).unwrap();
+        f.import(&mut s, "codex", "session.jsonl").unwrap();
+        // Simulate a catalog produced before execution bindings existed.
+        s.db.execute("DELETE FROM imported_sessions", []).unwrap();
+        s.db.execute("DELETE FROM execution_targets", []).unwrap();
+        let backfill = f.import(&mut s, "codex", "session.jsonl").unwrap();
+        assert!(backfill["bytesRead"].as_u64().unwrap() > 0);
+        assert_eq!(backfill["messages"], 0);
+        assert_eq!(
+            f.import(&mut s, "codex", "session.jsonl").unwrap()["bytesRead"],
+            0
+        );
+        let execution=s.call(&json!({"op":"bindExecution","threadId":"codex:raw:opaque/session","session":"native-owner"})).unwrap()["execution"].clone();
+        assert_eq!(execution["host"], "local");
+        assert_eq!(
+            execution["launch"]["resume"],
+            json!({"provider":"codex","id":"raw:opaque/session","path":null})
+        );
+        s.call(&json!({"op":"write","threads":[{"id":"fresh","projectId":"local:/work/native","provider":"claude","title":"New local chat"}]})).unwrap();
+        let fresh = s
+            .call(&json!({"op":"bindExecution","threadId":"fresh","session":"fresh-owner"}))
+            .unwrap()["execution"]
+            .clone();
+        assert_eq!(fresh["host"], "local");
+        assert_eq!(fresh["launch"]["cwd"], "/work/native");
+        assert!(fresh["launch"]["resume"].is_null());
+        assert_eq!(
+            s.call(&json!({"op":"project","id":"local:/work/native"}))
+                .unwrap()["project"]["localFilesAvailable"],
+            true
+        );
+    }
+    #[test]
+    fn imported_claude_child_cannot_resume_shared_parent_identity() {
+        let f = Fixture::new();
+        f.record("subagents/agent-child.jsonl",json!({"sessionId":"parent","cwd":"/work/native","type":"assistant","message":{"content":[{"type":"text","text":"Child reply"}]}}));
+        let mut s = Store::open(&f.path("index.db")).unwrap();
+        let child = f
+            .import(&mut s, "claude", "subagents/agent-child.jsonl")
+            .unwrap()["threadId"]
+            .clone();
+        assert!(
+            s.call(&json!({"op":"bindExecution","threadId":child,"session":"do-not-resume"}))
+                .is_err()
+        );
+        assert!(
+            s.call(&json!({"op":"threadExecution","threadId":child}))
+                .unwrap()["execution"]
+                .is_null()
+        );
     }
 
     #[test]

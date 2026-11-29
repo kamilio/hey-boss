@@ -87,10 +87,16 @@ pub(super) fn exchange(
 }
 
 fn unknown(mut error: Error, envelope: &Value) -> Error {
+    let request = &envelope["request"];
+    let request_id = if request["kind"] == "agent_session" {
+        &request["request_id"]
+    } else {
+        &request["request"]["request_id"]
+    };
     let details = error.details.get_or_insert_with(|| json!({}));
     if let Some(details) = details.as_object_mut() {
         for (key, value) in json!({"route":"supervisor_tunnel","sent":true,
-            "outcome":"unknown","request_id":envelope["request"]["request"]["request_id"]})
+            "outcome":"unknown","request_id":request_id})
         .as_object()
         .unwrap()
         {

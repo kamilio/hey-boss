@@ -35,6 +35,67 @@ fn until(session: &mut AgentSession, predicate: impl Fn(&Event) -> bool) -> Even
 }
 
 #[test]
+fn codex_questions_require_exact_answers_and_support_explicit_cancellation() {
+    let mut session = launch(Provider::Codex, None);
+    for prompt in [
+        "question fixture",
+        "legacy question fixture",
+        "form fixture",
+    ] {
+        for answer in [
+            Some("{\"color\":\"Green\",\"notes\":\" Keep spacing. \"}"),
+            None,
+        ] {
+            if prompt == "form fixture" && answer.is_some() {
+                continue;
+            }
+            session.prompt(prompt, None).unwrap();
+            let Event::Input { id, .. } = until(&mut session, |e| matches!(e, Event::Input { .. }))
+            else {
+                panic!()
+            };
+            assert_eq!(id, "42");
+            assert!(session.decide(&id, true).is_err());
+            for invalid in [
+                "{}",
+                "{\"wrong\":\"answer\"}",
+                "{\"color\":\"Green\",\"notes\":\" \"}",
+                "{\"color\":\"Green\",\"notes\":\"OK\",\"extra\":\"No\"}",
+            ] {
+                assert!(session.respond_input(&id, Some(invalid)).is_err());
+            }
+            session.respond_input(&id, answer).unwrap();
+            assert!(session.respond_input(&id, answer).is_err());
+            let Event::TurnCompleted { output, .. } =
+                until(&mut session, |e| matches!(e, Event::TurnCompleted { .. }))
+            else {
+                panic!()
+            };
+            assert_eq!(
+                output,
+                if answer.is_some() {
+                    "Green"
+                } else {
+                    "cancelled"
+                }
+            );
+        }
+    }
+    session.prompt("missing input ownership", None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match session.receive(Duration::from_millis(50)) {
+            Err(_) => break,
+            Ok(Some(Event::Input { .. })) => {
+                panic!("Exposed input without session and turn ownership")
+            }
+            _ => assert!(Instant::now() < deadline),
+        }
+    }
+    assert!(session.state().outcome_uncertain);
+}
+
+#[test]
 fn claude_questions_require_explicit_matching_answers_not_tool_approval() {
     let mut session = launch(Provider::Claude, None);
     for answer in [Some("{\"Choose a color\":\"Green\"}"), None] {
@@ -791,6 +852,133 @@ fn embedding_can_supply_the_owned_agents_explicit_identity() {
             unreachable!()
         };
         assert_eq!(output, "fixture:owned");
+    }
+}
+
+#[test]
+fn subagents_report_actual_child_identity_without_polluting_parent_output() {
+    for provider in [Provider::Codex, Provider::Claude] {
+        let mut session = launch(provider, None);
+        session.prompt("subagent lifecycle", None).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut children = vec![];
+        let mut parent_text = String::new();
+        loop {
+            if let Some(event) = session.receive(Duration::from_millis(20)).unwrap() {
+                match event {
+                    Event::Subagent {
+                        id,
+                        parent_id,
+                        title,
+                        status,
+                        output,
+                        run_id,
+                    } => {
+                        children.push((id, parent_id, title, status, output, run_id));
+                    }
+                    Event::TextDelta { text } | Event::Message { text, .. } => {
+                        parent_text.push_str(&text)
+                    }
+                    Event::ToolStarted { id, .. } | Event::ToolCompleted { id, .. } => {
+                        assert_ne!(id, "child-tool")
+                    }
+                    Event::TurnCompleted { output, .. } => {
+                        assert_eq!(output, "subagent lifecycle");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(Instant::now() < deadline, "Subagent turn did not complete");
+        }
+        assert!(!parent_text.contains("FORWARDED CHILD"));
+        let parent = session.state().session.unwrap().id;
+        assert!(children.iter().any(|c| c.0 == "child-1"
+            && c.1.as_deref() == Some(&parent)
+            && c.2.as_deref() == Some("Review SQLite paging")));
+        assert!(children.iter().any(|c| c.0 == "child-1"
+            && c.3.as_deref() == Some("completed")
+            && c.4.as_deref() == Some("Child result")));
+        assert!(
+            children
+                .iter()
+                .all(|c| c.0 != "not-ours" && c.0 != "shell-1")
+        );
+        if provider == Provider::Codex {
+            assert_eq!(
+                children
+                    .iter()
+                    .find(|c| c.0 == "long-title")
+                    .unwrap()
+                    .2
+                    .as_deref(),
+                Some("é".repeat(120).as_str())
+            );
+            assert!(
+                children
+                    .iter()
+                    .filter(|c| c.0 == "not-spawned")
+                    .all(|c| c.1.is_none())
+            );
+            assert_eq!(
+                children
+                    .iter()
+                    .find(|c| c.0 == "child-1" && c.3.as_deref() == Some("running"))
+                    .unwrap()
+                    .1
+                    .as_deref(),
+                Some(parent.as_str())
+            );
+            assert!(
+                children
+                    .iter()
+                    .filter(|c| c.0 == "unrelated")
+                    .all(|c| c.1.is_none() && c.2.is_none())
+            );
+        } else {
+            assert!(
+                children
+                    .iter()
+                    .any(|c| c.0 == "child-2" && c.1.as_deref() == Some("child-1"))
+            );
+            assert!(
+                children
+                    .iter()
+                    .filter(|c| c.0 == "child-1")
+                    .all(|c| c.5.as_deref() == Some("002"))
+            );
+        }
+    }
+}
+
+#[test]
+fn late_claude_task_completion_cannot_finish_its_newer_run_or_parent_turn() {
+    let mut session = launch(Provider::Claude, None);
+    session.prompt("subagent resumed", None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut child_completed = false;
+    loop {
+        if let Some(event) = session.receive(Duration::from_millis(20)).unwrap() {
+            match event {
+                Event::Subagent {
+                    status,
+                    output,
+                    run_id,
+                    ..
+                } if status.as_deref() == Some("completed") => {
+                    assert_eq!(run_id.as_deref(), Some("002"));
+                    assert_eq!(output.as_deref(), Some("Current child result"));
+                    child_completed = true;
+                }
+                Event::TurnCompleted { output, .. } => {
+                    assert!(child_completed);
+                    assert_eq!(output, "subagent resumed");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(Instant::now() < deadline);
     }
 }
 

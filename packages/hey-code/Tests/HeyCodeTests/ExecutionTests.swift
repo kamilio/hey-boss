@@ -1,0 +1,284 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import HeyCode
+
+final class ExecutionTests: XCTestCase {
+    private func fixture() async throws -> (HistoryStore, NativeAgentExecution, URL) {
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let directory = package.appendingPathComponent(".build/execution-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let executable = directory.appendingPathComponent("hey-boss")
+        try FileManager.default.copyItem(at: package.appendingPathComponent("Tests/Fixtures/native-agent.rb"), to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let store = try await HistoryStore(path: directory.appendingPathComponent("history.sqlite").path)
+        _ = try await store.json(["op": "executionTargets", "items": [["id": "p", "host": "local", "node_id": "owner-node", "cwd": "/owner/project", "repository": "owner/repo", "title": "Orchestrator", "available": true, "local": false]]])
+        try await store.write(["threads": [["id": "t", "projectId": "p", "title": "Native execution", "provider": "codex", "status": "idle"]]])
+        _ = try await store.json(["op": "bindExecution", "threadId": "t", "session": "owned-session"])
+        return (store, NativeAgentExecution(store: store, executable: executable), directory)
+    }
+    private func calls(_ directory: URL) throws -> [[String: Any]] {
+        let data = try String(contentsOf: directory.appendingPathComponent("calls.jsonl"), encoding: .utf8)
+        return try data.split(separator: "\n").map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+    }
+    private func state(_ store: HistoryStore, phase: String = "idle", uncertain: Bool = false) async throws {
+        _ = try await store.json(["op": "applyExecutionEvents", "threadId": "t", "response": ["session": "owned-session", "events": [], "cursor": 0, "phase": phase, "state": ["provider": "codex", "session": ["provider": "codex", "id": "exact-id", "path": "/owner/session.jsonl", "model": ["id": "exact-model", "route": "private-route"]], "pending_requests": [], "capabilities": ["native_goal": true], "outcome_uncertain": uncertain]]])
+    }
+    func testRoutingUsesImmutableNodeAndTransportRetryKeepsRequestAcrossRestart() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try await state(store)
+        try await store.write(["drafts": [["threadId": "t", "text": "Keep exact whitespace\n  line"]]])
+        try Data().write(to: directory.appendingPathComponent("lose-response"))
+        do { try await execution.send("t", text: "Keep exact whitespace\n  line", mode: "send"); XCTFail("Expected lost response") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("Connection lost")) }
+        let reopened = NativeAgentExecution(store: store, executable: directory.appendingPathComponent("hey-boss"))
+        try await reopened.send("t", text: "Keep exact whitespace\n  line", mode: "send")
+        let prompts = try calls(directory).filter { ($0["args"] as? [String])?.last == "prompt" }
+        XCTAssertEqual(prompts.count, 2)
+        XCTAssertEqual(prompts[0]["args"] as? [String], ["agent", "session", "--host", "owner-node", "--session", "owned-session", "prompt"])
+        let first = try XCTUnwrap(prompts[0]["input"] as? NSDictionary), second = try XCTUnwrap(prompts[1]["input"] as? NSDictionary)
+        XCTAssertEqual(first, second)
+        let pending = try await store.json(["op": "executionCommands", "threadId": "t"])
+        XCTAssertEqual((pending["commands"] as? [Any])?.count, 0)
+    }
+    func testDeliberateRepeatedAcceptedPromptGetsNewIdentity() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try await state(store); try Data().write(to: directory.appendingPathComponent("queue"))
+        try await store.write(["drafts": [["threadId": "t", "text": "Again"]]])
+        try await execution.send("t", text: "Again", mode: "send")
+        try await execution.acknowledgeSend("t", text: "Again", clearDraft: true)
+        try await store.write(["drafts": [["threadId": "t", "text": "Again"]]])
+        try await execution.send("t", text: "Again", mode: "send")
+        let prompts = try calls(directory).filter { ($0["args"] as? [String])?.last == "prompt" }
+        XCTAssertEqual(prompts.count, 2)
+        XCTAssertNotEqual((prompts[0]["input"] as? [String: Any])?["request_id"] as? String, (prompts[1]["input"] as? [String: Any])?["request_id"] as? String)
+    }
+    @MainActor func testRecoveredAcceptanceClearsRetainedDraftWithoutDuplicatingPrompt() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try await state(store)
+        let model = ConversationModel(store: store); await model.open("t"); model.connectExecution(execution)
+        defer { model.suspendExecutionPolling() }
+        model.draft = "Exactly once"
+        try Data().write(to: directory.appendingPathComponent("lose-response"))
+        await model.send()
+        XCTAssertEqual(model.draft, "Exactly once"); XCTAssertNotNil(model.error)
+        try await execution.reconcilePending()
+        await model.send()
+        XCTAssertEqual(model.draft, ""); XCTAssertNil(model.error)
+        let persisted: DraftText = try await store.call(["op": "draft", "threadId": "t"])
+        XCTAssertEqual(persisted.text, "")
+        XCTAssertEqual(try calls(directory).filter { ($0["args"] as? [String])?.last == "prompt" }.count, 1)
+    }
+    @MainActor func testAcceptedSendKeepsNewerEditedDraftDuringAcknowledgement() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try await state(store)
+        let model = ConversationModel(store: store); await model.open("t"); model.connectExecution(execution)
+        defer { model.suspendExecutionPolling() }
+        var finish: CheckedContinuation<Void, Never>?
+        model.actions.send = { id, text, mode in
+            try await execution.send(id, text: text, mode: mode)
+            await withCheckedContinuation { finish = $0 }
+        }
+        model.draft = "First message"
+        let sending = Task { await model.send() }
+        for _ in 0..<100 { if finish != nil { break }; try await Task.sleep(for: .milliseconds(20)) }
+        let callback = try XCTUnwrap(finish)
+        model.draft = "Newer unsent message"; callback.resume(); await sending.value
+        XCTAssertEqual(model.draft, "Newer unsent message")
+        let persisted: DraftText = try await store.call(["op": "draft", "threadId": "t"])
+        XCTAssertEqual(persisted.text, "Newer unsent message")
+        let saved = try await store.json(["op": "executionDraftCommand", "threadId": "t"])
+        XCTAssertTrue(saved["command"] is NSNull)
+    }
+    func testExplicitResumePreservesExactReferenceAndNeverReplaysUncertainCommand() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try await state(store, phase: "uncertain", uncertain: true)
+        _ = try await store.json(["op": "enqueueExecution", "threadId": "t", "requestId": "ambiguous-old-command", "action": "prompt", "payload": ["text": "Old message"]])
+        _ = try await store.json(["op": "executionReceipt", "threadId": "t", "requestId": "ambiguous-old-command", "receipt": ["request_id": "ambiguous-old-command", "status": "uncertain"]])
+        do { try await execution.send("t", text: "New message", mode: "send"); XCTFail("Uncertain outcome requires resume") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("Resume")) }
+        try await execution.resume("t")
+        try await execution.send("t", text: "New message", mode: "send")
+        try await execution.reconcilePending()
+        let log = try calls(directory), start = try XCTUnwrap(log.first { ($0["args"] as? [String])?.last == "start" })
+        let launch = try XCTUnwrap((start["input"] as? [String: Any])?["launch"] as? [String: Any])
+        XCTAssertEqual(launch["resume"] as? NSDictionary, ["provider": "codex", "id": "exact-id", "path": "/owner/session.jsonl", "model": ["id": "exact-model", "route": "private-route"]] as NSDictionary)
+        XCTAssertFalse(log.contains { ($0["input"] as? [String: Any])?["request_id"] as? String == "ambiguous-old-command" })
+        XCTAssertFalse(log.contains { ($0["args"] as? [String])?.last == "stop" })
+    }
+    func testFirstSendQueuesPromptWithoutWaitingForProviderStartup() async throws {
+        let (_, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try Data().write(to: directory.appendingPathComponent("starting"))
+        try await execution.send("t", text: "Start working", mode: "send")
+        let actions = try calls(directory).compactMap { ($0["args"] as? [String])?.last }
+        XCTAssertEqual(actions, ["start", "events", "prompt"])
+    }
+    func testConcurrentRefreshesShareOneBoundedPage() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try await state(store)
+        async let first = execution.refresh("t")
+        async let second = execution.refresh("t")
+        _ = try await (first, second)
+        let events = try calls(directory).filter { ($0["args"] as? [String])?.last == "events" }
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual((events.first?["input"] as? [String: Any])?["limit"] as? Int, 200)
+    }
+    func testNativeQuestionAndPermissionCapabilitiesAreHonest() throws {
+        let codex = try XCTUnwrap(AgentRequest.parse(["id": "q", "kind": "input", "payload": ["method": "tool/requestUserInput", "params": ["questions": [["id": "color-id", "question": "Choose a color", "options": [["label": "Blue"]]]]]]], provider: "codex"))
+        XCTAssertTrue(codex.canAnswer); XCTAssertTrue(codex.canCancel); XCTAssertEqual(codex.questions.first?.id, "color-id")
+        let claude = try XCTUnwrap(AgentRequest.parse(["id": "q", "kind": "input", "payload": ["request": ["subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": ["questions": [["question": "Choose a color", "options": [["label": "Blue"]]]]]]]], provider: "claude"))
+        XCTAssertTrue(claude.canAnswer); XCTAssertEqual(claude.questions.first?.id, "Choose a color")
+        let secret = try XCTUnwrap(AgentRequest.parse(["id": "q", "kind": "input", "payload": ["method": "tool/requestUserInput", "params": ["questions": [["id": "s", "question": "Secret", "isSecret": true]]]]], provider: "codex"))
+        XCTAssertFalse(secret.canAnswer); XCTAssertTrue(secret.canCancel)
+        let unknown = try XCTUnwrap(AgentRequest.parse(["id": "x", "kind": "input", "payload": ["method": "unknown/request"]], provider: "codex"))
+        XCTAssertFalse(unknown.canAnswer); XCTAssertFalse(unknown.canCancel)
+        let approval = try XCTUnwrap(AgentRequest.parse(["id": "a", "kind": "approval", "payload": ["method": "item/commandExecution/requestApproval", "params": ["command": "cargo test", "reason": "Run the native execution tests", "availableDecisions": ["decline"]]]], provider: "codex"))
+        XCTAssertFalse(approval.canAllow); XCTAssertTrue(approval.canDecline); XCTAssertTrue(approval.detail.contains("Run the native execution tests"))
+        let permission = try XCTUnwrap(AgentRequest.parse(["id": "a", "kind": "approval", "payload": ["method": "item/permissions/requestApproval", "params": ["permissions": ["network": ["enabled": true]], "grantRoot": "/owner/project"]]], provider: "codex"))
+        XCTAssertTrue(permission.detail.contains("network")); XCTAssertTrue(permission.detail.contains("/owner/project"))
+        let oversized = try XCTUnwrap(AgentRequest.parse(["id": "large", "kind": "approval", "payload": ["method": "item/commandExecution/requestApproval", "params": ["command": String(repeating: "x", count: 16001)]]], provider: "codex"))
+        XCTAssertFalse(oversized.canAllow); XCTAssertTrue(oversized.detail.contains("too large to approve"))
+    }
+    func testRecoveryMovesPastUncertainPageAndFindsLaterPendingDelivery() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try await state(store)
+        for index in 0..<80 {
+            let id = "uncertain-\(index)"
+            _ = try await store.json(["op": "enqueueExecution", "threadId": "t", "requestId": id, "action": "prompt", "payload": ["text": id]])
+            _ = try await store.json(["op": "executionReceipt", "threadId": "t", "requestId": id, "receipt": ["request_id": id, "status": "uncertain"]])
+        }
+        _ = try await store.json(["op": "enqueueExecution", "threadId": "t", "requestId": "later-pending", "action": "prompt", "payload": ["text": "Recover this delivery"]])
+        try await execution.reconcilePending(); try await execution.reconcilePending()
+        let log = try calls(directory)
+        XCTAssertEqual(log.filter { ($0["args"] as? [String])?.last == "prompt" }.count, 1)
+        XCTAssertTrue(log.contains { ($0["input"] as? [String: Any])?["request_id"] as? String == "later-pending" })
+        XCTAssertFalse(log.contains { (($0["input"] as? [String: Any])?["request_id"] as? String ?? "").hasPrefix("uncertain-") })
+    }
+    func testBackgroundActiveExecutionRefreshesAfterSendReceiptHasCompleted() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try await store.json(["op": "applyExecutionEvents", "threadId": "t", "response": ["session": "owned-session", "events": [], "cursor": 0, "phase": "ready", "state": ["provider": "codex", "turn": "running-turn", "pending_requests": []]]])
+        let changed = try await execution.reconcilePending()
+        XCTAssertEqual(changed.first?.id, "t"); XCTAssertEqual(changed.first?.status, "idle")
+        XCTAssertEqual(try calls(directory).filter { ($0["args"] as? [String])?.last == "events" }.count, 1)
+    }
+    @MainActor func testLiveSubagentFollowsRootWithoutExposingRootMutations() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let events: [[String: Any]] = [
+            ["sequence": 1, "event": ["Session": ["provider": "codex", "id": "provider-root"]]],
+            ["sequence": 2, "event": ["Subagent": ["id": "child-provider-id", "parent_id": "provider-root", "title": "Check native layout", "status": "running"]]],
+        ]
+        _ = try await store.json(["op": "applyExecutionEvents", "threadId": "t", "response": ["session": "owned-session", "events": events, "cursor": 2, "phase": "ready", "state": ["provider": "codex", "session": ["provider": "codex", "id": "provider-root"], "turn": "parent-turn", "pending_requests": []]]])
+        let children: Page<ThreadSummary> = try await store.call(["op": "subagents", "parentId": "t"])
+        let child = try XCTUnwrap(children.items.first)
+        let model = ConversationModel(store: store); await model.open(child.id); model.connectExecution(execution)
+        defer { model.suspendExecutionPolling() }
+        XCTAssertFalse(model.canSend); XCTAssertFalse(model.canStop); XCTAssertFalse(model.canSetGoal)
+        model.draft = "Do not send this to the parent"; await model.send(); await model.stop()
+        for _ in 0..<30 {
+            if FileManager.default.fileExists(atPath: directory.appendingPathComponent("calls.jsonl").path) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let log = try calls(directory)
+        XCTAssertTrue(log.contains { ($0["args"] as? [String]) == ["agent", "session", "--host", "owner-node", "--session", "owned-session", "events"] })
+        XCTAssertFalse(log.contains { ["prompt", "interrupt", "start", "goal"].contains(($0["args"] as? [String])?.last ?? "") })
+        try await model.flushDrafts()
+    }
+    @MainActor func testClosingNativePollingDoesNotStopOwnerOrClearDraft() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try await state(store)
+        let model = ConversationModel(store: store); await model.open("t"); model.connectExecution(execution)
+        model.draft = "Saved across reconnects"
+        for _ in 0..<100 {
+            if FileManager.default.fileExists(atPath: directory.appendingPathComponent("calls.jsonl").path) { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        model.suspendExecutionPolling(); try await model.flushDrafts()
+        XCTAssertEqual(model.draft, "Saved across reconnects")
+        XCTAssertFalse(try calls(directory).contains { ["stop", "interrupt"].contains(($0["args"] as? [String])?.last ?? "") })
+    }
+    @MainActor func testNativeRequestAndRecoveryScreenshots() async throws {
+        _ = NSApplication.shared
+        NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+        defer { NSApp.accessibilitySetValue(false, forAttribute: .init(rawValue: "AXEnhancedUserInterface")) }
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let output = package.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("out/hey-code-native/execution")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let approval: [String: Any] = ["id": "approval", "kind": "command", "payload": ["method": "item/commandExecution/requestApproval", "params": ["command": "cargo test --package hey-code-core", "cwd": "/owner/project", "reason": "Verify the native history store before continuing", "availableDecisions": ["accept", "decline"]]]]
+        let input: [String: Any] = ["id": "questions", "payload": ["method": "tool/requestUserInput", "params": ["questions": [
+            ["id": "scope", "question": "Which conversations should this project include?", "options": [["label": "This checkout"], ["label": "All project checkouts"]]],
+            ["id": "order", "question": "How should completed conversations appear?", "options": [["label": "Recent first"], ["label": "Keep grouped"]]],
+            ["id": "title", "question": "What should we call the project?"]
+        ]]]]
+        let permission: [String: Any] = ["id": "permission", "kind": "permissions", "payload": ["method": "item/permissions/requestApproval", "params": ["reason": "Fetch the configured repository dependencies", "grantRoot": "/owner/project", "permissions": ["network": ["enabled": true], "fileSystem": ["read": ["/owner/project"], "write": ["/owner/project/.build"]]]]]]
+        for (name, events, pending, uncertain) in [
+            ("approval", [["sequence": 1, "event": ["Approval": approval]]] as [[String: Any]], ["approval"], false),
+            ("questions", [["sequence": 1, "event": ["Input": input]], ["sequence": 2, "event": ["Approval": approval]]] as [[String: Any]], ["questions", "approval"], false),
+            ("permissions", [["sequence": 1, "event": ["Approval": permission]]] as [[String: Any]], ["permission"], false),
+            ("recovery", [] as [[String: Any]], [] as [String], true),
+        ] {
+            let (store, execution, directory) = try await fixture()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let response: [String: Any] = ["phase": uncertain ? "uncertain" : "ready", "events": events,
+                                          "state": ["provider": "codex", "session": ["provider": "codex", "id": "exact-session"], "turn": uncertain ? NSNull() : "turn-1", "pending_requests": pending, "capabilities": ["native_goal": true], "outcome_uncertain": uncertain]]
+            try JSONSerialization.data(withJSONObject: response).write(to: directory.appendingPathComponent("response.json"))
+            try await store.write(["messages": [["threadId": "t", "id": "user", "kind": "user", "text": "Continue building the native orchestrator. Keep the project navigation responsive."], ["threadId": "t", "id": "assistant", "kind": "assistant", "text": "The native project index is ready. I need your input before continuing."]]])
+            let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+            await navigation.refresh(); await conversation.open("t"); conversation.connectExecution(execution)
+            navigation.selectedThreadID = "t"
+            let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+            window.setContentSize(NSSize(width: 1100, height: 760)); window.center(); window.makeKeyAndOrderFront(nil)
+            defer { conversation.suspendExecutionPolling(); window.close() }
+            for _ in 0..<60 {
+                if uncertain ? conversation.canResumeExecution : !conversation.agentRequests.isEmpty { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertEqual(conversation.agentRequests.count, pending.count)
+            XCTAssertEqual(conversation.canResumeExecution, uncertain)
+            for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(250))
+                try capture(window, to: output.appendingPathComponent("native-\(name)-\(theme).png"))
+                if name == "questions" || name == "approval" {
+                    let full = window.frame
+                    window.setFrame(NSRect(x: full.minX, y: full.minY, width: 800, height: 550), display: true)
+                    try await Task.sleep(for: .milliseconds(250))
+                    func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+                    let content = try XCTUnwrap(window.contentView)
+                    let composer = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+                    let frame = content.convert(composer.bounds, from: composer)
+                    XCTAssertGreaterThanOrEqual(frame.minY, 0); XCTAssertLessThanOrEqual(frame.maxY, content.bounds.maxY)
+                    let label = name == "questions" ? "Continue" : "Allow"
+                    func attribute(_ object: NSObject, _ key: String) -> Any? {
+                        let selector = NSSelectorFromString(key)
+                        return object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil
+                    }
+                    func button(_ value: Any) -> NSObject? {
+                        guard let element = value as? NSObject else { return nil }
+                        if attribute(element, "accessibilityRole") as? String == "AXButton", attribute(element, "accessibilityLabel") as? String == label { return element }
+                        return (attribute(element, "accessibilityChildren") as? [Any] ?? []).lazy.compactMap(button).first
+                    }
+                    let action = try XCTUnwrap(button(window) as? NSAccessibilityElementProtocol)
+                    let actionFrame = content.convert(window.convertFromScreen(action.accessibilityFrame()), from: nil)
+                    if content.isFlipped { XCTAssertLessThan(actionFrame.maxY, frame.minY, "Request actions must stay visible above the composer") }
+                    else { XCTAssertGreaterThan(actionFrame.minY, frame.maxY, "Request actions must stay visible above the composer") }
+                    XCTAssertLessThanOrEqual(actionFrame.maxY, content.bounds.maxY)
+                    try capture(window, to: output.appendingPathComponent("native-\(name)-minimum-\(theme).png"))
+                    if name == "questions", let scroll = descendants(content).compactMap({ $0 as? NSScrollView }).first(where: { abs($0.bounds.height - 160) < 1 && ($0.documentView?.bounds.height ?? 0) > 200 }), let document = scroll.documentView {
+                        scroll.contentView.scroll(to: NSPoint(x: 0, y: document.isFlipped ? document.bounds.height - scroll.contentView.bounds.height : 0)); scroll.reflectScrolledClipView(scroll.contentView)
+                        try await Task.sleep(for: .milliseconds(150))
+                        try capture(window, to: output.appendingPathComponent("native-questions-minimum-scrolled-\(theme).png"))
+                    }
+                    window.setFrame(full, display: true)
+                }
+            }
+        }
+    }
+    @MainActor private func capture(_ window: NSWindow, to url: URL) throws {
+        let frame = try XCTUnwrap(window.contentView?.superview)
+        frame.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        let bitmap = try XCTUnwrap(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
+        frame.cacheDisplay(in: frame.bounds, to: bitmap)
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: url)
+    }
+
+}

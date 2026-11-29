@@ -6,6 +6,8 @@ import HeyCode
     var window: HeyCodeWindow?
     var navigation: NavigationModel?
     var conversation: ConversationModel?
+    var execution: NativeAgentExecution?
+    var executionRecovery: Task<Void, Never>?
     let args = CommandLine.arguments
     func value(_ flag: String) -> String? { guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }; return args[i+1] }
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -44,11 +46,26 @@ import HeyCode
                     try await store.write(["threads": [["id": id, "projectId": project, "title": "New conversation", "provider": "codex", "status": "idle", "updatedAt": Int(Date().timeIntervalSince1970)]]]); return id
                 }
             }
+            if value("--fixture") == nil {
+                let execution = NativeAgentExecution(store: store)
+                self.execution = execution; conversation.connectExecution(execution)
+                conversation.executionDidChange = { [weak navigation] in navigation?.updateExecutionThread($0) }
+            }
             let window = HeyCodeWindow(navigation: navigation, conversation: conversation); self.window = window
             window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
             await navigation.refresh()
             if value("--fixture") != nil { navigation.selectedThreadID = "core-0"; await conversation.open("core-0") }
             else if let first = navigation.groups.first?.threads.first?.thread { navigation.selectedThreadID = first.id; await conversation.open(first.id) }
+            if let execution {
+                executionRecovery = Task {
+                    do { try await execution.synchronizeTargets(); await navigation.refresh(project: navigation.selectedProject) }
+                    catch { navigation.error = error.localizedDescription }
+                    while !Task.isCancelled {
+                        if let changed = try? await execution.reconcilePending() { for thread in changed { navigation.updateExecutionThread(thread) } }
+                        try? await Task.sleep(for: .seconds(5))
+                    }
+                }
+            }
             print("hey-code window \(window.windowNumber)"); fflush(stdout)
             if let output = value("--screenshots") {
                 try await screenshots(output, store: store)
@@ -61,7 +78,7 @@ import HeyCode
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let conversation else { return .terminateNow }
         Task {
-            do { try await conversation.flushDrafts(); sender.reply(toApplicationShouldTerminate: true) }
+            do { try await conversation.flushDrafts(); executionRecovery?.cancel(); conversation.suspendExecutionPolling(); sender.reply(toApplicationShouldTerminate: true) }
             catch { window?.makeKeyAndOrderFront(nil); sender.reply(toApplicationShouldTerminate: false) }
         }
         return .terminateLater

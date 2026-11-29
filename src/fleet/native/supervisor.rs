@@ -35,7 +35,7 @@ struct State {
     build: String,
     desired_build: Value,
     connections: BTreeMap<String, (u32, SyncSender<Value>)>,
-    waiters: BTreeMap<String, SyncSender<Value>>,
+    waiters: BTreeMap<String, (String, SyncSender<Value>)>,
     deploying: bool,
     machines_dirty: bool,
 }
@@ -358,6 +358,18 @@ impl Supervisor {
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut state = self.state.lock().unwrap();
+            if message["kind"] == "agent_session"
+                && (message["node_id"].as_str().is_none()
+                    || state.machines.get(host).is_none_or(|machine| {
+                        machine["node"] != message["node_id"]
+                            || machine["state"] != "connected"
+                            || machine["agent_sessions_v1"] != true
+                    }))
+            {
+                return Err(invalid(
+                    "Chat owning machine changed or disconnected before dispatch. Nothing was sent; refresh the target inventory.",
+                ));
+            }
             if state.waiters.len() >= 32 {
                 return Err(invalid("Conversations are busy. Try again in a moment."));
             }
@@ -368,13 +380,91 @@ impl Supervisor {
             outgoing
                 .try_send(message)
                 .map_err(|_| invalid("This device is busy. Try again in a moment."))?;
-            state.waiters.insert(identifier.clone(), tx);
+            state
+                .waiters
+                .insert(identifier.clone(), (host.to_owned(), tx));
         }
         let result = rx
             .recv_timeout(Duration::from_secs(10))
             .map_err(|_| invalid("This device did not respond. Try again when it reconnects."));
         self.state.lock().unwrap().waiters.remove(&identifier);
         result
+    }
+    fn agent_session(&self, request: &Value) -> Result<Value> {
+        if request["action"] == "targets" {
+            let machines = self.state.lock().unwrap().machines.iter().map(|(host,machine)| {
+                (host.clone(),json!({"node":machine["node"],"state":machine["state"],"agent_sessions_v1":machine["agent_sessions_v1"],"configuration_error":machine["configuration_error"],"project_checkouts":machine["project_checkouts"]}))
+            }).collect::<serde_json::Map<_,_>>();
+            return super::agent_targets::snapshot(&self.ctx, &Value::Object(machines));
+        }
+        let host = request
+            .get("node_id")
+            .unwrap_or(&request["host"])
+            .as_str()
+            .filter(|host| !host.is_empty())
+            .ok_or_else(|| invalid("Missing chat owning machine"))?;
+        let local = if request["node_id"].is_string() {
+            host == self.ctx.node
+        } else {
+            ["local", &self.ctx.node, &crate::issues::identity::host()].contains(&host)
+        };
+        if local {
+            return Ok(crate::agent_sessions::request(
+                &self.ctx.state,
+                &self.ctx.binary,
+                request,
+            )?);
+        }
+        let (target, node) = {
+            let state = self.state.lock().unwrap();
+            // Node identity survives a changed SSH alias. Never derive the
+            // owning machine from a worker or an issue reservation.
+            let (target, machine) = state.machines.iter().find(|(_, machine)| machine["node"] == host).or_else(|| {
+                if request["node_id"].is_string() { None } else { state.machines.get_key_value(host) }
+            }).ok_or_else(|| invalid("Chat owning machine is unavailable. Reconnect it to the fleet; no local fallback was used."))?;
+            if machine["state"] != "connected" || !state.connections.contains_key(target) {
+                return Err(invalid(
+                    "Chat owning machine is disconnected. Reconnect it to the fleet; no local fallback was used.",
+                ));
+            }
+            if machine["agent_sessions_v1"] != true {
+                let mut error = crate::issues::Error::new(
+                    "fleet_capability_unsupported",
+                    "Chat owning machine has not advertised agent_sessions_v1. Run hey-boss upgrade on the supervisor to update the fleet, then reconnect. Nothing was sent; no local fallback was used.",
+                );
+                error.details = Some(
+                    json!({"host":target,"required_capability":"agent_sessions_v1","build":machine["build"],"sent":false}),
+                );
+                return Err(error.into());
+            }
+            let node = machine["node"]
+                .as_str()
+                .ok_or_else(|| invalid("Chat owning machine has not reported its node identity"))?;
+            (target.clone(), node.to_owned())
+        };
+        let mut forwarded = request.clone();
+        forwarded["node_id"] = json!(node);
+        let result = self.remote_request(&target, forwarded)?;
+        if result["ok"] == false {
+            return Err(invalid(
+                result["error"]
+                    .as_str()
+                    .unwrap_or("Chat session request failed on its owning machine"),
+            ));
+        }
+        Ok(result)
+    }
+    fn remote_reply(&self, host: &str, message: &Value) {
+        if let Some((owner, waiter)) = self
+            .state
+            .lock()
+            .unwrap()
+            .waiters
+            .get(message["id"].as_str().unwrap_or(""))
+            && owner == host
+        {
+            let _ = waiter.try_send(message["result"].clone());
+        }
     }
     fn broadcast(&self, request: &Value) -> Result<Value> {
         let text = request["text"]
@@ -1022,6 +1112,11 @@ impl Supervisor {
                                 handled = true;
                                 return Ok(None);
                             }
+                            if message["kind"] == "agent_session" {
+                                control_replies.remote_reply(&reply_host, message);
+                                handled = true;
+                                return Ok(None);
+                            }
                             // Progress is liveness, not a committed sync cursor.
                             if message["kind"] == "ack"
                                 && message["progress"].is_string()
@@ -1172,7 +1267,7 @@ impl Supervisor {
         // Publishing connected permits utility requests immediately. Their
         // replies must already bypass a blocked synchronization handler.
         peer.set(node.to_owned()).unwrap();
-        self.update(host,json!({"utils_v1":hello["capabilities"]["utils_v1"],"node":node,"hostname":hello["hostname"],"state":"connected","role":"agent","heartbeat":now(),"build":hello["build"],"installed_build":null,"workers":hello["workers"],"chief_ownership":hello["chief_ownership"],"desired_workers":workers,"desired_revision":revision,"applied_revision":hello["revision"],"pending":hello.get("pending").unwrap_or(&json!(0)),"database_errors":{},"error":null}))?;
+        self.update(host,json!({"agent_sessions_v1":hello["capabilities"]["agent_sessions_v1"],"utils_v1":hello["capabilities"]["utils_v1"],"node":node,"hostname":hello["hostname"],"state":"connected","role":"agent","heartbeat":now(),"build":hello["build"],"installed_build":null,"project_checkouts":hello["project_checkouts"],"workers":hello["workers"],"chief_ownership":hello["chief_ownership"],"desired_workers":workers,"desired_revision":revision,"applied_revision":hello["revision"],"pending":hello.get("pending").unwrap_or(&json!(0)),"database_errors":{},"error":null}))?;
         self.event(host, "connected", "Companion connected");
         let github = if hello["capabilities"]["github_reads_v1"] == true {
             Some(super::github_reads::Backend::new(hey_gh::ApiClient::new(
@@ -1394,16 +1489,8 @@ impl Supervisor {
                     }
                 }
                 Some("utility") => self.utility_reply(host, &message),
-                Some("conversation" | "takeover" | "broadcast_delivery") => {
-                    if let Some(waiter) = self
-                        .state
-                        .lock()
-                        .unwrap()
-                        .waiters
-                        .get(message["id"].as_str().unwrap_or(""))
-                    {
-                        let _ = waiter.try_send(message["result"].clone());
-                    }
+                Some("conversation" | "takeover" | "broadcast_delivery" | "agent_session") => {
+                    self.remote_reply(host, &message)
                 }
                 Some("ack") => {
                     self.database_observation(host, &message)?;
@@ -1832,6 +1919,11 @@ impl Supervisor {
 
     fn authoritative(&self, value: &Value) -> crate::issues::Result<Value> {
         match value["kind"].as_str() {
+            Some("agent_session") => self.agent_session(value).map_err(|e| {
+                e.downcast_ref::<crate::issues::Error>()
+                    .cloned()
+                    .unwrap_or_else(|| crate::issues::Error::new("fleet_error", e.to_string()))
+            }),
             Some("utils_resolve" | "utils_start" | "utils_poll") => self
                 .utility_request(value)
                 .map_err(|e| crate::issues::Error::new("fleet_error", e.to_string())),
@@ -1946,6 +2038,7 @@ impl Supervisor {
             Some("status") => self.status_request(&request),
             Some("overview") => self.overview(),
             Some("conversation" | "takeover") => self.conversation(&request),
+            Some("agent_session") => self.agent_session(&request),
             Some("broadcast") => self.broadcast(&request),
             Some("signal") => self.signal(&request),
             Some("chief_run") => self.chief_run(&request),
@@ -2187,6 +2280,115 @@ mod tests {
     use super::*;
 
     #[test]
+    fn agent_sessions_route_by_machine_without_worker_capacity() {
+        let (_directory, app) = test_supervisor();
+        let app = Arc::new(app);
+        let (outgoing, incoming) = mpsc::sync_channel(2);
+        {
+            let mut state = app.state.lock().unwrap();
+            state.machines.insert(
+                "peer-alias".into(),
+                json!({
+                    "node":"peer-node","state":"connected","agent_sessions_v1":true,"workers":[]
+                }),
+            );
+            state.connections.insert("peer-alias".into(), (1, outgoing));
+            // A configured alias must never shadow another machine's node ID.
+            state.machines.insert(
+                "peer-node".into(),
+                json!({"node":"wrong-node","state":"connected","agent_sessions_v1":true}),
+            );
+        }
+        let db = app.ctx.db().unwrap();
+        let worker_counts = || {
+            db.query_row(
+                "SELECT (SELECT count(*) FROM issue_workers), (SELECT count(*) FROM worker_runs)",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        };
+        let before = worker_counts();
+        for host in ["peer-alias", "peer-node"] {
+            let request = json!({"kind":"agent_session","host":host,"session":"stable-session", "action":"prompt","request_id":"stable-command","text":"hello"});
+            let sent = request.clone();
+            let client_app = app.clone();
+            let client = std::thread::spawn(move || client_app.authoritative(&sent));
+            let mut forwarded = incoming.recv_timeout(Duration::from_secs(2)).unwrap();
+            let correlation = forwarded.as_object_mut().unwrap().remove("id").unwrap();
+            assert_eq!(
+                forwarded
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("node_id")
+                    .unwrap(),
+                "peer-node"
+            );
+            assert_eq!(forwarded, request);
+            let result = json!({"ok":true,"session":"stable-session","receipt":{"request_id":"stable-command","status":"queued"}});
+            app.remote_reply(
+                "another-peer",
+                &json!({"id":correlation,"result":{"ok":false}}),
+            );
+            assert!(!client.is_finished());
+            app.remote_reply("peer-alias", &json!({"id":correlation,"result":result}));
+            assert_eq!(client.join().unwrap().unwrap(), result);
+            assert_eq!(worker_counts(), before);
+            assert!(app.state.lock().unwrap().local.is_empty());
+        }
+    }
+
+    #[test]
+    fn agent_sessions_refuse_disconnected_and_legacy_hosts_without_fallback() {
+        let (_directory, app) = test_supervisor();
+        let request = json!({"kind":"agent_session","host":"peer","session":"never-local","action":"inspect"});
+        assert!(
+            app.agent_session(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("no local fallback")
+        );
+        let (outgoing, incoming) = mpsc::sync_channel(1);
+        {
+            let mut state = app.state.lock().unwrap();
+            state.machines.insert(
+                "peer".into(),
+                json!({"node":"peer-node","state":"connected","workers":[]}),
+            );
+            state.connections.insert("peer".into(), (1, outgoing));
+        }
+        let error = app.authoritative(&request).unwrap_err();
+        assert_eq!(error.code, "fleet_capability_unsupported");
+        assert!(error.message.contains("agent_sessions_v1"));
+        assert!(incoming.try_recv().is_err());
+        app.state.lock().unwrap().connections.remove("peer");
+        assert!(
+            app.agent_session(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("disconnected")
+        );
+    }
+
+    #[test]
+    fn agent_sessions_recheck_owner_identity_when_dispatching() {
+        let (_directory, app) = test_supervisor();
+        let (outgoing, incoming) = mpsc::sync_channel(1);
+        {
+            let mut state = app.state.lock().unwrap();
+            state.machines.insert(
+                "alias".into(),
+                json!({"node":"replacement-node","state":"connected","agent_sessions_v1":true}),
+            );
+            state.connections.insert("alias".into(), (1, outgoing));
+        }
+        let error = app.remote_request("alias",json!({"kind":"agent_session","node_id":"original-node","session":"chat","action":"prompt","request_id":"once","text":"hello"})).unwrap_err();
+        assert!(error.to_string().contains("Nothing was sent"));
+        assert!(incoming.try_recv().is_err());
+        assert!(app.state.lock().unwrap().waiters.is_empty());
+    }
+
+    #[test]
     fn database_waits_preserve_workers_and_sync_evidence_until_each_operation_recovers() {
         let (_directory, app) = test_supervisor();
         let worker = json!({"id":"productive","pid":123,"active":1,"runs":[{"id":"run"}]});
@@ -2290,12 +2492,12 @@ mod tests {
     }
 
     #[test]
-    fn utility_roundtrips_and_liveness_survive_a_blocked_sync_handler() {
+    fn utility_and_agent_sessions_roundtrips_survive_a_blocked_sync_handler() {
         let (_directory, mut app) = test_supervisor();
         app.ctx.desired = app.ctx.state.join("fleet.yaml");
         std::fs::write(&app.ctx.desired, "machines: {peer: {workers: []}}\nutils: {fast: {command: 'printf fast', destination: peer}}\n").unwrap();
         let app = Arc::new(app);
-        let hello = json!({"version":1,"kind":"hello","node":"peer","hostname":"peer","build":"test","projects":[],"workers":[],"local_config":[],"capabilities":{"utils_v1":true}});
+        let hello = json!({"version":1,"kind":"hello","node":"peer","hostname":"peer","build":"test","projects":[],"workers":[],"local_config":[],"capabilities":{"utils_v1":true,"agent_sessions_v1":true}});
         let heartbeat = json!({"version":1,"kind":"heartbeat","workers":[],"changes":[],"local_config":[{"local_revision":0}],"pending":0,"conflicts":0});
         let script = format!(
             r#"printf '%s\n' '{hello}'
@@ -2305,6 +2507,10 @@ while IFS= read -r line; do
             printf '%s\n' '{heartbeat}'
             run_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
             printf '{{"version":1,"kind":"utility","id":"%s","result":{{"ok":true,"done":true,"code":0,"stdout":"ZmFzdA==","stderr":""}}}}\n' "$run_id"
+            ;;
+        *'"kind":"agent_session"'*)
+            correlation=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+            printf '{{"version":1,"kind":"agent_session","id":"%s","result":{{"ok":true,"session":"chat","events":[],"cursor":0}}}}\n' "$correlation"
             ;;
         *'"kind":"ping"'*) printf '%s\n' '{{"version":1,"kind":"ack","progress":"pull"}}' ;;
     esac
@@ -2352,6 +2558,7 @@ done"#
         };
         let first = roundtrip();
         let second = roundtrip();
+        let chat = app.agent_session(&json!({"kind":"agent_session","host":"peer","session":"chat","action":"events","after":0,"limit":100}));
         // Exceed the normal peer timeout with a real handler held at its mutex.
         std::thread::sleep(Duration::from_secs(16));
         drop(gate);
@@ -2364,6 +2571,7 @@ done"#
         app.state.lock().unwrap().connections.remove("peer");
         assert!(first.is_ok(), "{first:?}");
         assert!(second.is_ok(), "{second:?}");
+        assert_eq!(chat.unwrap()["session"], "chat");
         assert!(after_sync.is_ok(), "{after_sync:?}");
         assert!(completed.is_ok(), "{completed:?}");
     }
@@ -2802,8 +3010,11 @@ done"#
     }
 
     fn test_supervisor() -> (TestDirectory, Supervisor) {
-        let directory =
-            TestDirectory(std::env::temp_dir().join(format!("hb-supervisor-{}", id().unwrap())));
+        let directory = TestDirectory(
+            std::env::current_dir()
+                .unwrap()
+                .join(format!(".hb-supervisor-{}", id().unwrap())),
+        );
         std::fs::create_dir(&directory.0).unwrap();
         let ctx = Context {
             home: directory.0.clone(),

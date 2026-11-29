@@ -176,6 +176,15 @@ pub enum Event {
         output: Value,
         failed: bool,
     },
+    /// Observed provider child identity, never an independently owned resume reference.
+    Subagent {
+        id: String,
+        parent_id: Option<String>,
+        title: Option<String>,
+        status: Option<String>,
+        output: Option<String>,
+        run_id: Option<String>,
+    },
     Approval {
         id: String,
         kind: String,
@@ -243,7 +252,7 @@ pub struct AgentSession {
     output_schema: Option<Value>,
     queued_turns: VecDeque<(String, String)>,
     prompt_ack: Option<(String, Instant)>,
-    tasks: BTreeSet<String>,
+    tasks: BTreeMap<String, Option<String>>,
     refreshing_pi: bool,
     pi_streaming: bool,
     pi_command: Option<PiCommand>,
@@ -357,6 +366,7 @@ impl AgentSession {
         for key in [
             "HEY_BOSS_AGENT_ID",
             "HEY_BOSS_WORKER_RUN",
+            "HEY_BOSS_JOB_RUN",
             "CODEX_THREAD_ID",
             "CODEX_SESSION_ID",
             "CLAUDE_SESSION_ID",
@@ -397,7 +407,7 @@ impl AgentSession {
             output_schema: launch.output_schema,
             queued_turns: VecDeque::new(),
             prompt_ack: None,
-            tasks: BTreeSet::new(),
+            tasks: BTreeMap::new(),
             refreshing_pi: false,
             pi_streaming: false,
             pi_command: None,
@@ -756,9 +766,7 @@ impl AgentSession {
         if self.capabilities().native_goal {
             Ok(())
         } else {
-            Err(io::Error::other(
-                "Provider does not have native goals",
-            ))
+            Err(io::Error::other("Provider does not have native goals"))
         }
     }
     pub fn receive(&mut self, timeout: Duration) -> io::Result<Option<Event>> {

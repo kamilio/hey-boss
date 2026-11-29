@@ -48,6 +48,22 @@ impl Agent {
         let mut result = json!({});
         match method {
             "" => {
+                if id == 42 {
+                    let answer = &r["result"];
+                    self.output = if answer.get("action").is_some() {
+                        assert_eq!(answer, &json!({"action":"cancel","content":null}));
+                        "cancelled".into()
+                    } else if answer["answers"] == json!({}) {
+                        "cancelled".into()
+                    } else {
+                        assert_eq!(
+                            answer["answers"]["notes"]["answers"],
+                            json!([" Keep spacing. "])
+                        );
+                        value(&answer["answers"]["color"]["answers"][0]).into()
+                    };
+                    self.complete(false);
+                }
                 if id == "approval-1" {
                     assert_eq!(r["result"]["decision"], "decline");
                     self.complete(false)
@@ -130,6 +146,11 @@ impl Agent {
             "thread/read" => {
                 result = json!({"thread":{"id":self.session,"status":{"type":if self.streaming{"active"}else{"idle"}},"canAcceptDirectInput":self.streaming}})
             }
+            "thread/goal/set" => {
+                self.goal = json!({"objective":p["objective"],"status":p["status"]});
+                result = json!({"goal":self.goal});
+            }
+            "thread/goal/get" => result = json!({"goal":self.goal}),
             "thread/backgroundTerminals/list" => {
                 assert_eq!(p["threadId"], self.session);
                 result = json!({"data":self.native.as_ref().map(|_|json!({"itemId":"native-item","processId":"native-tool"})).into_iter().collect::<Vec<_>>(),"nextCursor":null})

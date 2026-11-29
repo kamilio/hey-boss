@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+mod execution;
 mod import;
 mod project_query;
 use project_query::ProjectQuery;
@@ -148,18 +149,33 @@ impl Store {
         if !scoped_message_search {
             tx.execute_batch("INSERT INTO message_search(message_search) VALUES('rebuild')")?;
         }
+        execution::schema(&tx)?;
         tx.commit()?;
         Ok(Self { db })
     }
     pub fn call(&mut self, request: &Value) -> Result<Value> {
         match string(request, "op")? {
+            "executionTargets"
+            | "executionTarget"
+            | "bindExecution"
+            | "threadExecution"
+            | "enqueueExecution"
+            | "executionCommands"
+            | "executionReceipt"
+            | "executionDraftCommand"
+            | "acknowledgeExecution"
+            | "executionActive"
+            | "applyExecutionEvents" => self.execution(request),
             "write" => self.write(request),
             "import" => self.import(request),
             "projects" => self.projects(request),
             "projectChanges" => self.project_changes(request),
             "project" => {
                 let revision = self.project_revision()?;
-                let project = self.db.query_row("SELECT id,title,path,environment,icon_path FROM projects WHERE id=?1", [string(request, "id")?], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?}))).optional()?;
+                let mut project = self.db.query_row("SELECT id,title,path,environment,icon_path FROM projects WHERE id=?1", [string(request, "id")?], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?}))).optional()?;
+                if let Some(project) = &mut project {
+                    self.project_local_files(project, "id")?;
+                }
                 Ok(json!({"project":project,"revision":revision}))
             }
             "threads" => self.threads(request),
@@ -204,6 +220,12 @@ impl Store {
             if !["codex", "claude"].contains(&provider) {
                 return Err("Unknown provider".into());
             }
+            let bound_change: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN executions e ON e.thread_id=t.id WHERE t.id=?1 AND (t.project_id!=?2 OR t.provider!=?3 OR (?4 AND t.model IS NOT ?5) OR (?6 AND t.effort IS NOT ?7)))",params![string(t,"id")?,string(t,"projectId")?,provider,t.get("model").is_some(),t["model"].as_str(),t.get("effort").is_some(),t["effort"].as_str()],|r|r.get(0))?;
+            if bound_change {
+                return Err(
+                    "An execution thread keeps its original project, provider, and model".into(),
+                );
+            }
             for key in ["model", "effort"] {
                 if let Some(value) = t.get(key)
                     && !value.is_null()
@@ -239,6 +261,7 @@ impl Store {
             if text.is_empty() {
                 tx.execute("DELETE FROM drafts WHERE thread_id=?1", [id])?;
             } else {
+                tx.execute("DELETE FROM execution_drafts WHERE thread_id=?1 AND EXISTS(SELECT 1 FROM drafts WHERE thread_id=?1 AND text IS NOT ?2)",params![id,text])?;
                 tx.execute("INSERT INTO drafts(thread_id,text) VALUES(?1,?2) ON CONFLICT(thread_id) DO UPDATE SET text=excluded.text WHERE drafts.text IS NOT excluded.text", params![id,text])?;
             }
         }
@@ -274,6 +297,7 @@ impl Store {
                 continue;
             }
             items.push(json!({"id":row.get_ref(0)?.as_str()?,"title":row.get_ref(1)?.as_str()?,"path":row.get_ref(2)?.as_str()?,"environment":row.get_ref(3)?.as_str()?,"iconPath":row.get::<_,Option<String>>(4)?}));
+            self.project_local_files(items.last_mut().unwrap(), "id")?;
             if items.len() > max {
                 break;
             }
@@ -293,10 +317,13 @@ impl Store {
             FROM project_revisions AS c CROSS JOIN projects AS p ON p.id=c.id
             WHERE c.revision>?1 AND c.revision<=?2 ORDER BY c.revision LIMIT ?5",
         )?;
-        let items = stmt.query_map(params![v["afterRevision"].as_i64().unwrap_or(0),revision,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64], |r| Ok(json!({
+        let mut items = stmt.query_map(params![v["afterRevision"].as_i64().unwrap_or(0),revision,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64], |r| Ok(json!({
             "project":{"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?},
             "revision":r.get::<_,i64>(5)?,"matches":query.contains(r.get_ref(1)?.as_str()?) || query.contains(r.get_ref(2)?.as_str()?) || query.contains(r.get_ref(3)?.as_str()?),"beforeCursor":r.get::<_,bool>(6)?
         })))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        for item in &mut items {
+            self.project_local_files(&mut item["project"], "id")?;
+        }
         let more = items.len() > max;
         Ok(
             json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more,"revision":revision}),
@@ -340,18 +367,25 @@ impl Store {
             ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id"
         };
         let mut stmt = self.db.prepare_cached(sql)?;
-        let items = stmt.query_map(params![query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,project], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"projectTitle":r.get::<_,String>(6)?,"path":r.get::<_,String>(7)?,"environment":r.get::<_,String>(8)?,"iconPath":r.get::<_,Option<String>>(9)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let mut items = stmt.query_map(params![query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,project], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"projectTitle":r.get::<_,String>(6)?,"path":r.get::<_,String>(7)?,"environment":r.get::<_,String>(8)?,"iconPath":r.get::<_,Option<String>>(9)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        for item in &mut items {
+            self.project_local_files(item, "projectId")?;
+        }
         let more = items.len() > max;
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
     }
     fn thread(&self, id: &str) -> Result<Value> {
-        let (value, project, parent_title)=self.db.query_row("SELECT t.id,t.project_id,t.title,t.provider,t.status,t.updated_at,t.goal,t.parent_id,t.model,t.effort,p.id,p.title,p.path,p.environment,p.icon_path,parent.title FROM threads AS t LEFT JOIN projects AS p ON p.id=t.project_id LEFT JOIN threads AS parent ON parent.id=t.parent_id WHERE t.id=?1",[id],|r|{
+        let (mut value, mut project, parent_title)=self.db.query_row("SELECT t.id,t.project_id,t.title,t.provider,t.status,t.updated_at,t.goal,t.parent_id,t.model,t.effort,p.id,p.title,p.path,p.environment,p.icon_path,parent.title FROM threads AS t LEFT JOIN projects AS p ON p.id=t.project_id LEFT JOIN threads AS parent ON parent.id=t.parent_id WHERE t.id=?1",[id],|r|{
             let goal:Option<String>=r.get(6)?;
             let project=if let Some(project_id)=r.get::<_,Option<String>>(10)? {
                 json!({"id":project_id,"title":r.get::<_,String>(11)?,"path":r.get::<_,String>(12)?,"environment":r.get::<_,String>(13)?,"iconPath":r.get::<_,Option<String>>(14)?})
             } else { Value::Null };
             Ok((json!({"id":r.get::<_,String>(0)?,"projectId":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"provider":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"updatedAt":r.get::<_,i64>(5)?,"goal":goal.and_then(|g|serde_json::from_str::<Value>(&g).ok()),"parentId":r.get::<_,Option<String>>(7)?,"model":r.get::<_,Option<String>>(8)?,"effort":r.get::<_,Option<String>>(9)?}),project,r.get::<_,Option<String>>(15)?))
         }).optional()?.unwrap_or((Value::Null, Value::Null, None));
+        if !value.is_null() {
+            value["canExecute"]=json!(self.db.query_row("SELECT parent_id IS NULL OR EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id AND i.reference IS NOT NULL) FROM threads t WHERE id=?1",[id],|r|r.get::<_,bool>(0))?);
+        }
+        self.project_local_files(&mut project, "id")?;
         let children = self.subagents(&json!({"parentId":id,"limit":2}))?;
         Ok(
             json!({"thread":value,"project":project,"parentTitle":parent_title,"subagents":children["items"],"hasMoreSubagents":children["hasMore"]}),
@@ -964,6 +998,7 @@ mod tests {
         original
             .db
             .execute_batch("DROP TABLE drafts; DROP INDEX message_excerpt_page; DROP INDEX message_thread_lookup; CREATE INDEX message_page ON messages(thread_id,seq);
+                DROP TABLE execution_targets;
                 DROP TRIGGER project_revision_insert; DROP TRIGGER project_revision_update; DROP TABLE project_revisions;
                 DROP INDEX project_catalog; CREATE INDEX project_order ON projects(title COLLATE NOCASE,id);
                 ALTER TABLE projects DROP COLUMN icon_path;

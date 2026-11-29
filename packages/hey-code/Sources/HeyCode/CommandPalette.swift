@@ -12,6 +12,7 @@ struct SearchThread: Decodable, Identifiable {
     let path: String
     let environment: String
     let iconPath: String?
+    var localFilesAvailable: Bool?
 }
 
 @MainActor @Observable final class CommandPaletteModel {

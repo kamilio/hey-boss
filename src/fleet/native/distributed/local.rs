@@ -5,6 +5,30 @@ use serde_json::json;
 
 pub(in crate::fleet::native) fn request(ctx: &Context, request: &Value) -> Result<Value> {
     match request["kind"].as_str() {
+        Some("agent_session") => {
+            if request["action"] == "targets" {
+                return super::super::agent_targets::offline(ctx);
+            }
+            let host = request
+                .get("node_id")
+                .unwrap_or(&request["host"])
+                .as_str()
+                .filter(|host| !host.is_empty())
+                .ok_or_else(|| replica::invalid("Missing chat owning machine"))?;
+            let local = if request["node_id"].is_string() {
+                host == ctx.node
+            } else {
+                ["local", &ctx.node, &crate::issues::identity::host()].contains(&host)
+            };
+            if local {
+                return Ok(crate::agent_sessions::request(
+                    &ctx.state,
+                    &ctx.binary,
+                    request,
+                )?);
+            }
+            Ok(authority::call(&ctx.state, &ctx.path, request.clone())?)
+        }
         // Utility definitions and ephemeral runs still belong to the supervisor.
         // Distributed issue ownership must not redirect them to peer-local state.
         Some("broadcast" | "configuration" | "utils_resolve" | "utils_start" | "utils_poll") => {

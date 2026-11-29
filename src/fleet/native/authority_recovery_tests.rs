@@ -119,27 +119,31 @@ fn permission_errors_are_not_retried() {
 
 #[test]
 fn lost_mutation_response_is_never_replayed_and_retains_its_request_id() {
-    let (root, ctx, store) = test_context();
-    let listener = UnixListener::bind(ctx.state.join(SOCKET)).unwrap();
-    let server = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let received = read_frame(&mut BufReader::new(stream)).unwrap().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        thread::sleep(Duration::from_millis(200));
-        assert_eq!(
-            listener.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-        received
-    });
-    let request = json!({"kind":"resource","request":{"request_id":"lost-write","operation":{"action":"artifact_update","expected_version":7}}});
-    let error = call(&ctx.state, &ctx.path, request.clone()).unwrap_err();
-    let details = error.details.unwrap();
-    assert_eq!(details["outcome"], "unknown");
-    assert_eq!(details["request_id"], "lost-write");
-    assert_eq!(server.join().unwrap()["request"], request);
-    drop(store);
-    fs::remove_dir_all(root).unwrap();
+    for request in [
+        json!({"kind":"resource","request":{"request_id":"lost-write","operation":{"action":"artifact_update","expected_version":7}}}),
+        json!({"kind":"agent_session","host":"peer","session":"chat-id","action":"prompt","request_id":"lost-write","text":"hello"}),
+    ] {
+        let (root, ctx, store) = test_context();
+        let listener = UnixListener::bind(ctx.state.join(SOCKET)).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let received = read_frame(&mut BufReader::new(stream)).unwrap().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            received
+        });
+        let error = call(&ctx.state, &ctx.path, request.clone()).unwrap_err();
+        let details = error.details.unwrap();
+        assert_eq!(details["outcome"], "unknown");
+        assert_eq!(details["request_id"], "lost-write");
+        assert_eq!(server.join().unwrap()["request"], request);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]

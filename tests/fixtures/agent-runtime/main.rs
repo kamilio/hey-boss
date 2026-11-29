@@ -32,6 +32,7 @@ struct Agent {
     route: String,
     file: Option<PathBuf>,
     output: String,
+    goal: Value,
     streaming: bool,
     turn: usize,
     preflight: Option<(Value, bool)>,
@@ -130,6 +131,15 @@ impl Agent {
             return;
         }
         match text {
+            "question fixture" | "legacy question fixture" if self.provider == "codex" => send(
+                json!({"id":42,"method":if text.starts_with("legacy"){"tool/requestUserInput"}else{"item/tool/requestUserInput"},"params":{"threadId":self.session,"turnId":self.turn(),"questions":[{"id":"color","question":"Choose a color","options":[{"label":"Blue"},{"label":"Green"}]},{"id":"notes","question":"Any notes?","options":null}]}}),
+            ),
+            "missing input ownership" => send(
+                json!({"id":42,"method":"tool/requestUserInput","params":{"questions":[{"id":"color","question":"Choose a color"}]}}),
+            ),
+            "form fixture" if self.provider == "codex" => send(
+                json!({"id":42,"method":"mcpServer/elicitation/request","params":{"threadId":self.session,"turnId":self.turn(),"mode":"form","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}}}}}),
+            ),
             "question fixture" if self.provider == "claude" => send(
                 json!({"type":"control_request","request_id":"question","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Choose a color","options":[{"label":"Blue"},{"label":"Green"}],"multiSelect":false}]}}}),
             ),
@@ -196,6 +206,90 @@ impl Agent {
             "completion then disconnect" => {
                 self.complete(false);
                 std::process::exit(0)
+            }
+            "subagent lifecycle" if self.provider == "codex" => {
+                send(
+                    json!({"method":"item/started","params":{"threadId":self.session,"item":{"type":"collabAgentToolCall","senderThreadId":self.session,"receiverThreadIds":["long-title"],"tool":"spawnAgent","prompt":"é".repeat(40000),"agentsStates":{"not-spawned":{"status":"running","message":null}}}}}),
+                );
+                for (method, tool, status, states) in [
+                    (
+                        "item/started",
+                        "spawnAgent",
+                        "inProgress",
+                        json!({"child-1":{"status":"pendingInit","message":null}}),
+                    ),
+                    (
+                        "item/completed",
+                        "spawnAgent",
+                        "completed",
+                        json!({"child-1":{"status":"running","message":null}}),
+                    ),
+                    (
+                        "item/completed",
+                        "wait",
+                        "completed",
+                        json!({"child-1":{"status":"completed","message":"Child result"},"unrelated":{"status":"running","message":null}}),
+                    ),
+                ] {
+                    send(
+                        json!({"method":method,"params":{"threadId":self.session,"turnId":self.turn(),"item":{"id":"collab-1","type":"collabAgentToolCall","senderThreadId":self.session,"receiverThreadIds":["child-1"],"tool":tool,"status":status,"prompt":"Review SQLite paging","agentsStates":states}}}),
+                    );
+                }
+                send(
+                    json!({"method":"item/completed","params":{"threadId":"foreign-thread","item":{"type":"collabAgentToolCall","senderThreadId":"foreign-thread","receiverThreadIds":["not-ours"],"tool":"spawnAgent","agentsStates":{}}}}),
+                );
+                self.complete(false)
+            }
+            "subagent lifecycle" if self.provider == "claude" => {
+                send(
+                    json!({"type":"system","subtype":"task_started","session_id":self.session,"task_id":"child-1","run_id":"002","task_type":"local_agent","description":"Review SQLite paging"}),
+                );
+                send(
+                    json!({"type":"system","subtype":"task_started","session_id":self.session,"task_id":"child-2","run_id":"001","task_type":"local_agent","parent_task_id":"child-1","description":"Check cursor bounds"}),
+                );
+                send(
+                    json!({"type":"system","subtype":"task_started","task_id":"shell-1","task_type":"local_bash","description":"Not a subagent"}),
+                );
+                send(
+                    json!({"type":"stream_event","session_id":self.session,"parent_tool_use_id":"spawn-tool","event":{"delta":{"type":"text_delta","text":"FORWARDED CHILD TEXT"}}}),
+                );
+                send(
+                    json!({"type":"assistant","session_id":self.session,"agent_id":"child-1","parent_tool_use_id":"spawn-tool","message":{"content":[{"type":"text","text":"FORWARDED CHILD TEXT"},{"type":"tool_use","id":"child-tool","name":"Read","input":{}}]}}),
+                );
+                send(
+                    json!({"type":"user","session_id":self.session,"parent_tool_use_id":"spawn-tool","message":{"content":[{"type":"tool_result","tool_use_id":"child-tool","content":"FORWARDED CHILD TOOL"}]}}),
+                );
+                send(
+                    json!({"type":"system","subtype":"task_progress","task_id":"child-1","run_id":"002","description":"Review SQLite paging","summary":"Checking the covering index"}),
+                );
+                send(
+                    json!({"type":"system","subtype":"task_notification","task_id":"child-2","run_id":"001","status":"completed","summary":"Cursor bounds verified"}),
+                );
+                send(
+                    json!({"type":"system","subtype":"task_updated","task_id":"child-1","run_id":"002","patch":{"status":"completed"}}),
+                );
+                // Completion and its public summary may be separate frames.
+                send(
+                    json!({"type":"system","subtype":"task_notification","task_id":"child-1","run_id":"002","status":"completed","summary":"Child result"}),
+                );
+                self.complete(false)
+            }
+            "subagent resumed" if self.provider == "claude" => {
+                for run in ["001", "002"] {
+                    send(
+                        json!({"type":"system","subtype":"task_started","session_id":self.session,"task_id":"child-1","run_id":run,"task_type":"local_agent","description":"Review SQLite paging"}),
+                    );
+                }
+                send(
+                    json!({"type":"system","subtype":"task_notification","task_id":"child-1","run_id":"001","status":"completed","summary":"OLD RUN"}),
+                );
+                send(
+                    json!({"type":"result","session_id":self.session,"subtype":"success","is_error":false,"result":"PROVISIONAL PARENT"}),
+                );
+                send(
+                    json!({"type":"system","subtype":"task_notification","task_id":"child-1","run_id":"002","status":"completed","summary":"Current child result"}),
+                );
+                self.complete(false)
             }
             "background killed" => {
                 send(
@@ -292,6 +386,7 @@ fn main() {
         route: "proxy".into(),
         file: None,
         output: String::new(),
+        goal: Value::Null,
         streaming: false,
         turn: 0,
         preflight: None,

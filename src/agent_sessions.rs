@@ -1,0 +1,918 @@
+//! Durable interactive sessions, independent of workers and job capacity.
+//! SQLite is the local command transport; the detached owner alone touches the provider.
+use crate::agent_runtime::{AgentSession, Event, Launch, ModelSelection, Provider, SessionRef};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{OpenOptionsExt, PermissionsExt},
+            process::CommandExt,
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const REQUEST_BYTES: usize = 8 * 1024 * 1024;
+const PAGE_BYTES: usize = 1024 * 1024;
+const IDLE_GRACE: Duration = Duration::from_secs(30);
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    provider: Provider,
+    cwd: PathBuf,
+    model: Option<ModelSelection>,
+    effort: Option<String>,
+    resume: Option<SessionRef>,
+}
+impl Selection {
+    fn launch(self) -> io::Result<Launch> {
+        if !self.cwd.is_absolute() || !self.cwd.is_dir() {
+            return Err(invalid(
+                "Session cwd must be an existing absolute directory on its owning machine",
+            ));
+        }
+        let mut execution = crate::issues::worker::ExecutionSettings::default();
+        if let Some(effort) = self.effort.filter(|v| !v.is_empty()) {
+            if self.provider != Provider::Codex {
+                return Err(invalid(
+                    "Reasoning effort is supported only for Codex sessions",
+                ));
+            }
+            execution.reasoning = effort;
+            execution.validate().map_err(io::Error::other)?;
+        }
+        Ok(Launch {
+            provider: self.provider,
+            cwd: self.cwd,
+            model: self.model,
+            resume: self.resume,
+            binary: None,
+            env: Default::default(),
+            output_schema: None,
+            codex_execution: execution,
+        })
+    }
+}
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+fn field<'a>(value: &'a Value, name: &str) -> io::Result<&'a str> {
+    value[name]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid(&format!("Missing {name}")))
+}
+fn key(value: &str) -> io::Result<()> {
+    if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
+        return Err(invalid("Invalid session or request identity"));
+    }
+    Ok(())
+}
+fn private_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+fn directory(state: &Path) -> io::Result<PathBuf> {
+    let dir = state.join("agent-sessions");
+    fs::create_dir_all(&dir)?;
+    if fs::symlink_metadata(&dir)?.file_type().is_symlink() {
+        return Err(invalid("Session state directory must not be a symlink"));
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+fn database(dir: &Path) -> Result<Connection> {
+    let path = dir.join("sessions.db");
+    private_file(&path)?;
+    let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY, launch TEXT NOT NULL, state TEXT NOT NULL DEFAULT '{}',
+            phase TEXT NOT NULL DEFAULT 'starting', pid INTEGER, process_start TEXT,
+            provider_pid INTEGER, provider_start TEXT, error TEXT);
+        CREATE TABLE IF NOT EXISTS commands (
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL,
+            request_id TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,
+            result TEXT, error TEXT, UNIQUE(session,request_id));
+        CREATE INDEX IF NOT EXISTS commands_pending ON commands(session,status,sequence);
+        CREATE TABLE IF NOT EXISTS events (
+            session TEXT NOT NULL, sequence INTEGER NOT NULL, event TEXT NOT NULL,
+            PRIMARY KEY(session,sequence));",
+    )?;
+    Ok(db)
+}
+fn lock(dir: &Path, id: &str, suffix: &str, wait: bool) -> io::Result<File> {
+    let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+    let file = private_file(&dir.join(format!("{hash}.{suffix}")))?;
+    if unsafe {
+        libc::flock(
+            file.as_raw_fd(),
+            libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB },
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+fn alive(pid: Option<u32>, identity: Option<&str>) -> bool {
+    pid.zip(identity).is_some_and(|(pid, identity)| {
+        crate::agents::process_identity(pid).as_deref() == Some(identity)
+    })
+}
+fn owner(db: &Connection, id: &str) -> Result<Value> {
+    let (pid, start): (Option<u32>, Option<String>) = db.query_row(
+        "SELECT pid,process_start FROM sessions WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(json!({"pid":pid,"process_start":start,"alive":alive(pid,start.as_deref())}))
+}
+fn receipt(db: &Connection, id: &str, request: &str) -> Result<Option<Value>> {
+    let row: Option<(String, Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT status,result,error FROM commands WHERE session=?1 AND request_id=?2",
+            params![id, request],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    row.map(|(mut status, result, mut error)| {
+        if matches!(status.as_str(), "queued" | "running") && owner(db, id)?["alive"] != true {
+            status = "uncertain".into();
+            error =
+                Some("Owner ended before acknowledging this command; it was not replayed".into());
+        }
+        Ok(json!({"request_id":request,"status":status,
+        "result":result.map(|r|serde_json::from_str::<Value>(&r)).transpose()?,"error":error}))
+    })
+    .transpose()
+}
+fn snapshot(db: &Connection, id: &str) -> Result<Value> {
+    let (state, phase, error): (String, String, Option<String>) = db
+        .query_row(
+            "SELECT state,phase,error FROM sessions WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| invalid("Session is not started"))?;
+    let mut state: Value = serde_json::from_str(&state)?;
+    let owner = owner(db, id)?;
+    // A dead owner never means its last observed turn completed.
+    if owner["alive"] != true && !matches!(phase.as_str(), "idle" | "stopped") {
+        state["outcome_uncertain"] = json!(true);
+    }
+    Ok(json!({"ok":true,"session":id,"state":state,"phase":phase,"owner":owner,"error":error}))
+}
+fn spawn(dir: &Path, state: &Path, binary: &Path, db: &Connection, id: &str) -> Result<()> {
+    let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(format!("{hash}.log")))?;
+    let mut command = Command::new(binary);
+    command
+        .args(["agent", "session-owner", "--state"])
+        .arg(state)
+        .args(["--id", id])
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+    }
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    let registered = (|| -> Result<()> {
+        let start = crate::agents::process_identity(pid)
+            .ok_or_else(|| invalid("Cannot verify session owner identity"))?;
+        db.execute(
+            "UPDATE sessions SET pid=?2,process_start=?3 WHERE id=?1",
+            params![id, pid, start],
+        )?;
+        Ok(())
+    })();
+    if let Err(error) = registered {
+        // The caller still holds launch.lock, so this child cannot own a provider yet.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+    // Reap only; dropping the caller or this thread must never terminate the owner.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Queue a durable mutation or read a bounded snapshot. No provider work runs on this caller.
+pub fn request(state: &Path, binary: &Path, request: &Value) -> io::Result<Value> {
+    request_inner(state, binary, request).map_err(io::Error::other)
+}
+fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> {
+    let id = field(request, "session")?;
+    key(id)?;
+    let action = field(request, "action")?;
+    if serde_json::to_vec(request)?.len() > REQUEST_BYTES {
+        return Err(invalid("Session request exceeds 8 MiB").into());
+    }
+    let dir = directory(state)?;
+    let db = database(&dir)?;
+    if matches!(action, "inspect" | "events") {
+        let tx = db.unchecked_transaction()?;
+        let mut result = snapshot(&tx, id)?;
+        if let Some(request) = request["request_id"].as_str() {
+            result["receipt"] = receipt(&tx, id, request)?.unwrap_or(Value::Null);
+        }
+        if action == "events" {
+            let after = request["after"].as_u64().unwrap_or(0);
+            let limit = request["limit"].as_u64().unwrap_or(100);
+            if after > i64::MAX as u64 || !(1..=200).contains(&limit) {
+                return Err(invalid("Invalid event cursor or page limit").into());
+            }
+            let mut query = tx.prepare("SELECT sequence,event FROM events WHERE session=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3")?;
+            let mut rows = query.query(params![id, after, limit + 1])?;
+            let mut items = vec![];
+            let mut cursor = after;
+            let mut bytes = 0;
+            let mut more = false;
+            while let Some(row) = rows.next()? {
+                let sequence: u64 = row.get(0)?;
+                let event: String = row.get(1)?;
+                if items.len() == limit as usize
+                    || (!items.is_empty() && bytes + event.len() > PAGE_BYTES)
+                {
+                    more = true;
+                    break;
+                }
+                bytes += event.len();
+                cursor = sequence;
+                items.push(
+                    json!({"sequence":sequence,"event":serde_json::from_str::<Value>(&event)?}),
+                );
+            }
+            result["events"] = json!(items);
+            result["cursor"] = json!(cursor);
+            result["has_more"] = json!(more);
+        }
+        tx.commit()?;
+        return Ok(result);
+    }
+    if !matches!(
+        action,
+        "start" | "prompt" | "queue" | "steer" | "interrupt" | "decide" | "input" | "goal" | "stop"
+    ) {
+        return Err(invalid("Unknown session action").into());
+    }
+    let request_id = field(request, "request_id")?;
+    key(request_id)?;
+    if matches!(action, "prompt" | "steer" | "queue") {
+        field(request, "text")?;
+    }
+    let mut payload = request.clone();
+    for key in [
+        "kind",
+        "host",
+        "id",
+        "version",
+        "node_id",
+        "session",
+        "request_id",
+    ] {
+        payload
+            .as_object_mut()
+            .ok_or_else(|| invalid("Expected session request object"))?
+            .remove(key);
+    }
+    let payload = serde_json::to_string(&payload)?;
+    // Also serializes the spawn/register boundary across independent CLI clients.
+    let _launch = lock(&dir, id, "launch", true)?;
+    let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+    if let Some(previous) = tx
+        .query_row(
+            "SELECT payload FROM commands WHERE session=?1 AND request_id=?2",
+            params![id, request_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        if previous != payload {
+            return Err(
+                invalid("Request identity was already used with different session input").into(),
+            );
+        }
+        tx.commit()?;
+        let mut result = snapshot(&db, id)?;
+        result["receipt"] = receipt(&db, id, request_id)?.unwrap();
+        return Ok(result);
+    }
+    let existing: Option<(String, String)> = tx
+        .query_row("SELECT phase,state FROM sessions WHERE id=?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()?;
+    if action == "start" {
+        let mut spec = request["launch"].clone();
+        if existing.is_some() && spec.get("effort").is_none() {
+            let saved: String =
+                tx.query_row("SELECT launch FROM sessions WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+            if let Some(effort) = serde_json::from_str::<Value>(&saved)?.get("effort") {
+                spec["effort"] = effort.clone();
+            }
+        }
+        let selection: Selection = serde_json::from_value(spec.clone())?;
+        let launch = selection.launch()?;
+        if let Some((_, state)) = &existing {
+            if owner(&tx, id)?["alive"] == true {
+                return Err(invalid("This session already has an owner").into());
+            }
+            let saved: Value = serde_json::from_str(state)?;
+            if !saved["session"].is_null()
+                && serde_json::to_value(&launch.resume)? != saved["session"]
+            {
+                return Err(invalid("Restart requires the exact saved session reference").into());
+            }
+        }
+        let initial = json!({"provider":launch.provider,"session":launch.resume,"turn":null,"pending_requests":[],"capabilities":launch.provider.capabilities(),"stopped":false,"outcome_uncertain":false});
+        tx.execute("INSERT INTO sessions(id,launch,state) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET launch=excluded.launch,phase='starting',error=NULL",params![id,spec.to_string(),initial.to_string()])?;
+    } else if existing.is_none() {
+        return Err(invalid("Session is not started").into());
+    }
+    let live = owner(&tx, id)?["alive"] == true;
+    let phase = existing
+        .as_ref()
+        .map(|v| v.0.as_str())
+        .unwrap_or("starting");
+    if !live
+        && action != "start"
+        && !(phase == "idle" && matches!(action, "prompt" | "queue" | "goal"))
+    {
+        return Err(invalid(
+            "Session owner stopped; inspect its state and explicitly resume before sending",
+        )
+        .into());
+    }
+    if !live {
+        let abandoned:Vec<String>=tx.prepare("SELECT request_id FROM commands WHERE session=?1 AND status IN ('queued','running')")?.query_map([id],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        tx.execute("UPDATE commands SET status='uncertain',error='Owner ended before acknowledging this command; it was not replayed' WHERE session=?1 AND status IN ('queued','running')",[id])?;
+        for request in abandoned {
+            event(
+                &tx,
+                id,
+                &json!({"Command":receipt(&tx,id,&request)?.unwrap()}),
+            )?;
+        }
+    }
+    let queued: i64 = tx.query_row(
+        "SELECT count(*) FROM commands WHERE session=?1 AND status IN ('queued','running')",
+        [id],
+        |r| r.get(0),
+    )?;
+    if queued >= 64 && matches!(action, "prompt" | "queue" | "steer")
+        || queued >= 80 && !matches!(action, "interrupt" | "stop")
+    {
+        return Err(invalid("Session command queue is full").into());
+    }
+    if matches!(action,"interrupt"|"stop") && tx.query_row("SELECT EXISTS(SELECT 1 FROM commands WHERE session=?1 AND status IN ('queued','running') AND json_extract(payload,'$.action')=?2)",params![id,action],|r|r.get::<_,bool>(0))? {
+        return Err(invalid("This session control is already queued").into());
+    }
+    tx.execute(
+        "INSERT INTO commands(session,request_id,payload,status) VALUES(?1,?2,?3,'queued')",
+        params![id, request_id, payload],
+    )?;
+    if matches!(action, "prompt" | "steer" | "queue") {
+        event(
+            &tx,
+            id,
+            &json!({"Message":{"role":"user","text":request["text"],"request_id":request_id,"status":"queued"}}),
+        )?;
+    }
+    tx.commit()?;
+    if !live {
+        if let Err(error) = spawn(&dir, state, binary, &db, id) {
+            let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE commands SET status='failed',error=?3 WHERE session=?1 AND request_id=?2",
+                params![id, request_id, error.to_string()],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET phase='stopped',error=?2 WHERE id=?1",
+                params![id, error.to_string()],
+            )?;
+            event(
+                &tx,
+                id,
+                &json!({"Command":receipt(&tx,id,request_id)?.unwrap()}),
+            )?;
+            tx.commit()?;
+            return Err(error);
+        }
+    }
+    let mut result = snapshot(&db, id)?;
+    result["receipt"] = receipt(&db, id, request_id)?.unwrap();
+    Ok(result)
+}
+
+fn recover_provider(db: &Connection, id: &str) -> Result<()> {
+    let (pid, start): (Option<u32>, Option<String>) = db.query_row(
+        "SELECT provider_pid,provider_start FROM sessions WHERE id=?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let Some(pid) = pid else { return Ok(()) };
+    if alive(Some(pid), start.as_deref()) {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        for _ in 0..20 {
+            if !alive(Some(pid), start.as_deref()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // A vanished leader can leave tools behind. Never signal a potentially reused group.
+    let output = Command::new("ps").args(["-axo", "pgid=,stat="]).output()?;
+    if !output.status.success() {
+        return Err(invalid("Cannot verify previous provider process group").into());
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next().and_then(|s| s.parse::<u32>().ok()) == Some(pid)
+            && parts.next().is_some_and(|s| !s.starts_with('Z'))
+        {
+            return Err(invalid(
+                "Previous provider tools are still running; session was not resumed",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+fn event(db: &Connection, id: &str, value: &Value) -> Result<()> {
+    db.execute("INSERT INTO events(session,sequence,event) SELECT ?1,coalesce(max(sequence),0)+1,?2 FROM events WHERE session=?1",params![id,value.to_string()])?;
+    Ok(())
+}
+fn launch(db: &Connection, id: &str, value: Value) -> Result<AgentSession> {
+    recover_provider(db, id)?;
+    let selection: Selection = serde_json::from_value(value)?;
+    let agent = AgentSession::launch_recorded(selection.launch()?, |pid| {
+        let start = crate::agents::process_identity(pid)
+            .ok_or_else(|| invalid("Cannot verify provider identity"))?;
+        db.execute(
+            "UPDATE sessions SET provider_pid=?2,provider_start=?3 WHERE id=?1",
+            params![id, pid, start],
+        )
+        .map_err(io::Error::other)?;
+        Ok(())
+    })?;
+    Ok(agent)
+}
+fn save(db: &Connection, id: &str, agent: &AgentSession, phase: &str, goal: &Value) -> Result<()> {
+    let mut state = serde_json::to_value(agent.state())?;
+    // Claude confirms a resumed session only after its first prompt. Preserve
+    // the last confirmed reference even when this process has not echoed it yet.
+    if state["session"].is_null() {
+        let saved: String =
+            db.query_row("SELECT state FROM sessions WHERE id=?1", [id], |r| r.get(0))?;
+        state["session"] = serde_json::from_str::<Value>(&saved)?["session"].clone();
+    }
+    if !goal.is_null() {
+        state["goal"] = goal.clone();
+    }
+    db.execute(
+        "UPDATE sessions SET state=?2,phase=?3 WHERE id=?1",
+        params![id, state.to_string(), phase],
+    )?;
+    Ok(())
+}
+fn apply(agent: &mut AgentSession, command: &Value) -> Result<Value> {
+    Ok(match field(command, "action")? {
+        "prompt" | "queue" => json!({"turn":agent.prompt(field(command,"text")?,None)?}),
+        "steer" => {
+            json!({"delivery":agent.steer(field(command,"expected_turn")?,field(command,"text")?)?})
+        }
+        "interrupt" => {
+            agent.interrupt()?;
+            json!({})
+        }
+        "decide" => {
+            agent.decide(
+                field(command, "approval_id")?,
+                command["allow"]
+                    .as_bool()
+                    .ok_or_else(|| invalid("Missing allow decision"))?,
+            )?;
+            json!({})
+        }
+        "input" => {
+            if !command["answer"].is_null() && !command["answer"].is_string() {
+                return Err(invalid("Input answer must be text or null").into());
+            }
+            agent.respond_input(field(command, "input_id")?, command["answer"].as_str())?;
+            json!({})
+        }
+        "goal" => {
+            json!({"goal":if let Some(status)=command["status"].as_str(){agent.set_goal(command["objective"].as_str(),status)?}else{agent.goal()?}})
+        }
+        "stop" => {
+            agent.stop()?;
+            json!({})
+        }
+        _ => return Err(invalid("Unknown owner action").into()),
+    })
+}
+
+/// Run only in the detached session-owner child. The lock remains held for its lifetime.
+pub fn serve(state: &Path, id: &str) -> io::Result<()> {
+    let result = serve_inner(state, id);
+    if let Err(error) = &result {
+        let _ = (|| -> Result<()> {
+            let dir = directory(state)?;
+            let db = database(&dir)?;
+            db.execute("UPDATE sessions SET phase='uncertain',error=?2,pid=NULL,process_start=NULL WHERE id=?1 AND pid=?3",params![id,error.to_string(),std::process::id()])?;
+            Ok(())
+        })();
+    }
+    result.map_err(io::Error::other)
+}
+fn serve_inner(state: &Path, id: &str) -> Result<()> {
+    key(id)?;
+    let dir = directory(state)?;
+    let _owner = lock(&dir, id, "owner", false)?;
+    // Wait for the spawning client to finish recording this process identity.
+    let startup = lock(&dir, id, "launch", true)?;
+    let db = database(&dir)?;
+    let identity = crate::agents::process_identity(std::process::id())
+        .ok_or_else(|| invalid("Cannot verify owner identity"))?;
+    db.execute(
+        "UPDATE sessions SET pid=?2,process_start=?3 WHERE id=?1",
+        params![id, std::process::id(), identity],
+    )?;
+    drop(startup);
+    let phase: String =
+        db.query_row("SELECT phase FROM sessions WHERE id=?1", [id], |r| r.get(0))?;
+    let mut agent = None;
+    let saved: String =
+        db.query_row("SELECT state FROM sessions WHERE id=?1", [id], |r| r.get(0))?;
+    let mut goal = serde_json::from_str::<Value>(&saved)?["goal"].clone();
+    if phase == "idle" {
+        let (selection, state): (String, String) =
+            db.query_row("SELECT launch,state FROM sessions WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        let mut selection: Value = serde_json::from_str(&selection)?;
+        let saved: Value = serde_json::from_str(&state)?;
+        selection["resume"] = saved["session"].clone();
+        goal = saved["goal"].clone();
+        agent = Some(launch(&db, id, selection)?);
+    }
+    let mut activity = Instant::now();
+    let mut shutdown_guard = None;
+    loop {
+        let active = agent.as_ref().is_some_and(|a| a.state().turn.is_some());
+        let pending:Option<(i64,String,String)>=db.query_row("SELECT sequence,payload,request_id FROM commands WHERE session=?1 AND status='queued' AND (?2=0 OR json_extract(payload,'$.action')!='queue') ORDER BY CASE WHEN json_extract(payload,'$.action')='start' THEN 0 WHEN json_extract(payload,'$.action') IN ('stop','interrupt') THEN 1 ELSE 2 END,sequence LIMIT 1",params![id,active],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+        let mut stop = false;
+        let changed = pending.is_some();
+        if let Some((sequence, payload, request_id)) = pending {
+            activity = Instant::now();
+            // Commit the delivery boundary before entering provider code.
+            db.execute(
+                "UPDATE commands SET status='running' WHERE sequence=?1",
+                [sequence],
+            )?;
+            let command: Value = serde_json::from_str(&payload)?;
+            let outcome = if command["action"] == "start" {
+                if agent.is_some() {
+                    Err(invalid("Session already started").into())
+                } else {
+                    let saved: String =
+                        db.query_row("SELECT launch FROM sessions WHERE id=?1", [id], |r| {
+                            r.get(0)
+                        })?;
+                    launch(&db, id, serde_json::from_str(&saved)?).map(|started| {
+                        agent = Some(started);
+                        json!({})
+                    })
+                }
+            } else if let Some(agent) = agent.as_mut() {
+                apply(agent, &command)
+            } else {
+                Err(invalid("Session provider is unavailable").into())
+            };
+            let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+            match outcome {
+                Ok(result) => {
+                    tx.execute("UPDATE sessions SET error=NULL WHERE id=?1", [id])?;
+                    if let Some(value) = result.get("goal") {
+                        goal = value.clone();
+                    }
+                    tx.execute(
+                        "UPDATE commands SET status='completed',result=?2 WHERE sequence=?1",
+                        params![sequence, result.to_string()],
+                    )?;
+                    if matches!(command["action"].as_str(), Some("interrupt" | "stop")) {
+                        let cancelled:Vec<String>=tx.prepare("SELECT request_id FROM commands WHERE session=?1 AND status='queued' AND sequence<?2 AND json_extract(payload,'$.action') IN ('prompt','queue','steer')")?.query_map(params![id,sequence],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                        tx.execute("UPDATE commands SET status='cancelled',error='Undelivered input cancelled by interrupt' WHERE session=?1 AND status='queued' AND sequence<?2 AND json_extract(payload,'$.action') IN ('prompt','queue','steer')",params![id,sequence])?;
+                        for request in cancelled {
+                            event(
+                                &tx,
+                                id,
+                                &json!({"Command":receipt(&tx,id,&request)?.unwrap()}),
+                            )?;
+                        }
+                    }
+                    stop = command["action"] == "stop"
+                        || agent.as_ref().is_some_and(|a| a.state().stopped);
+                }
+                Err(error) => {
+                    let uncertain = agent.as_ref().is_some_and(|a| a.state().outcome_uncertain);
+                    tx.execute(
+                        "UPDATE commands SET status=?2,error=?3 WHERE sequence=?1",
+                        params![
+                            sequence,
+                            if uncertain { "uncertain" } else { "failed" },
+                            error.to_string()
+                        ],
+                    )?;
+                    tx.execute(
+                        "UPDATE sessions SET error=?2 WHERE id=?1",
+                        params![id, error.to_string()],
+                    )?;
+                    stop = agent.is_none() || uncertain;
+                }
+            }
+            if let Some(agent) = &agent {
+                save(
+                    &tx,
+                    id,
+                    agent,
+                    if agent.state().outcome_uncertain {
+                        "uncertain"
+                    } else if agent.state().stopped {
+                        "stopped"
+                    } else {
+                        "ready"
+                    },
+                    &goal,
+                )?;
+            }
+            event(
+                &tx,
+                id,
+                &json!({"Command":receipt(&tx,id,&request_id)?.unwrap()}),
+            )?;
+            tx.commit()?;
+        }
+        if let Some(agent) = agent.as_mut() {
+            let mut events = vec![];
+            let mut event_bytes = 0;
+            for n in 0..64 {
+                match agent.receive(if n == 0 {
+                    Duration::from_millis(20)
+                } else {
+                    Duration::ZERO
+                }) {
+                    Ok(Some(Event::Other(_))) => {}
+                    Ok(Some(event)) => {
+                        if let Event::Goal(value) = &event {
+                            goal = value.clone();
+                        }
+                        let encoded = serde_json::to_string(&event)?;
+                        event_bytes += encoded.len();
+                        events.push(encoded);
+                        if event_bytes >= PAGE_BYTES {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        db.execute(
+                            "UPDATE sessions SET error=?2 WHERE id=?1",
+                            params![id, error.to_string()],
+                        )?;
+                        stop = true;
+                        break;
+                    }
+                }
+            }
+            let state = agent.state();
+            stop |= state.stopped;
+            if state.turn.is_some()
+                || !state.pending_requests.is_empty()
+                || !events.is_empty()
+                || goal["status"] == "active"
+            {
+                activity = Instant::now();
+            }
+            let mut idle = !stop && activity.elapsed() >= IDLE_GRACE;
+            if idle {
+                let guard = lock(&dir, id, "launch", true)?;
+                let queued: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM commands WHERE session=?1 AND status='queued')",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if queued {
+                    idle = false;
+                    activity = Instant::now();
+                } else {
+                    shutdown_guard = Some(guard);
+                }
+            }
+            if idle {
+                agent.stop()?;
+            }
+            if changed || !events.is_empty() || stop || idle {
+                let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+                let mut sequence: i64 = tx.query_row(
+                    "SELECT coalesce(max(sequence),0) FROM events WHERE session=?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                for event in &events {
+                    sequence += 1;
+                    tx.execute(
+                        "INSERT INTO events(session,sequence,event) VALUES(?1,?2,?3)",
+                        params![id, sequence, event],
+                    )?;
+                }
+                save(
+                    &tx,
+                    id,
+                    agent,
+                    if idle {
+                        "idle"
+                    } else if state.outcome_uncertain {
+                        "uncertain"
+                    } else if stop {
+                        "stopped"
+                    } else {
+                        "ready"
+                    },
+                    &goal,
+                )?;
+                tx.commit()?;
+            }
+            if idle {
+                break;
+            }
+        }
+        if stop {
+            break;
+        }
+        if agent.is_none() {
+            return Err(invalid("Session owner has no provider or pending start").into());
+        }
+    }
+    if shutdown_guard.is_none() {
+        shutdown_guard = Some(lock(&dir, id, "launch", true)?);
+    }
+    // Serialize shutdown with enqueue/spawn: a new owner must not race this
+    // provider's cleanup or encounter the old ownership lock.
+    drop(agent);
+    drop(_owner);
+    let tx = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+    let failed: Vec<String> = tx
+        .prepare("SELECT request_id FROM commands WHERE session=?1 AND status='queued'")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    tx.execute("UPDATE commands SET status='failed',error='Session stopped before delivering this command' WHERE session=?1 AND status='queued'",[id])?;
+    for request in failed {
+        event(
+            &tx,
+            id,
+            &json!({"Command":receipt(&tx,id,&request)?.unwrap()}),
+        )?;
+    }
+    tx.execute(
+        "UPDATE sessions SET pid=NULL,process_start=NULL WHERE id=?1",
+        [id],
+    )?;
+    tx.commit()?;
+    drop(shutdown_guard);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("out")
+                .join(format!("agent-session-registry-{}", uuid::Uuid::new_v4()));
+            let dir = directory(&root).unwrap();
+            let db = database(&dir).unwrap();
+            db.execute("INSERT INTO sessions(id,launch,state,phase,pid,process_start) VALUES('chat','{}','{}','ready',?1,?2)",params![std::process::id(),crate::agents::process_identity(std::process::id()).unwrap()]).unwrap();
+            Self(root)
+        }
+        fn db(&self) -> Connection {
+            database(&self.0.join("agent-sessions")).unwrap()
+        }
+        fn call(&self, mut value: Value) -> io::Result<Value> {
+            value["session"] = json!("chat");
+            request(&self.0, Path::new("/not-an-executable"), &value)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn agent_sessions_dedupe_ignores_fleet_envelopes_but_rejects_changed_input() {
+        let f = Fixture::new();
+        let input = json!({"action":"prompt","request_id":"same","text":"hello","host":"local"});
+        let queued = f.call(input.clone()).unwrap();
+        assert_eq!(queued["receipt"]["status"], "queued");
+        let mut remote = input.clone();
+        remote["host"] = json!("server-alias");
+        remote["kind"] = json!("agent_session");
+        remote["id"] = json!("transport-correlation");
+        remote["version"] = json!(1);
+        assert_eq!(f.call(remote).unwrap()["receipt"], queued["receipt"]);
+        let mut conflict = input;
+        conflict["text"] = json!("changed");
+        assert!(f.call(conflict).is_err());
+        assert_eq!(
+            f.db()
+                .query_row("SELECT count(*) FROM commands", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+    #[test]
+    fn agent_sessions_event_pages_bound_bytes_and_seek_by_sequence() {
+        let f = Fixture::new();
+        let db = f.db();
+        let tx = db.unchecked_transaction().unwrap();
+        let large = json!({"TextDelta":{"text":"a".repeat(600_000)}}).to_string();
+        for sequence in 1..=3 {
+            tx.execute(
+                "INSERT INTO events VALUES('chat',?1,?2)",
+                params![sequence, large],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        for after in 0..3 {
+            let page = f
+                .call(json!({"action":"events","after":after,"limit":200}))
+                .unwrap();
+            assert_eq!(page["events"].as_array().unwrap().len(), 1);
+            assert_eq!(page["cursor"], after + 1);
+            assert_eq!(page["has_more"], after < 2);
+        }
+        assert!(f.call(json!({"action":"events","after":u64::MAX})).is_err());
+        assert!(f.call(json!({"action":"events","limit":201})).is_err());
+    }
+    #[test]
+    fn agent_sessions_dead_owner_receipts_are_uncertain_and_never_replayed() {
+        let f = Fixture::new();
+        let input = json!({"action":"prompt","request_id":"same","text":"hello"});
+        f.call(input.clone()).unwrap();
+        f.db().execute_batch("UPDATE commands SET status='running'; UPDATE sessions SET pid=NULL,process_start=NULL;").unwrap();
+        let result = f.call(input).unwrap();
+        assert_eq!(result["receipt"]["status"], "uncertain");
+        assert_eq!(result["state"]["outcome_uncertain"], true);
+        assert!(
+            f.call(json!({"action":"prompt","request_id":"new","text":"again"}))
+                .is_err()
+        );
+        assert_eq!(
+            f.db()
+                .query_row("SELECT count(*) FROM commands", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+}

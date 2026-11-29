@@ -12,6 +12,7 @@ public struct ConversationView: View {
     @State private var goalThreadID: String?
     @State private var objective = ""
     @State private var choosingSubagent = false
+    @State private var selectedRequestID: String?
     @State private var alternateSend = false
     @State private var transcriptScroll = TranscriptTable.ScrollTarget()
     public init(model: ConversationModel, newThreadInProject: ((String) -> Void)? = nil, openSubagent: @escaping (String) -> Void) {
@@ -58,13 +59,30 @@ public struct ConversationView: View {
                             if let used = goal.tokensUsed { Text("· \(used.formatted()) tokens").foregroundStyle(.secondary).fixedSize() }
                             Text(goal.objective).foregroundStyle(.secondary).lineLimit(1).layoutPriority(-1).help(goal.objective)
                             Spacer(minLength: 0)
-                            if model.actions.goal != nil {
+                            if model.canSetGoal {
                                 Button(goal.status == "active" ? "Pause" : "Resume") { changeGoal(goal.objective, status: goal.status == "active" ? "paused" : "active", threadID: thread.id) }
                                 Button("Edit") { goalThreadID = thread.id; objective = goal.objective; editingGoal = true }
                             }
                         }.font(.system(size: 12)).buttonStyle(.plain).frame(height: 28).disabled(model.opening)
-                    } else if model.actions.goal != nil, let thread = model.thread {
+                    } else if model.canSetGoal, model.agentRequests.isEmpty, let thread = model.thread {
                         HStack { Button { goalThreadID = thread.id; objective = ""; editingGoal = true } label: { HStack(spacing: 5) { Image(nsImage: CodeIcon.goal).resizable().frame(width: 14, height: 14); Text("Set a goal") } }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary); Spacer() }.disabled(model.opening)
+                    }
+                    if model.canResumeExecution {
+                        HStack {
+                            Text("Resume this session to continue. Earlier messages won’t be sent again.").font(.system(size: 12)).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Resume session") { Task { await model.resumeExecution() } }.disabled(model.pending.contains("resume:\(model.thread?.id ?? "")"))
+                        }
+                    }
+                    if let request = model.agentRequests.first(where: { $0.id == selectedRequestID }) ?? model.agentRequests.first {
+                        if model.agentRequests.count > 1 {
+                            HStack {
+                                Text("\(model.agentRequests.count) requests waiting").font(.system(size: 12)).foregroundStyle(.secondary)
+                                Spacer()
+                                Menu("Choose request") { ForEach(Array(model.agentRequests.enumerated()), id: \.element.id) { index, item in Button("\(index + 1). \(item.title)") { selectedRequestID = item.id } } }
+                            }
+                        }
+                        AgentRequestView(request: request, model: model).id("\(model.thread?.id ?? ""):\(request.id)").fixedSize(horizontal: false, vertical: true).layoutPriority(1)
                     }
                     if let error = model.draftSaveError ?? model.error { Text(error).font(.system(size: 12)).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
                     composer
@@ -91,16 +109,16 @@ public struct ConversationView: View {
         let stopping = model.stopPhase == .pending
         let stopRequested = stopping || model.stopPhase == .timedOut
         let sending = model.pending.contains("send:\(model.thread?.id ?? "")")
-        let showStop = (model.active || stopRequested) && !hasDraft && model.actions.stop != nil && model.stopPhase != .landed
+        let showStop = (model.active || stopRequested) && !hasDraft && model.canStop && model.stopPhase != .landed
         let queue = model.active && (model.thread?.provider == "claude" || (alternateSend ? model.delivery != "queue" : model.delivery == "queue"))
         let actionLabel = showStop ? (stopping ? "Stopping" : "Stop generation") : (queue ? "Queue message" : model.active ? "Steer message" : "Send message")
-        let actionDisabled = model.opening || (showStop ? stopping : model.actions.send == nil || !hasDraft || sending || model.configuringModel)
+        let actionDisabled = model.opening || (showStop ? stopping : !model.canSend || !hasDraft || sending || model.configuringModel)
         let performAction: (Bool) -> Void = { alternate in
             model.composerFocusRequest += 1
             Task { if showStop { await model.stop() } else { await model.send(alternate: alternate) } }
         }
         return VStack(spacing: 0) {
-            ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.actions.send != nil && model.thread != nil && !model.opening, focusRequest: model.composerFocusRequest, history: model.items, transcriptScroll: transcriptScroll, readPrompt: { threadID, itemID in
+            ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.canSend && model.thread != nil && !model.opening, focusRequest: model.composerFocusRequest, history: model.items, transcriptScroll: transcriptScroll, readPrompt: { threadID, itemID in
                 do {
                     let result: FullItem = try await model.store.call(["op": "item", "threadId": threadID, "itemId": itemID])
                     guard !Task.isCancelled, model.thread?.id == threadID else { return nil }
@@ -137,7 +155,7 @@ public struct ConversationView: View {
                         .buttonStyle(ComposerActionStyle(stopping: true))
                         .focusable(interactions: .edit)
                         .onKeyPress(keys: [.space, .return]) { _ in
-                            guard !stopping, !model.opening, model.actions.stop != nil else { return .ignored }
+                            guard !stopping, !model.opening, model.canStop else { return .ignored }
                             model.composerFocusRequest += 1; Task { await model.stop() }; return .handled
                         }
                         .accessibilityIdentifier("composer-stop-action")
@@ -547,7 +565,7 @@ private struct TranscriptTable: NSViewRepresentable {
         }
         private func composer(from source: NSView) -> ComposerField.Editor? {
             guard let coordinator = delegate as? Coordinator, !coordinator.owner.model.opening,
-                  coordinator.owner.model.actions.send != nil,
+                  coordinator.owner.model.canSend,
                   let editor = coordinator.owner.scrollTarget.composer, editor.isEditable,
                   let threadID = editor.threadID, threadID == coordinator.threadID, threadID == coordinator.owner.model.thread?.id,
                   let window, editor.window === window, source.window === window,

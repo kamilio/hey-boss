@@ -214,6 +214,21 @@ import Observation
         } catch { if current == generation { self.error = error.localizedDescription } }
         if !appending, current == generation, !Task.isCancelled { await searchThreads() }
     }
+    /// Update only a loaded project's rows when execution metadata changes.
+    public func updateExecutionThread(_ thread: ThreadSummary) {
+        guard let group = groups.first(where: { $0.project.id == thread.projectId }), thread.parentId == nil else { return }
+        if let index = group.threads.firstIndex(where: { $0.thread.id == thread.id }) {
+            let previous = group.threads[index].thread
+            guard previous.status != thread.status || previous.title != thread.title || previous.goal != thread.goal else { return }
+            group.threads[index] = ThreadNode(thread)
+            group.threads.sort { ($0.thread.updatedAt ?? 0) != ($1.thread.updatedAt ?? 0) ? ($0.thread.updatedAt ?? 0) > ($1.thread.updatedAt ?? 0) : $0.thread.id < $1.thread.id }
+            group.cursor = group.threads.last?.thread
+        } else if group.revealedThread?.thread.id == thread.id {
+            let node = ThreadNode(thread); group.revealedThread = node
+            if revealTarget?.node.thread.id == thread.id { revealTarget = (group.project, node) }
+        } else { return }
+        group.revision += 1; revision += 1
+    }
     public func load(_ group: ProjectGroup, append: Bool = false) async {
         guard !group.loading else { return }
         let appending = append && group.loaded
@@ -318,9 +333,12 @@ import Observation
 
 @MainActor public struct ChatActions {
     public var send: ((String, String, String) async throws -> Void)?
+    public var acknowledgeSend: ((String, String, Bool) async throws -> Void)?
     public var stop: ((String) async throws -> Void)?
     public var goal: ((String, String, String) async throws -> Void)?
     public var newThread: ((String) async throws -> String)?
+    public var resume: ((String) async throws -> Void)?
+    public var respond: ((String, String, Bool?, String?) async throws -> Void)?
     public var configureModel: ((String, String, String?) async throws -> Void)?
     public init() {}
 }
@@ -374,7 +392,73 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
 @MainActor @Observable public final class ConversationModel {
     public let store: HistoryStore
     public var actions = ChatActions()
+    public var executionDidChange: ((ThreadSummary) -> Void)?
     public var models: [ChatModel] = []
+    public private(set) var agentRequests: [AgentRequest] = []
+    var agentAnswers: [String: [String: String]] = [:]
+    public private(set) var nativeGoalAvailable = false
+    public private(set) var canResumeExecution = false
+    public var canSend: Bool { thread?.canExecute != false && actions.send != nil }
+    public var canStop: Bool { thread?.canExecute != false && actions.stop != nil }
+    public var canSetGoal: Bool { thread?.canExecute != false && actions.goal != nil && (execution == nil || nativeGoalAvailable || thread?.provider == "codex") }
+    @ObservationIgnored private var execution: NativeAgentExecution?
+    @ObservationIgnored private var executionPoll: Task<Void, Never>?
+    public func connectExecution(_ execution: NativeAgentExecution) {
+        self.execution = execution
+        actions.newThread = { try await execution.newThread(project: $0) }
+        actions.send = { try await execution.send($0, text: $1, mode: $2) }
+        actions.acknowledgeSend = { try await execution.acknowledgeSend($0, text: $1, clearDraft: $2) }
+        actions.stop = { try await execution.interrupt($0) }
+        actions.goal = { try await execution.goal($0, objective: $1, status: $2) }
+        actions.resume = { try await execution.resume($0) }
+        actions.respond = { try await execution.respond($0, request: $1, allow: $2, answer: $3) }
+        pollExecution()
+    }
+    public func suspendExecutionPolling() { executionPoll?.cancel(); executionPoll = nil }
+    private func pollExecution() {
+        executionPoll?.cancel()
+        guard let execution, let id = thread?.id else { return }
+        executionPoll = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    guard let snapshot = try await execution.refresh(id), !Task.isCancelled, let self, self.thread?.id == id else { return }
+                    self.agentRequests = snapshot.requests
+                    let requestIDs = Set(snapshot.requests.map(\.id))
+                    self.agentAnswers = self.agentAnswers.filter { requestIDs.contains($0.key) }
+                    self.nativeGoalAvailable = snapshot.canSetGoal; self.canResumeExecution = snapshot.canResume
+                    if let error = snapshot.error { self.error = error }
+                    await self.refreshLatest()
+                    try await Task.sleep(for: snapshot.hasMore ? .milliseconds(20) : snapshot.active ? .milliseconds(700) : .seconds(5))
+                } catch is CancellationError { return }
+                catch {
+                    guard !Task.isCancelled, let self, self.thread?.id == id else { return }
+                    self.error = error.localizedDescription
+                    try? await Task.sleep(for: .seconds(5))
+                }
+            }
+        }
+    }
+    public func resumeExecution() async {
+        guard let id = thread?.id, canResumeExecution, let resume = actions.resume, !pending.contains("resume:\(id)") else { return }
+        let lock = "resume:\(id)"; pending.insert(lock); defer { pending.remove(lock); if thread?.id == id { pollExecution() } }
+        do { try await resume(id); if thread?.id == id { error = nil } }
+        catch { if thread?.id == id { self.error = error.localizedDescription } }
+    }
+    public func respond(to request: AgentRequest, allow: Bool? = nil, answers: [String: String]? = nil) async {
+        guard let id = thread?.id, let respond = actions.respond, agentRequests.contains(request), !pending.contains("request:\(request.id)") else { return }
+        let lock = "request:\(request.id)"; pending.insert(lock); defer { pending.remove(lock) }
+        do {
+            if let allow { guard allow ? request.canAllow : request.canDecline else { throw CodeError(message: "This decision was not offered by the agent") } }
+            else if answers == nil && !request.canCancel { throw CodeError(message: "This request cannot be declined here") }
+            let answer: String?
+            if let answers {
+                guard request.canAnswer, Set(answers.keys) == Set(request.questions.map(\.id)), answers.values.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { throw CodeError(message: "Answer every question before continuing") }
+                answer = String(data: try JSONSerialization.data(withJSONObject: answers), encoding: .utf8)
+            } else { answer = nil }
+            try await respond(id, request.id, allow, answer)
+            if thread?.id == id { error = nil; pollExecution() }
+        } catch { if thread?.id == id { self.error = error.localizedDescription } }
+    }
     public private(set) var thread: ThreadSummary? { didSet { updateStopPhase(previousThreadID: oldValue?.id) } }
     public private(set) var project: Project?
     public private(set) var parentTitle: String?
@@ -444,7 +528,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         while !dirtyDrafts.isEmpty || draftSaveTask != nil { try await saveDrafts().value }
     }
     public init(store: HistoryStore) { self.store = store }
-    deinit { stopTimer?.cancel() }
+    deinit { stopTimer?.cancel(); executionPoll?.cancel() }
     public var active: Bool { ["running", "starting", "queued", "waiting"].contains(thread?.status ?? "") }
     public var availableModels: [ChatModel] { models.filter { $0.provider == thread?.provider } }
     public var configuringModel: Bool { pending.contains("model:\(thread?.id ?? "")") }
@@ -461,6 +545,8 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
             guard let thread = detail.thread else { throw CodeError(message: "This conversation is no longer available") }
             let previousID = self.thread?.id
             self.thread = thread; project = detail.project; parentTitle = detail.parentTitle
+            if previousID != id { agentRequests = []; agentAnswers = [:]; nativeGoalAvailable = false; canResumeExecution = false }
+            pollExecution()
             subagents = detail.subagents; hasMoreSubagents = detail.hasMoreSubagents; items = page.items
             if drafts[id] == nil { drafts[id] = (saved?.text ?? "", 0) }
             if let previousID { discardSavedDraft(previousID) }
@@ -520,7 +606,11 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         do {
             let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
             guard current == generation, version == revision else { refreshAgain = refreshAgain || (thread?.id == id); return }
+            let previous = thread
             thread = detail.thread; project = detail.project; parentTitle = detail.parentTitle
+            if let thread, previous?.status != thread.status || previous?.title != thread.title || previous?.goal != thread.goal {
+                executionDidChange?(thread)
+            }
             subagents = detail.subagents; hasMoreSubagents = detail.hasMoreSubagents
             guard !loading else { refreshAfterLoading = true; return }
             let follow = followsLatest && !hasNewer
@@ -542,23 +632,30 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
     public func send(alternate: Bool = false) async {
-        guard !opening, !configuringModel, let thread, let send = actions.send, !pending.contains("send:\(thread.id)") else { return }
+        guard canSend, !opening, !configuringModel, let thread, let send = actions.send, !pending.contains("send:\(thread.id)") else { return }
         let text = draft; guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let draftRevision = drafts[thread.id]?.revision
+        defer { if self.thread?.id == thread.id { pollExecution() } }
         let lock = "send:\(thread.id)"; pending.insert(lock); error = nil; defer { pending.remove(lock); discardSavedDraft(thread.id) }
         let selectedDelivery = alternate ? (delivery == "queue" ? "steer" : "queue") : delivery
         let mode = active ? (thread.provider == "codex" ? selectedDelivery : "queue") : "send"
         do {
+            if actions.acknowledgeSend != nil { try await flushDrafts() }
             try await send(thread.id, text, mode)
+            if let acknowledge = actions.acknowledgeSend {
+                try await flushDrafts()
+                try await acknowledge(thread.id, text, drafts[thread.id]?.revision == draftRevision)
+            }
             if drafts[thread.id]?.revision == draftRevision { setDraft("", for: thread.id) }
         } catch { if self.thread?.id == thread.id { self.error = error.localizedDescription } }
     }
     public func stop() async {
-        guard !opening, let id = thread?.id, let stop = actions.stop, active || stopPhase == .timedOut,
+        guard canStop, !opening, let id = thread?.id, let stop = actions.stop, active || stopPhase == .timedOut,
               stopPhase != .pending, !pending.contains("stop:\(id)") || stopPhase == .timedOut else { return }
         let request = UUID(), lock = "stop:\(id)"
         stopRequests[id] = request; pending.insert(lock); error = nil; setStopPhase(.pending)
         defer { if stopRequests[id] == request { stopRequests.removeValue(forKey: id); pending.remove(lock) } }
+        defer { if thread?.id == id { pollExecution() } }
         do { try await stop(id) }
         catch { if thread?.id == id, stopRequests[id] == request { self.error = error.localizedDescription } }
     }
@@ -596,8 +693,9 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         } catch { if self.thread?.id == thread.id { self.error = error.localizedDescription } }
     }
     public func setGoal(objective: String, status: String) async {
-        guard let id = thread?.id, let goal = actions.goal, !pending.contains("goal:\(id)") else { return }
+        guard canSetGoal, let id = thread?.id, let goal = actions.goal, !pending.contains("goal:\(id)") else { return }
         let lock = "goal:\(id)"; pending.insert(lock); error = nil; defer { pending.remove(lock) }
+        defer { if thread?.id == id { pollExecution() } }
         do { try await goal(id, objective, status); if thread?.id == id { await refreshLatest() } }
         catch { if thread?.id == id { self.error = error.localizedDescription } }
     }

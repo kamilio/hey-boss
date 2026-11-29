@@ -11,7 +11,7 @@ actor ProjectIconCache {
     struct Key: Hashable {
         let path: String
         let iconPath: String?
-        init(_ project: Project) { path = project.path; iconPath = project.iconPath }
+        init(_ project: Project) { path = project.localFilesAvailable == false ? "" : project.path; iconPath = project.iconPath }
     }
     struct Entry { let image: CGImage?; let grayscale: CGImage?; let expires: TimeInterval; var used: TimeInterval }
     nonisolated private let entries = OSAllocatedUnfairLock(initialState: [Key: Entry]())
