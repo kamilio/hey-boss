@@ -354,6 +354,7 @@ final class HistoryTests: XCTestCase {
         try await store.write(["threads": [["id": "child", "projectId": "p", "parentId": "a", "title": "Recovery", "provider": "claude"]]])
         await children.load()
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let revision = children.revision
         let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
         defer { release.signal() }
         XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
@@ -362,8 +363,11 @@ final class HistoryTests: XCTestCase {
         for _ in 0..<100 { if children.loading { break }; await Task.yield() }
         XCTAssertTrue(children.loading); XCTAssertFalse(children.resultsCurrent)
         children.search = "Recovery"
-        let current = Task { await children.load() }
-        release.signal(); await held.value; await old.value; await current.value
+        release.signal(); await held.value; await old.value
+        XCTAssertFalse(children.resultsCurrent)
+        XCTAssertEqual(children.revision, revision)
+        XCTAssertEqual(children.indices, ["child": 0], "An obsolete query must not replace the navigation index")
+        await children.load()
         XCTAssertEqual(children.items.map(\.id), ["child"])
         XCTAssertTrue(children.resultsCurrent); XCTAssertFalse(children.loading); XCTAssertNil(children.error)
     }

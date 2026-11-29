@@ -233,7 +233,11 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     public let store: HistoryStore
     public let parentID: String
     public var search = ""
-    public private(set) var items: [ThreadSummary] = []
+    public private(set) var items: [ThreadSummary] = [] {
+        didSet { indices = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($0.element.id, $0.offset) }); revision += 1 }
+    }
+    @ObservationIgnored private(set) var indices: [String: Int] = [:]
+    private(set) var revision = 0
     public private(set) var hasMore = false
     public private(set) var loading = false
     public private(set) var error: String?
@@ -257,7 +261,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
             guard current == generation, query == search, !Task.isCancelled else { return }
             items = appending ? items + page.items : page.items; hasMore = page.hasMore; loadedQuery = query; error = nil
         } catch is CancellationError {
-        } catch { if current == generation { self.error = error.localizedDescription } }
+        } catch { if current == generation, query == search, !Task.isCancelled { self.error = error.localizedDescription } }
     }
 }
 
