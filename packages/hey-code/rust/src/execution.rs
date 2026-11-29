@@ -338,6 +338,29 @@ impl Store {
         if events.len() > 200 {
             return Err("Apply at most 200 execution events per batch".into());
         }
+        if events.is_empty() && response["has_more"] == false && response["state"].is_object() {
+            // A quiet poll must not compete with writers. Read the returned binding and
+            // its reconciliation inputs from one snapshot; never upgrade this transaction.
+            let tx = self
+                .db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+            if let Some(current) = binding(&tx, id)?
+                && response["cursor"].as_i64().is_some()
+                && ["session", "cursor", "state", "phase", "error"]
+                    .iter()
+                    .all(|key| response[*key] == current[*key])
+                && let (Some(requests), Some(pending)) = (
+                    current["requests"].as_array(),
+                    response["state"]["pending_requests"].as_array(),
+                )
+                && requests
+                    .iter()
+                    .all(|request| pending.contains(&request["id"]))
+            {
+                tx.commit()?;
+                return Ok(json!({"execution":current,"applied":0}));
+            }
+        }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -827,6 +850,96 @@ mod tests {
         assert_eq!(e["requests"][0]["payload"]["command"], "pwd");
         let e=s.call(&json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"owned-chat","events":[],"cursor":1,"state":{"session":reference,"pending_requests":[],"turn":"turn"}}})).unwrap()["execution"].clone();
         assert_eq!(e["requests"], json!([]));
+    }
+    #[test]
+    fn unchanged_empty_poll_reads_while_another_connection_owns_writer_lock() {
+        let mut source = setup();
+        let poll = json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"owned-chat","cursor":0,"events":[],"has_more":false,"state":{"pending_requests":[],"turn":null},"phase":"ready","error":null}});
+        let expected = source.call(&poll).unwrap();
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../.build/execution-tests/quiet-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("index.db");
+        source
+            .db
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let mut reader = Store::open(&path).unwrap();
+        reader.db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let before = reader.db.total_changes();
+        assert_eq!(reader.call(&poll).unwrap(), expected);
+        assert_eq!(reader.db.total_changes(), before);
+        // Changed metadata still needs the normal writer transaction.
+        let mut changed = poll.clone();
+        changed["response"]["phase"] = json!("stopped");
+        changed["response"]["error"] = json!("Disconnected");
+        assert!(reader.call(&changed).is_err());
+        writer.execute_batch("ROLLBACK").unwrap();
+        let applied = reader.call(&changed).unwrap();
+        assert_eq!(applied["execution"]["phase"], "stopped");
+        assert_eq!(applied["execution"]["error"], "Disconnected");
+        reader.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"pending","action":"prompt","payload":{"text":"Next"}})).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let before = reader.db.total_changes();
+        assert_eq!(reader.call(&changed).unwrap()["execution"]["active"], true);
+        assert_eq!(reader.db.total_changes(), before);
+        assert_eq!(
+            reader.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "queued"
+        );
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(reader);
+        drop(writer);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn equal_empty_poll_still_reconciles_requests_and_changed_state() {
+        let mut s = setup();
+        let mut poll = json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"owned-chat","cursor":1,"events":[{"sequence":1,"event":{"Approval":{"id":"done","kind":"command","payload":{"command":"pwd"}}}}],"has_more":true,"state":{"pending_requests":[],"turn":null},"phase":"ready","error":null}});
+        let initial = s.call(&poll).unwrap();
+        assert_eq!(
+            initial["execution"]["requests"].as_array().unwrap().len(),
+            1
+        );
+        poll["response"]["events"] = json!([]);
+        poll["response"]["has_more"] = json!(false);
+        let reconciled = s.call(&poll).unwrap();
+        assert_eq!(reconciled["execution"]["requests"], json!([]));
+        assert_eq!(reconciled["execution"]["active"], false);
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "idle"
+        );
+        let changes = s.db.total_changes();
+        assert_eq!(s.call(&poll).unwrap(), reconciled);
+        assert_eq!(s.db.total_changes(), changes);
+        poll["response"]["state"]["turn"] = json!("new-turn");
+        let running = s.call(&poll).unwrap();
+        assert_eq!(running["execution"]["active"], true);
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "running"
+        );
+        // Stale and invalid responses still take normal validation paths.
+        poll["response"]["cursor"] = json!(0);
+        poll["response"]["state"]["turn"] = Value::Null;
+        assert_eq!(
+            s.call(&poll).unwrap()["execution"]["state"]["turn"],
+            "new-turn"
+        );
+        poll["response"]["session"] = json!("wrong-session");
+        assert!(s.call(&poll).is_err());
+        poll["response"]["session"] = json!("owned-chat");
+        poll["response"]["events"] = Value::Null;
+        assert!(s.call(&poll).is_err());
     }
     #[test]
     fn codex_launch_preserves_selected_effort_and_claude_rejects_unsupported_effort() {
