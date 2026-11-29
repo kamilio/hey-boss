@@ -87,11 +87,7 @@ fn handle(mut req: Request, host: &str, key: &str, socket: &Path) -> io::Result<
             .map(|h| h.value.as_str())
             .unwrap_or("")
     };
-    let local = req.remote_addr().is_some_and(|addr| match addr.ip() {
-        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
-        std::net::IpAddr::V6(_) => false,
-    });
-    if !local || !field("Host").eq_ignore_ascii_case(host) {
+    if !field("Host").eq_ignore_ascii_case(host) {
         return reply(req, 403, "text/plain", vec![], None);
     }
     if req.method() == &Method::Get {
@@ -215,12 +211,17 @@ pub(super) fn run(install: bool, pairing_code: bool, copy_link: bool) -> io::Res
         println!("Sign-in link copied. Paste it into Safari on your iPhone.");
         return Ok(());
     }
-    let server = Server::https(
-        ("0.0.0.0", 4785),
-        SslConfig {
+    let listener = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
+    listener.set_only_v6(false)?;
+    listener.set_reuse_address(true)?;
+    listener.bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 4785)).into())?;
+    listener.listen(128)?;
+    let server = Server::from_listener(
+        std::net::TcpListener::from(listener),
+        Some(SslConfig {
             certificate: fs::read(web.join("server.pem"))?,
             private_key: fs::read(web.join("server.key"))?,
-        },
+        }),
     )
     .map_err(io::Error::other)?;
     let socket = state.join("daemon.sock");
@@ -236,4 +237,65 @@ pub(super) fn run(install: bool, pairing_code: bool, copy_link: bool) -> io::Res
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authentication_is_required_regardless_of_peer_network() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let socket = directory.path().join("absent.sock");
+        for peer in [
+            "192.168.1.20:1234",
+            "203.0.113.20:1234",
+            "[2001:db8::1]:1234",
+        ] {
+            for (host, origin, cookie, authorized) in [
+                (
+                    "mac.local:4785",
+                    "https://mac.local:4785",
+                    "__Host-conversations=secret",
+                    true,
+                ),
+                ("mac.local:4785", "https://mac.local:4785", "", false),
+                (
+                    "mac.local:4785",
+                    "https://mac.local:4785",
+                    "__Host-conversations=wrong",
+                    false,
+                ),
+                (
+                    "mac.local:4785",
+                    "https://other.example",
+                    "__Host-conversations=secret",
+                    false,
+                ),
+                (
+                    "other.example",
+                    "https://mac.local:4785",
+                    "__Host-conversations=secret",
+                    false,
+                ),
+            ] {
+                let request = tiny_http::TestRequest::new()
+                    .with_https()
+                    .with_remote_addr(peer.parse().unwrap())
+                    .with_method(Method::Post)
+                    .with_path("/api")
+                    .with_header(header("Host", host))
+                    .with_header(header("Origin", origin))
+                    .with_header(header("Cookie", cookie))
+                    .with_body(r#"{"action":"state"}"#);
+                let result = handle(request.into(), "mac.local:4785", "secret", &socket);
+                if authorized {
+                    // Only an authenticated request may attempt to reach the daemon.
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+                } else {
+                    assert!(result.is_ok(), "Unauthorized request reached the daemon");
+                }
+            }
+        }
+    }
 }
