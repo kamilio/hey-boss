@@ -102,6 +102,15 @@ impl Exec {
 
 #[derive(Subcommand)]
 pub enum Chats {
+    /// List every live session, including background chats that block an upgrade.
+    Sessions {
+        #[arg(long)]
+        json: bool,
+    },
+    /// End this session without deleting its saved conversation.
+    Stop {
+        id: String,
+    },
     /// Serve Conversations over paired HTTPS on this Mac.
     Web {
         /// Set up Wi-Fi HTTPS and start the service at login.
@@ -147,6 +156,8 @@ pub enum Chats {
 impl Chats {
     pub fn run(&self) -> io::Result<()> {
         let body = match self {
+            Self::Sessions { .. } => json!({"command":"chat_sessions"}),
+            Self::Stop { id } => json!({"command":"chat_stop","chat_id":id}),
             Self::Web {
                 install,
                 pairing_code,
@@ -176,7 +187,27 @@ impl Chats {
                     .to_owned(),
             ));
         }
-        if let Self::Read { .. } = self {
+        if let Self::Sessions { json } = self {
+            if *json {
+                println!("{result}");
+            } else {
+                let sessions = result["sessions"]
+                    .as_array()
+                    .ok_or_else(|| io::Error::other("Missing sessions"))?;
+                if sessions.is_empty() {
+                    println!("No active conversation sessions.");
+                }
+                for session in sessions {
+                    println!(
+                        "{}  {}  {}  {}",
+                        session["id"].as_str().unwrap_or(""),
+                        session["source"].as_str().unwrap_or(""),
+                        session["message"].as_str().unwrap_or(""),
+                        session["title"].as_str().unwrap_or("")
+                    );
+                }
+            }
+        } else if let Self::Read { .. } = self {
             println!(
                 "{}",
                 result["transcript"]

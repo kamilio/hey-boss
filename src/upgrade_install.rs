@@ -2,6 +2,64 @@
 use super::*;
 use std::os::unix::fs::DirBuilderExt;
 
+fn conversation_lock(folder: &Path, binary: &Path) -> io::Result<InstallLock> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(folder.join("upgrade.lock"))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(InstallLock(file));
+    }
+    let blocked = io::Error::last_os_error();
+    if blocked.kind() != io::ErrorKind::WouldBlock {
+        return Err(blocked);
+    }
+    // Read the daemon directly: invoking the CLI here would re-enter installation setup.
+    let sessions = (|| -> io::Result<serde_json::Value> {
+        use std::{net::Shutdown, os::unix::net::UnixStream, time::Duration};
+        let state = fs::read_to_string(binary.with_file_name("hey-boss.state"))?;
+        let mut socket = UnixStream::connect(Path::new(state.trim_end()).join("daemon.sock"))?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+        serde_json::to_writer(
+            &mut socket,
+            &serde_json::json!({"command":"chat_sessions","sync":false}),
+        )?;
+        socket.shutdown(Shutdown::Write)?;
+        Ok(serde_json::from_reader(socket)?)
+    })();
+    if let Some(sessions) = sessions
+        .as_ref()
+        .ok()
+        .and_then(|s| s["sessions"].as_array())
+        .filter(|s| !s.is_empty())
+    {
+        eprintln!(
+            "Waiting for {} active conversation session(s):",
+            sessions.len()
+        );
+        for session in sessions {
+            eprintln!(
+                "  {} · {} · {}",
+                session["id"].as_str().unwrap_or(""),
+                session["source"].as_str().unwrap_or(""),
+                session["message"].as_str().unwrap_or("")
+            );
+        }
+        eprintln!(
+            "Inspect with `hey-boss agent chats sessions`; end only the intended session with `hey-boss agent chats stop ID`."
+        );
+    } else {
+        eprintln!(
+            "Waiting for a process to release the conversation storage lock; no active sessions could be confirmed."
+        );
+    }
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(InstallLock(file))
+}
+
 fn desktop_app() -> io::Result<Option<PathBuf>> {
     hey_boss::desktop_identity::desktop_app(&home()?)
 }
@@ -356,7 +414,7 @@ fn publish_to(
             .recursive(true)
             .mode(0o700)
             .create(&folder)?;
-        Some(InstallLock::acquire(&folder)?)
+        Some(conversation_lock(&folder, binary)?)
     } else {
         None
     };
@@ -547,6 +605,55 @@ fn publish_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conversation_upgrade_waits_for_every_session() {
+        use std::{os::unix::net::UnixListener, sync::mpsc, thread, time::Duration};
+        let temp = Temp::new().unwrap();
+        let binary = temp.0.join("hey-boss");
+        fs::write(
+            binary.with_file_name("hey-boss.state"),
+            temp.0.to_str().unwrap(),
+        )
+        .unwrap();
+        let listener = UnixListener::bind(temp.0.join("daemon.sock")).unwrap();
+        let shared = || {
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(temp.0.join("upgrade.lock"))
+                .unwrap();
+            assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) }, 0);
+            file
+        };
+        let first = shared();
+        let second = shared();
+        let (done, completed) = mpsc::channel();
+        let folder = temp.0.clone();
+        let waiting = thread::spawn(move || {
+            let _lock = conversation_lock(&folder, &binary).unwrap();
+            done.send(()).unwrap();
+        });
+        let (mut socket, _) = listener.accept().unwrap();
+        let request: serde_json::Value = serde_json::from_reader(&socket).unwrap();
+        assert_eq!(request["command"], "chat_sessions");
+        serde_json::to_writer(
+            &mut socket,
+            &serde_json::json!({"status":"ok", "sessions":[
+                {"id":"first", "source":"phone", "message":"Listening paused"},
+                {"id":"second", "source":"desktop", "message":"Thinking…"}
+            ]}),
+        )
+        .unwrap();
+        drop(socket);
+        assert!(completed.recv_timeout(Duration::from_millis(30)).is_err());
+        drop(first);
+        assert!(completed.recv_timeout(Duration::from_millis(30)).is_err());
+        drop(second);
+        completed.recv_timeout(Duration::from_secs(2)).unwrap();
+        waiting.join().unwrap();
+        // An old lock file with no holders must never be mistaken for a session.
+        drop(conversation_lock(&temp.0, &temp.0.join("missing-cli")).unwrap());
+    }
     #[cfg(target_os = "macos")]
     #[test]
     fn desktop_compiler_cache_tracks_sources_and_recovers_after_failure() {

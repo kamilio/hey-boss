@@ -132,6 +132,9 @@ func audit() {
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE"] {
         app.finishLaunching(); try! auditPhone(root); return
     }
+    if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SESSIONS"] {
+        app.finishLaunching(); try! auditConversationSessions(root); return
+    }
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_CHAT_MANAGEMENT"] {
         app.finishLaunching(); auditChatManagement(root); return
     }
@@ -5099,6 +5102,58 @@ func auditDictationHandoff(_ root: String) {
     precondition(chat.rows.map(\.stringValue) == history && !chat.resumeSession(speech))
     chat.stop("Done")
     print("PASS: same chat resumed listening and mid-passage playback at frame \(before); stale resumes and paused input ignored")
+}
+
+@available(macOS 26, *)
+func auditConversationSessions(_ path: String) throws {
+    let root = URL(fileURLWithPath: path)
+    let first = VoiceConversation(cli: root.appendingPathComponent("missing-cli").path, saveURL: root.appendingPathComponent("current.json"))
+    let sessions = VoiceConversation.Sessions(first)
+    defer { for chat in sessions.active { chat.stop("Audit finished") } }
+    func id(_ chat: VoiceConversation) throws -> UUID {
+        let request = try JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"state"}"#.utf8))
+        return UUID(uuidString: try chat.phone(request)["chat"] as! String)!
+    }
+    func call(_ command: String, _ id: UUID? = nil) throws -> [String: Any] {
+        var body: [String: Any] = ["command":command, "sync":false]
+        body["chat_id"] = id?.uuidString
+        let request = try JSONDecoder().decode(Request.self, from: JSONSerialization.data(withJSONObject: body))
+        var pair = [Int32](repeating: 0, count: 2)
+        precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        let client = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
+        sessions.current.handleChat(request, Reply(pair[1]))
+        return try JSONSerialization.jsonObject(with: client.readToEnd()!) as! [String: Any]
+    }
+    func listed() throws -> Set<String> {
+        Set((try call("chat_sessions")["sessions"] as! [[String: Any]]).map { $0["id"] as! String })
+    }
+    let firstID = try id(first)
+    first.input.stringValue = "Keep this draft"
+    precondition(first.beginSession()); first.state(.thinking, "Thinking…")
+    let second = try sessions.select(nil), secondID = try id(second)
+    precondition(second.beginSession()); second.state(.thinking, "Thinking…")
+    let idle = try sessions.select(nil)
+    precondition(idle.phase == .idle && sessions.active.count == 2)
+    precondition(try! listed() == Set([firstID.uuidString, secondID.uuidString]), "Inspect all sessions even when the selected chat is idle")
+    let upgrade = try FileHandle(forUpdating: root.appendingPathComponent("upgrade.lock"))
+    defer { try? upgrade.close() }
+    precondition(flock(upgrade.fileDescriptor, LOCK_EX | LOCK_NB) == -1)
+    precondition(try! call("chat_stop", firstID)["status"] as? String == "ok")
+    precondition(first.phase == .idle && second.phase == .thinking && first.input.stringValue == "Keep this draft")
+    precondition(try! listed() == Set([secondID.uuidString]))
+    precondition(flock(upgrade.fileDescriptor, LOCK_EX | LOCK_NB) == -1, "A different live session still protects its work")
+    precondition(try! call("chat_stop", UUID())["status"] as? String == "error")
+    precondition(try! call("chat_stop", secondID)["status"] as? String == "ok")
+    precondition(try! listed().isEmpty)
+    precondition(flock(upgrade.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+    flock(upgrade.fileDescriptor, LOCK_UN)
+    let source = try sessions.select(nil)
+    precondition(source.beginSession()); source.connect(ReviewAudio())
+    do { try sessions.select(firstID); preconditionFailure("Missing detector must reject the handoff") }
+    catch { precondition(sessions.current === source) }
+    precondition(try! listed().isEmpty, "Failed handoff must release both the ended session and the idle target's lock")
+    precondition(flock(upgrade.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
+    print("PASS all-session inspection, targeted cleanup, draft preservation, independent upgrade locks and failed handoff cleanup")
 }
 
 @available(macOS 26, *)

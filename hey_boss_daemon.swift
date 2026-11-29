@@ -8286,6 +8286,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             super.init()
             chat.chatID = chat.selected; chat.sessions = self; chats[chat.selected] = chat
         }
+        var active: [VoiceConversation] { chats.values.filter { $0.sessionLock != nil }.sorted { $0.selected.uuidString < $1.selected.uuidString } }
         @discardableResult func select(_ id: UUID?, folder: URL? = nil, capture: Capture? = nil) throws -> VoiceConversation {
             let old = current, targetID = id ?? UUID()
             if targetID == old.selected { return old }
@@ -8300,6 +8301,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 target.selections = []; target.pendingCapture = capture; target.refreshScope()
             }
             if old.audio != nil, !target.beginSession() { throw StorageError(description: target.status.stringValue) }
+            // A failed handoff must not leave an idle, retained chat blocking upgrades.
+            defer { if current !== target && target.phase == .idle { target.sessionLock = nil } }
             let visible = old.window.isVisible, key = old.window.isKeyWindow, frame = old.window.frame
             if let audio = old.audio {
                 do { try audio.resetInput(cli: old.cli) }
@@ -9186,6 +9189,20 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     func handleChat(_ request: Request, _ reply: Reply) {
         do {
+            if request.command == "chat_sessions" {
+                let active = sessions?.active ?? (sessionLock == nil ? [] : [self])
+                reply.send(["status":"ok", "sessions":active.map { chat -> [String: Any] in
+                    ["id":chat.selected.uuidString, "title":chat.window.title, "phase":chat.phase.rawValue,
+                     "message":chat.voiceStatus["message"] ?? "", "source":chat.audio?.phoneSession != nil ? "phone" : chat.terminal != nil ? "cli" : "desktop",
+                     "selected":chat.foreground]
+                }]); return
+            }
+            if request.command == "chat_stop" {
+                guard let id = request.chat_id,
+                      let target = sessions?.chats[id] ?? (id == selected ? self : nil) else { throw StorageError(description: "Session not found.") }
+                target.stop("Voice off")
+                reply.send(["status":"ok", "chat":id.uuidString]); return
+            }
             if let restoreError { throw StorageError(description: restoreError) }
             if request.command == "chat_phone", let p = request.phone {
                 reply.send(try phone(p).merging(["status":"ok"]) { _, new in new }); return
@@ -12346,7 +12363,7 @@ struct Daemon {
                     } catch { reply.send(["status": "error", "error": "Invalid request"]); return }
                     if request.command == "protocol" {
                         reply.send(["task_id": "protocol", "status": "ok", "result": "1"])
-                    } else if ["chat_phone", "chat_exec", "chat_list", "chat_read", "chat_rename", "chat_delete", "chat_archive", "chat_restore", "conversation_start", "conversation_context", "conversation_status", "conversation_control", "conversation_pause", "conversation_resume"].contains(request.command) {
+                    } else if ["chat_phone", "chat_exec", "chat_list", "chat_sessions", "chat_stop", "chat_read", "chat_rename", "chat_delete", "chat_archive", "chat_restore", "conversation_start", "conversation_context", "conversation_status", "conversation_control", "conversation_pause", "conversation_resume"].contains(request.command) {
                         #if canImport(FoundationModels)
                         if #available(macOS 26, *) {
                             onMain {
