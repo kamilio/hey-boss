@@ -135,6 +135,9 @@ func audit() {
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SESSIONS"] {
         app.finishLaunching(); try! auditConversationSessions(root); return
     }
+    if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_PRESENTATION"] {
+        app.finishLaunching(); try! auditPhonePresentation(root); return
+    }
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_CHAT_MANAGEMENT"] {
         app.finishLaunching(); auditChatManagement(root); return
     }
@@ -5154,6 +5157,83 @@ func auditConversationSessions(_ path: String) throws {
     precondition(try! listed().isEmpty, "Failed handoff must release both the ended session and the idle target's lock")
     precondition(flock(upgrade.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
     print("PASS all-session inspection, targeted cleanup, draft preservation, independent upgrade locks and failed handoff cleanup")
+}
+
+@available(macOS 26, *)
+func auditPhonePresentation(_ path: String) throws {
+    let root = URL(fileURLWithPath: path)
+    let desktop = VoiceConversation(cli: "/usr/bin/false", saveURL: root.appendingPathComponent("desktop/current.json"))
+    let phoneURL = root.appendingPathComponent("phone/current.json")
+    let phone = VoiceConversation(cli: "/usr/bin/false", saveURL: phoneURL)
+    var chats = [desktop, phone]
+    defer { for chat in chats { chat.stop("Audit finished"); chat.window.orderOut(nil) } }
+    let svg = Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="500"><rect width="1200" height="500" fill="teal"/></svg>"#.utf8).base64EncodedString()
+    let visual = ["data":svg, "kind":"Mermaid", "title":"Separate presentation"]
+    func call(_ chat: VoiceConversation, _ action: String, _ fields: [String:Any] = [:]) throws -> [String:Any] {
+        let data = try JSONSerialization.data(withJSONObject: fields.merging(["action":action]) { _,new in new })
+        return try chat.phone(JSONDecoder().decode(PhoneRequest.self, from: data))
+    }
+    func phoneChart(_ chat: VoiceConversation) throws {
+        let frame = chat.window.frame
+        chat.event(["ConversationMedia":visual])
+        precondition(chat.window.frame == frame && !chat.window.isVisible && !chat.caption.imagePanel.isVisible && !chat.caption.isVisible,
+                     "Phone charts must not open or resize Mac windows")
+        let state = try call(chat, "state"), images = state["visuals"] as! [[String:Any]]
+        let image = try call(chat, "image", ["chat":state["chat"]!, "media":images.last!["id"]!])
+        precondition(image["svg"] as? String == svg && !(image["png"] as! String).isEmpty,
+                     "Keep the full chart available to the phone")
+        precondition(desktop.caption.imagePanel.isVisible && desktop.caption.isVisible,
+                     "Phone activity must not dismiss another desktop conversation's panels")
+    }
+    desktop.event(["ConversationMedia":visual])
+    desktop.caption.display("Desktop conversation", word: NSRange(location:0, length:7))
+    let desktopFrame = desktop.window.frame
+    phone.event(["ConversationMedia":visual])
+    precondition(phone.caption.imagePanel.isVisible)
+    let remote = ReviewAudio(); remote.phoneSession = UUID()
+    phone.connect(remote)
+    precondition(!phone.caption.imagePanel.isVisible, "Moving this conversation to the phone dismisses its old Mac panel")
+    try phoneChart(phone)
+    phone.event(["TextDelta":["text":"This spoken reply stays on the phone.\n\n"]])
+    var generation = -1, received = 0, heard = false
+    let deadline = Date().addingTimeInterval(30)
+    while !heard && Date() < deadline {
+        let packet = try call(phone, "exchange", ["session":remote.phoneSession!.uuidString,
+            "generation":generation,"received":received,"played":received])
+        generation = packet["generation"] as! Int
+        if let pcm = packet["pcm"] as? String { received = (packet["offset"] as! Int) + Data(base64Encoded:pcm)!.count / 2 }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+        precondition(!phone.caption.isVisible, "Phone word timings must not show captions on the Mac")
+        heard = (try call(phone, "state")["spoken"] as? Int ?? 0) > 0
+    }
+    precondition(heard, "Exercise phone playback and its word highlight callback")
+    phone.stop("Done")
+    try phoneChart(phone) // A delayed result keeps its destination after the microphone detaches.
+    let target = try call(phone, "state")["chat"] as! String
+    let wire = Pipe(); phone.process = Process(); phone.writer = wire.fileHandleForWriting
+    let first = UUID().uuidString
+    _ = try call(phone, "send", ["chat":target,"message":first,"text":"Phone text"])
+    try phoneChart(phone)
+    _ = try call(phone, "send", ["chat":target,"message":UUID().uuidString,"text":"Queued phone text"])
+    _ = try call(phone, "cancel", ["chat":target,"message":first])
+    phone.stop("Done")
+    let restored = VoiceConversation(cli: "/usr/bin/false", saveURL: phoneURL)
+    chats.append(restored)
+    let restoredWire = Pipe(); restored.process = Process(); restored.writer = restoredWire.fileHandleForWriting
+    _ = try call(restored, "resume_queue", ["chat":target])
+    precondition(restored.conversationHistory.last?["content"] == "Queued phone text")
+    try phoneChart(restored)
+    restored.stop("Done")
+    restored.input.stringValue = "Desktop text"; restored.sendTyped()
+    restored.input.stringValue = "Queued desktop text"; restored.sendTyped()
+    let active = try call(restored, "state")["turn"]!
+    _ = try call(restored, "cancel", ["chat":target,"message":active])
+    _ = try call(restored, "resume_queue", ["chat":target])
+    precondition(restored.conversationHistory.last?["content"] == "Queued desktop text")
+    restored.event(["ConversationMedia":visual])
+    precondition(restored.caption.imagePanel.isVisible, "Desktop messages keep native chart presentation")
+    precondition(desktop.window.frame == desktopFrame)
+    print("PASS separate phone and desktop charts, delayed media, typed replies and restored queues")
 }
 
 @available(macOS 26, *)

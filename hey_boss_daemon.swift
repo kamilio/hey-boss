@@ -8360,6 +8360,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var playbackPaused = false
     private var micMuted: Bool { audio?.inputMuted == true }
     private var sessionLock: FileHandle?
+    private var phonePresentation = false
     let welcome = NSStackView()
     let headline = NSTextField(labelWithString: "")
     let hint = NSTextField(wrappingLabelWithString: "")
@@ -8487,6 +8488,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let id: UUID
         let text: String
         let capture: Capture?
+        var phone: Bool?
     }
     private var queuedMessages: [QueuedMessage] = [] { didSet { phoneRevision += 1 } }
     private var cancelledMessages: [QueuedMessage] = []
@@ -9132,7 +9134,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                       let id = p.message, let text = p.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw StorageError(description: "Finish the desktop draft first.")
                 }
-                queuedMessages.append(QueuedMessage(id: id, text: text, capture: nil))
+                queuedMessages.append(QueuedMessage(id: id, text: text, capture: nil, phone: true))
                 guard save() else { queuedMessages.removeLast(); throw StorageError(description: status.stringValue) }
                 updateComposerActions()
                 if !answering || turnDone { resumeQueued() }
@@ -9164,6 +9166,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     throw StorageError(description: "Wait for the current turn to finish.")
                 }
                 interruptPlayback()
+                phonePresentation = true
                 guard respond(text, phoneID: p.message) else { throw StorageError(description: status.stringValue) }
                 if let id = p.message { return ["accepted":id.uuidString] }
             } else if p.action == "new" {
@@ -9243,6 +9246,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 guard target.phase == .idle, target.beginSession() else { throw StorageError(description: "A conversation is in progress.") }
                 target.historyScope.selectItem(at: 0); target.pageStart = 0
                 target.terminal = reply
+                target.phonePresentation = false
                 reply.event(["type":"thread.started","thread_id":target.selected.uuidString])
                 reply.event(["type":"turn.started"])
                 target.respond(question)
@@ -9494,6 +9498,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         if phase == .recording { recording = nil }
         interruptPlayback()
+        phonePresentation = false
         input.stringValue = ""; respond(text)
     }
     @objc func stopCurrentReply() {
@@ -9525,6 +9530,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
               let next = queuedMessages.first, beginSession() else { return }
         interruptPlayback()
         queuedMessages.removeFirst(); pendingCapture = next.capture
+        phonePresentation = next.phone == true
         // respond saves the receipt and removal in the same chat checkpoint.
         if !respond(next.text, phoneID: next.id) {
             if !messages.contains(where: { $0.phoneID == next.id }) { queuedMessages.insert(next, at: 0) }
@@ -9597,6 +9603,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     func connect(_ audio: ReviewAudio) {
         releaseStandby()
         self.audio = audio
+        phonePresentation = audio.phoneSession != nil
+        if phonePresentation { hideMedia(); caption.orderOut(nil) }
         audio.failed = { [weak self] message in self?.voiceFailed(message) }
         ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): active microphone; headphones=\(audio.headphoneOutput)")
         audio.recordConversation(ConversationRecording(root: recordingsURL, chat: selected))
@@ -10071,7 +10079,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             let speaksCount = part.text.utf16.count != part.span.length
             audio.speak(part.text, following: speech.prefix(3).map(\.text), highlight: { [weak self] word in
                 guard let self, NSMaxRange(word) <= part.text.utf16.count else { return }
-                if self.phase == .speaking, !self.playbackPaused { self.caption.display(part.text, word: word) }
+                if self.foreground, !self.phonePresentation, self.audio?.phoneSession == nil,
+                   self.phase == .speaking, !self.playbackPaused { self.caption.display(part.text, word: word) }
                 self.playingThrough = NSMaxRange(word)
                 let span = speaksCount ? part.span : NSRange(location: part.span.location + word.location, length: word.length)
                 if self.lit?.0 !== part.label || self.lit?.1 != span { self.highlight(part.label, span) }
@@ -10236,7 +10245,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             visuals.removeLast(); try? FileManager.default.removeItem(at: url)
             throw StorageError(description: "Couldn’t save this image in the chat.")
         }
-        if !foreground { appendVisual(visual); return }
+        if !foreground || phonePresentation || audio?.phoneSession != nil { appendVisual(visual); return }
         appendVisual(visual, image: image, bytes: bytes)
         let original = compactFrame ?? window.frame; compactFrame = original
         let screen = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
