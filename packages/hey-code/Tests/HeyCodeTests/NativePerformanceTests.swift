@@ -341,6 +341,33 @@ final class NativePerformanceTests: XCTestCase {
         XCTAssertLessThan(liveRows, 35)
         XCTAssertLessThanOrEqual(conversation.items.count, 160)
         func p95(_ values: [Double]) -> Double { values.sorted()[values.count * 95 / 100] }
+        conversation.draft = "Existing draft "
+        try await Task.sleep(for: .milliseconds(80))
+        let content = try XCTUnwrap(window.contentView)
+        let reply = try XCTUnwrap(descendants(table).compactMap { $0 as? NSTextView }.first { !$0.isEditable })
+        let typingRevision = conversation.revision
+        var handoff: [Double] = [], handoffLayout: [Double] = []
+        for sample in 0..<60 {
+            composer.setSelectedRange(NSRange(location: 0, length: 3))
+            XCTAssertTrue(window.makeFirstResponder(sample % 2 == 0 ? reply : table))
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: "x", charactersIgnoringModifiers: "x", isARepeat: false, keyCode: 7))
+            let start = ContinuousClock.now
+            window.sendEvent(event)
+            let handled = ContinuousClock.now
+            try await Task.sleep(for: .milliseconds(1))
+            content.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            if sample >= 10 {
+                handoff.append(milliseconds(start.duration(to: handled)))
+                handoffLayout.append(milliseconds(start.duration(to: .now)))
+            }
+            XCTAssertTrue(window.firstResponder === composer)
+            XCTAssertEqual(conversation.draft, "Existing draft " + String(repeating: "x", count: sample + 1))
+        }
+        XCTAssertEqual(conversation.revision, typingRevision, "Typing handoff must not refresh the transcript")
+        XCTAssertEqual(conversation.items.count, 80)
+        XCTAssertLessThan(descendants(table).filter { $0 is NSTableRowView }.count, 35)
+        print("NATIVE_COMPOSER_HANDOFF_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: ["samples": 50, "storedMessages": 2080, "retainedMessages": 80, "dispatchP95Ms": p95(handoff), "keyToLayoutP95Ms": p95(handoffLayout), "measurement": "Native key from alternating selected transcript text and table focus through composer insertion/layout/display; includes 1 ms render yield; excludes GPU presentation"], options: [.sortedKeys]), as: UTF8.self))
         #if DEBUG
         let configuration = "debug"
         #else

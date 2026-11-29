@@ -230,6 +230,7 @@ private struct ComposerField: NSViewRepresentable {
         editor.layoutManager?.allowsNonContiguousLayout = true
         editor.textContainer?.widthTracksTextView = true; editor.delegate = context.coordinator; editor.send = send; editor.transcriptScroll = transcriptScroll
         editor.setAccessibilityLabel("Message"); editor.setAccessibilityIdentifier("message-composer")
+        transcriptScroll.composer = editor
         scroll.documentView = editor
         // NSTextView can move its origin while configuring itself before attachment.
         editor.setFrameOrigin(.zero); return scroll
@@ -452,7 +453,33 @@ private struct ComposerField: NSViewRepresentable {
 private struct TranscriptTable: NSViewRepresentable {
     let model: ConversationModel
     let scrollTarget: ScrollTarget
-    @MainActor final class ScrollTarget { weak var coordinator: Coordinator? }
+    @MainActor final class ScrollTarget {
+        weak var coordinator: Coordinator?
+        weak var composer: ComposerField.Editor?
+    }
+    final class Table: NSTableView {
+        override func keyDown(with event: NSEvent) {
+            if !typeInComposer(event, from: self) { super.keyDown(with: event) }
+        }
+        func typeInComposer(_ event: NSEvent, from source: NSView) -> Bool {
+            guard let coordinator = delegate as? Coordinator, !coordinator.owner.model.loading,
+                  coordinator.owner.model.actions.send != nil,
+                  let editor = coordinator.owner.scrollTarget.composer, editor.isEditable,
+                  let threadID = editor.threadID, threadID == coordinator.threadID, threadID == coordinator.owner.model.thread?.id,
+                  let window, editor.window === window, source.window === window, event.window === window,
+                  window.firstResponder === source, window.attachedSheet == nil,
+                  window.childWindows?.contains(where: { $0.isVisible }) != true,
+                  !editor.hasMarkedText(), (source as? NSTextView)?.hasMarkedText() != true,
+                  event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+                  let text = event.characters, text.utf16.count == 1, let scalar = text.unicodeScalars.first,
+                  !CharacterSet.controlCharacters.contains(scalar), !(0xF700...0xF8FF).contains(scalar.value),
+                  let storage = editor.textStorage, window.makeFirstResponder(editor) else { return false }
+            editor.breakUndoCoalescing()
+            editor.setSelectedRange(NSRange(location: storage.length, length: 0))
+            editor.keyDown(with: event)
+            return true
+        }
+    }
     @MainActor final class ScrollView: NSScrollView {
         weak var coordinator: Coordinator?
         override func scrollWheel(with event: NSEvent) {
@@ -467,7 +494,7 @@ private struct TranscriptTable: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = ScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
-        let table = NSTableView(); table.headerView = nil; table.backgroundColor = .clear; table.selectionHighlightStyle = .none
+        let table = Table(); table.headerView = nil; table.backgroundColor = .clear; table.selectionHighlightStyle = .none
         table.intercellSpacing = NSSize(width: 0, height: 8); table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         let column = NSTableColumn(identifier: .init("transcript")); column.resizingMask = .autoresizingMask; table.addTableColumn(column)
         table.delegate = context.coordinator; table.dataSource = context.coordinator
@@ -797,6 +824,11 @@ private struct TranscriptTable: NSViewRepresentable {
 }
 
 private final class TranscriptTextView: NSTextView {
+    override func keyDown(with event: NSEvent) {
+        if !isEditable, let table = enclosingScrollView?.documentView as? TranscriptTable.Table,
+           table.typeInComposer(event, from: self) { return }
+        super.keyDown(with: event)
+    }
     override func draw(_ dirtyRect: NSRect) {
         let context = NSGraphicsContext.current?.cgContext
         context?.saveGState(); context?.setShouldSmoothFonts(false)

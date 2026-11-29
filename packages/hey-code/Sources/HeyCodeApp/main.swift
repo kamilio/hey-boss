@@ -719,6 +719,28 @@ import HeyCode
                 try await Task.sleep(for: .milliseconds(200))
                 try await capture(window, path: directory + "/native-sidebar-search-opened-\(theme).png")
             }
+            conversation.draft = "Keep this draft"
+            try await Task.sleep(for: .milliseconds(150))
+            guard let typingComposer = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }),
+                  let typingReply = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { !$0.isEditable && $0.string.hasPrefix("Keep long conversations comfortable") }) else { throw CodeError(message: "Typing handoff fixture is unavailable") }
+            typingComposer.setSelectedRange(NSRange(location: 0, length: 4))
+            guard window.makeFirstResponder(typingReply) else { throw CodeError(message: "Could not focus the reply") }
+            typingReply.setSelectedRange(NSRange(location: 0, length: 44))
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(150))
+                try await capture(window, path: directory + "/native-composer-typing-before-\(theme).png")
+            }
+            guard let typeReply = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "!", charactersIgnoringModifiers: "1", isARepeat: false, keyCode: 18) else { throw CodeError(message: "Could not type from the reply") }
+            window.sendEvent(typeReply)
+            try await Task.sleep(for: .milliseconds(150))
+            guard window.firstResponder === typingComposer, conversation.draft == "Keep this draft!",
+                  typingComposer.selectedRange() == NSRange(location: 16, length: 0) else { throw CodeError(message: "Typing from a reply did not append to the draft") }
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(150))
+                try await capture(window, path: directory + "/native-composer-typing-after-\(theme).png")
+            }
         }
     }
     func preparePreviewWindow(_ window: NSWindow) {
