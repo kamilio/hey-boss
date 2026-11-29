@@ -194,7 +194,7 @@ public struct CommandPalette: View {
                 guard model.resultsCurrent, keyboardPointerPosition == nil || keyboardPointerPosition != NSEvent.mouseLocation else { return }
                 keyboardPointerPosition = nil
                 if selection != value { selection = value }
-            }.padding(.vertical, 8)
+            }
                 .overlay(alignment: .top) {
                     if model.resultsCurrent && choiceCount == 0 { Text("No results found").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(.horizontal, 16).padding(.top, model.projectsOnly ? 44 : 16) }
                 }

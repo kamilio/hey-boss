@@ -101,6 +101,56 @@ import HeyCode
     func screenshots(_ directory: String, store: HistoryStore) async throws {
         guard let window else { return }
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func verifyScrollerPointer(_ target: NSWindow, rows: NSTableView) async throws {
+            guard let content = target.contentView, let scroll = rows.enclosingScrollView,
+                  let bar = scroll.verticalScroller, let search = target.firstResponder as? NSTextView,
+                  let screen = NSScreen.screens.first else { throw CodeError(message: "Native scrollbar pointer fixture is unavailable") }
+            let origin = scroll.contentView.bounds.origin, selection = rows.selectedRowIndexes
+            let pointer = NSEvent.mouseLocation, acceptsMovement = target.acceptsMouseMovedEvents
+            func warp(_ point: NSPoint) {
+                CGWarpMouseCursorPosition(CGPoint(x: point.x, y: screen.frame.maxY - point.y))
+            }
+            func event(_ type: NSEvent.EventType, _ point: NSPoint) throws -> NSEvent {
+                guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: target.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { throw CodeError(message: "Could not create native scrollbar pointer event") }
+                return event
+            }
+            defer {
+                warp(pointer)
+                target.acceptsMouseMovedEvents = acceptsMovement
+                rows.selectRowIndexes(selection, byExtendingSelection: false)
+                scroll.contentView.scroll(to: origin); scroll.reflectScrolledClipView(scroll.contentView)
+            }
+            NSApp.activate(ignoringOtherApps: true); target.makeKeyAndOrderFront(nil)
+            for _ in 0..<40 {
+                if NSApp.isActive && target.isKeyWindow { break }
+                try await Task.sleep(for: .milliseconds(25))
+                NSApp.activate(ignoringOtherApps: true); target.makeKeyAndOrderFront(nil)
+            }
+            guard NSApp.isActive, target.isKeyWindow else { throw CodeError(message: "Native scrollbar pointer fixture could not activate its popup") }
+            target.acceptsMouseMovedEvents = true
+            scroll.flashScrollers(); content.layoutSubtreeIfNeeded(); target.displayIfNeeded()
+            let viewport = scroll.convert(NSPoint(x: 1, y: 1), to: nil)
+            warp(target.convertPoint(toScreen: viewport)); NSApp.sendEvent(try event(.mouseMoved, viewport))
+            try await Task.sleep(for: .milliseconds(100))
+            let knob = bar.rect(for: .knob)
+            let start = bar.convert(NSPoint(x: knob.midX, y: knob.midY), to: nil)
+            warp(target.convertPoint(toScreen: start)); NSApp.sendEvent(try event(.mouseMoved, start))
+            try await Task.sleep(for: .milliseconds(100))
+            guard bar.testPart(start) == .knob,
+                  content.hitTest(content.superview?.convert(start, from: nil) ?? start) === bar else { throw CodeError(message: "Native pointer hover did not expose the scrollbar thumb to hit testing") }
+            let dragSelection = rows.selectedRowIndexes, dragOrigin = scroll.contentView.bounds.origin
+            let slot = bar.rect(for: .knobSlot)
+            let destination = knob.midY < slot.midY ? slot.maxY - knob.height / 2 : slot.minY + knob.height / 2
+            let end = bar.convert(NSPoint(x: knob.midX, y: destination), to: nil)
+            NSApp.postEvent(try event(.leftMouseUp, end), atStart: true)
+            NSApp.postEvent(try event(.leftMouseDragged, end), atStart: true)
+            NSApp.sendEvent(try event(.leftMouseDown, start))
+            if let release = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { NSApp.sendEvent(release) }
+            try await Task.sleep(for: .milliseconds(100))
+            guard abs(scroll.contentView.bounds.minY - dragOrigin.y) > 100,
+                  rows.selectedRowIndexes == dragSelection, target.firstResponder === search else { throw CodeError(message: "Native thumb dragging did not scroll while preserving selection and search focus") }
+        }
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         // Capture the actual native window, including its material and rounded system edge.
         for (name, appearance) in [("native-workspace-light", NSAppearance.Name.aqua), ("native-workspace-dark", .darkAqua)] {
@@ -392,7 +442,26 @@ import HeyCode
         try await capture(palette, path: directory + "/native-command-palette.png")
         palette.appearance = NSAppearance(named: .aqua)
         try await Task.sleep(for: .milliseconds(200)); try await capture(palette, path: directory + "/native-command-palette-light.png")
+        guard let commandContent = palette.contentView,
+              let commandRows = descendants(commandContent).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "command-palette-rows" }),
+              let commandScroll = commandRows.enclosingScrollView, let commandBar = commandScroll.verticalScroller,
+              commandRows.bounds.height > commandScroll.contentView.bounds.height else { throw CodeError(message: "Command scrollbar fixture must overflow") }
+        let commandScrollOrigin = commandScroll.contentView.bounds.origin, commandScrollSelection = commandRows.selectedRow
+        for (name, appearance) in [("native-scroller-command", NSAppearance.Name.darkAqua), ("native-scroller-command-light", .aqua)] {
+            palette.appearance = NSAppearance(named: appearance)
+            commandScroll.flashScrollers(); try await Task.sleep(for: .milliseconds(100))
+            commandContent.layoutSubtreeIfNeeded(); palette.displayIfNeeded()
+            let track = commandBar.convert(commandBar.rect(for: .knobSlot), to: commandScroll)
+            let clip = commandScroll.contentView.frame, tolerance = 1 / palette.backingScaleFactor
+            let gutter: CGFloat = commandScroll.scrollerStyle == .legacy ? 6 : 0
+            guard abs(commandBar.rect(for: .knob).width - 6) <= tolerance,
+                  abs(commandScroll.bounds.width - clip.width - gutter) <= tolerance,
+                  abs(track.minY - clip.minY - 8) <= tolerance, abs(clip.maxY - track.maxY - 8) <= tolerance else { throw CodeError(message: "Command scrollbar track or native gutter is incorrect") }
+            try await capture(palette, path: directory + "/\(name).png")
+        }
+        guard commandRows.selectedRow == commandScrollSelection, commandScroll.contentView.bounds.origin == commandScrollOrigin else { throw CodeError(message: "Flashing the command scrollbar moved its results") }
         palette.appearance = NSAppearance(named: .darkAqua)
+        try await verifyScrollerPointer(palette, rows: commandRows)
         search.insertText("   ", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(250)); try await capture(palette, path: directory + "/native-command-whitespace.png")
         search.selectAll(nil); search.insertText("  new   thread  ", replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -656,6 +725,27 @@ import HeyCode
             await navigation.refresh(project: currentProject)
             selector = try await openProjectSelector()
             try await captureSelector("native-project-selector-current")
+            guard let scrollerContent = selector.contentView,
+                  let scrollerRows = descendants(scrollerContent).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "project-selector-rows" }),
+                  let projectScroll = scrollerRows.enclosingScrollView, let projectBar = projectScroll.verticalScroller,
+                  scrollerRows.numberOfRows >= 80, scrollerRows.bounds.height > projectScroll.contentView.bounds.height else { throw CodeError(message: "Project scrollbar fixture must contain a long catalog") }
+            let projectScrollOrigin = projectScroll.contentView.bounds.origin, projectScrollSelection = scrollerRows.selectedRow
+            let projectScrollerAppearance = window.appearance
+            for (name, appearance) in [("native-scroller-project", NSAppearance.Name.darkAqua), ("native-scroller-project-light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                projectScroll.flashScrollers(); try await Task.sleep(for: .milliseconds(100))
+                scrollerContent.layoutSubtreeIfNeeded(); selector.displayIfNeeded()
+                let track = projectBar.convert(projectBar.rect(for: .knobSlot), to: projectScroll)
+                let clip = projectScroll.contentView.frame, tolerance = 1 / selector.backingScaleFactor
+                guard projectScroll.scrollerStyle == .overlay, abs(projectBar.rect(for: .knob).width - 6) <= tolerance,
+                      abs(clip.width - projectScroll.bounds.width) <= tolerance,
+                      abs(projectScroll.bounds.maxX - track.maxX - 1) <= tolerance,
+                      abs(track.minY - clip.minY - 4) <= tolerance, abs(clip.maxY - track.maxY - 4) <= tolerance else { throw CodeError(message: "Project scrollbar did not overlay the full-width list with its expected track insets") }
+                try await capture(selector, path: directory + "/\(name).png")
+            }
+            window.appearance = projectScrollerAppearance
+            guard scrollerRows.selectedRow == projectScrollSelection, projectScroll.contentView.bounds.origin == projectScrollOrigin else { throw CodeError(message: "Flashing the project scrollbar moved its catalog") }
+            try await verifyScrollerPointer(selector, rows: scrollerRows)
             guard let up = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f700}", charactersIgnoringModifiers: "\u{f700}", isARepeat: false, keyCode: 126) else { throw CodeError(message: "Could not navigate project picker") }
             selector.sendEvent(up); try await Task.sleep(for: .milliseconds(150))
             try await captureSelector("native-project-selector-badge")

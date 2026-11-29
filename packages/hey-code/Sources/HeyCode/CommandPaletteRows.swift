@@ -13,9 +13,13 @@ struct CommandPaletteRows: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = CodeScrollView()
         scroll.drawsBackground = false; scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
+        scroll.verticalScroller = CodeScroller()
+        scroll.scrollerInsets = NSEdgeInsets(top: 5, left: 0, bottom: 5, right: 0)
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsets(top: 8, left: 0, bottom: 8, right: 0)
         let table = Table()
         table.headerView = nil; table.style = .plain; table.backgroundColor = .clear
         table.rowHeight = 48; table.usesAutomaticRowHeights = false; table.intercellSpacing = .zero
@@ -35,7 +39,7 @@ struct CommandPaletteRows: NSViewRepresentable {
         let reload = c.revision != model.resultsRevision || c.actions != actions || c.projectsOnly != model.projectsOnly || c.moreProjects != model.moreProjects || c.moreThreads != model.moreThreads
         let replaced = c.projectsOnly != model.projectsOnly || c.loadedQuery != model.loadedQuery
         if reload {
-            let offset = replaced ? .zero : scroll.contentView.bounds.origin
+            let offset = replaced ? NSPoint(x: -scroll.contentInsets.left, y: -scroll.contentInsets.top) : scroll.contentView.bounds.origin
             c.projects = model.visibleProjects; c.threads = model.threads
             c.projectIndices = model.projectIndices; c.threadIndices = model.threadIndices
             c.actions = actions; c.projectsOnly = model.projectsOnly

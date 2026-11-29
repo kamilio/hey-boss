@@ -1457,8 +1457,11 @@ final class NativeViewTests: XCTestCase {
         let list = try XCTUnwrap(try currentTable().enclosingScrollView)
         let listRect = list.convert(list.bounds, to: controller.view)
         let listTop = controller.view.isFlipped ? listRect.minY : controller.view.bounds.maxY - listRect.maxY
-        XCTAssertEqual(listTop, 47, accuracy: 1, "Only the 43-point search and four-point list inset precede results")
-        XCTAssertEqual(controller.view.bounds.height - listRect.height - listTop, 4, accuracy: 1, "There is no footer below the list")
+        XCTAssertEqual(listTop, 43, accuracy: 1, "The scroll viewport starts immediately below search")
+        XCTAssertEqual(controller.view.bounds.height - listRect.height - listTop, 0, accuracy: 1, "There is no footer below the viewport")
+        let firstRow = try currentTable().convert(currentTable().rect(ofRow: 0), to: list)
+        XCTAssertEqual(firstRow.minY, 4, accuracy: 1, "Results retain four-point padding inside the scroll viewport")
+        XCTAssertEqual(list.contentInsets.bottom, 4, accuracy: 1)
         XCTAssertEqual(search.font?.pointSize, 14)
         let icon = try XCTUnwrap(descendants(try currentTable()).compactMap { $0 as? ProjectIconView }.first)
         XCTAssertEqual(icon.convert(icon.bounds, to: controller.view).minX, 12, accuracy: 1, "Native row insets must not duplicate the dropdown's icon padding")

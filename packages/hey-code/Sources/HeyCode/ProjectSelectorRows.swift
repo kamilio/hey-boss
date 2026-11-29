@@ -20,9 +20,13 @@ struct ProjectSelectorRows: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView()
+        let scroll = ProjectScrollView()
         scroll.drawsBackground = false; scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
+        scroll.verticalScroller = CodeScroller()
+        scroll.scrollerInsets = NSEdgeInsets(top: 1, left: 0, bottom: 1, right: 1)
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
         let table = Table()
         table.headerView = nil; table.style = .plain; table.backgroundColor = .clear
         table.rowHeight = 32; table.usesAutomaticRowHeights = false; table.intercellSpacing = .zero
@@ -35,6 +39,13 @@ struct ProjectSelectorRows: NSViewRepresentable {
         scroll.documentView = table; context.coordinator.table = table
         return scroll
     }
+    private final class ProjectScrollView: CodeScrollView {
+        // T3's project picker always overlays its scrollbar, independent of device preferences.
+        override var scrollerStyle: NSScroller.Style {
+            get { super.scrollerStyle }
+            set { super.scrollerStyle = .overlay }
+        }
+    }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator, previous = context.coordinator.owner
         c.owner = self
@@ -43,7 +54,7 @@ struct ProjectSelectorRows: NSViewRepresentable {
         if reload {
             let firstProjectRow = (error == nil ? 0 : 1) + (showsAll ? 1 : 0)
             let startsAtTop = c.revision != revision && c.scrollRequest != scrollRequest && (c.row(for: selection) ?? Int.max) <= firstProjectRow
-            let offset = startsAtTop ? .zero : scroll.contentView.bounds.origin
+            let offset = startsAtTop ? NSPoint(x: -scroll.contentInsets.left, y: -scroll.contentInsets.top) : scroll.contentView.bounds.origin
             c.revision = revision; table.reloadData()
             scroll.contentView.scroll(to: offset); scroll.reflectScrolledClipView(scroll.contentView)
         } else {

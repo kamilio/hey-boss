@@ -227,7 +227,6 @@ public struct ProjectSelector: View {
                 selected: selected, selection: selection, showsAll: loadedQuery?.isEmpty == true,
                 hasMore: hasMore, error: error?.message, loading: loading, resultsCurrent: resultsCurrent,
                 scrollRequest: scrollRequest, choose: { value in selection = value; chooseSelection() }, hover: hover)
-                .padding(4)
                 .overlay {
                     if error == nil && resultsCurrent && projects.isEmpty && !searchQuery.isEmpty {
                         Text("No matching projects.").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(maxWidth: .infinity, maxHeight: .infinity)
