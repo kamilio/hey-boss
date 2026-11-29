@@ -5,6 +5,113 @@ import XCTest
 @testable import HeyCode
 
 final class ProjectPopoverTests: XCTestCase {
+    @MainActor func testOpenSelectorRefreshPreservesBrowsedPagesAndSearchPosition() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<320).map { ["id": "p\($0)", "title": String(format: "Workspace %03d", $0)] }])
+        let navigation = NavigationModel(store: store)
+        await navigation.refresh()
+        let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 500, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let anchor = ProjectPopover.Anchor(frame: NSRect(x: 20, y: 430, width: 28, height: 28))
+        window.contentView?.addSubview(anchor)
+        window.makeKeyAndOrderFront(nil)
+        defer { anchor.close(keyboard: false); window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(250)); window.contentView?.layoutSubtreeIfNeeded() }
+        func refresh() async throws {
+            await navigation.refresh()
+            anchor.show(store: store, selected: "p319", revision: navigation.catalogRevision)
+            try await settle()
+        }
+        anchor.show(store: store, selected: "p319", revision: navigation.catalogRevision)
+        try await settle()
+        let panel = try XCTUnwrap(window.childWindows?.first as? ProjectPopover.Panel)
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSTableView }.first)
+        let rows = try XCTUnwrap(table.delegate as? ProjectSelectorRows.Coordinator)
+        let scroll = try XCTUnwrap(table.enclosingScrollView)
+        let editor = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        XCTAssertEqual(rows.owner.projects.first?.id, "p319", "The current scope is pinned beyond the first catalog page")
+        rows.owner.choose(.more); try await settle()
+        XCTAssertEqual(rows.owner.projects.count, 161)
+        let originalOrder = rows.owner.projects.map(\.id)
+        rows.owner.hover(.project("p110"), NSPoint(x: NSEvent.mouseLocation.x + 100, y: NSEvent.mouseLocation.y))
+        try await settle()
+        let firstRow = try XCTUnwrap(rows.row(for: .project("p105")))
+        scroll.contentView.scroll(to: NSPoint(x: scroll.contentView.bounds.minX, y: table.rect(ofRow: firstRow).minY + 7))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        let originalOrigin = scroll.contentView.bounds.origin
+        try await store.write(["projects": [["id": "p120", "title": "Workspace 120 renamed", "iconPath": "brand.svg"]]])
+        try await refresh()
+        XCTAssertFalse(navigation.groups.contains { $0.project.id == "p120" }, "The changed project is outside navigation's first page")
+        XCTAssertEqual(rows.owner.projects.map(\.id), originalOrder, "Refreshing metadata must retain every browsed page and its order")
+        let renamed = try XCTUnwrap(rows.owner.projects.first { $0.id == "p120" })
+        XCTAssertEqual(renamed.title, "Workspace 120 renamed")
+        XCTAssertEqual(renamed.iconPath, "brand.svg")
+        XCTAssertTrue(panel.firstResponder === editor)
+        XCTAssertEqual(editor.string, "")
+        XCTAssertEqual(rows.value(for: table.selectedRow), .project("p110"))
+        XCTAssertEqual(scroll.contentView.bounds.minY, originalOrigin.y, accuracy: 1)
+
+        editor.insertText("Workspace", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        rows.owner.choose(.more); try await settle()
+        XCTAssertEqual(rows.owner.projects.count, 160)
+        let filteredOrder = rows.owner.projects.map(\.id)
+        editor.setSelectedRange(NSRange(location: 3, length: 2))
+        rows.owner.hover(.project("p105"), NSPoint(x: NSEvent.mouseLocation.x + 101, y: NSEvent.mouseLocation.y))
+        try await settle()
+        let visibleRow = try XCTUnwrap(rows.row(for: .project("p100")))
+        scroll.contentView.scroll(to: NSPoint(x: scroll.contentView.bounds.minX, y: table.rect(ofRow: visibleRow).minY + 7))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        let visibleOffset = table.rect(ofRow: visibleRow).minY - scroll.contentView.bounds.minY
+        try await store.write(["projects": [
+            ["id": "p20", "title": "Other 020"],
+            ["id": "p300", "title": "Workspace 040 newcomer"],
+        ]])
+        try await refresh()
+        XCTAssertEqual(rows.owner.projects.count, 160)
+        XCTAssertFalse(rows.owner.projects.contains { $0.id == "p20" }, "A renamed project must leave results when it stops matching")
+        XCTAssertTrue(rows.owner.projects.contains { $0.id == "p300" }, "An unseen project renamed into the browsed range must appear")
+        XCTAssertEqual(rows.owner.projects.filter { $0.id != "p300" }.map(\.id), filteredOrder.filter { $0 != "p20" }, "Surviving rows keep their browsing order")
+        XCTAssertTrue(panel.firstResponder === editor)
+        XCTAssertEqual(editor.string, "Workspace")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 3, length: 2))
+        XCTAssertEqual(rows.value(for: table.selectedRow), .project("p105"))
+        let refreshedVisibleRow = try XCTUnwrap(rows.row(for: .project("p100")))
+        XCTAssertEqual(table.rect(ofRow: refreshedVisibleRow).minY - scroll.contentView.bounds.minY, visibleOffset, accuracy: 1, "Removing a row above the viewport preserves the visible project and its offset")
+        let refreshedOrder = rows.owner.projects.map(\.id)
+        rows.owner.choose(.more); try await settle()
+        let continued = rows.owner.projects.map(\.id)
+        XCTAssertEqual(Array(continued.prefix(refreshedOrder.count)), refreshedOrder)
+        XCTAssertEqual(continued.count, 240, "The next page resumes after the original cursor")
+        XCTAssertEqual(Set(continued).count, continued.count, "A renamed project cannot be added twice")
+        XCTAssertTrue(continued.contains("p160"))
+        XCTAssertTrue(continued.contains("p239"))
+        XCTAssertTrue(rows.owner.hasMore)
+
+        try await store.write(["projects": [["id": "p10", "title": "Workspace 010 updated during paging", "iconPath": "late.svg"]]])
+        await navigation.refresh()
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        rows.owner.choose(.more); try await settle()
+        XCTAssertTrue(rows.owner.loading)
+        anchor.show(store: store, selected: "p319", revision: navigation.catalogRevision)
+        try await settle()
+        release.signal(); await held.value; try await settle()
+        XCTAssertEqual(rows.owner.projects.first(where: { $0.id == "p10" })?.iconPath, "late.svg", "An update arriving during paging must reach earlier loaded rows")
+        XCTAssertEqual(rows.owner.projects.count, 319)
+        XCTAssertFalse(rows.owner.hasMore)
+        XCTAssertEqual(rows.value(for: table.selectedRow), .project("p240"), "Finishing metadata refresh must retain the new page's keyboard selection")
+        XCTAssertEqual(editor.string, "Workspace")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 3, length: 2))
+        let revision = rows.owner.revision
+        try await store.write(["threads": [["id": "thread", "projectId": "p0", "title": "Background work", "provider": "codex"]]])
+        try await refresh()
+        XCTAssertEqual(rows.owner.revision, revision, "Thread metadata changes must not reload the project picker")
+    }
+
     @MainActor func testOpenProjectPopoverFollowsHostScopeWithoutClearingSearch() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
@@ -251,6 +358,15 @@ final class ProjectPopoverTests: XCTestCase {
         let search = try XCTUnwrap(second.firstResponder as? NSTextView)
         search.insertText("Beta", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
         XCTAssertEqual(second.frame.height, 83, accuracy: 1, "The real panel shrinks to its filtered contents")
+        let projectRows = try XCTUnwrap(second.contentView.map(descendants)?.compactMap { $0 as? NSTableView }.first)
+        let projectCoordinator = try XCTUnwrap(projectRows.delegate as? ProjectSelectorRows.Coordinator)
+        try await store.write(["projects": [["id": "b", "title": "Beta renamed", "iconPath": "brand.svg"]]])
+        await navigation.refresh(project: navigation.selectedProject); try await settle()
+        XCTAssertEqual(projectCoordinator.owner.projects.first?.title, "Beta renamed", "An open selector must receive host metadata refreshes")
+        XCTAssertEqual(projectCoordinator.owner.projects.first?.iconPath, "brand.svg")
+        XCTAssertTrue(second.firstResponder === search)
+        XCTAssertEqual(search.string, "Beta")
+        XCTAssertEqual(projectCoordinator.value(for: projectRows.selectedRow), .project("b"))
         try key(second, "\r", code: 36); try await settle()
         XCTAssertFalse(second.isVisible)
         XCTAssertEqual(navigation.selectedProject?.id, "b")

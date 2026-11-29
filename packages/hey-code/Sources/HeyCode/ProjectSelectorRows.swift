@@ -48,14 +48,26 @@ struct ProjectSelectorRows: NSViewRepresentable {
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator, previous = context.coordinator.owner
-        c.owner = self
         guard let table = c.table else { return }
         let reload = c.revision != revision || previous.showsAll != showsAll || previous.hasMore != hasMore || previous.error != error
+        var anchors: [(ProjectPickerSelection, CGFloat)] = []
+        if reload {
+            let rows = table.rows(in: scroll.contentView.bounds)
+            if rows.location != NSNotFound {
+                for row in rows.location..<NSMaxRange(rows) {
+                    if let value = c.value(for: row) { anchors.append((value, scroll.contentView.bounds.minY - table.rect(ofRow: row).minY)) }
+                }
+            }
+        }
+        c.owner = self
         if reload {
             let firstProjectRow = (error == nil ? 0 : 1) + (showsAll ? 1 : 0)
             let startsAtTop = c.revision != revision && c.scrollRequest != scrollRequest && (c.row(for: selection) ?? Int.max) <= firstProjectRow
-            let offset = startsAtTop ? NSPoint(x: -scroll.contentInsets.left, y: -scroll.contentInsets.top) : scroll.contentView.bounds.origin
+            var offset = startsAtTop ? NSPoint(x: -scroll.contentInsets.left, y: -scroll.contentInsets.top) : scroll.contentView.bounds.origin
             c.revision = revision; table.reloadData()
+            if !startsAtTop, let anchor = anchors.first(where: { c.row(for: $0.0) != nil }), let row = c.row(for: anchor.0) {
+                offset.y = table.rect(ofRow: row).minY + anchor.1
+            }
             scroll.contentView.scroll(to: offset); scroll.reflectScrolledClipView(scroll.contentView)
         } else {
             if previous.loading != loading || previous.resultsCurrent != resultsCurrent {

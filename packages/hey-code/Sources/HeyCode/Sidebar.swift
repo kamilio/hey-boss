@@ -65,7 +65,7 @@ public struct ProjectSidebar: View {
                         .onKeyPress(keys: [.space, .return, .upArrow, .downArrow]) { _ in projectKeyboardFocus = true; choosing = true; return .handled }
                         .accessibilityLabel("Projects").help(navigation.selectedProject?.title ?? "All projects")
                         .accessibilityIdentifier("project-selector-trigger")
-                        .background(ProjectPopover(presented: $choosing, store: navigation.store, selected: navigation.selectedProject?.id, choose: { project in
+                        .background(ProjectPopover(presented: $choosing, store: navigation.store, selected: navigation.selectedProject?.id, revision: navigation.catalogRevision, choose: { project in
                             Task { await navigation.refresh(project: project) }
                         }, restoreFocus: { projectKeyboardFocus = true; projectFocused = true }))
                     Button { newThreadKeyboardFocus = NSApp.currentEvent?.type == .keyDown; activateNewThread() } label: { Image(nsImage: CodeIcon.newThread).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
@@ -199,6 +199,7 @@ public struct ProjectSelector: View {
     let selected: String?
     let choose: (Project?) -> Void
     var maximumHeight: CGFloat = 368
+    var catalogRevision: Int64 = 0
     @State private var query = ""
     @State private var searchFocused = true
     @State private var projects: [Project] = []
@@ -214,7 +215,9 @@ public struct ProjectSelector: View {
     @State private var hasMore = false
     @State private var loading = false
     @State private var requestGeneration = 0
-    @State private var error: (message: String, append: Bool)?
+    @State private var loadedRevision: Int64?
+    @State private var requestedRevision: Int64 = 0
+    @State private var error: (message: String, append: Bool, refresh: Bool)?
     private var searchQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var resultsCurrent: Bool { loadedQuery == searchQuery && loadedSelected == selected }
     private var listHeight: CGFloat { min(max(40, maximumHeight - 43), max(40, CGFloat(projects.count + (loadedQuery?.isEmpty == true ? 1 : 0) + (hasMore || error != nil ? 1 : 0)) * 32 + 8)) }
@@ -247,7 +250,12 @@ public struct ProjectSelector: View {
             .task(id: [searchQuery, selected]) {
                 if !searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }; await load()
-            }.accessibilityIdentifier("project-selector")
+            }
+            .onChange(of: catalogRevision, initial: true) { _, revision in
+                requestedRevision = revision
+                Task { await refreshCatalog() }
+            }
+            .accessibilityIdentifier("project-selector")
     }
     private func searchCommand(_ command: Selector) -> Bool {
         keyboardPointerPosition = NSEvent.mouseLocation
@@ -282,7 +290,10 @@ public struct ProjectSelector: View {
     }
     private func retry() {
         guard let error, !loading else { return }
-        Task { await load(append: error.append) }
+        Task {
+            if error.refresh { await refreshCatalog() }
+            else { await load(append: error.append) }
+        }
     }
     private func moveSelection(_ direction: Int) {
         let retryCount = error == nil ? 0 : 1
@@ -315,7 +326,7 @@ public struct ProjectSelector: View {
         do {
             var request: [String: Any] = ["op": "projects", "query": current, "limit": 80]
             if appending, let last = cursor { request["afterTitle"] = last.title; request["afterId"] = last.id }
-            let page: Page<Project> = try await store.call(request)
+            let page: ProjectPage = try await store.call(request)
             guard generation == requestGeneration, current == searchQuery, !Task.isCancelled else { return }
             var picked = currentProject
             if appending, let updated = page.items.first(where: { $0.id == currentProject?.id }) { picked = updated }
@@ -354,6 +365,7 @@ public struct ProjectSelector: View {
             cursor = page.items.last ?? (appending ? cursor : nil)
             hasMore = page.hasMore; error = nil; loadedQuery = current; loadedSelected = selected
             if !appending {
+                loadedRevision = page.revision
                 if current.isEmpty { selection = currentProject.map { .project($0.id) } ?? .all }
                 else { selection = projects.first.map { .project($0.id) } }
                 scrollRequest += 1
@@ -365,8 +377,69 @@ public struct ProjectSelector: View {
             }
         } catch {
             if generation == requestGeneration, current == searchQuery, !Task.isCancelled {
-                self.error = (error.localizedDescription, appending); selection = .retry; scrollRequest += 1
+                self.error = (error.localizedDescription, appending, false); selection = .retry; scrollRequest += 1
             }
+        }
+        if generation == requestGeneration {
+            loading = false
+            if error == nil { await refreshCatalog() }
+        }
+    }
+    private func refreshCatalog() async {
+        guard !loading, resultsCurrent, let baseline = loadedRevision,
+              requestedRevision > baseline || error?.refresh == true else { return }
+        requestGeneration += 1
+        let generation = requestGeneration, current = searchQuery, scope = selected
+        loading = true; error = nil
+        defer { if generation == requestGeneration { loading = false } }
+        do {
+            var after = baseline, changes: [ProjectChange] = []
+            while true {
+                var request: [String: Any] = ["op": "projectChanges", "afterRevision": after, "query": current]
+                if let cursor { request["afterTitle"] = cursor.title; request["afterId"] = cursor.id }
+                let page: ProjectChanges = try await store.call(request)
+                guard generation == requestGeneration, current == searchQuery, scope == selected, !Task.isCancelled else { return }
+                changes += page.items
+                if !page.hasMore { after = page.revision; break }
+                guard let last = page.items.last else { throw CodeError(message: "Project changes did not advance") }
+                after = last.revision
+            }
+            var updated = projects, indices = projectIndices, removed: Set<String> = [], changed = false
+            let previousIndex: Int?
+            if case .project(let id) = selection { previousIndex = indices[id] } else { previousIndex = nil }
+            for change in changes {
+                let project = change.project
+                if currentProject?.id == project.id { currentProject = project }
+                if let index = indices[project.id] {
+                    if change.matches {
+                        removed.remove(project.id)
+                        if updated[index] != project { updated[index] = project; changed = true }
+                    } else { removed.insert(project.id); changed = true }
+                } else if change.matches && (!hasMore || change.beforeCursor) {
+                    indices[project.id] = updated.count; updated.append(project); changed = true
+                }
+            }
+            if changed {
+                if !removed.isEmpty { updated.removeAll { removed.contains($0.id) } }
+                projects = updated
+                projectIndices = Dictionary(uniqueKeysWithValues: updated.enumerated().map { ($0.element.id, $0.offset) })
+                projectsRevision += 1
+                if case .project(let id) = selection, projectIndices[id] == nil {
+                    selection = updated.isEmpty ? (current.isEmpty ? .all : nil) : .project(updated[min(previousIndex ?? 0, updated.count - 1)].id)
+                }
+            }
+            if selection == .retry {
+                selection = current.isEmpty ? currentProject.map { .project($0.id) } ?? .all : projects.first.map { .project($0.id) }
+            }
+            loadedRevision = after
+        } catch {
+            if generation == requestGeneration, current == searchQuery, scope == selected, !Task.isCancelled {
+                self.error = (error.localizedDescription, false, true)
+            }
+        }
+        if generation == requestGeneration, error == nil, !Task.isCancelled {
+            loading = false
+            if let loadedRevision, requestedRevision > loadedRevision { await refreshCatalog() }
         }
     }
 }

@@ -50,6 +50,8 @@ The project picker pins the current project above the unfiltered catalog, even w
 
 Pending project searches preserve the displayed rows until their results arrive. Each completed query resets the native list's row-height cache; paging within that query reuses the list and its visible rows. The search field keeps focus throughout.
 
+Host navigation refreshes also update an open project selector. Rust indexes the latest metadata revision per project; Swift applies only changed records, preserving browsed pages, row order, search, and scroll position. Renames update filtered membership using the same Rust search query. Thread-only updates do not invalidate the project catalog.
+
 Sidebar paging rows are native buttons with accessibility press actions. With the outline focused, Return or Space loads the selected paging row; Down continues into the newly loaded conversations without changing the open chat during paging.
 
 Tool and reasoning rows use native disclosure buttons. Space toggles a focused disclosure; expanded output keeps its collapse control. Visible cells update in place, preserving keyboard focus and the reader's position during live updates.

@@ -5,6 +5,7 @@ struct ProjectPopover: NSViewRepresentable {
     @Binding var presented: Bool
     let store: HistoryStore
     let selected: String?
+    var revision: Int64 = 0
     let choose: (Project?) -> Void
     let restoreFocus: () -> Void
 
@@ -15,7 +16,7 @@ struct ProjectPopover: NSViewRepresentable {
             if keyboard { restoreFocus() }
         }
         anchor.choose = choose
-        if presented { anchor.show(store: store, selected: selected) }
+        if presented { anchor.show(store: store, selected: selected, revision: revision) }
         else { anchor.close(keyboard: false) }
     }
     static func dismantleNSView(_ anchor: Anchor, coordinator: ()) { anchor.dismissed = nil; anchor.close(keyboard: false) }
@@ -30,11 +31,12 @@ struct ProjectPopover: NSViewRepresentable {
         override func layout() { super.layout(); position() }
         override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); panel?.appearance = window?.effectiveAppearance }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if window == nil { close(keyboard: false) } }
-        func show(store: HistoryStore, selected: String?) {
+        func show(store: HistoryStore, selected: String?, revision: Int64 = 0) {
             if let controller = panel?.contentViewController as? NSHostingController<ProjectSelector> {
-                guard controller.rootView.selected != selected else { return }
+                guard controller.rootView.selected != selected || controller.rootView.catalogRevision != revision else { return }
                 var picker = ProjectSelector(store: store, selected: selected, choose: controller.rootView.choose)
                 picker.maximumHeight = controller.rootView.maximumHeight
+                picker.catalogRevision = revision
                 controller.rootView = picker
                 position()
                 return
@@ -50,6 +52,7 @@ struct ProjectPopover: NSViewRepresentable {
                 let keyboard = panel?.keyboardInteraction ?? false
                 self.close(keyboard: keyboard); self.choose?(project)
             })
+            controller.rootView.catalogRevision = revision
             controller.sizingOptions = [.preferredContentSize]
             controller.view.wantsLayer = true; controller.view.layer?.cornerRadius = 8; controller.view.layer?.masksToBounds = true
             panel.contentViewController = controller; self.panel = panel

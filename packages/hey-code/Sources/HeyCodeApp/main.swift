@@ -587,6 +587,33 @@ import HeyCode
         field.unmarkText(); field.selectAll(nil)
         field.insertText("Poe", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(300)); try await captureSelector(selector, directory: directory, name: "native-project-search")
+        if let navigation, let project = navigation.groups.first(where: { $0.project.id == "poe" })?.project,
+           let icon = navigation.groups.first(where: { $0.project.id == "core" })?.project.iconPath {
+            var originalIcon: Data?
+            for changed in [false, true] {
+                if changed {
+                    try await navigation.store.write(["projects": [["id": project.id, "title": "Poe · Studio", "iconPath": icon]]])
+                    await navigation.refresh(project: navigation.selectedProject)
+                }
+                for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                    window.appearance = NSAppearance(named: appearance)
+                    try await Task.sleep(for: .milliseconds(250))
+                    guard selector.isVisible, selector.firstResponder === field, field.string == "Poe",
+                          let table = descendants(selectorContent).compactMap({ $0 as? NSTableView }).first,
+                          let cell = table.view(atColumn: 0, row: 0, makeIfNecessary: false) as? NSTableCellView,
+                          cell.textField?.stringValue == (changed ? "Poe · Studio" : project.title),
+                          let iconData = cell.imageView?.image?.tiffRepresentation else { throw CodeError(message: "Live project metadata did not reach the open selector without disturbing search") }
+                    if changed {
+                        guard iconData != originalIcon else { throw CodeError(message: "The open selector retained its old project icon") }
+                    } else { originalIcon = iconData }
+                    try capture([window, selector], path: directory + "/native-project-live-update-\(changed ? "after" : "before")-\(theme).png")
+                }
+            }
+            try await navigation.store.write(["projects": [["id": project.id, "title": project.title, "iconPath": project.iconPath as Any? ?? NSNull()]]])
+            await navigation.refresh(project: navigation.selectedProject)
+            window.appearance = NSAppearance(named: .darkAqua)
+            try await Task.sleep(for: .milliseconds(200))
+        }
         field.selectAll(nil); field.insertText("no-matching-fixture-result", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(300)); try await captureSelector(selector, directory: directory, name: "native-project-empty")
         try await closeProjectSelector(selector)

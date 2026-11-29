@@ -27,6 +27,7 @@ import Observation
     public let store: HistoryStore
     public private(set) var groups: [ProjectGroup] = []
     public private(set) var revision = 0
+    private(set) var catalogRevision: Int64 = 0
     public var selectedThreadID: String? { didSet { if oldValue != selectedThreadID { navigationContext += 1; clearReveal() } } }
     private(set) var revealRequest = 0
     public private(set) var selectedProject: Project?
@@ -149,20 +150,21 @@ import Observation
         isLoading = true
         defer { if current == generation { isLoading = false } }
         do {
-            let next: [ProjectGroup], more: Bool, cursor: Project?
+            let next: [ProjectGroup], more: Bool, cursor: Project?, catalogRevision: Int64
             if let project {
-                struct Lookup: Decodable { let project: Project? }
-                let lookup: Lookup = try await store.call(["op": "project", "id": project.id])
+                let lookup: ProjectLookup = try await store.call(["op": "project", "id": project.id])
                 guard current == generation, !Task.isCancelled else { return }
                 let refreshed = lookup.project ?? project
                 selectedProject = refreshed
                 next = [ProjectGroup(refreshed)]; more = false; cursor = nil
+                catalogRevision = lookup.revision
             } else {
                 var request: [String: Any] = ["op": "projects", "limit": 80]
                 if appending, let last = projectCursor { request["afterTitle"] = last.title; request["afterId"] = last.id }
-                let page: Page<Project> = try await store.call(request)
+                let page: ProjectPage = try await store.call(request)
                 next = page.items.map(ProjectGroup.init); more = page.hasMore
                 cursor = page.items.last ?? (appending ? projectCursor : nil)
+                catalogRevision = page.revision
             }
             // Publish fresh first pages together. Unopened projects stay lazy.
             var refreshed = target
@@ -207,6 +209,7 @@ import Observation
             includeRevealedThread()
             projectCursor = cursor
             hasMoreProjects = more; revision += 1; error = nil
+            self.catalogRevision = catalogRevision
         } catch is CancellationError {
         } catch { if current == generation { self.error = error.localizedDescription } }
         if !appending, current == generation, !Task.isCancelled { await searchThreads() }

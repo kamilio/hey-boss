@@ -82,6 +82,25 @@ final class ProjectSelectorPerformanceTests: XCTestCase {
             metrics.append(["loadedProjects": loaded, "commandP95Ms": p95(dispatch), "commandToLayoutP95Ms": p95(paint), "liveRows": liveRows])
             command(#selector(NSResponder.moveDown(_:)))
         }
+        let rows = try XCTUnwrap(table.delegate as? ProjectSelectorRows.Coordinator)
+        try await paintUntil { rows.value(for: table.selectedRow) == .more && visible(loaded + 2) }
+        let order = rows.owner.projects.map(\.id), origin = table.enclosingScrollView?.contentView.bounds.origin
+        let highlighted = rows.value(for: table.selectedRow)
+        var refreshes: [Double] = []
+        for sample in 0..<20 {
+            let title = "Project 09999 · Updated \(sample)"
+            let start = ContinuousClock.now
+            try await store.write(["projects": [["id": "p9999", "title": title]]])
+            let page: ProjectPage = try await store.call(["op": "projects", "limit": 1])
+            var picker = controller.rootView; picker.catalogRevision = page.revision; controller.rootView = picker
+            try await paintUntil { rows.owner.projects.last?.title == title && !rows.owner.loading }
+            refreshes.append(milliseconds(start.duration(to: .now)))
+            XCTAssertEqual(rows.owner.projects.map(\.id), order, "Metadata refresh must preserve every browsed page and its order")
+            XCTAssertEqual(rows.value(for: table.selectedRow), highlighted)
+            XCTAssertEqual(table.enclosingScrollView?.contentView.bounds.origin, origin)
+            XCTAssertTrue(window.firstResponder === editor)
+        }
+        print("NATIVE_PROJECT_REFRESH_PERFORMANCE loadedProjects=\(rows.owner.projects.count) refresh_p95_ms=\(p95(refreshes)) liveRows=\(descendants(table).filter { $0 is NSTableRowView }.count)")
         let lastCell = try XCTUnwrap(table.view(atColumn: 0, row: loaded + 1, makeIfNecessary: true))
         XCTAssertTrue(lastCell.accessibilityPerformPress(), "Reused project cells must expose their native press action")
         XCTAssertEqual(chosen.last ?? nil, "p\(loaded - 1)")

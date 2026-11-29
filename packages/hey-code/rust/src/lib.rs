@@ -74,6 +74,14 @@ impl Store {
         if !has_icon {
             tx.execute_batch("ALTER TABLE projects ADD COLUMN icon_path TEXT")?;
         }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS project_revisions(id TEXT PRIMARY KEY,revision INTEGER NOT NULL UNIQUE);
+            CREATE TRIGGER IF NOT EXISTS project_revision_insert AFTER INSERT ON projects BEGIN
+                INSERT INTO project_revisions(id,revision) VALUES(new.id,(SELECT COALESCE(MAX(revision),0)+1 FROM project_revisions)) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision;
+            END;
+            CREATE TRIGGER IF NOT EXISTS project_revision_update AFTER UPDATE OF title,path,environment,icon_path ON projects
+            WHEN old.title IS NOT new.title OR old.path IS NOT new.path OR old.environment IS NOT new.environment OR old.icon_path IS NOT new.icon_path BEGIN
+                INSERT INTO project_revisions(id,revision) VALUES(new.id,(SELECT COALESCE(MAX(revision),0)+1 FROM project_revisions)) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision;
+            END;")?;
         let has_model: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='model')",
             [],
@@ -145,9 +153,11 @@ impl Store {
             "write" => self.write(request),
             "import" => self.import(request),
             "projects" => self.projects(request),
+            "projectChanges" => self.project_changes(request),
             "project" => {
+                let revision = self.project_revision()?;
                 let project = self.db.query_row("SELECT id,title,path,environment,icon_path FROM projects WHERE id=?1", [string(request, "id")?], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?}))).optional()?;
-                Ok(json!({"project":project}))
+                Ok(json!({"project":project,"revision":revision}))
             }
             "threads" => self.threads(request),
             "searchThreads" => self.search_threads(request),
@@ -232,14 +242,43 @@ impl Store {
         tx.commit()?;
         Ok(json!({"written":messages.len()}))
     }
+    fn project_revision(&self) -> Result<i64> {
+        Ok(self.db.query_row(
+            "SELECT COALESCE(MAX(revision),0) FROM project_revisions",
+            [],
+            |r| r.get(0),
+        )?)
+    }
     fn projects(&self, v: &Value) -> Result<Value> {
+        // Sample first: a concurrent write may be returned again, but cannot be skipped.
+        let revision = self.project_revision()?;
         let query = search(&v["query"]);
         let thread_query = search(&v["threadQuery"]);
         let max = limit(v);
         let mut stmt=self.db.prepare_cached("SELECT id,title,path,environment,icon_path FROM projects WHERE (?1='' OR id IN(SELECT id FROM project_search WHERE project_search MATCH ?1)) AND (?5='' OR id IN(SELECT t.project_id FROM thread_search JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('title: ('||?5||')') AND t.parent_id IS NULL)) AND (title COLLATE NOCASE>?2 OR (title COLLATE NOCASE=?2 AND id>?3)) ORDER BY title COLLATE NOCASE,id LIMIT ?4")?;
         let items=stmt.query_map(params![query,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,thread_query],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let more = items.len() > max;
-        Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
+        Ok(
+            json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more,"revision":revision}),
+        )
+    }
+    fn project_changes(&self, v: &Value) -> Result<Value> {
+        let revision = self.project_revision()?;
+        let query = search(&v["query"]);
+        let max = limit(v);
+        let mut stmt = self.db.prepare_cached("SELECT p.id,p.title,p.path,p.environment,p.icon_path,c.revision,
+            (?3='' OR EXISTS(SELECT 1 FROM project_search WHERE rowid=p.rowid AND project_search MATCH ?3)),
+            (p.title COLLATE NOCASE<?4 OR (p.title COLLATE NOCASE=?4 AND p.id<=?5))
+            FROM project_revisions AS c CROSS JOIN projects AS p ON p.id=c.id
+            WHERE c.revision>?1 AND c.revision<=?2 ORDER BY c.revision LIMIT ?6")?;
+        let items = stmt.query_map(params![v["afterRevision"].as_i64().unwrap_or(0),revision,query,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64], |r| Ok(json!({
+            "project":{"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?},
+            "revision":r.get::<_,i64>(5)?,"matches":r.get::<_,bool>(6)?,"beforeCursor":r.get::<_,bool>(7)?
+        })))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let more = items.len() > max;
+        Ok(
+            json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more,"revision":revision}),
+        )
     }
     fn threads(&self, v: &Value) -> Result<Value> {
         let query = search(&v["query"]);
@@ -903,6 +942,7 @@ mod tests {
         original
             .db
             .execute_batch("DROP TABLE drafts; DROP INDEX message_excerpt_page; DROP INDEX message_thread_lookup; CREATE INDEX message_page ON messages(thread_id,seq);
+                DROP TRIGGER project_revision_insert; DROP TRIGGER project_revision_update; DROP TABLE project_revisions;
                 ALTER TABLE projects DROP COLUMN icon_path;
                 ALTER TABLE messages DROP COLUMN revision;
                 ALTER TABLE threads DROP COLUMN model;
@@ -1236,7 +1276,10 @@ mod metadata_tests {
         let mut store = Store::open(Path::new(":memory:")).unwrap();
         store.call(&json!({"op":"write","projects":[{"id":"p","title":"Project","path":"/work/native","environment":"Mac","iconPath":"icons/project.png"},{"id":"q","title":"Moved project"}],"threads":[{"id":"parent","projectId":"p","title":"Parent title","provider":"codex"},{"id":"child","projectId":"p","title":"Child","provider":"claude","parentId":"parent"}]})).unwrap();
         let root = store.call(&json!({"op":"thread","id":"parent"})).unwrap();
-        assert_eq!(root["project"], json!({"id":"p","title":"Project","path":"/work/native","environment":"Mac","iconPath":"icons/project.png"}));
+        assert_eq!(
+            root["project"],
+            json!({"id":"p","title":"Project","path":"/work/native","environment":"Mac","iconPath":"icons/project.png"})
+        );
         assert!(root["parentTitle"].is_null());
         let child = store.call(&json!({"op":"thread","id":"child"})).unwrap();
         assert_eq!(child["project"], root["project"]);
@@ -1264,7 +1307,9 @@ mod metadata_tests {
         assert_eq!(missing_project["thread"]["projectId"], "missing-project");
         assert!(missing_project["project"].is_null());
         assert!(missing_project["parentTitle"].is_null());
-        let missing = store.call(&json!({"op":"thread","id":"missing-thread"})).unwrap();
+        let missing = store
+            .call(&json!({"op":"thread","id":"missing-thread"}))
+            .unwrap();
         assert!(missing["thread"].is_null());
         assert!(missing["project"].is_null());
         assert!(missing["parentTitle"].is_null());
@@ -1399,6 +1444,178 @@ mod metadata_tests {
         s.call(&json!({"op":"write","threads":[{"id":"t","projectId":"p","title":"Chat","provider":"claude"}]})).unwrap();
         assert!(s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["model"].is_null());
     }
+    #[test]
+    fn project_changes_track_only_changed_metadata_and_keep_search_nonmatches() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        assert_eq!(s.call(&json!({"op":"projects"})).unwrap()["revision"], 0);
+        s.call(&json!({"op":"write","projects":[{"id":"p","title":"Needle project","path":"/work","environment":"Studio"}],"threads":[{"id":"t","projectId":"p","title":"Chat","provider":"codex"}]})).unwrap();
+        let baseline = s.call(&json!({"op":"projects"})).unwrap()["revision"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(baseline, 1);
+        assert_eq!(
+            s.call(&json!({"op":"project","id":"p"})).unwrap()["revision"],
+            baseline
+        );
+        s.call(&json!({"op":"write","projects":[{"id":"p","title":"Needle project","path":"/work","environment":"Studio","iconPath":null}],"threads":[{"id":"t","projectId":"p","title":"Renamed chat","provider":"codex"}],"messages":[{"threadId":"t","id":"m","kind":"assistant","text":"Reply"}]})).unwrap();
+        let unchanged = s
+            .call(&json!({"op":"projectChanges","afterRevision":baseline}))
+            .unwrap();
+        assert_eq!(unchanged["revision"], baseline);
+        assert_eq!(unchanged["items"], json!([]));
+        s.call(&json!({"op":"write","projects":[{"id":"p","title":"Needle project","iconPath":"brand.svg"}]})).unwrap();
+        let icon = s.call(&json!({"op":"projectChanges","afterRevision":baseline,"query":"needle","threadQuery":"does not match"})).unwrap();
+        assert_eq!(icon["revision"], baseline + 1);
+        assert_eq!(icon["items"][0]["project"]["iconPath"], "brand.svg");
+        assert_eq!(icon["items"][0]["matches"], true);
+        s.call(&json!({"op":"write","projects":[{"id":"p","title":"Renamed","path":"/work/Needle","environment":"Laptop"}]})).unwrap();
+        let path = s
+            .call(&json!({"op":"projectChanges","afterRevision":baseline,"query":"needle"}))
+            .unwrap();
+        assert_eq!(
+            path["items"].as_array().unwrap().len(),
+            1,
+            "Repeated edits coalesce to the latest project"
+        );
+        assert_eq!(path["items"][0]["matches"], true);
+        assert_eq!(path["items"][0]["project"]["title"], "Renamed");
+        assert_eq!(path["items"][0]["project"]["environment"], "Laptop");
+        s.call(&json!({"op":"write","projects":[{"id":"p","title":"Renamed","path":"/other","iconPath":null}]})).unwrap();
+        let lost = s
+            .call(&json!({"op":"projectChanges","afterRevision":baseline,"query":"needle"}))
+            .unwrap();
+        assert_eq!(lost["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            lost["items"][0]["matches"], false,
+            "A renamed nonmatch must remove its previously loaded row"
+        );
+        assert!(lost["items"][0]["project"]["iconPath"].is_null());
+        let revision = lost["revision"].as_i64().unwrap();
+        s.call(
+            &json!({"op":"write","projects":[{"id":"p","title":"Renamed","environment":"Remote"}]}),
+        )
+        .unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"projectChanges","afterRevision":revision,"query":"remote"}))
+                .unwrap()["items"][0]["matches"],
+            true
+        );
+        assert!(s.call(&json!({"op":"write","projects":[{"id":"p","title":"Rolled back"},{"id":"bad","title":"Bad","iconPath":false}]})).is_err());
+        assert_eq!(
+            s.call(&json!({"op":"project","id":"p"})).unwrap()["revision"],
+            revision + 1
+        );
+        assert_eq!(
+            s.db.query_row("SELECT count(*) FROM project_revisions", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn project_changes_page_by_revision_and_use_catalog_cursor_collation() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        s.call(&json!({"op":"write","projects":[
+            {"id":"z","title":"aLPHa"},{"id":"a","title":"Alpha"},{"id":"b","title":"alpha"},
+            {"id":"first","title":"Aardvark"},{"id":"last","title":"Beta"}
+        ]}))
+        .unwrap();
+        let page = s
+            .call(&json!({"op":"projectChanges","afterTitle":"ALPHA","afterId":"b","limit":2}))
+            .unwrap();
+        assert_eq!(page["revision"], 5);
+        assert_eq!(page["hasMore"], true);
+        assert_eq!(page["items"][0]["project"]["id"], "z");
+        assert_eq!(page["items"][0]["beforeCursor"], false);
+        assert_eq!(page["items"][1]["beforeCursor"], true);
+        let next = s.call(&json!({"op":"projectChanges","afterRevision":page["items"][1]["revision"],"afterTitle":"ALPHA","afterId":"b","limit":2})).unwrap();
+        assert_eq!(next["items"][0]["project"]["id"], "b");
+        assert_eq!(
+            next["items"][0]["beforeCursor"], true,
+            "The cursor itself belongs to the loaded range"
+        );
+        assert_eq!(next["items"][1]["beforeCursor"], true);
+        let last = s.call(&json!({"op":"projectChanges","afterRevision":next["items"][1]["revision"],"afterTitle":"ALPHA","afterId":"b","limit":2})).unwrap();
+        assert_eq!(last["hasMore"], false);
+        assert_eq!(last["items"][0]["beforeCursor"], false);
+        assert_eq!(last["items"][0]["matches"], true);
+        assert_eq!(
+            s.call(&json!({"op":"projectChanges","afterRevision":last["revision"]}))
+                .unwrap()["items"],
+            json!([])
+        );
+        s.call(&json!({"op":"write","projects":(0..300).map(|i|json!({"id":format!("p{i}"),"title":format!("Project {i}")})).collect::<Vec<_>>()})).unwrap();
+        let bounded = s
+            .call(&json!({"op":"projectChanges","afterRevision":5,"limit":99999}))
+            .unwrap();
+        assert_eq!(bounded["items"].as_array().unwrap().len(), 200);
+        assert_eq!(bounded["hasMore"], true);
+        assert!(
+            bounded["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["revision"].as_i64().unwrap() <= bounded["revision"].as_i64().unwrap())
+        );
+        let plan: Vec<String> = s.db.prepare("EXPLAIN QUERY PLAN SELECT id,revision FROM project_revisions WHERE revision>?1 AND revision<=?2 ORDER BY revision LIMIT 201").unwrap().query_map(params![5,305], |r|r.get(3)).unwrap().map(|r|r.unwrap()).collect();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH project_revisions USING INDEX")
+                    && line.contains("revision>")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn project_revision_migration_starts_without_backfill_and_persists_bounded_changes() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../.build/project-revisions-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut original = Store::open(&path).unwrap();
+        original
+            .call(
+                &json!({"op":"write","projects":[{"id":"p","title":"Saved","iconPath":"old.svg"}]}),
+            )
+            .unwrap();
+        original.db.execute_batch("DROP TRIGGER project_revision_insert; DROP TRIGGER project_revision_update; DROP TABLE project_revisions").unwrap();
+        drop(original);
+        let mut upgraded = Store::open(&path).unwrap();
+        let initial = upgraded.call(&json!({"op":"projects"})).unwrap();
+        assert_eq!(initial["revision"], 0);
+        assert_eq!(initial["items"][0]["iconPath"], "old.svg");
+        assert_eq!(
+            upgraded.call(&json!({"op":"projectChanges"})).unwrap()["items"],
+            json!([])
+        );
+        for i in 0..100 {
+            upgraded.call(&json!({"op":"write","projects":[{"id":"p","title":"Saved","iconPath":format!("brand-{i}.svg")}]})).unwrap();
+        }
+        assert_eq!(
+            upgraded
+                .db
+                .query_row("SELECT count(*) FROM project_revisions", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        drop(upgraded);
+        let mut reopened = Store::open(&path).unwrap();
+        let changes = reopened
+            .call(&json!({"op":"projectChanges","afterRevision":99}))
+            .unwrap();
+        assert_eq!(changes["revision"], 100);
+        assert_eq!(changes["items"][0]["project"]["iconPath"], "brand-99.svg");
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn project_icons_preserve_paths_and_survive_imports() {
         let mut s = Store::open(Path::new(":memory:")).unwrap();
