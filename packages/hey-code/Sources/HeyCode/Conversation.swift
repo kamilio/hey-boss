@@ -522,7 +522,15 @@ private struct ComposerField: NSViewRepresentable {
     }
     final class Coordinator: NSObject, NSTextViewDelegate {
         var owner: ComposerField; init(_ owner: ComposerField) { self.owner = owner }
-        func textDidChange(_ notification: Notification) { if let view = notification.object as? Editor { view.endRecall(); owner.text = view.string } }
+        func textDidChange(_ notification: Notification) {
+            if let view = notification.object as? Editor {
+                view.endRecall()
+                var text = view.string
+                // Avoid repeated bridged-string comparisons during SwiftUI updates.
+                text.makeContiguousUTF8()
+                owner.text = text
+            }
+        }
     }
 }
 
