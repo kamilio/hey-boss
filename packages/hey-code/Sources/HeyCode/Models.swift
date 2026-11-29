@@ -117,7 +117,7 @@ import Observation
         }
     }
     public func searchThreads() async {
-        guard loadedQuery != search || isLoading || error != nil else { return }
+        guard loadedQuery != search || (error != nil && !isLoading) else { return }
         await refresh(project: selectedProject)
     }
     public func createThread(using create: ((String) async throws -> String)?) async -> String? {

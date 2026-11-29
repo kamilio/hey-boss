@@ -520,6 +520,93 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(paged.threads.count, 101); XCTAssertFalse(paged.hasMore)
         XCTAssertEqual(Set(paged.threads.map(\.thread.id)).count, 101)
     }
+    @MainActor func testUnchangedSearchDoesNotRestartInFlightCatalogPaging() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<200).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }])
+        for previousError in [nil, "Previous catalog read failed"] {
+            let navigation = NavigationModel(store: store)
+            await navigation.refresh(); await navigation.refresh(append: true)
+            XCTAssertEqual(navigation.groups.count, 160)
+            navigation.error = previousError
+            let first = try XCTUnwrap(navigation.groups.first)
+            let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+            let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+            defer { release.signal() }
+            XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+            let paging = Task { await navigation.refresh(append: true) }
+            for _ in 0..<100 { if navigation.isLoading { break }; try await Task.sleep(for: .milliseconds(2)) }
+            XCTAssertTrue(navigation.isLoading)
+            var startedSearch = false
+            let duplicate = Task { startedSearch = true; await navigation.searchThreads() }
+            for _ in 0..<100 { if startedSearch { break }; try await Task.sleep(for: .milliseconds(2)) }
+            XCTAssertTrue(startedSearch)
+            release.signal(); await held.value; await paging.value; await duplicate.value
+            XCTAssertEqual(navigation.groups.count, 200, "An unchanged delayed search must not discard browsed pages or replace the pending page")
+            XCTAssertTrue(navigation.groups.first === first, "Paging must retain existing project groups")
+            XCTAssertFalse(navigation.hasMoreProjects); XCTAssertFalse(navigation.isLoading); XCTAssertNil(navigation.error)
+            navigation.error = "Previous catalog read failed"
+            await navigation.searchThreads()
+            XCTAssertNil(navigation.error, "An idle failed search must still retry")
+            XCTAssertEqual(navigation.groups.count, 80)
+        }
+    }
+    @MainActor func testSearchRevertedDuringLoadingRetainsItsBrowsedResults() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<200).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }, "threads": (0..<200).map { ["id": "t\($0)", "projectId": "p\($0)", "title": "Prior conversation", "provider": "codex"] }])
+        let navigation = NavigationModel(store: store)
+        navigation.search = "Prior"
+        await navigation.searchThreads(); await navigation.refresh(append: true)
+        XCTAssertEqual(navigation.groups.count, 160)
+        let first = try XCTUnwrap(navigation.groups.first)
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        navigation.search = "Other"
+        let obsolete = Task { await navigation.searchThreads() }
+        for _ in 0..<100 { if navigation.isLoading { break }; try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(navigation.isLoading)
+        navigation.search = "Prior"
+        var startedSearch = false
+        let reverted = Task { startedSearch = true; await navigation.searchThreads() }
+        for _ in 0..<100 { if startedSearch { break }; try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(startedSearch)
+        release.signal(); await held.value; await obsolete.value; await reverted.value
+        XCTAssertEqual(navigation.groups.count, 160, "Returning to the displayed query must preserve all browsed pages")
+        XCTAssertTrue(navigation.groups.first === first)
+        XCTAssertFalse(navigation.isLoading); XCTAssertNil(navigation.error)
+        await navigation.refresh(append: true)
+        XCTAssertEqual(navigation.groups.count, 200, "The retained query must keep its next-page cursor")
+        navigation.search = "Other"; await navigation.searchThreads()
+        XCTAssertTrue(navigation.groups.isEmpty, "A subsequent changed query must still load")
+    }
+    @MainActor func testUnchangedSearchAllowsSelectedProjectRefreshToFinish() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Before"]], "threads": [["id": "t", "projectId": "p", "title": "Before", "provider": "codex"]]])
+        let navigation = NavigationModel(store: store)
+        await navigation.refresh()
+        let project = try XCTUnwrap(navigation.groups.first?.project)
+        await navigation.refresh(project: project)
+        try await store.write(["projects": [["id": "p", "title": "After", "iconPath": "new.png"]], "threads": [["id": "t", "projectId": "p", "title": "After", "provider": "codex"]]])
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        let refresh = Task { await navigation.refresh(project: project) }
+        for _ in 0..<100 { if navigation.isLoading { break }; try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(navigation.isLoading)
+        var startedSearch = false
+        let duplicate = Task { startedSearch = true; await navigation.searchThreads() }
+        for _ in 0..<100 { if startedSearch { break }; try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(startedSearch)
+        release.signal(); await held.value; await refresh.value; await duplicate.value
+        XCTAssertEqual(navigation.selectedProject?.id, "p")
+        XCTAssertEqual(navigation.selectedProject?.title, "After")
+        XCTAssertEqual(navigation.selectedProject?.iconPath, "new.png")
+        XCTAssertEqual(navigation.groups.map(\.project.id), ["p"])
+        XCTAssertEqual(navigation.groups.first?.threads.first?.thread.title, "After")
+        XCTAssertFalse(navigation.isLoading); XCTAssertNil(navigation.error)
+    }
     @MainActor func testNewChatUsesActiveConversationProjectIncludingSubagents() async throws {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "a", "title": "Alphabetic first"], ["id": "z", "title": "Working project"]], "threads": [
