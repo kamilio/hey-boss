@@ -14,10 +14,10 @@ private struct NativeWorkspace: NSViewRepresentable {
     let navigation: NavigationModel
     let conversation: ConversationModel
     private var sidebar: ProjectSidebar {
-        ProjectSidebar(navigation: navigation, currentProjectID: conversation.thread?.projectId, open: activate, newChat: newThread)
+        ProjectSidebar(navigation: navigation, currentProjectID: conversation.thread?.projectId, open: { activate($0, focusComposer: false) }, activate: { activate($0) }, newChat: newThread)
     }
     private var detail: ConversationView {
-        ConversationView(model: conversation, newThreadInProject: conversation.actions.newThread == nil ? nil : newThread, openSubagent: activate)
+        ConversationView(model: conversation, newThreadInProject: conversation.actions.newThread == nil ? nil : newThread, openSubagent: { activate($0) })
     }
     private func newThread(_ projectID: String?) {
         Task {
@@ -38,15 +38,15 @@ private struct NativeWorkspace: NSViewRepresentable {
         (split.arrangedSubviews[0] as? NSHostingView<ProjectSidebar>)?.rootView = sidebar
         (split.arrangedSubviews[1] as? NSHostingView<ConversationView>)?.rootView = detail
     }
-    private func activate(_ id: String) {
-        navigation.search = ""
+    private func activate(_ id: String, focusComposer: Bool = true) {
+        if focusComposer { navigation.search = "" }
         navigation.selectedThreadID = id
         let context = navigation.navigationContext
         Task {
             guard navigation.navigationContext == context, navigation.selectedThreadID == id else { return }
             if conversation.thread?.id != id || conversation.loading { await conversation.open(id) }
             guard navigation.navigationContext == context, navigation.selectedThreadID == id, let thread = conversation.thread, thread.id == id, !conversation.loading else { return }
-            conversation.composerFocusRequest += 1
+            if focusComposer { conversation.composerFocusRequest += 1 }
             await navigation.reveal(thread)
         }
     }

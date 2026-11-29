@@ -5,6 +5,7 @@ public struct ProjectSidebar: View {
     private enum PaletteMode: String, Identifiable { case commands, projects; var id: String { rawValue } }
     @Bindable var navigation: NavigationModel
     let currentProjectID: String?
+    private let open: (String) -> Void
     let activate: (String) -> Void
     let newChat: (String?) -> Void
     @State private var searchSelection: SidebarSearchSelection?
@@ -23,7 +24,7 @@ public struct ProjectSidebar: View {
     @State private var searchAction: (() -> Void)?
     public init(navigation: NavigationModel, currentProjectID: String? = nil, open: @escaping (String) -> Void, activate: ((String) -> Void)? = nil, newChat: @escaping (String?) -> Void) {
         self.currentProjectID = currentProjectID
-        self.navigation = navigation; self.activate = activate ?? open; self.newChat = newChat
+        self.navigation = navigation; self.open = open; self.activate = activate ?? open; self.newChat = newChat
     }
     public var body: some View {
         VStack(spacing: 0) {
@@ -82,7 +83,7 @@ public struct ProjectSidebar: View {
             }.padding(.horizontal, 8).padding(.bottom, 8)
             ZStack {
                 VStack(spacing: 0) {
-                    SidebarOutline(model: navigation, activate: activate, newChat: newChat).padding(.horizontal, 8)
+                    SidebarOutline(model: navigation, open: open, activate: activate, newChat: newChat).padding(.horizontal, 8)
                     if let error = navigation.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
                     if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8).disabled(navigation.isLoading) }
                 }.opacity(navigation.searchQuery.isEmpty ? 1 : 0).allowsHitTesting(navigation.searchQuery.isEmpty).accessibilityHidden(!navigation.searchQuery.isEmpty)
@@ -368,6 +369,7 @@ public struct ProjectSelector: View {
 
 private struct SidebarOutline: NSViewRepresentable {
     let model: NavigationModel
+    let open: (String) -> Void
     let activate: (String) -> Void
     let newChat: (String?) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -402,6 +404,7 @@ private struct SidebarOutline: NSViewRepresentable {
         let focusedItem = outline.item(atRow: outline.selectedRow), focusedRow = outline.selectedRow
         let focusedProjectID = (focusedItem as? ThreadNode)?.thread.projectId ?? (focusedItem as? MoreNode)?.group?.project.id
         let sameContext = c.projectID == model.selectedProject?.id
+        var navigationChanged = false
         var offset = scroll.contentView.bounds.origin
         c.applying = true; defer { c.applying = false }
         if c.revision != model.revision {
@@ -412,10 +415,12 @@ private struct SidebarOutline: NSViewRepresentable {
             let inset = row >= 0 ? offset.y - outline.rect(ofRow: row).minY : 0
             if c.groups.elementsEqual(model.groups, by: { $0 === $1 }) {
                 for group in model.groups where c.groupRevisions[group.project.id] != group.revision {
+                    navigationChanged = true
                     outline.reloadItem(group, reloadChildren: true)
                     if group.loaded && !c.collapsed.contains(group.project.id) { outline.expandItem(group) }
                 }
             } else {
+                navigationChanged = true
                 let expanded = Set(c.groups.filter { outline.isItemExpanded($0) }.map { $0.project.id })
                 outline.reloadData()
                 // Restore expansion together; per-project layout creates transient offscreen rows.
@@ -448,7 +453,10 @@ private struct SidebarOutline: NSViewRepresentable {
         if reveal || (activeChanged && (outline.window?.firstResponder !== outline || focusedItem == nil)), let id = model.selectedThreadID {
             for group in model.groups {
                 if let thread = group.thread(id: id) {
-                    if reveal { c.collapsed.remove(group.project.id); outline.expandItem(group) }
+                    if reveal {
+                        if !outline.isItemExpanded(group) { navigationChanged = true }
+                        c.collapsed.remove(group.project.id); outline.expandItem(group)
+                    }
                     selectedRow = outline.row(forItem: thread); break
                 }
             }
@@ -470,9 +478,22 @@ private struct SidebarOutline: NSViewRepresentable {
             (row as? SidebarRow)?.isCurrent = (outline.item(atRow: index) as? ThreadNode)?.thread.id == model.selectedThreadID && model.selectedThreadID != nil
         }
         (outline as? Outline)?.updateFocusAppearance()
+        if navigationChanged { c.rebuildThreadNavigation() }
     }
     private final class Outline: NSOutlineView {
         var clicking = false, keyboardFocus = true
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .shift],
+                  !event.isARepeat, window?.attachedSheet == nil,
+                  (window?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return super.performKeyEquivalent(with: event) }
+            let direction: Int
+            switch event.charactersIgnoringModifiers {
+            case "[", "{": direction = -1
+            case "]", "}": direction = 1
+            default: return super.performKeyEquivalent(with: event)
+            }
+            return (delegate as? Coordinator)?.navigateThread(direction) ?? false
+        }
         func updateFocusAppearance() {
             let visible = keyboardFocus && window?.firstResponder === self
             enumerateAvailableRowViews { row, _ in (row as? SidebarRow)?.showsKeyboardFocus = visible }
@@ -564,7 +585,35 @@ private struct SidebarOutline: NSViewRepresentable {
         var revealRequest = 0
         var projectID: String?
         var collapsed = Set<String>()
+        private var threadOrder: [String] = []
+        private var threadIndices: [String: Int] = [:]
+        private var collapsedThreadOffsets: [String: Int] = [:]
         init(_ owner: SidebarOutline) { self.owner = owner }
+        func rebuildThreadNavigation() {
+            threadOrder.removeAll(keepingCapacity: true); threadIndices.removeAll(keepingCapacity: true); collapsedThreadOffsets.removeAll(keepingCapacity: true)
+            for group in owner.model.groups {
+                let expanded = outline?.isItemExpanded(group) == true, offset = threadOrder.count
+                func include(_ node: ThreadNode) {
+                    let id = node.thread.id
+                    if expanded { threadIndices[id] = threadOrder.count; threadOrder.append(id) }
+                    else { collapsedThreadOffsets[id] = offset }
+                }
+                for node in group.threads { include(node) }
+                if let revealed = group.revealedThread { include(revealed) }
+            }
+        }
+        func navigateThread(_ direction: Int) -> Bool {
+            guard !owner.model.isLoading else { return false }
+            let next: Int
+            if let id = owner.model.selectedThreadID {
+                if let index = threadIndices[id] { next = index + direction }
+                // T3 keeps the current chat navigable inside an otherwise collapsed project.
+                else if let offset = collapsedThreadOffsets[id] { next = offset - (direction < 0 ? 1 : 0) }
+                else { return false }
+            } else { next = direction > 0 ? 0 : threadOrder.count - 1 }
+            guard threadOrder.indices.contains(next) else { return false }
+            owner.open(threadOrder[next]); return true
+        }
         func restoredItem(_ item: Any?, projectID: String?) -> Any? {
             if let group = item as? ProjectGroup { return owner.model.groups.first { $0.project.id == group.project.id } }
             if let node = item as? ThreadNode {
@@ -598,10 +647,11 @@ private struct SidebarOutline: NSViewRepresentable {
         func outlineViewItemDidExpand(_ notification: Notification) {
             guard !applying, let group = notification.userInfo?["NSObject"] as? ProjectGroup else { return }
             collapsed.remove(group.project.id)
+            rebuildThreadNavigation()
             if !group.loaded { Task { await owner.model.load(group) } }
         }
         func outlineViewItemDidCollapse(_ notification: Notification) {
-            if !applying, let group = notification.userInfo?["NSObject"] as? ProjectGroup { collapsed.insert(group.project.id) }
+            if !applying, let group = notification.userInfo?["NSObject"] as? ProjectGroup { collapsed.insert(group.project.id); rebuildThreadNavigation() }
         }
         func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool { true }
         func loadPage(_ more: MoreNode) {
