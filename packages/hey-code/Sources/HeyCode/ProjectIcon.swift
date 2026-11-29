@@ -25,7 +25,9 @@ actor ProjectIconCache {
     func entry(for key: Key) -> Entry? {
         guard !Task.isCancelled else { return nil }
         if let entry = cached(for: key) { return entry }
-        let image = Self.candidates(key).lazy.compactMap(Self.load).first ?? Self.sourceIcon(key)
+        // LazyCollection.first evaluates the winning transform twice; consume it once.
+        var images = Self.candidates(key).lazy.compactMap(Self.load).makeIterator()
+        let image = images.next() ?? Self.sourceIcon(key)
         let grayscale = image.flatMap(Self.grayscale)
         return entries.withLock { entries in
             let now = ProcessInfo.processInfo.systemUptime
