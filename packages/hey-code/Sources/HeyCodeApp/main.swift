@@ -214,6 +214,17 @@ import HeyCode
             window.appearance = NSAppearance(named: .aqua)
             try await Task.sleep(for: .milliseconds(150)); try await capture(window, path: directory + "/native-composer-list-light.png")
             window.appearance = NSAppearance(named: .darkAqua)
+            conversation.draft = "- [x] Verify keyboard navigation."
+            try await Task.sleep(for: .milliseconds(150))
+            editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+            guard let newline = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) else { throw CodeError(message: "Could not continue the native list fixture") }
+            try await capture(window, path: directory + "/native-composer-newline-before.png")
+            window.sendEvent(newline); try await Task.sleep(for: .milliseconds(150))
+            guard conversation.draft == "- [x] Verify keyboard navigation.\n- [ ] ", editor.selectedRange() == NSRange(location: conversation.draft.utf16.count, length: 0), window.firstResponder === editor else { throw CodeError(message: "Native task continuation did not preserve the draft and caret") }
+            try await capture(window, path: directory + "/native-composer-newline.png")
+            window.appearance = NSAppearance(named: .aqua)
+            try await Task.sleep(for: .milliseconds(150)); try await capture(window, path: directory + "/native-composer-newline-light.png")
+            window.appearance = NSAppearance(named: .darkAqua)
             conversation.draft = (1...12).map { "\($0). Check input sizing, keyboard focus, and draft recovery." }.joined(separator: "\n")
             try await Task.sleep(for: .milliseconds(250))
             try await capture(window, path: directory + "/native-composer-multiline.png")

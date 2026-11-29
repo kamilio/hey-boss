@@ -3,6 +3,107 @@ import XCTest
 @testable import HeyCode
 
 final class ComposerEditingTests: XCTestCase {
+    func testListNewlinesMatchReferenceContinuationAndEmptyItems() {
+        let cases: [(String, String?)] = [
+            ("- item|", "- item\n- |"), ("+ item|", "+ item\n+ |"), ("* item|", "* item\n* |"),
+            ("- [x] done|", "- [x] done\n- [ ] |"), ("- [X] done|", "- [X] done\n- [ ] |"),
+            ("- [ ] task|", "- [ ] task\n- [ ] |"), ("-  [x] text|", "-  [x] text\n- |"),
+            ("001) item|\n002) next", "001) item\n002) |\n003) next"),
+            ("1. ab|cd\n2. next", "1. ab\n2. |cd\n3. next"),
+            ("- |", "|"), ("-|", nil), ("1.|", nil), ("- | ", nil),
+            ("- \u{FEFF}|", "|"), ("- \u{0085}|", "- \u{0085}\n- |"),
+            ("1. parent\n   - |\n2. next", "1. parent\n2. |\n3. next"),
+            ("- parent\n  - [x] |", "- parent\n- |"),
+            ("- [x] parent\n  4) |", "- [x] parent\n- [ ] |"),
+            ("- parent\n\n  - |", "- parent\n\n|"),
+            ("\t- item|", "\t- item\n\t- |"),
+            ("🐕\n9. naïve 🦀|\n10. next", "🐕\n9. naïve 🦀\n10. |\n11. next"),
+            ("1|. item", nil), ("1. |\n2. next", "|\n2. next"), ("1. parent\n   2. |  ", nil),
+            ("```\n- item|\n```", "```\n- item\n- |\n```"),
+            ("9007199254740991. item|\n2. next", "9007199254740991. item\n9007199254740992. |\n2. next"),
+        ]
+        for (marked, expected) in cases {
+            let caret = (marked as NSString).range(of: "|").location
+            let text = (marked as NSString).replacingCharacters(in: NSRange(location: caret, length: 1), with: "") as NSString
+            guard let edit = ComposerList.newline(text, selection: NSRange(location: caret, length: 0)) else {
+                XCTAssertNil(expected, marked); continue
+            }
+            let result = text.replacingCharacters(in: edit.range, with: edit.replacement) as NSString
+            XCTAssertEqual(result.replacingCharacters(in: NSRange(location: edit.cursor, length: 0), with: "|"), expected, marked)
+        }
+        XCTAssertNil(ComposerList.newline("- item", selection: NSRange(location: 2, length: 4)))
+        XCTAssertNil(ComposerList.newline("- item", selection: NSRange(location: NSNotFound, length: 0)))
+    }
+
+    @MainActor func testListNewlinesKeepSendShortcutsAndUndo() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex", "status": "running"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        var sent: [[String]] = []
+        conversation.actions.send = { _, text, mode in sent.append([text, mode]) }
+        await navigation.refresh(); await conversation.open("t"); conversation.draft = "- item"
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(200))
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let editor = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.makeFirstResponder(editor)); editor.setSelectedRange(NSRange(location: 6, length: 0))
+        func key(_ modifiers: NSEvent.ModifierFlags, code: UInt16 = 36) async throws {
+            let characters = code == 76 ? "\u{3}" : "\r"
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            if modifiers.contains(.command) { XCTAssertTrue(window.performKeyEquivalent(with: event)) }
+            else { window.sendEvent(event) }
+            try await Task.sleep(for: .milliseconds(75))
+        }
+        func draft(_ text: String, caret: Int? = nil) async throws {
+            conversation.draft = text; try await Task.sleep(for: .milliseconds(75))
+            XCTAssertTrue(window.makeFirstResponder(editor))
+            editor.setSelectedRange(NSRange(location: caret ?? text.utf16.count, length: 0))
+        }
+        try await key(.shift)
+        XCTAssertEqual(conversation.draft, "- item\n- ")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 9, length: 0))
+        XCTAssertTrue(window.firstResponder === editor); XCTAssertTrue(sent.isEmpty)
+        editor.undoManager?.undo(); try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(conversation.draft, "- item")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 6, length: 0))
+        editor.undoManager?.redo(); try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(conversation.draft, "- item\n- ")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 9, length: 0))
+        try await key(.shift)
+        XCTAssertEqual(conversation.draft, "- item\n", "A newline on an empty top-level item exits the list")
+
+        try await draft("- [x] done")
+        try await key(.option, code: 76)
+        XCTAssertEqual(conversation.draft, "- [x] done\n- [ ] ")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 17, length: 0))
+        try await draft("01. parent\n    - \n02. sibling", caret: 17)
+        try await key(.shift)
+        XCTAssertEqual(conversation.draft, "01. parent\n02. \n03. sibling")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 15, length: 0))
+        editor.undoManager?.undo(); try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(conversation.draft, "01. parent\n    - \n02. sibling")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 17, length: 0))
+
+        try await draft("- item")
+        editor.setSelectedRange(NSRange(location: 2, length: 4))
+        try await key(.shift)
+        XCTAssertEqual(conversation.draft, "- \n", "A selection uses ordinary newline replacement")
+        try await draft("- item")
+        editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await key(.shift)
+        XCTAssertFalse(conversation.draft.contains("\n- "), "Composition must not trigger list continuation")
+        editor.unmarkText(); XCTAssertTrue(sent.isEmpty)
+        try await draft("- send this list")
+        try await key([])
+        XCTAssertEqual(sent, [["- send this list", "steer"]]); XCTAssertTrue(conversation.draft.isEmpty)
+        try await draft("- send with alternate delivery")
+        try await key(.command)
+        XCTAssertEqual(sent.last, ["- send with alternate delivery", "queue"])
+        XCTAssertTrue(conversation.draft.isEmpty)
+    }
+
     func testPlainListEditsMatchReferencePrefixesAndCaretPositions() {
         let cases: [(String, Bool, String?)] = [
             ("- item|", false, "  - item|"),

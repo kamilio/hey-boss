@@ -279,16 +279,22 @@ private struct ComposerField: NSViewRepresentable {
             }
         }
         override func keyDown(with event: NSEvent) {
-            if event.keyCode == 48, event.modifierFlags.intersection([.command, .option, .control]).isEmpty, !hasMarkedText() {
-                if isEditable, let edit = ComposerList.edit(string as NSString, selection: selectedRange(), outdent: event.modifierFlags.contains(.shift)) {
+            let flags = event.modifierFlags
+            let tab = event.keyCode == 48 && flags.intersection([.command, .option, .control]).isEmpty
+            let newline = [36, 76].contains(event.keyCode) && flags.intersection([.command, .control]).isEmpty && !flags.intersection([.shift, .option]).isEmpty
+            if tab || newline, !hasMarkedText() {
+                let edit = isEditable ? (tab ? ComposerList.edit(string as NSString, selection: selectedRange(), outdent: flags.contains(.shift)) : ComposerList.newline(string as NSString, selection: selectedRange())) : nil
+                if let edit {
                     breakUndoCoalescing()
                     replaceListText(in: edit.range, with: edit.replacement, selection: NSRange(location: edit.cursor, length: 0))
                     breakUndoCoalescing()
                     return
                 }
-                if event.modifierFlags.contains(.shift) { window?.selectPreviousKeyView(self) }
-                else { window?.selectNextKeyView(self) }
-                return
+                if tab {
+                    if flags.contains(.shift) { window?.selectPreviousKeyView(self) }
+                    else { window?.selectNextKeyView(self) }
+                    return
+                }
             }
             if submit(event) { return }
             super.keyDown(with: event)
