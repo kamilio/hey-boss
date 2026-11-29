@@ -44,6 +44,12 @@ enum CodeColor {
             ? NSColor(srgbRed: 163/255, green: 163/255, blue: 163/255, alpha: 1)
             : NSColor(srgbRed: 113/255, green: 113/255, blue: 123/255, alpha: 1)
     }
+    // T3 mixes the sidebar's muted foreground at 85% with its background.
+    static let sidebarIcon = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 138.55/255, green: 138.55/255, blue: 138.55/255, alpha: 1)
+            : NSColor(srgbRed: 133.55/255, green: 133.55/255, blue: 142.05/255, alpha: 1)
+    }
     static let destructive = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             ? NSColor(srgbRed: 251/255, green: 65/255, blue: 74/255, alpha: 1)
@@ -53,6 +59,11 @@ enum CodeColor {
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             ? NSColor(srgbRed: 241/255, green: 243/255, blue: 247/255, alpha: 0.08)
             : NSColor(srgbRed: 252/255, green: 252/255, blue: 252/255, alpha: 1)
+    }
+    static let sidebarControlHover = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 25/255, green: 26/255, blue: 29/255, alpha: 1)
+            : NSColor(srgbRed: 244/255, green: 244/255, blue: 245/255, alpha: 1)
     }
     static let sidebarSelection = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua

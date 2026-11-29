@@ -394,6 +394,15 @@ import HeyCode
             window.appearance = NSAppearance(named: .aqua)
             try await Task.sleep(for: .milliseconds(200))
             try await capture(window, path: directory + "/native-sidebar-search-light.png")
+            guard let tabToClear = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48) else { throw CodeError(message: "Could not focus clear search") }
+            window.sendEvent(tabToClear)
+            for (name, appearance) in [("native-header-clear-focus", NSAppearance.Name.darkAqua), ("native-header-clear-focus-light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(200))
+                try await capture(window, path: directory + "/\(name).png")
+            }
+            if let content = window.contentView,
+               let field = descendants(content).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "sidebar-search" }) { window.makeFirstResponder(field) }
             window.appearance = NSAppearance(named: .darkAqua)
             if let project = navigation.groups.first(where: { $0.project.id == "poe" })?.project {
                 await navigation.refresh(project: project)
@@ -488,6 +497,14 @@ import HeyCode
         try await Task.sleep(for: .milliseconds(300)); try await captureSelector("native-project-empty")
         try await closeProjectSelector(selector)
         try await capture(window, path: directory + "/native-project-selector-keyboard-focus.png")
+        guard let tabToNewThread = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48) else { throw CodeError(message: "Could not focus new thread") }
+        window.sendEvent(tabToNewThread)
+        for (name, appearance) in [("native-header-new-thread-focus", NSAppearance.Name.darkAqua), ("native-header-new-thread-focus-light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/\(name).png")
+        }
+        window.appearance = NSAppearance(named: .darkAqua)
         if value("--fixture") != nil, let navigation, let conversation {
             let children = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             children.title = "Subagents"; children.appearance = NSAppearance(named: .darkAqua); children.isReleasedWhenClosed = false

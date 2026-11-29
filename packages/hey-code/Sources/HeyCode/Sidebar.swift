@@ -11,9 +11,11 @@ public struct ProjectSidebar: View {
     @State private var searchScrollRequest = 0
     @State private var searchHovered = false
     @State private var searchFocused = false
+    @FocusState private var clearFocused: Bool
     @FocusState private var projectFocused: Bool
+    @FocusState private var newThreadFocused: Bool
     @State private var projectKeyboardFocus = true
-    @State private var projectHovered = false
+    @State private var newThreadKeyboardFocus = true
     @State private var choosing = false
     @State private var palette: PaletteMode?
     @State private var preparingNewThread = false
@@ -31,16 +33,23 @@ public struct ProjectSidebar: View {
             }.padding(.leading, 84).padding(.trailing, 18).frame(height: 52)
             HStack(spacing: 4) {
                 HStack(spacing: 8) {
-                    Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText))
+                    Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.sidebarIcon))
                     SidebarSearchField(text: $navigation.search, focused: $searchFocused, command: searchCommand).frame(maxWidth: .infinity)
                     if !navigation.search.isEmpty {
                         Button { navigation.search = ""; searchFocused = true } label: {
-                            Image(systemName: "xmark").resizable().frame(width: 12, height: 12)
-                        }.buttonStyle(.plain).foregroundStyle(Color(nsColor: CodeColor.mutedText)).accessibilityLabel("Clear thread search")
+                            Image(nsImage: CodeIcon.close).resizable().frame(width: 12, height: 12).frame(width: 20, height: 20).contentShape(Rectangle())
+                        }.buttonStyle(SidebarHeaderButtonStyle(focused: clearFocused, compact: true))
+                            .focusable(interactions: .edit).focusEffectDisabled().focused($clearFocused)
+                            .onKeyPress(keys: [.space, .return], phases: [.down, .repeat]) { press in
+                                if press.phase == .down { navigation.search = ""; searchFocused = true }
+                                return .handled
+                            }
+                            .accessibilityLabel("Clear thread search")
+                            .accessibilityIdentifier("clear-thread-search")
                     }
                 }.padding(.horizontal, 8).frame(height: 32)
-                    .background(Color.primary.opacity(searchFocused ? 0.045 : searchHovered ? 0.025 : 0), in: RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(searchFocused ? Color.accentColor.opacity(0.5) : .clear, lineWidth: 1))
+                    .background(searchFocused || clearFocused || searchHovered ? Color(nsColor: CodeColor.sidebarHover) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(searchFocused || clearFocused ? Color(nsColor: CodeColor.pickerFocusRing).opacity(0.7) : .clear, lineWidth: 1))
                     .onHover { searchHovered = $0 }
                 HStack(spacing: 0) {
                     Button { projectKeyboardFocus = NSApp.currentEvent?.type == .keyDown; choosing.toggle() } label: {
@@ -49,10 +58,7 @@ public struct ProjectSidebar: View {
                             else { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16) }
                         }.frame(width: 28, height: 28).contentShape(Rectangle())
                     }
-                        .buttonStyle(.plain).foregroundStyle(Color(nsColor: projectHovered ? CodeColor.sidebarText : CodeColor.mutedText))
-                        .background(projectHovered ? Color(nsColor: CodeColor.sidebarHover) : .clear, in: RoundedRectangle(cornerRadius: 8))
-                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(projectFocused && projectKeyboardFocus && !choosing ? Color.accentColor : .clear, lineWidth: 2))
-                        .onHover { projectHovered = $0 }
+                        .buttonStyle(SidebarHeaderButtonStyle(focused: projectFocused && projectKeyboardFocus && !choosing))
                         .focusable(interactions: .edit).focusEffectDisabled().focused($projectFocused)
                         .onChange(of: projectFocused) { _, focused in if !focused { projectKeyboardFocus = true } }
                         .onKeyPress(keys: [.space, .return, .upArrow, .downArrow]) { _ in projectKeyboardFocus = true; choosing = true; return .handled }
@@ -61,14 +67,17 @@ public struct ProjectSidebar: View {
                         .background(ProjectPopover(presented: $choosing, store: navigation.store, selected: navigation.selectedProject?.id, choose: { project in
                             Task { await navigation.refresh(project: project) }
                         }, restoreFocus: { projectKeyboardFocus = true; projectFocused = true }))
-                    Button {
-                        if NSApp.currentEvent?.modifierFlags.contains(.shift) == true { newChat(nil) }
-                        else if let project = navigation.selectedProject { newChat(project.id) }
-                        else { beginNewThread() }
-                    } label: { Image(nsImage: CodeIcon.newThread).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
-                        .buttonStyle(.plain).foregroundStyle(Color(nsColor: CodeColor.mutedText)).accessibilityLabel("New thread").help("New thread (⌘N)")
+                    Button { newThreadKeyboardFocus = NSApp.currentEvent?.type == .keyDown; activateNewThread() } label: { Image(nsImage: CodeIcon.newThread).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
+                        .buttonStyle(SidebarHeaderButtonStyle(focused: newThreadFocused && newThreadKeyboardFocus))
+                        .focusable(interactions: .edit).focusEffectDisabled().focused($newThreadFocused)
+                        .onChange(of: newThreadFocused) { _, focused in if !focused { newThreadKeyboardFocus = true } }
+                        .onKeyPress(keys: [.space, .return], phases: [.down, .repeat]) { press in
+                            if press.phase == .down { newThreadKeyboardFocus = true; activateNewThread() }
+                            return .handled
+                        }
+                        .accessibilityLabel("New thread").help("New thread (⌘N)")
                         .accessibilityIdentifier("new-thread-trigger")
-                        .disabled(preparingNewThread || navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProject == nil && navigation.selectedThreadID == nil))
+                        .disabled(newThreadDisabled)
                 }
             }.padding(.horizontal, 8).padding(.bottom, 8)
             ZStack {
@@ -106,6 +115,15 @@ public struct ProjectSidebar: View {
                 if !navigation.searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }; guard !Task.isCancelled else { return }; await navigation.searchThreads()
             }
             .onDisappear { newThreadRequest += 1; preparingNewThread = false }
+    }
+    private var newThreadDisabled: Bool {
+        preparingNewThread || navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProject == nil && navigation.selectedThreadID == nil)
+    }
+    private func activateNewThread() {
+        guard !newThreadDisabled else { return }
+        if NSApp.currentEvent?.modifierFlags.contains(.shift) == true { newChat(nil) }
+        else if let project = navigation.selectedProject { newChat(project.id) }
+        else { beginNewThread() }
     }
     private func beginNewThread() {
         guard !navigation.creatingThread, !navigation.isLoading, !preparingNewThread, palette == nil else { return }
@@ -152,6 +170,23 @@ public struct ProjectSidebar: View {
         else if let id = searchSelection, navigation.searchResultIndices[id] != nil { navigation.search = ""; activate(id) }
     }
 
+}
+
+private struct SidebarHeaderButtonStyle: ButtonStyle {
+    var focused = false
+    var compact = false
+    @State private var hovered = false
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        let highlighted = enabled && (hovered || configuration.isPressed)
+        let surface = compact ? CodeColor.sidebarControlHover : configuration.isPressed ? CodeColor.sidebarSelection : CodeColor.sidebarHover
+        return configuration.label
+            .foregroundStyle(Color(nsColor: highlighted ? CodeColor.sidebarText : compact ? CodeColor.mutedText : CodeColor.sidebarIcon))
+            .background(highlighted ? Color(nsColor: surface) : .clear, in: RoundedRectangle(cornerRadius: compact ? 4 : 8))
+            .overlay(RoundedRectangle(cornerRadius: compact ? 4 : 8).inset(by: compact ? 1 : 0).strokeBorder(enabled && focused ? Color(nsColor: CodeColor.pickerFocusRing) : .clear, lineWidth: 2))
+            .opacity(enabled ? 1 : 0.64)
+            .onHover { hovered = $0 }
+    }
 }
 
 public struct ProjectSelector: View {

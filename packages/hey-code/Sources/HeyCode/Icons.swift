@@ -3,6 +3,7 @@ import AppKit
 // T3's controls and provider marks, bundled as native vector images.
 enum CodeIcon {
     static let search = load("search")
+    static let close = load("x")
     static let folder = load("folder")
     static let newThread = load("square-pen")
     static let conversation = load("message-square")
