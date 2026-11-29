@@ -110,14 +110,18 @@ final class ComposerActionTests: XCTestCase {
         NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
         defer { NSApp.accessibilitySetValue(false, forAttribute: .init(rawValue: "AXEnhancedUserInterface")) }
         let store = try await HistoryStore(path: ":memory:")
-        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Running", "provider": "codex", "status": "running"]]])
+        let effort = "Extended reasoning budget"
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Running", "provider": "codex", "status": "running", "model": "long", "effort": effort]]])
         let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        conversation.models = [ChatModel(id: "long", provider: "codex", title: "Workspace inference / GPT-6 Astra / Long model alias", efforts: [effort])]
+        conversation.actions.configureModel = { _, _, _ in }
         var finish: CheckedContinuation<Void, Never>?, stopCount = 0, sent: [String] = []
         defer { finish?.resume() }
         conversation.actions.stop = { _ in stopCount += 1; await withCheckedContinuation { finish = $0 } }
         conversation.actions.send = { _, text, _ in sent.append(text) }
         await navigation.refresh(); await conversation.open("t")
         let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.setContentSize(NSSize(width: 800, height: 550))
         window.makeKeyAndOrderFront(nil); defer { window.close() }
         func settle() async throws { try await Task.sleep(for: .milliseconds(80)); window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded() }
         func primary() throws -> NSObject { try XCTUnwrap(control("composer-primary-action", in: window)) }
@@ -134,6 +138,11 @@ final class ComposerActionTests: XCTestCase {
         let sendFrame = try XCTUnwrap(primary() as? NSAccessibilityElementProtocol).accessibilityFrame()
         XCTAssertEqual(stopFrame.width, 32, accuracy: 1); XCTAssertEqual(sendFrame.width, 32, accuracy: 1)
         XCTAssertEqual(stopFrame.minX - sendFrame.maxX, 8, accuracy: 1)
+        let modelFrame = try XCTUnwrap(control("model-picker-trigger", in: window) as? NSAccessibilityElementProtocol).accessibilityFrame()
+        let surfaceFrame = try XCTUnwrap(control("message-composer-surface", in: window) as? NSAccessibilityElementProtocol).accessibilityFrame()
+        XCTAssertLessThanOrEqual(modelFrame.width, 364)
+        XCTAssertGreaterThanOrEqual(modelFrame.minX, surfaceFrame.minX + 7, "Long names must fit inside the narrow composer with both actions visible")
+        XCTAssertEqual(sendFrame.minX - modelFrame.maxX, 8, accuracy: 1)
         try click(stop, in: window); try await settle(); XCTAssertEqual(stopCount, 1)
         let acknowledgement = try XCTUnwrap(finish); finish = nil; acknowledgement.resume()
         try await settle()

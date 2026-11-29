@@ -273,6 +273,17 @@ import HeyCode
             conversation.draft = "Continue with the next native interface pass."
             try await Task.sleep(for: .milliseconds(200))
             try await capture(window, path: directory + "/native-composer-long-model.png")
+            let effort = conversation.thread?.effort
+            try await store.write(["threads": [["id": "core-0", "projectId": "core", "title": "Project navigation", "provider": "codex", "effort": "Extended reasoning budget"]]])
+            await conversation.refreshLatest()
+            for (name, appearance) in [("native-composer-long-labels", NSAppearance.Name.darkAqua), ("native-composer-long-labels-light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(200))
+                try await capture(window, path: directory + "/\(name).png")
+            }
+            window.appearance = NSAppearance(named: .darkAqua)
+            try await store.write(["threads": [["id": "core-0", "projectId": "core", "title": "Project navigation", "provider": "codex", "effort": effort as Any? ?? NSNull()]]])
+            await conversation.refreshLatest()
             conversation.models = models; conversation.draft = ""
             window.setContentSize(NSSize(width: 1260, height: 880))
             if let navigation {

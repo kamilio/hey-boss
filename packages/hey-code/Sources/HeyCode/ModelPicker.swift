@@ -36,7 +36,7 @@ struct ModelControl: View {
             } else { label }
         }.font(.system(size: 14, weight: .medium)).lineLimit(1)
             .frame(height: 28).opacity(disabled ? 0.64 : 1)
-            .background(canChoose && !disabled && (hovering || choosing) ? Color.primary.opacity(0.07) : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .background(canChoose && !disabled && (hovering || choosing) ? Color(nsColor: CodeColor.commandSelection) : .clear, in: RoundedRectangle(cornerRadius: 8))
             .onHover { hovering = $0 }
             .onChange(of: model.thread?.id) { _, _ in choosing = false }
     }
@@ -46,10 +46,13 @@ struct ModelControl: View {
                 if model.configuringModel { ProgressView().controlSize(.small) }
                 else { Image(nsImage: model.thread?.provider == "claude" ? CodeIcon.claude : CodeIcon.openAI).resizable().foregroundStyle(model.thread?.provider == "claude" ? Color(red: 215/255, green: 119/255, blue: 87/255) : Color(nsColor: CodeColor.mutedText)) }
             }.frame(width: 16, height: 16)
-            Text(title).foregroundStyle(Color(nsColor: CodeColor.text).opacity(hovering || choosing ? 1 : 0.8))
+            ModelLabelWidth(maximum: 224) {
+                Text(title).foregroundStyle(Color(nsColor: CodeColor.text).opacity(hovering || choosing ? 1 : 0.8))
+            }
             if displaysEffort {
-                Text(model.thread?.effort?.capitalized ?? "Default").foregroundStyle(Color(nsColor: hovering || choosing ? CodeColor.text : CodeColor.mutedText))
-                    .fixedSize().padding(.leading, -2)
+                ModelLabelWidth(maximum: 96) {
+                    Text(model.thread?.effort?.capitalized ?? "Default").foregroundStyle(Color(nsColor: hovering || choosing ? CodeColor.text : CodeColor.mutedText))
+                }.padding(.leading, -2)
             }
         }.padding(.horizontal, 9).frame(height: 28).contentShape(Rectangle())
     }
@@ -60,6 +63,19 @@ struct ModelControl: View {
     private func close() {
         choosing = false
         if presentedThreadID == model.thread?.id && !model.loading { model.composerFocusRequest += 1 }
+    }
+}
+
+// A maximum frame expands short names; keep their natural width while allowing compression.
+private struct ModelLabelWidth: Layout {
+    let maximum: CGFloat
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let label = subviews.first else { return .zero }
+        let width = min(maximum, proposal.width ?? label.sizeThatFits(.unspecified).width)
+        return label.sizeThatFits(ProposedViewSize(width: width, height: proposal.height))
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
 
