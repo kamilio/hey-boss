@@ -172,6 +172,31 @@ final class ProjectIconTests: XCTestCase {
             XCTAssertTrue(reused?.grayscale === grayscale, "Hover consumers must reuse the same decoded grayscale thumbnail")
         }
     }
+    @MainActor func testReusedViewHonorsTheSharedCacheExpiry() async throws {
+        _ = NSApplication.shared
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("favicon.png"), project = project(root)
+        try png(path, red: 1, green: 0)
+        let loaded = await ProjectIconCache.shared.entry(for: .init(project))
+        let entry = try XCTUnwrap(loaded)
+        // Consume a nearly expired thumbnail, as a row would after scrolling it into view.
+        let delay = max(0, entry.expires - ProcessInfo.processInfo.systemUptime - 10)
+        try await Task.sleep(for: .seconds(delay))
+        let view = ProjectIconView(frame: NSRect(x: 0, y: 0, width: 16, height: 16))
+        view.configure(project); defer { view.reset() }
+        func pixels(_ icon: ProjectIconView) throws -> [UInt8] {
+            var rect = icon.bounds
+            return try pixel(XCTUnwrap(icon.image?.cgImage(forProposedRect: &rect, context: nil, hints: nil)))
+        }
+        XCTAssertGreaterThan(try pixels(view)[0], 240)
+        try png(path, red: 0, green: 1)
+        try await Task.sleep(for: .seconds(max(0, entry.expires - ProcessInfo.processInfo.systemUptime) + 0.05))
+        // Another row refreshes the shared entry; an existing row must use that same image.
+        let refreshed = await ProjectIconCache.shared.entry(for: .init(project))
+        XCTAssertGreaterThan(try pixel(XCTUnwrap(refreshed?.image))[1], 240)
+        view.configure(project)
+        XCTAssertGreaterThan(try pixels(view)[1], 240, "A view must not extend the lifetime of an already cached icon by another minute")
+    }
     @MainActor func testGrayscaleSwitchingAndReuseDoNotReloadOrRestoreOldImages() async throws {
         _ = NSApplication.shared
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }

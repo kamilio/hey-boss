@@ -122,7 +122,7 @@ final class ProjectIconView: NSImageView {
     private var task: Task<Void, Never>?
     private var colorImage: NSImage?
     private var grayscaleImage: NSImage?
-    private var requestedAt: TimeInterval = 0
+    private var expiresAt: TimeInterval = 0
     private var monogram = "PR"
     private var colorIndex = 11
     override init(frame: NSRect) {
@@ -141,10 +141,10 @@ final class ProjectIconView: NSImageView {
         if monogram != fallback.text || colorIndex != fallback.color {
             monogram = fallback.text; colorIndex = fallback.color; needsDisplay = true
         }
-        guard key != next || now - requestedAt >= 60 else { return }
+        guard key != next || now >= expiresAt else { return }
         task?.cancel(); task = nil
         if key != next { apply(nil) }
-        key = next; requestedAt = now; contentTintColor = nil; needsDisplay = true
+        key = next; expiresAt = now + 60; contentTintColor = nil; needsDisplay = true
         if let cached = ProjectIconCache.shared.cached(for: next) {
             apply(cached)
             return
@@ -156,6 +156,7 @@ final class ProjectIconView: NSImageView {
         }
     }
     private func apply(_ entry: ProjectIconCache.Entry?) {
+        expiresAt = entry?.expires ?? 0
         colorImage = entry?.image.map { NSImage(cgImage: $0, size: .zero) }
         grayscaleImage = entry?.grayscale.map { NSImage(cgImage: $0, size: .zero) }
         image = isGrayscale ? grayscaleImage : colorImage
