@@ -155,13 +155,15 @@ public struct ProjectSidebar: View {
 }
 
 public struct ProjectSelector: View {
-    private enum Selection: Hashable { case all, project(String), more, retry }
+    private typealias Selection = ProjectPickerSelection
     let store: HistoryStore
     let selected: String?
     let choose: (Project?) -> Void
     var maximumHeight: CGFloat = 368
     @State private var query = ""
     @State private var projects: [Project] = []
+    @State private var projectIndices: [String: Int] = [:]
+    @State private var projectsRevision = 0
     @State private var currentProject: Project?
     @State private var cursor: Project?
     @State private var selection: Selection?
@@ -174,17 +176,7 @@ public struct ProjectSelector: View {
     @State private var error: (message: String, append: Bool)?
     private var searchQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var resultsCurrent: Bool { loadedQuery == searchQuery }
-    private var visibleProjects: [Project] {
-        guard loadedQuery?.isEmpty == true, let currentProject else { return projects }
-        return [currentProject] + projects.filter { $0.id != currentProject.id }
-    }
-    private var listHeight: CGFloat { min(max(40, maximumHeight - 43), max(40, CGFloat(visibleProjects.count + (loadedQuery?.isEmpty == true ? 1 : 0) + (hasMore || error != nil ? 1 : 0)) * 32 + 8)) }
-    private var selectedBadge: some View {
-        Image(nsImage: CodeIcon.check).resizable().frame(width: 8, height: 8).foregroundStyle(.white)
-            .frame(width: 12, height: 12).background(Color.blue, in: Circle())
-            .background(Circle().fill(Color(nsColor: CodeColor.popover)).padding(-2))
-            .offset(x: 4, y: 4).accessibilityHidden(true)
-    }
+    private var listHeight: CGFloat { min(max(40, maximumHeight - 43), max(40, CGFloat(projects.count + (loadedQuery?.isEmpty == true ? 1 : 0) + (hasMore || error != nil ? 1 : 0)) * 32 + 8)) }
     public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
     public var body: some View {
         VStack(spacing: 0) {
@@ -193,70 +185,16 @@ public struct ProjectSelector: View {
             }
                 .frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6)
             Divider().opacity(0.5).frame(height: 1).padding(.horizontal, 12)
-            ScrollViewReader { scroll in
-                List {
-                    if let error {
-                        Button(action: retry) {
-                            HStack(spacing: 8) {
-                                Image(nsImage: CodeIcon.refresh).resizable().frame(width: 16, height: 16)
-                                Text("Couldn’t load projects").font(.system(size: 14)).lineLimit(1)
-                                Spacer(minLength: 0)
-                                Text("Retry").font(.system(size: 12))
-                            }.foregroundStyle(Color(nsColor: CodeColor.destructive))
-                                .frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
-                        }.buttonStyle(.plain).disabled(loading).id(Selection.retry).help(error.message)
-                            .accessibilityLabel("Couldn’t load projects. Retry").accessibilityIdentifier("project-selector-retry")
-                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
-                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .retry ? 0.09 : 0)))
-                            .onContinuousHover { hover(.retry, phase: $0) }
-                    }
-                    if loadedQuery?.isEmpty == true {
-                        Button { if resultsCurrent { choose(nil) } } label: {
-                            HStack(spacing: 8) {
-                                Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText))
-                                    .overlay(alignment: .bottomTrailing) { if selected == nil { selectedBadge } }
-                                Text("All projects").font(.system(size: 14)).lineLimit(1); Spacer()
-                            }
-                                .frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
-                        }.buttonStyle(.plain).id(Selection.all)
-                            .accessibilityAddTraits(selected == nil ? .isSelected : [])
-                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
-                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .all ? 0.09 : 0)))
-                            .onContinuousHover { hover(.all, phase: $0) }
-                    }
-                    ForEach(visibleProjects) { project in
-                        Button { if resultsCurrent { choose(project) } } label: {
-                            HStack(spacing: 8) {
-                                ProjectIcon(project: project).frame(width: 16, height: 16)
-                                    .overlay(alignment: .bottomTrailing) { if project.id == selected { selectedBadge } }
-                                Text(project.title).font(.system(size: 14)).lineLimit(1)
-                                Spacer(minLength: 0)
-                            }.frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
-                        }.buttonStyle(.plain).id(Selection.project(project.id))
-                            .help(([project.title, project.environment, project.path].filter { !$0.isEmpty }).joined(separator: " · "))
-                            .accessibilityHint(([project.environment, project.path].filter { !$0.isEmpty }).joined(separator: " · "))
-                            .accessibilityAddTraits(project.id == selected ? .isSelected : [])
-                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
-                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .project(project.id) ? 0.09 : 0)))
-                            .onContinuousHover { hover(.project(project.id), phase: $0) }
-                    }
-                    if hasMore && error == nil {
-                        Button { Task { await load(append: true) } } label: {
-                            HStack(spacing: 8) { Image(nsImage: CodeIcon.more).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText)); Text("More projects").font(.system(size: 14)); Spacer() }
-                                .frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
-                        }.buttonStyle(.plain).disabled(loading || !resultsCurrent).id(Selection.more)
-                            .accessibilityAddTraits(selection == .more ? .isSelected : [])
-                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
-                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .more ? 0.09 : 0)))
-                            .onContinuousHover { hover(.more, phase: $0) }
-                    }
-                }.id(loadedQuery).listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 32)
+            ProjectSelectorRows(projects: projects, indices: projectIndices, revision: projectsRevision,
+                selected: selected, selection: selection, showsAll: loadedQuery?.isEmpty == true,
+                hasMore: hasMore, error: error?.message, loading: loading, resultsCurrent: resultsCurrent,
+                scrollRequest: scrollRequest, choose: { value in selection = value; chooseSelection() }, hover: hover)
                 .padding(4)
-                .overlay(alignment: .top) {
-                    if error == nil && resultsCurrent && projects.isEmpty && !searchQuery.isEmpty { Text("No matching projects.").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(maxWidth: .infinity, maxHeight: .infinity) }
-                }
-                .onChange(of: scrollRequest) { _, _ in if let selection { scroll.scrollTo(selection) } }
-            }.frame(height: listHeight)
+                .overlay {
+                    if error == nil && resultsCurrent && projects.isEmpty && !searchQuery.isEmpty {
+                        Text("No matching projects.").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }.frame(height: listHeight)
         }.frame(width: 288).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.popover)).presentationBackground(Color(nsColor: CodeColor.popover))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: CodeColor.text).opacity(0.1), lineWidth: 1))
             .onChange(of: query) { _, _ in
@@ -280,24 +218,19 @@ public struct ProjectSelector: View {
         }
         return true
     }
-    private func hover(_ value: Selection, phase: HoverPhase) {
+    private func hover(_ value: Selection?, pointer: NSPoint) {
         guard resultsCurrent || value == .retry else { return }
-        switch phase {
-        case .active:
-            // Scrolling rows under a stationary pointer must not undo keyboard navigation.
-            guard keyboardPointerPosition == nil || keyboardPointerPosition != NSEvent.mouseLocation else { return }
-            keyboardPointerPosition = nil
-            if selection != value { selection = value }
-        case .ended:
-            if keyboardPointerPosition == nil && selection == value { selection = nil }
-        }
+        // Scrolling rows under a stationary pointer must not undo keyboard navigation.
+        guard keyboardPointerPosition == nil || keyboardPointerPosition != pointer else { return }
+        keyboardPointerPosition = nil
+        if selection != value { selection = value }
     }
     private func chooseSelection() {
         if selection == .retry { retry(); return }
         guard resultsCurrent else { return }
         switch selection {
         case .all: if searchQuery.isEmpty { choose(nil) }
-        case .project(let id): if let project = visibleProjects.first(where: { $0.id == id }) { choose(project) }
+        case .project(let id): if let index = projectIndices[id] { choose(projects[index]) }
         case .more: Task { await load(append: true) }
         case .retry, nil: break
         }
@@ -307,10 +240,25 @@ public struct ProjectSelector: View {
         Task { await load(append: error.append) }
     }
     private func moveSelection(_ direction: Int) {
-        let choices: [Selection] = (error == nil ? [] : [.retry]) + (resultsCurrent ? (searchQuery.isEmpty ? [.all] : []) + visibleProjects.map { .project($0.id) } + (hasMore && error == nil ? [.more] : []) : [])
-        guard !choices.isEmpty else { return }
-        let index = selection.flatMap { choices.firstIndex(of: $0) } ?? (direction > 0 ? -1 : choices.count)
-        selection = choices[(index + direction + choices.count) % choices.count]
+        let retryCount = error == nil ? 0 : 1
+        let allCount = resultsCurrent && searchQuery.isEmpty ? 1 : 0
+        let projectCount = resultsCurrent ? projects.count : 0
+        let moreCount = resultsCurrent && hasMore && error == nil ? 1 : 0
+        let projectStart = retryCount + allCount, count = projectStart + projectCount + moreCount
+        guard count > 0 else { return }
+        let index: Int?
+        switch selection {
+        case .retry: index = retryCount == 1 ? 0 : nil
+        case .all: index = allCount == 1 ? retryCount : nil
+        case .project(let id): index = resultsCurrent ? projectIndices[id].map { projectStart + $0 } : nil
+        case .more: index = moreCount == 1 ? count - 1 : nil
+        case nil: index = nil
+        }
+        let next = ((index ?? (direction > 0 ? -1 : count)) + direction + count) % count
+        if next < retryCount { selection = .retry }
+        else if next < projectStart { selection = .all }
+        else if next < projectStart + projectCount { selection = .project(projects[next - projectStart].id) }
+        else { selection = .more }
         scrollRequest += 1
     }
     private func load(append: Bool = false) async {
@@ -341,17 +289,23 @@ public struct ProjectSelector: View {
             currentProject = picked
             var firstAdded: String?
             if appending {
-                let existing = Dictionary(uniqueKeysWithValues: projects.enumerated().map { ($0.element.id, $0.offset) })
+                var existing = projectIndices
                 var merged = projects
                 for project in page.items {
                     if let index = existing[project.id] { merged[index] = project }
                     else {
+                        existing[project.id] = merged.count
                         merged.append(project)
                         if firstAdded == nil, project.id != picked?.id { firstAdded = project.id }
                     }
                 }
-                projects = merged
-            } else { projects = page.items }
+                projects = merged; projectIndices = existing
+            } else {
+                if let picked { projects = [picked] + page.items.filter { $0.id != picked.id } }
+                else { projects = page.items }
+                projectIndices = Dictionary(uniqueKeysWithValues: projects.enumerated().map { ($0.element.id, $0.offset) })
+            }
+            projectsRevision += 1
             cursor = page.items.last ?? (appending ? cursor : nil)
             hasMore = page.hasMore; error = nil; loadedQuery = current
             if !appending {
@@ -361,7 +315,7 @@ public struct ProjectSelector: View {
             } else if selection == .more || selection == .retry {
                 if let firstAdded { selection = .project(firstAdded) }
                 else if hasMore { selection = .more }
-                else { selection = visibleProjects.last.map { .project($0.id) } }
+                else { selection = projects.last.map { .project($0.id) } }
                 scrollRequest += 1
             }
         } catch {
