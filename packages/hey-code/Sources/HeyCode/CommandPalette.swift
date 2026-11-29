@@ -22,6 +22,10 @@ struct SearchThread: Decodable, Identifiable {
     private(set) var projectsOnly: Bool { didSet { if projectsOnly != oldValue { generation += 1; loading = false } } }
     private(set) var projects: [Project] = []
     private(set) var threads: [SearchThread] = []
+    private(set) var visibleProjects: [Project] = []
+    private(set) var resultsRevision = 0
+    @ObservationIgnored private(set) var projectIndices: [String: Int] = [:]
+    @ObservationIgnored private(set) var threadIndices: [String: Int] = [:]
     private(set) var moreProjects = false
     private(set) var moreThreads = false
     private(set) var loading = false
@@ -33,10 +37,6 @@ struct SearchThread: Decodable, Identifiable {
     private var threadCursor: SearchThread?
     private var generation = 0
     var resultsCurrent: Bool { query == loadedQuery && projectsOnly == loadedProjectsOnly }
-    var visibleProjects: [Project] {
-        guard loadedProjectsOnly == true, loadedQuery?.isEmpty == true, let currentProject else { return projects }
-        return [currentProject] + projects.filter { $0.id != currentProject.id }
-    }
     init(store: HistoryStore, currentProjectID: String? = nil, startsWithProjects: Bool = false) {
         self.store = store; self.currentProjectID = currentProjectID; projectsOnly = startsWithProjects
     }
@@ -85,7 +85,7 @@ struct SearchThread: Decodable, Identifiable {
                 threadPage = try await store.call(request)
             }
             guard current == generation, query == search, projectsOnly == mode, !Task.isCancelled else { return }
-            if more == nil { projects = []; threads = []; moreProjects = false; moreThreads = false; projectCursor = nil; threadCursor = nil }
+            if more == nil { projects = []; threads = []; threadIndices = [:]; moreProjects = false; moreThreads = false; projectCursor = nil; threadCursor = nil }
             if let page = projectPage {
                 let existing = Dictionary(uniqueKeysWithValues: projects.enumerated().map { ($0.element.id, $0.offset) })
                 var merged = projects
@@ -95,21 +95,27 @@ struct SearchThread: Decodable, Identifiable {
                 projects = merged; projectCursor = page.items.last ?? projectCursor; moreProjects = page.hasMore
             }
             if let page = threadPage {
-                let existing = Dictionary(uniqueKeysWithValues: threads.enumerated().map { ($0.element.id, $0.offset) })
+                var existing = threadIndices
                 var merged = threads
                 for thread in page.items {
-                    if let index = existing[thread.id] { merged[index] = thread } else { merged.append(thread) }
+                    if let index = existing[thread.id] { merged[index] = thread } else { existing[thread.id] = merged.count; merged.append(thread) }
                 }
-                threads = merged; threadCursor = page.items.last ?? threadCursor; moreThreads = page.hasMore
+                threads = merged; threadIndices = existing; threadCursor = page.items.last ?? threadCursor; moreThreads = page.hasMore
+            }
+            if projectPage != nil || more == nil {
+                if mode, search.isEmpty, let pinned { visibleProjects = [pinned] + projects.filter { $0.id != pinned.id } }
+                else { visibleProjects = projects }
+                projectIndices = Dictionary(uniqueKeysWithValues: visibleProjects.enumerated().map { ($0.element.id, $0.offset) })
             }
             currentProject = pinned; loadedQuery = search; loadedProjectsOnly = mode; error = nil
+            resultsRevision += 1
         } catch is CancellationError {
         } catch { if current == generation, query == search, projectsOnly == mode { self.error = error.localizedDescription } }
     }
 }
 
 public struct CommandPalette: View {
-    private enum Selection: Hashable { case newThread, allProjects, project(String), thread(String), moreProjects, moreThreads }
+    private typealias Selection = CommandPaletteSelection
     @State private var model: CommandPaletteModel
     @State private var selection: Selection?
     @State private var keyboardPointerPosition: NSPoint? = NSEvent.mouseLocation
@@ -130,15 +136,38 @@ public struct CommandPalette: View {
         if model.query.isEmpty || "All projects".localizedStandardContains(model.query) { result.append(.allProjects) }
         return result
     }
-    private var choices: [Selection] {
-        actions + model.visibleProjects.map { .project($0.id) } + (model.moreProjects ? [.moreProjects] : []) + (model.projectsOnly ? [] : model.threads.map { .thread($0.id) } + (model.moreThreads ? [.moreThreads] : []))
+    private var choiceCount: Int {
+        actions.count + model.visibleProjects.count + (model.moreProjects ? 1 : 0) + (model.projectsOnly ? 0 : model.threads.count + (model.moreThreads ? 1 : 0))
+    }
+    private func index(of value: Selection) -> Int? {
+        let projectStart = actions.count, projectEnd = projectStart + model.visibleProjects.count
+        let threadStart = projectEnd + (model.moreProjects ? 1 : 0)
+        switch value {
+        case .newThread, .allProjects: return actions.firstIndex(of: value)
+        case .project(let id): return model.projectIndices[id].map { projectStart + $0 }
+        case .moreProjects: return model.moreProjects ? projectEnd : nil
+        case .thread(let id): return model.projectsOnly ? nil : model.threadIndices[id].map { threadStart + $0 }
+        case .moreThreads: return !model.projectsOnly && model.moreThreads ? threadStart + model.threads.count : nil
+        }
+    }
+    private func choice(at index: Int) -> Selection? {
+        guard index >= 0 else { return nil }
+        let actions = self.actions
+        if actions.indices.contains(index) { return actions[index] }
+        let projectIndex = index - actions.count
+        if model.visibleProjects.indices.contains(projectIndex) { return .project(model.visibleProjects[projectIndex].id) }
+        if model.moreProjects && projectIndex == model.visibleProjects.count { return .moreProjects }
+        guard !model.projectsOnly else { return nil }
+        let threadIndex = projectIndex - model.visibleProjects.count - (model.moreProjects ? 1 : 0)
+        if model.threads.indices.contains(threadIndex) { return .thread(model.threads[threadIndex].id) }
+        return model.moreThreads && threadIndex == model.threads.count ? .moreThreads : nil
     }
     private var height: CGFloat {
         let projectCount = model.visibleProjects.count, threadCount = model.projectsOnly ? 0 : model.threads.count
         let headings = (actions.isEmpty ? 0 : 1) + (model.projectsOnly || projectCount > 0 ? 1 : 0) + (threadCount > 0 ? 1 : 0)
         let more = (model.moreProjects ? 1 : 0) + (!model.projectsOnly && model.moreThreads ? 1 : 0)
         let rows = headings * 28 + (actions.count + more) * 32 + (projectCount + threadCount) * 48
-        return min(420, 48 + 16 + CGFloat(max(choices.isEmpty ? 96 : 0, rows)) + 41 + 2 + (model.error == nil ? 0 : 40))
+        return min(420, 48 + 16 + CGFloat(max(choiceCount == 0 ? 96 : 0, rows)) + 41 + 2 + (model.error == nil ? 0 : 40))
     }
     public var body: some View {
         VStack(spacing: 0) {
@@ -149,34 +178,14 @@ public struct CommandPalette: View {
                 } else { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText)) }
                 PickerSearchField(text: $model.query, label: "Search", identifier: "command-palette-search", focusRequest: searchFocusRequest, command: searchCommand).frame(maxWidth: .infinity)
             }.padding(.horizontal, 16).frame(height: 48)
-            ScrollViewReader { scroll in
-                List {
-                    if !actions.isEmpty {
-                        heading("Actions")
-                        if actions.contains(.newThread) { row(.newThread, title: "New thread in…", icon: CodeIcon.newThread, shortcut: "⌘N") }
-                        if actions.contains(.allProjects) { row(.allProjects, title: "All projects", icon: CodeIcon.folder) }
-                    }
-                    if model.projectsOnly || !model.visibleProjects.isEmpty {
-                        heading("Projects")
-                        ForEach(model.visibleProjects) { project in
-                            row(.project(project.id), title: project.title, detail: model.projectsOnly ? [project.id == model.currentProjectID ? "Current" : "", project.environment.isEmpty ? "Local" : project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · ") : [project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.folder, project: project)
-                        }
-                        if model.moreProjects { row(.moreProjects, title: "More projects…", icon: CodeIcon.folder).disabled(model.loading) }
-                    }
-                    if !model.projectsOnly && !model.threads.isEmpty {
-                        heading(model.query.isEmpty ? "Recent Threads" : "Threads")
-                        ForEach(model.threads) { thread in
-                            row(.thread(thread.id), title: thread.title, detail: [thread.projectTitle, thread.environment, thread.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.conversation)
-                        }
-                        if model.moreThreads { row(.moreThreads, title: "More threads…", icon: CodeIcon.conversation).disabled(model.loading) }
-                    }
-                }.id((model.projectsOnly ? "projects:" : "main:") + (model.loadedQuery ?? "")).listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 28)
-                    .padding(.vertical, 8)
-                    .overlay(alignment: .top) {
-                        if model.resultsCurrent && choices.isEmpty { Text("No results found").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(.horizontal, 16).padding(.top, model.projectsOnly ? 44 : 16) }
-                    }
-                    .onChange(of: scrollRequest) { _, _ in if let selection { scroll.scrollTo(selection) } }
-            }
+            CommandPaletteRows(model: model, actions: actions, selection: selection, scrollRequest: scrollRequest, activate: activate) { value in
+                guard model.resultsCurrent, keyboardPointerPosition == nil || keyboardPointerPosition != NSEvent.mouseLocation else { return }
+                keyboardPointerPosition = nil
+                if selection != value { selection = value }
+            }.padding(.vertical, 8)
+                .overlay(alignment: .top) {
+                    if model.resultsCurrent && choiceCount == 0 { Text("No results found").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(.horizontal, 16).padding(.top, model.projectsOnly ? 44 : 16) }
+                }
             if let error = model.error { Text(error).font(.system(size: 12)).foregroundStyle(.red).padding(12) }
             Divider().opacity(0.5)
             HStack(spacing: 12) {
@@ -197,17 +206,11 @@ public struct CommandPalette: View {
             .task(id: (model.projectsOnly ? "projects:" : "main:") + model.query) {
                 if !model.query.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }
-                await model.load(); guard model.resultsCurrent, !Task.isCancelled else { return }; selection = model.projectsOnly ? nil : choices.first; scrollRequest += 1
+                await model.load(); guard model.resultsCurrent, !Task.isCancelled else { return }; selection = model.projectsOnly ? nil : choice(at: 0); scrollRequest += 1
             }
             .onExitCommand(perform: close)
             .onDisappear { model.cancel() }
             .accessibilityIdentifier("command-palette")
-    }
-    private func heading(_ title: String) -> some View {
-        Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(Color(nsColor: CodeColor.mutedText))
-            .frame(maxWidth: .infinity, alignment: .leading).frame(height: 28)
-            .accessibilityAddTraits(.isHeader)
-            .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8)).listRowSeparator(.hidden)
     }
     private func keycap(_ label: String) -> some View {
         Group {
@@ -217,38 +220,12 @@ public struct CommandPalette: View {
             .foregroundStyle(Color(nsColor: CodeColor.text))
             .background(Color(nsColor: CodeColor.text).opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
     }
-    private func row(_ value: Selection, title: String, detail: String? = nil, icon: NSImage, shortcut: String? = nil, project: Project? = nil) -> some View {
-        Button { activate(value) } label: {
-            HStack(alignment: .top, spacing: 8) {
-                Group {
-                    if let project { ProjectIcon(project: project) }
-                    else { Image(nsImage: icon).resizable().foregroundStyle(Color(nsColor: CodeColor.mutedText)) }
-                }.frame(width: 16, height: 16).padding(.top, 2)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(title).font(.system(size: 14)).lineLimit(1).frame(height: 20)
-                    if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(Color(nsColor: CodeColor.mutedText).opacity(0.7)).lineLimit(1).frame(height: 16) }
-                }
-                Spacer(minLength: 8)
-                if let shortcut { Text(shortcut).font(.system(size: 12, weight: .medium)).tracking(1.2).foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(height: 20) }
-            }.padding(.horizontal, 8).frame(maxWidth: .infinity, alignment: .leading).frame(height: detail == nil ? 32 : 48).contentShape(Rectangle())
-        }.buttonStyle(.plain).id(value)
-            .accessibilityAddTraits(selection == value ? .isSelected : [])
-            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
-            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(selection == value ? Color(nsColor: CodeColor.commandSelection) : .clear).padding(.horizontal, 8))
-            .onContinuousHover { phase in
-                if case .active = phase, model.resultsCurrent,
-                   keyboardPointerPosition == nil || keyboardPointerPosition != NSEvent.mouseLocation {
-                    keyboardPointerPosition = nil
-                    if selection != value { selection = value }
-                }
-            }
-    }
     private func move(_ direction: Int) {
         guard model.resultsCurrent else { return }
-        let entries = choices
-        guard !entries.isEmpty else { return }
-        let index = selection.flatMap { entries.firstIndex(of: $0) } ?? (direction > 0 ? -1 : entries.count)
-        selection = entries[(index + direction + entries.count) % entries.count]; scrollRequest += 1
+        let count = choiceCount
+        guard count > 0 else { return }
+        let current = selection.flatMap { index(of: $0) } ?? (direction > 0 ? -1 : count)
+        selection = choice(at: (current + direction + count) % count); scrollRequest += 1
     }
     private func searchCommand(_ command: Selector) -> Bool {
         keyboardPointerPosition = NSEvent.mouseLocation
@@ -278,11 +255,12 @@ public struct CommandPalette: View {
             }
         case .allProjects: close(); chooseProject(nil)
         case .project(let id):
-            if let project = model.visibleProjects.first(where: { $0.id == id }) {
+            if let index = model.projectIndices[id] {
+                let project = model.visibleProjects[index]
                 close()
                 if model.projectsOnly { newThread(project.id) } else { chooseProject(project) }
             }
-        case .thread(let id): if model.threads.contains(where: { $0.id == id }) { close(); open(id) }
+        case .thread(let id): if model.threadIndices[id] != nil { close(); open(id) }
         case .moreProjects: loadMore(.projects)
         case .moreThreads: loadMore(.threads)
         }
@@ -292,14 +270,13 @@ public struct CommandPalette: View {
             guard model.resultsCurrent, !model.loading else { return }
             let query = model.query, mode = model.projectsOnly, count = more == .projects ? model.visibleProjects.count : model.threads.count
             let loadingRow: Selection = more == .projects ? .moreProjects : .moreThreads
-            let index = choices.firstIndex(of: loadingRow) ?? 0
+            let previousIndex = index(of: loadingRow) ?? 0
             await model.load(more: more)
             guard model.resultsCurrent, model.query == query, model.projectsOnly == mode, selection == loadingRow else { return }
             if more == .projects, model.visibleProjects.count > count { selection = .project(model.visibleProjects[count].id) }
             else if more == .threads, model.threads.count > count { selection = .thread(model.threads[count].id) }
             else {
-                let entries = choices
-                if !entries.contains(loadingRow) { selection = entries.isEmpty ? nil : entries[min(index, entries.count - 1)] }
+                if index(of: loadingRow) == nil { selection = choice(at: min(previousIndex, choiceCount - 1)) }
             }
             scrollRequest += 1
         }

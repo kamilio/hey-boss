@@ -142,6 +142,8 @@ The native catalog test indexes 1,000 projects and 50,000 chats, then measures 2
 
 `ProjectSelectorPerformanceTests` seeds 12,000 projects and compares 80 versus 10,000 loaded projects. `NATIVE_PROJECT_PICKER_PERFORMANCE` measures 100 direct search-field commands and native layout/display, including a 1 ms render yield and excluding GPU presentation. It pages through 124 batches, checks the pinned current project, jumps 40 rows beyond the viewport, and verifies focus and native row reuse. Project rows use an AppKit table; keyboard navigation and activation use a shared project index instead of scanning the catalog.
 
+`CommandPalettePerformanceTests` seeds 12,000 conversations, pages through 124 batches, and compares 100 direct field commands at 80 and 10,000 loaded results. `NATIVE_COMMAND_PALETTE_PERFORMANCE` includes a 1 ms render yield in command-to-layout timing and excludes GPU presentation. It verifies rapid scrolling, activation, typing focus, and native row reuse. Cmd+K uses AppKit rows and cached project/conversation indices; mixed-result tests cover shared IDs, nonselectable headings, and independent final pages.
+
 The extended-browsing test loads all 1,000 projects and 50,000 conversation summaries before opening the native window. `NATIVE_BROWSED_CATALOG_PERFORMANCE` measures project updates with 51,000 outline rows and verifies native row reuse, selection, and collapsed groups.
 
 Layout reference: [T3 Code](https://github.com/pingdotgg/t3code). Its MIT notice is retained in [T3-LICENSE](T3-LICENSE).

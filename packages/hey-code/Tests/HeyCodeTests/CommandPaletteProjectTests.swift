@@ -4,6 +4,52 @@ import SwiftUI
 @testable import HeyCode
 
 final class CommandPaletteProjectTests: XCTestCase {
+    @MainActor func testMixedSectionsKeepDistinctIDsAndPageAcrossHeadings() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<9).map { ["id": $0 == 0 ? "same" : "p\($0)", "title": String(format: "Match %02d", $0)] }, "threads": (0..<81).map {
+            ["id": $0 == 0 ? "same" : "t\($0)", "projectId": "same", "title": "Match conversation \($0)", "provider": "codex", "updatedAt": 81 - $0] as [String: Any]
+        }])
+        var scopes: [String?] = [], opened: [String] = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 576, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: CommandPalette(store: store, open: { opened.append($0) }, chooseProject: { scopes.append($0?.id) }, newThread: { _ in XCTFail("Unexpected new thread") }))
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(250))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        editor.insertText("Match", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(250))
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let content = try XCTUnwrap(window.contentView)
+        let table = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first)
+        func key(_ characters: String, code: UInt16, times: Int = 1) async throws {
+            for _ in 0..<times {
+                window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            content.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        }
+        XCTAssertEqual(table.numberOfRows, 92)
+        try await key("\r", code: 36)
+        XCTAssertEqual(scopes, ["same"]); XCTAssertTrue(opened.isEmpty)
+        try await key("\u{f701}", code: 125, times: 8)
+        try await key("\r", code: 36); try await key("\r", code: 36)
+        XCTAssertEqual(scopes.last ?? nil, "p8", "A project replaces More without changing the native row count")
+        XCTAssertEqual(table.numberOfRows, 92)
+        try await key("\u{f701}", code: 125); try await key("\r", code: 36)
+        XCTAssertEqual(opened, ["same"], "A conversation sharing a project ID must remain a distinct action")
+        XCTAssertEqual(scopes.count, 2, "Crossing the heading must not select the project with the same ID")
+        try await key("\u{f701}", code: 125, times: 80)
+        try await key("\r", code: 36); try await key("\r", code: 36)
+        XCTAssertEqual(opened.last, "t80", "The final conversation replaces its own More row")
+        XCTAssertEqual(table.numberOfRows, 92)
+        table.scrollRowToVisible(1); content.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        XCTAssertTrue(try XCTUnwrap(table.view(atColumn: 0, row: 1, makeIfNecessary: true)).accessibilityPerformPress())
+        XCTAssertEqual(scopes.last ?? nil, "same")
+        XCTAssertFalse(try XCTUnwrap(table.view(atColumn: 0, row: 0, makeIfNecessary: true)).accessibilityPerformPress(), "Headings cannot activate a result")
+        XCTAssertTrue(window.firstResponder === editor)
+    }
+
     @MainActor func testMainPaletteArrowsWrapAcrossActions() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
