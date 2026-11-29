@@ -136,13 +136,13 @@ public struct ProjectSidebar: View {
         let choices = navigation.searchResults.map(\.id) + (navigation.hasMoreSearchResults ? [SidebarSearchResults.moreID] : [])
         guard !choices.isEmpty else { return }
         let index = searchSelection.flatMap { choices.firstIndex(of: $0) } ?? (direction > 0 ? -1 : choices.count)
-        searchSelection = choices[min(max(0, index + direction), choices.count - 1)]
+        searchSelection = choices[(index + direction + choices.count) % choices.count]
         searchScrollRequest += 1
     }
     private func activateSearchSelection() {
         guard navigation.searchResultsCurrent else { return }
         if searchSelection == SidebarSearchResults.moreID { Task { await navigation.searchThreads(append: true) } }
-        else if let id = searchSelection, navigation.searchResults.contains(where: { $0.id == id }) { activate(id) }
+        else if let id = searchSelection, navigation.searchResults.contains(where: { $0.id == id }) { navigation.search = ""; activate(id) }
     }
 
 }
@@ -636,6 +636,7 @@ private struct SidebarOutline: NSViewRepresentable {
 final class SidebarRow: NSTableRowView {
     var topInset: CGFloat = 0
     var cornerRadius: CGFloat = 6
+    var drawsSelectionBorder = true
     var selectionIsFocus = false
     var isCurrent = false { didSet { if oldValue != isCurrent { updateContentStyle(); needsDisplay = true } } }
     var showsKeyboardFocus = false { didSet { if oldValue != showsKeyboardFocus { updateContentStyle(); needsDisplay = true } } }
@@ -679,6 +680,7 @@ final class SidebarRow: NSTableRowView {
     private func drawActiveSurface() {
         CodeColor.sidebarSelection.setFill()
         NSBezierPath(roundedRect: surface, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+        guard drawsSelectionBorder else { return }
         CodeColor.sidebarSelectionBorder.setStroke()
         let border = NSBezierPath(roundedRect: surface.insetBy(dx: 0.5, dy: 0.5), xRadius: cornerRadius - 0.5, yRadius: cornerRadius - 0.5)
         border.lineWidth = 1; border.stroke()

@@ -69,6 +69,9 @@ struct SidebarSearchResults: NSViewRepresentable {
         if c.more, let button = table.view(atColumn: 0, row: c.results.count, makeIfNecessary: false) as? NSButton {
             button.isEnabled = c.current && !model.searching
         }
+        table.enumerateAvailableRowViews { row, index in
+            (row as? SidebarRow)?.isCurrent = c.results.indices.contains(index) && c.results[index].id == model.selectedThreadID
+        }
     }
 
     private final class Table: NSTableView {
@@ -116,7 +119,11 @@ struct SidebarSearchResults: NSViewRepresentable {
             else if table.selectedRow == results.count && more { owner.selection = SidebarSearchResults.moreID }
             else { owner.selection = nil }
         }
-        func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { SidebarRow() }
+        func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+            let view = SidebarRow(); view.drawsSelectionBorder = false
+            view.isCurrent = results.indices.contains(row) && results[row].id == owner.model.selectedThreadID
+            return view
+        }
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             if row == results.count && more {
                 let identifier = NSUserInterfaceItemIdentifier("more-search-results")
@@ -145,7 +152,7 @@ struct SidebarSearchResults: NSViewRepresentable {
             if row == results.count && more { loadMore(); return }
             guard results.indices.contains(row) else { return }
             let id = results[row].id
-            owner.selection = id; owner.activate(id)
+            owner.selection = id; owner.model.search = ""; owner.activate(id)
         }
         @objc func loadMore() {
             guard current, more, !owner.model.searching else { return }
