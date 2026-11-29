@@ -1,8 +1,49 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import HeyCode
 
 final class ModelPopoverTests: XCTestCase {
+    @MainActor func testEdgeNavigationKeepsSearchFocusWhenModelConfigurationFinishes() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex", "model": "m0", "effort": "low"]]])
+        let conversation = ConversationModel(store: store)
+        conversation.models = (0..<3).map { ChatModel(id: "m\($0)", provider: "codex", title: "Model \($0)", efforts: ["low", "high"]) }
+        var release: CheckedContinuation<Void, Never>?
+        defer { release?.resume() }
+        conversation.actions.configureModel = { id, model, effort in
+            await withCheckedContinuation { release = $0 }
+            try await store.write(["threads": [["id": id, "projectId": "p", "title": "Chat", "provider": "codex", "model": model, "effort": effort as Any? ?? NSNull()]]])
+        }
+        await conversation.open("t")
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 554, height: 348), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ModelOptionsPicker(model: conversation, effortFocusRequest: 0))
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func key(_ characters: String, code: UInt16) async throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let field = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "model-picker-search" })
+        XCTAssertTrue(window.makeFirstResponder(field))
+        try await Task.sleep(for: .milliseconds(50))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        try await key("\u{f701}", code: 125); try await key("\r", code: 36)
+        XCTAssertTrue(conversation.configuringModel)
+        XCTAssertNotNil(release)
+        try await key("\u{f72b}", code: 119)
+        release?.resume(); release = nil
+        for _ in 0..<40 where conversation.configuringModel { try await Task.sleep(for: .milliseconds(25)) }
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertFalse(conversation.configuringModel)
+        XCTAssertEqual(conversation.thread?.model, "m1")
+        XCTAssertTrue(window.firstResponder === editor, "Browsing another model must prevent a late configuration reply from moving focus to effort choices")
+        XCTAssertEqual(editor.string, "")
+    }
+
     @MainActor func testAnchoringDismissalCompositionAndParentShortcuts() async throws {
         _ = NSApplication.shared
         NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))

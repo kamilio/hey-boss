@@ -4,6 +4,56 @@ import XCTest
 @testable import HeyCode
 
 final class PickerNavigationTests: XCTestCase {
+    @MainActor func testModelHomeAndEndNavigateFilteredCatalogWithoutActivatingDuringComposition() async throws {
+        _ = NSApplication.shared
+        let models = [ChatModel(id: "unrelated-first", provider: "claude", title: "Unrelated first", efforts: [])]
+            + (0..<50).map { ChatModel(id: "m\($0)", provider: "codex", title: String(format: "Catalog %02d", $0), efforts: []) }
+            + [ChatModel(id: "unrelated-last", provider: "claude", title: "Unrelated last", efforts: [])]
+        var selected: [String] = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 346), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: ModelPicker(models: models, selected: "m25") { selected.append($0.id) })
+        window.contentView = host; window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(120))
+            host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        }
+        func key(_ characters: String, code: UInt16) async throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+            try await settle()
+        }
+        try await settle()
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView), query = "Catalog"
+        editor.insertText(query, replacementRange: NSRange(location: 0, length: 0)); try await settle()
+        for (characters, code, expected) in [("\u{f72b}", UInt16(119), "m49"), ("\u{f729}", UInt16(115), "m0")] {
+            let count = selected.count
+            editor.setSelectedRange(NSRange(location: 1, length: 2))
+            try await key(characters, code: code)
+            XCTAssertEqual(selected.count, count, "Navigation must not apply a model")
+            XCTAssertEqual(editor.string, query)
+            XCTAssertEqual(editor.selectedRange(), NSRange(location: code == 119 ? query.utf16.count : 0, length: 0))
+            XCTAssertTrue(window.firstResponder === editor)
+            try await key("\r", code: 36)
+            XCTAssertEqual(selected.count, count + 1)
+            XCTAssertEqual(selected.last, expected, "Return applies the first/last filtered model, including offscreen results")
+            XCTAssertEqual(editor.string, query)
+            XCTAssertTrue(window.firstResponder === editor)
+        }
+        try await key("\u{f701}", code: 125)
+        for (characters, code) in [("\u{f729}", UInt16(115)), ("\u{f72b}", UInt16(119))] {
+            let count = selected.count
+            editor.setMarkedText(query, selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: query.utf16.count))
+            XCTAssertTrue(editor.hasMarkedText())
+            try await key(characters, code: code)
+            XCTAssertEqual(selected.count, count)
+            XCTAssertEqual(editor.string, query)
+            XCTAssertTrue(window.firstResponder === editor)
+            editor.unmarkText(); try await key("\r", code: 36)
+            XCTAssertEqual(selected.count, count + 1)
+            XCTAssertEqual(selected.last, "m1", "Home/End during composition must keep the interior result highlighted")
+        }
+    }
+
     @MainActor func testHomeAndEndNavigateResultsWithoutChangingSearchOrPaging() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

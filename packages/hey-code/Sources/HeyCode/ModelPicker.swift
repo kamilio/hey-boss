@@ -271,6 +271,12 @@ public struct ModelPicker: View {
         switch command {
         case #selector(NSResponder.moveDown(_:)): move(1); return true
         case #selector(NSResponder.moveUp(_:)): move(-1); return true
+        case #selector(NSResponder.scrollToBeginningOfDocument(_:)), #selector(NSResponder.scrollToEndOfDocument(_:)):
+            onSearchInteraction?()
+            let matches = self.matches
+            highlighted = command == #selector(NSResponder.scrollToBeginningOfDocument(_:)) ? matches.first?.id : matches.last?.id
+            scrollRequest += 1
+            return true
         case #selector(NSResponder.insertNewline(_:)): chooseHighlighted(); return true
         case #selector(NSResponder.moveRight(_:)):
             onSearchInteraction?()
