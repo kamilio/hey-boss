@@ -872,7 +872,7 @@ import HeyCode
             guard window.isKeyWindow else { throw CodeError(message: "Native page motion check requires an active window") }
             window.sendEvent(pageUp); try await Task.sleep(for: .milliseconds(250))
             guard transcript.contentView.bounds.minY > 100,
-                  transcript.contentView.bounds.maxY < (transcript.documentView?.bounds.maxY ?? 0) - 100 else { throw CodeError(message: "Held page motion did not remain inside the transcript") }
+                  transcript.contentView.bounds.maxY < (transcript.documentView?.bounds.maxY ?? 0) - 100 else { throw CodeError(message: "Held page motion did not remain inside the transcript: viewport=\(transcript.contentView.bounds), document=\(String(describing: transcript.documentView?.bounds)), composerFocused=\(window.firstResponder === editor), editable=\(editor.isEditable), loading=\(conversation.loading)") }
             let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
             other.isReleasedWhenClosed = false; other.makeKeyAndOrderFront(nil)
             guard other.isKeyWindow else { throw CodeError(message: "Native page motion check could not switch windows") }
