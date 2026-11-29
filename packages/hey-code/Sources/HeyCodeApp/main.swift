@@ -632,6 +632,27 @@ import HeyCode
                     try await capture(window, path: directory + "/native-transcript-follow-\(expanded ? "expanded" : "compact")-\(theme).png")
                 }
             }
+            conversation.draft = "Keep this draft while reading earlier replies."
+            try await Task.sleep(for: .milliseconds(200))
+            guard let content = window.contentView,
+                  let editor = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }),
+                  let transcript = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "conversation-transcript" })?.enclosingScrollView,
+                  let pageUp = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72c}", charactersIgnoringModifiers: "\u{f72c}", isARepeat: false, keyCode: 116),
+                  let pageDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72d}", charactersIgnoringModifiers: "\u{f72d}", isARepeat: false, keyCode: 121) else { throw CodeError(message: "Page scrolling fixture is unavailable") }
+            window.makeFirstResponder(editor)
+            let selection = NSRange(location: 10, length: 5)
+            editor.setSelectedRange(selection)
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(200))
+                let latest = transcript.contentView.bounds.minY
+                try await capture(window, path: directory + "/native-composer-page-latest-\(theme).png")
+                window.sendEvent(pageUp); try await Task.sleep(for: .milliseconds(200))
+                guard transcript.contentView.bounds.minY < latest - 100, window.firstResponder === editor, editor.selectedRange() == selection else { throw CodeError(message: "PageUp did not preserve editing while reading earlier replies") }
+                try await capture(window, path: directory + "/native-composer-page-earlier-\(theme).png")
+                window.sendEvent(pageDown); try await Task.sleep(for: .milliseconds(200))
+                guard abs(transcript.contentView.bounds.minY - latest) < 1, editor.selectedRange() == selection else { throw CodeError(message: "PageDown did not return to the latest reply") }
+            }
             let monogramNames = ["नमस्ते", "Aↁz", "A৴z", "A𐄇z", "ᄀ ᅡ", "Café", "Design system"]
             try await store.write(["projects": monogramNames.enumerated().map { ["id": "monogram-\($0.offset)", "title": $0.element, "environment": "Icon typography"] }])
             await navigation.refresh()

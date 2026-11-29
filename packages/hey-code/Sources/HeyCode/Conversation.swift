@@ -10,6 +10,7 @@ public struct ConversationView: View {
     @State private var objective = ""
     @State private var choosingSubagent = false
     @State private var alternateSend = false
+    @State private var transcriptScroll = TranscriptTable.ScrollTarget()
     public init(model: ConversationModel, openSubagent: @escaping (String) -> Void) { self.model = model; self.openSubagent = openSubagent }
     public var body: some View {
         VStack(spacing: 0) {
@@ -33,7 +34,7 @@ public struct ConversationView: View {
                     Spacer()
                     if model.hasNewer { Button("Later messages") { Task { await model.page(older: false) } }; Button("Latest") { if let id = model.thread?.id { Task { await model.open(id) } } } }
                 }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 32).frame(height: model.hasOlder || model.hasNewer ? 34 : 10)
-                TranscriptTable(model: model)
+                TranscriptTable(model: model, scrollTarget: transcriptScroll)
                 VStack(spacing: 8) {
                     if !model.subagents.isEmpty {
                         HStack { ForEach(model.subagents) { child in
@@ -93,7 +94,7 @@ public struct ConversationView: View {
             Task { if showStop { await model.stop() } else { await model.send(alternate: alternate) } }
         }
         return VStack(spacing: 0) {
-            ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.actions.send != nil && model.thread != nil && !model.loading, focusRequest: model.composerFocusRequest, history: model.items, readPrompt: { threadID, itemID in
+            ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.actions.send != nil && model.thread != nil && !model.loading, focusRequest: model.composerFocusRequest, history: model.items, pageScroll: { transcriptScroll.coordinator?.pageScroll(up: $0) }, readPrompt: { threadID, itemID in
                 do {
                     let result: FullItem = try await model.store.call(["op": "item", "threadId": threadID, "itemId": itemID])
                     guard !Task.isCancelled, model.thread?.id == threadID else { return nil }
@@ -208,6 +209,7 @@ private struct ComposerField: NSViewRepresentable {
     let enabled: Bool
     let focusRequest: Int
     let history: [TranscriptItem]
+    let pageScroll: (Bool) -> Void
     let readPrompt: (String, String) async -> String?
     let send: (Bool) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -225,7 +227,7 @@ private struct ComposerField: NSViewRepresentable {
         // sizeThatFits owns width; clip-view autoresizing can reenter text layout during measurement.
         editor.isHorizontallyResizable = false; editor.isVerticallyResizable = true
         editor.layoutManager?.allowsNonContiguousLayout = true
-        editor.textContainer?.widthTracksTextView = true; editor.delegate = context.coordinator; editor.send = send
+        editor.textContainer?.widthTracksTextView = true; editor.delegate = context.coordinator; editor.send = send; editor.pageScroll = pageScroll
         editor.setAccessibilityLabel("Message"); editor.setAccessibilityIdentifier("message-composer")
         scroll.documentView = editor
         // NSTextView can move its origin while configuring itself before attachment.
@@ -243,7 +245,7 @@ private struct ComposerField: NSViewRepresentable {
         if editor.string != text { editor.endRecall(); editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
         editor.history = history; editor.readPrompt = readPrompt
         if !enabled { editor.endRecall() }
-        editor.isEditable = enabled; editor.send = send
+        editor.isEditable = enabled; editor.send = send; editor.pageScroll = pageScroll
         editor.placeholder = enabled ? "Ask anything…" : "Read-only conversation"
         if editor.focusRequest != focusRequest {
             editor.focusRequest = focusRequest
@@ -289,6 +291,7 @@ private struct ComposerField: NSViewRepresentable {
         }
         var placeholder = "Ask anything…" { didSet { if oldValue != placeholder { needsDisplay = true } } }
         var send: ((Bool) -> Void)?
+        var pageScroll: ((Bool) -> Void)?
         override func draw(_ dirtyRect: NSRect) {
             let context = NSGraphicsContext.current?.cgContext
             context?.saveGState(); context?.setShouldSmoothFonts(false)
@@ -301,6 +304,14 @@ private struct ComposerField: NSViewRepresentable {
         }
         override func keyDown(with event: NSEvent) {
             let flags = event.modifierFlags
+            if [116, 121].contains(event.keyCode), flags.intersection([.command, .control, .option, .shift]).isEmpty,
+               !hasMarkedText(), let scroll = enclosingScrollView, let pageScroll {
+                let up = event.keyCode == 116, visible = scroll.documentVisibleRect
+                if up ? visible.minY <= bounds.minY + 1 : visible.maxY >= bounds.maxY - 1 {
+                    pageScroll(up)
+                    return
+                }
+            }
             if [115, 119].contains(event.keyCode), flags.intersection([.command, .control, .option]).isEmpty, !hasMarkedText() {
                 // T3 uses the browser's Mac line-boundary behavior, which matches NSTextView.
                 if event.keyCode == 115 {
@@ -421,6 +432,8 @@ private struct ComposerField: NSViewRepresentable {
 
 private struct TranscriptTable: NSViewRepresentable {
     let model: ConversationModel
+    let scrollTarget: ScrollTarget
+    @MainActor final class ScrollTarget { weak var coordinator: Coordinator? }
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
@@ -430,6 +443,7 @@ private struct TranscriptTable: NSViewRepresentable {
         table.delegate = context.coordinator; table.dataSource = context.coordinator
         table.setAccessibilityIdentifier("conversation-transcript"); scroll.documentView = table
         context.coordinator.table = table; context.coordinator.scroll = scroll
+        scrollTarget.coordinator = context.coordinator
         scroll.contentView.postsBoundsChangedNotifications = true
         scroll.contentView.postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.viewportChanged), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
@@ -499,6 +513,15 @@ private struct TranscriptTable: NSViewRepresentable {
             owner.model.followsLatest = position.bottom && !owner.model.hasNewer
             if pendingPosition != nil { pendingPosition = position }
             restoringViewport = pendingPosition != nil
+        }
+        func pageScroll(up: Bool) {
+            guard let table, let scroll, revision == owner.model.revision, !owner.model.loading else { return }
+            let viewport = scroll.contentView.bounds
+            let distance = max(0, viewport.height - 36)
+            let y = min(max(0, table.bounds.maxY - viewport.height), max(0, viewport.minY + (up ? -distance : distance)))
+            scroll.contentView.scroll(to: NSPoint(x: viewport.minX, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            userScrolled()
         }
         @objc func viewportChanged() {
             guard let scroll else { return }
