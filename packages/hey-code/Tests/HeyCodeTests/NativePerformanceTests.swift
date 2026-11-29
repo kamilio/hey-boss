@@ -130,6 +130,41 @@ final class NativePerformanceTests: XCTestCase {
             XCTAssertLessThan(descendants(table).filter { $0 is NSTableRowView }.count, 40)
         }
         print("NATIVE_SEARCH_KEYBOARD_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: ["samples": 100, "storedConversations": 50000, "results": keyboardMetrics, "measurement": "Arrows near the end of loaded results; native key events and direct text-field commands, followed through native layout/display completion, excluding GPU presentation"], options: [.sortedKeys]), as: UTF8.self))
+        var reveals: [Double] = []
+        for index in 0..<10 {
+            let id = "t\(49999 - index)"
+            navigation.search = "Conversation \(49999 - index)"; await navigation.searchThreads()
+            try await Task.sleep(for: .milliseconds(50))
+            content.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            XCTAssertEqual(navigation.searchResults.map(\.id), [id])
+            XCTAssertTrue(window.makeFirstResponder(field))
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+            let start = ContinuousClock.now
+            window.sendEvent(event)
+            let outline = try XCTUnwrap(descendants(content).compactMap { $0 as? NSOutlineView }.first)
+            // AppKit rounds the clip origin to device pixels; row geometry can remain fractional.
+            func isVisible() -> Bool {
+                outline.visibleRect.insetBy(dx: 0, dy: -1 / window.backingScaleFactor).contains(outline.rect(ofRow: outline.selectedRow))
+            }
+            let deadline = Date().addingTimeInterval(5)
+            repeat {
+                content.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                if (outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id == id,
+                   isVisible() { break }
+                try await Task.sleep(for: .milliseconds(1))
+            } while Date() < deadline
+            reveals.append(milliseconds(start.duration(to: .now)))
+            XCTAssertEqual(conversation.thread?.id, id)
+            XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, id)
+            XCTAssertTrue(isVisible(), "Selected row \(outline.selectedRow), frame \(outline.rect(ofRow: outline.selectedRow)), viewport \(outline.visibleRect)")
+            guard isVisible() else { return }
+            XCTAssertEqual(navigation.groups.count, 81)
+            XCTAssertEqual(navigation.groups.reduce(0) { $0 + $1.threads.count }, 300)
+            XCTAssertEqual(navigation.groups.filter { $0.revealedThread != nil }.count, 1)
+            XCTAssertLessThan(descendants(outline).filter { $0 is NSTableRowView }.count, 40)
+        }
+        print("NATIVE_REVEAL_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: ["samples": 10, "storedProjects": 1000, "storedConversations": 50000, "revealP95Ms": p95(reveals), "measurement": "Return on a search result outside loaded projects through conversation open and visible selected catalog row; native layout/display completion, excluding GPU presentation"], options: [.sortedKeys]), as: UTF8.self))
     }
     @MainActor func testNativeSidebarAfterExtendedBrowsing() async throws {
         _ = NSApplication.shared

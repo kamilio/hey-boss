@@ -17,10 +17,7 @@ private struct NativeWorkspace: NSViewRepresentable {
         ProjectSidebar(navigation: navigation, currentProjectID: conversation.thread?.projectId, open: activate, newChat: { projectID in
                 Task {
                     if let id = await navigation.createThread(projectID: projectID, using: conversation.actions.newThread), navigation.selectedThreadID == id {
-                        await conversation.open(id)
-                        if navigation.selectedThreadID == id, conversation.thread?.id == id, !conversation.loading {
-                            conversation.composerFocusRequest += 1
-                        }
+                        activate(id)
                     }
                 }
             })
@@ -40,11 +37,15 @@ private struct NativeWorkspace: NSViewRepresentable {
         (split.arrangedSubviews[1] as? NSHostingView<ConversationView>)?.rootView = ConversationView(model: conversation, openSubagent: activate)
     }
     private func activate(_ id: String) {
+        navigation.search = ""
         navigation.selectedThreadID = id
+        let context = navigation.navigationContext
         Task {
+            guard navigation.navigationContext == context, navigation.selectedThreadID == id else { return }
             if conversation.thread?.id != id || conversation.loading { await conversation.open(id) }
-            guard navigation.selectedThreadID == id, conversation.thread?.id == id, !conversation.loading else { return }
+            guard navigation.navigationContext == context, navigation.selectedThreadID == id, let thread = conversation.thread, thread.id == id, !conversation.loading else { return }
             conversation.composerFocusRequest += 1
+            await navigation.reveal(thread)
         }
     }
     final class Split: NSSplitView, NSSplitViewDelegate {

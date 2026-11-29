@@ -4,6 +4,7 @@ import Observation
 @MainActor public final class ProjectGroup: NSObject {
     public internal(set) var project: Project
     public var threads: [ThreadNode] = []
+    var revealedThread: ThreadNode?
     public var loaded = false
     public var hasMore = false
     public var loading = false
@@ -12,6 +13,9 @@ import Observation
     var cursor: ThreadSummary?
     lazy var more = MoreNode(self)
     public init(_ project: Project) { self.project = project }
+    func thread(id: String) -> ThreadNode? {
+        threads.first { $0.thread.id == id } ?? (revealedThread?.thread.id == id ? revealedThread : nil)
+    }
 }
 @MainActor public final class ThreadNode: NSObject {
     public let thread: ThreadSummary
@@ -23,7 +27,8 @@ import Observation
     public let store: HistoryStore
     public private(set) var groups: [ProjectGroup] = []
     public private(set) var revision = 0
-    public var selectedThreadID: String? { didSet { if oldValue != selectedThreadID { navigationContext += 1 } } }
+    public var selectedThreadID: String? { didSet { if oldValue != selectedThreadID { navigationContext += 1; clearReveal() } } }
+    private(set) var revealRequest = 0
     public private(set) var selectedProject: Project?
     public var error: String?
     public var search = "" {
@@ -55,8 +60,49 @@ import Observation
     private var searchCursor: SearchThread?
     @ObservationIgnored private var searchGeneration = 0
     @ObservationIgnored private var generation = 0
-    @ObservationIgnored private var navigationContext = 0
+    @ObservationIgnored private(set) var navigationContext = 0
+    @ObservationIgnored private var revealTarget: (project: Project, node: ThreadNode)?
+    @ObservationIgnored private var extraProject: ProjectGroup?
     public init(store: HistoryStore) { self.store = store }
+    private func clearReveal() {
+        var changed = false
+        if let target = revealTarget, let group = groups.first(where: { $0.project.id == target.project.id }), group.revealedThread != nil {
+            group.revealedThread = nil; group.revision += 1; changed = true
+        }
+        if let extraProject { groups.removeAll { $0 === extraProject }; changed = true }
+        extraProject = nil; revealTarget = nil
+        if changed { revision += 1 }
+    }
+    private func includeRevealedThread() {
+        guard let target = revealTarget, selectedThreadID == target.node.thread.id,
+              selectedProject == nil || selectedProject?.id == target.project.id else { return }
+        let group: ProjectGroup
+        if let existing = groups.first(where: { $0.project.id == target.project.id }) { group = existing }
+        else { group = ProjectGroup(target.project); groups.append(group); extraProject = group }
+        revealTarget?.project = group.project
+        let node = group.threads.contains { $0.thread.id == target.node.thread.id } ? nil : target.node
+        if group.revealedThread !== node { group.revealedThread = node; group.revision += 1 }
+    }
+    func reveal(_ thread: ThreadSummary) async {
+        guard selectedThreadID == thread.id, thread.parentId == nil, let projectID = thread.projectId,
+              selectedProject == nil || selectedProject?.id == projectID else { return }
+        let context = navigationContext
+        do {
+            let project: Project
+            if let existing = groups.first(where: { $0.project.id == projectID }) { project = existing.project }
+            else {
+                struct Lookup: Decodable { let project: Project? }
+                let lookup: Lookup = try await store.call(["op": "project", "id": projectID])
+                guard let found = lookup.project else { return }; project = found
+            }
+            guard context == navigationContext, selectedThreadID == thread.id, !Task.isCancelled else { return }
+            if revealTarget?.project.id != projectID { clearReveal() }
+            revealTarget = (project, ThreadNode(thread))
+            includeRevealedThread()
+            revealRequest += 1; revision += 1
+        } catch is CancellationError {
+        } catch { if context == navigationContext { self.error = error.localizedDescription } }
+    }
     public func refresh(project: Project? = nil, append: Bool = false) async {
         guard !append || !isLoading else { return }
         let changedScope = project?.id != selectedProject?.id
@@ -68,7 +114,7 @@ import Observation
         }
         if changedScope {
             navigationContext += 1
-            groups = []; hasMoreProjects = false; projectCursor = nil; revision += 1
+            groups = []; extraProject = nil; hasMoreProjects = false; projectCursor = nil; revision += 1
             searchResults = []; hasMoreSearchResults = false; searchCursor = nil
             searchResultsRevision += 1
         }
@@ -104,14 +150,19 @@ import Observation
             guard current == generation, !Task.isCancelled else { return }
             if appending {
                 let existing = Dictionary(uniqueKeysWithValues: groups.map { ($0.project.id, $0) })
+                let extra = extraProject
+                if let extra { groups.removeAll { $0 === extra }; extraProject = nil }
                 var additions: [ProjectGroup] = []
                 for group in next {
                     if let loaded = existing[group.project.id] {
                         if loaded.project != group.project { loaded.project = group.project; loaded.revision += 1 }
+                        if loaded === extra { additions.append(loaded) }
                     } else { additions.append(group) }
                 }
                 groups += additions
-            } else { groups = next }
+                if let extra, !groups.contains(where: { $0 === extra }) { groups.append(extra); extraProject = extra }
+            } else { groups = next; extraProject = nil }
+            includeRevealedThread()
             projectCursor = cursor
             hasMoreProjects = more; revision += 1; error = nil
         } catch is CancellationError {
@@ -137,6 +188,7 @@ import Observation
                 }
             } else { group.threads = page.items.map(ThreadNode.init) }
             group.cursor = page.items.last ?? (appending ? group.cursor : nil)
+            includeRevealedThread()
             group.loaded = true; group.hasMore = page.hasMore; group.revision += 1; revision += 1
         } catch is CancellationError {
         } catch {

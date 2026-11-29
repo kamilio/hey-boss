@@ -395,6 +395,7 @@ private struct SidebarOutline: NSViewRepresentable {
             }
         }
         let changed = c.revision != model.revision, activeChanged = c.selectedID != model.selectedThreadID
+        let reveal = c.revealRequest != model.revealRequest
         let focusedItem = outline.item(atRow: outline.selectedRow), focusedRow = outline.selectedRow
         let focusedProjectID = (focusedItem as? ThreadNode)?.thread.projectId ?? (focusedItem as? MoreNode)?.group?.project.id
         let sameContext = c.projectID == model.selectedProject?.id
@@ -412,7 +413,7 @@ private struct SidebarOutline: NSViewRepresentable {
                     if group.loaded && !c.collapsed.contains(group.project.id) { outline.expandItem(group) }
                 }
             } else {
-                let expanded = Set(model.groups.filter { outline.isItemExpanded($0) }.map { $0.project.id })
+                let expanded = Set(c.groups.filter { outline.isItemExpanded($0) }.map { $0.project.id })
                 outline.reloadData()
                 for group in model.groups where expanded.contains(group.project.id) || (group.loaded && !c.collapsed.contains(group.project.id)) { outline.expandItem(group) }
             }
@@ -420,7 +421,7 @@ private struct SidebarOutline: NSViewRepresentable {
             else if let anchor {
                 let item: Any?
                 if let thread = anchor as? ThreadNode {
-                    item = model.groups.first { $0.project.id == thread.thread.projectId }?.threads.first { $0.thread.id == thread.thread.id }
+                    item = model.groups.first { $0.project.id == thread.thread.projectId }?.thread(id: thread.thread.id)
                 } else if let group = anchor as? ProjectGroup {
                     item = model.groups.first { $0.project.id == group.project.id }
                 } else { item = nil }
@@ -434,12 +435,16 @@ private struct SidebarOutline: NSViewRepresentable {
             c.projectID = model.selectedProject?.id
             c.revision = model.revision
         }
-        guard changed || activeChanged else { return }
+        guard changed || activeChanged || reveal else { return }
         c.selectedID = model.selectedThreadID
+        c.revealRequest = model.revealRequest
         var selectedRow = -1
-        if activeChanged, outline.window?.firstResponder !== outline || focusedItem == nil, let id = model.selectedThreadID {
+        if reveal || (activeChanged && (outline.window?.firstResponder !== outline || focusedItem == nil)), let id = model.selectedThreadID {
             for group in model.groups {
-                if let thread = group.threads.first(where: { $0.thread.id == id }) { selectedRow = outline.row(forItem: thread); break }
+                if let thread = group.thread(id: id) {
+                    if reveal { c.collapsed.remove(group.project.id); outline.expandItem(group) }
+                    selectedRow = outline.row(forItem: thread); break
+                }
             }
         }
         if selectedRow < 0, sameContext, let restored = c.restoredItem(focusedItem, projectID: focusedProjectID) { selectedRow = outline.row(forItem: restored) }
@@ -454,6 +459,7 @@ private struct SidebarOutline: NSViewRepresentable {
             outline.layoutSubtreeIfNeeded()
             scroll.contentView.scroll(to: offset); scroll.reflectScrolledClipView(scroll.contentView)
         }
+        if reveal, selectedRow >= 0 { outline.scrollRowToVisible(selectedRow) }
         outline.enumerateAvailableRowViews { row, index in
             (row as? SidebarRow)?.isCurrent = (outline.item(atRow: index) as? ThreadNode)?.thread.id == model.selectedThreadID && model.selectedThreadID != nil
         }
@@ -549,24 +555,27 @@ private struct SidebarOutline: NSViewRepresentable {
         var groups: [ProjectGroup] = []
         var groupRevisions: [String: Int] = [:]
         var selectedID: String?
+        var revealRequest = 0
         var projectID: String?
         var collapsed = Set<String>()
         init(_ owner: SidebarOutline) { self.owner = owner }
         func restoredItem(_ item: Any?, projectID: String?) -> Any? {
             if let group = item as? ProjectGroup { return owner.model.groups.first { $0.project.id == group.project.id } }
             if let node = item as? ThreadNode {
-                return owner.model.groups.first { $0.project.id == node.thread.projectId }?.threads.first { $0.thread.id == node.thread.id }
+                return owner.model.groups.first { $0.project.id == node.thread.projectId }?.thread(id: node.thread.id)
             }
             if item is MoreNode, let group = owner.model.groups.first(where: { $0.project.id == projectID }), group.hasMore || !group.loaded { return group.more }
             return nil
         }
         func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
             guard let group = item as? ProjectGroup else { return owner.model.groups.count }
-            return group.threads.count + (group.hasMore || !group.loaded ? 1 : 0)
+            return group.threads.count + (group.revealedThread == nil ? 0 : 1) + (group.hasMore || !group.loaded ? 1 : 0)
         }
         func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
             guard let group = item as? ProjectGroup else { return owner.model.groups[index] }
-            return index < group.threads.count ? group.threads[index] : group.more
+            if index < group.threads.count { return group.threads[index] }
+            if index == group.threads.count, let revealed = group.revealedThread { return revealed }
+            return group.more
         }
         func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool { item is ProjectGroup }
         func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {

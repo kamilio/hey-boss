@@ -710,6 +710,10 @@ import HeyCode
             guard let openResult = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) else { throw CodeError(message: "Could not open the sidebar search result") }
             window.sendEvent(openResult); try await Task.sleep(for: .milliseconds(250))
             guard conversation.thread?.id == "__more__", navigation.search.isEmpty else { throw CodeError(message: "Return did not open the selected sidebar result") }
+            guard let outline = descendants(content).compactMap({ $0 as? NSOutlineView }).first,
+                  let selected = outline.item(atRow: outline.selectedRow) as? ThreadNode, selected.thread.id == "__more__",
+                  let parent = outline.parent(forItem: selected) as? ProjectGroup, outline.isItemExpanded(parent),
+                  outline.visibleRect.contains(outline.rect(ofRow: outline.selectedRow)) else { throw CodeError(message: "The opened chat was not revealed in its project") }
             for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
                 window.appearance = NSAppearance(named: appearance)
                 try await Task.sleep(for: .milliseconds(200))
