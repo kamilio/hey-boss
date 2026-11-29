@@ -67,14 +67,32 @@ final class SidebarSelectionPerformanceTests: XCTestCase {
                 XCTAssertTrue(outline.visibleRect.intersects(outline.rect(ofRow: outline.selectedRow)))
                 XCTAssertTrue(window.firstResponder === editor)
             }
+            let origin = scroll.contentView.bounds.origin, selectedRow = outline.selectedRow
+            var originalRows: [Int: ObjectIdentifier] = [:]
+            outline.enumerateAvailableRowViews { row, index in originalRows[index] = ObjectIdentifier(row) }
+            let revision = navigation.revision
+            var appearances: [Double] = []
+            for index in 0..<20 {
+                let start = ContinuousClock.now
+                window.appearance = NSAppearance(named: index.isMultiple(of: 2) ? .darkAqua : .aqua)
+                try await Task.sleep(for: .milliseconds(1)); paint()
+                appearances.append(milliseconds(start))
+                XCTAssertEqual(scroll.contentView.bounds.origin, origin)
+                XCTAssertEqual(outline.selectedRow, selectedRow)
+                XCTAssertTrue(window.firstResponder === editor)
+                XCTAssertEqual(navigation.revision, revision)
+                var currentRows: [Int: ObjectIdentifier] = [:]
+                outline.enumerateAvailableRowViews { row, index in currentRows[index] = ObjectIdentifier(row) }
+                XCTAssertEqual(currentRows, originalRows, "Appearance changes must redraw existing rows without rebuilding the browsed catalog")
+            }
             var rows = 0
             outline.enumerateAvailableRowViews { _, _ in rows += 1 }
             XCTAssertLessThan(rows, 24)
             let selectionP95 = selection.sorted()[37]
             if count == 80 { smallSelection = selectionP95 }
             XCTAssertLessThan(selectionP95, max(20, smallSelection * 5), "Selecting loaded chats must stay responsive as the catalog grows")
-            let report: [String: Any] = ["loadedChats": count, "selectionToLayoutP95Ms": selectionP95, "revealToLayoutP95Ms": reveal.sorted()[37], "liveRows": rows,
-                "measurement": "Selection near end of loaded native catalog; layout includes 1 ms render yield, excludes GPU presentation"]
+            let report: [String: Any] = ["loadedChats": count, "selectionToLayoutP95Ms": selectionP95, "revealToLayoutP95Ms": reveal.sorted()[37], "appearanceToLayoutP95Ms": appearances.sorted()[18], "liveRows": rows,
+                "measurement": "Selection, reveal, and appearance changes near end of loaded native catalog; layout includes 1 ms render yield, excludes GPU presentation"]
             print("NATIVE_SIDEBAR_SELECTION " + String(decoding: try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]), as: UTF8.self))
         }
     }
