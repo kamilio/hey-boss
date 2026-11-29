@@ -324,27 +324,67 @@ import HeyCode
             try await Task.sleep(for: .milliseconds(200))
             try await capture(window, path: directory + "/native-sidebar-search-cleared.png")
         }
-        let selector = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 368), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+        defer { NSApp.accessibilitySetValue(false, forAttribute: .init(rawValue: "AXEnhancedUserInterface")) }
+        func accessibilityAttribute(_ object: NSObject, _ name: String) -> Any? {
+            let selector = NSSelectorFromString(name)
+            return object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil
+        }
+        func projectTrigger(_ value: Any) -> NSObject? {
+            guard let element = value as? NSObject else { return nil }
+            if accessibilityAttribute(element, "accessibilityIdentifier") as? String == "project-selector-trigger" { return element }
+            return (accessibilityAttribute(element, "accessibilityChildren") as? [Any] ?? []).lazy.compactMap(projectTrigger).first
+        }
+        func openProjectSelector() async throws -> NSWindow {
+            window.makeKeyAndOrderFront(nil)
+            window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            _ = projectTrigger(window)
+            try await Task.sleep(for: .milliseconds(100))
+            guard let trigger = projectTrigger(window) as? NSAccessibilityElementProtocol else { throw CodeError(message: "Project selector trigger is unavailable") }
+            let frame = trigger.accessibilityFrame()
+            let point = window.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
+            guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
+                  let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { throw CodeError(message: "Could not click project selector") }
+            NSApp.postEvent(up, atStart: true); NSApp.sendEvent(down)
+            if let release = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { NSApp.sendEvent(release) }
+            for _ in 0..<40 {
+                if let popup = NSApp.windows.first(where: { candidate in
+                    candidate !== window && candidate.isVisible && candidate.contentView.map { content in
+                        descendants(content).contains { ($0 as? NSTextField)?.placeholderString == "Search projects…" }
+                    } == true
+                }) {
+                    try await Task.sleep(for: .milliseconds(300))
+                    return popup
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            throw CodeError(message: "Project selector popup did not appear")
+        }
+        func closeProjectSelector(_ popup: NSWindow) async throws {
+            guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: popup.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { throw CodeError(message: "Could not close project selector") }
+            popup.sendEvent(escape)
+            try await Task.sleep(for: .milliseconds(150))
+            guard !popup.isVisible else { throw CodeError(message: "Project selector did not close on Escape") }
+        }
+        var selector = try await openProjectSelector()
         func captureSelector(_ name: String) async throws {
-            guard let content = selector.contentView else { throw CodeError(message: "Project selector has no content") }
-            content.layoutSubtreeIfNeeded(); selector.setContentSize(content.fittingSize)
             try await capture(selector, path: directory + "/\(name).png")
         }
-        selector.title = "Switch project"; selector.appearance = NSAppearance(named: .darkAqua); selector.isReleasedWhenClosed = false
-        selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { _ in })
-        preparePreviewWindow(selector)
-        selector.center(); selector.makeKeyAndOrderFront(nil)
-        try await Task.sleep(for: .milliseconds(600)); try await captureSelector("native-project-selector")
-        selector.appearance = NSAppearance(named: .aqua)
+        try await captureSelector("native-project-selector")
+        try capture([window, selector], path: directory + "/native-project-selector-workspace.png")
+        window.appearance = NSAppearance(named: .aqua); selector.appearance = NSAppearance(named: .aqua)
         try await Task.sleep(for: .milliseconds(200)); try await captureSelector("native-project-selector-light")
-        selector.appearance = NSAppearance(named: .darkAqua)
-        if let field = selector.firstResponder as? NSTextView {
-            field.insertText("Poe", replacementRange: NSRange(location: NSNotFound, length: 0))
-            try await Task.sleep(for: .milliseconds(300)); try await captureSelector("native-project-search")
-            field.selectAll(nil); field.insertText("no-matching-fixture-result", replacementRange: NSRange(location: NSNotFound, length: 0))
-            try await Task.sleep(for: .milliseconds(300)); try await captureSelector("native-project-empty")
-        }
-        selector.close()
+        try capture([window, selector], path: directory + "/native-project-selector-workspace-light.png")
+        window.appearance = NSAppearance(named: .darkAqua); selector.appearance = NSAppearance(named: .darkAqua)
+        guard let selectorContent = selector.contentView,
+              let searchField = descendants(selectorContent).compactMap({ $0 as? NSTextField }).first(where: { $0.placeholderString == "Search projects…" }),
+              selector.makeFirstResponder(searchField), let field = selector.firstResponder as? NSTextView else { throw CodeError(message: "Project selector search did not receive focus") }
+        field.insertText("Poe", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(300)); try await captureSelector("native-project-search")
+        field.selectAll(nil); field.insertText("no-matching-fixture-result", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(300)); try await captureSelector("native-project-empty")
+        try await closeProjectSelector(selector)
+        try await capture(window, path: directory + "/native-project-selector-keyboard-focus.png")
         if value("--fixture") != nil, let navigation, let conversation {
             let children = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             children.title = "Subagents"; children.appearance = NSAppearance(named: .darkAqua); children.isReleasedWhenClosed = false
@@ -386,9 +426,11 @@ import HeyCode
             try await capture(window, path: directory + "/native-sidebar-search-paging.png")
             navigation.search = ""
             try await store.write(["projects": (0..<200).map { ["id": "catalog-\($0)", "title": String(format: "Workspace %03d", $0), "path": "~/Workspace/catalog-\($0)", "environment": "Local"] }])
-            selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "catalog-199") { _ in })
-            selector.makeKeyAndOrderFront(nil)
-            try await Task.sleep(for: .milliseconds(600))
+            struct ProjectLookup: Decodable { let project: Project? }
+            let selected: ProjectLookup = try await store.call(["op": "project", "id": "catalog-199"])
+            guard let currentProject = selected.project else { throw CodeError(message: "Fixture project is unavailable") }
+            await navigation.refresh(project: currentProject)
+            selector = try await openProjectSelector()
             try await captureSelector("native-project-selector-current")
             for _ in 0..<81 {
                 guard let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125) else { throw CodeError(message: "Could not navigate project picker") }
@@ -399,7 +441,7 @@ import HeyCode
             guard let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) else { throw CodeError(message: "Could not page project picker") }
             selector.sendEvent(enter)
             try await Task.sleep(for: .milliseconds(300))
-            try await captureSelector("native-project-selector-next-page"); selector.close()
+            try await captureSelector("native-project-selector-next-page"); try await closeProjectSelector(selector)
             try await store.write(["messages": [["threadId": "core-0", "id": "u", "kind": "user", "text": "Looks good. Keep going."]]])
             await navigation.refresh(); navigation.selectedThreadID = "core-0"; await conversation.open("core-0")
             window.makeKeyAndOrderFront(nil)
@@ -413,10 +455,32 @@ import HeyCode
         frame?.wantsLayer = true; frame?.layer?.cornerRadius = 12; frame?.layer?.masksToBounds = true
     }
     func capture(_ window: NSWindow, path: String) async throws {
+        let bitmap = try captureBitmap(window)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else { throw CodeError(message: "Could not encode native capture") }
+        try data.write(to: URL(fileURLWithPath: path))
+    }
+    func captureBitmap(_ window: NSWindow) throws -> NSBitmapImageRep {
         guard let frame = window.contentView?.superview else { throw CodeError(message: "Native window has no frame") }
         frame.layoutSubtreeIfNeeded(); window.displayIfNeeded()
         guard let bitmap = frame.bitmapImageRepForCachingDisplay(in: frame.bounds) else { throw CodeError(message: "Could not allocate native capture") }
         frame.cacheDisplay(in: frame.bounds, to: bitmap)
+        return bitmap
+    }
+    func capture(_ windows: [NSWindow], path: String) throws {
+        let captures = try windows.map { (frame: $0.frame, bitmap: try captureBitmap($0)) }
+        guard let first = captures.first else { throw CodeError(message: "No native windows to capture") }
+        let bounds = captures.dropFirst().reduce(first.frame) { $0.union($1.frame) }
+        let scale = captures.map { CGFloat($0.bitmap.pixelsWide) / $0.frame.width }.max() ?? 1
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(ceil(bounds.width * scale)), pixelsHigh: Int(ceil(bounds.height * scale)), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { throw CodeError(message: "Could not allocate native workspace capture") }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        context.cgContext.scaleBy(x: scale, y: scale)
+        context.cgContext.clear(NSRect(origin: .zero, size: bounds.size))
+        for capture in captures {
+            capture.bitmap.draw(in: capture.frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
+        }
+        NSGraphicsContext.restoreGraphicsState()
         guard let data = bitmap.representation(using: .png, properties: [:]) else { throw CodeError(message: "Could not encode native capture") }
         try data.write(to: URL(fileURLWithPath: path))
     }

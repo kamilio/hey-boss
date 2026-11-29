@@ -106,6 +106,7 @@ final class ProjectIconView: NSImageView {
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
     override var intrinsicContentSize: NSSize { NSSize(width: 16, height: 16) }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
     func configure(_ project: Project) {
         let next = ProjectIconCache.Key(project), now = ProcessInfo.processInfo.systemUptime
         let fallback = Self.fallback(project.title)

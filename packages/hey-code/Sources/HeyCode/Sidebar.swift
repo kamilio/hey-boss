@@ -11,6 +11,9 @@ public struct ProjectSidebar: View {
     @State private var searchScrollRequest = 0
     @State private var searchHovered = false
     @FocusState private var searchFocused: Bool
+    @FocusState private var projectFocused: Bool
+    @State private var projectKeyboardFocus = true
+    @State private var projectHovered = false
     @State private var choosing = false
     @State private var palette: PaletteMode?
     @State private var preparingNewThread = false
@@ -49,18 +52,24 @@ public struct ProjectSidebar: View {
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(searchFocused ? Color.accentColor.opacity(0.5) : .clear, lineWidth: 1))
                     .onHover { searchHovered = $0 }
                 HStack(spacing: 0) {
-                    Button { choosing = true } label: {
+                    Button { projectKeyboardFocus = NSApp.currentEvent?.type == .keyDown; choosing.toggle() } label: {
                         Group {
                             if let project = navigation.selectedProject { ProjectIcon(project: project).frame(width: 16, height: 16) }
                             else { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16) }
                         }.frame(width: 28, height: 28).contentShape(Rectangle())
                     }
-                        .buttonStyle(.plain).foregroundStyle(Color(nsColor: CodeColor.mutedText)).accessibilityLabel("Projects").help(navigation.selectedProject?.title ?? "All projects")
-                        .accessibilityIdentifier("project-selector-trigger").popover(isPresented: $choosing, arrowEdge: .bottom) {
-                            ProjectSelector(store: navigation.store, selected: navigation.selectedProject?.id) { project in
-                                choosing = false; Task { await navigation.refresh(project: project) }
-                            }
-                        }
+                        .buttonStyle(.plain).foregroundStyle(Color(nsColor: projectHovered ? CodeColor.sidebarText : CodeColor.mutedText))
+                        .background(projectHovered ? Color(nsColor: CodeColor.sidebarHover) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(projectFocused && projectKeyboardFocus && !choosing ? Color.accentColor : .clear, lineWidth: 2))
+                        .onHover { projectHovered = $0 }
+                        .focusable(interactions: .edit).focusEffectDisabled().focused($projectFocused)
+                        .onChange(of: projectFocused) { _, focused in if !focused { projectKeyboardFocus = true } }
+                        .onKeyPress(keys: [.space, .return, .upArrow, .downArrow]) { _ in projectKeyboardFocus = true; choosing = true; return .handled }
+                        .accessibilityLabel("Projects").help(navigation.selectedProject?.title ?? "All projects")
+                        .accessibilityIdentifier("project-selector-trigger")
+                        .background(ProjectPopover(presented: $choosing, store: navigation.store, selected: navigation.selectedProject?.id, choose: { project in
+                            Task { await navigation.refresh(project: project) }
+                        }, restoreFocus: { projectKeyboardFocus = true; projectFocused = true }))
                     Button {
                         if NSApp.currentEvent?.modifierFlags.contains(.shift) == true { newChat(nil) }
                         else if let project = navigation.selectedProject { newChat(project.id) }
@@ -143,6 +152,7 @@ public struct ProjectSelector: View {
     let store: HistoryStore
     let selected: String?
     let choose: (Project?) -> Void
+    var maximumHeight: CGFloat = 368
     @State private var query = ""
     @State private var projects: [Project] = []
     @State private var currentProject: Project?
@@ -160,7 +170,7 @@ public struct ProjectSelector: View {
         guard loadedQuery?.isEmpty == true, let currentProject else { return projects }
         return [currentProject] + projects.filter { $0.id != currentProject.id }
     }
-    private var listHeight: CGFloat { min(325, max(40, CGFloat(visibleProjects.count + (loadedQuery?.isEmpty == true ? 1 : 0) + (hasMore ? 1 : 0)) * 32 + 8)) }
+    private var listHeight: CGFloat { min(max(40, maximumHeight - 43), max(40, CGFloat(visibleProjects.count + (loadedQuery?.isEmpty == true ? 1 : 0) + (hasMore ? 1 : 0)) * 32 + 8)) }
     private var selectedBadge: some View {
         Image(nsImage: CodeIcon.check).resizable().frame(width: 8, height: 8).foregroundStyle(.white)
             .frame(width: 12, height: 12).background(Color.blue, in: Circle())
@@ -227,6 +237,7 @@ public struct ProjectSelector: View {
             }.frame(height: listHeight)
             if let error { Text(error).font(.caption).foregroundStyle(.red).padding(8) }
         }.frame(width: 288).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.popover)).presentationBackground(Color(nsColor: CodeColor.popover))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: CodeColor.text).opacity(0.1), lineWidth: 1))
             .task { focused = true }.task(id: query) {
                 if !query.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }; await load()
