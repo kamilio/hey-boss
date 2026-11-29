@@ -60,7 +60,8 @@ ort = { version = "=2.0.0-rc.12", default-features = false, features = ["load-dy
 rustfft = "6"
 
 [profile.release]
-lto = "thin"
+lto = false
+incremental = true
 strip = true
 
 [dev-dependencies]
