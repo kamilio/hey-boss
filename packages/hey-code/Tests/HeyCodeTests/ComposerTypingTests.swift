@@ -4,6 +4,52 @@ import XCTest
 @testable import HeyCode
 
 final class ComposerTypingTests: XCTestCase {
+    @MainActor func testSwitchingChatsPlacesCaretAfterRestoredDraftWithoutStealingSearchFocus() async throws {
+        let chat = try await Chat.make(workspace: true)
+        defer { chat.window.close() }
+        let destination = String(repeating: "λ🦀 café\n", count: 30) + "第二行"
+        try await chat.store.write(["drafts": [["threadId": "other", "text": destination]]])
+        XCTAssertTrue(chat.window.makeFirstResponder(chat.editor))
+        let selection = NSRange(location: 5, length: 4)
+        chat.editor.setSelectedRange(selection)
+        await chat.model.refreshLatest(); try await chat.settle()
+        XCTAssertEqual(chat.editor.selectedRange(), selection, "A same-chat refresh must preserve the user's selection")
+        await chat.model.open("other"); try await chat.settle()
+        XCTAssertTrue(chat.window.firstResponder === chat.editor)
+        XCTAssertEqual(chat.editor.string, destination)
+        XCTAssertEqual(chat.editor.selectedRange(), NSRange(location: destination.utf16.count, length: 0))
+        func assertEndVisible() throws {
+            let scroll = try XCTUnwrap(chat.editor.enclosingScrollView)
+            let layout = try XCTUnwrap(chat.editor.layoutManager)
+            let glyph = layout.glyphIndexForCharacter(at: try XCTUnwrap(chat.editor.textStorage).length - 1)
+            let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil).offsetBy(dx: 0, dy: chat.editor.textContainerOrigin.y)
+            XCTAssertGreaterThanOrEqual(line.minY, scroll.documentVisibleRect.minY - 1)
+            XCTAssertLessThanOrEqual(line.maxY, scroll.documentVisibleRect.maxY + 1, "The restored caret must be visible inside a long draft")
+        }
+        try assertEndVisible()
+        try chat.key("x", code: 7); try await chat.settle()
+        XCTAssertEqual(chat.model.draft, destination + "x", "Typing after switching must append to the restored draft")
+        await chat.model.open("t"); try await chat.settle()
+        XCTAssertEqual(chat.editor.selectedRange(), NSRange(location: "Keep this draft".utf16.count, length: 0))
+        XCTAssertEqual(chat.model.draft, "Keep this draft")
+
+        let field = try XCTUnwrap(Chat.descendants(try XCTUnwrap(chat.window.contentView)).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
+        XCTAssertTrue(chat.window.makeFirstResponder(field))
+        let search = try XCTUnwrap(chat.window.firstResponder as? NSTextView)
+        search.insertText("Chat", replacementRange: NSRange(location: NSNotFound, length: 0))
+        await chat.model.open("other"); try await chat.settle()
+        XCTAssertTrue(chat.window.firstResponder === search)
+        XCTAssertEqual(search.string, "Chat")
+        XCTAssertEqual(chat.editor.selectedRange(), NSRange(location: (destination + "x").utf16.count, length: 0))
+        XCTAssertEqual(chat.model.draft, destination + "x")
+        try assertEndVisible()
+        chat.model.draft = "Keep this draft"; try await chat.settle()
+        chat.editor.setSelectedRange(NSRange(location: 0, length: 0))
+        await chat.model.open("t"); try await chat.settle()
+        XCTAssertEqual(chat.editor.selectedRange(), NSRange(location: "Keep this draft".utf16.count, length: 0), "Switching between identical drafts still moves the caret to the end")
+        XCTAssertTrue(chat.window.firstResponder === search)
+    }
+
     @MainActor func testComposerInputCannotCrossAnUnrenderedConversationSwitch() async throws {
         let chat = try await Chat.make(workspace: true)
         defer { chat.window.close() }

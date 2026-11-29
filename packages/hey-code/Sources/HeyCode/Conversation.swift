@@ -247,14 +247,24 @@ private struct ComposerField: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.owner = self
         guard let editor = scroll.documentView as? Editor else { return }
-        if editor.threadID != threadID {
+        let changedThread = editor.threadID != threadID
+        if changedThread {
             editor.transcriptScroll?.coordinator?.cancelPageScroll()
             editor.endRecall()
             editor.threadID = threadID; editor.pendingFocus = false; editor.undoManager?.removeAllActions()
-            editor.setSelectedRange(NSRange(location: 0, length: 0))
             scroll.contentView.scroll(to: NSPoint(x: -scroll.contentInsets.left, y: -scroll.contentInsets.top))
         }
         if editor.string != text { editor.endRecall(); editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
+        if changedThread {
+            let selection = NSRange(location: editor.textStorage?.length ?? 0, length: 0), id = threadID
+            editor.setSelectedRange(selection)
+            // Reveal a restored draft after layout, without moving focus away from sidebar search.
+            DispatchQueue.main.async { [weak editor] in
+                guard let editor, editor.threadID == id, editor.selectedRange() == selection else { return }
+                editor.enclosingScrollView?.layoutSubtreeIfNeeded()
+                editor.scrollRangeToVisible(selection)
+            }
+        }
         editor.history = history; editor.readPrompt = readPrompt
         if !enabled { editor.endRecall() }
         editor.isEditable = enabled; editor.send = send; editor.transcriptScroll = transcriptScroll

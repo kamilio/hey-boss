@@ -379,6 +379,19 @@ import HeyCode
                       abs(track.minY) < 1, abs(inputScroll.bounds.maxY - track.maxY) < 1 else { throw CodeError(message: "Overflowing input did not preserve its padded viewport and full-height thin scrollbar") }
                 try await capture(window, path: directory + "/\(name).png")
             }
+            let restoredDraft = conversation.draft
+            navigation?.selectedThreadID = "core-1"; await conversation.open("core-1")
+            try await Task.sleep(for: .milliseconds(150))
+            navigation?.selectedThreadID = "core-0"; await conversation.open("core-0")
+            for (name, appearance) in [("native-composer-restored", NSAppearance.Name.darkAqua), ("native-composer-restored-light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(150))
+                guard let textLayout = editor.layoutManager, let textContainer = editor.textContainer,
+                      editor.string == restoredDraft, editor.selectedRange() == NSRange(location: restoredDraft.utf16.count, length: 0),
+                      inputScroll.documentVisibleRect.maxY >= textLayout.usedRect(for: textContainer).maxY - 1,
+                      window.firstResponder === editor else { throw CodeError(message: "Restoring a long draft did not reveal its ending caret while preserving input focus") }
+                try await capture(window, path: directory + "/\(name).png")
+            }
             window.appearance = NSAppearance(named: .darkAqua)
             conversation.draft = ""
             let interrupt = conversation.actions.stop
