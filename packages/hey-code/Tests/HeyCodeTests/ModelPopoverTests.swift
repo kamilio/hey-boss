@@ -1,0 +1,106 @@
+import AppKit
+import XCTest
+@testable import HeyCode
+
+final class ModelPopoverTests: XCTestCase {
+    @MainActor func testAnchoringDismissalCompositionAndParentShortcuts() async throws {
+        _ = NSApplication.shared
+        NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+        defer { NSApp.accessibilitySetValue(false, forAttribute: .init(rawValue: "AXEnhancedUserInterface")) }
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex", "model": "first", "effort": "low"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        conversation.models = [ChatModel(id: "first", provider: "codex", title: "First model", efforts: ["low", "high"])]
+        conversation.actions.send = { _, _, _ in }
+        var configurations = 0
+        conversation.actions.configureModel = { _, _, _ in configurations += 1 }
+        await navigation.refresh(); await conversation.open("t"); conversation.draft = "Keep this draft."
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(160))
+            window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        }
+        func attribute(_ object: NSObject, _ name: String) -> Any? {
+            let selector = NSSelectorFromString(name)
+            return object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil
+        }
+        func triggerFrame() throws -> NSRect {
+            func find(_ value: Any) -> NSObject? {
+                guard let element = value as? NSObject else { return nil }
+                if attribute(element, "accessibilityIdentifier") as? String == "model-picker-trigger" { return element }
+                return (attribute(element, "accessibilityChildren") as? [Any] ?? []).lazy.compactMap(find).first
+            }
+            return try XCTUnwrap(find(window) as? NSAccessibilityElementProtocol).accessibilityFrame()
+        }
+        func key(_ target: NSWindow, _ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: target.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters.lowercased(), isARepeat: false, keyCode: code))
+            if modifiers.contains(.command) { XCTAssertTrue(target.performKeyEquivalent(with: event)) }
+            else { target.sendEvent(event) }
+        }
+        func open() async throws -> ModelPopover.Panel {
+            try key(window, "M", code: 46, modifiers: [.command, .shift]); try await settle()
+            return try XCTUnwrap(window.childWindows?.compactMap { $0 as? ModelPopover.Panel }.first { $0.isVisible })
+        }
+        try await settle()
+        let editor = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.makeFirstResponder(editor)); editor.setSelectedRange(NSRange(location: 5, length: 4))
+        let first = try await open(), originalFrame = window.frame
+        let trigger = try triggerFrame()
+        XCTAssertEqual(first.frame.width, 554, accuracy: 1); XCTAssertEqual(first.frame.height, 348, accuracy: 1)
+        XCTAssertEqual(first.frame.maxX, trigger.maxX, accuracy: 1)
+        XCTAssertEqual(first.frame.minY - trigger.maxY, 4, accuracy: 1)
+        XCTAssertFalse(first.isOpaque); XCTAssertEqual(first.contentView?.layer?.cornerRadius, 8)
+        let search = try XCTUnwrap(first.firstResponder as? NSTextView)
+        search.insertText("Fir", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        window.setFrameOrigin(NSPoint(x: originalFrame.minX + 12, y: originalFrame.minY)); try await settle()
+        XCTAssertEqual(first.frame.maxX, try triggerFrame().maxX, accuracy: 1)
+        XCTAssertEqual(search.string, "Fir", "Repositioning keeps the same search and editor")
+        let screen = try XCTUnwrap(first.screen).visibleFrame
+        window.setContentSize(NSSize(width: 800, height: 550)); try await settle()
+        window.setFrameOrigin(NSPoint(x: screen.minX - 440, y: screen.maxY - 200)); try await settle()
+        XCTAssertGreaterThanOrEqual(first.frame.minX, screen.minX + 8)
+        XCTAssertLessThanOrEqual(first.frame.maxX, screen.maxX - 8)
+        XCTAssertLessThanOrEqual(first.frame.maxY, screen.maxY - 8)
+        XCTAssertEqual(search.string, "Fir")
+        window.setFrame(originalFrame, display: true); try await settle()
+        let sidebar = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
+        let point = sidebar.convert(NSPoint(x: sidebar.bounds.midX, y: sidebar.bounds.midY), to: nil)
+        func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        NSApp.postEvent(try mouse(.leftMouseUp), atStart: true)
+        NSApp.sendEvent(try mouse(.leftMouseDown))
+        if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { NSApp.sendEvent(up) }
+        try await settle()
+        XCTAssertFalse(first.isVisible)
+        XCTAssertTrue(window.firstResponder === sidebar.currentEditor())
+        try key(window, "x", code: 7); try await settle()
+        XCTAssertEqual(navigation.search, "x"); XCTAssertEqual(conversation.draft, "Keep this draft.")
+        XCTAssertTrue(window.makeFirstResponder(editor)); editor.setSelectedRange(NSRange(location: 5, length: 4))
+        let second = try await open()
+        first.resignKey(); try await settle()
+        XCTAssertTrue(second.isVisible, "An old panel cannot dismiss a newly opened picker")
+        let composition = try XCTUnwrap(second.firstResponder as? NSTextView)
+        XCTAssertEqual(composition.string, "")
+        composition.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        try key(second, "\u{1b}", code: 53); try await settle()
+        XCTAssertTrue(second.isVisible, "Escape must first cancel input-method composition")
+        XCTAssertEqual(configurations, 0)
+        composition.unmarkText()
+        try key(second, "\u{1b}", code: 53); try await settle()
+        XCTAssertFalse(second.isVisible)
+        XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 4))
+        let third = try await open()
+        try key(third, "k", code: 40, modifiers: .command); try await settle()
+        XCTAssertFalse(third.isVisible)
+        let palette = try XCTUnwrap(window.attachedSheet)
+        XCTAssertTrue(palette.firstResponder is NSTextView)
+        try key(palette, "\u{1b}", code: 53); try await settle()
+        let fourth = try await open()
+        window.close(); try await settle()
+        XCTAssertFalse(fourth.isVisible, "Closing the workspace tears down its child panel")
+    }
+}

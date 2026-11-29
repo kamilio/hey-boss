@@ -22,13 +22,7 @@ struct ModelControl: View {
                     .accessibilityLabel("Model: \(title)\(displaysEffort ? ", reasoning effort: \(model.thread?.effort ?? "default")" : "")")
                     .accessibilityIdentifier("model-picker-trigger")
                     .help("Choose model (⇧⌘M) · Reasoning effort (⇧⌘E)")
-                    .popover(isPresented: $choosing, arrowEdge: .top) {
-                        ModelOptionsPicker(model: model, effortFocusRequest: effortFocusRequest)
-                            .frame(width: 512, height: 346)
-                            .presentationBackground(Color(nsColor: CodeColor.popover))
-                            .background(ModelPickerShortcuts(enabled: !disabled, toggle: toggle) { effortFocusRequest += 1 })
-                            .onExitCommand(perform: close)
-                    }
+                    .background(ModelPopover(presented: $choosing, model: model, effortFocusRequest: effortFocusRequest, restoreFocus: restoreFocus))
                     .background(ModelPickerShortcuts(enabled: !disabled, toggle: toggle) {
                         presentedThreadID = model.thread?.id
                         effortFocusRequest += 1; choosing = true
@@ -62,6 +56,9 @@ struct ModelControl: View {
     }
     private func close() {
         choosing = false
+        restoreFocus()
+    }
+    private func restoreFocus() {
         if presentedThreadID == model.thread?.id && !model.loading { model.composerFocusRequest += 1 }
     }
 }
@@ -112,14 +109,17 @@ struct ModelOptionsPicker: View {
             ModelPicker(models: model.availableModels, selected: model.thread?.model, enabled: !disabled, searchFocus: $searchFocused, focusEffort: focusEffort, onSearchInteraction: { searchInteraction += 1 }) { choice in
                 let effort = model.thread?.effort.flatMap { choice.efforts.contains($0) ? $0 : nil }
                 apply(choice.id, effort: effort, moveToEffort: true)
-            }.frame(width: 319)
+            }.frame(width: 360)
             Divider()
             EffortPicker(modelTitle: current?.title ?? model.thread?.model ?? "", efforts: current?.efforts ?? [], selected: model.thread?.effort, enabled: !disabled, focused: $effortFocused, focusSearch: { searchFocused = true }) { effort in
                 guard let current else { return }
                 effortFocused = true
                 apply(current.id, effort: effort, moveToEffort: false)
-            }.frame(width: 192)
+            }.frame(width: 191)
         }
+            .frame(height: 346).padding(1)
+            .background(Color(nsColor: CodeColor.popover))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.1)))
             .onAppear { presentation += 1; if effortFocusRequest > 0 { focusEffort() } else { searchFocused = true } }
             .onDisappear { presentation += 1 }
             .onChange(of: searchFocused) { _, isFocused in if isFocused { searchInteraction += 1 } }

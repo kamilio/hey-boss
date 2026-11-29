@@ -169,6 +169,13 @@ import HeyCode
                 candidate !== window && candidate.isVisible && candidate.contentView.map { descendants($0).compactMap { $0 as? NSTextField }.contains { $0.placeholderString == "Search models…" } } == true
             }) else { throw CodeError(message: "Composer model picker is unavailable") }
             try await capture(composerPicker, path: directory + "/native-composer-model-picker.png")
+            try capture([window, composerPicker], path: directory + "/native-composer-model-workspace.png")
+            window.appearance = NSAppearance(named: .aqua)
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(composerPicker, path: directory + "/native-composer-model-picker-light.png")
+            try capture([window, composerPicker], path: directory + "/native-composer-model-workspace-light.png")
+            window.appearance = NSAppearance(named: .darkAqua)
+            try await Task.sleep(for: .milliseconds(200))
             guard let modelSearch = composerPicker.firstResponder as? NSTextView else { throw CodeError(message: "Composer model search did not receive focus") }
             modelSearch.insertText("sol", replacementRange: NSRange(location: NSNotFound, length: 0))
             try await Task.sleep(for: .milliseconds(100))
