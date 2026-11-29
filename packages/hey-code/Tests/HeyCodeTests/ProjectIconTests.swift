@@ -200,7 +200,12 @@ final class ProjectIconTests: XCTestCase {
     }
     @MainActor func testMonogramsAndReusedViewsRejectStaleIconLoads() async throws {
         _ = NSApplication.shared
-        for (name, text, color) in [("hey-boss", "HB", 6), ("poe2", "P2", 2), ("Design system", "DS", 11), ("Orchestrator", "OR", 4), ("Ｔ３", "T3", 11), ("🦀", "PR", 6)] {
+        for (name, text, color) in [
+            ("hey-boss", "HB", 6), ("poe2", "P2", 2), ("Design system", "DS", 11), ("Orchestrator", "OR", 4), ("Ｔ３", "T3", 11), ("🦀", "PR", 6),
+            ("नमस्ते", "नत", 14), ("Aↁz", "Aↁ", 0), ("A৴z", "A৴", 13), ("A𐄇z", "A𐄇", 0), ("A⃝Z", "AZ", 10),
+            ("ᄀ ᅡ", "가", 13), ("Cafe\u{301}", "CÉ", 15), ("  \u{FEFF}Project\u{FEFF}  ", "PT", 15),
+            ("\u{85}Project\u{85}", "PT", 17), ("\u{200B}Project\u{200B}", "PT", 11),
+        ] {
             XCTAssertEqual(ProjectIconView.fallback(name).text, text)
             XCTAssertEqual(ProjectIconView.fallback(name).color, color)
         }

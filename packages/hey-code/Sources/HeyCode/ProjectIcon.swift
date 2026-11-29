@@ -180,24 +180,43 @@ final class ProjectIconView: NSImageView {
         context.saveGState()
         context.translateBy(x: bounds.minX, y: bounds.minY)
         context.scaleBy(x: bounds.width / 16, y: bounds.height / 16)
-        context.translateBy(x: 2, y: 5.2)
-        context.scaleBy(x: width > 0 ? 12 / width : 1, y: 1)
+        let textWidth: CGFloat = monogram.count == 1 ? 6 : 12
+        context.translateBy(x: (16 - textWidth) / 2, y: 5.2)
+        context.scaleBy(x: width > 0 ? textWidth / width : 1, y: 1)
         context.textMatrix = .identity
         context.textPosition = .zero; CTLineDraw(line, context)
         context.restoreGState()
     }
     // T3's NFKC initials and stable 31-based color hash, including digits in names.
     static func fallback(_ title: String) -> (text: String, color: Int) {
-        let normalized = title.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: .whitespacesAndNewlines)
-        let words = normalized.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
-        let first = words.first.map { Array($0.unicodeScalars) } ?? []
+        let normalized = title.precomposedStringWithCompatibilityMapping.trimmingCharacters(in: whitespace)
+        let words = normalized.unicodeScalars.split {
+            switch $0.properties.generalCategory {
+            case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter, .decimalNumber, .letterNumber, .otherNumber: false
+            default: true
+            }
+        }
+        let first = words.first.map(Array.init) ?? []
         let initial = first.first ?? "P"
-        let second = first.dropFirst().first(where: { CharacterSet.decimalDigits.contains($0) }) ?? (words.count > 1 ? words.last?.unicodeScalars.first : first.last) ?? initial
+        let number = first.dropFirst().first {
+            switch $0.properties.generalCategory {
+            case .decimalNumber, .letterNumber, .otherNumber: true
+            default: false
+            }
+        }
+        let second = number ?? (words.count > 1 ? words.last?.first : first.last) ?? initial
         let text = first.isEmpty ? "PR" : String((String(initial) + String(second)).uppercased().unicodeScalars.prefix(2))
         let value = normalized.isEmpty ? "project" : normalized.lowercased(with: Locale(identifier: "en_US"))
         let hash = value.unicodeScalars.reduce(0) { ($0 * 31 + Int($1.value)) % lightColors.count }
         return (text, hash)
     }
-    private static let lightColors = [0x4b5563,0xdc2626,0xea580c,0xd97706,0xca8a04,0x65a30d,0x16a34a,0x059669,0x0d9488,0x0891b2,0x0284c7,0x2563eb,0x4f46e5,0x7c3aed,0x9333ea,0xc026d3,0xdb2777,0xe11d48]
-    private static let darkColors = [0x9ca3af,0xf87171,0xfb923c,0xfbbf24,0xfacc15,0xa3e635,0x4ade80,0x34d399,0x2dd4bf,0x22d3ee,0x38bdf8,0x60a5fa,0x818cf8,0xa78bfa,0xc084fc,0xe879f9,0xf472b6,0xfb7185]
+    private static let whitespace: CharacterSet = {
+        // JavaScript trim includes BOM, but not NEL or zero-width space.
+        var value = CharacterSet.whitespacesAndNewlines
+        value.remove(charactersIn: "\u{85}\u{200B}"); value.insert(charactersIn: "\u{FEFF}")
+        return value
+    }()
+    // T3's current 600/400 palette tokens converted to 8-bit sRGB.
+    private static let lightColors = [0x4a5565,0xe7000b,0xf54900,0xe17100,0xd08700,0x5ea500,0x00a63e,0x009966,0x009689,0x0092b8,0x0084d1,0x155dfc,0x4f39f6,0x7f22fe,0x9810fa,0xc800de,0xe60076,0xec003f]
+    private static let darkColors = [0x99a1af,0xff6467,0xff8904,0xffb900,0xfdc700,0x9ae600,0x05df72,0x00d492,0x00d5be,0x00d3f2,0x00bcff,0x51a2ff,0x7c86ff,0xa684ff,0xc27aff,0xed6aff,0xfb64b6,0xff637e]
 }

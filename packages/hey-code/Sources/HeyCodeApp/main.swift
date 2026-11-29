@@ -632,6 +632,18 @@ import HeyCode
                     try await capture(window, path: directory + "/native-transcript-follow-\(expanded ? "expanded" : "compact")-\(theme).png")
                 }
             }
+            let monogramNames = ["नमस्ते", "Aↁz", "A৴z", "A𐄇z", "ᄀ ᅡ", "Café", "Design system"]
+            try await store.write(["projects": monogramNames.enumerated().map { ["id": "monogram-\($0.offset)", "title": $0.element, "environment": "Icon typography"] }])
+            await navigation.refresh()
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                selector = try await openProjectSelector()
+                guard let search = selector.firstResponder as? NSTextView else { throw CodeError(message: "Project icon search did not receive focus") }
+                search.insertText("Icon typography", replacementRange: NSRange(location: NSNotFound, length: 0))
+                try await Task.sleep(for: .milliseconds(300))
+                try await captureSelector("native-project-monograms-\(theme)")
+                try await closeProjectSelector(selector)
+            }
         }
     }
     func preparePreviewWindow(_ window: NSWindow) {
