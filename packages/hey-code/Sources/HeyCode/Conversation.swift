@@ -445,7 +445,10 @@ private struct TranscriptTable: NSViewRepresentable {
         table.setAccessibilityIdentifier("conversation-transcript"); scroll.documentView = table
         context.coordinator.table = table; context.coordinator.scroll = scroll
         scroll.contentView.postsBoundsChangedNotifications = true
+        scroll.contentView.postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.viewportChanged), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.viewportResized), name: NSView.frameDidChangeNotification, object: scroll.contentView)
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.userScrolled), name: NSScrollView.didLiveScrollNotification, object: scroll)
         return scroll
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
@@ -455,7 +458,7 @@ private struct TranscriptTable: NSViewRepresentable {
         let oldItems = c.items
         var position = c.position()
         position.bottom = model.scrollToLatest || (model.followsLatest && position.bottom)
-        c.pendingPosition = position
+        c.pendingPosition = position; c.restoringViewport = true
         let switchedThread = c.threadID != model.thread?.id
         c.threadID = model.thread?.id; c.items = model.items; c.revision = model.revision
         let ids = Set(model.items.map(\.id))
@@ -475,7 +478,7 @@ private struct TranscriptTable: NSViewRepresentable {
             }
         } else { table.reloadData() }
         c.restore(position)
-        if !c.heightUpdateScheduled { c.pendingPosition = nil }
+        if !c.heightUpdateScheduled { c.pendingPosition = nil; c.restoringViewport = false }
     }
     @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var owner: TranscriptTable
@@ -489,15 +492,39 @@ private struct TranscriptTable: NSViewRepresentable {
         var pendingPosition: Position?
         var layoutWidth: CGFloat = 0
         var applying = false
+        var restoringViewport = false
         var lastViewport: NSRect?
         var detailWindow: NSWindow?
         init(_ owner: TranscriptTable) { self.owner = owner }
         deinit { NotificationCenter.default.removeObserver(self) }
+        @objc func viewportResized() {
+            guard revision == owner.model.revision else { return }
+            restoringViewport = true
+            if pendingPosition == nil {
+                var anchor = position()
+                anchor.bottom = owner.model.followsLatest && !owner.model.hasNewer
+                pendingPosition = anchor
+            }
+            scheduleReflow()
+        }
+        @objc func userScrolled() {
+            guard !applying, revision == owner.model.revision, !owner.model.loading else { return }
+            let position = position()
+            owner.model.followsLatest = position.bottom && !owner.model.hasNewer
+            if pendingPosition != nil { pendingPosition = position }
+            restoringViewport = pendingPosition != nil
+        }
         @objc func viewportChanged() {
             guard let scroll else { return }
             let bounds = scroll.contentView.bounds, previous = lastViewport
             lastViewport = bounds
             guard !applying, revision == owner.model.revision, !owner.model.loading else { return }
+            // Row measurement can make AppKit adjust its origin before our deferred reflow.
+            if !restoringViewport, previous?.size == bounds.size, previous?.origin != bounds.origin {
+                let position = position()
+                owner.model.followsLatest = position.bottom && !owner.model.hasNewer
+                if pendingPosition != nil { pendingPosition = position }
+            }
             // AppKit can retain offscreen cells across a resize, so view creation alone
             // does not replace their estimated heights when they enter the viewport.
             if let table {
@@ -506,10 +533,6 @@ private struct TranscriptTable: NSViewRepresentable {
                     for row in visible.location..<min(items.count, NSMaxRange(visible)) { measure(items[row], in: table) }
                 }
             }
-            guard previous?.size == bounds.size, previous?.origin != bounds.origin else { return }
-            let position = position()
-            owner.model.followsLatest = position.bottom && !owner.model.hasNewer
-            if pendingPosition != nil { pendingPosition = position }
         }
         func numberOfRows(in tableView: NSTableView) -> Int { items.count }
         func text(_ item: TranscriptItem) -> NSAttributedString {
@@ -557,6 +580,9 @@ private struct TranscriptTable: NSViewRepresentable {
             let height = max(32, ceil(size.height) + (item.kind == "user" ? 30 : 16) + (item.truncated ? 22 : 0) + (["tool", "reasoning"].contains(item.kind) ? 28 : 0))
             heights[item.id] = (width, height, item.truncated)
             pendingHeights.insert(item.id)
+            scheduleReflow()
+        }
+        func scheduleReflow() {
             guard !heightUpdateScheduled else { return }
             heightUpdateScheduled = true
             DispatchQueue.main.async { [weak self] in
@@ -567,12 +593,12 @@ private struct TranscriptTable: NSViewRepresentable {
             }
         }
         func reflow(_ rows: IndexSet) {
-            guard let table, !rows.isEmpty else { pendingPosition = nil; return }
+            guard let table else { pendingPosition = nil; restoringViewport = false; return }
             let wasApplying = applying; applying = true; defer { applying = wasApplying }
             let position = pendingPosition ?? position()
-            table.noteHeightOfRows(withIndexesChanged: rows)
+            if !rows.isEmpty { table.noteHeightOfRows(withIndexesChanged: rows) }
             restore(position)
-            if !heightUpdateScheduled { pendingPosition = nil }
+            if !heightUpdateScheduled { pendingPosition = nil; restoringViewport = false }
         }
         func position() -> Position {
             guard let table, let scroll else { return Position(id: nil, offset: 0, bottom: true) }
@@ -583,7 +609,10 @@ private struct TranscriptTable: NSViewRepresentable {
         func restore(_ position: Position) {
             guard let table, let scroll else { return }
             let wasApplying = applying; applying = true; defer { applying = wasApplying }
-            if position.bottom && !owner.model.hasNewer && table.numberOfRows > 0 { table.scrollRowToVisible(table.numberOfRows - 1) }
+            if position.bottom && !owner.model.hasNewer && table.numberOfRows > 0 {
+                scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, table.bounds.maxY - scroll.contentView.bounds.height)))
+                scroll.reflectScrolledClipView(scroll.contentView)
+            }
             else if let id = position.id, let row = items.firstIndex(where: { $0.id == id }) {
                 scroll.contentView.scroll(to: NSPoint(x: 0, y: table.rect(ofRow: row).minY + position.offset))
                 scroll.reflectScrolledClipView(scroll.contentView)

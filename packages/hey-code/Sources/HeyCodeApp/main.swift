@@ -621,6 +621,17 @@ import HeyCode
                 try await Task.sleep(for: .milliseconds(300))
                 try await capture(window, path: directory + "/\(name).png")
             }
+            let longReply = (1...90).map { "Checkpoint \($0): keep long conversations responsive." }.joined(separator: "\n") + "\n\nThe latest reply stays visible while you write."
+            try await store.write(["messages": [["threadId": "core-0", "id": "b", "kind": "assistant", "text": longReply]]])
+            conversation.draft = ""; await conversation.open("core-0")
+            for expanded in [false, true] {
+                conversation.draft = expanded ? (1...10).map { "Review the next detail in project navigation (\($0))." }.joined(separator: "\n") : ""
+                for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                    window.appearance = NSAppearance(named: appearance)
+                    try await Task.sleep(for: .milliseconds(300))
+                    try await capture(window, path: directory + "/native-transcript-follow-\(expanded ? "expanded" : "compact")-\(theme).png")
+                }
+            }
         }
     }
     func preparePreviewWindow(_ window: NSWindow) {
