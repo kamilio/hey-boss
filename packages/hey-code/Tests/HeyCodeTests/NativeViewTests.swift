@@ -748,7 +748,7 @@ final class NativeViewTests: XCTestCase {
         let content = try XCTUnwrap(window.contentView)
         let editor = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
         XCTAssertTrue(window.makeFirstResponder(editor)); editor.setSelectedRange(NSRange(location: 5, length: 2))
-        try key(window, "n", code: 45, modifiers: .command); try await settle()
+        try key(window, "O", code: 31, modifiers: [.command, .shift]); try await settle()
         var sheet = try XCTUnwrap(window.attachedSheet)
         for _ in 0..<40 {
             if sheet.contentView?.bounds.height == 231 { break }
@@ -761,7 +761,7 @@ final class NativeViewTests: XCTestCase {
         frame.cacheDisplay(in: frame.bounds, to: bitmap)
         XCTAssertLessThan(try XCTUnwrap(bitmap.colorAt(x: 0, y: 0)).alphaComponent, 0.05, "The native sheet has no square backing outside the rounded surface")
         XCTAssertLessThan(try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide - 1, y: 0)).alphaComponent, 0.05)
-        XCTAssertTrue(created.isEmpty, "Cmd+N must ask across the whole catalog even under a single project filter")
+        XCTAssertTrue(created.isEmpty, "Cmd+Shift+O uses the same global project chooser as Cmd+N, even under a single project filter")
         XCTAssertEqual(conversation.draft, "Keep my draft and selection")
         XCTAssertTrue(sheet.firstResponder is NSTextView)
         try key(sheet, "\u{7f}", code: 51); try await settle()

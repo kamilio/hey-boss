@@ -857,7 +857,7 @@ private struct SidebarShortcuts: NSViewRepresentable {
             let action: (() -> Void)?
             switch (event.charactersIgnoringModifiers?.lowercased(), modifiers) {
             case ("k", .command): action = open
-            case ("n", .command): action = newThread
+            case ("n", .command), ("o", [.command, .shift]): action = newThread
             case ("n", [.command, .shift]): action = newLocalThread
             default: return false
             }
