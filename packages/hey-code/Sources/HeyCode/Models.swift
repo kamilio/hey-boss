@@ -136,10 +136,13 @@ import Observation
                 next = page.items.map(ProjectGroup.init); more = page.hasMore
                 cursor = page.items.last ?? (appending ? projectCursor : nil)
             }
-            // Publish the initial groups together, avoiding an outline rebuild after each query.
-            // Additional project pages stay lazy until the user expands them.
+            // Publish fresh first pages together. Unopened projects stay lazy.
             if !appending {
-                for group in next.prefix(6) {
+                let previous = Dictionary(uniqueKeysWithValues: groups.map { ($0.project.id, $0) })
+                let initial = Set(next.prefix(6).map { $0.project.id })
+                // Recheck live groups after each await so an expansion during refresh is included.
+                while let group = next.first(where: { !$0.loaded && (initial.contains($0.project.id)
+                    || previous[$0.project.id]?.loaded == true || previous[$0.project.id]?.loading == true) }) {
                     guard current == generation, !Task.isCancelled else { return }
                     let page: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": group.project.id, "limit": 80])
                     group.threads = page.items.map(ThreadNode.init)

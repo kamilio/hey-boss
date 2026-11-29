@@ -221,6 +221,38 @@ final class NativePerformanceTests: XCTestCase {
         XCTAssertFalse(outline.isItemExpanded(collapsed))
         XCTAssertEqual(outline.numberOfRows, 50950)
         XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t49990")
+        var refreshes: [Double] = [], refreshModel: [Double] = [], refreshLayout: [Double] = []
+        var retainedRows: [Int] = [], visibleRows: [Int] = []
+        for sample in 0..<10 {
+            try await store.write(["threads": [["id": "t3999", "projectId": "p79", "title": "Refresh \(sample)", "provider": "codex", "updatedAt": 3999]]])
+            let start = ContinuousClock.now
+            await navigation.refresh()
+            let modelFinished = ContinuousClock.now
+            let deadline = Date().addingTimeInterval(5)
+            while Date() < deadline {
+                window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                if outline.numberOfRows == 4030, outline.item(atRow: 0) as? ProjectGroup === navigation.groups.first { break }
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            refreshes.append(milliseconds(start.duration(to: .now)))
+            refreshModel.append(milliseconds(start.duration(to: modelFinished)))
+            refreshLayout.append(milliseconds(modelFinished.duration(to: .now)))
+            XCTAssertEqual(navigation.groups.count, 80)
+            XCTAssertEqual(navigation.groups.filter(\.loaded).count, 80)
+            XCTAssertEqual(navigation.groups.reduce(0) { $0 + $1.threads.count }, 4000)
+            XCTAssertEqual(navigation.groups.last?.threads.first?.thread.title, "Refresh \(sample)")
+            XCTAssertTrue(navigation.hasMoreProjects)
+            XCTAssertEqual(outline.numberOfRows, 4030)
+            let rows = descendants(outline).compactMap { $0 as? NSTableRowView }
+            retainedRows.append(rows.count)
+            visibleRows.append(rows.filter { !$0.isHiddenOrHasHiddenAncestor && outline.visibleRect.intersects($0.convert($0.bounds, to: outline)) }.count)
+            let viewportRows = outline.rows(in: outline.visibleRect).length
+            XCTAssertLessThanOrEqual(visibleRows.last!, viewportRows + 2)
+            // A full reload can keep native rows around the old and new viewport in its reuse pool.
+            XCTAssertLessThanOrEqual(rows.count, 3 * viewportRows + 8)
+            XCTAssertLessThanOrEqual(rows.count, retainedRows[0] + 2, "Repeated refreshes must not grow the native reuse pool")
+        }
+        print("NATIVE_BROWSED_REFRESH_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: ["samples": 10, "storedProjects": 1000, "storedConversations": 50000, "refreshedProjects": 80, "refreshedConversations": 4000, "retainedNativeRows": retainedRows, "visibleNativeRows": visibleRows, "refreshP95Ms": refreshes.sorted()[9], "modelP95Ms": refreshModel.sorted()[9], "layoutP95Ms": refreshLayout.sorted()[9], "measurement": "Full catalog refresh after browsing every project; fresh pages for the returned 80 projects through native layout/display completion, excluding GPU presentation"], options: [.sortedKeys]), as: UTF8.self))
     }
     @MainActor private func waitForPaint(_ window: NSWindow, containing text: String) async throws -> NSTableView {
         let deadline = Date().addingTimeInterval(5)

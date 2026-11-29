@@ -785,6 +785,39 @@ import HeyCode
             editMenu.performActionForItem(at: pasteIndex)
             try await Task.sleep(for: .milliseconds(150))
             guard window.firstResponder === typingComposer, conversation.draft.hasSuffix("\nPasted from Edit → Paste.") else { throw CodeError(message: "Edit menu Paste did not append to the draft") }
+            guard let refreshIndex = navigation.groups.firstIndex(where: { $0.project.id == "poe" }), refreshIndex >= 6 else { throw CodeError(message: "Refresh fixture must be beyond the initial project prefetch") }
+            let refreshProject = navigation.groups[refreshIndex]
+            if !refreshProject.loaded { await navigation.load(refreshProject) }
+            for group in navigation.groups { outline.collapseItem(group) }
+            outline.expandItem(refreshProject)
+            await conversation.open("poe-0"); navigation.selectedThreadID = "poe-0"
+            try await Task.sleep(for: .milliseconds(150))
+            guard let refreshThread = refreshProject.threads.first(where: { $0.thread.id == "poe-0" }),
+                  let sidebarScroll = outline.enclosingScrollView else { throw CodeError(message: "Expanded refresh fixture has no conversation") }
+            window.makeFirstResponder(outline)
+            outline.selectRowIndexes(IndexSet(integer: outline.row(forItem: refreshThread)), byExtendingSelection: false)
+            sidebarScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, outline.rect(ofRow: outline.row(forItem: refreshProject)).minY - 20)))
+            sidebarScroll.reflectScrolledClipView(sidebarScroll.contentView)
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(150))
+                try await capture(window, path: directory + "/native-sidebar-refresh-before-\(theme).png")
+            }
+            try await store.write(["threads": [
+                ["id": "poe-refresh", "projectId": "poe", "title": "Input refinements", "provider": "claude", "status": "waiting", "updatedAt": 1001],
+                ["id": "poe-1", "projectId": "poe", "title": "Keyboard focus verified", "provider": "claude", "status": "running", "updatedAt": 1000],
+            ]])
+            await navigation.refresh()
+            try await Task.sleep(for: .milliseconds(150))
+            guard let refreshedProject = navigation.groups.first(where: { $0.project.id == "poe" }), refreshedProject.loaded,
+                  refreshedProject.threads.first?.thread.id == "poe-refresh", outline.isItemExpanded(refreshedProject),
+                  refreshedProject.threads.first(where: { $0.thread.id == "poe-1" })?.thread.title == "Keyboard focus verified",
+                  (outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id == "poe-0" else { throw CodeError(message: "Refresh lost the expanded project or its current rows") }
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(150))
+                try await capture(window, path: directory + "/native-sidebar-refresh-after-\(theme).png")
+            }
         }
     }
     func preparePreviewWindow(_ window: NSWindow) {
