@@ -198,7 +198,7 @@ private struct ComposerActionStyle: ButtonStyle {
         let color = Color(nsColor: stopping ? CodeColor.destructive : CodeColor.text)
         let background = stopping ? color.opacity(hovering && enabled ? 1 : 0.9) : color.opacity(enabled ? (hovering ? 0.9 : 1) : 0.12)
         configuration.label.frame(width: 32, height: 32)
-            .foregroundStyle(stopping ? .white : enabled ? Color(nsColor: CodeColor.canvas) : Color(nsColor: .secondaryLabelColor))
+            .foregroundStyle(stopping ? .white : enabled ? Color(nsColor: CodeColor.canvas) : Color(nsColor: CodeColor.mutedText))
             .background(Circle().fill(background.shadow(.inner(color: enabled ? (configuration.isPressed ? .black.opacity(0.08) : .white.opacity(0.16)) : .clear, radius: 0.5, x: 0, y: 1))))
             .shadow(color: enabled && !configuration.isPressed ? color.opacity(0.24) : .clear, radius: 1, x: 0, y: 1)
             .opacity(stopping && !enabled ? 0.64 : 1)
