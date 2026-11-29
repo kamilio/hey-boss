@@ -157,4 +157,6 @@ The native catalog test indexes 1,000 projects and 50,000 chats, then measures 2
 
 The extended-browsing test loads all 1,000 projects and 50,000 conversation summaries before opening the native window. `NATIVE_BROWSED_CATALOG_PERFORMANCE` measures project updates with 51,000 outline rows and verifies native row reuse, selection, and collapsed groups. `NATIVE_BROWSED_REFRESH_PERFORMANCE` measures fresh first pages for 80 previously browsed projects, separating model/layout timing and counting retained versus visible native rows.
 
+`SidebarSelectionPerformanceTests` measures selection and reveal near the end of 80, 10,000, and 50,000 loaded chats. `NATIVE_SIDEBAR_SELECTION` includes native layout/display and a 1 ms render yield, excludes storage setup and GPU presentation, and verifies search focus and bounded native rows.
+
 Layout reference: [T3 Code](https://github.com/pingdotgg/t3code). Its MIT notice is retained in [T3-LICENSE](T3-LICENSE).
