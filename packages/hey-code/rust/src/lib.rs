@@ -112,16 +112,29 @@ impl Store {
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS message_thread_lookup ON messages(seq,thread_id)",
         )?;
-        let has_message_search: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='message_search')",
+        let scoped_message_search: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('message_search') WHERE name='project_key')",
             [],
             |r| r.get(0),
         )?;
-        tx.execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS message_search USING fts5(text,content='messages',content_rowid='seq');
-            CREATE TRIGGER IF NOT EXISTS message_search_insert AFTER INSERT ON messages BEGIN INSERT INTO message_search(rowid,text) VALUES(new.seq,new.text); END;
-            CREATE TRIGGER IF NOT EXISTS message_search_update AFTER UPDATE OF text ON messages WHEN old.text IS NOT new.text BEGIN INSERT INTO message_search(message_search,rowid,text) VALUES('delete',old.seq,old.text); INSERT INTO message_search(rowid,text) VALUES(new.seq,new.text); END;
-            CREATE TRIGGER IF NOT EXISTS message_search_delete AFTER DELETE ON messages BEGIN INSERT INTO message_search(message_search,rowid,text) VALUES('delete',old.seq,old.text); END;")?;
-        if !has_message_search {
+        if !scoped_message_search {
+            tx.execute_batch("DROP TRIGGER IF EXISTS message_search_insert; DROP TRIGGER IF EXISTS message_search_update; DROP TRIGGER IF EXISTS message_search_delete;
+                DROP TABLE IF EXISTS message_search;")?;
+        }
+        // External content keeps full message bodies in one place while FTS intersects project and text hits.
+        tx.execute_batch("CREATE VIEW IF NOT EXISTS message_search_content AS SELECT m.seq,m.text,hex(t.project_id) AS project_key FROM messages m JOIN threads t ON t.id=m.thread_id;
+            CREATE VIRTUAL TABLE IF NOT EXISTS message_search USING fts5(text,project_key,content='message_search_content',content_rowid='seq');
+            CREATE TRIGGER IF NOT EXISTS message_search_insert AFTER INSERT ON messages BEGIN INSERT INTO message_search(rowid,text,project_key) SELECT new.seq,new.text,hex(project_id) FROM threads WHERE id=new.thread_id; END;
+            CREATE TRIGGER IF NOT EXISTS message_search_update AFTER UPDATE OF text,thread_id ON messages WHEN old.text IS NOT new.text OR old.thread_id != new.thread_id BEGIN
+                INSERT INTO message_search(message_search,rowid,text,project_key) SELECT 'delete',old.seq,old.text,hex(project_id) FROM threads WHERE id=old.thread_id;
+                INSERT INTO message_search(rowid,text,project_key) SELECT new.seq,new.text,hex(project_id) FROM threads WHERE id=new.thread_id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS message_search_delete AFTER DELETE ON messages BEGIN INSERT INTO message_search(message_search,rowid,text,project_key) SELECT 'delete',old.seq,old.text,hex(project_id) FROM threads WHERE id=old.thread_id; END;
+            CREATE TRIGGER IF NOT EXISTS message_search_project_update AFTER UPDATE OF project_id ON threads WHEN old.project_id != new.project_id BEGIN
+                INSERT INTO message_search(message_search,rowid,text,project_key) SELECT 'delete',seq,text,hex(old.project_id) FROM messages WHERE thread_id=old.id;
+                INSERT INTO message_search(rowid,text,project_key) SELECT seq,text,hex(new.project_id) FROM messages WHERE thread_id=new.id;
+            END;")?;
+        if !scoped_message_search {
             tx.execute_batch("INSERT INTO message_search(message_search) VALUES('rebuild')")?;
         }
         tx.commit()?;
@@ -258,7 +271,7 @@ impl Store {
                 SELECT rowid FROM thread_search WHERE thread_search MATCH (CASE WHEN ?5 IS NULL THEN 'title: ('||?1||')' ELSE 'project_key: \"'||hex(?5)||'\" AND title: ('||?1||')' END)
                 UNION SELECT t.rowid FROM project_search CROSS JOIN threads t ON t.project_id=project_search.id WHERE project_search MATCH ?1 AND (?5 IS NULL OR project_search.id=?5)
                 UNION SELECT rowid FROM threads WHERE (?5 IS NULL OR project_id=?5) AND id IN (
-                    SELECT m.thread_id FROM message_search CROSS JOIN messages m INDEXED BY message_thread_lookup ON m.seq=message_search.rowid WHERE message_search MATCH ?1
+                    SELECT m.thread_id FROM message_search CROSS JOIN messages m INDEXED BY message_thread_lookup ON m.seq=message_search.rowid WHERE message_search MATCH (CASE WHEN ?5 IS NULL THEN 'text: ('||?1||')' ELSE 'project_key: \"'||hex(?5)||'\" AND text: ('||?1||')' END)
                 )
             ), page AS MATERIALIZED (
                 SELECT t.rowid FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
@@ -546,7 +559,7 @@ mod tests {
         );
     }
     #[test]
-    fn scoped_search_work_does_not_grow_with_unrelated_title_and_project_hits() {
+    fn scoped_search_work_does_not_grow_with_unrelated_matches() {
         fn steps(s: &Store) -> i64 {
             // Include cached FTS statements, not just the outer SELECT, and reset each counter.
             unsafe {
@@ -566,9 +579,10 @@ mod tests {
         }
         let mut s = store();
         s.call(&json!({"op":"write","projects":[{"id":"scope/A-b","title":"Workspace chosen"},{"id":"scope/A/b","title":"Workspace unrelated"}],
-            "threads":(0..5).map(|i|json!({"id":format!("inside-{i}"),"projectId":"scope/A-b","title":"Needle chat","provider":"codex"})).collect::<Vec<_>>()
+            "threads":(0..5).map(|i|json!({"id":format!("inside-{i}"),"projectId":"scope/A-b","title":"Needle chat","provider":"codex"})).collect::<Vec<_>>(),
+            "messages":(0..5).map(|i|json!({"threadId":format!("inside-{i}"),"id":"m","kind":"assistant","text":"messageonly"})).collect::<Vec<_>>()
         })).unwrap();
-        let queries = ["needle", "workspace"];
+        let queries = ["needle", "workspace", "messageonly"];
         let before = queries.map(|query| {
             steps(&s);
             let result = s
@@ -578,10 +592,14 @@ mod tests {
             steps(&s)
         });
         for batch in 0..20 {
-            s.call(&json!({"op":"write","threads":(0..1000).map(|i|json!({"id":format!("outside-{}",batch*1000+i),"projectId":"scope/A/b","title":"Needle chat","provider":"codex"})).collect::<Vec<_>>()})).unwrap();
+            s.call(&json!({"op":"write",
+                "threads":(0..1000).map(|i|json!({"id":format!("outside-{}",batch*1000+i),"projectId":"scope/A/b","title":"Needle chat","provider":"codex"})).collect::<Vec<_>>(),
+                "messages":(0..1000).map(|i|json!({"threadId":format!("outside-{}",batch*1000+i),"id":"m","kind":"assistant","text":"messageonly"})).collect::<Vec<_>>()
+            })).unwrap();
         }
         for (query, before) in queries.into_iter().zip(before) {
             steps(&s);
+            let started = std::time::Instant::now();
             let result = s
                 .call(&json!({"op":"searchThreads","query":query,"projectId":"scope/A-b"}))
                 .unwrap();
@@ -590,7 +608,7 @@ mod tests {
             assert_eq!(result["hasMore"], false);
             println!(
                 "SCOPED_SEARCH_WORK {}",
-                json!({"query":query,"beforeSteps":before,"afterSteps":after,"unrelatedChatsAdded":20000})
+                json!({"query":query,"beforeSteps":before,"afterSteps":after,"unrelatedChatsAdded":20000,"elapsedMicros":started.elapsed().as_micros()})
             );
             assert!(
                 after < before * 3 + 2000,
@@ -658,6 +676,78 @@ mod tests {
         assert!(
             s.call(&json!({"op":"searchThreads","query":"needle","projectId":""}))
                 .is_err()
+        );
+    }
+    #[test]
+    fn message_search_follows_project_moves_and_message_changes() {
+        let mut s = store();
+        s.call(&json!({"op":"write","projects":[{"id":"A-b","title":"First"},{"id":"A/b","title":"Second"}],
+            "threads":[{"id":"moved","projectId":"A-b","title":"Chat","provider":"codex"}],
+            "messages":[{"threadId":"moved","id":"m","kind":"assistant","text":"originneedle"}]
+        })).unwrap();
+        let original = s
+            .call(&json!({"op":"messages","threadId":"moved"}))
+            .unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"originneedle","projectId":"A-b"}))
+                .unwrap()["items"][0]["id"],
+            "moved"
+        );
+        // Internal scope tokens never become user-visible text matches.
+        for scope in [Value::Null, json!("A-b")] {
+            assert_eq!(
+                s.call(&json!({"op":"searchThreads","query":"412D62","projectId":scope}))
+                    .unwrap()["items"],
+                json!([])
+            );
+        }
+        s.call(&json!({"op":"write","threads":[{"id":"moved","projectId":"A/b","title":"Chat","provider":"codex"}]})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"messages","threadId":"moved"}))
+                .unwrap(),
+            original
+        );
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"originneedle","projectId":"A-b"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"originneedle","projectId":"A/b"}))
+                .unwrap()["items"][0]["id"],
+            "moved"
+        );
+        s.call(&json!({"op":"write","messages":[{"threadId":"moved","id":"m","kind":"assistant","text":"replacementneedle"}]})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"originneedle"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"replacementneedle","projectId":"A/b"}))
+                .unwrap()["items"][0]["id"],
+            "moved"
+        );
+        s.db.execute(
+            "UPDATE messages SET thread_id='t' WHERE thread_id='moved'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"replacementneedle","projectId":"A/b"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"replacementneedle","projectId":"p"}))
+                .unwrap()["items"][0]["id"],
+            "t"
+        );
+        s.db.execute_batch("INSERT INTO message_search(message_search,rank) VALUES('integrity-check',1); DELETE FROM messages WHERE thread_id='t';").unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"replacementneedle"}))
+                .unwrap()["items"],
+            json!([])
         );
     }
     #[test]
@@ -765,6 +855,12 @@ mod tests {
                 ALTER TABLE threads DROP COLUMN effort;
                 ALTER TABLE threads DROP COLUMN model_override;
                 DROP TABLE message_search; DROP TRIGGER message_search_insert; DROP TRIGGER message_search_update; DROP TRIGGER message_search_delete;
+                DROP TRIGGER message_search_project_update; DROP VIEW message_search_content;
+                CREATE VIRTUAL TABLE message_search USING fts5(text,content='messages',content_rowid='seq');
+                INSERT INTO message_search(message_search) VALUES('rebuild');
+                CREATE TRIGGER message_search_insert AFTER INSERT ON messages BEGIN INSERT INTO message_search(rowid,text) VALUES(new.seq,new.text); END;
+                CREATE TRIGGER message_search_update AFTER UPDATE OF text ON messages WHEN old.text IS NOT new.text BEGIN INSERT INTO message_search(message_search,rowid,text) VALUES('delete',old.seq,old.text); INSERT INTO message_search(rowid,text) VALUES(new.seq,new.text); END;
+                CREATE TRIGGER message_search_delete AFTER DELETE ON messages BEGIN INSERT INTO message_search(message_search,rowid,text) VALUES('delete',old.seq,old.text); END;
                 DROP INDEX thread_root_order; CREATE INDEX thread_order ON threads(project_id,updated_at DESC,id);
                 DROP TRIGGER thread_insert; DROP TRIGGER thread_update; DROP TABLE thread_search;
                 CREATE VIRTUAL TABLE thread_search USING fts5(id UNINDEXED,title);
@@ -783,6 +879,12 @@ mod tests {
             .call(&json!({"op":"messages","threadId":"t"}))
             .unwrap();
         assert_eq!(old_page, new_page);
+        assert_eq!(
+            upgraded
+                .call(&json!({"op":"searchThreads","query":"history","projectId":"p"}))
+                .unwrap()["items"][0]["id"],
+            "t"
+        );
         assert!(
             upgraded.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["model"].is_null()
         );
@@ -835,6 +937,18 @@ mod tests {
             .unwrap();
         assert_eq!(updated["order"], old_page["order"]);
         assert_eq!(updated["items"][0]["revision"], 1);
+        assert_eq!(
+            reopened
+                .call(&json!({"op":"searchThreads","query":"updated history","projectId":"p"}))
+                .unwrap()["items"][0]["id"],
+            "t"
+        );
+        reopened
+            .db
+            .execute_batch(
+                "INSERT INTO message_search(message_search,rank) VALUES('integrity-check',1)",
+            )
+            .unwrap();
         assert_eq!(updated["items"][0]["text"], "Updated history");
         drop(reopened);
         std::fs::remove_file(path).unwrap();
@@ -844,12 +958,17 @@ mod tests {
         let mut s = store();
         let ids = ["A-b", "A/b", "!!!", "日本/🔧"];
         for (i, id) in ids.iter().enumerate() {
-            s.call(&json!({"op":"write","projects":[{"id":id,"title":format!("Project {i}")}],"threads":[{"id":format!("s{i}"),"projectId":id,"title":"Shared topic","provider":"codex"}]})).unwrap();
+            s.call(&json!({"op":"write","projects":[{"id":id,"title":format!("Project {i}")}],"threads":[{"id":format!("s{i}"),"projectId":id,"title":"Shared topic","provider":"codex"}],"messages":[{"threadId":format!("s{i}"),"id":"m","kind":"assistant","text":"Saved message"}]})).unwrap();
             let page = s
                 .call(&json!({"op":"threads","projectId":id,"query":"Sha top"}))
                 .unwrap();
             assert_eq!(page["items"].as_array().unwrap().len(), 1);
             assert_eq!(page["items"][0]["id"], format!("s{i}"));
+            let messages = s
+                .call(&json!({"op":"searchThreads","projectId":id,"query":"saved message"}))
+                .unwrap();
+            assert_eq!(messages["items"].as_array().unwrap().len(), 1);
+            assert_eq!(messages["items"][0]["id"], format!("s{i}"));
         }
         s.call(&json!({"op":"write","threads":[{"id":"child","projectId":"A-b","parentId":"s0","title":"Worker","provider":"claude"}]})).unwrap();
         assert_eq!(
