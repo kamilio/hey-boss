@@ -4,6 +4,80 @@ import XCTest
 @testable import HeyCode
 
 final class PickerNavigationTests: XCTestCase {
+    @MainActor func testModifiedReturnAppliesHighlightedModelWithoutEditingSearch() async throws {
+        _ = NSApplication.shared
+        var chosen: [String] = []
+        let models = [ChatModel(id: "first", provider: "codex", title: "Catalog first", efforts: []), ChatModel(id: "second", provider: "codex", title: "Catalog second", efforts: [])]
+        let host = NSHostingView(rootView: ModelPicker(models: models, selected: "first") { chosen.append($0.id) })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 346), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = host
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(100)); host.layoutSubtreeIfNeeded(); window.displayIfNeeded() }
+        func key(_ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) async throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            NSApp.postEvent(event, atStart: true)
+            let next = try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: Date(), inMode: .default, dequeue: true))
+            if modifiers.contains(.command) { _ = window.performKeyEquivalent(with: next) }
+            else { NSApp.sendEvent(next) }
+            try await settle()
+        }
+        try await settle()
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        for (code, modifiers) in [(UInt16(36), NSEvent.ModifierFlags.shift), (36, .option), (36, .control), (36, .command), (76, [.command, .numericPad])] {
+            editor.selectAll(nil); editor.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+            editor.selectAll(nil); editor.insertText("Catalog", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+            try await key("\u{f701}", code: 125)
+            let count = chosen.count, caret = NSRange(location: 2, length: 1)
+            editor.setSelectedRange(caret)
+            try await key(code == 76 ? "\u{3}" : "\r", code: code, modifiers: modifiers)
+            XCTAssertEqual(chosen.count, count + 1, "Modified Return should apply the highlighted model: \(modifiers)")
+            XCTAssertEqual(chosen.last, "second")
+            XCTAssertEqual(editor.string, "Catalog"); XCTAssertEqual(editor.selectedRange(), caret)
+            XCTAssertTrue(window.firstResponder === editor)
+        }
+        for modifiers: NSEvent.ModifierFlags in [.shift, .option, .control, .command] {
+            editor.setMarkedText("Catalog", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            XCTAssertTrue(editor.hasMarkedText())
+            let count = chosen.count
+            try await key("\r", code: 36, modifiers: modifiers)
+            XCTAssertEqual(chosen.count, count, "Confirming composition must not configure a model")
+            editor.unmarkText()
+        }
+    }
+
+    @MainActor func testCommandSearchIgnoresModifiedReturnWithoutEditingQuery() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Needle thread", "provider": "codex"]]])
+        var chosen: [String] = []
+        let host = NSHostingView(rootView: CommandPalette(store: store, open: { chosen.append($0) }, chooseProject: { _ in XCTFail("Unexpected project") }, newThread: { _ in XCTFail("Unexpected new chat") }))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 576, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = host
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(200)); host.layoutSubtreeIfNeeded(); window.displayIfNeeded() }
+        func enter(_ modifiers: NSEvent.ModifierFlags) async throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+            NSApp.postEvent(event, atStart: true)
+            NSApp.sendEvent(try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: Date(), inMode: .default, dequeue: true)))
+            try await settle()
+        }
+        try await settle()
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        for modifiers: NSEvent.ModifierFlags in [.shift, .option, .control, .command] {
+            editor.selectAll(nil); editor.insertText("Needle", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+            let count = chosen.count, caret = NSRange(location: 2, length: 1)
+            editor.setSelectedRange(caret)
+            try await enter(modifiers)
+            XCTAssertEqual(chosen.count, count, "Modified Return must not open a Cmd+K result: \(modifiers)")
+            XCTAssertEqual(editor.string, "Needle"); XCTAssertEqual(editor.selectedRange(), caret)
+            XCTAssertTrue(window.firstResponder === editor)
+        }
+        editor.selectAll(nil); editor.insertText("Needle", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        let count = chosen.count
+        try await enter([])
+        XCTAssertEqual(chosen.count, count + 1); XCTAssertEqual(chosen.last, "t")
+    }
+
     @MainActor func testModelEdgeAndOptionNavigationPreservesSearchAndComposition() async throws {
         _ = NSApplication.shared
         let models = [ChatModel(id: "unrelated-first", provider: "claude", title: "Unrelated first", efforts: [])]
@@ -19,7 +93,9 @@ final class PickerNavigationTests: XCTestCase {
             host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
         }
         func key(_ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) async throws {
-            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            NSApp.postEvent(event, atStart: true)
+            NSApp.sendEvent(try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: Date(), inMode: .default, dequeue: true)))
             try await settle()
         }
         try await settle()
@@ -102,7 +178,9 @@ final class PickerNavigationTests: XCTestCase {
                 host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
             }
             func key(_ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) async throws {
-                window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+                let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+                NSApp.postEvent(event, atStart: true)
+                NSApp.sendEvent(try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: Date(), inMode: .default, dequeue: true)))
                 try await settle()
             }
             try await settle()

@@ -248,7 +248,9 @@ public struct CommandPalette: View {
             guard model.resultsCurrent else { return true }
             selection = choice(at: command == #selector(NSResponder.scrollToBeginningOfDocument(_:)) ? 0 : choiceCount - 1)
             scrollRequest += 1
-        case #selector(NSResponder.insertNewline(_:)): activateSelection()
+        case #selector(NSResponder.insertNewline(_:)):
+            guard NSApp.currentEvent?.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty != false else { return true }
+            activateSelection()
         case #selector(NSResponder.deleteBackward(_:)):
             guard model.projectsOnly, model.query.isEmpty else { return false }
             back()

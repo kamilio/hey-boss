@@ -36,6 +36,13 @@ struct PickerSearchField: NSViewRepresentable {
         var focusRequest = 0
         var shouldFocus = true
         var didFocus: (() -> Void)?
+        // Command-Return bypasses the field editor's normal text-command path.
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            if event.window === window, [36, 76].contains(event.keyCode), event.modifierFlags.contains(.command),
+               let editor = currentEditor() as? NSTextView, window?.firstResponder === editor, !editor.hasMarkedText(),
+               delegate?.control?(self, textView: editor, doCommandBy: #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:))) == true { return true }
+            return super.performKeyEquivalent(with: event)
+        }
         override func becomeFirstResponder() -> Bool {
             let accepted = super.becomeFirstResponder()
             if accepted { didFocus?() }

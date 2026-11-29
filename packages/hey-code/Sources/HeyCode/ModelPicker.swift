@@ -292,7 +292,9 @@ public struct ModelPicker: View {
             highlighted = command == #selector(NSResponder.scrollToBeginningOfDocument(_:)) ? matches.first?.id : matches.last?.id
             scrollRequest += 1
             return true
-        case #selector(NSResponder.insertNewline(_:)): chooseHighlighted(); return true
+        case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertLineBreak(_:)), #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+            guard command == #selector(NSResponder.insertNewline(_:)) || [36, 76].contains(NSApp.currentEvent?.keyCode ?? 0) else { return false }
+            chooseHighlighted(); return true
         case #selector(NSResponder.moveRight(_:)):
             onSearchInteraction?()
             guard NSApp.currentEvent?.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty == true, let focusEffort else { return false }
