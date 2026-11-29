@@ -102,7 +102,9 @@ import HeyCode
     }
     func screenshots(_ directory: String, store: HistoryStore) async throws {
         guard let window else { return }
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         try await verifyModelPointer(directory)
+        try await verifySubagentCommandSearch(directory)
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         func verifyScrollerPointer(_ target: NSWindow, rows: NSTableView) async throws {
             guard let content = target.contentView, let scroll = rows.enclosingScrollView,
@@ -154,7 +156,6 @@ import HeyCode
             guard abs(scroll.contentView.bounds.minY - dragOrigin.y) > 100,
                   rows.selectedRowIndexes == dragSelection, target.firstResponder === search else { throw CodeError(message: "Native thumb dragging did not scroll while preserving selection and search focus") }
         }
-        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         // Capture the actual native window, including its material and rounded system edge.
         for (name, appearance) in [("native-workspace-light", NSAppearance.Name.aqua), ("native-workspace-dark", .darkAqua)] {
             window.appearance = NSAppearance(named: appearance)
@@ -1184,6 +1185,47 @@ import HeyCode
         try await move(NSPoint(x: middle.x + 2, y: middle.y)); try await key("\r", code: 36)
         guard selected.last != "m0", picker.firstResponder === editor, editor.string.isEmpty else { throw CodeError(message: "Model pointer did not take over after moving within its row") }
         print("NATIVE_MODEL_POINTER_HANDOFF passed")
+    }
+    func verifySubagentCommandSearch(_ directory: String) async throws {
+        guard let window else { return }
+        NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+        defer { NSApp.accessibilitySetValue(false, forAttribute: .init(rawValue: "AXEnhancedUserInterface")) }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func attribute(_ object: NSObject, _ name: String) -> Any? {
+            let selector = NSSelectorFromString(name)
+            return object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil
+        }
+        func find(_ value: Any) -> NSObject? {
+            guard let element = value as? NSObject else { return nil }
+            if attribute(element, "accessibilityRole") as? String == "AXButton", attribute(element, "accessibilityLabel") as? String == "All subagents…" { return element }
+            return (attribute(element, "accessibilityChildren") as? [Any] ?? []).lazy.compactMap(find).first
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        guard let button = find(window) as? NSAccessibilityElementProtocol else { throw CodeError(message: "Subagent command check needs the All subagents button") }
+        let frame = button.accessibilityFrame(), point = window.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
+        func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { throw CodeError(message: "Could not click subagent picker") }
+            return event
+        }
+        NSApp.postEvent(try mouse(.leftMouseUp), atStart: true); NSApp.sendEvent(try mouse(.leftMouseDown))
+        if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { NSApp.sendEvent(up) }
+        try await Task.sleep(for: .milliseconds(250))
+        guard let popup = NSApp.windows.first(where: { candidate in
+            candidate !== window && candidate.isVisible && candidate.contentView.map { descendants($0).contains { $0.accessibilityIdentifier() == "subagent-search" } } == true
+        }), NSApp.isActive, popup.isKeyWindow, let search = popup.firstResponder as? NSTextView else { throw CodeError(message: "Subagent command check needs an active popup with search focus") }
+        try await capture(popup, path: directory + "/native-subagent-popover.png")
+        search.insertText("Review", replacementRange: NSRange(location: 0, length: 0))
+        try await Task.sleep(for: .milliseconds(200))
+        guard let command = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: popup.windowNumber, context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40) else { throw CodeError(message: "Could not create subagent command shortcut") }
+        NSApp.sendEvent(command)
+        try await Task.sleep(for: .milliseconds(250))
+        guard let palette = window.attachedSheet, !popup.isVisible else { throw CodeError(message: "Cmd+K from active subagent popup did not open command search and dismiss the popup") }
+        try await capture(palette, path: directory + "/native-subagent-command-search.png")
+        guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: palette.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { throw CodeError(message: "Could not dismiss command search") }
+        NSApp.sendEvent(escape)
+        try await Task.sleep(for: .milliseconds(250))
+        guard window.attachedSheet == nil else { throw CodeError(message: "Command search did not dismiss after subagent shortcut") }
+        print("NATIVE_SUBAGENT_COMMAND_SEARCH passed")
     }
     func preparePreviewWindow(_ window: NSWindow) {
         window.isOpaque = false; window.backgroundColor = .clear
