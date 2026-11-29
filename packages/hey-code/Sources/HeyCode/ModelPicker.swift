@@ -11,7 +11,7 @@ struct ModelControl: View {
     private var title: String { current?.title ?? model.thread?.model ?? (model.thread?.provider == "claude" ? "Claude" : "Codex") }
     private var canChoose: Bool { model.actions.configureModel != nil && !model.availableModels.isEmpty }
     private var displaysEffort: Bool { (canChoose && !(current?.efforts.isEmpty ?? true)) || model.thread?.effort != nil }
-    private var disabled: Bool { model.loading || model.configuringModel || model.pending.contains("send:\(model.thread?.id ?? "")") }
+    private var disabled: Bool { model.opening || model.configuringModel || model.pending.contains("send:\(model.thread?.id ?? "")") }
     var body: some View {
         Group {
             if canChoose {
@@ -59,7 +59,7 @@ struct ModelControl: View {
         restoreFocus()
     }
     private func restoreFocus() {
-        if presentedThreadID == model.thread?.id && !model.loading { model.composerFocusRequest += 1 }
+        if presentedThreadID == model.thread?.id && !model.opening { model.composerFocusRequest += 1 }
     }
 }
 
@@ -103,7 +103,7 @@ struct ModelOptionsPicker: View {
     @State private var presentation = 0
     @State private var searchInteraction = 0
     private var current: ChatModel? { model.availableModels.first { $0.id == model.thread?.model } }
-    private var disabled: Bool { model.loading || model.configuringModel || model.pending.contains("send:\(model.thread?.id ?? "")") }
+    private var disabled: Bool { model.opening || model.configuringModel || model.pending.contains("send:\(model.thread?.id ?? "")") }
     var body: some View {
         HStack(spacing: 0) {
             ModelPicker(models: model.availableModels, selected: model.thread?.model, enabled: !disabled, searchFocus: $searchFocused, focusEffort: focusEffort, onSearchInteraction: { searchInteraction += 1 }) { choice in

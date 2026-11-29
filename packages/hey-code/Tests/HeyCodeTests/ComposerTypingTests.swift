@@ -220,6 +220,47 @@ final class ComposerTypingTests: XCTestCase {
         chat.editor.unmarkText()
     }
 
+    @MainActor func testHistoryPagingKeepsComposerTypingPasteAndSendAvailable() async throws {
+        let clipboard = try Clipboard(); defer { clipboard.restore() }
+        clipboard.set([[.string: Data(" pasted".utf8)]])
+        let chat = try await Chat.make()
+        defer { chat.window.close() }
+        var sent: [String] = []
+        chat.model.actions.send = { id, text, _ in XCTAssertEqual(id, "t"); sent.append(text) }
+        for older in [true, false] {
+            chat.model.draft = ""; try await chat.settle()
+            let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+            let held = Task.detached { await chat.store.holdForRaceTest(entered: entered, release: release) }
+            defer { release.signal() }
+            XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+            let paging = Task { await chat.model.page(older: older) }
+            try await chat.settle()
+            XCTAssertTrue(chat.model.loading)
+            XCTAssertTrue(chat.editor.isEditable, "Fetching transcript history must not make the current draft read-only")
+            XCTAssertTrue(chat.window.makeFirstResponder(chat.editor))
+            try chat.key("x", code: 7)
+            XCTAssertEqual(chat.model.draft, "x")
+            XCTAssertTrue(chat.window.makeFirstResponder(chat.table))
+            try chat.key("y", code: 16)
+            XCTAssertTrue(chat.window.firstResponder === chat.editor)
+            XCTAssertEqual(chat.model.draft, "xy")
+            XCTAssertTrue(chat.window.makeFirstResponder(chat.table))
+            XCTAssertTrue(chat.canPaste(chat.table))
+            _ = chat.table.tryToPerform(#selector(NSText.paste(_:)), with: nil)
+            XCTAssertEqual(chat.model.draft, "xy pasted")
+            await chat.model.send()
+            XCTAssertEqual(sent.last, "xy pasted")
+            XCTAssertEqual(chat.model.draft, "")
+            try await chat.settle()
+            chat.editor.insertText("Keep while paging", replacementRange: NSRange(location: NSNotFound, length: 0))
+            release.signal(); await held.value; await paging.value
+            try await chat.settle()
+            XCTAssertEqual(chat.model.draft, "Keep while paging")
+            XCTAssertTrue(chat.editor.isEditable); XCTAssertFalse(chat.model.loading)
+        }
+        XCTAssertEqual(sent.count, 2)
+    }
+
     @MainActor func testReadOnlyAndLoadingConversationsDoNotAcceptTranscriptTyping() async throws {
         let clipboard = try Clipboard(); defer { clipboard.restore() }
         clipboard.set([[.string: Data("Append".utf8)]])

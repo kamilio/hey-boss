@@ -70,6 +70,15 @@ final class GoalInteractionTests: XCTestCase {
         XCTAssertEqual(mutations, [["a", "First goal", "active"]])
         mutations.removeAll()
         let first = try await edit("Only for the first conversation")
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        let paging = Task { await conversation.page(older: true) }
+        try await settle()
+        XCTAssertTrue(conversation.loading)
+        XCTAssertTrue(window.attachedSheet === first, "Loading history must preserve an open goal editor")
+        release.signal(); await held.value; await paging.value
         await conversation.refreshLatest(); try await settle()
         XCTAssertTrue(window.attachedSheet === first, "Refreshing the same conversation must preserve its open goal editor")
         await conversation.open("b"); conversation.draft = "Second draft"; try await settle()

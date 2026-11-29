@@ -383,6 +383,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     public private(set) var revision = 0
     public private(set) var scrollToLatest = true
     public private(set) var loading = false
+    private(set) var opening = false
     public var error: String?
     public var delivery = "steer"
     var composerFocusRequest = 0
@@ -446,7 +447,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     public var configuringModel: Bool { pending.contains("model:\(thread?.id ?? "")") }
     public func open(_ id: String) async {
         generation += 1; let current = generation
-        loading = true; error = nil
+        loading = true; opening = true; error = nil
         if !dirtyDrafts.isEmpty { _ = saveDrafts() }
         defer { finishLoading(current) }
         do {
@@ -488,7 +489,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     }
     private func finishLoading(_ current: Int) {
         guard current == generation else { return }
-        loading = false
+        loading = false; opening = false
         if refreshAfterLoading {
             refreshAfterLoading = false
             Task { await refreshLatest() }
@@ -538,7 +539,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
     public func send(alternate: Bool = false) async {
-        guard !loading, !configuringModel, let thread, let send = actions.send, !pending.contains("send:\(thread.id)") else { return }
+        guard !opening, !configuringModel, let thread, let send = actions.send, !pending.contains("send:\(thread.id)") else { return }
         let text = draft; guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let draftRevision = drafts[thread.id]?.revision
         let lock = "send:\(thread.id)"; pending.insert(lock); error = nil; defer { pending.remove(lock); discardSavedDraft(thread.id) }
@@ -550,7 +551,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         } catch { if self.thread?.id == thread.id { self.error = error.localizedDescription } }
     }
     public func stop() async {
-        guard !loading, let id = thread?.id, let stop = actions.stop, active || stopPhase == .timedOut,
+        guard !opening, let id = thread?.id, let stop = actions.stop, active || stopPhase == .timedOut,
               stopPhase != .pending, !pending.contains("stop:\(id)") || stopPhase == .timedOut else { return }
         let request = UUID(), lock = "stop:\(id)"
         stopRequests[id] = request; pending.insert(lock); error = nil; setStopPhase(.pending)
@@ -578,7 +579,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         }
     }
     public func configureModel(id: String, effort: String?) async {
-        guard !loading, !configuringModel, let thread, !pending.contains("send:\(thread.id)"),
+        guard !opening, !configuringModel, let thread, !pending.contains("send:\(thread.id)"),
               let configure = actions.configureModel,
               let choice = availableModels.first(where: { $0.id == id }),
               effort.map(choice.efforts.contains) ?? true else { return }
