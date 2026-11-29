@@ -741,6 +741,50 @@ import HeyCode
                 try await Task.sleep(for: .milliseconds(150))
                 try await capture(window, path: directory + "/native-composer-typing-after-\(theme).png")
             }
+            let clipboard = NSPasteboard.general
+            let clipboardItems = clipboard.pasteboardItems ?? []
+            guard !clipboardItems.isEmpty || (clipboard.types ?? []).isEmpty else { throw CodeError(message: "Could not preserve clipboard items") }
+            let savedClipboard = try clipboardItems.map { item in
+                let copy = NSPasteboardItem()
+                for type in item.types {
+                    guard let data = item.data(forType: type) else { throw CodeError(message: "Could not preserve clipboard data") }
+                    copy.setData(data, forType: type)
+                }
+                return copy
+            }
+            var clipboardChange = clipboard.changeCount
+            defer {
+                if clipboard.changeCount == clipboardChange { clipboard.clearContents(); if !savedClipboard.isEmpty { clipboard.writeObjects(savedClipboard) } }
+            }
+            conversation.draft = "Keep this draft."
+            try await Task.sleep(for: .milliseconds(150))
+            typingComposer.setSelectedRange(NSRange(location: 0, length: 4))
+            window.makeKeyAndOrderFront(nil); window.makeFirstResponder(typingReply)
+            typingReply.setSelectedRange(NSRange(location: 0, length: 44))
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(150))
+                try await capture(window, path: directory + "/native-composer-paste-before-\(theme).png")
+            }
+            clipboard.clearContents(); clipboard.setString("\n\nThe next detail matters.", forType: .string); clipboardChange = clipboard.changeCount
+            guard let pasteEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "v", charactersIgnoringModifiers: "v", isARepeat: false, keyCode: 9),
+                  NSApp.mainMenu?.performKeyEquivalent(with: pasteEvent) == true else { throw CodeError(message: "Cmd+V did not reach the native Paste action") }
+            try await Task.sleep(for: .milliseconds(150))
+            guard window.firstResponder === typingComposer, conversation.draft == "Keep this draft.\n\nThe next detail matters." else { throw CodeError(message: "Cmd+V did not append the clipboard text") }
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(150))
+                try await capture(window, path: directory + "/native-composer-paste-after-\(theme).png")
+            }
+            clipboard.clearContents(); clipboard.setString("\nPasted from Edit → Paste.", forType: .string); clipboardChange = clipboard.changeCount
+            guard let transcript = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "conversation-transcript" }),
+                  let editMenu = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "Edit" }),
+                  let pasteIndex = editMenu.items.firstIndex(where: { $0.action == Selector("paste:") }) else { throw CodeError(message: "Native Edit menu is unavailable") }
+            window.makeFirstResponder(transcript); editMenu.update()
+            guard editMenu.item(at: pasteIndex)?.isEnabled == true else { throw CodeError(message: "Paste remained disabled for the transcript") }
+            editMenu.performActionForItem(at: pasteIndex)
+            try await Task.sleep(for: .milliseconds(150))
+            guard window.firstResponder === typingComposer, conversation.draft.hasSuffix("\nPasted from Edit → Paste.") else { throw CodeError(message: "Edit menu Paste did not append to the draft") }
         }
     }
     func preparePreviewWindow(_ window: NSWindow) {

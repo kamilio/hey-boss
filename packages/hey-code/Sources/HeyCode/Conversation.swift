@@ -461,15 +461,19 @@ private struct TranscriptTable: NSViewRepresentable {
         override func keyDown(with event: NSEvent) {
             if !typeInComposer(event, from: self) { super.keyDown(with: event) }
         }
-        func typeInComposer(_ event: NSEvent, from source: NSView) -> Bool {
+        private func composer(from source: NSView) -> ComposerField.Editor? {
             guard let coordinator = delegate as? Coordinator, !coordinator.owner.model.loading,
                   coordinator.owner.model.actions.send != nil,
                   let editor = coordinator.owner.scrollTarget.composer, editor.isEditable,
                   let threadID = editor.threadID, threadID == coordinator.threadID, threadID == coordinator.owner.model.thread?.id,
-                  let window, editor.window === window, source.window === window, event.window === window,
+                  let window, editor.window === window, source.window === window,
                   window.firstResponder === source, window.attachedSheet == nil,
                   window.childWindows?.contains(where: { $0.isVisible }) != true,
-                  !editor.hasMarkedText(), (source as? NSTextView)?.hasMarkedText() != true,
+                  !editor.hasMarkedText(), (source as? NSTextView)?.hasMarkedText() != true else { return nil }
+            return editor
+        }
+        func typeInComposer(_ event: NSEvent, from source: NSView) -> Bool {
+            guard let window, event.window === window, let editor = composer(from: source),
                   event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
                   let text = event.characters, text.utf16.count == 1, let scalar = text.unicodeScalars.first,
                   !CharacterSet.controlCharacters.contains(scalar), !(0xF700...0xF8FF).contains(scalar.value),
@@ -478,6 +482,26 @@ private struct TranscriptTable: NSViewRepresentable {
             editor.setSelectedRange(NSRange(location: storage.length, length: 0))
             editor.keyDown(with: event)
             return true
+        }
+        func canPaste(from source: NSView) -> Bool {
+            let clipboard = NSPasteboard.general
+            return composer(from: source) != nil && clipboard.availableType(from: [.string]) != nil
+                && !clipboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+                && !clipboard.canReadObject(forClasses: [NSImage.self, NSFilePromiseReceiver.self], options: nil)
+        }
+        func pasteInComposer(from source: NSView) {
+            guard canPaste(from: source), let text = NSPasteboard.general.string(forType: .string), !text.isEmpty,
+                  let editor = composer(from: source), let storage = editor.textStorage,
+                  window?.makeFirstResponder(editor) == true else { return }
+            editor.breakUndoCoalescing()
+            editor.setSelectedRange(NSRange(location: storage.length, length: 0))
+            editor.insertText(text, replacementRange: NSRange(location: storage.length, length: 0))
+            editor.breakUndoCoalescing()
+        }
+        @objc func paste(_ sender: Any?) { pasteInComposer(from: self) }
+        override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+            if item.action == #selector(paste(_:)) { return canPaste(from: self) }
+            return super.validateUserInterfaceItem(item)
         }
     }
     @MainActor final class ScrollView: NSScrollView {
@@ -824,10 +848,24 @@ private struct TranscriptTable: NSViewRepresentable {
 }
 
 private final class TranscriptTextView: NSTextView {
+    private var transcriptTable: TranscriptTable.Table? {
+        isEditable ? nil : enclosingScrollView?.documentView as? TranscriptTable.Table
+    }
     override func keyDown(with event: NSEvent) {
-        if !isEditable, let table = enclosingScrollView?.documentView as? TranscriptTable.Table,
-           table.typeInComposer(event, from: self) { return }
+        if transcriptTable?.typeInComposer(event, from: self) == true { return }
         super.keyDown(with: event)
+    }
+    override func paste(_ sender: Any?) {
+        if let table = transcriptTable { table.pasteInComposer(from: self) }
+        else { super.paste(sender) }
+    }
+    override func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(paste(_:)), let table = transcriptTable { return table.canPaste(from: self) }
+        return super.validateMenuItem(item)
+    }
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(paste(_:)), let table = transcriptTable { return table.canPaste(from: self) }
+        return super.validateUserInterfaceItem(item)
     }
     override func draw(_ dirtyRect: NSRect) {
         let context = NSGraphicsContext.current?.cgContext

@@ -4,6 +4,86 @@ import XCTest
 @testable import HeyCode
 
 final class ComposerTypingTests: XCTestCase {
+    @MainActor func testTranscriptPasteAppendsPlainTextAndKeepsNativeUndo() async throws {
+        let clipboard = try Clipboard(); defer { clipboard.restore() }
+        let chat = try await Chat.make(); defer { chat.window.close() }
+        let draft = chat.model.draft, selection = NSRange(location: 5, length: 4)
+        let replySelection = NSRange(location: 2, length: 8)
+        for source: NSView in [chat.body, chat.table] {
+            for text in ["\nλ🦀 café\n第二行", " \n\t "] {
+                clipboard.set([[.string: Data(text.utf8)]])
+                chat.editor.setSelectedRange(selection)
+                chat.body.setSelectedRange(replySelection)
+                XCTAssertTrue(chat.window.makeFirstResponder(source))
+                if source === chat.body {
+                    XCTAssertTrue(chat.body.validateMenuItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")))
+                }
+                XCTAssertTrue(chat.canPaste(source), "The native Paste menu action is available from the transcript")
+                XCTAssertTrue(source.tryToPerform(#selector(NSText.paste(_:)), with: nil))
+                try await chat.settle()
+                XCTAssertEqual(chat.model.draft, draft + text, "Paste appends the exact Unicode, newlines, and whitespace at the draft's end")
+                XCTAssertTrue(chat.window.firstResponder === chat.editor)
+                XCTAssertEqual(chat.editor.selectedRange(), NSRange(location: (draft + text).utf16.count, length: 0))
+                XCTAssertEqual(chat.body.string, "A selectable assistant reply.")
+                XCTAssertEqual(chat.body.selectedRange(), replySelection)
+                chat.editor.breakUndoCoalescing(); chat.editor.undoManager?.undo(); try await chat.settle()
+                XCTAssertEqual(chat.model.draft, draft)
+            }
+        }
+        clipboard.set([[.URL: Data("file:///dev/null".utf8), .string: Data("Copied link".utf8)]])
+        XCTAssertTrue(chat.window.makeFirstResponder(chat.table))
+        XCTAssertTrue(chat.canPaste(chat.table), "Link text is distinct from an advertised file item")
+        XCTAssertTrue(chat.table.tryToPerform(#selector(NSText.paste(_:)), with: nil))
+        try await chat.settle()
+        XCTAssertEqual(chat.model.draft, draft + "Copied link")
+        chat.editor.undoManager?.undo(); try await chat.settle()
+
+        clipboard.set([[.string: Data("λ\n🦀".utf8)]])
+        XCTAssertTrue(chat.window.makeFirstResponder(chat.editor))
+        chat.editor.setSelectedRange(selection)
+        XCTAssertTrue(chat.editor.tryToPerform(#selector(NSText.paste(_:)), with: nil))
+        try await chat.settle()
+        XCTAssertEqual(chat.model.draft, "Keep λ\n🦀 draft", "Direct composer paste still replaces its selection")
+
+        let provider = DeferredClipboardText()
+        NSPasteboard.general.declareTypes([.string], owner: provider)
+        XCTAssertTrue(chat.window.makeFirstResponder(chat.table))
+        XCTAssertEqual(provider.requests, 0)
+        XCTAssertTrue(chat.canPaste(chat.table))
+        XCTAssertEqual(provider.requests, 0, "Menu validation must only inspect formats, without asking for promised text")
+        let beforeDeferredPaste = chat.model.draft
+        XCTAssertTrue(chat.table.tryToPerform(#selector(NSText.paste(_:)), with: nil))
+        try await chat.settle()
+        XCTAssertEqual(chat.model.draft, beforeDeferredPaste + "Deferred text")
+        XCTAssertGreaterThan(provider.requests, 0, "The paste action requests the deferred payload")
+    }
+
+    @MainActor func testTranscriptPasteRejectsEmptyAndFileBearingClipboard() async throws {
+        let clipboard = try Clipboard(); defer { clipboard.restore() }
+        let chat = try await Chat.make(); defer { chat.window.close() }
+        let draft = chat.model.draft
+        let fileURL = Data("file:///dev/null".utf8), text = Data("clipboard text".utf8)
+        let png = try XCTUnwrap(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a32kAAAAASUVORK5CYII="))
+        var contents: [([[NSPasteboard.PasteboardType: Data]], Bool)] = [
+            ([], false), ([[.string: Data()]], true),
+            ([[NSPasteboard.PasteboardType("org.hey-code.test.binary"): Data([0, 1])]], false),
+            ([[.fileURL: fileURL, .string: text]], false),
+            ([[.string: text], [.fileURL: fileURL]], false), ([[.png: png, .string: text]], false),
+        ]
+        contents += NSFilePromiseReceiver.readableDraggedTypes.map { ([[NSPasteboard.PasteboardType($0): Data(), .string: text]], false) }
+        for (items, menuEnabled) in contents {
+            clipboard.set(items)
+            for source: NSView in [chat.body, chat.table] {
+                XCTAssertTrue(chat.window.makeFirstResponder(source))
+                XCTAssertEqual(chat.canPaste(source), menuEnabled, "An advertised string can enable Paste without reading whether its payload is empty")
+                _ = source.tryToPerform(#selector(NSText.paste(_:)), with: nil)
+                XCTAssertEqual(chat.model.draft, draft)
+                XCTAssertTrue(chat.window.firstResponder === source, "Rejected paste must not redirect focus")
+                XCTAssertEqual(chat.body.string, "A selectable assistant reply.")
+            }
+        }
+    }
+
     @MainActor func testTranscriptTypingAppendsAndKeepsNativeEditingAndUndo() async throws {
         let chat = try await Chat.make()
         defer { chat.window.close() }
@@ -74,6 +154,8 @@ final class ComposerTypingTests: XCTestCase {
     }
 
     @MainActor func testReadOnlyAndLoadingConversationsDoNotAcceptTranscriptTyping() async throws {
+        let clipboard = try Clipboard(); defer { clipboard.restore() }
+        clipboard.set([[.string: Data("Append".utf8)]])
         let chat = try await Chat.make()
         defer { chat.window.close() }
         let draft = chat.model.draft
@@ -82,6 +164,8 @@ final class ComposerTypingTests: XCTestCase {
         for source: NSView in [chat.body, chat.table] {
             XCTAssertTrue(chat.window.makeFirstResponder(source))
             try chat.key("x", code: 7)
+            XCTAssertFalse(chat.canPaste(source))
+            _ = source.tryToPerform(#selector(NSText.paste(_:)), with: nil)
             XCTAssertEqual(chat.model.draft, draft)
             XCTAssertFalse(chat.window.firstResponder === chat.editor)
         }
@@ -96,12 +180,16 @@ final class ComposerTypingTests: XCTestCase {
         XCTAssertTrue(chat.model.loading)
         XCTAssertTrue(chat.window.makeFirstResponder(chat.table))
         try chat.key("x", code: 7)
+        XCTAssertFalse(chat.canPaste(chat.table))
+        _ = chat.table.tryToPerform(#selector(NSText.paste(_:)), with: nil)
         XCTAssertEqual(chat.model.draft, draft)
         XCTAssertFalse(chat.window.firstResponder === chat.editor)
         release.signal(); await held.value; await opening.value
     }
 
     @MainActor func testSearchControlsAndOverlaysKeepTheirOwnTyping() async throws {
+        let clipboard = try Clipboard(); defer { clipboard.restore() }
+        clipboard.set([[.string: Data("Append".utf8)]])
         let chat = try await Chat.make(workspace: true)
         defer { chat.window.close() }
         let draft = chat.model.draft
@@ -109,6 +197,10 @@ final class ComposerTypingTests: XCTestCase {
         XCTAssertTrue(chat.window.makeFirstResponder(sidebar))
         try chat.key("s", code: 1); try await chat.settle()
         XCTAssertEqual(chat.navigation.search, "s")
+        XCTAssertEqual(chat.model.draft, draft)
+        XCTAssertTrue(try XCTUnwrap(sidebar.currentEditor()).tryToPerform(#selector(NSText.paste(_:)), with: nil))
+        try await chat.settle()
+        XCTAssertEqual(chat.navigation.search, "sAppend")
         XCTAssertEqual(chat.model.draft, draft)
 
         let button = NSButton(title: "Another control", target: nil, action: nil)
@@ -125,10 +217,14 @@ final class ComposerTypingTests: XCTestCase {
         let sheet = try XCTUnwrap(chat.window.attachedSheet)
         XCTAssertTrue(chat.window.makeFirstResponder(chat.table))
         chat.table.keyDown(with: try chat.event("x", code: 7))
+        XCTAssertFalse(chat.canPaste(chat.table))
+        _ = chat.table.tryToPerform(#selector(NSText.paste(_:)), with: nil)
         XCTAssertEqual(chat.model.draft, draft, "A parent-dispatched event must not bypass its modal sheet")
         let search = try XCTUnwrap(sheet.firstResponder as? NSTextView)
         try chat.key("q", code: 12, in: sheet); try await chat.settle()
         XCTAssertEqual(search.string, "q")
+        XCTAssertTrue(search.tryToPerform(#selector(NSText.paste(_:)), with: nil)); try await chat.settle()
+        XCTAssertEqual(search.string, "qAppend")
         XCTAssertEqual(chat.model.draft, draft)
         try chat.key("\u{1b}", code: 53, in: sheet); try await chat.settle()
         XCTAssertNil(chat.window.attachedSheet)
@@ -138,12 +234,53 @@ final class ComposerTypingTests: XCTestCase {
         let panel = try XCTUnwrap(chat.window.childWindows?.compactMap { $0 as? ModelPopover.Panel }.first { $0.isVisible })
         XCTAssertTrue(chat.window.makeFirstResponder(chat.table))
         chat.table.keyDown(with: try chat.event("x", code: 7))
+        XCTAssertFalse(chat.canPaste(chat.table))
+        _ = chat.table.tryToPerform(#selector(NSText.paste(_:)), with: nil)
         XCTAssertEqual(chat.model.draft, draft, "A visible picker blocks parent transcript forwarding")
         let modelSearch = try XCTUnwrap(panel.firstResponder as? NSTextView)
         try chat.key("m", code: 46, in: panel); try await chat.settle()
         XCTAssertEqual(modelSearch.string, "m")
+        XCTAssertTrue(modelSearch.tryToPerform(#selector(NSText.paste(_:)), with: nil)); try await chat.settle()
+        XCTAssertEqual(modelSearch.string, "mAppend")
         XCTAssertEqual(chat.model.draft, draft)
         try chat.key("\u{1b}", code: 53, in: panel); try await chat.settle()
+    }
+
+    private final class DeferredClipboardText: NSObject, NSPasteboardTypeOwner {
+        var requests = 0
+        func pasteboard(_ pasteboard: NSPasteboard, provideDataForType type: NSPasteboard.PasteboardType) {
+            requests += 1
+            pasteboard.setString("Deferred text", forType: type)
+        }
+    }
+
+    @MainActor private struct Clipboard {
+        let saved: [[(NSPasteboard.PasteboardType, Data)]]
+        init() throws {
+            let board = NSPasteboard.general
+            let items = board.pasteboardItems ?? []
+            XCTAssertTrue(!items.isEmpty || (board.types ?? []).isEmpty, "Clipboard formats must be readable before the test changes them")
+            guard !items.isEmpty || (board.types ?? []).isEmpty else { throw CodeError(message: "Cannot preserve clipboard items") }
+            saved = try items.map { item in try item.types.map { type in (type, try XCTUnwrap(item.data(forType: type))) } }
+        }
+        func set(_ values: [[NSPasteboard.PasteboardType: Data]]) {
+            let items = values.map { values in
+                let item = NSPasteboardItem()
+                for (type, data) in values { XCTAssertTrue(item.setData(data, forType: type)) }
+                return item
+            }
+            NSPasteboard.general.clearContents()
+            if !items.isEmpty { XCTAssertTrue(NSPasteboard.general.writeObjects(items)) }
+        }
+        func restore() {
+            let items = saved.map { values in
+                let item = NSPasteboardItem()
+                for (type, data) in values { XCTAssertTrue(item.setData(data, forType: type)) }
+                return item
+            }
+            NSPasteboard.general.clearContents()
+            if !items.isEmpty { XCTAssertTrue(NSPasteboard.general.writeObjects(items)) }
+        }
     }
 
     @MainActor private struct Chat {
@@ -192,6 +329,12 @@ final class ComposerTypingTests: XCTestCase {
         func settle() async throws {
             try await Task.sleep(for: .milliseconds(120))
             window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        }
+        func canPaste(_ source: NSResponder) -> Bool {
+            let menu = NSMenu()
+            let paste = NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+            paste.target = source; menu.addItem(paste); menu.update()
+            return paste.isEnabled
         }
         func event(_ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = [], in target: NSWindow? = nil, type: NSEvent.EventType = .keyDown) throws -> NSEvent {
             try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: (target ?? window).windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters.lowercased(), isARepeat: false, keyCode: code))
