@@ -165,6 +165,46 @@ final class NativePerformanceTests: XCTestCase {
             XCTAssertLessThan(descendants(outline).filter { $0 is NSTableRowView }.count, 40)
         }
         print("NATIVE_REVEAL_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: ["samples": 10, "storedProjects": 1000, "storedConversations": 50000, "revealP95Ms": p95(reveals), "measurement": "Return on a search result outside loaded projects through conversation open and visible selected catalog row; native layout/display completion, excluding GPU presentation"], options: [.sortedKeys]), as: UTF8.self))
+        let outline = try XCTUnwrap(descendants(content).compactMap { $0 as? NSOutlineView }.first)
+        let scroll = try XCTUnwrap(outline.enclosingScrollView)
+        let offset = outline.rect(ofRow: outline.selectedRow).minY - scroll.contentView.bounds.minY
+        let revealRequest = navigation.revealRequest
+        XCTAssertEqual(navigation.selectedThreadID, "t49990")
+        var refreshes: [Double] = [], refreshModel: [Double] = [], refreshLayout: [Double] = []
+        for sample in 0..<10 {
+            let title = "Retained refresh \(sample)", status = sample.isMultiple(of: 2) ? "running" : "waiting"
+            try await store.write(["threads": [["id": "t49990", "projectId": "p999", "title": title,
+                                                "provider": "codex", "status": status, "updatedAt": 49990]]])
+            let start = ContinuousClock.now
+            await navigation.refresh()
+            let modelFinished = ContinuousClock.now
+            let deadline = Date().addingTimeInterval(5)
+            repeat {
+                content.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                if (outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.title == title,
+                   (outline.view(atColumn: 0, row: outline.selectedRow, makeIfNecessary: false) as? NSTableCellView)?.textField?.stringValue == title {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(1))
+            } while Date() < deadline
+            refreshes.append(milliseconds(start.duration(to: .now)))
+            refreshModel.append(milliseconds(start.duration(to: modelFinished)))
+            refreshLayout.append(milliseconds(modelFinished.duration(to: .now)))
+            XCTAssertEqual(navigation.groups.count, 81)
+            XCTAssertEqual(navigation.groups.reduce(0) { $0 + $1.threads.count }, 300)
+            XCTAssertEqual(navigation.groups.filter { $0.revealedThread != nil }.count, 1)
+            let retained = try XCTUnwrap(navigation.groups.first { $0.project.id == "p999" }?.revealedThread)
+            XCTAssertEqual(retained.thread.id, "t49990")
+            XCTAssertEqual(retained.thread.title, title); XCTAssertEqual(retained.thread.status, status)
+            XCTAssertEqual(navigation.revealRequest, revealRequest)
+            XCTAssertEqual(navigation.selectedThreadID, "t49990")
+            XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t49990")
+            XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.status, status)
+            XCTAssertEqual((outline.view(atColumn: 0, row: outline.selectedRow, makeIfNecessary: false) as? NSTableCellView)?.textField?.stringValue, title)
+            // AppKit can revise offscreen height estimates; preserve the row's position in the viewport.
+            XCTAssertEqual(outline.rect(ofRow: outline.selectedRow).minY - scroll.contentView.bounds.minY, offset, accuracy: 1)
+        }
+        print("NATIVE_RETAINED_REVEAL_REFRESH_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: ["samples": 10, "storedProjects": 1000, "storedConversations": 50000, "loadedProjects": 81, "loadedConversations": 300, "retainedConversations": 1, "refreshP95Ms": p95(refreshes), "modelP95Ms": p95(refreshModel), "layoutP95Ms": p95(refreshLayout), "measurement": "Full catalog refresh with an active conversation outside the first project page through updated native row layout/display completion, excluding GPU presentation"], options: [.sortedKeys]), as: UTF8.self))
     }
     @MainActor func testNativeSidebarAfterExtendedBrowsing() async throws {
         _ = NSApplication.shared

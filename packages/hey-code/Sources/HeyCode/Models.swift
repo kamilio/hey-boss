@@ -83,6 +83,33 @@ import Observation
         let node = group.threads.contains { $0.thread.id == target.node.thread.id } ? nil : target.node
         if group.revealedThread !== node { group.revealedThread = node; group.revision += 1 }
     }
+    private func refreshedReveal(_ node: ThreadNode, thread: ThreadSummary?, projects: [ProjectGroup]) async throws -> (project: Project, node: ThreadNode)? {
+        let updated: ThreadSummary?
+        if let thread { updated = thread }
+        else {
+            let detail: ThreadDetail = try await store.call(["op": "thread", "id": node.thread.id])
+            updated = detail.thread
+        }
+        guard let updated, updated.parentId == nil, let projectID = updated.projectId else { return nil }
+        let project: Project?
+        if let fresh = projects.first(where: { $0.project.id == projectID }) { project = fresh.project }
+        else {
+            struct Lookup: Decodable { let project: Project? }
+            let lookup: Lookup = try await store.call(["op": "project", "id": projectID])
+            project = lookup.project
+        }
+        return project.map { ($0, ThreadNode(updated)) }
+    }
+    private func updateReveal(_ target: (project: Project, node: ThreadNode)?) {
+        if revealTarget?.project.id != target?.project.id { clearReveal() }
+        revealTarget = target
+        if let target {
+            if let group = groups.first(where: { $0.project.id == target.project.id }), group.project != target.project {
+                group.project = target.project; group.revision += 1
+            }
+            if selectedProject?.id == target.project.id { selectedProject = target.project }
+        }
+    }
     func reveal(_ thread: ThreadSummary) async {
         guard selectedThreadID == thread.id, thread.parentId == nil, let projectID = thread.projectId,
               selectedProject == nil || selectedProject?.id == projectID else { return }
@@ -118,6 +145,7 @@ import Observation
             searchResults = []; hasMoreSearchResults = false; searchCursor = nil
             searchResultsRevision += 1
         }
+        let target = appending ? nil : revealTarget, context = navigationContext
         isLoading = true
         defer { if current == generation { isLoading = false } }
         do {
@@ -137,17 +165,25 @@ import Observation
                 cursor = page.items.last ?? (appending ? projectCursor : nil)
             }
             // Publish fresh first pages together. Unopened projects stay lazy.
+            var refreshed = target
             if !appending {
                 let previous = Dictionary(uniqueKeysWithValues: groups.map { ($0.project.id, $0) })
                 let initial = Set(next.prefix(6).map { $0.project.id })
+                var pendingTarget = target
                 // Recheck live groups after each await so an expansion during refresh is included.
-                while let group = next.first(where: { !$0.loaded && (initial.contains($0.project.id)
-                    || previous[$0.project.id]?.loaded == true || previous[$0.project.id]?.loading == true) }) {
+                while true {
                     guard current == generation, !Task.isCancelled else { return }
-                    let page: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": group.project.id, "limit": 80])
-                    group.threads = page.items.map(ThreadNode.init)
-                    group.cursor = page.items.last
-                    group.loaded = true; group.hasMore = page.hasMore
+                    if let group = next.first(where: { !$0.loaded && (initial.contains($0.project.id)
+                        || previous[$0.project.id]?.loaded == true || previous[$0.project.id]?.loading == true) }) {
+                        let page: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": group.project.id, "limit": 80])
+                        group.threads = page.items.map(ThreadNode.init)
+                        group.cursor = page.items.last
+                        group.loaded = true; group.hasMore = page.hasMore
+                    } else if let target = pendingTarget, context == navigationContext, target.node === revealTarget?.node {
+                        pendingTarget = nil
+                        let thread = next.lazy.flatMap(\.threads).first { $0.thread.id == target.node.thread.id }?.thread
+                        refreshed = try await refreshedReveal(target.node, thread: thread, projects: next)
+                    } else { break }
                 }
             }
             guard current == generation, !Task.isCancelled else { return }
@@ -165,6 +201,9 @@ import Observation
                 groups += additions
                 if let extra, !groups.contains(where: { $0 === extra }) { groups.append(extra); extraProject = extra }
             } else { groups = next; extraProject = nil }
+            if let target, context == navigationContext, selectedThreadID == target.node.thread.id, target.node === revealTarget?.node {
+                updateReveal(refreshed)
+            }
             includeRevealedThread()
             projectCursor = cursor
             hasMoreProjects = more; revision += 1; error = nil
@@ -176,12 +215,18 @@ import Observation
         guard !group.loading else { return }
         let appending = append && group.loaded
         group.request += 1; let current = group.request
+        let target = !appending && revealTarget?.project.id == group.project.id ? revealTarget : nil, context = navigationContext
         group.loading = true
         defer { if group.request == current { group.loading = false } }
         do {
             var request: [String: Any] = ["op": "threads", "projectId": group.project.id, "limit": 80]
             if appending, let last = group.cursor { request["afterTime"] = last.updatedAt ?? 0; request["afterId"] = last.id }
             let page: Page<ThreadSummary> = try await store.call(request)
+            guard current == group.request, !Task.isCancelled, groups.contains(where: { $0 === group }) else { return }
+            var refreshed = target
+            if let target, context == navigationContext, target.node === revealTarget?.node {
+                refreshed = try await refreshedReveal(target.node, thread: page.items.first { $0.id == target.node.thread.id }, projects: [])
+            }
             guard current == group.request, !Task.isCancelled, groups.contains(where: { $0 === group }) else { return }
             if appending {
                 let existing = Dictionary(uniqueKeysWithValues: group.threads.enumerated().map { ($0.element.thread.id, $0.offset) })
@@ -191,6 +236,9 @@ import Observation
                 }
             } else { group.threads = page.items.map(ThreadNode.init) }
             group.cursor = page.items.last ?? (appending ? group.cursor : nil)
+            if let target, context == navigationContext, selectedThreadID == target.node.thread.id, target.node === revealTarget?.node {
+                updateReveal(refreshed)
+            }
             includeRevealedThread()
             group.loaded = true; group.hasMore = page.hasMore; group.revision += 1; revision += 1
         } catch is CancellationError {

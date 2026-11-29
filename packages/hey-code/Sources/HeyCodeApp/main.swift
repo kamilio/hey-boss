@@ -818,6 +818,50 @@ import HeyCode
                 try await Task.sleep(for: .milliseconds(150))
                 try await capture(window, path: directory + "/native-sidebar-refresh-after-\(theme).png")
             }
+            try await store.write(["threads": [["id": "archive-150", "projectId": "core", "title": "Archive review", "provider": "codex", "status": "running", "updatedAt": -150]], "messages": [["threadId": "archive-150", "id": "review", "kind": "assistant", "text": "Review the remaining input details and keep the conversation easy to resume."]]])
+            await navigation.refresh()
+            let archivePage: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": "core", "limit": 80])
+            guard archivePage.items.count == 80, !archivePage.items.contains(where: { $0.id == "archive-150" }) else { throw CodeError(message: "Retained row fixture must start beyond the first conversation page") }
+            navigation.search = "Archive review"; await navigation.searchThreads()
+            try await Task.sleep(for: .milliseconds(250))
+            guard let archiveSearch = descendants(content).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "sidebar-search" }),
+                  let archiveResults = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "sidebar-search-results" }),
+                  archiveResults.numberOfRows == 1,
+                  (archiveResults.view(atColumn: 0, row: 0, makeIfNecessary: false) as? NSTableCellView)?.textField?.stringValue == "Archive review" else { throw CodeError(message: "Retained row search fixture is unavailable") }
+            window.makeFirstResponder(archiveSearch); window.sendEvent(openResult)
+            try await Task.sleep(for: .milliseconds(250))
+            guard conversation.thread?.id == "archive-150", navigation.search.isEmpty,
+                  let retained = outline.item(atRow: outline.selectedRow) as? ThreadNode, retained.thread.id == "archive-150",
+                  let retainedProject = outline.parent(forItem: retained) as? ProjectGroup, retainedProject.project.id == "core",
+                  retainedProject.threads.count == 80, !retainedProject.threads.contains(where: { $0.thread.id == "archive-150" }),
+                  retained.thread.title == "Archive review", retained.thread.status == "running",
+                  outline.isItemExpanded(retainedProject), outline.visibleRect.insetBy(dx: 0, dy: -1 / window.backingScaleFactor).contains(outline.rect(ofRow: outline.selectedRow)) else { throw CodeError(message: "Search did not reveal the older active conversation outside its first page") }
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(150))
+                try await capture(window, path: directory + "/native-sidebar-retained-refresh-before-\(theme).png")
+            }
+            let retainedOrigin = sidebarScroll.contentView.bounds.origin
+            let retainedOffset = outline.rect(ofRow: outline.selectedRow).minY - retainedOrigin.y
+            try await store.write(["threads": [["id": "archive-150", "projectId": "core", "title": "Archive review ready", "provider": "codex", "status": "waiting", "updatedAt": -150]]])
+            await conversation.refreshLatest(); await navigation.refresh()
+            try await Task.sleep(for: .milliseconds(150))
+            let refreshedArchivePage: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": "core", "limit": 80])
+            guard refreshedArchivePage.items.map(\.id) == archivePage.items.map(\.id),
+                  navigation.selectedThreadID == "archive-150",
+                  let refreshed = outline.item(atRow: outline.selectedRow) as? ThreadNode, refreshed.thread.id == "archive-150",
+                  refreshed.thread.title == "Archive review ready", refreshed.thread.status == "waiting", refreshed.thread.updatedAt == -150,
+                  let refreshedGroup = outline.parent(forItem: refreshed) as? ProjectGroup, outline.isItemExpanded(refreshedGroup),
+                  refreshedGroup.threads.count == 80, !refreshedGroup.threads.contains(where: { $0.thread.id == "archive-150" }),
+                  let refreshedCell = outline.view(atColumn: 0, row: outline.selectedRow, makeIfNecessary: false) as? NSTableCellView,
+                  refreshedCell.textField?.stringValue == "Archive review ready", refreshedCell.accessibilityLabel() == "Archive review ready, waiting",
+                  abs(outline.rect(ofRow: outline.selectedRow).minY - sidebarScroll.contentView.bounds.minY - retainedOffset) <= 1,
+                  outline.visibleRect.insetBy(dx: 0, dy: -1 / window.backingScaleFactor).contains(outline.rect(ofRow: outline.selectedRow)) else { throw CodeError(message: "Full refresh did not update the retained row in place") }
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(150))
+                try await capture(window, path: directory + "/native-sidebar-retained-refresh-after-\(theme).png")
+            }
         }
     }
     func preparePreviewWindow(_ window: NSWindow) {
