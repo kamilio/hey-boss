@@ -4,6 +4,32 @@ import XCTest
 @testable import HeyCode
 
 final class PickerSearchTests: XCTestCase {
+    @MainActor func testModelSearchMatchesTokensAcrossNamesAndProvider() async throws {
+        _ = NSApplication.shared
+        var selected: [String] = []
+        let models = [
+            ChatModel(id: "sonnet", provider: "claude", title: "Claude Sonnet", efforts: []),
+            ChatModel(id: "gpt-5.2", provider: "codex", title: "GPT 5.2", efforts: []),
+            ChatModel(id: "gpt-5.4", provider: "codex", title: "GPT 5.4", efforts: []),
+        ]
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 346), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ModelPicker(models: models, selected: "gpt-5.2") { selected.append($0.id) })
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(150))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        for (query, expected) in [("  GPT   5.4  ", "gpt-5.4"), ("codex 5.4", "gpt-5.4"), ("snnt", "sonnet"), ("   ", "gpt-5.2"), ("", "gpt-5.2")] {
+            editor.selectAll(nil); editor.insertText(query, replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await Task.sleep(for: .milliseconds(40))
+            let count = selected.count
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)))
+            try await Task.sleep(for: .milliseconds(20))
+            XCTAssertEqual(selected.count, count + 1, "Query: \(query)")
+            XCTAssertEqual(selected.last, expected, "Query: \(query)")
+            XCTAssertTrue(window.firstResponder === editor)
+        }
+    }
+
     @MainActor func testModelSearchCompositionKeepsArrowsAndReturnInTheEditor() async throws {
         _ = NSApplication.shared
         var selected: [String] = []

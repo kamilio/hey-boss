@@ -190,6 +190,19 @@ private struct EffortPicker: View {
             .onKeyPress(.upArrow) { highlighted = max(0, highlighted - 1); return .handled }
             .onKeyPress(.leftArrow) { focusSearch(); return .handled }
             .onKeyPress(keys: [.return, .space]) { _ in if options.indices.contains(highlighted) { choose(options[highlighted]) }; return .handled }
+            .onKeyPress(phases: [.down, .repeat]) { key in
+                guard focused, enabled, !options.isEmpty,
+                      key.modifiers.intersection([.command, .control, .option]).isEmpty,
+                      key.characters.utf16.count == 1, !key.characters.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      (NSApp.keyWindow?.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return .ignored }
+                for offset in 1...options.count {
+                    let index = (highlighted + offset) % options.count
+                    if (options[index] ?? "default").lowercased().hasPrefix(key.characters.lowercased()) {
+                        highlighted = index; return .handled
+                    }
+                }
+                return .ignored
+            }
     }
 }
 
@@ -205,7 +218,7 @@ public struct ModelPicker: View {
     @State private var highlighted: String?
     @State private var scrollRequest = 0
     @State private var focused = false
-    private var matches: [ChatModel] { models.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.id.localizedStandardContains(query) } }
+    private var matches: [ChatModel] { Self.matchingModels(models, query: query) }
     public init(models: [ChatModel], selected: String?, choose: @escaping (ChatModel) -> Void) {
         self.models = models; self.selected = selected; self.choose = choose
     }
@@ -214,6 +227,7 @@ public struct ModelPicker: View {
         self.enabled = enabled; self.searchFocus = searchFocus; self.focusEffort = focusEffort; self.onSearchInteraction = onSearchInteraction
     }
     public var body: some View {
+        let matches = self.matches
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary)
@@ -244,7 +258,12 @@ public struct ModelPicker: View {
             }
         }.background(Color(nsColor: CodeColor.popover))
             .onAppear { if searchFocus == nil { focused = true }; highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id; scrollRequest += 1 }
-            .onChange(of: query) { _, _ in onSearchInteraction?(); highlighted = matches.first?.id; scrollRequest += 1 }
+            .onChange(of: query) { _, _ in
+                onSearchInteraction?()
+                let current = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? selected : nil
+                highlighted = matches.first { $0.id == current }?.id ?? matches.first?.id
+                scrollRequest += 1
+            }
     }
     private func searchCommand(_ command: Selector) -> Bool {
         switch command {
@@ -264,10 +283,45 @@ public struct ModelPicker: View {
     }
     private func move(_ direction: Int) {
         onSearchInteraction?()
+        let matches = self.matches
         guard !matches.isEmpty else { return }
         let index = matches.firstIndex { $0.id == highlighted } ?? (direction > 0 ? -1 : matches.count)
         highlighted = matches[(index + direction + matches.count) % matches.count].id
         scrollRequest += 1
     }
     private func chooseHighlighted() { if let choice = matches.first(where: { $0.id == highlighted }) { choose(choice) } }
+
+    static func matchingModels(_ models: [ChatModel], query: String) -> [ChatModel] {
+        let tokens = query.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !tokens.isEmpty else { return models }
+        let phrase = tokens.joined(separator: " ")
+        func score(_ token: String, in field: String, base: Int) -> Int? {
+            if field == token { return base }
+            if field.hasPrefix(token) { return base + 2 }
+            if [" ", "-", "_", "/"].contains(where: { field.contains($0 + token) }) { return base + 4 }
+            if field.contains(token) { return base + 6 }
+            guard token.utf16.count >= 3 else { return nil }
+            var remaining = token.utf16.makeIterator(), next = remaining.next(), previous: Int?, gaps = 0
+            for (index, unit) in field.utf16.enumerated() where unit == next {
+                if let previous { gaps += index - previous - 1 }
+                next = remaining.next()
+                if next == nil { return base + 100 + gaps * 4 }
+                previous = index
+            }
+            return nil
+        }
+        return models.enumerated().compactMap { index, model -> (score: Int, index: Int, model: ChatModel)? in
+            let title = model.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if title.split(whereSeparator: \.isWhitespace).joined(separator: " ") == phrase { return (-1000, index, model) }
+            // Keep identifier search available after display name and provider matches.
+            var fields = [title, model.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), model.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+            fields.append(fields.joined(separator: " "))
+            var total = 0
+            for token in tokens {
+                guard let best = fields.enumerated().compactMap({ score(token, in: $0.element, base: $0.offset * 10) }).min() else { return nil }
+                total += best
+            }
+            return (total, index, model)
+        }.sorted { $0.score == $1.score ? $0.index < $1.index : $0.score < $1.score }.map(\.model)
+    }
 }

@@ -108,7 +108,7 @@ final class NativeViewTests: XCTestCase {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex", "model": "first", "effort": "low"]]])
         let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
-        conversation.models = [ChatModel(id: "first", provider: "codex", title: "First model", efforts: ["low", "high"]), ChatModel(id: "second", provider: "codex", title: "Second model", efforts: ["low", "high"]), ChatModel(id: "plain", provider: "codex", title: "Plain model", efforts: []), ChatModel(id: "claude", provider: "claude", title: "Claude model", efforts: [])]
+        conversation.models = [ChatModel(id: "first", provider: "codex", title: "First model", efforts: ["low", "high"]), ChatModel(id: "second", provider: "codex", title: "Second model", efforts: ["low", "high", "highest"]), ChatModel(id: "plain", provider: "codex", title: "Plain model", efforts: []), ChatModel(id: "claude", provider: "claude", title: "Claude model", efforts: [])]
         conversation.actions.send = { _, _, _ in }
         var configured: [(String, String?)] = [], reject = false
         conversation.actions.configureModel = { id, model, effort in
@@ -161,6 +161,25 @@ final class NativeViewTests: XCTestCase {
         try key(picker, "\u{f701}", code: 125); try key(picker, "\r", code: 36); try await settle()
         XCTAssertEqual(conversation.thread?.effort, "high")
         XCTAssertTrue(try popup() === picker, "Changing effort must leave the popup open")
+        let beforeTyping = configured.count
+        try key(picker, "h", code: 4); try await settle(30)
+        XCTAssertEqual(configured.count, beforeTyping, "Typeahead moves the highlight without applying effort")
+        try key(picker, "\r", code: 36); try await settle()
+        XCTAssertEqual(conversation.thread?.effort, "highest", "Repeated initials advance to the next matching effort")
+        try key(picker, "H", code: 4, modifiers: .shift); try await settle(30)
+        try key(picker, "\r", code: 36); try await settle()
+        XCTAssertEqual(conversation.thread?.effort, "high", "Shifted letters wrap to the first matching effort")
+        try key(picker, "d", code: 2); try await settle(30)
+        try key(picker, "\r", code: 36); try await settle()
+        XCTAssertNil(conversation.thread?.effort, "Default participates in effort typeahead")
+        try key(picker, "h", code: 4, modifiers: .control); try await settle(30)
+        try key(picker, "h", code: 4, modifiers: .option); try await settle(30)
+        try key(picker, "z", code: 6); try await settle(30)
+        try key(picker, "\r", code: 36); try await settle()
+        XCTAssertNil(conversation.thread?.effort, "Modified letters and unmatched initials do not change the highlight")
+        try key(picker, "h", code: 4); try await settle(30)
+        try key(picker, " ", code: 49); try await settle()
+        XCTAssertEqual(conversation.thread?.effort, "high", "Space still applies the highlighted effort")
         let searchField = try XCTUnwrap(descendants(try XCTUnwrap(picker.contentView)).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "model-picker-search" })
         let point = searchField.convert(NSPoint(x: searchField.bounds.midX, y: searchField.bounds.midY), to: nil)
         func mouse(_ type: NSEvent.EventType) throws -> NSEvent {

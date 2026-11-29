@@ -184,6 +184,15 @@ import HeyCode
             modelSearch.insertText("sol", replacementRange: NSRange(location: NSNotFound, length: 0))
             try await Task.sleep(for: .milliseconds(100))
             try await capture(composerPicker, path: directory + "/native-composer-model-search.png")
+            modelSearch.selectAll(nil); modelSearch.insertText("  codex  sol  ", replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await Task.sleep(for: .milliseconds(100))
+            try await capture(composerPicker, path: directory + "/native-composer-model-token-search.png")
+            guard let effortShortcut = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: composerPicker.windowNumber, context: nil, characters: "E", charactersIgnoringModifiers: "e", isARepeat: false, keyCode: 14), composerPicker.performKeyEquivalent(with: effortShortcut) else { throw CodeError(message: "Could not focus effort choices") }
+            try await Task.sleep(for: .milliseconds(100))
+            guard let high = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: composerPicker.windowNumber, context: nil, characters: "h", charactersIgnoringModifiers: "h", isARepeat: false, keyCode: 4) else { throw CodeError(message: "Could not navigate effort choices") }
+            composerPicker.sendEvent(high)
+            try await Task.sleep(for: .milliseconds(100))
+            try await capture(composerPicker, path: directory + "/native-composer-effort-typeahead.png")
             guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: composerPicker.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { throw CodeError(message: "Could not close model picker") }
             composerPicker.sendEvent(escape)
             try await Task.sleep(for: .milliseconds(150))
