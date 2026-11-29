@@ -724,6 +724,7 @@ private final class SidebarCell: NSTableCellView {
     let statusLabel = SidebarLabel(labelWithString: ""), statusIcon = NSImageView()
     var newThreadButton: ProjectNewThreadButton?
     var bold = false, attention = false
+    private var working = false
     private var statusWidth: CGFloat = 0
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet { updateTextColor(); statusIcon.cell?.backgroundStyle = .normal }
@@ -746,7 +747,7 @@ private final class SidebarCell: NSTableCellView {
     func configure(project: Project? = nil, thread: ThreadSummary? = nil) {
         let title = project?.title ?? thread?.title ?? "", status = thread?.status
         bold = project != nil; attention = status == "failed"; label.stringValue = title
-        let working = ["running", "starting", "queued", "waiting"].contains(status ?? "")
+        working = ["running", "starting", "queued", "waiting"].contains(status ?? "")
         statusLabel.stringValue = working ? ((thread?.goal?.status ?? thread?.goalStatus) == "active" ? "Goal" : "Working") : attention ? "Failed" : ""
         statusLabel.textColor = attention ? CodeColor.failed : CodeColor.working
         statusIcon.image = working ? CodeIcon.working : attention ? CodeIcon.failed : nil
@@ -769,6 +770,7 @@ private final class SidebarCell: NSTableCellView {
         needsLayout = true
     }
     private func updateTextColor() {
+        alphaValue = working && backgroundStyle != .emphasized ? 0.7 : 1
         label.font = .systemFont(ofSize: 14, weight: bold || attention || (superview as? SidebarRow)?.isCurrent == true ? .medium : .regular)
         label.textColor = backgroundStyle == .emphasized || attention ? CodeColor.sidebarText : CodeColor.sidebarText.withAlphaComponent(bold ? 0.9 : 0.75)
     }
