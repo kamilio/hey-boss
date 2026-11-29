@@ -37,10 +37,20 @@ actor ProjectIconCache {
             else if let localRoot, !expanded.contains("://") { urls.append(localRoot.appendingPathComponent(expanded)) }
         }
         if let localRoot {
-            for directory in ["", "public", "static", "app", "src/app"] {
-                for name in ["favicon.svg", "favicon.ico", "favicon.png"] {
-                    urls.append(localRoot.appendingPathComponent(directory).appendingPathComponent(name))
-                }
+            for path in [
+                "favicon.svg", "favicon.ico", "favicon.png",
+                "public/favicon.svg", "public/favicon.ico", "public/favicon.png",
+                "app/favicon.ico", "app/favicon.png", "app/icon.svg", "app/icon.png", "app/icon.ico",
+                "src/favicon.ico", "src/favicon.svg",
+                "src/app/favicon.ico", "src/app/icon.svg", "src/app/icon.png",
+                "assets/icon.svg", "assets/icon.png", "assets/logo.svg", "assets/logo.png",
+                ".idea/icon.svg", "Resources/AppIcon.icns", "AppIcon.icns",
+                // Preserve previously supported locations after T3's ordered candidates.
+                "static/favicon.svg", "static/favicon.ico", "static/favicon.png",
+                "app/favicon.svg", "src/app/favicon.svg", "src/app/favicon.png",
+                "web/favicon.png"
+            ] {
+                urls.append(localRoot.appendingPathComponent(path))
             }
         }
         return urls

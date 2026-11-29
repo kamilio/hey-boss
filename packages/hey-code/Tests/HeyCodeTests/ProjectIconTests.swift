@@ -62,6 +62,53 @@ final class ProjectIconTests: XCTestCase {
             XCTAssertGreaterThan(try pixel(XCTUnwrap(fallback))[1], 240)
         }
     }
+    func testNextAndAssetIconsPrecedeLegacyAndWebFallbacks() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let candidates = [
+            ("app/icon.png", true),
+            ("src/app/icon.png", false),
+            ("assets/logo.png", true),
+            ("static/favicon.png", false),
+            ("web/favicon.png", true)
+        ]
+        for (path, green) in candidates {
+            try png(root.appendingPathComponent(path), red: green ? 0 : 1, green: green ? 1 : 0)
+        }
+        try Data("not an SVG".utf8).write(to: root.appendingPathComponent("app/icon.svg"))
+        for (path, green) in candidates {
+            let image = await ProjectIconCache().image(for: .init(project(root)))
+            let sample = try pixel(XCTUnwrap(image))
+            XCTAssertGreaterThan(sample[green ? 1 : 0], 240, "Expected \(path) before later fallback locations")
+            XCTAssertGreaterThan(Int(sample[green ? 1 : 0]) - Int(sample[green ? 0 : 1]), 200)
+            try FileManager.default.removeItem(at: root.appendingPathComponent(path))
+        }
+    }
+    func testAppFaviconPrecedesAppIconAndAssetsIconPrecedesLogo() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        for (preferred, fallback) in [("app/favicon.png", "app/icon.png"), ("assets/icon.png", "assets/logo.png")] {
+            try png(root.appendingPathComponent(preferred), red: 1, green: 0)
+            try png(root.appendingPathComponent(fallback), red: 0, green: 1)
+            let image = await ProjectIconCache().image(for: .init(project(root)))
+            XCTAssertGreaterThan(try pixel(XCTUnwrap(image))[0], 240, "Expected \(preferred) to win")
+            try FileManager.default.removeItem(at: root.appendingPathComponent(preferred))
+            try FileManager.default.removeItem(at: root.appendingPathComponent(fallback))
+        }
+    }
+    func testNativeMacAppIconDiscovery() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let fixture = repository.appendingPathComponent("assets/hey-boss.icns")
+        for path in ["Resources/AppIcon.icns", "AppIcon.icns"] {
+            let target = root.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: fixture, to: target)
+            let image = await ProjectIconCache().image(for: .init(project(root)))
+            let bitmap = try XCTUnwrap(image, "Expected native ICNS decoding from \(path)")
+            XCTAssertLessThanOrEqual(max(bitmap.width, bitmap.height), 48)
+            try FileManager.default.removeItem(at: target)
+        }
+    }
     func testConcurrentRequestsAndMissingFilesUseBoundedCache() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         let cache = ProjectIconCache(), key = ProjectIconCache.Key(project(root))
