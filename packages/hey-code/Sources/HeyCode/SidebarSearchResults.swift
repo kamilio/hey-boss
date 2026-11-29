@@ -12,8 +12,8 @@ struct SidebarSearchResults: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
-        scroll.drawsBackground = false; scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
+        // Match the catalog's gutter-free scrolling area.
+        scroll.drawsBackground = false
         let table = Table()
         table.headerView = nil; table.style = .plain; table.backgroundColor = .clear
         table.rowHeight = 36; table.usesAutomaticRowHeights = false

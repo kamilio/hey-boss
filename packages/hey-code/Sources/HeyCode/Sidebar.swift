@@ -370,7 +370,8 @@ private struct SidebarOutline: NSViewRepresentable {
     let newChat: (String?) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
+        // T3's sidebar hides scrollbars, keeping row width stable as the catalog grows.
+        let scroll = NSScrollView(); scroll.drawsBackground = false
         let outline = Outline(); outline.headerView = nil
         outline.style = .plain; outline.backgroundColor = .clear; outline.rowHeight = 36; outline.usesAutomaticRowHeights = false; outline.intercellSpacing = NSSize(width: 0, height: 1)
         outline.indentationPerLevel = 0; outline.selectionHighlightStyle = .regular; outline.allowsEmptySelection = true; outline.focusRingType = .none
