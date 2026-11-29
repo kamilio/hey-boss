@@ -776,6 +776,7 @@ fn sync_build_tree(source: &Path, target: &Path) -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
         fs::copy(source, target)?;
+        fs::File::open(target)?.set_modified(SystemTime::now())?;
     }
     Ok(())
 }
@@ -1520,6 +1521,13 @@ mod tests {
             original
         );
         assert_eq!(fs::read(target.join("changed.rs")).unwrap(), b"new");
+        assert!(
+            fs::metadata(target.join("changed.rs"))
+                .unwrap()
+                .modified()
+                .unwrap()
+                >= original
+        );
         assert!(!target.join("deleted.rs").exists());
         assert!(target.join("file_to_dir").is_dir());
         assert!(target.join("dir_to_file").is_file());
