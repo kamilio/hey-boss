@@ -228,18 +228,23 @@ struct ProjectSelectorRows: NSViewRepresentable {
     }
 
     private final class Badge: NSView {
-        private let check = NSImageView()
+        override var isFlipped: Bool { true }
         override init(frame: NSRect) {
             super.init(frame: frame)
-            check.image = CodeIcon.check; check.contentTintColor = .white; check.imageScaling = .scaleProportionallyUpOrDown
-            addSubview(check); setAccessibilityElement(false); check.setAccessibilityElement(false)
+            setAccessibilityElement(false)
         }
         convenience init() { self.init(frame: .zero) }
         required init?(coder: NSCoder) { fatalError() }
-        override func layout() { super.layout(); check.frame = NSRect(x: 4, y: 4, width: 8, height: 8) }
         override func draw(_ dirtyRect: NSRect) {
             CodeColor.popover.setFill(); NSBezierPath(ovalIn: bounds).fill()
-            NSColor.systemBlue.setFill(); NSBezierPath(ovalIn: bounds.insetBy(dx: 2, dy: 2)).fill()
+            CodeColor.pickerFocusRing.setFill(); NSBezierPath(ovalIn: bounds.insetBy(dx: 2, dy: 2)).fill()
+            let scale: CGFloat = 8 / 24
+            let check = NSBezierPath()
+            check.move(to: NSPoint(x: 4 + 20 * scale, y: 4 + 6 * scale))
+            check.line(to: NSPoint(x: 4 + 9 * scale, y: 4 + 17 * scale))
+            check.line(to: NSPoint(x: 4 + 4 * scale, y: 4 + 12 * scale))
+            check.lineWidth = 4 * scale; check.lineCapStyle = .round; check.lineJoinStyle = .round
+            NSColor.white.setStroke(); check.stroke()
         }
         override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
     }
