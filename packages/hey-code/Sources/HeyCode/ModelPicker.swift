@@ -111,7 +111,7 @@ struct ModelOptionsPicker: View {
                 apply(choice.id, effort: effort, moveToEffort: true)
             }.frame(width: 360)
             Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(width: 1).background(Color(nsColor: CodeColor.modelPicker))
-            EffortPicker(modelTitle: current?.title ?? model.thread?.model ?? "", efforts: current?.efforts ?? [], selected: model.thread?.effort, enabled: !disabled, focused: $effortFocused, focusSearch: { effortFocused = false; searchFocused = true }) { effort in
+            EffortPicker(modelTitle: current?.title ?? model.thread?.model ?? "", efforts: current?.efforts ?? [], selected: model.thread?.effort, enabled: !disabled, focused: $effortFocused, focusRequest: effortFocusRequest, focusSearch: { effortFocused = false; searchFocused = true }) { effort in
                 guard let current else { return }
                 effortFocused = true
                 apply(current.id, effort: effort, moveToEffort: false)
@@ -148,6 +148,7 @@ private struct EffortPicker: View {
     let selected: String?
     let enabled: Bool
     @FocusState.Binding var focused: Bool
+    let focusRequest: Int
     let focusSearch: () -> Void
     let choose: (String?) -> Void
     @State private var highlighted = 0
@@ -179,12 +180,17 @@ private struct EffortPicker: View {
                         }
                     }.padding(.horizontal, 8).padding(.top, 10).padding(.bottom, 6)
                 }.onChange(of: highlighted) { _, _ in if focused { scroll.scrollTo(highlighted) } }
+                    .onChange(of: focused ? focusRequest : nil) { _, request in
+                        if request != nil {
+                            highlighted = options.firstIndex(of: selected) ?? 0
+                            scroll.scrollTo(highlighted)
+                        }
+                    }
             }
         }.foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.modelPicker))
             .focusable(!options.isEmpty).focusEffectDisabled().focused($focused)
             .accessibilityElement(children: .contain).accessibilityIdentifier("effort-picker")
             .onAppear { highlighted = options.firstIndex(of: selected) ?? 0 }
-            .onChange(of: focused) { _, isFocused in if isFocused { highlighted = options.firstIndex(of: selected) ?? 0 } }
             .onChange(of: efforts) { _, _ in highlighted = options.firstIndex(of: selected) ?? 0 }
             .onChange(of: selected) { _, _ in highlighted = options.firstIndex(of: selected) ?? 0 }
             .onKeyPress(.downArrow) { highlighted = min(max(0, options.count - 1), highlighted + 1); return .handled }

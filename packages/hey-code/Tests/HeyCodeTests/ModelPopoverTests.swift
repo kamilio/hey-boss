@@ -4,6 +4,59 @@ import XCTest
 @testable import HeyCode
 
 final class ModelPopoverTests: XCTestCase {
+    @MainActor func testEffortFocusRevealsAnUnchangedOffscreenSelection() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        let efforts = (0..<12).map { "level \($0)" }
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex", "model": "m", "effort": efforts.last!]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        conversation.models = [ChatModel(id: "m", provider: "codex", title: "Model", efforts: efforts)]
+        conversation.actions.send = { _, _, _ in }
+        var configurations = 0
+        conversation.actions.configureModel = { _, _, _ in configurations += 1 }
+        await navigation.refresh(); await conversation.open("t"); conversation.draft = "Keep this draft."
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func shortcut(_ target: NSWindow, _ character: String, code: UInt16) async throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: target.windowNumber, context: nil, characters: character, charactersIgnoringModifiers: character.lowercased(), isARepeat: false, keyCode: code))
+            XCTAssertTrue(target.performKeyEquivalent(with: event))
+            try await Task.sleep(for: .milliseconds(160))
+            target.contentView?.layoutSubtreeIfNeeded(); target.displayIfNeeded()
+        }
+        try await Task.sleep(for: .milliseconds(160))
+        try await shortcut(window, "M", code: 46)
+        let popup = try XCTUnwrap(window.childWindows?.compactMap { $0 as? ModelPopover.Panel }.first { $0.isVisible })
+        let search = try XCTUnwrap(popup.firstResponder as? NSTextView)
+        func effortScroll(_ popup: NSWindow) throws -> NSScrollView {
+            let content = try XCTUnwrap(popup.contentView)
+            return try XCTUnwrap(descendants(content).compactMap { $0 as? NSScrollView }.max { $0.convert($0.bounds, to: content).minX < $1.convert($1.bounds, to: content).minX })
+        }
+        func assertSelectedVisible(_ scroll: NSScrollView) throws {
+            XCTAssertGreaterThanOrEqual(scroll.documentVisibleRect.maxY, try XCTUnwrap(scroll.documentView).bounds.maxY - 6, "Focusing effort must reveal the entire selected last row even when its index has not changed")
+        }
+        let scroll = try effortScroll(popup)
+        XCTAssertGreaterThan(try XCTUnwrap(scroll.documentView).bounds.height, scroll.contentView.bounds.height + 100)
+        for fromSearch in [true, false, true] {
+            if fromSearch { XCTAssertTrue(popup.makeFirstResponder(search)) }
+            try await Task.sleep(for: .milliseconds(50))
+            scroll.contentView.scroll(to: .zero); scroll.reflectScrolledClipView(scroll.contentView)
+            XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
+            try await shortcut(popup, "E", code: 14)
+            XCTAssertFalse(popup.firstResponder === search)
+            try assertSelectedVisible(scroll)
+            XCTAssertEqual(conversation.thread?.effort, efforts.last)
+            XCTAssertEqual(configurations, 0, "Moving focus must not apply model settings")
+            XCTAssertEqual(conversation.draft, "Keep this draft.")
+        }
+        popup.cancelOperation(nil)
+        try await Task.sleep(for: .milliseconds(160))
+        try await shortcut(window, "E", code: 14)
+        let reopened = try XCTUnwrap(window.childWindows?.compactMap { $0 as? ModelPopover.Panel }.first { $0.isVisible })
+        XCTAssertFalse(reopened.firstResponder is NSTextView, "Opening directly into effort must keep focus there")
+        try assertSelectedVisible(effortScroll(reopened))
+    }
+
     @MainActor func testEdgeNavigationKeepsSearchFocusWhenModelConfigurationFinishes() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
