@@ -54,9 +54,12 @@ Sidebar paging rows are native buttons with accessibility press actions. With th
 
 Tool and reasoning rows use native disclosure buttons. Space toggles a focused disclosure; expanded output keeps its collapse control. Visible cells update in place, preserving keyboard focus and the reader's position during live updates.
 
+Build with a rustup toolchain on `PATH`. Homebrew Rust 1.98.1 ships standard-library objects targeting macOS 26; `MACOSX_DEPLOYMENT_TARGET=15.0` cannot retarget those prebuilt objects for this package's macOS 15 minimum.
+The helper builds release output and invalidates cached app/test executables after building Rust, so the next Swift build links the current archive.
+
 ```sh
-packages/hey-code/build.sh
-packages/hey-code/.build/debug/hey-code --database /absolute/path/history.db
+PATH="$HOME/.cargo/bin:$PATH" packages/hey-code/build.sh
+packages/hey-code/.build/release/hey-code --database /absolute/path/history.db
 ```
 
 Use `--fixture /absolute/path/new-fixture.db --screenshots /absolute/path/output` to capture the native window and selector in light/dark appearances. Captures rasterize the app’s own AppKit window frame; no desktop capture permission or browser is involved.
@@ -91,7 +94,7 @@ The build also produces a Rust importer. Pass specific files or provider session
 ```sh
 packages/hey-code/.build/rust/release/hey-code-import /absolute/path/history.db codex "$HOME/.codex/sessions"
 packages/hey-code/.build/rust/release/hey-code-import /absolute/path/history.db claude "$HOME/.claude/projects"
-packages/hey-code/.build/debug/hey-code --database /absolute/path/history.db
+packages/hey-code/.build/release/hey-code --database /absolute/path/history.db
 ```
 
 The importer groups sessions by working directory and keeps subagent transcripts separate. It reads public messages, tools, and reasoning; encrypted reasoning and binary attachments are not copied. Saved logs do not prove live execution, so imported sessions start idle. Existing host-owned status and goals survive imports.
@@ -132,7 +135,7 @@ The native components have host-controlled replies/goals/subagents. Swift retain
 
 ```sh
 cargo test --locked -p hey-code-core
-packages/hey-code/build.sh
+PATH="$HOME/.cargo/bin:$PATH" packages/hey-code/build.sh
 swift test --package-path packages/hey-code
 swift test --package-path packages/hey-code -c release --filter NativePerformanceTests
 cargo run --locked --release -p hey-code-core --example benchmark -- "$PWD/out/hey-code-stress.db"

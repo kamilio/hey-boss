@@ -105,57 +105,20 @@ import HeyCode
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         try await verifyModelPointer(directory)
         try await verifySubagentCommandSearch(directory)
-        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-        func verifyScrollerPointer(_ target: NSWindow, rows: NSTableView) async throws {
-            guard let content = target.contentView, let scroll = rows.enclosingScrollView,
-                  let bar = scroll.verticalScroller, let search = target.firstResponder as? NSTextView,
-                  let screen = NSScreen.screens.first else { throw CodeError(message: "Native scrollbar pointer fixture is unavailable") }
-            let origin = scroll.contentView.bounds.origin, selection = rows.selectedRowIndexes
-            let pointer = NSEvent.mouseLocation, acceptsMovement = target.acceptsMouseMovedEvents
-            func warp(_ point: NSPoint) {
-                CGWarpMouseCursorPosition(CGPoint(x: point.x, y: screen.frame.maxY - point.y))
-            }
-            func event(_ type: NSEvent.EventType, _ point: NSPoint) throws -> NSEvent {
-                guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                    windowNumber: target.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { throw CodeError(message: "Could not create native scrollbar pointer event") }
-                return event
-            }
-            defer {
-                warp(pointer)
-                target.acceptsMouseMovedEvents = acceptsMovement
-                rows.selectRowIndexes(selection, byExtendingSelection: false)
-                scroll.contentView.scroll(to: origin); scroll.reflectScrolledClipView(scroll.contentView)
-            }
-            NSApp.activate(ignoringOtherApps: true); target.makeKeyAndOrderFront(nil)
-            for _ in 0..<40 {
-                if NSApp.isActive && target.isKeyWindow { break }
-                try await Task.sleep(for: .milliseconds(25))
-                NSApp.activate(ignoringOtherApps: true); target.makeKeyAndOrderFront(nil)
-            }
-            guard NSApp.isActive, target.isKeyWindow else { throw CodeError(message: "Native scrollbar pointer fixture could not activate its popup") }
-            target.acceptsMouseMovedEvents = true
-            scroll.flashScrollers(); content.layoutSubtreeIfNeeded(); target.displayIfNeeded()
-            let viewport = scroll.convert(NSPoint(x: 1, y: 1), to: nil)
-            warp(target.convertPoint(toScreen: viewport)); NSApp.sendEvent(try event(.mouseMoved, viewport))
-            try await Task.sleep(for: .milliseconds(100))
-            let knob = bar.rect(for: .knob)
-            let start = bar.convert(NSPoint(x: knob.midX, y: knob.midY), to: nil)
-            warp(target.convertPoint(toScreen: start)); NSApp.sendEvent(try event(.mouseMoved, start))
-            try await Task.sleep(for: .milliseconds(100))
-            guard bar.testPart(start) == .knob,
-                  content.hitTest(content.superview?.convert(start, from: nil) ?? start) === bar else { throw CodeError(message: "Native pointer hover did not expose the scrollbar thumb to hit testing") }
-            let dragSelection = rows.selectedRowIndexes, dragOrigin = scroll.contentView.bounds.origin
-            let slot = bar.rect(for: .knobSlot)
-            let destination = knob.midY < slot.midY ? slot.maxY - knob.height / 2 : slot.minY + knob.height / 2
-            let end = bar.convert(NSPoint(x: knob.midX, y: destination), to: nil)
-            NSApp.postEvent(try event(.leftMouseUp, end), atStart: true)
-            NSApp.postEvent(try event(.leftMouseDragged, end), atStart: true)
-            NSApp.sendEvent(try event(.leftMouseDown, start))
-            if let release = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { NSApp.sendEvent(release) }
-            try await Task.sleep(for: .milliseconds(100))
-            guard abs(scroll.contentView.bounds.minY - dragOrigin.y) > 100,
-                  rows.selectedRowIndexes == dragSelection, target.firstResponder === search else { throw CodeError(message: "Native thumb dragging did not scroll while preserving selection and search focus") }
+        try await captureWorkspaceScreenshots(directory, window: window)
+        try await captureModelScreenshots(directory, window: window)
+        try await captureComposerScreenshots(directory, window: window, store: store)
+        try await captureCommandScreenshots(directory, window: window)
+        try await captureSidebarSearchScreenshots(directory, window: window)
+        NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+        defer { NSApp.accessibilitySetValue(false, forAttribute: .init(rawValue: "AXEnhancedUserInterface")) }
+        try await captureProjectSelectorScreenshots(directory, window: window)
+        if value("--fixture") != nil, let navigation, let conversation {
+            try await captureFixtureScreenshots(directory, window: window, store: store, navigation: navigation, conversation: conversation)
         }
+    }
+
+    func captureWorkspaceScreenshots(_ directory: String, window: NSWindow) async throws {
         // Capture the actual native window, including its material and rounded system edge.
         for (name, appearance) in [("native-workspace-light", NSAppearance.Name.aqua), ("native-workspace-dark", .darkAqua)] {
             window.appearance = NSAppearance(named: appearance)
@@ -260,6 +223,9 @@ import HeyCode
             try await capture(window, path: directory + "/native-project-filter.png")
             await navigation.refresh()
         }
+    }
+
+    func captureModelScreenshots(_ directory: String, window: NSWindow) async throws {
         if let conversation, !conversation.availableModels.isEmpty {
             let picker = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 346), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             picker.title = "Models"; picker.isReleasedWhenClosed = false; picker.appearance = NSAppearance(named: .darkAqua)
@@ -309,6 +275,9 @@ import HeyCode
             composerPicker.sendEvent(escape)
             try await Task.sleep(for: .milliseconds(150))
         }
+    }
+
+    func captureComposerScreenshots(_ directory: String, window: NSWindow, store: HistoryStore) async throws {
         if value("--fixture") != nil, let conversation {
             conversation.draft = "Ask anything…"
             try await Task.sleep(for: .milliseconds(250))
@@ -468,6 +437,9 @@ import HeyCode
                 navigation.selectedThreadID = "core-0"; await conversation.open("core-0")
             }
         }
+    }
+
+    func captureCommandScreenshots(_ directory: String, window: NSWindow) async throws {
         window.makeKeyAndOrderFront(nil)
         guard let commandN = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "n", charactersIgnoringModifiers: "n", isARepeat: false, keyCode: 45), window.performKeyEquivalent(with: commandN) else { throw CodeError(message: "New thread shortcut is unavailable") }
         try await Task.sleep(for: .milliseconds(400))
@@ -545,6 +517,9 @@ import HeyCode
         guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: palette.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { throw CodeError(message: "Could not close command palette") }
         palette.sendEvent(escape)
         try await Task.sleep(for: .milliseconds(400))
+    }
+
+    func captureSidebarSearchScreenshots(_ directory: String, window: NSWindow) async throws {
         if value("--fixture") != nil, let content = window.contentView {
             func toolDisclosure() -> NSButton? { descendants(content).compactMap { $0 as? NSButton }.first { $0.accessibilityIdentifier() == "disclosure-t" } }
             guard let disclosure = toolDisclosure() else { throw CodeError(message: "Fixture tool disclosure is unavailable") }
@@ -589,82 +564,31 @@ import HeyCode
             try await Task.sleep(for: .milliseconds(200))
             try await capture(window, path: directory + "/native-sidebar-search-cleared.png")
         }
-        NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
-        defer { NSApp.accessibilitySetValue(false, forAttribute: .init(rawValue: "AXEnhancedUserInterface")) }
-        func accessibilityAttribute(_ object: NSObject, _ name: String) -> Any? {
-            let selector = NSSelectorFromString(name)
-            return object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil
-        }
-        func projectTrigger(_ value: Any) -> NSObject? {
-            guard let element = value as? NSObject else { return nil }
-            if accessibilityAttribute(element, "accessibilityIdentifier") as? String == "project-selector-trigger" { return element }
-            return (accessibilityAttribute(element, "accessibilityChildren") as? [Any] ?? []).lazy.compactMap(projectTrigger).first
-        }
-        func openProjectSelector() async throws -> NSWindow {
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
-            window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
-            _ = projectTrigger(window)
-            try await Task.sleep(for: .milliseconds(100))
-            for _ in 0..<40 {
-                if NSApp.isActive && window.isKeyWindow { break }
-                NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
-                try await Task.sleep(for: .milliseconds(25))
-            }
-            guard NSApp.isActive, window.isKeyWindow else { throw CodeError(message: "Project selector capture requires the active workspace window (app active: \(NSApp.isActive), workspace key: \(window.isKeyWindow))") }
-            guard let trigger = projectTrigger(window) as? NSAccessibilityElementProtocol else { throw CodeError(message: "Project selector trigger is unavailable") }
-            let frame = trigger.accessibilityFrame()
-            let point = window.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
-            guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
-                  let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { throw CodeError(message: "Could not click project selector") }
-            NSApp.postEvent(up, atStart: true); NSApp.sendEvent(down)
-            if let release = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { NSApp.sendEvent(release) }
-            for _ in 0..<40 {
-                if let popup = NSApp.windows.first(where: { candidate in
-                    candidate !== window && candidate.isVisible && candidate.contentView.map { content in
-                        descendants(content).contains { ($0 as? NSTextField)?.accessibilityIdentifier() == "project-selector-search" }
-                    } == true
-                }) {
-                    try await Task.sleep(for: .milliseconds(300))
-                    guard popup.isVisible, popup.isKeyWindow, popup.firstResponder is NSTextView else { throw CodeError(message: "Project selector lost focus while opening") }
-                    return popup
-                }
-                try await Task.sleep(for: .milliseconds(25))
-            }
-            throw CodeError(message: "Project selector popup did not appear (app active: \(NSApp.isActive), workspace key: \(window.isKeyWindow))")
-        }
-        func closeProjectSelector(_ popup: NSWindow) async throws {
-            guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: popup.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { throw CodeError(message: "Could not close project selector") }
-            popup.sendEvent(escape)
-            try await Task.sleep(for: .milliseconds(150))
-            guard !popup.isVisible else { throw CodeError(message: "Project selector did not close on Escape") }
-        }
-        var selector = try await openProjectSelector()
-        func captureSelector(_ name: String) async throws {
-            guard selector.isVisible, selector.isKeyWindow else { throw CodeError(message: "Project selector lost focus before \(name)") }
-            try await capture(selector, path: directory + "/\(name).png")
-        }
-        try await captureSelector("native-project-selector")
+    }
+
+    func captureProjectSelectorScreenshots(_ directory: String, window: NSWindow) async throws {
+        var selector = try await openProjectSelector(window)
+        try await captureSelector(selector, directory: directory, name: "native-project-selector")
         try capture([window, selector], path: directory + "/native-project-selector-workspace.png")
         try await closeProjectSelector(selector)
         window.appearance = NSAppearance(named: .aqua)
-        selector = try await openProjectSelector(); try await captureSelector("native-project-selector-light")
+        selector = try await openProjectSelector(window); try await captureSelector(selector, directory: directory, name: "native-project-selector-light")
         try capture([window, selector], path: directory + "/native-project-selector-workspace-light.png")
         try await closeProjectSelector(selector)
         window.appearance = NSAppearance(named: .darkAqua)
-        selector = try await openProjectSelector()
+        selector = try await openProjectSelector(window)
         guard let selectorContent = selector.contentView,
               let searchField = descendants(selectorContent).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "project-selector-search" }),
               selector.makeFirstResponder(searchField), let field = selector.firstResponder as? NSTextView else { throw CodeError(message: "Project selector search did not receive focus") }
         field.setMarkedText("候補", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 0))
         try await Task.sleep(for: .milliseconds(200))
         guard field.hasMarkedText() else { throw CodeError(message: "Project search lost composition before capture") }
-        try await captureSelector("native-project-composition")
+        try await captureSelector(selector, directory: directory, name: "native-project-composition")
         field.unmarkText(); field.selectAll(nil)
         field.insertText("Poe", replacementRange: NSRange(location: NSNotFound, length: 0))
-        try await Task.sleep(for: .milliseconds(300)); try await captureSelector("native-project-search")
+        try await Task.sleep(for: .milliseconds(300)); try await captureSelector(selector, directory: directory, name: "native-project-search")
         field.selectAll(nil); field.insertText("no-matching-fixture-result", replacementRange: NSRange(location: NSNotFound, length: 0))
-        try await Task.sleep(for: .milliseconds(300)); try await captureSelector("native-project-empty")
+        try await Task.sleep(for: .milliseconds(300)); try await captureSelector(selector, directory: directory, name: "native-project-empty")
         try await closeProjectSelector(selector)
         try await capture(window, path: directory + "/native-project-selector-keyboard-focus.png")
         guard let tabToNewThread = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48) else { throw CodeError(message: "Could not focus new thread") }
@@ -675,470 +599,580 @@ import HeyCode
             try await capture(window, path: directory + "/\(name).png")
         }
         window.appearance = NSAppearance(named: .darkAqua)
-        if value("--fixture") != nil, let navigation, let conversation {
-            let children = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-            children.title = "Subagents"; children.appearance = NSAppearance(named: .darkAqua); children.isReleasedWhenClosed = false
-            children.contentView = NSHostingView(rootView: SubagentList(store: store, parentID: "core-0") { _ in })
-            preparePreviewWindow(children)
-            children.center(); children.makeKeyAndOrderFront(nil)
-            try await Task.sleep(for: .milliseconds(600)); try await capture(children, path: directory + "/native-subagent-selector.png")
-            children.appearance = NSAppearance(named: .aqua)
-            try await Task.sleep(for: .milliseconds(200)); try await capture(children, path: directory + "/native-subagent-selector-light.png"); children.close()
-            navigation.selectedThreadID = "child"; await conversation.open("child")
-            window.makeKeyAndOrderFront(nil)
-            let breadcrumbFrame = window.frame, breadcrumbScope = navigation.selectedProject
-            let childTitle = conversation.thread?.title ?? "Check history paging", childDraft = conversation.draft
-            guard let breadcrumbContent = window.contentView,
-                  let alternateScope = navigation.groups.first(where: { $0.project.id == "poe" })?.project else { throw CodeError(message: "Breadcrumb action fixture is unavailable") }
-            for (name, appearance) in [("native-subagent-chat", NSAppearance.Name.darkAqua), ("native-subagent-chat-light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(200))
-                guard let parent = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" }),
-                      !parent.isHiddenOrHasHiddenAncestor, parent.toolTip == conversation.parentTitle,
-                      descendants(breadcrumbContent).compactMap({ $0 as? NSTextField }).contains(where: { $0.accessibilityIdentifier() == "breadcrumb-title" && $0.stringValue == childTitle }) else { throw CodeError(message: "The subagent breadcrumb is missing its parent or current title") }
-                try await capture(window, path: directory + "/\(name).png")
-            }
-            let longChildTitle = "Check history paging and preserve the reading position throughout a long-running conversation"
-            try await store.write(["threads": [["id": "child", "projectId": "core", "title": longChildTitle, "provider": "claude"]]])
-            await conversation.refreshLatest()
-            window.setContentSize(NSSize(width: 800, height: 880))
-            for (name, appearance) in [("native-subagent-chat-narrow", NSAppearance.Name.darkAqua), ("native-subagent-chat-narrow-light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(200))
-                guard let parent = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" }),
-                      parent.title == "..." || descendants(parent).compactMap({ $0 as? NSTextField }).contains(where: { $0.stringValue == "..." }),
-                      parent.toolTip == conversation.parentTitle,
-                      let title = descendants(breadcrumbContent).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-title" }),
-                      title.stringValue == longChildTitle, title.bounds.width > 0 else { throw CodeError(message: "The narrow subagent breadcrumb did not abbreviate its parent") }
-                try await capture(window, path: directory + "/\(name).png")
-            }
-            conversation.draft = "Keep this subagent draft."
-            await navigation.refresh(project: alternateScope)
+    }
+
+    func captureFixtureScreenshots(_ directory: String, window: NSWindow, store: HistoryStore, navigation: NavigationModel, conversation: ConversationModel) async throws {
+        let children = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        children.title = "Subagents"; children.appearance = NSAppearance(named: .darkAqua); children.isReleasedWhenClosed = false
+        children.contentView = NSHostingView(rootView: SubagentList(store: store, parentID: "core-0") { _ in })
+        preparePreviewWindow(children)
+        children.center(); children.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(600)); try await capture(children, path: directory + "/native-subagent-selector.png")
+        children.appearance = NSAppearance(named: .aqua)
+        try await Task.sleep(for: .milliseconds(200)); try await capture(children, path: directory + "/native-subagent-selector-light.png"); children.close()
+        navigation.selectedThreadID = "child"; await conversation.open("child")
+        window.makeKeyAndOrderFront(nil)
+        let breadcrumbFrame = window.frame, breadcrumbScope = navigation.selectedProject
+        let childTitle = conversation.thread?.title ?? "Check history paging", childDraft = conversation.draft
+        guard let breadcrumbContent = window.contentView,
+              let alternateScope = navigation.groups.first(where: { $0.project.id == "poe" })?.project else { throw CodeError(message: "Breadcrumb action fixture is unavailable") }
+        for (name, appearance) in [("native-subagent-chat", NSAppearance.Name.darkAqua), ("native-subagent-chat-light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(200))
+            guard let parent = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" }),
+                  !parent.isHiddenOrHasHiddenAncestor, parent.toolTip == conversation.parentTitle,
+                  descendants(breadcrumbContent).compactMap({ $0 as? NSTextField }).contains(where: { $0.accessibilityIdentifier() == "breadcrumb-title" && $0.stringValue == childTitle }) else { throw CodeError(message: "The subagent breadcrumb is missing its parent or current title") }
+            try await capture(window, path: directory + "/\(name).png")
+        }
+        let longChildTitle = "Check history paging and preserve the reading position throughout a long-running conversation"
+        try await store.write(["threads": [["id": "child", "projectId": "core", "title": longChildTitle, "provider": "claude"]]])
+        await conversation.refreshLatest()
+        window.setContentSize(NSSize(width: 800, height: 880))
+        for (name, appearance) in [("native-subagent-chat-narrow", NSAppearance.Name.darkAqua), ("native-subagent-chat-narrow-light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(200))
+            guard let parent = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" }),
+                  parent.title == "..." || descendants(parent).compactMap({ $0 as? NSTextField }).contains(where: { $0.stringValue == "..." }),
+                  parent.toolTip == conversation.parentTitle,
+                  let title = descendants(breadcrumbContent).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-title" }),
+                  title.stringValue == longChildTitle, title.bounds.width > 0 else { throw CodeError(message: "The narrow subagent breadcrumb did not abbreviate its parent") }
+            try await capture(window, path: directory + "/\(name).png")
+        }
+        conversation.draft = "Keep this subagent draft."
+        await navigation.refresh(project: alternateScope)
+        try await Task.sleep(for: .milliseconds(150))
+        guard let parentButton = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" }) else { throw CodeError(message: "Parent breadcrumb action is unavailable") }
+        parentButton.performClick(nil)
+        try await Task.sleep(for: .milliseconds(250))
+        guard conversation.thread?.id == "core-0", navigation.selectedProject?.id == alternateScope.id else { throw CodeError(message: "Parent breadcrumb did not open the parent while preserving sidebar scope") }
+        let createFromBreadcrumb = conversation.actions.newThread
+        defer { conversation.actions.newThread = createFromBreadcrumb }
+        var requestedProjects: [String] = []
+        conversation.actions.newThread = { projectID in requestedProjects.append(projectID); return "core-1" }
+        guard let projectButton = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-project" }) else { throw CodeError(message: "Project breadcrumb action is unavailable") }
+        projectButton.performClick(nil)
+        try await Task.sleep(for: .milliseconds(250))
+        guard requestedProjects == ["core"], conversation.thread?.id == "core-1", navigation.selectedProject?.id == alternateScope.id else { throw CodeError(message: "Project breadcrumb created in the sidebar filter instead of the conversation project") }
+        conversation.actions.newThread = createFromBreadcrumb
+        try await store.write(["threads": [["id": "child", "projectId": "core", "title": childTitle, "provider": "claude"]]])
+        navigation.selectedThreadID = "child"; await conversation.open("child")
+        guard conversation.draft == "Keep this subagent draft." else { throw CodeError(message: "Breadcrumb navigation lost the subagent draft") }
+        conversation.draft = childDraft
+        await navigation.refresh(project: breadcrumbScope)
+        window.setFrame(breadcrumbFrame, display: true); window.appearance = NSAppearance(named: .darkAqua)
+        try await Task.sleep(for: .milliseconds(150))
+        guard abs(window.frame.width - breadcrumbFrame.width) <= 1, abs(window.frame.height - breadcrumbFrame.height) <= 1,
+              conversation.thread?.id == "child", conversation.thread?.title == childTitle, conversation.draft == childDraft,
+              navigation.selectedThreadID == "child", navigation.selectedProject?.id == breadcrumbScope?.id,
+              let restoredParent = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" }),
+              descendants(restoredParent).compactMap({ $0 as? NSTextField }).contains(where: { $0.stringValue == conversation.parentTitle }) else { throw CodeError(message: "Breadcrumb checks did not restore the expanded parent or original fixture state") }
+        try await captureHistoryScreenshots(directory, window: window, store: store, navigation: navigation, conversation: conversation)
+        guard let content = window.contentView,
+              let searchField = descendants(content).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "sidebar-search" }),
+              let results = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "sidebar-search-results" }) else { throw CodeError(message: "Sidebar search selection fixture is unavailable") }
+        window.makeFirstResponder(searchField)
+        guard results.numberOfRows == 81, results.selectedRow == 0,
+              (results.view(atColumn: 0, row: 0, makeIfNecessary: false) as? NSTableCellView)?.textField?.stringValue == "Performance review" else { throw CodeError(message: "A thread ID collided with the sidebar pagination row") }
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-sidebar-search-target-\(theme).png")
+        }
+        guard let openResult = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) else { throw CodeError(message: "Could not open the sidebar search result") }
+        window.sendEvent(openResult); try await Task.sleep(for: .milliseconds(250))
+        guard conversation.thread?.id == "__more__", navigation.search.isEmpty else { throw CodeError(message: "Return did not open the selected sidebar result") }
+        guard let outline = descendants(content).compactMap({ $0 as? NSOutlineView }).first,
+              let selected = outline.item(atRow: outline.selectedRow) as? ThreadNode, selected.thread.id == "__more__",
+              let parent = outline.parent(forItem: selected) as? ProjectGroup, outline.isItemExpanded(parent),
+              outline.visibleRect.contains(outline.rect(ofRow: outline.selectedRow)) else { throw CodeError(message: "The opened chat was not revealed in its project") }
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-sidebar-search-opened-\(theme).png")
+        }
+        conversation.draft = "Keep this draft"
+        try await Task.sleep(for: .milliseconds(150))
+        guard let typingComposer = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }),
+              let typingReply = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { !$0.isEditable && $0.string.hasPrefix("Keep long conversations comfortable") }) else { throw CodeError(message: "Typing handoff fixture is unavailable") }
+        typingComposer.setSelectedRange(NSRange(location: 0, length: 4))
+        guard window.makeFirstResponder(typingReply) else { throw CodeError(message: "Could not focus the reply") }
+        typingReply.setSelectedRange(NSRange(location: 0, length: 44))
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
             try await Task.sleep(for: .milliseconds(150))
-            guard let parentButton = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" }) else { throw CodeError(message: "Parent breadcrumb action is unavailable") }
-            parentButton.performClick(nil)
-            try await Task.sleep(for: .milliseconds(250))
-            guard conversation.thread?.id == "core-0", navigation.selectedProject?.id == alternateScope.id else { throw CodeError(message: "Parent breadcrumb did not open the parent while preserving sidebar scope") }
-            let createFromBreadcrumb = conversation.actions.newThread
-            defer { conversation.actions.newThread = createFromBreadcrumb }
-            var requestedProjects: [String] = []
-            conversation.actions.newThread = { projectID in requestedProjects.append(projectID); return "core-1" }
-            guard let projectButton = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-project" }) else { throw CodeError(message: "Project breadcrumb action is unavailable") }
-            projectButton.performClick(nil)
-            try await Task.sleep(for: .milliseconds(250))
-            guard requestedProjects == ["core"], conversation.thread?.id == "core-1", navigation.selectedProject?.id == alternateScope.id else { throw CodeError(message: "Project breadcrumb created in the sidebar filter instead of the conversation project") }
-            conversation.actions.newThread = createFromBreadcrumb
-            try await store.write(["threads": [["id": "child", "projectId": "core", "title": childTitle, "provider": "claude"]]])
-            navigation.selectedThreadID = "child"; await conversation.open("child")
-            guard conversation.draft == "Keep this subagent draft." else { throw CodeError(message: "Breadcrumb navigation lost the subagent draft") }
-            conversation.draft = childDraft
-            await navigation.refresh(project: breadcrumbScope)
-            window.setFrame(breadcrumbFrame, display: true); window.appearance = NSAppearance(named: .darkAqua)
+            try await capture(window, path: directory + "/native-composer-typing-before-\(theme).png")
+        }
+        guard let typeReply = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "!", charactersIgnoringModifiers: "1", isARepeat: false, keyCode: 18) else { throw CodeError(message: "Could not type from the reply") }
+        window.sendEvent(typeReply)
+        try await Task.sleep(for: .milliseconds(150))
+        guard window.firstResponder === typingComposer, conversation.draft == "Keep this draft!",
+              typingComposer.selectedRange() == NSRange(location: 16, length: 0) else { throw CodeError(message: "Typing from a reply did not append to the draft") }
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
             try await Task.sleep(for: .milliseconds(150))
-            guard abs(window.frame.width - breadcrumbFrame.width) <= 1, abs(window.frame.height - breadcrumbFrame.height) <= 1,
-                  conversation.thread?.id == "child", conversation.thread?.title == childTitle, conversation.draft == childDraft,
-                  navigation.selectedThreadID == "child", navigation.selectedProject?.id == breadcrumbScope?.id,
-                  let restoredParent = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" }),
-                  descendants(restoredParent).compactMap({ $0 as? NSTextField }).contains(where: { $0.stringValue == conversation.parentTitle }) else { throw CodeError(message: "Breadcrumb checks did not restore the expanded parent or original fixture state") }
-            try await store.write(["threads": [["id": "history", "projectId": "core", "title": "Long-running session", "provider": "codex", "status": "running", "updatedAt": 200]], "messages": (0..<240).map { ["threadId": "history", "id": "history-\($0)", "kind": $0 % 4 == 0 ? "user" : "assistant", "text": $0 % 4 == 0 ? "Continue the native performance work." : "Checkpoint \($0): the history stays indexed in Rust. The native transcript retains a bounded window while older messages remain available."] }])
-            await navigation.refresh(); navigation.selectedThreadID = "history"; await conversation.open("history")
-            await conversation.page(older: true); await conversation.page(older: true)
-            try await store.write(["threads": [
-                ["id": "history", "projectId": "core", "title": "Long-running session", "provider": "codex", "status": "completed", "updatedAt": 200, "goal": ["objective": "Keep a multi-week session responsive.", "status": "complete"]],
-                ["id": "history-child", "projectId": "core", "parentId": "history", "title": "Check history recovery", "provider": "claude", "status": "completed"],
-            ], "messages": [["threadId": "history", "id": "history-new", "kind": "assistant", "text": "The latest pass is complete. Your earlier reading position stays in place."]]])
-            await conversation.refreshLatest(); await navigation.refresh()
-            try await Task.sleep(for: .milliseconds(400))
-            try await capture(window, path: directory + "/native-older-history.png")
-            try await store.write(["threads": (0..<200).map { ["id": "archive-\($0)", "projectId": "core", "title": "Session \($0 + 1) · Performance checks", "provider": $0 % 2 == 0 ? "codex" : "claude", "status": "completed", "updatedAt": -$0] as [String: Any] }])
-            let project = navigation.groups.first { $0.project.id == "core" }?.project
-            await navigation.refresh(project: project)
-            try await Task.sleep(for: .milliseconds(200))
-            if let content = window.contentView {
-                let outline = descendants(content).compactMap { $0 as? NSOutlineView }.first
-                if let outline { outline.scrollRowToVisible(outline.numberOfRows - 1) }
+            try await capture(window, path: directory + "/native-composer-typing-after-\(theme).png")
+        }
+        let clipboard = NSPasteboard.general
+        let clipboardItems = clipboard.pasteboardItems ?? []
+        guard !clipboardItems.isEmpty || (clipboard.types ?? []).isEmpty else { throw CodeError(message: "Could not preserve clipboard items") }
+        let savedClipboard = try clipboardItems.map { item in
+            let copy = NSPasteboardItem()
+            for type in item.types {
+                guard let data = item.data(forType: type) else { throw CodeError(message: "Could not preserve clipboard data") }
+                copy.setData(data, forType: type)
             }
-            try await Task.sleep(for: .milliseconds(200))
-            try await capture(window, path: directory + "/native-sidebar-paging.png")
-            navigation.search = "Performance"; await navigation.searchThreads()
-            try await Task.sleep(for: .milliseconds(200))
-            if let content = window.contentView,
-               let results = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "sidebar-search-results" }) {
-                results.scrollRowToVisible(results.numberOfRows - 1)
-            }
-            try await Task.sleep(for: .milliseconds(200))
-            try await capture(window, path: directory + "/native-sidebar-search-paging.png")
-            navigation.search = ""
-            try await store.write(["projects": (0..<200).map { ["id": "catalog-\($0)", "title": String(format: "Workspace %03d", $0), "path": "~/Workspace/catalog-\($0)", "environment": "Local"] }])
-            struct ProjectLookup: Decodable { let project: Project? }
-            let selected: ProjectLookup = try await store.call(["op": "project", "id": "catalog-199"])
-            guard let currentProject = selected.project else { throw CodeError(message: "Fixture project is unavailable") }
-            await navigation.refresh(project: currentProject)
-            selector = try await openProjectSelector()
-            try await captureSelector("native-project-selector-current")
-            guard let scrollerContent = selector.contentView,
-                  let scrollerRows = descendants(scrollerContent).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "project-selector-rows" }),
-                  let projectScroll = scrollerRows.enclosingScrollView, let projectBar = projectScroll.verticalScroller,
-                  scrollerRows.numberOfRows >= 80, scrollerRows.bounds.height > projectScroll.contentView.bounds.height else { throw CodeError(message: "Project scrollbar fixture must contain a long catalog") }
-            let projectScrollOrigin = projectScroll.contentView.bounds.origin, projectScrollSelection = scrollerRows.selectedRow
-            let projectScrollerAppearance = window.appearance
-            for (name, appearance) in [("native-scroller-project", NSAppearance.Name.darkAqua), ("native-scroller-project-light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                projectScroll.flashScrollers(); try await Task.sleep(for: .milliseconds(100))
-                scrollerContent.layoutSubtreeIfNeeded(); selector.displayIfNeeded()
-                let track = projectBar.convert(projectBar.rect(for: .knobSlot), to: projectScroll)
-                let clip = projectScroll.contentView.frame, tolerance = 1 / selector.backingScaleFactor
-                guard projectScroll.scrollerStyle == .overlay, abs(projectBar.rect(for: .knob).width - 6) <= tolerance,
-                      abs(clip.width - projectScroll.bounds.width) <= tolerance,
-                      abs(projectScroll.bounds.maxX - track.maxX - 1) <= tolerance,
-                      abs(track.minY - clip.minY - 4) <= tolerance, abs(clip.maxY - track.maxY - 4) <= tolerance else { throw CodeError(message: "Project scrollbar did not overlay the full-width list with its expected track insets") }
-                try await capture(selector, path: directory + "/\(name).png")
-            }
-            window.appearance = projectScrollerAppearance
-            guard scrollerRows.selectedRow == projectScrollSelection, projectScroll.contentView.bounds.origin == projectScrollOrigin else { throw CodeError(message: "Flashing the project scrollbar moved its catalog") }
-            try await verifyScrollerPointer(selector, rows: scrollerRows)
-            guard let up = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f700}", charactersIgnoringModifiers: "\u{f700}", isARepeat: false, keyCode: 126) else { throw CodeError(message: "Could not navigate project picker") }
-            selector.sendEvent(up); try await Task.sleep(for: .milliseconds(150))
-            try await captureSelector("native-project-selector-badge")
-            try await closeProjectSelector(selector)
-            window.appearance = NSAppearance(named: .aqua)
-            selector = try await openProjectSelector()
-            guard let lightUp = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f700}", charactersIgnoringModifiers: "\u{f700}", isARepeat: false, keyCode: 126) else { throw CodeError(message: "Could not navigate project picker") }
-            selector.sendEvent(lightUp); try await Task.sleep(for: .milliseconds(150)); try await captureSelector("native-project-selector-badge-light")
-            try await closeProjectSelector(selector)
-            window.appearance = NSAppearance(named: .darkAqua)
-            selector = try await openProjectSelector()
-            for _ in 0..<81 {
-                guard let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125) else { throw CodeError(message: "Could not navigate project picker") }
-                selector.sendEvent(down)
-            }
-            try await Task.sleep(for: .milliseconds(200))
-            try await captureSelector("native-project-selector-more")
-            guard let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) else { throw CodeError(message: "Could not page project picker") }
-            selector.sendEvent(enter)
-            try await Task.sleep(for: .milliseconds(300))
-            try await captureSelector("native-project-selector-next-page"); try await closeProjectSelector(selector)
-            try await store.write(["messages": [["threadId": "core-0", "id": "u", "kind": "user", "text": "Looks good. Keep going."]]])
-            await navigation.refresh(); navigation.selectedThreadID = "core-0"; await conversation.open("core-0")
-            window.makeKeyAndOrderFront(nil)
-            try await Task.sleep(for: .milliseconds(300))
-            try await capture(window, path: directory + "/native-short-user-message.png")
-            try await store.write(["messages": [["threadId": "core-0", "id": "b", "kind": "assistant", "text": "# A readable workspace\n\nKeep **important details** clear, with comfortable line spacing and `inline code`.\n\n## Pick up where you left off\n\n- Choose a project from the sidebar.\n- Press **⌘K** to find a conversation.\n\n### A small example\n\n```swift\nlet greeting = \"Hello 🦀\"\n\nprint(greeting)\n```\n\n#### Ready for the next step\n\nYour conversation stays available when you return."]]])
-            await conversation.refreshLatest()
-            for (name, appearance) in [("native-transcript-type-dark", NSAppearance.Name.darkAqua), ("native-transcript-type-light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(300))
-                try await capture(window, path: directory + "/\(name).png")
-            }
-            let longReply = (1...90).map { "Checkpoint \($0): keep long conversations responsive." }.joined(separator: "\n") + "\n\nThe latest reply stays visible while you write."
-            try await store.write(["messages": [["threadId": "core-0", "id": "b", "kind": "assistant", "text": longReply]]])
-            conversation.draft = ""; await conversation.open("core-0")
-            for expanded in [false, true] {
-                conversation.draft = expanded ? (1...10).map { "Review the next detail in project navigation (\($0))." }.joined(separator: "\n") : ""
-                for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                    window.appearance = NSAppearance(named: appearance)
-                    try await Task.sleep(for: .milliseconds(300))
-                    try await capture(window, path: directory + "/native-transcript-follow-\(expanded ? "expanded" : "compact")-\(theme).png")
+            return copy
+        }
+        var clipboardChange = clipboard.changeCount
+        defer {
+            if clipboard.changeCount == clipboardChange { clipboard.clearContents(); if !savedClipboard.isEmpty { clipboard.writeObjects(savedClipboard) } }
+        }
+        conversation.draft = "Keep this draft."
+        try await Task.sleep(for: .milliseconds(150))
+        typingComposer.setSelectedRange(NSRange(location: 0, length: 4))
+        window.makeKeyAndOrderFront(nil); window.makeFirstResponder(typingReply)
+        typingReply.setSelectedRange(NSRange(location: 0, length: 44))
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(150))
+            try await capture(window, path: directory + "/native-composer-paste-before-\(theme).png")
+        }
+        clipboard.clearContents(); clipboard.setString("\n\nThe next detail matters.", forType: .string); clipboardChange = clipboard.changeCount
+        guard let pasteEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "v", charactersIgnoringModifiers: "v", isARepeat: false, keyCode: 9),
+              NSApp.mainMenu?.performKeyEquivalent(with: pasteEvent) == true else { throw CodeError(message: "Cmd+V did not reach the native Paste action") }
+        try await Task.sleep(for: .milliseconds(150))
+        guard window.firstResponder === typingComposer, conversation.draft == "Keep this draft.\n\nThe next detail matters." else { throw CodeError(message: "Cmd+V did not append the clipboard text") }
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(150))
+            try await capture(window, path: directory + "/native-composer-paste-after-\(theme).png")
+        }
+        clipboard.clearContents(); clipboard.setString("\nPasted from Edit → Paste.", forType: .string); clipboardChange = clipboard.changeCount
+        guard let transcript = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "conversation-transcript" }),
+              let editMenu = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "Edit" }),
+              let pasteIndex = editMenu.items.firstIndex(where: { $0.action == Selector("paste:") }) else { throw CodeError(message: "Native Edit menu is unavailable") }
+        window.makeFirstResponder(transcript); editMenu.update()
+        guard editMenu.item(at: pasteIndex)?.isEnabled == true else { throw CodeError(message: "Paste remained disabled for the transcript") }
+        editMenu.performActionForItem(at: pasteIndex)
+        try await Task.sleep(for: .milliseconds(150))
+        guard window.firstResponder === typingComposer, conversation.draft.hasSuffix("\nPasted from Edit → Paste.") else { throw CodeError(message: "Edit menu Paste did not append to the draft") }
+        try await verifyComposerEditMenu(window, conversation: conversation)
+        guard let refreshIndex = navigation.groups.firstIndex(where: { $0.project.id == "poe" }), refreshIndex >= 6 else { throw CodeError(message: "Refresh fixture must be beyond the initial project prefetch") }
+        let refreshProject = navigation.groups[refreshIndex]
+        if !refreshProject.loaded { await navigation.load(refreshProject) }
+        for group in navigation.groups { outline.collapseItem(group) }
+        outline.expandItem(refreshProject)
+        await conversation.open("poe-0"); navigation.selectedThreadID = "poe-0"
+        try await Task.sleep(for: .milliseconds(150))
+        guard let refreshThread = refreshProject.threads.first(where: { $0.thread.id == "poe-0" }),
+              let sidebarScroll = outline.enclosingScrollView else { throw CodeError(message: "Expanded refresh fixture has no conversation") }
+        window.makeFirstResponder(outline)
+        outline.selectRowIndexes(IndexSet(integer: outline.row(forItem: refreshThread)), byExtendingSelection: false)
+        sidebarScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, outline.rect(ofRow: outline.row(forItem: refreshProject)).minY - 20)))
+        sidebarScroll.reflectScrolledClipView(sidebarScroll.contentView)
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(150))
+            try await capture(window, path: directory + "/native-sidebar-refresh-before-\(theme).png")
+        }
+        try await store.write(["threads": [
+            ["id": "poe-refresh", "projectId": "poe", "title": "Input refinements", "provider": "claude", "status": "waiting", "updatedAt": 1001],
+            ["id": "poe-1", "projectId": "poe", "title": "Keyboard focus verified", "provider": "claude", "status": "running", "updatedAt": 1000],
+        ]])
+        await navigation.refresh()
+        try await Task.sleep(for: .milliseconds(150))
+        guard let refreshedProject = navigation.groups.first(where: { $0.project.id == "poe" }), refreshedProject.loaded,
+              refreshedProject.threads.first?.thread.id == "poe-refresh", outline.isItemExpanded(refreshedProject),
+              refreshedProject.threads.first(where: { $0.thread.id == "poe-1" })?.thread.title == "Keyboard focus verified",
+              (outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id == "poe-0" else { throw CodeError(message: "Refresh lost the expanded project or its current rows") }
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(150))
+            try await capture(window, path: directory + "/native-sidebar-refresh-after-\(theme).png")
+        }
+        try await store.write(["threads": [["id": "archive-150", "projectId": "core", "title": "Archive review", "provider": "codex", "status": "running", "updatedAt": -150]], "messages": [["threadId": "archive-150", "id": "review", "kind": "assistant", "text": "Review the remaining input details and keep the conversation easy to resume."]]])
+        await navigation.refresh()
+        let archivePage: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": "core", "limit": 80])
+        guard archivePage.items.count == 80, !archivePage.items.contains(where: { $0.id == "archive-150" }) else { throw CodeError(message: "Retained row fixture must start beyond the first conversation page") }
+        navigation.search = "Archive review"; await navigation.searchThreads()
+        try await Task.sleep(for: .milliseconds(250))
+        guard let archiveSearch = descendants(content).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "sidebar-search" }),
+              let archiveResults = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "sidebar-search-results" }),
+              archiveResults.numberOfRows == 1,
+              (archiveResults.view(atColumn: 0, row: 0, makeIfNecessary: false) as? NSTableCellView)?.textField?.stringValue == "Archive review" else { throw CodeError(message: "Retained row search fixture is unavailable") }
+        window.makeFirstResponder(archiveSearch); window.sendEvent(openResult)
+        try await Task.sleep(for: .milliseconds(250))
+        guard conversation.thread?.id == "archive-150", navigation.search.isEmpty,
+              let retained = outline.item(atRow: outline.selectedRow) as? ThreadNode, retained.thread.id == "archive-150",
+              let retainedProject = outline.parent(forItem: retained) as? ProjectGroup, retainedProject.project.id == "core",
+              retainedProject.threads.count == 80, !retainedProject.threads.contains(where: { $0.thread.id == "archive-150" }),
+              retained.thread.title == "Archive review", retained.thread.status == "running",
+              outline.isItemExpanded(retainedProject), outline.visibleRect.insetBy(dx: 0, dy: -1 / window.backingScaleFactor).contains(outline.rect(ofRow: outline.selectedRow)) else { throw CodeError(message: "Search did not reveal the older active conversation outside its first page") }
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(150))
+            try await capture(window, path: directory + "/native-sidebar-retained-refresh-before-\(theme).png")
+        }
+        let retainedOrigin = sidebarScroll.contentView.bounds.origin
+        let retainedOffset = outline.rect(ofRow: outline.selectedRow).minY - retainedOrigin.y
+        try await store.write(["threads": [["id": "archive-150", "projectId": "core", "title": "Archive review ready", "provider": "codex", "status": "waiting", "updatedAt": -150]]])
+        await conversation.refreshLatest(); await navigation.refresh()
+        try await Task.sleep(for: .milliseconds(150))
+        let refreshedArchivePage: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": "core", "limit": 80])
+        guard refreshedArchivePage.items.map(\.id) == archivePage.items.map(\.id),
+              navigation.selectedThreadID == "archive-150",
+              let refreshed = outline.item(atRow: outline.selectedRow) as? ThreadNode, refreshed.thread.id == "archive-150",
+              refreshed.thread.title == "Archive review ready", refreshed.thread.status == "waiting", refreshed.thread.updatedAt == -150,
+              let refreshedGroup = outline.parent(forItem: refreshed) as? ProjectGroup, outline.isItemExpanded(refreshedGroup),
+              refreshedGroup.threads.count == 80, !refreshedGroup.threads.contains(where: { $0.thread.id == "archive-150" }),
+              let refreshedCell = outline.view(atColumn: 0, row: outline.selectedRow, makeIfNecessary: false) as? NSTableCellView,
+              refreshedCell.textField?.stringValue == "Archive review ready", refreshedCell.accessibilityLabel() == "Archive review ready, waiting",
+              abs(outline.rect(ofRow: outline.selectedRow).minY - sidebarScroll.contentView.bounds.minY - retainedOffset) <= 1,
+              outline.visibleRect.insetBy(dx: 0, dy: -1 / window.backingScaleFactor).contains(outline.rect(ofRow: outline.selectedRow)) else { throw CodeError(message: "Full refresh did not update the retained row in place") }
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(150))
+            try await capture(window, path: directory + "/native-sidebar-retained-refresh-after-\(theme).png")
+        }
+        let statusFixtures = [
+            ("poe-0", "Composer", "running"), ("poe-refresh", "Input polish", "waiting"),
+            ("poe-queued", "Next reply", "queued"), ("poe-starting", "Preparing", "starting"),
+            ("poe-1", "Focus check", "failed"), ("poe-2", "Scroll recovery", "completed"),
+            ("poe-idle", "Saved draft", "idle"),
+        ]
+        try await store.write(["threads": statusFixtures.enumerated().map { index, fixture in
+            ["id": fixture.0, "projectId": "poe", "title": fixture.1, "provider": "codex", "status": fixture.2, "updatedAt": 2000 - index] as [String: Any]
+        }])
+        await navigation.refresh()
+        navigation.selectedThreadID = "poe-0"; await conversation.open("poe-0")
+        try await Task.sleep(for: .milliseconds(150))
+        guard let statusProject = navigation.groups.first(where: { $0.project.id == "poe" }),
+              let split = descendants(content).compactMap({ $0 as? NSSplitView }).first else { throw CodeError(message: "Sidebar status fixture is unavailable") }
+        for group in navigation.groups { outline.collapseItem(group) }
+        outline.expandItem(statusProject)
+        sidebarScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, outline.rect(ofRow: outline.row(forItem: statusProject)).minY - 12)))
+        sidebarScroll.reflectScrolledClipView(sidebarScroll.contentView)
+        let normalSidebarWidth = split.arrangedSubviews[0].frame.width
+        func verifyStatusRows(_ states: [String: String]) throws {
+            guard let group = navigation.groups.first(where: { $0.project.id == "poe" }), outline.isItemExpanded(group),
+                  outline.visibleRect.insetBy(dx: 0, dy: -1 / window.backingScaleFactor).contains(outline.rect(ofRow: outline.row(forItem: group))) else { throw CodeError(message: "Status project header is not visible") }
+            let tolerance = 1 / window.backingScaleFactor
+            for (id, state) in states {
+                guard let node = group.threads.first(where: { $0.thread.id == id }), node.thread.status == state,
+                      let cell = outline.view(atColumn: 0, row: outline.row(forItem: node), makeIfNecessary: false) as? NSTableCellView,
+                      let title = cell.textField else { throw CodeError(message: "Status fixture row is not rendered") }
+                let children = descendants(cell)
+                let badge = children.compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-thread-status" }
+                let icon = children.first { $0.accessibilityIdentifier() == "sidebar-thread-status-icon" }
+                let expected = state == "failed" ? "Failed" : ["queued", "starting", "running", "waiting"].contains(state) ? "Working" : nil
+                let titleRect = title.convert(title.bounds, to: cell), bounds = cell.bounds.insetBy(dx: -tolerance, dy: -tolerance)
+                guard bounds.contains(titleRect), title.bounds.width + tolerance >= title.intrinsicContentSize.width else { throw CodeError(message: "Sidebar status clips the fixture title") }
+                if let expected {
+                    guard let badge, let icon, !badge.isHiddenOrHasHiddenAncestor, !icon.isHiddenOrHasHiddenAncestor,
+                          badge.stringValue == expected, badge.bounds.width + tolerance >= badge.intrinsicContentSize.width,
+                          abs(icon.bounds.width - 12) <= tolerance, abs(icon.bounds.height - 12) <= tolerance else { throw CodeError(message: "Sidebar status text or 12-point icon is incorrect") }
+                    let badgeRect = badge.convert(badge.bounds, to: cell), iconRect = icon.convert(icon.bounds, to: cell)
+                    guard bounds.contains(badgeRect), bounds.contains(iconRect), titleRect.maxX <= min(badgeRect.minX, iconRect.minX) + tolerance,
+                          iconRect.maxX <= badgeRect.minX + tolerance else { throw CodeError(message: "Sidebar title and status overlap or clip") }
+                } else if badge?.isHiddenOrHasHiddenAncestor == false || icon?.isHiddenOrHasHiddenAncestor == false {
+                    throw CodeError(message: "An inactive conversation retained its previous status badge")
                 }
-            }
-            conversation.draft = "Keep this draft while reading earlier replies."
-            try await Task.sleep(for: .milliseconds(200))
-            guard let content = window.contentView,
-                  let editor = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }),
-                  let transcript = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "conversation-transcript" })?.enclosingScrollView,
-                  let pageUp = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72c}", charactersIgnoringModifiers: "\u{f72c}", isARepeat: false, keyCode: 116),
-                  let pageDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72d}", charactersIgnoringModifiers: "\u{f72d}", isARepeat: false, keyCode: 121),
-                  let releaseUp = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72c}", charactersIgnoringModifiers: "\u{f72c}", isARepeat: false, keyCode: 116),
-                  let releaseDown = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72d}", charactersIgnoringModifiers: "\u{f72d}", isARepeat: false, keyCode: 121) else { throw CodeError(message: "Page scrolling fixture is unavailable") }
-            window.makeFirstResponder(editor)
-            let selection = NSRange(location: 10, length: 5)
-            editor.setSelectedRange(selection)
-            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(200))
-                let latest = transcript.contentView.bounds.minY
-                try await capture(window, path: directory + "/native-composer-page-latest-\(theme).png")
-                window.sendEvent(pageUp); window.sendEvent(releaseUp)
-                try await Task.sleep(for: .milliseconds(60))
-                try await capture(window, path: directory + "/native-composer-page-moving-\(theme).png")
-                try await Task.sleep(for: .milliseconds(140))
-                guard transcript.contentView.bounds.minY < latest - 100, window.firstResponder === editor, editor.selectedRange() == selection else { throw CodeError(message: "PageUp did not preserve editing while reading earlier replies") }
-                try await capture(window, path: directory + "/native-composer-page-earlier-\(theme).png")
-                window.sendEvent(pageDown); window.sendEvent(releaseDown); try await Task.sleep(for: .milliseconds(200))
-                guard abs(transcript.contentView.bounds.minY - latest) < 1, editor.selectedRange() == selection else { throw CodeError(message: "PageDown did not return to the latest reply") }
-            }
-            // Window activation needs the real application event loop, which XCTest does not run.
-            try await store.write(["messages": [["threadId": "core-0", "id": "b", "kind": "assistant", "text": String(repeating: "Keep the conversation ready while reading earlier replies.\n\n", count: 120)]]])
-            await conversation.open("core-0")
-            window.makeKeyAndOrderFront(nil); window.makeFirstResponder(editor)
-            try await Task.sleep(for: .milliseconds(250))
-            guard window.isKeyWindow else { throw CodeError(message: "Native page motion check requires an active window") }
-            window.sendEvent(pageUp); try await Task.sleep(for: .milliseconds(250))
-            guard transcript.contentView.bounds.minY > 100,
-                  transcript.contentView.bounds.maxY < (transcript.documentView?.bounds.maxY ?? 0) - 100 else { throw CodeError(message: "Held page motion did not remain inside the transcript: viewport=\(transcript.contentView.bounds), document=\(String(describing: transcript.documentView?.bounds)), composerFocused=\(window.firstResponder === editor), editable=\(editor.isEditable), loading=\(conversation.loading)") }
-            let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
-            other.isReleasedWhenClosed = false; other.makeKeyAndOrderFront(nil)
-            guard other.isKeyWindow else { throw CodeError(message: "Native page motion check could not switch windows") }
-            let stopped = transcript.contentView.bounds.minY
-            try await Task.sleep(for: .milliseconds(250))
-            guard abs(transcript.contentView.bounds.minY - stopped) < 1 else { throw CodeError(message: "Held page motion continued in an inactive window") }
-            other.close(); window.makeKeyAndOrderFront(nil)
-            try await Task.sleep(for: .milliseconds(250))
-            guard abs(transcript.contentView.bounds.minY - stopped) < 1 else { throw CodeError(message: "An old held key resumed after returning to its window") }
-            window.sendEvent(releaseUp)
-            print("NATIVE_PAGE_WINDOW_DEACTIVATION passed")
-            try await store.write(["messages": [["threadId": "core-0", "id": "b", "kind": "assistant", "text": longReply]]])
-            await conversation.open("core-0")
-            let monogramNames = ["नमस्ते", "Aↁz", "A৴z", "A𐄇z", "ᄀ ᅡ", "Café", "Design system"]
-            try await store.write(["projects": monogramNames.enumerated().map { ["id": "monogram-\($0.offset)", "title": $0.element, "environment": "Icon typography"] }])
-            await navigation.refresh()
-            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                selector = try await openProjectSelector()
-                guard let search = selector.firstResponder as? NSTextView else { throw CodeError(message: "Project icon search did not receive focus") }
-                search.insertText("Icon typography", replacementRange: NSRange(location: NSNotFound, length: 0))
-                try await Task.sleep(for: .milliseconds(300))
-                try await captureSelector("native-project-monograms-\(theme)")
-                try await closeProjectSelector(selector)
-            }
-            try await store.write(["threads": [["id": "__more__", "projectId": "core", "title": "Performance review", "provider": "claude", "status": "completed", "updatedAt": 1000]], "messages": [["threadId": "__more__", "id": "reply", "kind": "assistant", "text": "Keep long conversations comfortable to read.\n\n- Find a session from the sidebar.\n- Return to the draft without losing your place.\n- Keep the interface responsive as history grows."]]])
-            await navigation.refresh()
-            navigation.search = "Performance"; await navigation.searchThreads()
-            try await Task.sleep(for: .milliseconds(250))
-            guard let content = window.contentView,
-                  let searchField = descendants(content).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "sidebar-search" }),
-                  let results = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "sidebar-search-results" }) else { throw CodeError(message: "Sidebar search selection fixture is unavailable") }
-            window.makeFirstResponder(searchField)
-            guard results.numberOfRows == 81, results.selectedRow == 0,
-                  (results.view(atColumn: 0, row: 0, makeIfNecessary: false) as? NSTableCellView)?.textField?.stringValue == "Performance review" else { throw CodeError(message: "A thread ID collided with the sidebar pagination row") }
-            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(200))
-                try await capture(window, path: directory + "/native-sidebar-search-target-\(theme).png")
-            }
-            guard let openResult = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) else { throw CodeError(message: "Could not open the sidebar search result") }
-            window.sendEvent(openResult); try await Task.sleep(for: .milliseconds(250))
-            guard conversation.thread?.id == "__more__", navigation.search.isEmpty else { throw CodeError(message: "Return did not open the selected sidebar result") }
-            guard let outline = descendants(content).compactMap({ $0 as? NSOutlineView }).first,
-                  let selected = outline.item(atRow: outline.selectedRow) as? ThreadNode, selected.thread.id == "__more__",
-                  let parent = outline.parent(forItem: selected) as? ProjectGroup, outline.isItemExpanded(parent),
-                  outline.visibleRect.contains(outline.rect(ofRow: outline.selectedRow)) else { throw CodeError(message: "The opened chat was not revealed in its project") }
-            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(200))
-                try await capture(window, path: directory + "/native-sidebar-search-opened-\(theme).png")
-            }
-            conversation.draft = "Keep this draft"
-            try await Task.sleep(for: .milliseconds(150))
-            guard let typingComposer = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }),
-                  let typingReply = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { !$0.isEditable && $0.string.hasPrefix("Keep long conversations comfortable") }) else { throw CodeError(message: "Typing handoff fixture is unavailable") }
-            typingComposer.setSelectedRange(NSRange(location: 0, length: 4))
-            guard window.makeFirstResponder(typingReply) else { throw CodeError(message: "Could not focus the reply") }
-            typingReply.setSelectedRange(NSRange(location: 0, length: 44))
-            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(150))
-                try await capture(window, path: directory + "/native-composer-typing-before-\(theme).png")
-            }
-            guard let typeReply = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "!", charactersIgnoringModifiers: "1", isARepeat: false, keyCode: 18) else { throw CodeError(message: "Could not type from the reply") }
-            window.sendEvent(typeReply)
-            try await Task.sleep(for: .milliseconds(150))
-            guard window.firstResponder === typingComposer, conversation.draft == "Keep this draft!",
-                  typingComposer.selectedRange() == NSRange(location: 16, length: 0) else { throw CodeError(message: "Typing from a reply did not append to the draft") }
-            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(150))
-                try await capture(window, path: directory + "/native-composer-typing-after-\(theme).png")
-            }
-            let clipboard = NSPasteboard.general
-            let clipboardItems = clipboard.pasteboardItems ?? []
-            guard !clipboardItems.isEmpty || (clipboard.types ?? []).isEmpty else { throw CodeError(message: "Could not preserve clipboard items") }
-            let savedClipboard = try clipboardItems.map { item in
-                let copy = NSPasteboardItem()
-                for type in item.types {
-                    guard let data = item.data(forType: type) else { throw CodeError(message: "Could not preserve clipboard data") }
-                    copy.setData(data, forType: type)
-                }
-                return copy
-            }
-            var clipboardChange = clipboard.changeCount
-            defer {
-                if clipboard.changeCount == clipboardChange { clipboard.clearContents(); if !savedClipboard.isEmpty { clipboard.writeObjects(savedClipboard) } }
-            }
-            conversation.draft = "Keep this draft."
-            try await Task.sleep(for: .milliseconds(150))
-            typingComposer.setSelectedRange(NSRange(location: 0, length: 4))
-            window.makeKeyAndOrderFront(nil); window.makeFirstResponder(typingReply)
-            typingReply.setSelectedRange(NSRange(location: 0, length: 44))
-            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(150))
-                try await capture(window, path: directory + "/native-composer-paste-before-\(theme).png")
-            }
-            clipboard.clearContents(); clipboard.setString("\n\nThe next detail matters.", forType: .string); clipboardChange = clipboard.changeCount
-            guard let pasteEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "v", charactersIgnoringModifiers: "v", isARepeat: false, keyCode: 9),
-                  NSApp.mainMenu?.performKeyEquivalent(with: pasteEvent) == true else { throw CodeError(message: "Cmd+V did not reach the native Paste action") }
-            try await Task.sleep(for: .milliseconds(150))
-            guard window.firstResponder === typingComposer, conversation.draft == "Keep this draft.\n\nThe next detail matters." else { throw CodeError(message: "Cmd+V did not append the clipboard text") }
-            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(150))
-                try await capture(window, path: directory + "/native-composer-paste-after-\(theme).png")
-            }
-            clipboard.clearContents(); clipboard.setString("\nPasted from Edit → Paste.", forType: .string); clipboardChange = clipboard.changeCount
-            guard let transcript = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "conversation-transcript" }),
-                  let editMenu = NSApp.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "Edit" }),
-                  let pasteIndex = editMenu.items.firstIndex(where: { $0.action == Selector("paste:") }) else { throw CodeError(message: "Native Edit menu is unavailable") }
-            window.makeFirstResponder(transcript); editMenu.update()
-            guard editMenu.item(at: pasteIndex)?.isEnabled == true else { throw CodeError(message: "Paste remained disabled for the transcript") }
-            editMenu.performActionForItem(at: pasteIndex)
-            try await Task.sleep(for: .milliseconds(150))
-            guard window.firstResponder === typingComposer, conversation.draft.hasSuffix("\nPasted from Edit → Paste.") else { throw CodeError(message: "Edit menu Paste did not append to the draft") }
-            try await verifyComposerEditMenu(window, conversation: conversation)
-            guard let refreshIndex = navigation.groups.firstIndex(where: { $0.project.id == "poe" }), refreshIndex >= 6 else { throw CodeError(message: "Refresh fixture must be beyond the initial project prefetch") }
-            let refreshProject = navigation.groups[refreshIndex]
-            if !refreshProject.loaded { await navigation.load(refreshProject) }
-            for group in navigation.groups { outline.collapseItem(group) }
-            outline.expandItem(refreshProject)
-            await conversation.open("poe-0"); navigation.selectedThreadID = "poe-0"
-            try await Task.sleep(for: .milliseconds(150))
-            guard let refreshThread = refreshProject.threads.first(where: { $0.thread.id == "poe-0" }),
-                  let sidebarScroll = outline.enclosingScrollView else { throw CodeError(message: "Expanded refresh fixture has no conversation") }
-            window.makeFirstResponder(outline)
-            outline.selectRowIndexes(IndexSet(integer: outline.row(forItem: refreshThread)), byExtendingSelection: false)
-            sidebarScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, outline.rect(ofRow: outline.row(forItem: refreshProject)).minY - 20)))
-            sidebarScroll.reflectScrolledClipView(sidebarScroll.contentView)
-            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(150))
-                try await capture(window, path: directory + "/native-sidebar-refresh-before-\(theme).png")
-            }
-            try await store.write(["threads": [
-                ["id": "poe-refresh", "projectId": "poe", "title": "Input refinements", "provider": "claude", "status": "waiting", "updatedAt": 1001],
-                ["id": "poe-1", "projectId": "poe", "title": "Keyboard focus verified", "provider": "claude", "status": "running", "updatedAt": 1000],
-            ]])
-            await navigation.refresh()
-            try await Task.sleep(for: .milliseconds(150))
-            guard let refreshedProject = navigation.groups.first(where: { $0.project.id == "poe" }), refreshedProject.loaded,
-                  refreshedProject.threads.first?.thread.id == "poe-refresh", outline.isItemExpanded(refreshedProject),
-                  refreshedProject.threads.first(where: { $0.thread.id == "poe-1" })?.thread.title == "Keyboard focus verified",
-                  (outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id == "poe-0" else { throw CodeError(message: "Refresh lost the expanded project or its current rows") }
-            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(150))
-                try await capture(window, path: directory + "/native-sidebar-refresh-after-\(theme).png")
-            }
-            try await store.write(["threads": [["id": "archive-150", "projectId": "core", "title": "Archive review", "provider": "codex", "status": "running", "updatedAt": -150]], "messages": [["threadId": "archive-150", "id": "review", "kind": "assistant", "text": "Review the remaining input details and keep the conversation easy to resume."]]])
-            await navigation.refresh()
-            let archivePage: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": "core", "limit": 80])
-            guard archivePage.items.count == 80, !archivePage.items.contains(where: { $0.id == "archive-150" }) else { throw CodeError(message: "Retained row fixture must start beyond the first conversation page") }
-            navigation.search = "Archive review"; await navigation.searchThreads()
-            try await Task.sleep(for: .milliseconds(250))
-            guard let archiveSearch = descendants(content).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "sidebar-search" }),
-                  let archiveResults = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "sidebar-search-results" }),
-                  archiveResults.numberOfRows == 1,
-                  (archiveResults.view(atColumn: 0, row: 0, makeIfNecessary: false) as? NSTableCellView)?.textField?.stringValue == "Archive review" else { throw CodeError(message: "Retained row search fixture is unavailable") }
-            window.makeFirstResponder(archiveSearch); window.sendEvent(openResult)
-            try await Task.sleep(for: .milliseconds(250))
-            guard conversation.thread?.id == "archive-150", navigation.search.isEmpty,
-                  let retained = outline.item(atRow: outline.selectedRow) as? ThreadNode, retained.thread.id == "archive-150",
-                  let retainedProject = outline.parent(forItem: retained) as? ProjectGroup, retainedProject.project.id == "core",
-                  retainedProject.threads.count == 80, !retainedProject.threads.contains(where: { $0.thread.id == "archive-150" }),
-                  retained.thread.title == "Archive review", retained.thread.status == "running",
-                  outline.isItemExpanded(retainedProject), outline.visibleRect.insetBy(dx: 0, dy: -1 / window.backingScaleFactor).contains(outline.rect(ofRow: outline.selectedRow)) else { throw CodeError(message: "Search did not reveal the older active conversation outside its first page") }
-            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(150))
-                try await capture(window, path: directory + "/native-sidebar-retained-refresh-before-\(theme).png")
-            }
-            let retainedOrigin = sidebarScroll.contentView.bounds.origin
-            let retainedOffset = outline.rect(ofRow: outline.selectedRow).minY - retainedOrigin.y
-            try await store.write(["threads": [["id": "archive-150", "projectId": "core", "title": "Archive review ready", "provider": "codex", "status": "waiting", "updatedAt": -150]]])
-            await conversation.refreshLatest(); await navigation.refresh()
-            try await Task.sleep(for: .milliseconds(150))
-            let refreshedArchivePage: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": "core", "limit": 80])
-            guard refreshedArchivePage.items.map(\.id) == archivePage.items.map(\.id),
-                  navigation.selectedThreadID == "archive-150",
-                  let refreshed = outline.item(atRow: outline.selectedRow) as? ThreadNode, refreshed.thread.id == "archive-150",
-                  refreshed.thread.title == "Archive review ready", refreshed.thread.status == "waiting", refreshed.thread.updatedAt == -150,
-                  let refreshedGroup = outline.parent(forItem: refreshed) as? ProjectGroup, outline.isItemExpanded(refreshedGroup),
-                  refreshedGroup.threads.count == 80, !refreshedGroup.threads.contains(where: { $0.thread.id == "archive-150" }),
-                  let refreshedCell = outline.view(atColumn: 0, row: outline.selectedRow, makeIfNecessary: false) as? NSTableCellView,
-                  refreshedCell.textField?.stringValue == "Archive review ready", refreshedCell.accessibilityLabel() == "Archive review ready, waiting",
-                  abs(outline.rect(ofRow: outline.selectedRow).minY - sidebarScroll.contentView.bounds.minY - retainedOffset) <= 1,
-                  outline.visibleRect.insetBy(dx: 0, dy: -1 / window.backingScaleFactor).contains(outline.rect(ofRow: outline.selectedRow)) else { throw CodeError(message: "Full refresh did not update the retained row in place") }
-            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(150))
-                try await capture(window, path: directory + "/native-sidebar-retained-refresh-after-\(theme).png")
-            }
-            let statusFixtures = [
-                ("poe-0", "Composer", "running"), ("poe-refresh", "Input polish", "waiting"),
-                ("poe-queued", "Next reply", "queued"), ("poe-starting", "Preparing", "starting"),
-                ("poe-1", "Focus check", "failed"), ("poe-2", "Scroll recovery", "completed"),
-                ("poe-idle", "Saved draft", "idle"),
-            ]
-            try await store.write(["threads": statusFixtures.enumerated().map { index, fixture in
-                ["id": fixture.0, "projectId": "poe", "title": fixture.1, "provider": "codex", "status": fixture.2, "updatedAt": 2000 - index] as [String: Any]
-            }])
-            await navigation.refresh()
-            navigation.selectedThreadID = "poe-0"; await conversation.open("poe-0")
-            try await Task.sleep(for: .milliseconds(150))
-            guard let statusProject = navigation.groups.first(where: { $0.project.id == "poe" }),
-                  let split = descendants(content).compactMap({ $0 as? NSSplitView }).first else { throw CodeError(message: "Sidebar status fixture is unavailable") }
-            for group in navigation.groups { outline.collapseItem(group) }
-            outline.expandItem(statusProject)
-            sidebarScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, outline.rect(ofRow: outline.row(forItem: statusProject)).minY - 12)))
-            sidebarScroll.reflectScrolledClipView(sidebarScroll.contentView)
-            let normalSidebarWidth = split.arrangedSubviews[0].frame.width
-            func verifyStatusRows(_ states: [String: String]) throws {
-                guard let group = navigation.groups.first(where: { $0.project.id == "poe" }), outline.isItemExpanded(group),
-                      outline.visibleRect.insetBy(dx: 0, dy: -1 / window.backingScaleFactor).contains(outline.rect(ofRow: outline.row(forItem: group))) else { throw CodeError(message: "Status project header is not visible") }
-                let tolerance = 1 / window.backingScaleFactor
-                for (id, state) in states {
-                    guard let node = group.threads.first(where: { $0.thread.id == id }), node.thread.status == state,
-                          let cell = outline.view(atColumn: 0, row: outline.row(forItem: node), makeIfNecessary: false) as? NSTableCellView,
-                          let title = cell.textField else { throw CodeError(message: "Status fixture row is not rendered") }
-                    let children = descendants(cell)
-                    let badge = children.compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-thread-status" }
-                    let icon = children.first { $0.accessibilityIdentifier() == "sidebar-thread-status-icon" }
-                    let expected = state == "failed" ? "Failed" : ["queued", "starting", "running", "waiting"].contains(state) ? "Working" : nil
-                    let titleRect = title.convert(title.bounds, to: cell), bounds = cell.bounds.insetBy(dx: -tolerance, dy: -tolerance)
-                    guard bounds.contains(titleRect), title.bounds.width + tolerance >= title.intrinsicContentSize.width else { throw CodeError(message: "Sidebar status clips the fixture title") }
-                    if let expected {
-                        guard let badge, let icon, !badge.isHiddenOrHasHiddenAncestor, !icon.isHiddenOrHasHiddenAncestor,
-                              badge.stringValue == expected, badge.bounds.width + tolerance >= badge.intrinsicContentSize.width,
-                              abs(icon.bounds.width - 12) <= tolerance, abs(icon.bounds.height - 12) <= tolerance else { throw CodeError(message: "Sidebar status text or 12-point icon is incorrect") }
-                        let badgeRect = badge.convert(badge.bounds, to: cell), iconRect = icon.convert(icon.bounds, to: cell)
-                        guard bounds.contains(badgeRect), bounds.contains(iconRect), titleRect.maxX <= min(badgeRect.minX, iconRect.minX) + tolerance,
-                              iconRect.maxX <= badgeRect.minX + tolerance else { throw CodeError(message: "Sidebar title and status overlap or clip") }
-                    } else if badge?.isHiddenOrHasHiddenAncestor == false || icon?.isHiddenOrHasHiddenAncestor == false {
-                        throw CodeError(message: "An inactive conversation retained its previous status badge")
-                    }
-                }
-            }
-            let expectedStatuses = Dictionary(uniqueKeysWithValues: statusFixtures.map { ($0.0, $0.2) })
-            for width: CGFloat in [230, 330] {
-                split.setPosition(width, ofDividerAt: 0)
-                try await Task.sleep(for: .milliseconds(150)); content.layoutSubtreeIfNeeded(); window.displayIfNeeded()
-                guard abs(split.arrangedSubviews[0].frame.width - width) <= 1 else { throw CodeError(message: "Sidebar width fixture did not resize") }
-                try verifyStatusRows(expectedStatuses)
-            }
-            split.setPosition(normalSidebarWidth, ofDividerAt: 0)
-            try await store.write(["threads": [["id": "poe-1", "projectId": "poe", "title": "Focus check", "provider": "codex", "status": "completed"]]])
-            await navigation.refresh(); try await Task.sleep(for: .milliseconds(150))
-            var completedStatuses = expectedStatuses; completedStatuses["poe-1"] = "completed"
-            try verifyStatusRows(completedStatuses)
-            try await store.write(["threads": [["id": "poe-1", "projectId": "poe", "title": "Focus check", "provider": "codex", "status": "failed"]]])
-            await navigation.refresh(); try await Task.sleep(for: .milliseconds(150))
-            try verifyStatusRows(expectedStatuses)
-            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
-                window.appearance = NSAppearance(named: appearance)
-                try await Task.sleep(for: .milliseconds(150))
-                try await capture(window, path: directory + "/native-sidebar-status-\(theme).png")
             }
         }
+        let expectedStatuses = Dictionary(uniqueKeysWithValues: statusFixtures.map { ($0.0, $0.2) })
+        for width: CGFloat in [230, 330] {
+            split.setPosition(width, ofDividerAt: 0)
+            try await Task.sleep(for: .milliseconds(150)); content.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            guard abs(split.arrangedSubviews[0].frame.width - width) <= 1 else { throw CodeError(message: "Sidebar width fixture did not resize") }
+            try verifyStatusRows(expectedStatuses)
+        }
+        split.setPosition(normalSidebarWidth, ofDividerAt: 0)
+        try await store.write(["threads": [["id": "poe-1", "projectId": "poe", "title": "Focus check", "provider": "codex", "status": "completed"]]])
+        await navigation.refresh(); try await Task.sleep(for: .milliseconds(150))
+        var completedStatuses = expectedStatuses; completedStatuses["poe-1"] = "completed"
+        try verifyStatusRows(completedStatuses)
+        try await store.write(["threads": [["id": "poe-1", "projectId": "poe", "title": "Focus check", "provider": "codex", "status": "failed"]]])
+        await navigation.refresh(); try await Task.sleep(for: .milliseconds(150))
+        try verifyStatusRows(expectedStatuses)
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(150))
+            try await capture(window, path: directory + "/native-sidebar-status-\(theme).png")
+        }
     }
+
+    func captureHistoryScreenshots(_ directory: String, window: NSWindow, store: HistoryStore, navigation: NavigationModel, conversation: ConversationModel) async throws {
+        try await store.write(["threads": [["id": "history", "projectId": "core", "title": "Long-running session", "provider": "codex", "status": "running", "updatedAt": 200]], "messages": (0..<240).map { ["threadId": "history", "id": "history-\($0)", "kind": $0 % 4 == 0 ? "user" : "assistant", "text": $0 % 4 == 0 ? "Continue the native performance work." : "Checkpoint \($0): the history stays indexed in Rust. The native transcript retains a bounded window while older messages remain available."] }])
+        await navigation.refresh(); navigation.selectedThreadID = "history"; await conversation.open("history")
+        await conversation.page(older: true); await conversation.page(older: true)
+        try await store.write(["threads": [
+            ["id": "history", "projectId": "core", "title": "Long-running session", "provider": "codex", "status": "completed", "updatedAt": 200, "goal": ["objective": "Keep a multi-week session responsive.", "status": "complete"]],
+            ["id": "history-child", "projectId": "core", "parentId": "history", "title": "Check history recovery", "provider": "claude", "status": "completed"],
+        ], "messages": [["threadId": "history", "id": "history-new", "kind": "assistant", "text": "The latest pass is complete. Your earlier reading position stays in place."]]])
+        await conversation.refreshLatest(); await navigation.refresh()
+        try await Task.sleep(for: .milliseconds(400))
+        try await capture(window, path: directory + "/native-older-history.png")
+        try await store.write(["threads": (0..<200).map { ["id": "archive-\($0)", "projectId": "core", "title": "Session \($0 + 1) · Performance checks", "provider": $0 % 2 == 0 ? "codex" : "claude", "status": "completed", "updatedAt": -$0] as [String: Any] }])
+        let project = navigation.groups.first { $0.project.id == "core" }?.project
+        await navigation.refresh(project: project)
+        try await Task.sleep(for: .milliseconds(200))
+        if let content = window.contentView {
+            let outline = descendants(content).compactMap { $0 as? NSOutlineView }.first
+            if let outline { outline.scrollRowToVisible(outline.numberOfRows - 1) }
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        try await capture(window, path: directory + "/native-sidebar-paging.png")
+        navigation.search = "Performance"; await navigation.searchThreads()
+        try await Task.sleep(for: .milliseconds(200))
+        if let content = window.contentView,
+           let results = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "sidebar-search-results" }) {
+            results.scrollRowToVisible(results.numberOfRows - 1)
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        try await capture(window, path: directory + "/native-sidebar-search-paging.png")
+        navigation.search = ""
+        try await store.write(["projects": (0..<200).map { ["id": "catalog-\($0)", "title": String(format: "Workspace %03d", $0), "path": "~/Workspace/catalog-\($0)", "environment": "Local"] }])
+        struct ProjectLookup: Decodable { let project: Project? }
+        let selected: ProjectLookup = try await store.call(["op": "project", "id": "catalog-199"])
+        guard let currentProject = selected.project else { throw CodeError(message: "Fixture project is unavailable") }
+        await navigation.refresh(project: currentProject)
+        var selector = try await openProjectSelector(window)
+        try await captureSelector(selector, directory: directory, name: "native-project-selector-current")
+        guard let scrollerContent = selector.contentView,
+              let scrollerRows = descendants(scrollerContent).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "project-selector-rows" }),
+              let projectScroll = scrollerRows.enclosingScrollView, let projectBar = projectScroll.verticalScroller,
+              scrollerRows.numberOfRows >= 80, scrollerRows.bounds.height > projectScroll.contentView.bounds.height else { throw CodeError(message: "Project scrollbar fixture must contain a long catalog") }
+        let projectScrollOrigin = projectScroll.contentView.bounds.origin, projectScrollSelection = scrollerRows.selectedRow
+        let projectScrollerAppearance = window.appearance
+        for (name, appearance) in [("native-scroller-project", NSAppearance.Name.darkAqua), ("native-scroller-project-light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            projectScroll.flashScrollers(); try await Task.sleep(for: .milliseconds(100))
+            scrollerContent.layoutSubtreeIfNeeded(); selector.displayIfNeeded()
+            let track = projectBar.convert(projectBar.rect(for: .knobSlot), to: projectScroll)
+            let clip = projectScroll.contentView.frame, tolerance = 1 / selector.backingScaleFactor
+            guard projectScroll.scrollerStyle == .overlay, abs(projectBar.rect(for: .knob).width - 6) <= tolerance,
+                  abs(clip.width - projectScroll.bounds.width) <= tolerance,
+                  abs(projectScroll.bounds.maxX - track.maxX - 1) <= tolerance,
+                  abs(track.minY - clip.minY - 4) <= tolerance, abs(clip.maxY - track.maxY - 4) <= tolerance else { throw CodeError(message: "Project scrollbar did not overlay the full-width list with its expected track insets") }
+            try await capture(selector, path: directory + "/\(name).png")
+        }
+        window.appearance = projectScrollerAppearance
+        guard scrollerRows.selectedRow == projectScrollSelection, projectScroll.contentView.bounds.origin == projectScrollOrigin else { throw CodeError(message: "Flashing the project scrollbar moved its catalog") }
+        try await verifyScrollerPointer(selector, rows: scrollerRows)
+        guard let up = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f700}", charactersIgnoringModifiers: "\u{f700}", isARepeat: false, keyCode: 126) else { throw CodeError(message: "Could not navigate project picker") }
+        selector.sendEvent(up); try await Task.sleep(for: .milliseconds(150))
+        try await captureSelector(selector, directory: directory, name: "native-project-selector-badge")
+        try await closeProjectSelector(selector)
+        window.appearance = NSAppearance(named: .aqua)
+        selector = try await openProjectSelector(window)
+        guard let lightUp = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f700}", charactersIgnoringModifiers: "\u{f700}", isARepeat: false, keyCode: 126) else { throw CodeError(message: "Could not navigate project picker") }
+        selector.sendEvent(lightUp); try await Task.sleep(for: .milliseconds(150)); try await captureSelector(selector, directory: directory, name: "native-project-selector-badge-light")
+        try await closeProjectSelector(selector)
+        window.appearance = NSAppearance(named: .darkAqua)
+        selector = try await openProjectSelector(window)
+        for _ in 0..<81 {
+            guard let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125) else { throw CodeError(message: "Could not navigate project picker") }
+            selector.sendEvent(down)
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        try await captureSelector(selector, directory: directory, name: "native-project-selector-more")
+        guard let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) else { throw CodeError(message: "Could not page project picker") }
+        selector.sendEvent(enter)
+        try await Task.sleep(for: .milliseconds(300))
+        try await captureSelector(selector, directory: directory, name: "native-project-selector-next-page"); try await closeProjectSelector(selector)
+        try await store.write(["messages": [["threadId": "core-0", "id": "u", "kind": "user", "text": "Looks good. Keep going."]]])
+        await navigation.refresh(); navigation.selectedThreadID = "core-0"; await conversation.open("core-0")
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(300))
+        try await capture(window, path: directory + "/native-short-user-message.png")
+        try await store.write(["messages": [["threadId": "core-0", "id": "b", "kind": "assistant", "text": "# A readable workspace\n\nKeep **important details** clear, with comfortable line spacing and `inline code`.\n\n## Pick up where you left off\n\n- Choose a project from the sidebar.\n- Press **⌘K** to find a conversation.\n\n### A small example\n\n```swift\nlet greeting = \"Hello 🦀\"\n\nprint(greeting)\n```\n\n#### Ready for the next step\n\nYour conversation stays available when you return."]]])
+        await conversation.refreshLatest()
+        for (name, appearance) in [("native-transcript-type-dark", NSAppearance.Name.darkAqua), ("native-transcript-type-light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(300))
+            try await capture(window, path: directory + "/\(name).png")
+        }
+        let longReply = (1...90).map { "Checkpoint \($0): keep long conversations responsive." }.joined(separator: "\n") + "\n\nThe latest reply stays visible while you write."
+        try await store.write(["messages": [["threadId": "core-0", "id": "b", "kind": "assistant", "text": longReply]]])
+        conversation.draft = ""; await conversation.open("core-0")
+        for expanded in [false, true] {
+            conversation.draft = expanded ? (1...10).map { "Review the next detail in project navigation (\($0))." }.joined(separator: "\n") : ""
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(300))
+                try await capture(window, path: directory + "/native-transcript-follow-\(expanded ? "expanded" : "compact")-\(theme).png")
+            }
+        }
+        conversation.draft = "Keep this draft while reading earlier replies."
+        try await Task.sleep(for: .milliseconds(200))
+        guard let content = window.contentView,
+              let editor = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }),
+              let transcript = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "conversation-transcript" })?.enclosingScrollView,
+              let pageUp = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72c}", charactersIgnoringModifiers: "\u{f72c}", isARepeat: false, keyCode: 116),
+              let pageDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72d}", charactersIgnoringModifiers: "\u{f72d}", isARepeat: false, keyCode: 121),
+              let releaseUp = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72c}", charactersIgnoringModifiers: "\u{f72c}", isARepeat: false, keyCode: 116),
+              let releaseDown = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72d}", charactersIgnoringModifiers: "\u{f72d}", isARepeat: false, keyCode: 121) else { throw CodeError(message: "Page scrolling fixture is unavailable") }
+        window.makeFirstResponder(editor)
+        let selection = NSRange(location: 10, length: 5)
+        editor.setSelectedRange(selection)
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(200))
+            let latest = transcript.contentView.bounds.minY
+            try await capture(window, path: directory + "/native-composer-page-latest-\(theme).png")
+            window.sendEvent(pageUp); window.sendEvent(releaseUp)
+            try await Task.sleep(for: .milliseconds(60))
+            try await capture(window, path: directory + "/native-composer-page-moving-\(theme).png")
+            try await Task.sleep(for: .milliseconds(140))
+            guard transcript.contentView.bounds.minY < latest - 100, window.firstResponder === editor, editor.selectedRange() == selection else { throw CodeError(message: "PageUp did not preserve editing while reading earlier replies") }
+            try await capture(window, path: directory + "/native-composer-page-earlier-\(theme).png")
+            window.sendEvent(pageDown); window.sendEvent(releaseDown); try await Task.sleep(for: .milliseconds(200))
+            guard abs(transcript.contentView.bounds.minY - latest) < 1, editor.selectedRange() == selection else { throw CodeError(message: "PageDown did not return to the latest reply") }
+        }
+        // Window activation needs the real application event loop, which XCTest does not run.
+        try await store.write(["messages": [["threadId": "core-0", "id": "b", "kind": "assistant", "text": String(repeating: "Keep the conversation ready while reading earlier replies.\n\n", count: 120)]]])
+        await conversation.open("core-0")
+        window.makeKeyAndOrderFront(nil); window.makeFirstResponder(editor)
+        try await Task.sleep(for: .milliseconds(250))
+        guard window.isKeyWindow else { throw CodeError(message: "Native page motion check requires an active window") }
+        window.sendEvent(pageUp); try await Task.sleep(for: .milliseconds(250))
+        guard transcript.contentView.bounds.minY > 100,
+              transcript.contentView.bounds.maxY < (transcript.documentView?.bounds.maxY ?? 0) - 100 else { throw CodeError(message: "Held page motion did not remain inside the transcript: viewport=\(transcript.contentView.bounds), document=\(String(describing: transcript.documentView?.bounds)), composerFocused=\(window.firstResponder === editor), editable=\(editor.isEditable), loading=\(conversation.loading)") }
+        let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        other.isReleasedWhenClosed = false; other.makeKeyAndOrderFront(nil)
+        guard other.isKeyWindow else { throw CodeError(message: "Native page motion check could not switch windows") }
+        let stopped = transcript.contentView.bounds.minY
+        try await Task.sleep(for: .milliseconds(250))
+        guard abs(transcript.contentView.bounds.minY - stopped) < 1 else { throw CodeError(message: "Held page motion continued in an inactive window") }
+        other.close(); window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(250))
+        guard abs(transcript.contentView.bounds.minY - stopped) < 1 else { throw CodeError(message: "An old held key resumed after returning to its window") }
+        window.sendEvent(releaseUp)
+        print("NATIVE_PAGE_WINDOW_DEACTIVATION passed")
+        try await store.write(["messages": [["threadId": "core-0", "id": "b", "kind": "assistant", "text": longReply]]])
+        await conversation.open("core-0")
+        let monogramNames = ["नमस्ते", "Aↁz", "A৴z", "A𐄇z", "ᄀ ᅡ", "Café", "Design system"]
+        try await store.write(["projects": monogramNames.enumerated().map { ["id": "monogram-\($0.offset)", "title": $0.element, "environment": "Icon typography"] }])
+        await navigation.refresh()
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            selector = try await openProjectSelector(window)
+            guard let search = selector.firstResponder as? NSTextView else { throw CodeError(message: "Project icon search did not receive focus") }
+            search.insertText("Icon typography", replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await Task.sleep(for: .milliseconds(300))
+            try await captureSelector(selector, directory: directory, name: "native-project-monograms-\(theme)")
+            try await closeProjectSelector(selector)
+        }
+        try await store.write(["threads": [["id": "__more__", "projectId": "core", "title": "Performance review", "provider": "claude", "status": "completed", "updatedAt": 1000]], "messages": [["threadId": "__more__", "id": "reply", "kind": "assistant", "text": "Keep long conversations comfortable to read.\n\n- Find a session from the sidebar.\n- Return to the draft without losing your place.\n- Keep the interface responsive as history grows."]]])
+        await navigation.refresh()
+        navigation.search = "Performance"; await navigation.searchThreads()
+        try await Task.sleep(for: .milliseconds(250))
+    }
+
+    func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+    func verifyScrollerPointer(_ target: NSWindow, rows: NSTableView) async throws {
+        guard let content = target.contentView, let scroll = rows.enclosingScrollView,
+              let bar = scroll.verticalScroller, let search = target.firstResponder as? NSTextView,
+              let screen = NSScreen.screens.first else { throw CodeError(message: "Native scrollbar pointer fixture is unavailable") }
+        let origin = scroll.contentView.bounds.origin, selection = rows.selectedRowIndexes
+        let pointer = NSEvent.mouseLocation, acceptsMovement = target.acceptsMouseMovedEvents
+        func warp(_ point: NSPoint) {
+            CGWarpMouseCursorPosition(CGPoint(x: point.x, y: screen.frame.maxY - point.y))
+        }
+        func event(_ type: NSEvent.EventType, _ point: NSPoint) throws -> NSEvent {
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: target.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { throw CodeError(message: "Could not create native scrollbar pointer event") }
+            return event
+        }
+        defer {
+            warp(pointer)
+            target.acceptsMouseMovedEvents = acceptsMovement
+            rows.selectRowIndexes(selection, byExtendingSelection: false)
+            scroll.contentView.scroll(to: origin); scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        NSApp.activate(ignoringOtherApps: true); target.makeKeyAndOrderFront(nil)
+        for _ in 0..<40 {
+            if NSApp.isActive && target.isKeyWindow { break }
+            try await Task.sleep(for: .milliseconds(25))
+            NSApp.activate(ignoringOtherApps: true); target.makeKeyAndOrderFront(nil)
+        }
+        guard NSApp.isActive, target.isKeyWindow else { throw CodeError(message: "Native scrollbar pointer fixture could not activate its popup") }
+        target.acceptsMouseMovedEvents = true
+        scroll.flashScrollers(); content.layoutSubtreeIfNeeded(); target.displayIfNeeded()
+        let viewport = scroll.convert(NSPoint(x: 1, y: 1), to: nil)
+        warp(target.convertPoint(toScreen: viewport)); NSApp.sendEvent(try event(.mouseMoved, viewport))
+        try await Task.sleep(for: .milliseconds(100))
+        let knob = bar.rect(for: .knob)
+        let start = bar.convert(NSPoint(x: knob.midX, y: knob.midY), to: nil)
+        warp(target.convertPoint(toScreen: start)); NSApp.sendEvent(try event(.mouseMoved, start))
+        try await Task.sleep(for: .milliseconds(100))
+        guard bar.testPart(start) == .knob,
+              content.hitTest(content.superview?.convert(start, from: nil) ?? start) === bar else { throw CodeError(message: "Native pointer hover did not expose the scrollbar thumb to hit testing") }
+        let dragSelection = rows.selectedRowIndexes, dragOrigin = scroll.contentView.bounds.origin
+        let slot = bar.rect(for: .knobSlot)
+        let destination = knob.midY < slot.midY ? slot.maxY - knob.height / 2 : slot.minY + knob.height / 2
+        let end = bar.convert(NSPoint(x: knob.midX, y: destination), to: nil)
+        NSApp.postEvent(try event(.leftMouseUp, end), atStart: true)
+        NSApp.postEvent(try event(.leftMouseDragged, end), atStart: true)
+        NSApp.sendEvent(try event(.leftMouseDown, start))
+        if let release = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { NSApp.sendEvent(release) }
+        try await Task.sleep(for: .milliseconds(100))
+        guard abs(scroll.contentView.bounds.minY - dragOrigin.y) > 100,
+              rows.selectedRowIndexes == dragSelection, target.firstResponder === search else { throw CodeError(message: "Native thumb dragging did not scroll while preserving selection and search focus") }
+    }
+    func accessibilityAttribute(_ object: NSObject, _ name: String) -> Any? {
+        let selector = NSSelectorFromString(name)
+        return object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil
+    }
+    func projectTrigger(_ value: Any) -> NSObject? {
+        guard let element = value as? NSObject else { return nil }
+        if accessibilityAttribute(element, "accessibilityIdentifier") as? String == "project-selector-trigger" { return element }
+        return (accessibilityAttribute(element, "accessibilityChildren") as? [Any] ?? []).lazy.compactMap(projectTrigger).first
+    }
+    func openProjectSelector(_ window: NSWindow) async throws -> NSWindow {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        _ = projectTrigger(window)
+        try await Task.sleep(for: .milliseconds(100))
+        for _ in 0..<40 {
+            if NSApp.isActive && window.isKeyWindow { break }
+            NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        guard NSApp.isActive, window.isKeyWindow else { throw CodeError(message: "Project selector capture requires the active workspace window (app active: \(NSApp.isActive), workspace key: \(window.isKeyWindow))") }
+        guard let trigger = projectTrigger(window) as? NSAccessibilityElementProtocol else { throw CodeError(message: "Project selector trigger is unavailable") }
+        let frame = trigger.accessibilityFrame()
+        let point = window.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
+        guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
+              let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { throw CodeError(message: "Could not click project selector") }
+        NSApp.postEvent(up, atStart: true); NSApp.sendEvent(down)
+        if let release = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { NSApp.sendEvent(release) }
+        for _ in 0..<40 {
+            if let popup = NSApp.windows.first(where: { candidate in
+                candidate !== window && candidate.isVisible && candidate.contentView.map { content in
+                    descendants(content).contains { ($0 as? NSTextField)?.accessibilityIdentifier() == "project-selector-search" }
+                } == true
+            }) {
+                try await Task.sleep(for: .milliseconds(300))
+                guard popup.isVisible, popup.isKeyWindow, popup.firstResponder is NSTextView else { throw CodeError(message: "Project selector lost focus while opening") }
+                return popup
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        throw CodeError(message: "Project selector popup did not appear (app active: \(NSApp.isActive), workspace key: \(window.isKeyWindow))")
+    }
+    func closeProjectSelector(_ popup: NSWindow) async throws {
+        guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: popup.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { throw CodeError(message: "Could not close project selector") }
+        popup.sendEvent(escape)
+        try await Task.sleep(for: .milliseconds(150))
+        guard !popup.isVisible else { throw CodeError(message: "Project selector did not close on Escape") }
+    }
+    func captureSelector(_ selector: NSWindow, directory: String, name: String) async throws {
+        guard selector.isVisible, selector.isKeyWindow else { throw CodeError(message: "Project selector lost focus before \(name)") }
+        try await capture(selector, path: directory + "/\(name).png")
+    }
+
     func verifyModelPointer(_ directory: String) async throws {
         guard let screen = NSScreen.screens.first else { throw CodeError(message: "Model pointer check requires a screen") }
         let originalPointer = NSEvent.mouseLocation
