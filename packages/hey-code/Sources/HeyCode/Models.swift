@@ -9,7 +9,6 @@ import Observation
     public var loading = false
     var revision = 0
     var request = 0
-    var query: String?
     var cursor: ThreadSummary?
     lazy var more = MoreNode(self)
     public init(_ project: Project) { self.project = project }
@@ -27,24 +26,47 @@ import Observation
     public var selectedThreadID: String? { didSet { if oldValue != selectedThreadID { navigationContext += 1 } } }
     public private(set) var selectedProject: Project?
     public var error: String?
-    public var search = "" { didSet { if oldValue != search { navigationContext += 1 } } }
+    public var search = "" {
+        didSet {
+            guard oldValue != search else { return }
+            navigationContext += 1; searchGeneration += 1; searching = false; searchError = nil
+            if search.isEmpty {
+                searchResults = []; hasMoreSearchResults = false; searchCursor = nil; loadedSearchQuery = nil
+                searchResultsRevision += 1
+            }
+        }
+    }
+    private(set) var searchResults: [SearchThread] = []
+    private(set) var searchResultsRevision = 0
+    private(set) var hasMoreSearchResults = false
+    private(set) var searching = false
+    private(set) var searchError: String?
+    var searchResultsCurrent: Bool { !search.isEmpty && loadedSearchQuery == search && loadedSearchProjectID == selectedProject?.id }
     public var hasMoreProjects = false
     public var isLoading = false
     public private(set) var creatingThread = false
-    private var loadedQuery: String?
     private var projectCursor: Project?
+    private var loadedSearchQuery: String?
+    private var loadedSearchProjectID: String?
+    private var searchCursor: SearchThread?
+    @ObservationIgnored private var searchGeneration = 0
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var navigationContext = 0
     public init(store: HistoryStore) { self.store = store }
     public func refresh(project: Project? = nil, append: Bool = false) async {
         guard !append || !isLoading else { return }
         let changedScope = project?.id != selectedProject?.id
-        generation += 1; let current = generation, query = search
-        let appending = append && project == nil && loadedQuery == query && !changedScope
+        generation += 1; let current = generation
+        let appending = append && project == nil && !changedScope
         selectedProject = project
+        if !appending {
+            searchGeneration += 1; searching = false; loadedSearchQuery = nil; searchError = nil
+        }
         if changedScope {
             navigationContext += 1
-            groups = []; loadedQuery = nil; hasMoreProjects = false; revision += 1
+            groups = []; hasMoreProjects = false; projectCursor = nil; revision += 1
+            searchResults = []; hasMoreSearchResults = false; searchCursor = nil
+            searchResultsRevision += 1
         }
         isLoading = true
         defer { if current == generation { isLoading = false } }
@@ -53,12 +75,12 @@ import Observation
             if let project {
                 struct Lookup: Decodable { let project: Project? }
                 let lookup: Lookup = try await store.call(["op": "project", "id": project.id])
-                guard current == generation, query == search, !Task.isCancelled else { return }
+                guard current == generation, !Task.isCancelled else { return }
                 let refreshed = lookup.project ?? project
                 selectedProject = refreshed
                 next = [ProjectGroup(refreshed)]; more = false; cursor = nil
             } else {
-                var request: [String: Any] = ["op": "projects", "limit": 80, "threadQuery": query]
+                var request: [String: Any] = ["op": "projects", "limit": 80]
                 if appending, let last = projectCursor { request["afterTitle"] = last.title; request["afterId"] = last.id }
                 let page: Page<Project> = try await store.call(request)
                 next = page.items.map(ProjectGroup.init); more = page.hasMore
@@ -68,14 +90,14 @@ import Observation
             // Additional project pages stay lazy until the user expands them.
             if !appending {
                 for group in next.prefix(6) {
-                    guard current == generation, query == search, !Task.isCancelled else { return }
-                    let page: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": group.project.id, "query": query, "limit": 80])
+                    guard current == generation, !Task.isCancelled else { return }
+                    let page: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": group.project.id, "limit": 80])
                     group.threads = page.items.map(ThreadNode.init)
                     group.cursor = page.items.last
-                    group.loaded = true; group.hasMore = page.hasMore; group.query = query
+                    group.loaded = true; group.hasMore = page.hasMore
                 }
             }
-            guard current == generation, query == search, !Task.isCancelled else { return }
+            guard current == generation, !Task.isCancelled else { return }
             if appending {
                 let existing = Dictionary(uniqueKeysWithValues: groups.map { ($0.project.id, $0) })
                 var additions: [ProjectGroup] = []
@@ -87,22 +109,21 @@ import Observation
                 groups += additions
             } else { groups = next }
             projectCursor = cursor
-            loadedQuery = query
             hasMoreProjects = more; revision += 1; error = nil
         } catch { if current == generation { self.error = error.localizedDescription } }
+        if !appending, current == generation, !Task.isCancelled { await searchThreads() }
     }
     public func load(_ group: ProjectGroup, append: Bool = false) async {
-        let query = search
-        guard !group.loading || group.query != query else { return }
-        let appending = append && group.query == query
+        guard !group.loading else { return }
+        let appending = append && group.loaded
         group.request += 1; let current = group.request
-        group.query = query; group.loading = true
+        group.loading = true
         defer { if group.request == current { group.loading = false } }
         do {
-            var request: [String: Any] = ["op": "threads", "projectId": group.project.id, "query": query, "limit": 80]
+            var request: [String: Any] = ["op": "threads", "projectId": group.project.id, "limit": 80]
             if appending, let last = group.cursor { request["afterTime"] = last.updatedAt ?? 0; request["afterId"] = last.id }
             let page: Page<ThreadSummary> = try await store.call(request)
-            guard current == group.request, query == search, groups.contains(where: { $0 === group }) else { return }
+            guard current == group.request, !Task.isCancelled, groups.contains(where: { $0 === group }) else { return }
             if appending {
                 let existing = Dictionary(uniqueKeysWithValues: group.threads.enumerated().map { ($0.element.thread.id, $0.offset) })
                 for thread in page.items {
@@ -113,12 +134,37 @@ import Observation
             group.cursor = page.items.last ?? (appending ? group.cursor : nil)
             group.loaded = true; group.hasMore = page.hasMore; group.revision += 1; revision += 1
         } catch {
-            if current == group.request, query == search, groups.contains(where: { $0 === group }) { self.error = error.localizedDescription }
+            if current == group.request, groups.contains(where: { $0 === group }) { self.error = error.localizedDescription }
         }
     }
-    public func searchThreads() async {
-        guard loadedQuery != search || (error != nil && !isLoading) else { return }
-        await refresh(project: selectedProject)
+    public func searchThreads(append: Bool = false) async {
+        guard !search.isEmpty, !searching else { return }
+        if append { guard searchResultsCurrent, hasMoreSearchResults else { return } }
+        else if searchResultsCurrent && searchError == nil { return }
+        searchGeneration += 1; let current = searchGeneration, query = search, projectID = selectedProject?.id
+        searching = true
+        defer { if current == searchGeneration { searching = false } }
+        do {
+            var request: [String: Any] = ["op": "searchThreads", "query": query, "limit": 80]
+            if let projectID { request["projectId"] = projectID }
+            if append, let cursor = searchCursor { request["afterTime"] = cursor.updatedAt; request["afterId"] = cursor.id }
+            let page: Page<SearchThread> = try await store.call(request)
+            guard current == searchGeneration, query == search, projectID == selectedProject?.id, !Task.isCancelled else { return }
+            if append {
+                let existing = Dictionary(uniqueKeysWithValues: searchResults.enumerated().map { ($0.element.id, $0.offset) })
+                var merged = searchResults
+                for thread in page.items {
+                    if let index = existing[thread.id] { merged[index] = thread }
+                    else { merged.append(thread) }
+                }
+                searchResults = merged
+            } else { searchResults = page.items }
+            searchCursor = page.items.last ?? (append ? searchCursor : nil)
+            hasMoreSearchResults = page.hasMore; loadedSearchQuery = query; loadedSearchProjectID = projectID; searchError = nil
+            searchResultsRevision += 1
+        } catch {
+            if current == searchGeneration, query == search, projectID == selectedProject?.id { searchError = error.localizedDescription }
+        }
     }
     public func createThread(using create: ((String) async throws -> String)?) async -> String? {
         guard !creatingThread else { return nil }

@@ -6,6 +6,10 @@ public struct ProjectSidebar: View {
     let open: (String) -> Void
     let activate: (String) -> Void
     let newChat: () -> Void
+    @State private var searchSelection: String?
+    @State private var searchScrollRequest = 0
+    @State private var searchHovered = false
+    @FocusState private var searchFocused: Bool
     @State private var choosing = false
     @State private var searching = false
     @State private var searchAction: (() -> Void)?
@@ -19,47 +23,94 @@ public struct ProjectSidebar: View {
                 Spacer()
             }.padding(.leading, 84).padding(.trailing, 18).frame(height: 52)
             HStack(spacing: 4) {
-                Button { searching = true } label: {
-                    HStack(spacing: 8) {
-                        Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16)
-                        Text("Search"); Spacer(minLength: 0)
-                        Text("⌘K").font(.system(size: 11)).foregroundStyle(.tertiary)
-                    }.font(.system(size: 14, weight: .medium)).padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
-                }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Search commands, projects, and threads").help("Search commands, projects, and threads (⌘K)").keyboardShortcut("k", modifiers: .command)
-                Button { choosing = true } label: {
-                    Group {
-                        if let project = navigation.selectedProject { ProjectIcon(project: project).frame(width: 16, height: 16) }
-                        else { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16) }
-                    }.frame(width: 28, height: 28).contentShape(Rectangle())
-                }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Projects").help(navigation.selectedProject?.title ?? "All projects")
-                    .accessibilityIdentifier("project-selector-trigger").popover(isPresented: $choosing, arrowEdge: .bottom) {
-                        ProjectSelector(store: navigation.store, selected: navigation.selectedProject?.id) { project in
-                            choosing = false; Task { await navigation.refresh(project: project) }
+                HStack(spacing: 8) {
+                    Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary)
+                    TextField("Search", text: $navigation.search).textFieldStyle(.plain)
+                        .font(.system(size: 14, weight: .medium)).focused($searchFocused)
+                        .accessibilityLabel("Search threads").accessibilityIdentifier("sidebar-search")
+                        .onSubmit(activateSearchSelection)
+                        .onKeyPress(.downArrow) { moveSearchSelection(1); return .handled }
+                        .onKeyPress(.upArrow) { moveSearchSelection(-1); return .handled }
+                        .onKeyPress(.escape) {
+                            guard !navigation.search.isEmpty else { return .ignored }
+                            navigation.search = ""; return .handled
                         }
+                    if !navigation.search.isEmpty {
+                        Button { navigation.search = ""; searchFocused = true } label: {
+                            Image(systemName: "xmark").resizable().frame(width: 12, height: 12)
+                        }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Clear thread search")
                     }
-                Button(action: newChat) { Image(nsImage: CodeIcon.newThread).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
-                    .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("New thread").help("New thread (⌘N)")
-                    .keyboardShortcut("n", modifiers: .command)
-                    .disabled(navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProject == nil && navigation.selectedThreadID == nil))
+                }.padding(.horizontal, 8).frame(height: 32)
+                    .background(Color.primary.opacity(searchFocused ? 0.045 : searchHovered ? 0.025 : 0), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(searchFocused ? Color.accentColor.opacity(0.5) : .clear, lineWidth: 1))
+                    .onHover { searchHovered = $0 }
+                HStack(spacing: 0) {
+                    Button { choosing = true } label: {
+                        Group {
+                            if let project = navigation.selectedProject { ProjectIcon(project: project).frame(width: 16, height: 16) }
+                            else { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16) }
+                        }.frame(width: 28, height: 28).contentShape(Rectangle())
+                    }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Projects").help(navigation.selectedProject?.title ?? "All projects")
+                        .accessibilityIdentifier("project-selector-trigger").popover(isPresented: $choosing, arrowEdge: .bottom) {
+                            ProjectSelector(store: navigation.store, selected: navigation.selectedProject?.id) { project in
+                                choosing = false; Task { await navigation.refresh(project: project) }
+                            }
+                        }
+                    Button(action: newChat) { Image(nsImage: CodeIcon.newThread).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("New thread").help("New thread (⌘N)")
+                        .keyboardShortcut("n", modifiers: .command)
+                        .disabled(navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProject == nil && navigation.selectedThreadID == nil))
+                }
             }.padding(.horizontal, 8).padding(.bottom, 8)
             if let project = navigation.selectedProject {
                 HStack { Text(project.title).lineLimit(1); Spacer(); Button("All projects") { Task { await navigation.refresh() } }.buttonStyle(.plain) }
                     .font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.bottom, 8)
             }
-            SidebarOutline(model: navigation, open: open, activate: activate).padding(.horizontal, 7)
-            if let error = navigation.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
-            if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8).disabled(navigation.isLoading) }
+            ZStack {
+                VStack(spacing: 0) {
+                    SidebarOutline(model: navigation, open: open, activate: activate).padding(.horizontal, 7)
+                    if let error = navigation.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
+                    if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8).disabled(navigation.isLoading) }
+                }.opacity(navigation.search.isEmpty ? 1 : 0).allowsHitTesting(navigation.search.isEmpty).accessibilityHidden(!navigation.search.isEmpty)
+                if !navigation.search.isEmpty {
+                    VStack(spacing: 0) {
+                        SidebarSearchResults(model: navigation, activate: activate, selection: $searchSelection, scrollRequest: searchScrollRequest)
+                            .overlay(alignment: .top) {
+                                if navigation.searchResults.isEmpty {
+                                    Text(navigation.searchResultsCurrent ? "No matching threads" : "Searching…")
+                                        .font(.system(size: 13)).foregroundStyle(.secondary).padding(.top, 18)
+                                }
+                            }
+                        if let error = navigation.searchError { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
+                    }.padding(.horizontal, 7)
+                }
+            }
         }.frame(minWidth: 230, idealWidth: 264, maxWidth: 330).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.sidebar))
+            .background(SidebarShortcuts { searching = true })
             .sheet(isPresented: $searching, onDismiss: {
                 let action = searchAction; searchAction = nil; action?()
             }) {
                 CommandPalette(store: navigation.store, open: { id in searchAction = { activate(id) } }, chooseProject: { project in Task { await navigation.refresh(project: project) } }, newThread: { searchAction = newChat })
             }
             .task(id: navigation.search) {
-                try? await Task.sleep(for: .milliseconds(160)); guard !Task.isCancelled else { return }; await navigation.searchThreads()
+                if !navigation.search.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }; guard !Task.isCancelled else { return }; await navigation.searchThreads()
             }
     }
+    private func moveSearchSelection(_ direction: Int) {
+        guard navigation.searchResultsCurrent else { return }
+        let choices = navigation.searchResults.map(\.id) + (navigation.hasMoreSearchResults ? [SidebarSearchResults.moreID] : [])
+        guard !choices.isEmpty else { return }
+        let index = searchSelection.flatMap { choices.firstIndex(of: $0) } ?? (direction > 0 ? -1 : choices.count)
+        searchSelection = choices[min(max(0, index + direction), choices.count - 1)]
+        searchScrollRequest += 1
+    }
+    private func activateSearchSelection() {
+        guard navigation.searchResultsCurrent else { return }
+        if searchSelection == SidebarSearchResults.moreID { Task { await navigation.searchThreads(append: true) } }
+        else if let id = searchSelection, navigation.searchResults.contains(where: { $0.id == id }) { activate(id) }
+    }
+
 }
 
 public struct ProjectSelector: View {
@@ -249,7 +300,7 @@ private struct SidebarOutline: NSViewRepresentable {
         c.applying = true; defer { c.applying = false }
         if c.revision != model.revision {
             var offset = scroll.contentView.bounds.origin
-            let sameContext = c.projectID == model.selectedProject?.id && c.search == model.search
+            let sameContext = c.projectID == model.selectedProject?.id
             let visible = outline.rows(in: scroll.contentView.bounds)
             let row = visible.location != NSNotFound && visible.length > 0 ? visible.location : -1
             let anchor = sameContext && offset.y > 0 && row >= 0 ? outline.item(atRow: row) : nil
@@ -280,9 +331,11 @@ private struct SidebarOutline: NSViewRepresentable {
             scroll.contentView.scroll(to: offset); scroll.reflectScrolledClipView(scroll.contentView)
             c.groups = model.groups
             c.groupRevisions = Dictionary(uniqueKeysWithValues: model.groups.map { ($0.project.id, $0.revision) })
-            c.projectID = model.selectedProject?.id; c.search = model.search
+            c.projectID = model.selectedProject?.id
             c.revision = model.revision
         }
+        guard c.selectedID != model.selectedThreadID || c.selectionRevision != model.revision else { return }
+        c.selectedID = model.selectedThreadID; c.selectionRevision = model.revision
         var selectedRow = -1
         if let id = model.selectedThreadID {
             for group in model.groups {
@@ -329,7 +382,8 @@ private struct SidebarOutline: NSViewRepresentable {
         var revision = -1, applying = false
         var groups: [ProjectGroup] = []
         var groupRevisions: [String: Int] = [:]
-        var projectID: String?, search = ""
+        var selectedID: String?, selectionRevision = -1
+        var projectID: String?
         var collapsed = Set<String>()
         init(_ owner: SidebarOutline) { self.owner = owner }
         func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
@@ -391,7 +445,7 @@ private struct SidebarOutline: NSViewRepresentable {
     }
 }
 
-private final class SidebarRow: NSTableRowView {
+final class SidebarRow: NSTableRowView {
     private var hovered = false
     override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
     override func updateTrackingAreas() {
@@ -445,5 +499,21 @@ private final class SidebarCell: NSTableCellView {
         let trailing = min(bounds.maxX, visibleRect.maxX)
         label.frame = NSRect(x: textX, y: (bounds.height - 20) / 2, width: max(0, trailing - textX - 22), height: 20)
         dot.frame = NSRect(x: trailing - 14, y: 14, width: 5, height: 5)
+    }
+}
+
+private struct SidebarShortcuts: NSViewRepresentable {
+    let open: () -> Void
+    func makeNSView(context: Context) -> KeyView { KeyView() }
+    func updateNSView(_ view: KeyView, context: Context) { view.open = open }
+    final class KeyView: NSView {
+        var open: (() -> Void)?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+                  event.charactersIgnoringModifiers?.lowercased() == "k", let open else { return false }
+            if !event.isARepeat { open() }
+            return true
+        }
     }
 }

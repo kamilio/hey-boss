@@ -18,7 +18,7 @@ final class NativePerformanceTests: XCTestCase {
         let page: Page<Project> = try await store.call(["op": "projects", "query": "0999"])
         let project = try XCTUnwrap(page.items.first)
         let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
-        navigation.search = "Conversation"; await navigation.refresh()
+        await navigation.refresh()
         let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
         window.orderFront(nil); defer { window.close() }
         try await Task.sleep(for: .milliseconds(250))
@@ -58,8 +58,31 @@ final class NativePerformanceTests: XCTestCase {
         #else
         let configuration = "release"
         #endif
-        let metrics: [String: Any] = ["configuration": configuration, "measurement": "Navigation query through native outline layout/display completion, excluding GPU presentation", "samplesPerOperation": 20, "storedProjects": 1000, "storedConversations": 50000, "query": "Conversation", "allProjectsP95Ms": p95(allProjects), "allProjectsModelP95Ms": p95(allModel), "allProjectsLayoutP95Ms": p95(allLayout), "selectedProjectP95Ms": p95(selectedProject), "loadedProjectsInAllView": 80, "loadedConversationsInAllView": 300]
+        let metrics: [String: Any] = ["configuration": configuration, "measurement": "Navigation query through native outline layout/display completion, excluding GPU presentation", "samplesPerOperation": 20, "storedProjects": 1000, "storedConversations": 50000, "allProjectsP95Ms": p95(allProjects), "allProjectsModelP95Ms": p95(allModel), "allProjectsLayoutP95Ms": p95(allLayout), "selectedProjectP95Ms": p95(selectedProject), "loadedProjectsInAllView": 80, "loadedConversationsInAllView": 300]
         print("NATIVE_CATALOG_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: metrics, options: [.sortedKeys]), as: UTF8.self))
+        await navigation.refresh()
+        var searches: [Double] = []
+        for _ in 0..<10 {
+            navigation.search = ""
+            let start = ContinuousClock.now
+            navigation.search = "Conversation"; await navigation.searchThreads()
+            let deadline = Date().addingTimeInterval(5)
+            var painted: NSTableView?
+            while Date() < deadline {
+                window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                if let table = descendants(try XCTUnwrap(window.contentView)).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "sidebar-search-results" }), table.numberOfRows == 81 {
+                    painted = table; break
+                }
+                try await Task.sleep(for: .milliseconds(1))
+            }
+            let table = try XCTUnwrap(painted)
+            searches.append(milliseconds(start.duration(to: .now)))
+            XCTAssertEqual(navigation.searchResults.count, 80)
+            XCTAssertEqual(navigation.groups.count, 80)
+            XCTAssertLessThan(descendants(table).filter { $0 is NSTableRowView }.count, 40)
+        }
+        print("NATIVE_SEARCH_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: ["samples": 10, "storedConversations": 50000, "loadedResults": 80, "searchP95Ms": p95(searches), "measurement": "Full-text query through native search layout/display completion, excluding GPU presentation"], options: [.sortedKeys]), as: UTF8.self))
+
     }
     @MainActor func testNativeSidebarAfterExtendedBrowsing() async throws {
         _ = NSApplication.shared

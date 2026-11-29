@@ -593,6 +593,94 @@ final class NativeViewTests: XCTestCase {
         await conversation.open("t")
         XCTAssertEqual(conversation.draft, "Keep my unfinished reply")
     }
+    @MainActor func testSidebarFullTextSearchKeyboardAndClearPreserveDraft() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [
+            ["id": "root", "projectId": "p", "title": "Original", "provider": "codex", "updatedAt": 1],
+            ["id": "child", "projectId": "p", "title": "Worker", "provider": "claude", "parentId": "root", "updatedAt": 2],
+            ["id": "child2", "projectId": "p", "title": "Other worker", "provider": "claude", "parentId": "root", "updatedAt": 0],
+        ], "messages": [["threadId": "child", "id": "m", "kind": "assistant", "text": "archivedneedle focusword"], ["threadId": "child2", "id": "m", "kind": "assistant", "text": "archivedneedle"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await conversation.open("root"); navigation.selectedThreadID = "root"
+        conversation.actions.send = { _, _, _ in }; conversation.draft = "Unfinished reply"
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(220)); window.contentView?.layoutSubtreeIfNeeded() }
+        func key(_ characters: String, code: UInt16) throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+        }
+        try await settle()
+        let content = try XCTUnwrap(window.contentView)
+        let field = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.placeholderString == "Search" })
+        XCTAssertEqual(field.font?.pointSize, 14)
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        editor.insertText("archivedneedle", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try key("\r", code: 36)
+        XCTAssertEqual(conversation.thread?.id, "root", "Pending queries cannot open old results")
+        try await settle()
+        XCTAssertEqual(navigation.searchResults.map(\.id), ["child", "child2"])
+        let table = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "sidebar-search-results" })
+        XCTAssertEqual(table.numberOfRows, 2)
+        XCTAssertTrue(window.firstResponder === editor)
+        try key("\u{f701}", code: 125)
+        XCTAssertEqual(conversation.thread?.id, "root", "Arrow navigation must not open a conversation")
+        try await settle()
+        XCTAssertEqual(table.selectedRow, 1)
+        editor.selectAll(nil); editor.insertText("archivedneedle focusword", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await settle()
+        XCTAssertEqual(table.numberOfRows, 1)
+        XCTAssertEqual(table.selectedRow, 0, "Narrowing results must repair selection even when the first ID is unchanged")
+        try key("\r", code: 36); try await settle()
+        XCTAssertEqual(conversation.thread?.id, "child")
+        let composer = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.firstResponder === composer)
+        await conversation.open("root"); XCTAssertEqual(conversation.draft, "Unfinished reply")
+        XCTAssertTrue(window.makeFirstResponder(field))
+        try key("\u{1b}", code: 53); try await settle()
+        XCTAssertEqual(navigation.search, "")
+        XCTAssertEqual(navigation.groups.first?.threads.map(\.thread.id), ["root"])
+        XCTAssertEqual(conversation.draft, "Unfinished reply")
+        XCTAssertTrue(window.firstResponder is NSTextView)
+    }
+    @MainActor func testSidebarSearchPagesWithoutOpeningAThreadOrLosingTypingFocus() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": (0..<180).map { ["id": "t\($0)", "projectId": "p", "title": "Match \($0)", "provider": "codex", "updatedAt": 180 - $0] as [String: Any] }])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await conversation.open("t0"); navigation.selectedThreadID = "t0"
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(220)); window.contentView?.layoutSubtreeIfNeeded() }
+        func enter() throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)))
+        }
+        try await settle()
+        let content = try XCTUnwrap(window.contentView)
+        let field = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.placeholderString == "Search" })
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        editor.insertText("Match", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        let table = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "sidebar-search-results" })
+        XCTAssertEqual(table.numberOfRows, 81)
+        table.selectRowIndexes(IndexSet(integer: 80), byExtendingSelection: false)
+        try enter(); try await settle()
+        XCTAssertEqual(table.numberOfRows, 161)
+        XCTAssertEqual(table.selectedRow, 80, "Paging highlights the first new result without opening it")
+        XCTAssertEqual(conversation.thread?.id, "t0")
+        XCTAssertTrue(window.firstResponder === editor)
+        table.scrollRowToVisible(160); try await settle()
+        let button = try XCTUnwrap(table.view(atColumn: 0, row: 160, makeIfNecessary: false) as? NSButton)
+        button.performClick(nil); try await settle()
+        XCTAssertEqual(table.numberOfRows, 180)
+        XCTAssertEqual(table.selectedRow, 160)
+        XCTAssertFalse(navigation.hasMoreSearchResults)
+        XCTAssertEqual(conversation.thread?.id, "t0")
+        XCTAssertTrue(window.firstResponder === editor)
+    }
     @MainActor func testSidebarBrowsingRetainsFocusUntilThreadActivation() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
@@ -720,10 +808,14 @@ final class NativeViewTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(60))
         window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
         XCTAssertEqual(outline.rect(ofRow: outline.row(forItem: project)).minY - scroll.contentView.bounds.minY, -7, accuracy: 1, "A visible project header must also keep its position")
+        let catalogOffset = scroll.contentView.bounds.minY
         navigation.search = "Conversation"; await navigation.searchThreads()
         try await Task.sleep(for: .milliseconds(60))
         window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
-        XCTAssertEqual(scroll.contentView.bounds.minY, 0, accuracy: 1, "A new search starts at its first result")
+        XCTAssertEqual(scroll.contentView.bounds.minY, catalogOffset, accuracy: 1, "Search must preserve the underlying catalog scroll")
+        navigation.search = ""; await navigation.searchThreads()
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(scroll.contentView.bounds.minY, catalogOffset, accuracy: 1, "Clearing search restores the browsed catalog position")
         scroll.contentView.scroll(to: NSPoint(x: 0, y: outline.rect(ofRow: try anchorRow()).minY + 7))
         scroll.reflectScrolledClipView(scroll.contentView)
         await navigation.refresh(project: project.project)

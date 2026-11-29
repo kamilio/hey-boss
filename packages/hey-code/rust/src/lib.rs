@@ -244,8 +244,15 @@ impl Store {
     fn search_threads(&self, v: &Value) -> Result<Value> {
         let query = search(&v["query"]);
         let max = limit(v);
-        let sql = if query.is_empty() {
-            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment FROM threads t JOIN projects p ON p.id=t.project_id WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
+        let project = v
+            .get("projectId")
+            .filter(|id| !id.is_null())
+            .map(|_| string(v, "projectId"))
+            .transpose()?;
+        let sql = if query.is_empty() && project.is_some() {
+            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path FROM threads t JOIN projects p ON p.id=t.project_id WHERE t.project_id=?5 AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
+        } else if query.is_empty() {
+            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path FROM threads t JOIN projects p ON p.id=t.project_id WHERE (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
         } else {
             "WITH matched(rowid) AS (
                 SELECT rowid FROM thread_search WHERE thread_search MATCH ('title: ('||?1||')')
@@ -255,11 +262,11 @@ impl Store {
                 )
             ), page AS MATERIALIZED (
                 SELECT t.rowid FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
-                WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4
-            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id"
+                WHERE (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4
+            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id"
         };
         let mut stmt = self.db.prepare_cached(sql)?;
-        let items = stmt.query_map(params![query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"projectTitle":r.get::<_,String>(6)?,"path":r.get::<_,String>(7)?,"environment":r.get::<_,String>(8)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let items = stmt.query_map(params![query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,project], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"projectTitle":r.get::<_,String>(6)?,"path":r.get::<_,String>(7)?,"environment":r.get::<_,String>(8)?,"iconPath":r.get::<_,Option<String>>(9)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let more = items.len() > max;
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
     }
@@ -533,6 +540,64 @@ mod tests {
             s.call(&json!({"op":"searchThreads","query":"farendtoken secondtoken"}))
                 .unwrap()["items"],
             json!([])
+        );
+    }
+    #[test]
+    fn command_search_scopes_before_paging_titles_and_full_message_matches() {
+        let mut s = store();
+        s.call(&json!({"op":"write","projects":[{"id":"scope/A-b","title":"Target workspace","iconPath":"branding/project.svg"},{"id":"scope/A/b","title":"Other workspace"}],
+            "threads":(0..120).map(|i|json!({"id":format!("outside-{i:03}"),"projectId":"scope/A/b","title":"Needle title","provider":"codex","updatedAt":100+i})).chain((0..5).map(|i|json!({"id":format!("inside-{i:03}"),"projectId":"scope/A-b","title":if i==0 {"Needle title"} else {"Saved chat"},"provider":"claude","updatedAt":7,"parentId":if i==4 {Some("t")} else {None}}))).collect::<Vec<_>>(),
+            "messages":(0..5).flat_map(|i|(0..2).map(move |j|json!({"threadId":format!("inside-{i:03}"),"id":format!("m{j}"),"kind":"assistant","text":format!("{}needle", "padding ".repeat(if i==1 {2048} else {1}))}))).collect::<Vec<_>>()
+        })).unwrap();
+        for query in ["", "needle"] {
+            let unscoped = s
+                .call(&json!({"op":"searchThreads","query":query}))
+                .unwrap();
+            assert_eq!(unscoped["items"].as_array().unwrap().len(), 80);
+            assert!(
+                unscoped["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|t| t["projectId"] == "scope/A/b")
+            );
+            let mut request =
+                json!({"op":"searchThreads","query":query,"projectId":"scope/A-b","limit":2});
+            let mut found = Vec::new();
+            for count in [2, 2, 1] {
+                let page = s.call(&request).unwrap();
+                let items = page["items"].as_array().unwrap();
+                assert_eq!(items.len(), count);
+                assert_eq!(page["hasMore"], count == 2);
+                assert!(items.iter().all(|t| t["projectId"] == "scope/A-b"));
+                assert!(items.iter().all(|t| t["iconPath"] == "branding/project.svg"));
+                found.extend(items.iter().map(|t| t["id"].as_str().unwrap().to_owned()));
+                let last = items.last().unwrap();
+                request["afterTime"] = last["updatedAt"].clone();
+                request["afterId"] = last["id"].clone();
+            }
+            assert_eq!(
+                found,
+                (0..5).map(|i| format!("inside-{i:03}")).collect::<Vec<_>>()
+            );
+            let missing = s
+                .call(&json!({"op":"searchThreads","query":query,"projectId":"unknown"}))
+                .unwrap();
+            assert_eq!(missing["items"], json!([]));
+            assert_eq!(missing["hasMore"], false);
+            assert_eq!(
+                s.call(&json!({"op":"searchThreads","query":query,"projectId":null}))
+                    .unwrap(),
+                unscoped
+            );
+        }
+        assert!(
+            s.call(&json!({"op":"searchThreads","query":"needle","projectId":false}))
+                .is_err()
+        );
+        assert!(
+            s.call(&json!({"op":"searchThreads","query":"needle","projectId":""}))
+                .is_err()
         );
     }
     #[test]

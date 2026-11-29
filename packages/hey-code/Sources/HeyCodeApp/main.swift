@@ -220,10 +220,29 @@ import HeyCode
             toolDisclosure()?.performClick(nil)
         }
         if let navigation {
+            if let content = window.contentView,
+               let field = descendants(content).compactMap({ $0 as? NSTextField }).first(where: { $0.placeholderString == "Search" }) { window.makeFirstResponder(field) }
             navigation.search = "Typography"; await navigation.searchThreads()
-            try await Task.sleep(for: .milliseconds(400))
+            try await Task.sleep(for: .milliseconds(300))
             try await capture(window, path: directory + "/native-conversation-search.png")
-            navigation.search = ""; await navigation.searchThreads()
+            navigation.search = "native"; await navigation.searchThreads()
+            try await Task.sleep(for: .milliseconds(300))
+            try await capture(window, path: directory + "/native-sidebar-body-search.png")
+            window.appearance = NSAppearance(named: .aqua)
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-sidebar-search-light.png")
+            window.appearance = NSAppearance(named: .darkAqua)
+            if let project = navigation.groups.first(where: { $0.project.id == "poe" })?.project {
+                await navigation.refresh(project: project)
+                try await Task.sleep(for: .milliseconds(200))
+                try await capture(window, path: directory + "/native-sidebar-scoped-search.png")
+            }
+            navigation.search = "no-matching-fixture-result"; await navigation.searchThreads()
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-sidebar-search-empty.png")
+            navigation.search = ""; await navigation.refresh()
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-sidebar-search-cleared.png")
         }
         let selector = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 368), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         func captureSelector(_ name: String) async throws {
@@ -277,6 +296,15 @@ import HeyCode
             }
             try await Task.sleep(for: .milliseconds(200))
             try await capture(window, path: directory + "/native-sidebar-paging.png")
+            navigation.search = "Performance"; await navigation.searchThreads()
+            try await Task.sleep(for: .milliseconds(200))
+            if let content = window.contentView,
+               let results = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "sidebar-search-results" }) {
+                results.scrollRowToVisible(results.numberOfRows - 1)
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-sidebar-search-paging.png")
+            navigation.search = ""
             try await store.write(["projects": (0..<200).map { ["id": "catalog-\($0)", "title": String(format: "Workspace %03d", $0), "path": "~/Workspace/catalog-\($0)", "environment": "Local"] }])
             selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "catalog-199") { _ in })
             selector.makeKeyAndOrderFront(nil)
