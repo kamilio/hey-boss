@@ -193,6 +193,10 @@ import HeyCode
             composerPicker.sendEvent(high)
             try await Task.sleep(for: .milliseconds(100))
             try await capture(composerPicker, path: directory + "/native-composer-effort-typeahead.png")
+            window.appearance = NSAppearance(named: .aqua)
+            try await Task.sleep(for: .milliseconds(100))
+            try await capture(composerPicker, path: directory + "/native-composer-effort-typeahead-light.png")
+            window.appearance = NSAppearance(named: .darkAqua)
             guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: composerPicker.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { throw CodeError(message: "Could not close model picker") }
             composerPicker.sendEvent(escape)
             try await Task.sleep(for: .milliseconds(150))

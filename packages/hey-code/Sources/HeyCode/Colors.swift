@@ -10,6 +10,21 @@ enum CodeColor {
         let value: CGFloat = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 17/255 : 1
         return NSColor(srgbRed: value, green: value, blue: value, alpha: 1)
     }
+    // T3's muted/40 pane composited over the popup, without a live blur layer.
+    static let modelPicker = NSColor(name: nil) { appearance in
+        let value: CGFloat = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 20/255 : 253/255
+        return NSColor(srgbRed: value, green: value, blue: value, alpha: 1)
+    }
+    static let pickerBorder = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(white: 1, alpha: 0.056)
+            : NSColor(srgbRed: 228/255, green: 228/255, blue: 231/255, alpha: 0.7)
+    }
+    static let pickerFocusRing = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 52/255, green: 107/255, blue: 241/255, alpha: 1)
+            : NSColor(srgbRed: 27/255, green: 78/255, blue: 216/255, alpha: 1)
+    }
     static let sidebar = NSColor(name: nil) { appearance in
         let value: CGFloat = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 0 : 250/255
         return NSColor(srgbRed: value, green: value, blue: value, alpha: 1)

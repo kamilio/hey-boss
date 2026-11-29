@@ -110,7 +110,7 @@ struct ModelOptionsPicker: View {
                 let effort = model.thread?.effort.flatMap { choice.efforts.contains($0) ? $0 : nil }
                 apply(choice.id, effort: effort, moveToEffort: true)
             }.frame(width: 360)
-            Divider()
+            Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(width: 1).background(Color(nsColor: CodeColor.modelPicker))
             EffortPicker(modelTitle: current?.title ?? model.thread?.model ?? "", efforts: current?.efforts ?? [], selected: model.thread?.effort, enabled: !disabled, focused: $effortFocused, focusSearch: { effortFocused = false; searchFocused = true }) { effort in
                 guard let current else { return }
                 effortFocused = true
@@ -119,7 +119,7 @@ struct ModelOptionsPicker: View {
         }
             .frame(height: 346).padding(1)
             .background(Color(nsColor: CodeColor.popover))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.1)))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: CodeColor.text).opacity(0.1)))
             .onAppear { presentation += 1; if effortFocusRequest > 0 { focusEffort() } else { searchFocused = true } }
             .onDisappear { presentation += 1 }
             .onChange(of: searchFocused) { _, isFocused in if isFocused { searchInteraction += 1 } }
@@ -159,12 +159,12 @@ private struct EffortPicker: View {
                 Text("Effort").font(.system(size: 14))
                 Spacer(minLength: 0)
                 Text(modelTitle).font(.system(size: 12)).lineLimit(1)
-            }.foregroundStyle(.secondary).frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6)
-            Divider().padding(.horizontal, 12)
+            }.foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6).offset(y: -1)
+            Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(height: 1).padding(.horizontal, 12).offset(y: -1)
             ScrollViewReader { scroll in
                 ScrollView {
                     VStack(spacing: 2) {
-                        if options.isEmpty { Text("No effort levels").font(.system(size: 14)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).padding(.horizontal, 8) }
+                        if options.isEmpty { Text("No effort levels").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).padding(.horizontal, 8) }
                         ForEach(options.indices, id: \.self) { index in
                             Button { highlighted = index; choose(options[index]) } label: {
                                 HStack(spacing: 8) {
@@ -174,13 +174,14 @@ private struct EffortPicker: View {
                                 }.font(.system(size: 14)).padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
                             }.buttonStyle(.plain).id(index).disabled(!enabled)
                                 .accessibilityAddTraits(options[index] == selected ? .isSelected : [])
-                                .background((hovered == index || focused && highlighted == index) ? Color.primary.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 4))
+                                .background((hovered == index || focused && highlighted == index) ? Color(nsColor: CodeColor.text).opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 4))
                                 .onHover { inside in hovered = inside ? index : nil }
                         }
                     }.padding(.horizontal, 8).padding(.top, 10).padding(.bottom, 6)
                 }.onChange(of: highlighted) { _, _ in if focused { scroll.scrollTo(highlighted) } }
             }
-        }.focusable(!options.isEmpty).focusEffectDisabled().focused($focused)
+        }.foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.modelPicker))
+            .focusable(!options.isEmpty).focusEffectDisabled().focused($focused)
             .accessibilityElement(children: .contain).accessibilityIdentifier("effort-picker")
             .onAppear { highlighted = options.firstIndex(of: selected) ?? 0 }
             .onChange(of: focused) { _, isFocused in if isFocused { highlighted = options.firstIndex(of: selected) ?? 0 } }
@@ -230,33 +231,34 @@ public struct ModelPicker: View {
         let matches = self.matches
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary)
+                Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText).opacity(0.55)).offset(y: 1)
                 PickerSearchField(text: $query, label: "Search models", identifier: "model-picker-search", focused: searchFocus ?? $focused, command: searchCommand)
-            }.font(.system(size: 14)).frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6)
-            Divider().padding(.horizontal, 12)
+            }.font(.system(size: 14)).frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6).offset(y: -1)
+            Rectangle().fill(Color(nsColor: (searchFocus?.wrappedValue ?? focused) ? CodeColor.pickerFocusRing : CodeColor.pickerBorder))
+                .frame(height: 1).padding(.horizontal, 12).offset(y: -1)
             ScrollViewReader { scroll in
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         ForEach(matches) { model in
                             Button { choose(model) } label: {
                                 HStack(spacing: 8) {
-                                    Image(nsImage: model.provider == "claude" ? CodeIcon.claude : CodeIcon.openAI).resizable().frame(width: 16, height: 16).foregroundStyle(model.provider == "claude" ? Color(red: 215/255, green: 119/255, blue: 87/255) : .secondary)
+                                    Image(nsImage: model.provider == "claude" ? CodeIcon.claude : CodeIcon.openAI).resizable().frame(width: 16, height: 16).foregroundStyle(model.provider == "claude" ? Color(red: 215/255, green: 119/255, blue: 87/255) : Color(nsColor: CodeColor.mutedText))
                                     Text(model.title).lineLimit(1)
-                                    if selected == model.id { Image(nsImage: CodeIcon.check).resizable().frame(width: 14, height: 14).foregroundStyle(.secondary) }
+                                    if selected == model.id { Image(nsImage: CodeIcon.check).resizable().frame(width: 14, height: 14).foregroundStyle(Color(nsColor: CodeColor.mutedText)) }
                                     Spacer(minLength: 8)
                                 }.font(.system(size: 14)).padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
                             }.buttonStyle(.plain).id(model.id).disabled(!enabled)
                                 .accessibilityLabel(model.title)
                                 .accessibilityAddTraits(selected == model.id ? .isSelected : [])
-                                .background(highlighted == model.id ? Color.primary.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 4))
+                                .background(highlighted == model.id ? Color(nsColor: CodeColor.text).opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 4))
                                 .onHover { inside in if inside { highlighted = model.id } }
                         }
-                    }.padding(.horizontal, 4).padding(.vertical, 6)
+                    }.padding(.horizontal, 8).padding(.vertical, 6)
                 }.overlay(alignment: .top) {
-                    if matches.isEmpty { Text("No models found").font(.system(size: 14)).foregroundStyle(.secondary).padding(12) }
+                    if matches.isEmpty { Text("No models found").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(12) }
                 }.onChange(of: scrollRequest) { _, _ in if let highlighted { scroll.scrollTo(highlighted) } }
             }
-        }.background(Color(nsColor: CodeColor.popover))
+        }.foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.modelPicker))
             .onAppear { if searchFocus == nil { focused = true }; highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id; scrollRequest += 1 }
             .onChange(of: query) { _, _ in
                 onSearchInteraction?()
