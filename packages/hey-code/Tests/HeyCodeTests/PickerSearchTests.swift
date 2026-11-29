@@ -4,6 +4,33 @@ import XCTest
 @testable import HeyCode
 
 final class PickerSearchTests: XCTestCase {
+    @MainActor func testModelSearchCompositionKeepsArrowsAndReturnInTheEditor() async throws {
+        _ = NSApplication.shared
+        var selected: [String] = []
+        let models = [ChatModel(id: "first", provider: "codex", title: "First model", efforts: []), ChatModel(id: "second", provider: "codex", title: "Second model", efforts: [])]
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 346), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ModelPicker(models: models, selected: "first") { selected.append($0.id) })
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(150))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        func key(_ characters: String, code: UInt16) async throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        editor.setMarkedText("m", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 0))
+        try await key("\u{f701}", code: 125)
+        editor.unmarkText(); try await key("\r", code: 36)
+        XCTAssertEqual(selected, ["first"], "Candidate navigation must not move the highlighted model")
+        selected.removeAll()
+        editor.selectAll(nil); editor.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(30))
+        editor.setMarkedText("m", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 0))
+        try await key("\r", code: 36)
+        XCTAssertTrue(selected.isEmpty, "Confirming composition must not configure a model")
+        editor.unmarkText()
+    }
+
     @MainActor func testViewUpdatesPreserveCompositionAndHonorExplicitResets() async throws {
         _ = NSApplication.shared
         var text = "Pro", focusRequest = 0

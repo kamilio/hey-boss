@@ -98,7 +98,7 @@ private struct ModelPickerShortcuts: NSViewRepresentable {
 struct ModelOptionsPicker: View {
     @Bindable var model: ConversationModel
     let effortFocusRequest: Int
-    @FocusState private var searchFocused: Bool
+    @State private var searchFocused = false
     @FocusState private var effortFocused: Bool
     @State private var presentation = 0
     @State private var searchInteraction = 0
@@ -111,7 +111,7 @@ struct ModelOptionsPicker: View {
                 apply(choice.id, effort: effort, moveToEffort: true)
             }.frame(width: 360)
             Divider()
-            EffortPicker(modelTitle: current?.title ?? model.thread?.model ?? "", efforts: current?.efforts ?? [], selected: model.thread?.effort, enabled: !disabled, focused: $effortFocused, focusSearch: { searchFocused = true }) { effort in
+            EffortPicker(modelTitle: current?.title ?? model.thread?.model ?? "", efforts: current?.efforts ?? [], selected: model.thread?.effort, enabled: !disabled, focused: $effortFocused, focusSearch: { effortFocused = false; searchFocused = true }) { effort in
                 guard let current else { return }
                 effortFocused = true
                 apply(current.id, effort: effort, moveToEffort: false)
@@ -123,10 +123,11 @@ struct ModelOptionsPicker: View {
             .onAppear { presentation += 1; if effortFocusRequest > 0 { focusEffort() } else { searchFocused = true } }
             .onDisappear { presentation += 1 }
             .onChange(of: searchFocused) { _, isFocused in if isFocused { searchInteraction += 1 } }
+            .onChange(of: effortFocused) { _, isFocused in if isFocused { searchFocused = false } }
             .onChange(of: effortFocusRequest) { _, _ in focusEffort() }
     }
     private func focusEffort() {
-        if current?.efforts.isEmpty == false { effortFocused = true }
+        if current?.efforts.isEmpty == false { searchFocused = false; effortFocused = true }
         else { searchFocused = true }
     }
     private func apply(_ id: String, effort: String?, moveToEffort: Bool) {
@@ -197,59 +198,46 @@ public struct ModelPicker: View {
     let selected: String?
     let choose: (ChatModel) -> Void
     private var enabled = true
-    private var searchFocus: FocusState<Bool>.Binding?
+    private var searchFocus: Binding<Bool>?
     private var focusEffort: (() -> Void)?
     private var onSearchInteraction: (() -> Void)?
     @State private var query = ""
     @State private var highlighted: String?
     @State private var scrollRequest = 0
-    @FocusState private var focused: Bool
+    @State private var focused = false
     private var matches: [ChatModel] { models.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.id.localizedStandardContains(query) } }
     public init(models: [ChatModel], selected: String?, choose: @escaping (ChatModel) -> Void) {
         self.models = models; self.selected = selected; self.choose = choose
     }
-    init(models: [ChatModel], selected: String?, enabled: Bool, searchFocus: FocusState<Bool>.Binding, focusEffort: @escaping () -> Void, onSearchInteraction: @escaping () -> Void, choose: @escaping (ChatModel) -> Void) {
+    init(models: [ChatModel], selected: String?, enabled: Bool, searchFocus: Binding<Bool>, focusEffort: @escaping () -> Void, onSearchInteraction: @escaping () -> Void, choose: @escaping (ChatModel) -> Void) {
         self.init(models: models, selected: selected, choose: choose)
         self.enabled = enabled; self.searchFocus = searchFocus; self.focusEffort = focusEffort; self.onSearchInteraction = onSearchInteraction
     }
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary)
-                TextField("Search models…", text: $query).textFieldStyle(.plain).focused(searchFocus ?? $focused).onSubmit(chooseHighlighted)
-                    .accessibilityIdentifier("model-picker-search")
-                    .onKeyPress(.downArrow) { move(1); return .handled }
-                    .onKeyPress(.upArrow) { move(-1); return .handled }
-                    .onKeyPress(keys: [.rightArrow]) { press in
-                        onSearchInteraction?()
-                        guard press.modifiers.intersection([.command, .shift, .option, .control]).isEmpty, let focusEffort else { return .ignored }
-                        guard (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true else { return .ignored }
-                        if !query.isEmpty {
-                            guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.selectedRange() == NSRange(location: (query as NSString).length, length: 0) else { return .ignored }
-                        }
-                        if highlighted == selected { focusEffort() } else { chooseHighlighted() }
-                        return .handled
-                    }
+                PickerSearchField(text: $query, label: "Search models", identifier: "model-picker-search", focused: searchFocus ?? $focused, command: searchCommand)
             }.font(.system(size: 14)).frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6)
             Divider().padding(.horizontal, 12)
             ScrollViewReader { scroll in
                 ScrollView {
-                    LazyVStack(spacing: 0) {
+                    LazyVStack(spacing: 2) {
                         ForEach(matches) { model in
                             Button { choose(model) } label: {
                                 HStack(spacing: 8) {
                                     Image(nsImage: model.provider == "claude" ? CodeIcon.claude : CodeIcon.openAI).resizable().frame(width: 16, height: 16).foregroundStyle(model.provider == "claude" ? Color(red: 215/255, green: 119/255, blue: 87/255) : .secondary)
                                     Text(model.title).lineLimit(1)
-                                    Spacer(minLength: 8)
                                     if selected == model.id { Image(nsImage: CodeIcon.check).resizable().frame(width: 14, height: 14).foregroundStyle(.secondary) }
-                                }.font(.system(size: 14)).padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
+                                    Spacer(minLength: 8)
+                                }.font(.system(size: 14)).padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
                             }.buttonStyle(.plain).id(model.id).disabled(!enabled)
                                 .accessibilityLabel(model.title)
                                 .accessibilityAddTraits(selected == model.id ? .isSelected : [])
-                                .background(Color.primary.opacity(highlighted == model.id ? 0.09 : selected == model.id ? 0.06 : 0), in: RoundedRectangle(cornerRadius: 4))
+                                .background(highlighted == model.id ? Color.primary.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 4))
                                 .onHover { inside in if inside { highlighted = model.id } }
                         }
-                    }.padding(4)
+                    }.padding(.horizontal, 4).padding(.vertical, 6)
                 }.overlay(alignment: .top) {
                     if matches.isEmpty { Text("No models found").font(.system(size: 14)).foregroundStyle(.secondary).padding(12) }
                 }.onChange(of: scrollRequest) { _, _ in if let highlighted { scroll.scrollTo(highlighted) } }
@@ -258,11 +246,27 @@ public struct ModelPicker: View {
             .onAppear { if searchFocus == nil { focused = true }; highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id; scrollRequest += 1 }
             .onChange(of: query) { _, _ in onSearchInteraction?(); highlighted = matches.first?.id; scrollRequest += 1 }
     }
+    private func searchCommand(_ command: Selector) -> Bool {
+        switch command {
+        case #selector(NSResponder.moveDown(_:)): move(1); return true
+        case #selector(NSResponder.moveUp(_:)): move(-1); return true
+        case #selector(NSResponder.insertNewline(_:)): chooseHighlighted(); return true
+        case #selector(NSResponder.moveRight(_:)):
+            onSearchInteraction?()
+            guard NSApp.currentEvent?.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty == true, let focusEffort else { return false }
+            if !query.isEmpty {
+                guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.selectedRange() == NSRange(location: (query as NSString).length, length: 0) else { return false }
+            }
+            if highlighted == selected { focusEffort() } else { chooseHighlighted() }
+            return true
+        default: return false
+        }
+    }
     private func move(_ direction: Int) {
         onSearchInteraction?()
         guard !matches.isEmpty else { return }
         let index = matches.firstIndex { $0.id == highlighted } ?? (direction > 0 ? -1 : matches.count)
-        highlighted = matches[min(max(0, index + direction), matches.count - 1)].id
+        highlighted = matches[(index + direction + matches.count) % matches.count].id
         scrollRequest += 1
     }
     private func chooseHighlighted() { if let choice = matches.first(where: { $0.id == highlighted }) { choose(choice) } }

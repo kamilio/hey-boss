@@ -166,7 +166,7 @@ import HeyCode
             guard let shortcut = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "M", charactersIgnoringModifiers: "m", isARepeat: false, keyCode: 46), window.performKeyEquivalent(with: shortcut) else { throw CodeError(message: "Model picker shortcut is unavailable") }
             try await Task.sleep(for: .milliseconds(250))
             guard let composerPicker = NSApp.windows.first(where: { candidate in
-                candidate !== window && candidate.isVisible && candidate.contentView.map { descendants($0).compactMap { $0 as? NSTextField }.contains { $0.placeholderString == "Search models…" } } == true
+                candidate !== window && candidate.isVisible && candidate.contentView.map { descendants($0).compactMap { $0 as? NSTextField }.contains { $0.accessibilityIdentifier() == "model-picker-search" } } == true
             }) else { throw CodeError(message: "Composer model picker is unavailable") }
             try await capture(composerPicker, path: directory + "/native-composer-model-picker.png")
             try capture([window, composerPicker], path: directory + "/native-composer-model-workspace.png")
@@ -177,6 +177,10 @@ import HeyCode
             window.appearance = NSAppearance(named: .darkAqua)
             try await Task.sleep(for: .milliseconds(200))
             guard let modelSearch = composerPicker.firstResponder as? NSTextView else { throw CodeError(message: "Composer model search did not receive focus") }
+            guard let nextModel = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: composerPicker.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125) else { throw CodeError(message: "Could not highlight the next model") }
+            composerPicker.sendEvent(nextModel)
+            try await Task.sleep(for: .milliseconds(100))
+            try await capture(composerPicker, path: directory + "/native-composer-model-highlight.png")
             modelSearch.insertText("sol", replacementRange: NSRange(location: NSNotFound, length: 0))
             try await Task.sleep(for: .milliseconds(100))
             try await capture(composerPicker, path: directory + "/native-composer-model-search.png")

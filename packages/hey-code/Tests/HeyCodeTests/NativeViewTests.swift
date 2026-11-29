@@ -125,11 +125,14 @@ final class NativeViewTests: XCTestCase {
         func key(_ target: NSWindow, _ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws {
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: target.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters.lowercased(), isARepeat: false, keyCode: code))
             if modifiers.contains(.command) { XCTAssertTrue(target.performKeyEquivalent(with: event), "Shortcut \(characters) should be handled") }
-            else { target.sendEvent(event) }
+            else {
+                NSApp.postEvent(event, atStart: true)
+                NSApp.sendEvent(try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: Date(), inMode: .default, dequeue: true)))
+            }
         }
         func popup() throws -> NSWindow {
             try XCTUnwrap(NSApp.windows.first { candidate in
-                candidate !== window && candidate.isVisible && candidate.contentView.map { descendants($0).compactMap { $0 as? NSTextField }.contains { $0.placeholderString == "Search models…" } } == true
+                candidate !== window && candidate.isVisible && candidate.contentView.map { descendants($0).compactMap { $0 as? NSTextField }.contains { $0.accessibilityIdentifier() == "model-picker-search" } } == true
             })
         }
         try await settle(250)
@@ -140,11 +143,12 @@ final class NativeViewTests: XCTestCase {
         try key(picker, "\u{f701}", code: 125); try await settle(30)
         for modifiers: NSEvent.ModifierFlags in [.shift, .option, .command, .control] {
             let arrow = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: picker.windowNumber, context: nil, characters: "\u{f703}", charactersIgnoringModifiers: "\u{f703}", isARepeat: false, keyCode: 124))
-            picker.sendEvent(arrow); try await settle(30)
+            NSApp.postEvent(arrow, atStart: true)
+            NSApp.sendEvent(try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: Date(), inMode: .default, dequeue: true))); try await settle(30)
             XCTAssertTrue(configured.isEmpty, "Modified Right-arrow must remain text navigation")
             XCTAssertTrue(picker.firstResponder === search)
         }
-        try key(picker, "\r", code: 36); try await settle(25)
+        try key(picker, "\u{f703}", code: 124); try await settle(25)
         XCTAssertTrue(conversation.configuringModel); XCTAssertEqual(conversation.thread?.model, "first")
         try key(picker, "\r", code: 36); try await settle()
         XCTAssertEqual(configured.count, 1, "Pending model changes must not repeat")
@@ -157,7 +161,7 @@ final class NativeViewTests: XCTestCase {
         try key(picker, "\u{f701}", code: 125); try key(picker, "\r", code: 36); try await settle()
         XCTAssertEqual(conversation.thread?.effort, "high")
         XCTAssertTrue(try popup() === picker, "Changing effort must leave the popup open")
-        let searchField = try XCTUnwrap(descendants(try XCTUnwrap(picker.contentView)).compactMap { $0 as? NSTextField }.first { $0.placeholderString == "Search models…" })
+        let searchField = try XCTUnwrap(descendants(try XCTUnwrap(picker.contentView)).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "model-picker-search" })
         let point = searchField.convert(NSPoint(x: searchField.bounds.midX, y: searchField.bounds.midY), to: nil)
         func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
             try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: picker.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
@@ -360,7 +364,7 @@ final class NativeViewTests: XCTestCase {
         XCTAssertTrue(window.performKeyEquivalent(with: shortcut))
         try await Task.sleep(for: .milliseconds(200))
         let picker = try XCTUnwrap(NSApp.windows.first { candidate in
-            candidate !== window && candidate.isVisible && candidate.contentView.map { descendants($0).compactMap { $0 as? NSTextField }.contains { $0.placeholderString == "Search models…" } } == true
+            candidate !== window && candidate.isVisible && candidate.contentView.map { descendants($0).compactMap { $0 as? NSTextField }.contains { $0.accessibilityIdentifier() == "model-picker-search" } } == true
         })
         let search = try XCTUnwrap(picker.firstResponder as? NSTextView)
         search.insertText("second", replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -405,6 +409,10 @@ final class NativeViewTests: XCTestCase {
         XCTAssertEqual(selected, ["second"])
         try key("\u{f700}", code: 126); try key("\r", code: 36); try await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(selected.last, "first")
+        try key("\u{f700}", code: 126); try key("\r", code: 36); try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(selected.last, "second", "Up wraps from the first model to the last")
+        try key("\u{f701}", code: 125); try key("\r", code: 36); try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(selected.last, "first", "Down wraps from the last model to the first")
         field.insertText("second", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(50))
         try key("\r", code: 36); try await Task.sleep(for: .milliseconds(20))
