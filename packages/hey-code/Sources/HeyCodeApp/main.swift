@@ -578,6 +578,13 @@ import HeyCode
             window.makeKeyAndOrderFront(nil)
             try await Task.sleep(for: .milliseconds(300))
             try await capture(window, path: directory + "/native-short-user-message.png")
+            try await store.write(["messages": [["threadId": "core-0", "id": "b", "kind": "assistant", "text": "# A readable workspace\n\nKeep **important details** clear, with comfortable line spacing and `inline code`.\n\n## Pick up where you left off\n\n- Choose a project from the sidebar.\n- Press **⌘K** to find a conversation.\n\n### A small example\n\n```swift\nlet greeting = \"Hello 🦀\"\n\nprint(greeting)\n```\n\n#### Ready for the next step\n\nYour conversation stays available when you return."]]])
+            await conversation.refreshLatest()
+            for (name, appearance) in [("native-transcript-type-dark", NSAppearance.Name.darkAqua), ("native-transcript-type-light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(300))
+                try await capture(window, path: directory + "/\(name).png")
+            }
         }
     }
     func preparePreviewWindow(_ window: NSWindow) {

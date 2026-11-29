@@ -394,8 +394,16 @@ private struct TranscriptTable: NSViewRepresentable {
             guard let scroll else { return }
             let bounds = scroll.contentView.bounds, previous = lastViewport
             lastViewport = bounds
-            guard !applying, previous?.size == bounds.size, previous?.origin != bounds.origin,
-                  revision == owner.model.revision, !owner.model.loading else { return }
+            guard !applying, revision == owner.model.revision, !owner.model.loading else { return }
+            // AppKit can retain offscreen cells across a resize, so view creation alone
+            // does not replace their estimated heights when they enter the viewport.
+            if let table {
+                let visible = table.rows(in: table.visibleRect)
+                if visible.location < items.count {
+                    for row in visible.location..<min(items.count, NSMaxRange(visible)) { measure(items[row], in: table) }
+                }
+            }
+            guard previous?.size == bounds.size, previous?.origin != bounds.origin else { return }
             let position = position()
             owner.model.followsLatest = position.bottom && !owner.model.hasNewer
             if pendingPosition != nil { pendingPosition = position }
@@ -428,7 +436,14 @@ private struct TranscriptTable: NSViewRepresentable {
             let width = width(table, for: item)
             guard cachedHeight(item, width: width) == nil else { return }
             if pendingPosition == nil { pendingPosition = position() }
-            let framesetter = CTFramesetterCreateWithAttributedString(text(item))
+            var measuredText = text(item)
+            if measuredText.string.last?.isNewline == true {
+                // CoreText omits a terminal empty line; NSTextView keeps it for selection.
+                let copy = NSMutableAttributedString(attributedString: measuredText)
+                copy.append(NSAttributedString(string: "\u{200b}", attributes: measuredText.attributes(at: measuredText.length - 1, effectiveRange: nil)))
+                measuredText = copy
+            }
+            let framesetter = CTFramesetterCreateWithAttributedString(measuredText)
             var textWidth = width
             if item.kind == "user", !item.truncated {
                 let natural = cache[item.id]?.naturalWidth ?? ceil(CTFramesetterSuggestFrameSizeWithConstraints(framesetter, CFRange(location: 0, length: 0), nil, CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude), nil).width)
@@ -497,7 +512,7 @@ private struct TranscriptTable: NSViewRepresentable {
                         window.title = full.truncated ? "Message — first 1,048,576 characters" : "Full message"
                         window.isReleasedWhenClosed = false
                         let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.autoresizingMask = [.width, .height]
-                        let text = NSTextView(); text.isEditable = false; text.isSelectable = true; text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+                        let text = TranscriptTextView(); text.isEditable = false; text.isSelectable = true; text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
                         text.string = full.text; text.textContainerInset = NSSize(width: 18, height: 18)
                         text.isVerticallyResizable = true; text.isHorizontallyResizable = false; text.autoresizingMask = [.width]; text.textContainer?.widthTracksTextView = true
                         scroll.documentView = text; window.contentView = scroll; window.center(); window.makeKeyAndOrderFront(nil); self.detailWindow = window
@@ -541,8 +556,17 @@ private struct TranscriptTable: NSViewRepresentable {
     }
 }
 
+private final class TranscriptTextView: NSTextView {
+    override func draw(_ dirtyRect: NSRect) {
+        let context = NSGraphicsContext.current?.cgContext
+        context?.saveGState(); context?.setShouldSmoothFonts(false)
+        defer { context?.restoreGState() }
+        super.draw(dirtyRect)
+    }
+}
+
 private final class MessageCell: NSTableCellView {
-    let body = NSTextView(), bubble = NSView(), note = NSButton(title: "Show full message…", target: nil, action: nil)
+    let body = TranscriptTextView(), bubble = NSView(), note = NSButton(title: "Show full message…", target: nil, action: nil)
     let disclosure = NSButton(title: "", target: nil, action: nil)
     var user = false
     var naturalWidth: CGFloat?

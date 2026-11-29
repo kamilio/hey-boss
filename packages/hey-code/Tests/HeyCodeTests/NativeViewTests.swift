@@ -4,10 +4,42 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testMarkdownHeadingsAndCodeFitNativeRowsAfterResize() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        let messages = (1...6).map { String(repeating: "#", count: $0) + " Heading with `code` 🦀\n\nA paragraph with **bold**, *italic*, and `inline code`. 第二行 café.\n\n```swift\nlet greeting = \"Hello 🦀\"\n\nprint(greeting)\n```\n\nLast paragraph with descenders: gjpqy." }
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex"]], "messages": messages.enumerated().map { ["threadId": "t", "id": "m\($0.offset)", "kind": "assistant", "text": $0.element] }])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await conversation.open("t")
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(200))
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "conversation-transcript" })
+        for width: CGFloat in [1260, 800, 1260] {
+            window.setContentSize(NSSize(width: width, height: 880))
+            for row in messages.indices {
+                for _ in 0..<3 {
+                    table.scrollRowToVisible(row)
+                    try await Task.sleep(for: .milliseconds(100))
+                    window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                }
+                let cell = try XCTUnwrap(table.view(atColumn: 0, row: row, makeIfNecessary: false))
+                let text = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSTextView }.first)
+                let container = try XCTUnwrap(text.textContainer), layout = try XCTUnwrap(text.layoutManager)
+                layout.ensureLayout(for: container)
+                XCTAssertLessThanOrEqual(layout.usedRect(for: container).height, text.bounds.height + 1, "Heading \(row + 1) and code must fit the measured row at width \(width)")
+                XCTAssertLessThanOrEqual(layout.usedRect(for: container).width, text.bounds.width + 1)
+                text.setSelectedRange(NSRange(location: 0, length: text.string.utf16.count))
+                XCTAssertEqual(text.selectedRange().length, text.string.utf16.count)
+            }
+        }
+    }
+
     @MainActor func testUserBubblesFitTextAlignRightAndWrapAfterResize() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
-        let messages = ["Yes.", "An assistant response.", String(repeating: "Keep the native transcript fast and readable. ", count: 12), "First line\n第二行 🦀\nA third line", String(repeating: "abcdefghij", count: 50)]
+        let messages = ["Yes.\n", "An assistant response.", String(repeating: "Keep the native transcript fast and readable. ", count: 12), "First line\n第二行 🦀\nA third line\n\n", String(repeating: "abcdefghij", count: 50)]
         try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex"]], "messages": messages.enumerated().map { ["threadId": "t", "id": "m\($0.offset)", "kind": $0.offset == 1 ? "assistant" : "user", "text": $0.element] }])
         let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
         await navigation.refresh(); await conversation.open("t")
@@ -38,7 +70,7 @@ final class NativeViewTests: XCTestCase {
                 XCTAssertEqual(bubble.frame.maxX - text.frame.maxX, 12, accuracy: 1)
                 let container = try XCTUnwrap(text.textContainer), layout = try XCTUnwrap(text.layoutManager)
                 layout.ensureLayout(for: container)
-                XCTAssertLessThanOrEqual(layout.usedRect(for: container).height, text.bounds.height + 1, "Wrapped text must fit the measured row")
+                XCTAssertLessThanOrEqual(layout.usedRect(for: container).height, text.bounds.height + 1, "Wrapped text must fit row \(row) at width \(width); table height \(table.rect(ofRow: row).height), cell height \(cell.bounds.height)")
                 XCTAssertLessThanOrEqual(layout.usedRect(for: container).width, text.bounds.width + 1)
                 XCTAssertEqual(text.string, messages[row])
             }
