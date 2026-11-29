@@ -341,6 +341,12 @@ import HeyCode
             window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
             _ = projectTrigger(window)
             try await Task.sleep(for: .milliseconds(100))
+            for _ in 0..<40 {
+                if NSApp.isActive && window.isKeyWindow { break }
+                NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            guard NSApp.isActive, window.isKeyWindow else { throw CodeError(message: "Project selector capture requires the active workspace window (app active: \(NSApp.isActive), workspace key: \(window.isKeyWindow))") }
             guard let trigger = projectTrigger(window) as? NSAccessibilityElementProtocol else { throw CodeError(message: "Project selector trigger is unavailable") }
             let frame = trigger.accessibilityFrame()
             let point = window.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
@@ -360,7 +366,7 @@ import HeyCode
                 }
                 try await Task.sleep(for: .milliseconds(25))
             }
-            throw CodeError(message: "Project selector popup did not appear")
+            throw CodeError(message: "Project selector popup did not appear (app active: \(NSApp.isActive), workspace key: \(window.isKeyWindow))")
         }
         func closeProjectSelector(_ popup: NSWindow) async throws {
             guard let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: popup.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { throw CodeError(message: "Could not close project selector") }

@@ -158,6 +158,7 @@ public struct ProjectSelector: View {
     @State private var currentProject: Project?
     @State private var cursor: Project?
     @State private var selection: Selection?
+    @State private var keyboardPointerPosition: NSPoint? = NSEvent.mouseLocation
     @State private var scrollRequest = 0
     @State private var loadedQuery: String?
     @State private var hasMore = false
@@ -181,7 +182,7 @@ public struct ProjectSelector: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText))
-                ProjectSearchField(text: $query, move: moveSelection, submit: chooseSelection).frame(maxWidth: .infinity)
+                PickerSearchField(text: $query, label: "Search projects", identifier: "project-selector-search", command: searchCommand).frame(maxWidth: .infinity)
             }
                 .frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6)
             Divider().opacity(0.5).frame(height: 1).padding(.horizontal, 12)
@@ -200,7 +201,7 @@ public struct ProjectSelector: View {
                             .accessibilityLabel("Couldn’t load projects. Retry").accessibilityIdentifier("project-selector-retry")
                             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
                             .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .retry ? 0.09 : 0)))
-                            .onHover { inside in if inside { selection = .retry } }
+                            .onContinuousHover { hover(.retry, phase: $0) }
                     }
                     if loadedQuery?.isEmpty == true {
                         Button { if resultsCurrent { choose(nil) } } label: {
@@ -214,7 +215,7 @@ public struct ProjectSelector: View {
                             .accessibilityAddTraits(selected == nil ? .isSelected : [])
                             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
                             .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .all ? 0.09 : 0)))
-                            .onHover { inside in if inside && resultsCurrent { selection = .all } }
+                            .onContinuousHover { hover(.all, phase: $0) }
                     }
                     ForEach(visibleProjects) { project in
                         Button { if resultsCurrent { choose(project) } } label: {
@@ -230,7 +231,7 @@ public struct ProjectSelector: View {
                             .accessibilityAddTraits(project.id == selected ? .isSelected : [])
                             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
                             .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .project(project.id) ? 0.09 : 0)))
-                            .onHover { inside in if inside && resultsCurrent { selection = .project(project.id) } }
+                            .onContinuousHover { hover(.project(project.id), phase: $0) }
                     }
                     if hasMore && error == nil {
                         Button { Task { await load(append: true) } } label: {
@@ -240,7 +241,7 @@ public struct ProjectSelector: View {
                             .accessibilityAddTraits(selection == .more ? .isSelected : [])
                             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
                             .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .more ? 0.09 : 0)))
-                            .onHover { inside in if inside && resultsCurrent { selection = .more } }
+                            .onContinuousHover { hover(.more, phase: $0) }
                     }
                 }.id(loadedQuery).listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 32)
                 .padding(4)
@@ -252,6 +253,7 @@ public struct ProjectSelector: View {
         }.frame(width: 288).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.popover)).presentationBackground(Color(nsColor: CodeColor.popover))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: CodeColor.text).opacity(0.1), lineWidth: 1))
             .onChange(of: query) { _, _ in
+                keyboardPointerPosition = NSEvent.mouseLocation
                 if searchQuery.isEmpty && resultsCurrent {
                     selection = currentProject.map { .project($0.id) } ?? .all; scrollRequest += 1
                 }
@@ -260,6 +262,28 @@ public struct ProjectSelector: View {
                 if !searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }; await load()
             }.accessibilityIdentifier("project-selector")
+    }
+    private func searchCommand(_ command: Selector) -> Bool {
+        keyboardPointerPosition = NSEvent.mouseLocation
+        switch command {
+        case #selector(NSResponder.moveDown(_:)): moveSelection(1)
+        case #selector(NSResponder.moveUp(_:)): moveSelection(-1)
+        case #selector(NSResponder.insertNewline(_:)): chooseSelection()
+        default: return false
+        }
+        return true
+    }
+    private func hover(_ value: Selection, phase: HoverPhase) {
+        guard resultsCurrent || value == .retry else { return }
+        switch phase {
+        case .active:
+            // Scrolling rows under a stationary pointer must not undo keyboard navigation.
+            guard keyboardPointerPosition == nil || keyboardPointerPosition != NSEvent.mouseLocation else { return }
+            keyboardPointerPosition = nil
+            if selection != value { selection = value }
+        case .ended:
+            if keyboardPointerPosition == nil && selection == value { selection = nil }
+        }
     }
     private func chooseSelection() {
         if selection == .retry { retry(); return }
@@ -337,53 +361,6 @@ public struct ProjectSelector: View {
             if generation == requestGeneration, current == searchQuery, !Task.isCancelled {
                 self.error = (error.localizedDescription, appending); selection = .retry; scrollRequest += 1
             }
-        }
-    }
-}
-
-private struct ProjectSearchField: NSViewRepresentable {
-    @Binding var text: String
-    let move: (Int) -> Void
-    let submit: () -> Void
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-    func makeNSView(context: Context) -> Field {
-        let field = Field()
-        field.isBordered = false; field.isBezeled = false; field.drawsBackground = false; field.focusRingType = .none
-        field.font = .systemFont(ofSize: 14); field.textColor = CodeColor.text
-        field.placeholderAttributedString = NSAttributedString(string: "Search projects…", attributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: CodeColor.mutedText])
-        field.usesSingleLineMode = true; field.lineBreakMode = .byClipping
-        field.delegate = context.coordinator; field.setAccessibilityLabel("Search projects"); field.setAccessibilityIdentifier("project-selector-search")
-        return field
-    }
-    func updateNSView(_ field: Field, context: Context) {
-        context.coordinator.owner = self
-        if field.stringValue != text { field.stringValue = text }
-    }
-    final class Field: NSTextField {
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            guard let window else { return }
-            DispatchQueue.main.async { [weak self, weak window] in
-                guard let self, let window, self.window === window else { return }
-                window.makeFirstResponder(self)
-            }
-        }
-    }
-    final class Coordinator: NSObject, NSTextFieldDelegate {
-        var owner: ProjectSearchField
-        init(_ owner: ProjectSearchField) { self.owner = owner }
-        func controlTextDidChange(_ notification: Notification) {
-            if let field = notification.object as? NSTextField { owner.text = field.stringValue }
-        }
-        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
-            guard !textView.hasMarkedText() else { return false }
-            switch command {
-            case #selector(NSResponder.moveDown(_:)): owner.move(1)
-            case #selector(NSResponder.moveUp(_:)): owner.move(-1)
-            case #selector(NSResponder.insertNewline(_:)): owner.submit()
-            default: return false
-            }
-            return true
         }
     }
 }

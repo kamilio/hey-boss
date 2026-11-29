@@ -110,8 +110,9 @@ public struct CommandPalette: View {
     private enum Selection: Hashable { case newThread, allProjects, project(String), thread(String), moreProjects, moreThreads }
     @State private var model: CommandPaletteModel
     @State private var selection: Selection?
+    @State private var keyboardPointerPosition: NSPoint? = NSEvent.mouseLocation
     @State private var scrollRequest = 0
-    @FocusState private var focused: Bool
+    @State private var searchFocusRequest = 0
     @Environment(\.dismiss) private var dismiss
     private let open: (String) -> Void
     private let chooseProject: (Project?) -> Void
@@ -144,15 +145,7 @@ public struct CommandPalette: View {
                     Button(action: back) { Image(nsImage: CodeIcon.send).resizable().frame(width: 16, height: 16).rotationEffect(.degrees(-90)) }
                         .buttonStyle(.plain).foregroundStyle(Color(nsColor: CodeColor.mutedText)).accessibilityLabel("Back to commands")
                 } else { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText)) }
-                TextField("Search…", text: $model.query, prompt: Text("Search…").foregroundStyle(Color(nsColor: CodeColor.mutedText)))
-                    .textFieldStyle(.plain).font(.system(size: 14)).focused($focused).onSubmit(activateSelection)
-                    .accessibilityIdentifier("command-palette-search")
-                    .onKeyPress(.downArrow) { move(1); return .handled }
-                    .onKeyPress(.upArrow) { move(-1); return .handled }
-                    .onKeyPress(keys: [.delete, KeyEquivalent("\u{7f}")]) { _ in
-                        guard model.projectsOnly, model.query.isEmpty else { return .ignored }
-                        back(); return .handled
-                    }
+                PickerSearchField(text: $model.query, label: "Search", identifier: "command-palette-search", focusRequest: searchFocusRequest, command: searchCommand).frame(maxWidth: .infinity)
             }.padding(.horizontal, 16).frame(height: 48)
             ScrollViewReader { scroll in
                 List {
@@ -198,7 +191,7 @@ public struct CommandPalette: View {
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 1))
             .presentationBackground(.clear).presentationCornerRadius(16)
             .background(PaletteWindow { close(); newThread(nil) })
-            .task { focused = true }
+            .onChange(of: model.query) { _, _ in keyboardPointerPosition = NSEvent.mouseLocation }
             .task(id: (model.projectsOnly ? "projects:" : "main:") + model.query) {
                 if !model.query.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }
@@ -239,17 +232,36 @@ public struct CommandPalette: View {
         }.buttonStyle(.plain).id(value)
             .accessibilityAddTraits(selection == value ? .isSelected : [])
             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
-            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == value ? 0.09 : 0)).padding(.horizontal, 8))
-            .onHover { inside in if inside && model.resultsCurrent { selection = value } }
+            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(selection == value ? Color(nsColor: CodeColor.commandSelection) : .clear).padding(.horizontal, 8))
+            .onContinuousHover { phase in
+                if case .active = phase, model.resultsCurrent,
+                   keyboardPointerPosition == nil || keyboardPointerPosition != NSEvent.mouseLocation {
+                    keyboardPointerPosition = nil
+                    if selection != value { selection = value }
+                }
+            }
     }
     private func move(_ direction: Int) {
         guard model.resultsCurrent else { return }
         let entries = choices
         guard !entries.isEmpty else { return }
         let index = selection.flatMap { entries.firstIndex(of: $0) } ?? (direction > 0 ? -1 : entries.count)
-        selection = entries[min(max(0, index + direction), entries.count - 1)]; scrollRequest += 1
+        selection = entries[(index + direction + entries.count) % entries.count]; scrollRequest += 1
     }
-    private func back() { selection = nil; model.back(); focused = true }
+    private func searchCommand(_ command: Selector) -> Bool {
+        keyboardPointerPosition = NSEvent.mouseLocation
+        switch command {
+        case #selector(NSResponder.moveDown(_:)): move(1)
+        case #selector(NSResponder.moveUp(_:)): move(-1)
+        case #selector(NSResponder.insertNewline(_:)): activateSelection()
+        case #selector(NSResponder.deleteBackward(_:)):
+            guard model.projectsOnly, model.query.isEmpty else { return false }
+            back()
+        default: return false
+        }
+        return true
+    }
+    private func back() { selection = nil; model.back(); searchFocusRequest += 1 }
     private func close() { model.cancel(); dismiss() }
     private func activateSelection() {
         if let selection { activate(selection) }

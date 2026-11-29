@@ -1,7 +1,51 @@
 import XCTest
+import AppKit
+import SwiftUI
 @testable import HeyCode
 
 final class CommandPaletteProjectTests: XCTestCase {
+    @MainActor func testMainPaletteArrowsWrapAcrossActions() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]]])
+        var scopes: [String?] = [], created: [String?] = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 576, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: CommandPalette(store: store, open: { _ in }, chooseProject: { scopes.append($0?.id) }, newThread: { created.append($0) }))
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(300))
+        func key(_ characters: String, code: UInt16) async throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        try await key("\u{f700}", code: 126); try await key("\r", code: 36)
+        XCTAssertEqual(scopes.count, 1); XCTAssertNil(scopes.last ?? nil)
+        try await key("\u{f701}", code: 125); try await key("\r", code: 36)
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(created, ["p"], "Down wraps from All projects back to New thread")
+    }
+
+    @MainActor func testCompositionReturnDoesNotRunPaletteAction() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]]])
+        var created: [String?] = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 576, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: CommandPalette(store: store, open: { _ in }, chooseProject: { _ in }, newThread: { created.append($0) }))
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(300))
+        let field = try XCTUnwrap(window.firstResponder as? NSTextView)
+        field.insertText("New", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(250))
+        field.setMarkedText("New", selectedRange: NSRange(location: 3, length: 0), replacementRange: NSRange(location: 0, length: 3))
+        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        window.sendEvent(enter); try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(created.isEmpty, "Confirming composed text must not run New thread")
+        field.unmarkText(); window.sendEvent(enter); try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(created, ["p"], "Return still runs the selected action after composition finishes")
+    }
+
     @MainActor func testProjectSubmenuPinsCurrentBeyondFirstPageAndFinishesDuplicateOnlyPage() async throws {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<81).map { ["id": String(format: "p%03d", $0), "title": String(format: "Project %03d", $0)] }, "threads": [["id": "chat", "projectId": "p000", "title": "Project chat", "provider": "codex"]]])

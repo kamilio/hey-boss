@@ -1,6 +1,11 @@
 import AppKit
 
 enum CodeColor {
+    static let commandSelection = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.04)
+            : NSColor(srgbRed: 244/255, green: 244/255, blue: 245/255, alpha: 1)
+    }
     static let popover = NSColor(name: nil) { appearance in
         let value: CGFloat = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 17/255 : 1
         return NSColor(srgbRed: value, green: value, blue: value, alpha: 1)
