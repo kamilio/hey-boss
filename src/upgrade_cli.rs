@@ -699,11 +699,13 @@ fn remote_apply(
 }
 
 fn build(snapshot: &Path, target: &Path) -> io::Result<PathBuf> {
-    output(
-        Command::new("sh")
-            .args(["-ec", REFRESH_BUILD_INPUTS])
-            .env("upgrade_stage", snapshot),
-    )?;
+    // The installation lock also protects this stable source tree. Compare bytes:
+    // archive mtimes can go backwards, and fresh snapshot paths defeat Cargo's cache.
+    let source = target.join("source");
+    fs::create_dir_all(&source)?;
+    for name in PAYLOAD {
+        sync_build_tree(&snapshot.join(name), &source.join(name))?;
+    }
     let path = format!(
         "{}:/opt/homebrew/bin:{}",
         home()?.join(".cargo/bin").display(),
@@ -721,11 +723,61 @@ fn build(snapshot: &Path, target: &Path) -> io::Result<PathBuf> {
                 "--release",
                 "--manifest-path",
             ])
-            .arg(snapshot.join("Cargo.toml"))
+            .arg(source.join("Cargo.toml"))
             .env("PATH", path)
             .env("CARGO_TARGET_DIR", target),
     )?;
     Ok(target.join("release/hey-boss"))
+}
+
+fn sync_build_tree(source: &Path, target: &Path) -> io::Result<()> {
+    let source_meta = match fs::symlink_metadata(source) {
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let target_meta = match fs::symlink_metadata(target) {
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if let Some(meta) = &source_meta
+        && !meta.is_dir()
+        && !meta.is_file()
+    {
+        return Err(error("Unsupported build source entry (including symlinks)"));
+    }
+    if let Some(meta) = &target_meta
+        && source_meta.as_ref().map(|s| s.file_type()) != Some(meta.file_type())
+    {
+        if meta.is_dir() {
+            fs::remove_dir_all(target)?;
+        } else {
+            fs::remove_file(target)?;
+        }
+    }
+    let Some(meta) = source_meta else {
+        return Ok(());
+    };
+    if meta.is_dir() {
+        fs::create_dir_all(target)?;
+        for entry in fs::read_dir(target)? {
+            let entry = entry?;
+            if !source.join(entry.file_name()).try_exists()? {
+                sync_build_tree(&source.join(entry.file_name()), &entry.path())?;
+            }
+        }
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            sync_build_tree(&entry.path(), &target.join(entry.file_name()))?;
+        }
+    } else if !target.is_file() || fs::read(source)? != fs::read(target)? {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(source, target)?;
+    }
+    Ok(())
 }
 
 // Installer implementation lives separately from snapshot and reporting policy.
@@ -793,7 +845,7 @@ fn apply(
         let built = build(snapshot, &target)?;
         if shelf_enabled(&home()?) {
             let stamp=source.shelf.as_ref().ok_or_else(||error("This source archive lacks the optional shelf; stage it with an updated installer"))?;
-            let manifest = snapshot.join("packages/git-shelf/Cargo.toml");
+            let manifest = target.join("source/packages/git-shelf/Cargo.toml");
             output(
                 Command::new(home()?.join(".cargo/bin/cargo"))
                     .args([
@@ -1293,6 +1345,8 @@ mod tests {
         for (name, stamp) in [
             ("first", "1111111111111111"),
             ("second", "2222222222222222"),
+            ("unchanged", "2222222222222222"),
+            ("rollback", "1111111111111111"),
         ] {
             let root = temp.0.join(name);
             fs::create_dir_all(root.join("src")).unwrap();
@@ -1319,8 +1373,8 @@ mod tests {
                 "fn main(){assert_eq!(hey_boss_http::stamp(),env!(\"STAMP\"));assert_eq!(hey_gh::stamp(),env!(\"STAMP\"));println!(\"hey-boss 0.1.0 (build {})\",env!(\"STAMP\"));}",
             )
             .unwrap();
-            let build_priority = || {
-                fs::read_to_string(root.join("build-priority"))
+            let build_priority = |source: &Path| {
+                fs::read_to_string(source.join("build-priority"))
                     .unwrap()
                     .trim()
                     .parse::<i32>()
@@ -1367,9 +1421,9 @@ mod tests {
             )
             .unwrap();
             assert!(
-                build_priority() >= expected_priority,
+                build_priority(&root) >= expected_priority,
                 "Bootstrap priority {} should be at least {expected_priority} (parent {parent_priority})",
-                build_priority()
+                build_priority(&root)
             );
             assert_eq!(
                 installed_id(&root.join("guard")).as_deref(),
@@ -1386,11 +1440,14 @@ mod tests {
                     "Bootstrap must not build companion executables"
                 );
             }
+            let previous_binary = fs::metadata(target.join("release/hey-boss"))
+                .and_then(|m| m.modified())
+                .ok();
             let binary = build(&root, &target).unwrap();
             assert!(
-                build_priority() >= expected_priority,
+                build_priority(&target.join("source")) >= expected_priority,
                 "Release priority {} should be at least {expected_priority} (parent {parent_priority})",
-                build_priority()
+                build_priority(&target.join("source"))
             );
             for package in ["hey-boss-http", "hey-gh", "hey-proxy"] {
                 let bytes =
@@ -1406,11 +1463,69 @@ mod tests {
                 Some(stamp),
                 "The new archived snapshot must not reuse the earlier stamp"
             );
+            let modified = fs::metadata(&binary).unwrap().modified().unwrap();
+            if name == "unchanged" {
+                assert_eq!(
+                    Some(modified),
+                    previous_binary,
+                    "Identical archives at different paths must reuse the executable"
+                );
+            }
+            build(&root, &target).unwrap();
+            assert_eq!(
+                fs::metadata(&binary).unwrap().modified().unwrap(),
+                modified,
+                "Repeated builds must reuse the executable"
+            );
         }
         assert_eq!(
             unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) },
             parent_priority
         );
+    }
+
+    #[test]
+    fn build_sources_preserve_unchanged_files_and_remove_obsolete_entries() {
+        let temp = Temp::new().unwrap();
+        let source = temp.0.join("snapshot");
+        let target = temp.0.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("same.rs"), "same").unwrap();
+        fs::write(source.join("changed.rs"), "old").unwrap();
+        fs::write(source.join("deleted.rs"), "deleted").unwrap();
+        fs::write(source.join("file_to_dir"), "file").unwrap();
+        fs::create_dir(source.join("dir_to_file")).unwrap();
+        fs::write(source.join("dir_to_file/nested"), "nested").unwrap();
+        sync_build_tree(&source, &target).unwrap();
+        let original = fs::metadata(target.join("same.rs"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        fs::write(source.join("changed.rs"), "new").unwrap();
+        fs::File::open(source.join("changed.rs"))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        fs::remove_file(source.join("deleted.rs")).unwrap();
+        fs::remove_file(source.join("file_to_dir")).unwrap();
+        fs::create_dir(source.join("file_to_dir")).unwrap();
+        fs::remove_dir_all(source.join("dir_to_file")).unwrap();
+        fs::write(source.join("dir_to_file"), "file").unwrap();
+        sync_build_tree(&source, &target).unwrap();
+        assert_eq!(
+            fs::metadata(target.join("same.rs"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            original
+        );
+        assert_eq!(fs::read(target.join("changed.rs")).unwrap(), b"new");
+        assert!(!target.join("deleted.rs").exists());
+        assert!(target.join("file_to_dir").is_dir());
+        assert!(target.join("dir_to_file").is_file());
+        fs::remove_dir_all(&source).unwrap();
+        sync_build_tree(&source, &target).unwrap();
+        assert!(!target.exists());
     }
     #[test]
     fn source_identity_matches_compiler_identity() {
