@@ -452,8 +452,8 @@ final class NativeViewTests: XCTestCase {
         let initialTextOrigin = editor.convert(editor.textContainerOrigin, to: scroll)
         XCTAssertLessThanOrEqual(compactHeight, 54)
         XCTAssertTrue(window.makeFirstResponder(editor))
-        func key(_ characters: String, code: UInt16 = 36, modifiers: NSEvent.ModifierFlags = []) throws {
-            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+        func key(_ characters: String, code: UInt16 = 36, modifiers: NSEvent.ModifierFlags = [], repeating: Bool = false) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: repeating, keyCode: code))
             if modifiers.contains(.command) { XCTAssertTrue(window.performKeyEquivalent(with: event)) }
             else { window.sendEvent(event) }
         }
@@ -472,6 +472,25 @@ final class NativeViewTests: XCTestCase {
         try key("\r")
         try await settle()
         XCTAssertEqual(sent.last, ["a", "Continue now", "steer"])
+        var failedDeliveries: [String] = []
+        conversation.actions.send = { _, _, mode in failedDeliveries.append(mode); throw CodeError(message: "Send failed") }
+        editor.insertText("Retry this draft", replacementRange: NSRange(location: NSNotFound, length: 0))
+        editor.setSelectedRange(NSRange(location: 5, length: 0))
+        try key("\r"); try await settle()
+        XCTAssertEqual(failedDeliveries, ["steer"])
+        for code: UInt16 in [36, 76] {
+            try key("\r", code: code, repeating: true)
+            try key("\r", code: code, modifiers: .command, repeating: true)
+        }
+        try await settle()
+        XCTAssertEqual(failedDeliveries, ["steer"], "Held Return or Command-Return must not retry a failed send")
+        XCTAssertEqual(conversation.draft, "Retry this draft")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 0))
+        try key("\r", modifiers: .command); try await settle()
+        XCTAssertEqual(failedDeliveries, ["steer", "queue"], "A fresh key press can still retry with alternate delivery")
+        conversation.actions.send = { id, text, mode in sent.append([id, text, mode]) }
+        conversation.error = nil
+        editor.selectAll(nil); editor.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
         let longDraft = (0..<30).map { "Draft line \($0)" }.joined(separator: "\n")
         editor.insertText(longDraft, replacementRange: NSRange(location: NSNotFound, length: 0))
         try await settle()

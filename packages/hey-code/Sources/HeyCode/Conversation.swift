@@ -293,7 +293,7 @@ private struct ComposerField: NSViewRepresentable {
         }
         private func submit(_ event: NSEvent) -> Bool {
             guard [36, 76].contains(event.keyCode), event.modifierFlags.intersection([.shift, .option, .control]).isEmpty, !hasMarkedText() else { return false }
-            if isEditable { send?(event.modifierFlags.contains(.command)) }
+            if isEditable, !event.isARepeat { send?(event.modifierFlags.contains(.command)) }
             return true
         }
     }
