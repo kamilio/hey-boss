@@ -208,4 +208,32 @@ final class ProjectIconTests: XCTestCase {
         }
     }
 
+    @MainActor func testNewThreadSheetShowsCachedProjectIcons() async throws {
+        _ = NSApplication.shared
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        try png(root.appendingPathComponent("custom.png"), red: 0, green: 1)
+        let project = project(root, icon: "custom.png")
+        let cached = await ProjectIconCache.shared.image(for: .init(project))
+        XCTAssertNotNil(cached)
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [
+            ["id": project.id, "title": project.title, "path": project.path, "iconPath": project.iconPath!],
+            ["id": "fallback", "title": "Other project"]
+        ]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh()
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(200))
+        let command = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "n", charactersIgnoringModifiers: "n", isARepeat: false, keyCode: 45))
+        XCTAssertTrue(window.performKeyEquivalent(with: command))
+        try await Task.sleep(for: .milliseconds(400))
+        let sheet = try XCTUnwrap(window.attachedSheet)
+        func icons(_ view: NSView) -> [ProjectIconView] { (view as? ProjectIconView).map { [$0] } ?? view.subviews.flatMap(icons) }
+        let content = try XCTUnwrap(sheet.contentView)
+        content.layoutSubtreeIfNeeded(); sheet.displayIfNeeded()
+        XCTAssertEqual(icons(content).count, 2)
+        XCTAssertEqual(icons(content).filter { $0.image != nil }.count, 1, "The first layout must use the cached thumbnail without flashing a monogram")
+    }
+
 }

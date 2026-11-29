@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 import ImageIO
 import CoreText
+import os
 
 // File discovery and rasterization stay off the UI executor. The serial actor also
 // coalesces simultaneous requests: the first fills the cache before the next reads it.
@@ -12,19 +13,24 @@ actor ProjectIconCache {
         let iconPath: String?
         init(_ project: Project) { path = project.path; iconPath = project.iconPath }
     }
-    private struct Entry { let image: CGImage?; let expires: TimeInterval; var used: UInt64 }
-    private var entries: [Key: Entry] = [:]
-    private var use: UInt64 = 0
+    struct Entry { let image: CGImage?; let expires: TimeInterval; var used: TimeInterval }
+    nonisolated private let entries = OSAllocatedUnfairLock(initialState: [Key: Entry]())
+    nonisolated func cached(for key: Key) -> Entry? {
+        entries.withLock { entries in
+            let now = ProcessInfo.processInfo.systemUptime
+            guard var entry = entries[key], entry.expires > now else { return nil }
+            entry.used = now; entries[key] = entry; return entry
+        }
+    }
     func image(for key: Key) -> CGImage? {
         guard !Task.isCancelled else { return nil }
-        let now = ProcessInfo.processInfo.systemUptime
-        use &+= 1
-        if var entry = entries[key], entry.expires > now {
-            entry.used = use; entries[key] = entry; return entry.image
-        }
+        if let entry = cached(for: key) { return entry.image }
         let image = Self.candidates(key).lazy.compactMap(Self.load).first
-        entries[key] = Entry(image: image, expires: now + 60, used: use)
-        if entries.count > 512, let oldest = entries.min(by: { $0.value.used < $1.value.used })?.key { entries.removeValue(forKey: oldest) }
+        entries.withLock { entries in
+            let now = ProcessInfo.processInfo.systemUptime
+            entries[key] = Entry(image: image, expires: now + 60, used: now)
+            if entries.count > 512, let oldest = entries.min(by: { $0.value.used < $1.value.used })?.key { entries.removeValue(forKey: oldest) }
+        }
         return image
     }
     private static func candidates(_ key: Key) -> [URL] {
@@ -114,9 +120,13 @@ final class ProjectIconView: NSImageView {
             monogram = fallback.text; colorIndex = fallback.color; needsDisplay = true
         }
         guard key != next || now - requestedAt >= 60 else { return }
-        task?.cancel()
+        task?.cancel(); task = nil
         if key != next { image = nil }
         key = next; requestedAt = now; contentTintColor = nil; needsDisplay = true
+        if let cached = ProjectIconCache.shared.cached(for: next) {
+            image = cached.image.map { NSImage(cgImage: $0, size: .zero) }
+            return
+        }
         task = Task { [weak self] in
             let bitmap = await ProjectIconCache.shared.image(for: next)
             guard !Task.isCancelled, let self, self.key == next else { return }
