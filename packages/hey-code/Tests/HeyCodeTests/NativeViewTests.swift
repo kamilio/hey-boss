@@ -727,7 +727,9 @@ final class NativeViewTests: XCTestCase {
         XCTAssertTrue(outline.isItemExpanded(navigation.groups[0]))
         XCTAssertEqual(outline.numberOfRows, 5)
         XCTAssertEqual(navigation.selectedThreadID, "t0", "Toggling projects must preserve the active conversation")
-        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t0", "Reopening a project restores its active conversation highlight")
+        XCTAssertTrue((outline.item(atRow: outline.selectedRow) as? ProjectGroup) === navigation.groups[0], "Toggling a project keeps keyboard focus on its header")
+        let activeRow = try XCTUnwrap(outline.rowView(atRow: 1, makeIfNecessary: false) as? SidebarRow)
+        XCTAssertTrue(activeRow.isCurrent, "Reopening a project restores the active thread fill independently of focused header")
     }
     @MainActor func testSidebarBrowsingRetainsFocusUntilThreadActivation() async throws {
         _ = NSApplication.shared
@@ -736,6 +738,7 @@ final class NativeViewTests: XCTestCase {
         let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
         conversation.actions.send = { _, _, _ in }
         await navigation.refresh(); await conversation.open("t0"); navigation.selectedThreadID = "t0"
+        conversation.draft = "Keep the original draft"
         let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
         window.makeKeyAndOrderFront(nil); defer { window.close() }
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
@@ -748,11 +751,15 @@ final class NativeViewTests: XCTestCase {
         for id in ["t1", "t2"] {
             let down = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125))
             window.sendEvent(down); try await settle()
-            XCTAssertEqual(conversation.thread?.id, id)
+            XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, id)
+            XCTAssertEqual(conversation.thread?.id, "t0", "Arrow navigation only moves keyboard focus")
+            XCTAssertEqual(navigation.selectedThreadID, "t0")
+            XCTAssertEqual(conversation.draft, "Keep the original draft")
             XCTAssertTrue(window.firstResponder === outline, "Arrow browsing must not move focus into the conversation")
         }
         let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
         window.sendEvent(enter); try await settle()
+        XCTAssertEqual(conversation.thread?.id, "t2"); XCTAssertEqual(navigation.selectedThreadID, "t2")
         XCTAssertTrue(window.firstResponder === editor)
         editor.insertText("Keep this selection", replacementRange: NSRange(location: NSNotFound, length: 0))
         editor.setSelectedRange(NSRange(location: 5, length: 4))
@@ -766,6 +773,93 @@ final class NativeViewTests: XCTestCase {
         window.sendEvent(enter); try await settle()
         XCTAssertFalse(editor.isEditable)
         XCTAssertTrue(window.firstResponder === outline, "A read-only conversation must not take input focus")
+        await conversation.open("t0")
+        XCTAssertEqual(conversation.draft, "Keep the original draft")
+    }
+    @MainActor func testSidebarKeyboardTraversesHeadersAndPreservesFocusedIDsAcrossRefresh() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "a", "title": "Alpha"], ["id": "b", "title": "Beta"]], "threads": [
+            ["id": "t0", "projectId": "a", "title": "Original", "provider": "codex", "updatedAt": 2],
+            ["id": "t1", "projectId": "a", "title": "Other", "provider": "codex", "updatedAt": 1],
+            ["id": "t2", "projectId": "b", "title": "Another project", "provider": "claude", "updatedAt": 1],
+        ]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        conversation.actions.send = { _, _, _ in }
+        await navigation.refresh(); await conversation.open("t0"); navigation.selectedThreadID = "t0"
+        conversation.draft = "Keep this unsent reply"
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(150)); window.contentView?.layoutSubtreeIfNeeded() }
+        try await settle()
+        let views = descendants(try XCTUnwrap(window.contentView))
+        let outline = try XCTUnwrap(views.compactMap { $0 as? NSOutlineView }.first)
+        let editor = try XCTUnwrap(views.compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        func key(_ characters: String, code: UInt16) async throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+            try await settle()
+        }
+        func assertBrowsing() {
+            XCTAssertEqual(conversation.thread?.id, "t0"); XCTAssertEqual(navigation.selectedThreadID, "t0")
+            XCTAssertEqual(conversation.draft, "Keep this unsent reply")
+            XCTAssertTrue(window.firstResponder === outline, "Moving through sidebar rows must leave focus in the sidebar")
+        }
+        XCTAssertTrue(window.makeFirstResponder(outline))
+        try await settle()
+        XCTAssertTrue((outline.rowView(atRow: outline.selectedRow, makeIfNecessary: false) as? SidebarRow)?.showsKeyboardFocus == true, "Entering the outline must show focus before the first arrow key")
+        try await key("\u{f729}", code: 115)
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ProjectGroup)?.project.id, "a", "Home includes the first project header")
+        try await key("\u{f702}", code: 123)
+        XCTAssertFalse(outline.isItemExpanded(navigation.groups[0]))
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ProjectGroup)?.project.id, "a")
+        try await key("\u{f703}", code: 124)
+        XCTAssertTrue(outline.isItemExpanded(navigation.groups[0]))
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ProjectGroup)?.project.id, "a", "Right expands a closed project while retaining header focus")
+        try await key("\u{f703}", code: 124)
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t0", "Right on an expanded header enters its first child")
+        try await key("\u{f701}", code: 125)
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t1")
+        let current = try XCTUnwrap(outline.rowView(atRow: 1, makeIfNecessary: false) as? SidebarRow)
+        let focused = try XCTUnwrap(outline.rowView(atRow: 2, makeIfNecessary: false) as? SidebarRow)
+        XCTAssertTrue(current.isCurrent); XCTAssertFalse(current.isSelected && current.showsKeyboardFocus)
+        XCTAssertFalse(focused.isCurrent); XCTAssertTrue(focused.isSelected && focused.showsKeyboardFocus, "Keyboard focus is distinct from the active conversation fill")
+        assertBrowsing()
+        try await key("\u{f702}", code: 123)
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ProjectGroup)?.project.id, "a", "Left on a child focuses its parent")
+        XCTAssertTrue(outline.isItemExpanded(navigation.groups[0]))
+        try await key("\r", code: 36)
+        XCTAssertFalse(outline.isItemExpanded(navigation.groups[0]), "Return toggles the focused header")
+        try await key(" ", code: 49)
+        XCTAssertTrue(outline.isItemExpanded(navigation.groups[0]), "Space also toggles the focused header")
+        assertBrowsing()
+        try await key("\u{f72b}", code: 119)
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t2", "End focuses the last visible row")
+        try await key("\u{f700}", code: 126)
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ProjectGroup)?.project.id, "b", "Up traversal includes intervening project headers")
+        try await key("\u{f701}", code: 125)
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t2")
+        let oldGroup = navigation.groups[1], oldThread = outline.item(atRow: outline.selectedRow) as? ThreadNode
+        try await store.write(["threads": [["id": "new", "projectId": "b", "title": "New activity", "provider": "codex", "updatedAt": 100]]])
+        await navigation.refresh(); try await settle()
+        XCTAssertFalse(navigation.groups[1] === oldGroup)
+        XCTAssertFalse((outline.item(atRow: outline.selectedRow) as? ThreadNode) === oldThread)
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t2", "Refresh preserves focused thread ID across replacement objects and inserted rows")
+        assertBrowsing()
+        try await key("\u{f729}", code: 115)
+        let oldHeader = navigation.groups[0]
+        try await store.write(["projects": [["id": "a", "title": "Alpha updated"]]])
+        await navigation.refresh(); try await settle()
+        XCTAssertFalse(navigation.groups[0] === oldHeader)
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ProjectGroup)?.project.id, "a", "Refresh also preserves focused project ID")
+        assertBrowsing()
+        try await key("\u{f72b}", code: 119)
+        try await key(" ", code: 49)
+        XCTAssertEqual(conversation.thread?.id, "t2"); XCTAssertEqual(navigation.selectedThreadID, "t2")
+        XCTAssertTrue(window.firstResponder === editor, "Space activates a focused thread and then focuses its composer")
+        XCTAssertFalse((outline.rowView(atRow: outline.selectedRow, makeIfNecessary: false) as? SidebarRow)?.showsKeyboardFocus == true, "Moving into the composer hides the sidebar focus ring")
+        await conversation.open("t0")
+        XCTAssertEqual(conversation.draft, "Keep this unsent reply")
     }
     @MainActor func testSidebarPagesWithKeyboardAndAccessibleButton() async throws {
         _ = NSApplication.shared
@@ -799,17 +893,24 @@ final class NativeViewTests: XCTestCase {
             guard group.threads.count == count else { return }
             XCTAssertEqual(navigation.selectedThreadID, last.thread.id, "Loading a page must not open another conversation")
             XCTAssertTrue(window.firstResponder === outline)
-            try key("\u{f701}", code: 125)
-            XCTAssertEqual(navigation.selectedThreadID, group.threads[count - 80].thread.id, "Down continues into the newly loaded page")
+            XCTAssertTrue(outline.item(atRow: outline.selectedRow) is MoreNode, "Paging preserves focus on the More row while it remains")
+            try key("\u{f700}", code: 126)
+            XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, group.threads[count - 1].thread.id, "Up focuses the last newly loaded row")
+            XCTAssertEqual(navigation.selectedThreadID, last.thread.id, "Arrow movement after paging still does not activate a thread")
         }
         outline.scrollRowToVisible(outline.numberOfRows - 1)
         window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
         let button = try XCTUnwrap(descendants(outline).compactMap { $0 as? NSButton }.first { $0.title == "More conversations…" })
         XCTAssertEqual(button.accessibilityRole(), .button)
+        let activeID = navigation.selectedThreadID
+        outline.selectRowIndexes(IndexSet(integer: outline.numberOfRows - 1), byExtendingSelection: false)
         _ = button.accessibilityPerformPress()
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(group.threads.count, 320); XCTAssertFalse(group.hasMore)
         XCTAssertEqual(Set(group.threads.map(\.thread.id)).count, 320)
+        XCTAssertTrue((outline.item(atRow: outline.selectedRow) as? ProjectGroup) === group, "When the paging row disappears, keyboard focus returns to its project")
+        XCTAssertEqual(navigation.selectedThreadID, activeID)
+        XCTAssertTrue(window.firstResponder === outline)
     }
     @MainActor func testSidebarKeepsVisibleConversationWhenRowsAboveItChange() async throws {
         _ = NSApplication.shared

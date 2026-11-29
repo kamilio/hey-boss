@@ -3,7 +3,6 @@ import AppKit
 
 public struct ProjectSidebar: View {
     @Bindable var navigation: NavigationModel
-    let open: (String) -> Void
     let activate: (String) -> Void
     let newChat: () -> Void
     @State private var searchSelection: String?
@@ -14,7 +13,7 @@ public struct ProjectSidebar: View {
     @State private var searching = false
     @State private var searchAction: (() -> Void)?
     public init(navigation: NavigationModel, open: @escaping (String) -> Void, activate: ((String) -> Void)? = nil, newChat: @escaping () -> Void) {
-        self.navigation = navigation; self.open = open; self.activate = activate ?? open; self.newChat = newChat
+        self.navigation = navigation; self.activate = activate ?? open; self.newChat = newChat
     }
     public var body: some View {
         VStack(spacing: 0) {
@@ -65,7 +64,7 @@ public struct ProjectSidebar: View {
             }.padding(.horizontal, 8).padding(.bottom, 8)
             ZStack {
                 VStack(spacing: 0) {
-                    SidebarOutline(model: navigation, open: open, activate: activate).padding(.horizontal, 8)
+                    SidebarOutline(model: navigation, activate: activate).padding(.horizontal, 8)
                     if let error = navigation.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
                     if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8).disabled(navigation.isLoading) }
                 }.opacity(navigation.search.isEmpty ? 1 : 0).allowsHitTesting(navigation.search.isEmpty).accessibilityHidden(!navigation.search.isEmpty)
@@ -276,14 +275,13 @@ public struct ProjectSelector: View {
 
 private struct SidebarOutline: NSViewRepresentable {
     let model: NavigationModel
-    let open: (String) -> Void
     let activate: (String) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
         let outline = Outline(); outline.headerView = nil
         outline.style = .plain; outline.backgroundColor = .clear; outline.rowHeight = 36; outline.usesAutomaticRowHeights = false; outline.intercellSpacing = NSSize(width: 0, height: 1)
-        outline.indentationPerLevel = 0; outline.selectionHighlightStyle = .regular; outline.allowsEmptySelection = true
+        outline.indentationPerLevel = 0; outline.selectionHighlightStyle = .regular; outline.allowsEmptySelection = true; outline.focusRingType = .none
         outline.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         let column = NSTableColumn(identifier: .init("conversation")); column.resizingMask = .autoresizingMask; outline.addTableColumn(column); outline.outlineTableColumn = column
         outline.delegate = context.coordinator; outline.dataSource = context.coordinator
@@ -293,10 +291,14 @@ private struct SidebarOutline: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator; c.owner = self
         guard let outline = c.outline else { return }
+        let changed = c.revision != model.revision, activeChanged = c.selectedID != model.selectedThreadID
+        let focusedItem = outline.item(atRow: outline.selectedRow), focusedRow = outline.selectedRow
+        let focusedProjectID = (focusedItem as? ThreadNode)?.thread.projectId ?? (focusedItem as? MoreNode)?.group?.project.id
+        let sameContext = c.projectID == model.selectedProject?.id
+        var offset = scroll.contentView.bounds.origin
         c.applying = true; defer { c.applying = false }
         if c.revision != model.revision {
-            var offset = scroll.contentView.bounds.origin
-            let sameContext = c.projectID == model.selectedProject?.id
+            if !sameContext { scroll.contentView.scroll(to: .zero) }
             let visible = outline.rows(in: scroll.contentView.bounds)
             let row = visible.location != NSNotFound && visible.length > 0 ? visible.location : -1
             let anchor = sameContext && offset.y > 0 && row >= 0 ? outline.item(atRow: row) : nil
@@ -324,29 +326,52 @@ private struct SidebarOutline: NSViewRepresentable {
                     if restored >= 0 { offset.y = outline.rect(ofRow: restored).minY + inset }
                 }
             }
-            scroll.contentView.scroll(to: offset); scroll.reflectScrolledClipView(scroll.contentView)
             c.groups = model.groups
             c.groupRevisions = Dictionary(uniqueKeysWithValues: model.groups.map { ($0.project.id, $0.revision) })
             c.projectID = model.selectedProject?.id
             c.revision = model.revision
         }
-        guard c.selectedID != model.selectedThreadID || c.selectionRevision != model.revision else { return }
-        c.selectedID = model.selectedThreadID; c.selectionRevision = model.revision
+        guard changed || activeChanged else { return }
+        c.selectedID = model.selectedThreadID
         var selectedRow = -1
-        if let id = model.selectedThreadID {
+        if activeChanged, outline.window?.firstResponder !== outline || focusedItem == nil, let id = model.selectedThreadID {
             for group in model.groups {
-                if let thread = group.threads.first(where: { $0.thread.id == id }) {
-                    selectedRow = outline.row(forItem: thread)
-                    break
-                }
+                if let thread = group.threads.first(where: { $0.thread.id == id }) { selectedRow = outline.row(forItem: thread); break }
             }
         }
+        if selectedRow < 0, sameContext, let restored = c.restoredItem(focusedItem, projectID: focusedProjectID) { selectedRow = outline.row(forItem: restored) }
+        if selectedRow < 0, sameContext {
+            if let group = model.groups.first(where: { $0.project.id == focusedProjectID }) { selectedRow = outline.row(forItem: group) }
+        }
+        if selectedRow < 0, outline.numberOfRows > 0 { selectedRow = sameContext ? min(max(0, focusedRow), outline.numberOfRows - 1) : 0 }
         if selectedRow >= 0 {
             if outline.selectedRow != selectedRow { outline.selectRowIndexes(IndexSet(integer: selectedRow), byExtendingSelection: false) }
         } else { outline.deselectAll(nil) }
+        if changed {
+            outline.layoutSubtreeIfNeeded()
+            scroll.contentView.scroll(to: offset); scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        outline.enumerateAvailableRowViews { row, index in
+            (row as? SidebarRow)?.isCurrent = (outline.item(atRow: index) as? ThreadNode)?.thread.id == model.selectedThreadID && model.selectedThreadID != nil
+        }
+        (outline as? Outline)?.updateFocusAppearance()
     }
     private final class Outline: NSOutlineView {
-        var clicking = false
+        var clicking = false, keyboardFocus = true
+        func updateFocusAppearance() {
+            let visible = keyboardFocus && window?.firstResponder === self
+            enumerateAvailableRowViews { row, _ in (row as? SidebarRow)?.showsKeyboardFocus = visible }
+        }
+        override func becomeFirstResponder() -> Bool {
+            let result = super.becomeFirstResponder()
+            if result { if !clicking { keyboardFocus = true }; updateFocusAppearance() }
+            return result
+        }
+        override func resignFirstResponder() -> Bool {
+            let result = super.resignFirstResponder()
+            if result { enumerateAvailableRowViews { row, _ in (row as? SidebarRow)?.showsKeyboardFocus = false } }
+            return result
+        }
         private func contentRect(atRow row: Int) -> NSRect {
             var rect = rect(ofRow: row)
             rect.size.height -= intercellSpacing.height
@@ -365,36 +390,48 @@ private struct SidebarOutline: NSViewRepresentable {
             return NSRect(x: rect.maxX - 22, y: rect.midY - 6, width: 12, height: 12)
         }
         override func mouseDown(with event: NSEvent) {
+            clicking = true; keyboardFocus = false; updateFocusAppearance()
+            defer { clicking = false }
             let point = convert(event.locationInWindow, from: nil)
             let clickedRow = row(at: point)
             if let group = item(atRow: clickedRow) as? ProjectGroup,
                contentRect(atRow: clickedRow).contains(point), !frameOfOutlineCell(atRow: clickedRow).contains(point) {
-                window?.makeFirstResponder(self)
+                window?.makeFirstResponder(self); selectRowIndexes(IndexSet(integer: clickedRow), byExtendingSelection: false)
                 if isItemExpanded(group) { collapseItem(group) } else { expandItem(group) }
                 return
             }
-            clicking = true
             super.mouseDown(with: event)
-            clicking = false
             let row = row(at: convert(event.locationInWindow, from: nil))
             if row == selectedRow, let node = item(atRow: row) as? ThreadNode {
                 (delegate as? Coordinator)?.owner.activate(node.thread.id)
             }
         }
         override func keyDown(with event: NSEvent) {
-            if event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
-               ["\r", "\u{3}"].contains(event.charactersIgnoringModifiers),
-               let node = item(atRow: selectedRow) as? ThreadNode {
-                (delegate as? Coordinator)?.owner.activate(node.thread.id)
-                return
+            guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { super.keyDown(with: event); return }
+            keyboardFocus = true; updateFocusAppearance()
+            let item = item(atRow: selectedRow)
+            switch event.charactersIgnoringModifiers {
+            case "\r", "\u{3}", " ":
+                if let group = item as? ProjectGroup {
+                    if isItemExpanded(group) { collapseItem(group) } else { expandItem(group) }
+                } else if let node = item as? ThreadNode { (delegate as? Coordinator)?.owner.activate(node.thread.id) }
+                else if let more = item as? MoreNode { (delegate as? Coordinator)?.loadPage(more) }
+            case "\u{f703}":
+                if let group = item as? ProjectGroup {
+                    if !isItemExpanded(group) { expandItem(group) }
+                    else if numberOfChildren(ofItem: group) > 0 { focusRow(selectedRow + 1) }
+                }
+            case "\u{f702}":
+                if let group = item as? ProjectGroup, isItemExpanded(group) { collapseItem(group) }
+                else if let item, let parent = parent(forItem: item) { focusRow(row(forItem: parent)) }
+            case "\u{f729}": focusRow(0)
+            case "\u{f72b}": focusRow(numberOfRows - 1)
+            default: super.keyDown(with: event)
             }
-            if event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
-               ["\r", "\u{3}", " "].contains(event.charactersIgnoringModifiers),
-               let more = item(atRow: selectedRow) as? MoreNode {
-                (delegate as? Coordinator)?.loadPage(more)
-                return
-            }
-            super.keyDown(with: event)
+        }
+        private func focusRow(_ row: Int) {
+            guard row >= 0, row < numberOfRows else { return }
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false); scrollRowToVisible(row)
         }
     }
     @MainActor final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
@@ -403,10 +440,18 @@ private struct SidebarOutline: NSViewRepresentable {
         var revision = -1, applying = false
         var groups: [ProjectGroup] = []
         var groupRevisions: [String: Int] = [:]
-        var selectedID: String?, selectionRevision = -1
+        var selectedID: String?
         var projectID: String?
         var collapsed = Set<String>()
         init(_ owner: SidebarOutline) { self.owner = owner }
+        func restoredItem(_ item: Any?, projectID: String?) -> Any? {
+            if let group = item as? ProjectGroup { return owner.model.groups.first { $0.project.id == group.project.id } }
+            if let node = item as? ThreadNode {
+                return owner.model.groups.first { $0.project.id == node.thread.projectId }?.threads.first { $0.thread.id == node.thread.id }
+            }
+            if item is MoreNode, let group = owner.model.groups.first(where: { $0.project.id == projectID }), group.hasMore || !group.loaded { return group.more }
+            return nil
+        }
         func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
             guard let group = item as? ProjectGroup else { return owner.model.groups.count }
             return group.threads.count + (group.hasMore || !group.loaded ? 1 : 0)
@@ -421,7 +466,9 @@ private struct SidebarOutline: NSViewRepresentable {
             return group === owner.model.groups.first ? 32 : 40
         }
         func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
-            let row = SidebarRow()
+            let row = SidebarRow(); row.selectionIsFocus = true
+            row.isCurrent = (item as? ThreadNode)?.thread.id == owner.model.selectedThreadID && owner.model.selectedThreadID != nil
+            row.showsKeyboardFocus = (outlineView as? Outline)?.keyboardFocus == true && outlineView.window?.firstResponder === outlineView
             if let group = item as? ProjectGroup { row.topInset = group === owner.model.groups.first ? 0 : 8; row.cornerRadius = 8 }
             return row
         }
@@ -429,19 +476,11 @@ private struct SidebarOutline: NSViewRepresentable {
             guard !applying, let group = notification.userInfo?["NSObject"] as? ProjectGroup else { return }
             collapsed.remove(group.project.id)
             if !group.loaded { Task { await owner.model.load(group) } }
-            else if let outline, let thread = group.threads.first(where: { $0.thread.id == owner.model.selectedThreadID }) {
-                let row = outline.row(forItem: thread)
-                if row >= 0 {
-                    applying = true
-                    outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-                    applying = false
-                }
-            }
         }
         func outlineViewItemDidCollapse(_ notification: Notification) {
             if !applying, let group = notification.userInfo?["NSObject"] as? ProjectGroup { collapsed.insert(group.project.id) }
         }
-        func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool { !(item is ProjectGroup) }
+        func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool { true }
         func loadPage(_ more: MoreNode) {
             guard !applying, let group = more.group else { return }
             Task { await owner.model.load(group, append: group.loaded) }
@@ -450,11 +489,7 @@ private struct SidebarOutline: NSViewRepresentable {
             guard let outline, let more = outline.item(atRow: outline.row(for: sender)) as? MoreNode else { return }
             loadPage(more)
         }
-        func outlineViewSelectionDidChange(_ notification: Notification) {
-            guard !applying, let outline, let node = outline.item(atRow: outline.selectedRow) as? ThreadNode else { return }
-            guard (outline as? Outline)?.clicking != true else { return }
-            if owner.model.selectedThreadID != node.thread.id { owner.open(node.thread.id) }
-        }
+        func outlineViewSelectionDidChange(_ notification: Notification) { (outline as? Outline)?.updateFocusAppearance() }
         func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
             if let more = item as? MoreNode {
                 let identifier = NSUserInterfaceItemIdentifier("more-conversations")
@@ -485,8 +520,11 @@ private struct SidebarOutline: NSViewRepresentable {
 final class SidebarRow: NSTableRowView {
     var topInset: CGFloat = 0
     var cornerRadius: CGFloat = 6
+    var selectionIsFocus = false
+    var isCurrent = false { didSet { if oldValue != isCurrent { updateContentStyle(); needsDisplay = true } } }
+    var showsKeyboardFocus = false { didSet { if oldValue != showsKeyboardFocus { updateContentStyle(); needsDisplay = true } } }
     private var hovered = false
-    override var interiorBackgroundStyle: NSView.BackgroundStyle { isSelected || hovered ? .emphasized : .normal }
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { isCurrent || hovered || (isSelected && (!selectionIsFocus || showsKeyboardFocus)) ? .emphasized : .normal }
     override var isSelected: Bool { didSet { updateContentStyle(); needsDisplay = true } }
     override func didAddSubview(_ subview: NSView) {
         super.didAddSubview(subview)
@@ -508,6 +546,17 @@ final class SidebarRow: NSTableRowView {
     override func mouseEntered(with event: NSEvent) { hovered = true; updateContentStyle(); needsDisplay = true }
     override func mouseExited(with event: NSEvent) { hovered = false; updateContentStyle(); needsDisplay = true }
     override func drawSelection(in dirtyRect: NSRect) {
+        if selectionIsFocus {
+            if showsKeyboardFocus {
+                NSColor.keyboardFocusIndicatorColor.setStroke()
+                let ring = NSBezierPath(roundedRect: surface.insetBy(dx: 1, dy: 1), xRadius: cornerRadius - 1, yRadius: cornerRadius - 1)
+                ring.lineWidth = 2; ring.stroke()
+            }
+            return
+        }
+        drawActiveSurface()
+    }
+    private func drawActiveSurface() {
         CodeColor.sidebarSelection.setFill()
         NSBezierPath(roundedRect: surface, xRadius: cornerRadius, yRadius: cornerRadius).fill()
         CodeColor.sidebarSelectionBorder.setStroke()
@@ -515,7 +564,8 @@ final class SidebarRow: NSTableRowView {
         border.lineWidth = 1; border.stroke()
     }
     override func drawBackground(in dirtyRect: NSRect) {
-        if hovered && !isSelected {
+        if isCurrent { drawActiveSurface() }
+        else if hovered && (selectionIsFocus || !isSelected) {
             CodeColor.sidebarHover.setFill()
             NSBezierPath(roundedRect: surface, xRadius: cornerRadius, yRadius: cornerRadius).fill()
         }
@@ -547,7 +597,7 @@ private final class SidebarCell: NSTableCellView {
         setAccessibilityLabel(status.map { "\(title), \($0)" } ?? title)
     }
     private func updateTextColor() {
-        label.font = .systemFont(ofSize: 14, weight: bold || attention || (superview as? NSTableRowView)?.isSelected == true ? .medium : .regular)
+        label.font = .systemFont(ofSize: 14, weight: bold || attention || (superview as? SidebarRow)?.isCurrent == true ? .medium : .regular)
         label.textColor = backgroundStyle == .emphasized || attention ? CodeColor.sidebarText : CodeColor.sidebarText.withAlphaComponent(bold ? 0.9 : 0.75)
     }
     override func layout() {

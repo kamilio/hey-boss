@@ -14,7 +14,7 @@ private struct NativeWorkspace: NSViewRepresentable {
     let navigation: NavigationModel
     let conversation: ConversationModel
     private var sidebar: ProjectSidebar {
-        ProjectSidebar(navigation: navigation, open: open, activate: activate, newChat: {
+        ProjectSidebar(navigation: navigation, open: activate, newChat: {
                 Task {
                     if let id = await navigation.createThread(using: conversation.actions.newThread), navigation.selectedThreadID == id {
                         await conversation.open(id)
@@ -39,7 +39,6 @@ private struct NativeWorkspace: NSViewRepresentable {
         (split.arrangedSubviews[0] as? NSHostingView<ProjectSidebar>)?.rootView = sidebar
         (split.arrangedSubviews[1] as? NSHostingView<ConversationView>)?.rootView = ConversationView(model: conversation, openSubagent: activate)
     }
-    private func open(_ id: String) { navigation.selectedThreadID = id; Task { await conversation.open(id) } }
     private func activate(_ id: String) {
         navigation.selectedThreadID = id
         Task {

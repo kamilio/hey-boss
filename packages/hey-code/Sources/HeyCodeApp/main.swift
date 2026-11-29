@@ -111,6 +111,18 @@ import HeyCode
         if let navigation, let content = window.contentView,
            let group = navigation.groups.first(where: { $0.project.id == "core" }),
            let outline = descendants(content).compactMap({ $0 as? NSOutlineView }).first {
+            window.makeFirstResponder(outline)
+            for (name, characters, code) in [("native-sidebar-keyboard-project", "\u{f729}", UInt16(115)), ("native-sidebar-keyboard-thread", "\u{f703}", UInt16(124))] {
+                guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code) else { throw CodeError(message: "Could not navigate sidebar") }
+                window.sendEvent(event)
+                try await Task.sleep(for: .milliseconds(200))
+                try await capture(window, path: directory + "/\(name).png")
+            }
+            window.appearance = NSAppearance(named: .aqua)
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-sidebar-keyboard-thread-light.png")
+            window.appearance = NSAppearance(named: .darkAqua)
+            if let composer = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }) { window.makeFirstResponder(composer) }
             outline.collapseItem(group)
             try await Task.sleep(for: .milliseconds(200))
             try await capture(window, path: directory + "/native-sidebar-collapsed.png")
