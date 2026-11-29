@@ -1325,7 +1325,7 @@ final class NativeViewTests: XCTestCase {
         XCTAssertLessThanOrEqual(popover.contentSize.height, 368)
         XCTAssertEqual(try currentTable().rect(ofRow: 0).height, 32, accuracy: 1)
         XCTAssertEqual(try currentTable().rect(ofRow: 1).height, 32, accuracy: 1)
-        let search = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSTextField }.first { $0.placeholderString == "Search projects…" })
+        let search = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "project-selector-search" })
         let list = try XCTUnwrap(try currentTable().enclosingScrollView)
         let listRect = list.convert(list.bounds, to: controller.view)
         let listTop = controller.view.isFlipped ? listRect.minY : controller.view.bounds.maxY - listRect.maxY

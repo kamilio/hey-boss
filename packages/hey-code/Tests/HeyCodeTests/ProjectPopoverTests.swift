@@ -1,8 +1,117 @@
 import AppKit
+import SQLite3
+import SwiftUI
 import XCTest
 @testable import HeyCode
 
 final class ProjectPopoverTests: XCTestCase {
+    @MainActor func testConstrainedSelectorKeepsLoadErrorsInsideItsViewport() async throws {
+        _ = NSApplication.shared
+        let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/project-error-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("history.db").path
+        let store = try await HistoryStore(path: path)
+        try await store.write(["projects": (0..<100).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }])
+        var chosen: [String?] = []
+        var selector = ProjectSelector(store: store, selected: "p0") { chosen.append($0?.id) }
+        selector.maximumHeight = 147
+        let controller = NSHostingController(rootView: selector)
+        controller.sizingOptions = [.preferredContentSize]
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 147), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentViewController = controller
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func currentTable() throws -> NSTableView { try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSTableView }.first) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(250)); controller.view.layoutSubtreeIfNeeded() }
+        try await settle()
+        let table = try currentTable()
+        try await settle()
+        XCTAssertEqual(table.numberOfRows, 82)
+        XCTAssertEqual(controller.view.fittingSize.height, 147, accuracy: 1)
+        let field = try XCTUnwrap(window.firstResponder as? NSTextView)
+        var database: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &database), SQLITE_OK)
+        defer { sqlite3_close(database) }
+        XCTAssertEqual(sqlite3_exec(database, "ALTER TABLE projects RENAME TO unavailable_projects", nil, nil, nil), SQLITE_OK)
+        field.insertText("Project", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        XCTAssertLessThanOrEqual(controller.view.fittingSize.height, 147, "An error must fit inside the same constrained viewport")
+        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        window.sendEvent(enter); try await settle()
+        XCTAssertTrue(chosen.isEmpty, "A failed query cannot select an old project")
+        XCTAssertTrue(window.firstResponder === field)
+        XCTAssertEqual(sqlite3_exec(database, "ALTER TABLE unavailable_projects RENAME TO projects", nil, nil, nil), SQLITE_OK)
+        window.sendEvent(enter); try await settle()
+        XCTAssertTrue(chosen.isEmpty, "Return retries the failed search without choosing a stale row")
+        XCTAssertEqual(try currentTable().numberOfRows, 81)
+        window.sendEvent(enter); try await settle()
+        XCTAssertEqual(chosen, ["p0"])
+        field.selectAll(nil); field.insertText("Project 001", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        window.sendEvent(enter); try await settle()
+        XCTAssertEqual(chosen, ["p0", "p1"])
+        field.selectAll(nil); field.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        XCTAssertEqual(try currentTable().numberOfRows, 82)
+        for _ in 0..<80 {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125)))
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try await store.write(["projects": (80..<100).map { ["id": "p\($0)", "title": "Zebra \($0)"] }])
+        XCTAssertEqual(sqlite3_exec(database, "ALTER TABLE projects RENAME TO unavailable_projects", nil, nil, nil), SQLITE_OK)
+        window.sendEvent(enter); try await settle()
+        XCTAssertLessThanOrEqual(controller.view.fittingSize.height, 147)
+        XCTAssertEqual(sqlite3_exec(database, "ALTER TABLE unavailable_projects RENAME TO projects", nil, nil, nil), SQLITE_OK)
+        try await store.write(["projects": (0..<80).map { ["id": "p\($0)", "title": String(format: "Recovered %03d", $0)] }])
+        window.sendEvent(enter); try await settle()
+        XCTAssertEqual(try currentTable().numberOfRows, 82, "A duplicate-only retry keeps loaded rows and advances the cursor")
+        window.sendEvent(enter); try await settle()
+        XCTAssertEqual(try currentTable().numberOfRows, 101, "Retry resumes the failed page instead of replacing already loaded projects")
+        window.sendEvent(enter); try await settle()
+        XCTAssertEqual(chosen.last ?? nil, "p80")
+    }
+
+    @MainActor func testProjectSearchTrimsWhitespaceRestoresSelectionAndWraps() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "a", "title": "Alpha"], ["id": "b", "title": "Beta"]]])
+        var chosen: [String?] = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 147), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "b") { chosen.append($0?.id) })
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func key(_ characters: String, code: UInt16) async throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        try await Task.sleep(for: .milliseconds(300))
+        let field = try XCTUnwrap(window.firstResponder as? NSTextView)
+        field.setMarkedText(" ", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await key("\r", code: 36)
+        XCTAssertTrue(chosen.isEmpty, "Return confirms composition without choosing a project")
+        field.unmarkText(); field.selectAll(nil); field.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(150))
+        field.setMarkedText(" ", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await key("\u{f701}", code: 125)
+        field.unmarkText(); try await key("\r", code: 36)
+        XCTAssertEqual(chosen, ["b"], "Arrows belong to composition until it is confirmed")
+        chosen.removeAll()
+        field.selectAll(nil); field.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(150))
+        try await key("\u{f701}", code: 125); try await key("\r", code: 36)
+        XCTAssertEqual(chosen, ["a"])
+        field.insertText("   ", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(150)); try await key("\r", code: 36)
+        XCTAssertEqual(chosen.last ?? nil, "b", "Whitespace restores the current project")
+        try await key("\u{f700}", code: 126); try await key("\r", code: 36)
+        XCTAssertNil(chosen.last ?? nil, "All projects stays available with whitespace in search")
+        try await key("\u{f700}", code: 126); try await key("\r", code: 36)
+        XCTAssertEqual(chosen.last ?? nil, "a", "Up wraps from the first row to the last")
+        try await key("\u{f701}", code: 125); try await key("\r", code: 36)
+        XCTAssertNil(chosen.last ?? nil, "Down wraps from the last row to the first")
+        field.selectAll(nil); field.insertText("  Alpha  ", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(250)); try await key("\r", code: 36)
+        XCTAssertEqual(chosen.last ?? nil, "a")
+    }
+
     @MainActor func testWorkspaceProjectPopoverDismissalSelectionAndFocus() async throws {
         _ = NSApplication.shared
         NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
@@ -35,7 +144,7 @@ final class ProjectPopoverTests: XCTestCase {
         }
         func popup(_ stage: String) throws -> NSWindow {
             try XCTUnwrap(NSApp.windows.first { candidate in
-                candidate !== window && candidate.isVisible && candidate.contentView.map { descendants($0).compactMap { $0 as? NSTextField }.contains { $0.placeholderString == "Search projects…" } } == true
+                candidate !== window && candidate.isVisible && candidate.contentView.map { descendants($0).compactMap { $0 as? NSTextField }.contains { $0.accessibilityIdentifier() == "project-selector-search" } } == true
             }, stage)
         }
         func key(_ target: NSWindow, _ characters: String, code: UInt16) throws {
@@ -111,6 +220,12 @@ final class ProjectPopoverTests: XCTestCase {
         let fifth = try popup("pointer reopen after typing")
         let composition = try XCTUnwrap(fifth.firstResponder as? NSTextView)
         XCTAssertTrue(composition.string.isEmpty, "Search starts fresh on each opening")
+        composition.insertText(String(repeating: "x", count: 200), replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        let searchField = try XCTUnwrap(descendants(try XCTUnwrap(fifth.contentView)).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "project-selector-search" })
+        XCTAssertEqual(fifth.frame.width, 288, accuracy: 1)
+        let textBounds = searchField.alignmentRect(forFrame: searchField.bounds)
+        XCTAssertLessThanOrEqual(searchField.convert(textBounds, to: fifth.contentView).maxX, 276, "Long queries stay inside the search padding, excluding native cell alignment insets")
+        composition.selectAll(nil); composition.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
         composition.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
         try key(fifth, "\u{1b}", code: 53); try await settle()
         XCTAssertTrue(fifth.isVisible, "Cancelling an input-method candidate must not dismiss the picker")

@@ -51,8 +51,8 @@ import HeyCode
             print("hey-code window \(window.windowNumber)"); fflush(stdout)
             if let output = value("--screenshots") {
                 try await screenshots(output, store: store)
-                // Leave the task's dispatch frame before AppKit waits for asynchronous termination.
-                RunLoop.main.perform { NSApp.terminate(nil) }
+                try await conversation.flushDrafts()
+                exit(EXIT_SUCCESS)
             }
         } catch { fputs("hey-code: \(error.localizedDescription)\n", stderr); exit(EXIT_FAILURE) } }
     }
@@ -336,6 +336,7 @@ import HeyCode
             return (accessibilityAttribute(element, "accessibilityChildren") as? [Any] ?? []).lazy.compactMap(projectTrigger).first
         }
         func openProjectSelector() async throws -> NSWindow {
+            NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
             _ = projectTrigger(window)
@@ -350,10 +351,11 @@ import HeyCode
             for _ in 0..<40 {
                 if let popup = NSApp.windows.first(where: { candidate in
                     candidate !== window && candidate.isVisible && candidate.contentView.map { content in
-                        descendants(content).contains { ($0 as? NSTextField)?.placeholderString == "Search projects…" }
+                        descendants(content).contains { ($0 as? NSTextField)?.accessibilityIdentifier() == "project-selector-search" }
                     } == true
                 }) {
                     try await Task.sleep(for: .milliseconds(300))
+                    guard popup.isVisible, popup.isKeyWindow, popup.firstResponder is NSTextView else { throw CodeError(message: "Project selector lost focus while opening") }
                     return popup
                 }
                 try await Task.sleep(for: .milliseconds(25))
@@ -368,16 +370,20 @@ import HeyCode
         }
         var selector = try await openProjectSelector()
         func captureSelector(_ name: String) async throws {
+            guard selector.isVisible, selector.isKeyWindow else { throw CodeError(message: "Project selector lost focus before \(name)") }
             try await capture(selector, path: directory + "/\(name).png")
         }
         try await captureSelector("native-project-selector")
         try capture([window, selector], path: directory + "/native-project-selector-workspace.png")
-        window.appearance = NSAppearance(named: .aqua); selector.appearance = NSAppearance(named: .aqua)
-        try await Task.sleep(for: .milliseconds(200)); try await captureSelector("native-project-selector-light")
+        try await closeProjectSelector(selector)
+        window.appearance = NSAppearance(named: .aqua)
+        selector = try await openProjectSelector(); try await captureSelector("native-project-selector-light")
         try capture([window, selector], path: directory + "/native-project-selector-workspace-light.png")
-        window.appearance = NSAppearance(named: .darkAqua); selector.appearance = NSAppearance(named: .darkAqua)
+        try await closeProjectSelector(selector)
+        window.appearance = NSAppearance(named: .darkAqua)
+        selector = try await openProjectSelector()
         guard let selectorContent = selector.contentView,
-              let searchField = descendants(selectorContent).compactMap({ $0 as? NSTextField }).first(where: { $0.placeholderString == "Search projects…" }),
+              let searchField = descendants(selectorContent).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "project-selector-search" }),
               selector.makeFirstResponder(searchField), let field = selector.firstResponder as? NSTextView else { throw CodeError(message: "Project selector search did not receive focus") }
         field.insertText("Poe", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(300)); try await captureSelector("native-project-search")
@@ -432,6 +438,17 @@ import HeyCode
             await navigation.refresh(project: currentProject)
             selector = try await openProjectSelector()
             try await captureSelector("native-project-selector-current")
+            guard let up = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f700}", charactersIgnoringModifiers: "\u{f700}", isARepeat: false, keyCode: 126) else { throw CodeError(message: "Could not navigate project picker") }
+            selector.sendEvent(up); try await Task.sleep(for: .milliseconds(150))
+            try await captureSelector("native-project-selector-badge")
+            try await closeProjectSelector(selector)
+            window.appearance = NSAppearance(named: .aqua)
+            selector = try await openProjectSelector()
+            guard let lightUp = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f700}", charactersIgnoringModifiers: "\u{f700}", isARepeat: false, keyCode: 126) else { throw CodeError(message: "Could not navigate project picker") }
+            selector.sendEvent(lightUp); try await Task.sleep(for: .milliseconds(150)); try await captureSelector("native-project-selector-badge-light")
+            try await closeProjectSelector(selector)
+            window.appearance = NSAppearance(named: .darkAqua)
+            selector = try await openProjectSelector()
             for _ in 0..<81 {
                 guard let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125) else { throw CodeError(message: "Could not navigate project picker") }
                 selector.sendEvent(down)

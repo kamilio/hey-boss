@@ -148,7 +148,7 @@ public struct ProjectSidebar: View {
 }
 
 public struct ProjectSelector: View {
-    private enum Selection: Hashable { case all, project(String), more }
+    private enum Selection: Hashable { case all, project(String), more, retry }
     let store: HistoryStore
     let selected: String?
     let choose: (Project?) -> Void
@@ -163,14 +163,14 @@ public struct ProjectSelector: View {
     @State private var hasMore = false
     @State private var loading = false
     @State private var requestGeneration = 0
-    @State private var error: String?
-    @FocusState private var focused: Bool
-    private var resultsCurrent: Bool { loadedQuery == query }
+    @State private var error: (message: String, append: Bool)?
+    private var searchQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var resultsCurrent: Bool { loadedQuery == searchQuery }
     private var visibleProjects: [Project] {
         guard loadedQuery?.isEmpty == true, let currentProject else { return projects }
         return [currentProject] + projects.filter { $0.id != currentProject.id }
     }
-    private var listHeight: CGFloat { min(max(40, maximumHeight - 43), max(40, CGFloat(visibleProjects.count + (loadedQuery?.isEmpty == true ? 1 : 0) + (hasMore ? 1 : 0)) * 32 + 8)) }
+    private var listHeight: CGFloat { min(max(40, maximumHeight - 43), max(40, CGFloat(visibleProjects.count + (loadedQuery?.isEmpty == true ? 1 : 0) + (hasMore || error != nil ? 1 : 0)) * 32 + 8)) }
     private var selectedBadge: some View {
         Image(nsImage: CodeIcon.check).resizable().frame(width: 8, height: 8).foregroundStyle(.white)
             .frame(width: 12, height: 12).background(Color.blue, in: Circle())
@@ -180,14 +180,28 @@ public struct ProjectSelector: View {
     public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText)); TextField("Search projects…", text: $query, prompt: Text("Search projects…").foregroundStyle(Color(nsColor: CodeColor.mutedText))).textFieldStyle(.plain).font(.system(size: 14)).focused($focused).onSubmit(chooseSelection)
-                    .onKeyPress(.downArrow) { moveSelection(1); return .handled }
-                    .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
+            HStack(spacing: 8) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText))
+                ProjectSearchField(text: $query, move: moveSelection, submit: chooseSelection).frame(maxWidth: .infinity)
             }
                 .frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6)
             Divider().opacity(0.5).frame(height: 1).padding(.horizontal, 12)
             ScrollViewReader { scroll in
                 List {
+                    if let error {
+                        Button(action: retry) {
+                            HStack(spacing: 8) {
+                                Image(nsImage: CodeIcon.refresh).resizable().frame(width: 16, height: 16)
+                                Text("Couldn’t load projects").font(.system(size: 14)).lineLimit(1)
+                                Spacer(minLength: 0)
+                                Text("Retry").font(.system(size: 12))
+                            }.foregroundStyle(Color(nsColor: CodeColor.destructive))
+                                .frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
+                        }.buttonStyle(.plain).disabled(loading).id(Selection.retry).help(error.message)
+                            .accessibilityLabel("Couldn’t load projects. Retry").accessibilityIdentifier("project-selector-retry")
+                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
+                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .retry ? 0.09 : 0)))
+                            .onHover { inside in if inside { selection = .retry } }
+                    }
                     if loadedQuery?.isEmpty == true {
                         Button { if resultsCurrent { choose(nil) } } label: {
                             HStack(spacing: 8) {
@@ -215,10 +229,10 @@ public struct ProjectSelector: View {
                             .accessibilityHint(([project.environment, project.path].filter { !$0.isEmpty }).joined(separator: " · "))
                             .accessibilityAddTraits(project.id == selected ? .isSelected : [])
                             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
-                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .project(project.id) ? 0.09 : project.id == selected ? 0.06 : 0)))
+                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .project(project.id) ? 0.09 : 0)))
                             .onHover { inside in if inside && resultsCurrent { selection = .project(project.id) } }
                     }
-                    if hasMore {
+                    if hasMore && error == nil {
                         Button { Task { await load(append: true) } } label: {
                             HStack(spacing: 8) { Image(nsImage: CodeIcon.more).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText)); Text("More projects").font(.system(size: 14)); Spacer() }
                                 .frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
@@ -231,46 +245,54 @@ public struct ProjectSelector: View {
                 }.id(loadedQuery).listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 32)
                 .padding(4)
                 .overlay(alignment: .top) {
-                    if resultsCurrent && projects.isEmpty && !query.isEmpty { Text("No matching projects.").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(maxWidth: .infinity, maxHeight: .infinity) }
+                    if error == nil && resultsCurrent && projects.isEmpty && !searchQuery.isEmpty { Text("No matching projects.").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(maxWidth: .infinity, maxHeight: .infinity) }
                 }
                 .onChange(of: scrollRequest) { _, _ in if let selection { scroll.scrollTo(selection) } }
             }.frame(height: listHeight)
-            if let error { Text(error).font(.caption).foregroundStyle(.red).padding(8) }
         }.frame(width: 288).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.popover)).presentationBackground(Color(nsColor: CodeColor.popover))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: CodeColor.text).opacity(0.1), lineWidth: 1))
-            .task { focused = true }.task(id: query) {
-                if !query.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+            .onChange(of: query) { _, _ in
+                if searchQuery.isEmpty && resultsCurrent {
+                    selection = currentProject.map { .project($0.id) } ?? .all; scrollRequest += 1
+                }
+            }
+            .task(id: searchQuery) {
+                if !searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }; await load()
             }.accessibilityIdentifier("project-selector")
     }
     private func chooseSelection() {
+        if selection == .retry { retry(); return }
         guard resultsCurrent else { return }
         switch selection {
-        case .all: if query.isEmpty { choose(nil) }
+        case .all: if searchQuery.isEmpty { choose(nil) }
         case .project(let id): if let project = visibleProjects.first(where: { $0.id == id }) { choose(project) }
         case .more: Task { await load(append: true) }
-        case nil: break
+        case .retry, nil: break
         }
     }
+    private func retry() {
+        guard let error, !loading else { return }
+        Task { await load(append: error.append) }
+    }
     private func moveSelection(_ direction: Int) {
-        guard resultsCurrent else { return }
-        let choices: [Selection] = (query.isEmpty ? [.all] : []) + visibleProjects.map { .project($0.id) } + (hasMore ? [.more] : [])
+        let choices: [Selection] = (error == nil ? [] : [.retry]) + (resultsCurrent ? (searchQuery.isEmpty ? [.all] : []) + visibleProjects.map { .project($0.id) } + (hasMore && error == nil ? [.more] : []) : [])
         guard !choices.isEmpty else { return }
         let index = selection.flatMap { choices.firstIndex(of: $0) } ?? (direction > 0 ? -1 : choices.count)
-        selection = choices[min(max(0, index + direction), choices.count - 1)]
+        selection = choices[(index + direction + choices.count) % choices.count]
         scrollRequest += 1
     }
     private func load(append: Bool = false) async {
         guard !append || (!loading && resultsCurrent) else { return }
-        requestGeneration += 1; let generation = requestGeneration, current = query
+        requestGeneration += 1; let generation = requestGeneration, current = searchQuery
         let appending = append && loadedQuery == current
-        loading = true
+        loading = true; error = nil
         defer { if generation == requestGeneration { loading = false } }
         do {
             var request: [String: Any] = ["op": "projects", "query": current, "limit": 80]
             if appending, let last = cursor { request["afterTitle"] = last.title; request["afterId"] = last.id }
             let page: Page<Project> = try await store.call(request)
-            guard generation == requestGeneration, current == query, !Task.isCancelled else { return }
+            guard generation == requestGeneration, current == searchQuery, !Task.isCancelled else { return }
             var picked = currentProject
             if appending, let updated = page.items.first(where: { $0.id == currentProject?.id }) { picked = updated }
             if !appending {
@@ -284,7 +306,7 @@ public struct ProjectSelector: View {
                     }
                 }
             }
-            guard generation == requestGeneration, current == query, !Task.isCancelled else { return }
+            guard generation == requestGeneration, current == searchQuery, !Task.isCancelled else { return }
             currentProject = picked
             var firstAdded: String?
             if appending {
@@ -305,12 +327,64 @@ public struct ProjectSelector: View {
                 if current.isEmpty { selection = currentProject.map { .project($0.id) } ?? .all }
                 else { selection = projects.first.map { .project($0.id) } }
                 scrollRequest += 1
-            } else if selection == .more {
+            } else if selection == .more || selection == .retry {
                 if let firstAdded { selection = .project(firstAdded) }
-                else if !hasMore { selection = visibleProjects.last.map { .project($0.id) } }
+                else if hasMore { selection = .more }
+                else { selection = visibleProjects.last.map { .project($0.id) } }
                 scrollRequest += 1
             }
-        } catch { if generation == requestGeneration, current == query { self.error = error.localizedDescription } }
+        } catch {
+            if generation == requestGeneration, current == searchQuery, !Task.isCancelled {
+                self.error = (error.localizedDescription, appending); selection = .retry; scrollRequest += 1
+            }
+        }
+    }
+}
+
+private struct ProjectSearchField: NSViewRepresentable {
+    @Binding var text: String
+    let move: (Int) -> Void
+    let submit: () -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> Field {
+        let field = Field()
+        field.isBordered = false; field.isBezeled = false; field.drawsBackground = false; field.focusRingType = .none
+        field.font = .systemFont(ofSize: 14); field.textColor = CodeColor.text
+        field.placeholderAttributedString = NSAttributedString(string: "Search projects…", attributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: CodeColor.mutedText])
+        field.usesSingleLineMode = true; field.lineBreakMode = .byClipping
+        field.delegate = context.coordinator; field.setAccessibilityLabel("Search projects"); field.setAccessibilityIdentifier("project-selector-search")
+        return field
+    }
+    func updateNSView(_ field: Field, context: Context) {
+        context.coordinator.owner = self
+        if field.stringValue != text { field.stringValue = text }
+    }
+    final class Field: NSTextField {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
+                window.makeFirstResponder(self)
+            }
+        }
+    }
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var owner: ProjectSearchField
+        init(_ owner: ProjectSearchField) { self.owner = owner }
+        func controlTextDidChange(_ notification: Notification) {
+            if let field = notification.object as? NSTextField { owner.text = field.stringValue }
+        }
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard !textView.hasMarkedText() else { return false }
+            switch command {
+            case #selector(NSResponder.moveDown(_:)): owner.move(1)
+            case #selector(NSResponder.moveUp(_:)): owner.move(-1)
+            case #selector(NSResponder.insertNewline(_:)): owner.submit()
+            default: return false
+            }
+            return true
+        }
     }
 }
 
