@@ -58,14 +58,19 @@ actor ProjectIconCache {
         let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
         let options: CFDictionary = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 48, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
         if let source, let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options) { return thumbnail }
-        // ImageIO does not thumbnail SVG. AppKit's native SVG representation
-        // renders directly into the requested small bitmap.
+        // An explicit pixel bitmap avoids NSImage's ambient Retina backing scale.
         guard url.pathExtension.lowercased() == "svg", let vector = NSImage(data: data),
+              vector.size.width.isFinite, vector.size.height.isFinite,
               vector.size.width > 0, vector.size.height > 0 else { return nil }
         let scale = 48 / max(vector.size.width, vector.size.height)
-        var rect = NSRect(x: 0, y: 0, width: ceil(vector.size.width * scale), height: ceil(vector.size.height * scale))
-        guard let image = vector.cgImage(forProposedRect: &rect, context: nil, hints: nil), image.width <= 48, image.height <= 48 else { return nil }
-        return image
+        let width = min(48, max(1, Int(ceil(vector.size.width * scale)))), height = min(48, max(1, Int(ceil(vector.size.height * scale))))
+        guard let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                     space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: bitmap, flipped: false)
+        vector.draw(in: NSRect(x: 0, y: 0, width: width, height: height), from: .zero, operation: .copy, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        return bitmap.makeImage()
     }
 }
 

@@ -137,4 +137,28 @@ final class ProjectIconTests: XCTestCase {
         XCTAssertLessThanOrEqual(try XCTUnwrap(textRows.last), 48)
     }
 
+    @MainActor func testSVGIconDrawsAtOneAndTwoBackingScales() async throws {
+        _ = NSApplication.shared
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        try Data("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><rect width=\"32\" height=\"32\" fill=\"#00ff00\"/></svg>".utf8).write(to: root.appendingPathComponent("favicon.svg"))
+        let view = ProjectIconView(frame: NSRect(x: 0, y: 0, width: 16, height: 16))
+        view.configure(project(root)); defer { view.reset() }
+        for _ in 0..<40 { if view.image != nil { break }; try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNotNil(view.image, "A Retina display must not cause SVG loading to fall back to a monogram")
+        for scale in [1, 2] {
+            let size = 16 * scale
+            let context = try XCTUnwrap(CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+            view.draw(view.bounds)
+            NSGraphicsContext.restoreGraphicsState()
+            let rendered = try XCTUnwrap(context.makeImage())
+            let sample = try pixel(rendered)
+            XCTAssertGreaterThan(sample[1], 240)
+            XCTAssertLessThan(sample[0], 10); XCTAssertLessThan(sample[2], 10)
+            XCTAssertEqual(view.bounds.size, NSSize(width: 16, height: 16))
+        }
+    }
+
 }
