@@ -25,7 +25,7 @@ actor ProjectIconCache {
     func entry(for key: Key) -> Entry? {
         guard !Task.isCancelled else { return nil }
         if let entry = cached(for: key) { return entry }
-        let image = Self.candidates(key).lazy.compactMap(Self.load).first
+        let image = Self.candidates(key).lazy.compactMap(Self.load).first ?? Self.sourceIcon(key)
         let grayscale = image.flatMap(Self.grayscale)
         return entries.withLock { entries in
             let now = ProcessInfo.processInfo.systemUptime
@@ -69,13 +69,73 @@ actor ProjectIconCache {
                 ".idea/icon.svg", "Resources/AppIcon.icns", "AppIcon.icns",
                 // Preserve previously supported locations after T3's ordered candidates.
                 "static/favicon.svg", "static/favicon.ico", "static/favicon.png",
-                "app/favicon.svg", "src/app/favicon.svg", "src/app/favicon.png",
-                "web/favicon.png"
+                "app/favicon.svg", "src/app/favicon.svg", "src/app/favicon.png"
             ] {
                 urls.append(localRoot.appendingPathComponent(path))
             }
         }
         return urls
+    }
+    // T3 checks source-declared local icons after standard filenames. Read only a
+    // bounded prefix, once per cache fill; no source parsing occurs during drawing.
+    private static func sourceIcon(_ key: Key) -> CGImage? {
+        let path = (key.path as NSString).expandingTildeInPath
+        guard path.hasPrefix("/") else { return nil }
+        let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        for source in ["index.html", "public/index.html", "app/routes/__root.tsx", "src/routes/__root.tsx", "app/root.tsx", "src/root.tsx", "src/index.html"] {
+            guard let text = sourcePrefix(root.appendingPathComponent(source)), let href = iconHref(text) else { continue }
+            let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
+            let relative = trimmed.hasPrefix("/") ? String(trimmed.dropFirst()) : trimmed
+            for candidate in ["public/" + relative, relative] {
+                let url = root.appendingPathComponent(candidate).standardizedFileURL
+                guard url.path.hasPrefix(prefix) else { continue }
+                if let image = load(url) { return image }
+            }
+        }
+        return load(root.appendingPathComponent("web/favicon.png"))
+    }
+    private static func sourcePrefix(_ url: URL) -> String? {
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else { return nil }
+        var data = Data(count: Int(min(info.st_size, 131_072)))
+        let count = data.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+        guard count > 0 else { return nil }
+        return String(decoding: data.prefix(count), as: UTF8.self)
+    }
+    private static let linkPattern = try! NSRegularExpression(pattern: #"<link\b[^<>]*>"#, options: .caseInsensitive)
+    private static let attributePattern = try! NSRegularExpression(pattern: #"([^\t\n\f\r "'<>/=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r >]+)))?"#)
+    private static let relPattern = try! NSRegularExpression(pattern: #"\brel\s*:\s*(?:"(?:[^"]*[\t\n\f\r ])?icon(?=[\t\n\f\r "])|'(?:[^']*[\t\n\f\r ])?icon(?=[\t\n\f\r ']))"#, options: .caseInsensitive)
+    private static let hrefPattern = try! NSRegularExpression(pattern: #"\bhref\s*:\s*["']([^"'?]+)"#, options: .caseInsensitive)
+    private static func iconHref(_ source: String) -> String? {
+        let text = source as NSString
+        for link in linkPattern.matches(in: source, range: NSRange(location: 0, length: text.length)) {
+            let tag = text.substring(with: NSRange(location: link.range.location + 5, length: link.range.length - 5))
+            let attributes = tag as NSString
+            var values: [String: (value: String, quoted: Bool)] = [:]
+            for match in attributePattern.matches(in: tag, range: NSRange(location: 0, length: attributes.length)) {
+                let name = attributes.substring(with: match.range(at: 1)).lowercased()
+                guard values[name] == nil else { continue }
+                let group = (2...4).first { match.range(at: $0).location != NSNotFound }
+                values[name] = (group.map { attributes.substring(with: match.range(at: $0)) } ?? "", group == 2 || group == 3)
+            }
+            guard values["rel"]?.value.lowercased().split(whereSeparator: { "\t\n\u{c}\r ".contains($0) }).contains("icon") == true,
+                  let href = values["href"], href.quoted || !href.value.hasPrefix("{") else { continue }
+            let path = href.value.components(separatedBy: "?")[0]
+            if !path.isEmpty { return path }
+        }
+        for fragment in source.split(separator: "}") {
+            let run = String(fragment)
+            let text = run as NSString
+            let range = NSRange(location: 0, length: text.length)
+            guard relPattern.firstMatch(in: run, range: range) != nil,
+                  let match = hrefPattern.firstMatch(in: run, range: range) else { continue }
+            return text.substring(with: match.range(at: 1))
+        }
+        return nil
     }
     private static func load(_ url: URL) -> CGImage? {
         let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
@@ -128,12 +188,16 @@ final class ProjectIconView: NSImageView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         imageScaling = .scaleProportionallyUpOrDown
-        wantsLayer = true; layer?.cornerRadius = 4; layer?.masksToBounds = true
+        wantsLayer = true; layer?.masksToBounds = true
         setAccessibilityElement(false)
     }
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
     override var intrinsicContentSize: NSSize { NSSize(width: 16, height: 16) }
+    override func layout() {
+        super.layout()
+        layer?.cornerRadius = bounds.width / 4
+    }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     func configure(_ project: Project) {
         let next = ProjectIconCache.Key(project), now = ProcessInfo.processInfo.systemUptime

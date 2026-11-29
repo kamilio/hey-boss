@@ -287,6 +287,17 @@ private struct ComposerField: NSViewRepresentable {
     final class Editor: NSTextView {
         private let inputUndo = UndoManager()
         override var undoManager: UndoManager? { inputUndo }
+        @objc func undo(_ sender: Any?) {
+            if isEditable, !hasMarkedText(), inputUndo.canUndo { inputUndo.undo() }
+        }
+        @objc func redo(_ sender: Any?) {
+            if isEditable, !hasMarkedText(), inputUndo.canRedo { inputUndo.redo() }
+        }
+        override func validateMenuItem(_ item: NSMenuItem) -> Bool {
+            if item.action == #selector(undo(_:)) { return isEditable && !hasMarkedText() && inputUndo.canUndo }
+            if item.action == #selector(redo(_:)) { return isEditable && !hasMarkedText() && inputUndo.canRedo }
+            return super.validateMenuItem(item)
+        }
         var threadID: String?
         var history: [TranscriptItem] = []
         var readPrompt: ((String, String) async -> String?)?

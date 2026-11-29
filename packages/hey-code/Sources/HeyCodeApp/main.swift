@@ -69,10 +69,11 @@ import HeyCode
     func seed(_ store: HistoryStore) async throws {
         let icons = URL(fileURLWithPath: value("--fixture")!).appendingPathExtension("icons")
         let faviconProject = icons.appendingPathComponent("poe")
-        try FileManager.default.createDirectory(at: faviconProject, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: faviconProject.appendingPathComponent("public"), withIntermediateDirectories: true)
+        try Data(#"<link rel="icon" href="/brand.svg">"#.utf8).write(to: faviconProject.appendingPathComponent("index.html"))
         let customIcon = icons.appendingPathComponent("orchestrator.svg")
         try Data("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><rect width=\"32\" height=\"32\" rx=\"8\" fill=\"#5261d8\"/><path d=\"m12 10-6 6 6 6m8-12 6 6-6 6\" fill=\"none\" stroke=\"white\" stroke-width=\"3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>".utf8).write(to: customIcon)
-        try Data("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><rect width=\"32\" height=\"32\" rx=\"8\" fill=\"#df704c\"/><path d=\"M8 8h16v12H14l-6 5Z\" fill=\"white\"/></svg>".utf8).write(to: faviconProject.appendingPathComponent("favicon.svg"))
+        try Data("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><rect width=\"32\" height=\"32\" rx=\"8\" fill=\"#df704c\"/><path d=\"M8 8h16v12H14l-6 5Z\" fill=\"white\"/></svg>".utf8).write(to: faviconProject.appendingPathComponent("public/brand.svg"))
         let titles = ["Orchestrator", "Poe", "Personal tools", "Design system"]
         let ids = ["core", "poe", "tools", "design"]
         let names = [["Project navigation", "Session recovery", "Subagent conversations", "Streaming performance"], ["Polish the composer", "Keyboard focus", "Safari scroll recovery"], ["Calendar sync", "Voice command routing", "Clipboard history"], ["Component colors", "Responsive navigation", "Typography cleanup"]]
@@ -991,6 +992,7 @@ import HeyCode
             editMenu.performActionForItem(at: pasteIndex)
             try await Task.sleep(for: .milliseconds(150))
             guard window.firstResponder === typingComposer, conversation.draft.hasSuffix("\nPasted from Edit → Paste.") else { throw CodeError(message: "Edit menu Paste did not append to the draft") }
+            try await verifyComposerEditMenu(window, conversation: conversation)
             guard let refreshIndex = navigation.groups.firstIndex(where: { $0.project.id == "poe" }), refreshIndex >= 6 else { throw CodeError(message: "Refresh fixture must be beyond the initial project prefetch") }
             let refreshProject = navigation.groups[refreshIndex]
             if !refreshProject.loaded { await navigation.load(refreshProject) }
@@ -1140,6 +1142,36 @@ import HeyCode
         let frame = window.contentView?.superview
         frame?.wantsLayer = true; frame?.layer?.cornerRadius = 12; frame?.layer?.masksToBounds = true
     }
+    func verifyComposerEditMenu(_ window: NSWindow, conversation: ConversationModel) async throws {
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let saved = conversation.draft
+        defer { conversation.draft = saved }
+        conversation.draft = "- item"
+        try await Task.sleep(for: .milliseconds(150))
+        window.contentView?.layoutSubtreeIfNeeded()
+        guard let content = window.contentView,
+              let editor = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }),
+              window.makeFirstResponder(editor),
+              let tab = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48) else { throw CodeError(message: "Native edit menu fixture is unavailable") }
+        editor.setSelectedRange(NSRange(location: 6, length: 0))
+        window.sendEvent(tab)
+        try await Task.sleep(for: .milliseconds(50))
+        guard conversation.draft == "  - item", editor.selectedRange() == NSRange(location: 8, length: 0), editor.undoManager?.canUndo == true else { throw CodeError(message: "Native edit menu fixture did not register its list edit") }
+        let shortcuts: [(redo: Bool, key: String, code: UInt16, modifiers: NSEvent.ModifierFlags)] = [
+            (false, "z", 6, .command), (true, "Z", 6, [.command, .shift]),
+            (false, "z", 6, .command), (true, "y", 16, .command),
+        ]
+        for shortcut in shortcuts {
+            let redo = shortcut.redo
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: shortcut.modifiers, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: shortcut.key, charactersIgnoringModifiers: shortcut.key, isARepeat: false, keyCode: shortcut.code),
+                  NSApp.mainMenu?.performKeyEquivalent(with: event) == true else { throw CodeError(message: "Native Edit menu did not handle \(shortcut.modifiers.contains(.shift) ? "Shift+" : "")Cmd+\(shortcut.key.uppercased())") }
+            try await Task.sleep(for: .milliseconds(50))
+            guard conversation.draft == (redo ? "  - item" : "- item"),
+                  editor.selectedRange() == NSRange(location: redo ? 8 : 6, length: 0),
+                  window.firstResponder === editor else { throw CodeError(message: "Native \(redo ? "Redo" : "Undo") (\(shortcut.key)) did not restore the composer text, caret, and focus: draft=\(String(reflecting: conversation.draft)), selection=\(editor.selectedRange()), focused=\(window.firstResponder === editor), target=\(String(describing: NSApp.target(forAction: Selector(redo ? "redo:" : "undo:"))))") }
+        }
+        print("NATIVE_COMPOSER_EDIT_MENU passed")
+    }
     func capture(_ window: NSWindow, path: String) async throws {
         let bitmap = try captureBitmap(window)
         guard let data = bitmap.representation(using: .png, properties: [:]) else { throw CodeError(message: "Could not encode native capture") }
@@ -1178,6 +1210,12 @@ let delegate = AppDelegate(); app.delegate = delegate
 let menu = NSMenu(), appItem = NSMenuItem(), appMenu = NSMenu()
 appMenu.addItem(withTitle: "Quit hey-code", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"); appItem.submenu = appMenu; menu.addItem(appItem)
 let editItem = NSMenuItem(), editMenu = NSMenu(title: "Edit")
+editMenu.addItem(withTitle: "Undo", action: Selector("undo:"), keyEquivalent: "z")
+let redo = editMenu.addItem(withTitle: "Redo", action: Selector("redo:"), keyEquivalent: "Z")
+redo.keyEquivalentModifierMask = [.command, .shift]
+let alternateRedo = editMenu.addItem(withTitle: "Redo", action: Selector("redo:"), keyEquivalent: "y")
+alternateRedo.isHidden = true; alternateRedo.allowsKeyEquivalentWhenHidden = true
+editMenu.addItem(.separator())
 for (title, action, key) in [("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] { editMenu.addItem(withTitle: title, action: Selector(action), keyEquivalent: key) }
 editItem.submenu = editMenu; menu.addItem(editItem); app.mainMenu = menu
 if CommandLine.arguments.contains("--help") { print("hey-code --database PATH\nhey-code --fixture PATH [--screenshots DIRECTORY]") } else { app.run() }

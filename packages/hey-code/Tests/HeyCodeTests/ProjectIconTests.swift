@@ -122,6 +122,68 @@ final class ProjectIconTests: XCTestCase {
             try FileManager.default.removeItem(at: target)
         }
     }
+    func testDeclaredLocalIconsPrecedeWebFallbackAndFollowT3AttributeRules() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        try png(root.appendingPathComponent("public/brand.png"), red: 0, green: 1)
+        try png(root.appendingPathComponent("web/favicon.png"), red: 1, green: 0)
+        let source = root.appendingPathComponent("index.html")
+        for (html, declared) in [
+            (#"<link href='/brand.png?v=2' rel="shortcut ICON">"#, true),
+            (#"<link rel=icon href=/brand.png>"#, true),
+            (#"<link rel="icon" href="/brand.png" href="/missing.png">"#, true),
+            (#"<link rel="stylesheet" rel="icon" href="/brand.png">"#, false),
+            (#"<link rel="apple-touch-icon" href="/brand.png">"#, false),
+            (#"<link rel="icon" href={brand}>"#, false),
+            (#"<link rel="icon" href="/missing.png"><link rel="icon" href="/brand.png">"#, false),
+            (#"<link rel="icon" href="https://example.com/brand.png">"#, false),
+            (#"{ rel: "shortcut icon", href: "/brand.png?v=2" }"#, true)
+        ] {
+            try Data(html.utf8).write(to: source)
+            let image = await ProjectIconCache().entry(for: .init(project(root)))?.image
+            XCTAssertGreaterThan(try pixel(XCTUnwrap(image))[declared ? 1 : 0], 240, html)
+        }
+        try png(root.appendingPathComponent("favicon.png"), red: 1, green: 0)
+        let known = await ProjectIconCache().entry(for: .init(project(root)))?.image
+        XCTAssertGreaterThan(try pixel(XCTUnwrap(known))[0], 240, "Known filenames must still win over declarations")
+    }
+    func testDeclaredIconSourcesAreOrderedBoundedAndStayInsideTheProject() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        try png(root.appendingPathComponent("public/brand.png"), red: 0, green: 1)
+        try png(root.appendingPathComponent("public/other.png"), red: 1, green: 0)
+        try png(root.appendingPathComponent("brand.png"), red: 1, green: 0)
+        let sources = ["index.html", "public/index.html", "app/routes/__root.tsx", "src/routes/__root.tsx", "app/root.tsx", "src/root.tsx", "src/index.html"]
+        for (index, path) in sources.enumerated() {
+            let target = root.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let href = index % 2 == 0 ? "/brand.png" : "/other.png"
+            try Data("{ rel: 'icon', href: '\(href)' }".utf8).write(to: target)
+        }
+        for (index, path) in sources.enumerated() {
+            let image = await ProjectIconCache().entry(for: .init(project(root)))?.image
+            XCTAssertGreaterThan(try pixel(XCTUnwrap(image))[index % 2 == 0 ? 1 : 0], 240, "Expected declared icon from \(path), with public/ preferred")
+            try FileManager.default.removeItem(at: root.appendingPathComponent(path))
+        }
+        let source = root.appendingPathComponent("index.html")
+        try Data(#"<link rel="icon" href="/public/brand.png">"#.utf8).write(to: source)
+        let rootRelative = await ProjectIconCache().entry(for: .init(project(root)))?.image
+        XCTAssertGreaterThan(try pixel(XCTUnwrap(rootRelative))[1], 240, "A path absent from public/ must also be tried from the project root")
+        let declaration = #"<link rel="icon" href="/brand.png">"#
+        try Data((declaration + String(repeating: " ", count: 131_072)).utf8).write(to: source)
+        let prefix = await ProjectIconCache().entry(for: .init(project(root)))?.image
+        XCTAssertGreaterThan(try pixel(XCTUnwrap(prefix))[1], 240, "Large source files are read only up to the scan limit")
+        try Data((String(repeating: " ", count: 131_072) + declaration).utf8).write(to: source)
+        let beyond = await ProjectIconCache().entry(for: .init(project(root)))?.image
+        XCTAssertNil(beyond, "Declarations outside the bounded prefix must not be scanned")
+        let outside = try directory(); defer { try? FileManager.default.removeItem(at: outside) }
+        try png(outside.appendingPathComponent("brand.png"), red: 0, green: 1)
+        try Data("<link rel='icon' href='../../\(outside.lastPathComponent)/brand.png'>".utf8).write(to: source)
+        let escaped = await ProjectIconCache().entry(for: .init(project(root)))?.image
+        XCTAssertNil(escaped, "A source declaration must not resolve outside its project")
+        try FileManager.default.removeItem(at: source)
+        XCTAssertEqual(mkfifo(source.path, mode_t(0o600)), 0)
+        let pipe = await ProjectIconCache().entry(for: .init(project(root)))?.image
+        XCTAssertNil(pipe, "A named pipe must be skipped without waiting for a writer")
+    }
     func testConcurrentRequestsAndMissingFilesUseBoundedCache() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         let cache = ProjectIconCache(), key = ProjectIconCache.Key(project(root))

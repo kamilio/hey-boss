@@ -168,6 +168,10 @@ final class ComposerEditingTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(200))
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         let editor = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        let undoItem = NSMenuItem(title: "Undo", action: Selector("undo:"), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "Redo", action: Selector("redo:"), keyEquivalent: "z")
+        func undo() { XCTAssertTrue(editor.tryToPerform(Selector("undo:"), with: nil)) }
+        func redo() { XCTAssertTrue(editor.tryToPerform(Selector("redo:"), with: nil)) }
         XCTAssertTrue(window.makeFirstResponder(editor))
         editor.setSelectedRange(NSRange(location: 6, length: 0))
         func tab(_ modifiers: NSEvent.ModifierFlags = [], repeating: Bool = false) async throws {
@@ -179,13 +183,15 @@ final class ComposerEditingTests: XCTestCase {
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 8, length: 0))
         XCTAssertTrue(window.firstResponder === editor)
         XCTAssertTrue(editor.undoManager?.canUndo ?? false)
+        XCTAssertTrue(editor.validateMenuItem(undoItem)); XCTAssertFalse(editor.validateMenuItem(redoItem))
         editor.insertText("!", replacementRange: NSRange(location: NSNotFound, length: 0)); editor.breakUndoCoalescing()
-        editor.undoManager?.undo(); try await Task.sleep(for: .milliseconds(50))
+        undo(); try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(conversation.draft, "  - item", "Typing after a list edit must undo separately")
-        editor.undoManager?.undo(); try await Task.sleep(for: .milliseconds(50))
+        undo(); try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(conversation.draft, "- item")
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 6, length: 0))
-        editor.undoManager?.redo(); try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(editor.validateMenuItem(undoItem)); XCTAssertTrue(editor.validateMenuItem(redoItem))
+        redo(); try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(conversation.draft, "  - item")
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 8, length: 0))
         editor.setSelectedRange(NSRange(location: 8, length: 0))
@@ -202,10 +208,10 @@ final class ComposerEditingTests: XCTestCase {
         try await tab(.shift)
         XCTAssertEqual(conversation.draft, "1. parent\n2. child\n3. following")
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 17, length: 0))
-        editor.undoManager?.undo(); try await Task.sleep(for: .milliseconds(50))
+        undo(); try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(conversation.draft, "1. parent\n  7. child\n2. following", "Indentation and sibling renumbering must undo together")
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 19, length: 0))
-        editor.undoManager?.redo(); try await Task.sleep(for: .milliseconds(50))
+        redo(); try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(conversation.draft, "1. parent\n2. child\n3. following")
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 17, length: 0))
 
@@ -223,6 +229,7 @@ final class ComposerEditingTests: XCTestCase {
         XCTAssertEqual(conversation.draft, "- item\t")
         XCTAssertTrue(window.firstResponder === editor)
         editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertFalse(editor.validateMenuItem(undoItem)); XCTAssertFalse(editor.validateMenuItem(redoItem))
         try await tab()
         XCTAssertTrue(conversation.draft.hasPrefix("- item"), "Composition must not trigger list indentation")
         XCTAssertTrue(window.firstResponder === editor)
@@ -230,6 +237,7 @@ final class ComposerEditingTests: XCTestCase {
         let draft = conversation.draft
         await conversation.open("other"); try await Task.sleep(for: .milliseconds(75))
         XCTAssertFalse(editor.undoManager?.canUndo ?? true, "List edits must not undo into another conversation")
+        XCTAssertFalse(editor.validateMenuItem(undoItem)); XCTAssertFalse(editor.validateMenuItem(redoItem))
         await conversation.open("t"); try await Task.sleep(for: .milliseconds(75))
         XCTAssertEqual(conversation.draft, draft)
         XCTAssertFalse(editor.undoManager?.canUndo ?? true)
