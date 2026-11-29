@@ -308,6 +308,11 @@ import HeyCode
         palette.appearance = NSAppearance(named: .aqua)
         try await Task.sleep(for: .milliseconds(200)); try await capture(palette, path: directory + "/native-command-palette-light.png")
         palette.appearance = NSAppearance(named: .darkAqua)
+        search.setMarkedText("候補", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 0))
+        try await Task.sleep(for: .milliseconds(200))
+        guard search.hasMarkedText() else { throw CodeError(message: "Command search lost composition during its appearance update") }
+        try await capture(palette, path: directory + "/native-command-composition.png")
+        search.unmarkText(); search.selectAll(nil)
         search.insertText("native", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(400))
         try await capture(palette, path: directory + "/native-command-search.png")
@@ -422,6 +427,11 @@ import HeyCode
         guard let selectorContent = selector.contentView,
               let searchField = descendants(selectorContent).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "project-selector-search" }),
               selector.makeFirstResponder(searchField), let field = selector.firstResponder as? NSTextView else { throw CodeError(message: "Project selector search did not receive focus") }
+        field.setMarkedText("候補", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 0))
+        try await Task.sleep(for: .milliseconds(200))
+        guard field.hasMarkedText() else { throw CodeError(message: "Project search lost composition before capture") }
+        try await captureSelector("native-project-composition")
+        field.unmarkText(); field.selectAll(nil)
         field.insertText("Poe", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(300)); try await captureSelector("native-project-search")
         field.selectAll(nil); field.insertText("no-matching-fixture-result", replacementRange: NSRange(location: NSNotFound, length: 0))

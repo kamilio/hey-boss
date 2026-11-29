@@ -1,0 +1,76 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import HeyCode
+
+final class PickerSearchTests: XCTestCase {
+    @MainActor func testViewUpdatesPreserveCompositionAndHonorExplicitResets() async throws {
+        _ = NSApplication.shared
+        var text = "Pro", focusRequest = 0
+        func search() -> PickerSearchField {
+            PickerSearchField(text: Binding(get: { text }, set: { text = $0 }), label: "Projects", identifier: "picker-search-test", focusRequest: focusRequest, command: { _ in false })
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 80), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: search()); window.contentView = host
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(100))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        editor.insertText("x", replacementRange: NSRange(location: 3, length: 0))
+        XCTAssertEqual(text, "Prox")
+        text = "Pro"; host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(editor.string, "Pro", "A reset before the next render must replace the native edit")
+        editor.setMarkedText("候補", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 3, length: 0))
+        let selection = editor.selectedRange()
+        host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(editor.hasMarkedText(), "Unrelated updates must preserve unfinished composition")
+        XCTAssertEqual(editor.string, "Pro候補")
+        XCTAssertEqual(editor.selectedRange(), selection)
+        focusRequest += 1; host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(editor.hasMarkedText(), "Refocusing the same editor must preserve composition")
+        XCTAssertEqual(editor.selectedRange(), selection)
+        text = ""; host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(editor.string, "", "An explicit mode reset must still clear the native input")
+        XCTAssertFalse(editor.hasMarkedText())
+        XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        focusRequest += 1; host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(window.firstResponder === editor, "A new focus request must still restore an inactive input")
+    }
+
+    @MainActor func testResultsArrivingInProjectAndCommandPickersPreserveComposition() async throws {
+        _ = NSApplication.shared
+        for commands in [false, true] {
+            let store = try await HistoryStore(path: ":memory:")
+            try await store.write(["projects": [["id": "a", "title": "Alpha"], ["id": "b", "title": "Beta"]]])
+            let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+            let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+            defer { release.signal() }
+            XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+            var actions = 0
+            let content: AnyView = commands
+                ? AnyView(CommandPalette(store: store, startsWithProjects: true, open: { _ in actions += 1 }, chooseProject: { _ in actions += 1 }, newThread: { _ in actions += 1 }))
+                : AnyView(ProjectSelector(store: store, selected: nil) { _ in actions += 1 })
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: commands ? 576 : 288, height: 320), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let host = NSHostingView(rootView: content); window.contentView = host
+            window.makeKeyAndOrderFront(nil); defer { window.close() }
+            try await Task.sleep(for: .milliseconds(180))
+            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+            func rows() -> Int { descendants(host).compactMap { $0 as? NSTableView }.first?.numberOfRows ?? 0 }
+            XCTAssertLessThan(rows(), 3, "The result request must still be held")
+            let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+            editor.setMarkedText("候補", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 0))
+            let selection = editor.selectedRange()
+            release.signal(); await held.value
+            try await Task.sleep(for: .milliseconds(250)); host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(rows(), 3, "The pending project results must have arrived")
+            XCTAssertTrue(editor.hasMarkedText(), "Arriving results must preserve composition in \(commands ? "commands" : "projects")")
+            XCTAssertEqual(editor.string, "候補")
+            XCTAssertEqual(editor.selectedRange(), selection)
+            XCTAssertTrue(window.firstResponder === editor)
+            XCTAssertEqual(actions, 0)
+            editor.unmarkText()
+        }
+    }
+}
