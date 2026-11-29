@@ -4,6 +4,46 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testUserBubblesFitTextAlignRightAndWrapAfterResize() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        let messages = ["Yes.", "An assistant response.", String(repeating: "Keep the native transcript fast and readable. ", count: 12), "First line\n第二行 🦀\nA third line", String(repeating: "abcdefghij", count: 50)]
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex"]], "messages": messages.enumerated().map { ["threadId": "t", "id": "m\($0.offset)", "kind": $0.offset == 1 ? "assistant" : "user", "text": $0.element] }])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await conversation.open("t")
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(200))
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first { !($0 is NSOutlineView) })
+        func show(_ row: Int) async throws -> NSView {
+            table.scrollRowToVisible(row)
+            try await Task.sleep(for: .milliseconds(150))
+            window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            return try XCTUnwrap(table.view(atColumn: 0, row: row, makeIfNecessary: false))
+        }
+        func body(_ cell: NSView) throws -> NSTextView { try XCTUnwrap(cell.subviews.compactMap { $0 as? NSTextView }.first) }
+        for width: CGFloat in [1260, 800, 1260] {
+            window.setContentSize(NSSize(width: width, height: 880))
+            let assistant = try body(await show(1))
+            let assistantRect = assistant.convert(assistant.bounds, to: table)
+            for row in [0, 2, 3, 4] {
+                let cell = try await show(row), text = try body(cell)
+                let bubble = try XCTUnwrap(cell.subviews.first { ($0.layer?.cornerRadius ?? 0) > 0 })
+                let rect = bubble.convert(bubble.bounds, to: table)
+                XCTAssertEqual(rect.maxX, assistantRect.maxX, accuracy: 1, "User messages share the transcript's right edge")
+                XCTAssertLessThanOrEqual(rect.width, assistantRect.width * 0.8 + 1)
+                if row == 0 { XCTAssertLessThan(rect.width, assistantRect.width / 2, "Short replies shrink to their text") }
+                XCTAssertEqual(text.frame.minX - bubble.frame.minX, 12, accuracy: 1)
+                XCTAssertEqual(bubble.frame.maxX - text.frame.maxX, 12, accuracy: 1)
+                let container = try XCTUnwrap(text.textContainer), layout = try XCTUnwrap(text.layoutManager)
+                layout.ensureLayout(for: container)
+                XCTAssertLessThanOrEqual(layout.usedRect(for: container).height, text.bounds.height + 1, "Wrapped text must fit the measured row")
+                XCTAssertLessThanOrEqual(layout.usedRect(for: container).width, text.bounds.width + 1)
+                XCTAssertEqual(text.string, messages[row])
+            }
+        }
+    }
     @MainActor func testAppearanceChangesUpdateExistingMessageSurfaceWithoutReloadingText() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
@@ -18,7 +58,7 @@ final class NativeViewTests: XCTestCase {
         let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first { !($0 is NSOutlineView) })
         let cell = try XCTUnwrap(table.view(atColumn: 0, row: 0, makeIfNecessary: false))
         let text = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSTextView }.first)
-        let bubble = try XCTUnwrap(cell.subviews.first { $0.layer?.cornerRadius == 13 })
+        let bubble = try XCTUnwrap(cell.subviews.first { ($0.layer?.cornerRadius ?? 0) > 0 })
         text.setSelectedRange(NSRange(location: 5, length: 4))
         for name in [NSAppearance.Name.darkAqua, .aqua] {
             window.appearance = NSAppearance(named: name)
@@ -872,24 +912,26 @@ final class NativeViewTests: XCTestCase {
     }
     @MainActor func testTruncationChangeWithIdenticalExcerptUpdatesNativeRow() async throws {
         _ = NSApplication.shared
-        let store = try await HistoryStore(path: ":memory:")
-        let text = String(repeating: "x", count: 8192)
-        try await store.write(["projects": [["id": "p", "title": "Native"]], "threads": [["id": "t", "projectId": "p", "title": "Streaming", "provider": "codex"]], "messages": [["threadId": "t", "id": "m", "kind": "assistant", "text": text]]])
-        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
-        await navigation.refresh(); await conversation.open("t")
-        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
-        window.orderFront(nil); defer { window.close() }
-        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-        func fullMessageButtons() -> [NSButton] { window.contentView.map { descendants($0).compactMap { $0 as? NSButton }.filter { $0.title == "Show full message…" } } ?? [] }
-        try await Task.sleep(for: .milliseconds(150))
-        XCTAssertTrue(fullMessageButtons().allSatisfy(\.isHidden))
-        try await store.write(["messages": [["threadId": "t", "id": "m", "kind": "assistant", "text": text + "tail"]]])
-        await conversation.refreshLatest()
-        for _ in 0..<50 {
-            if fullMessageButtons().contains(where: { !$0.isHidden }) { break }
-            try await Task.sleep(for: .milliseconds(10))
+        for kind in ["assistant", "user"] {
+            let store = try await HistoryStore(path: ":memory:")
+            let text = String(repeating: "x", count: 8192)
+            try await store.write(["projects": [["id": "p", "title": "Native"]], "threads": [["id": "t", "projectId": "p", "title": "Streaming", "provider": "codex"]], "messages": [["threadId": "t", "id": "m", "kind": kind, "text": text]]])
+            let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+            await navigation.refresh(); await conversation.open("t")
+            let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+            window.orderFront(nil); defer { window.close() }
+            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+            func fullMessageButtons() -> [NSButton] { window.contentView.map { descendants($0).compactMap { $0 as? NSButton }.filter { $0.title == "Show full message…" } } ?? [] }
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertTrue(fullMessageButtons().allSatisfy(\.isHidden))
+            try await store.write(["messages": [["threadId": "t", "id": "m", "kind": kind, "text": text + "tail"]]])
+            await conversation.refreshLatest()
+            for _ in 0..<50 {
+                if fullMessageButtons().contains(where: { !$0.isHidden }) { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(conversation.items.first?.text, text)
+            XCTAssertTrue(fullMessageButtons().contains(where: { !$0.isHidden }), "A newly truncated message must expose its full-text control even when the excerpt is unchanged")
         }
-        XCTAssertEqual(conversation.items.first?.text, text)
-        XCTAssertTrue(fullMessageButtons().contains(where: { !$0.isHidden }), "A newly truncated message must expose its full-text control even when the excerpt is unchanged")
     }
 }

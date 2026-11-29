@@ -333,7 +333,7 @@ private struct TranscriptTable: NSViewRepresentable {
         weak var table: NSTableView?; weak var scroll: NSScrollView?
         var items: [TranscriptItem] = [], revision = -1, expanded = Set<String>()
         var threadID: String?
-        var cache: [String: (source: String, kind: String, attributed: NSAttributedString)] = [:]
+        var cache: [String: (source: String, kind: String, attributed: NSAttributedString, naturalWidth: CGFloat?)] = [:]
         var heights: [String: (width: CGFloat, height: CGFloat, truncated: Bool)] = [:]
         var pendingHeights = Set<String>(), heightUpdateScheduled = false
         struct Position { var id: String?; var offset: CGFloat; var bottom: Bool }
@@ -358,11 +358,12 @@ private struct TranscriptTable: NSViewRepresentable {
         func text(_ item: TranscriptItem) -> NSAttributedString {
             if let cached = cache[item.id], cached.source == item.text, cached.kind == item.kind { return cached.attributed }
             let value = transcriptText(item.text, kind: item.kind)
-            cache[item.id] = (item.text, item.kind, value); return value
+            cache[item.id] = (item.text, item.kind, value, nil); return value
         }
         func collapsed(_ item: TranscriptItem) -> Bool { ["tool", "reasoning"].contains(item.kind) && !expanded.contains(item.id) }
         func width(_ table: NSTableView, for item: TranscriptItem) -> CGFloat {
-            max(100, min(736, (scroll?.bounds.width ?? table.bounds.width) - 96) - (item.kind == "user" ? 24 : 0))
+            let content = max(100, min(736, (scroll?.bounds.width ?? table.bounds.width) - 96))
+            return item.kind == "user" ? content * 0.8 - 24 : content
         }
         func cachedHeight(_ item: TranscriptItem, width: CGFloat) -> CGFloat? {
             guard let cached = heights[item.id], cached.width == width, cached.truncated == item.truncated,
@@ -382,7 +383,13 @@ private struct TranscriptTable: NSViewRepresentable {
             guard cachedHeight(item, width: width) == nil else { return }
             if pendingPosition == nil { pendingPosition = position() }
             let framesetter = CTFramesetterCreateWithAttributedString(text(item))
-            let size = CTFramesetterSuggestFrameSizeWithConstraints(framesetter, CFRange(location: 0, length: 0), nil, CGSize(width: width, height: .greatestFiniteMagnitude), nil)
+            var textWidth = width
+            if item.kind == "user", !item.truncated {
+                let natural = cache[item.id]?.naturalWidth ?? ceil(CTFramesetterSuggestFrameSizeWithConstraints(framesetter, CFRange(location: 0, length: 0), nil, CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude), nil).width)
+                cache[item.id]?.naturalWidth = natural
+                textWidth = min(width, max(1, natural))
+            }
+            let size = CTFramesetterSuggestFrameSizeWithConstraints(framesetter, CFRange(location: 0, length: 0), nil, CGSize(width: textWidth, height: .greatestFiniteMagnitude), nil)
             let height = max(32, ceil(size.height) + (item.kind == "user" ? 30 : 16) + (item.truncated ? 22 : 0) + (["tool", "reasoning"].contains(item.kind) ? 28 : 0))
             heights[item.id] = (width, height, item.truncated)
             pendingHeights.insert(item.id)
@@ -461,7 +468,7 @@ private struct TranscriptTable: NSViewRepresentable {
         func configure(_ cell: MessageCell, row: Int, in table: NSTableView) {
             let item = items[row]
             if !collapsed(item) { measure(item, in: table) }
-            cell.configure(collapsed(item) ? nil : text(item), item: item, expanded: expanded.contains(item.id))
+            cell.configure(collapsed(item) ? nil : text(item), item: item, naturalWidth: cache[item.id]?.naturalWidth, expanded: expanded.contains(item.id))
         }
         func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
         func tableViewColumnDidResize(_ notification: Notification) {
@@ -492,10 +499,11 @@ private final class MessageCell: NSTableCellView {
     let body = NSTextView(), bubble = NSView(), note = NSButton(title: "Show full message…", target: nil, action: nil)
     let disclosure = NSButton(title: "", target: nil, action: nil)
     var user = false
+    var naturalWidth: CGFloat?
     var showFull: (() -> Void)?
     var toggleDisclosure: (() -> Void)?
     override init(frame: NSRect) {
-        super.init(frame: frame); bubble.wantsLayer = true; bubble.layer?.cornerRadius = 13
+        super.init(frame: frame); bubble.wantsLayer = true; bubble.layer?.cornerRadius = 16
         body.isEditable = false; body.isSelectable = true; body.drawsBackground = false
         body.textContainerInset = .zero; body.textContainer?.lineFragmentPadding = 0; body.isHorizontallyResizable = false
         note.font = .systemFont(ofSize: 10); note.isBordered = false; note.contentTintColor = .secondaryLabelColor
@@ -509,8 +517,9 @@ private final class MessageCell: NSTableCellView {
     required init?(coder: NSCoder) { fatalError() }
     @objc private func openFull() { showFull?() }
     @objc private func toggle() { toggleDisclosure?() }
-    func configure(_ text: NSAttributedString?, item: TranscriptItem, expanded: Bool) {
+    func configure(_ text: NSAttributedString?, item: TranscriptItem, naturalWidth: CGFloat?, expanded: Bool) {
         user = item.kind == "user"; body.textStorage?.setAttributedString(text ?? NSAttributedString(string: ""))
+        self.naturalWidth = item.truncated ? nil : naturalWidth
         body.isHidden = text == nil; bubble.isHidden = !user; note.isHidden = text == nil || !item.truncated
         disclosure.isHidden = !["tool", "reasoning"].contains(item.kind)
         let label = item.kind == "reasoning" ? "Thinking" : "Tool activity"
@@ -529,14 +538,15 @@ private final class MessageCell: NSTableCellView {
     override func layout() {
         super.layout()
         let viewportWidth = enclosingScrollView?.bounds.width ?? bounds.width
-        let width = max(100, min(736, viewportWidth - 96)), inset: CGFloat = user ? 12 : 0
+        let contentWidth = max(100, min(736, viewportWidth - 96)), inset: CGFloat = user ? 12 : 0
+        let width = user ? min(contentWidth * 0.8, max(1, naturalWidth ?? contentWidth) + 24) : contentWidth
         let viewportX = enclosingScrollView.map { convert($0.bounds.origin, from: $0).x } ?? 0
-        let x = viewportX + (viewportWidth - width) / 2 + inset
+        let x = viewportX + (viewportWidth - contentWidth) / 2 + (user ? contentWidth - width : 0) + inset
         bubble.frame = NSRect(x: x - inset, y: 3, width: width, height: bounds.height - 6)
         let padding: CGFloat = user ? 15 : 8
         body.frame = NSRect(x: x, y: padding + (note.isHidden ? 0 : 22), width: width - inset * 2, height: max(0, bounds.height - padding * 2 - (note.isHidden ? 0 : 22) - (disclosure.isHidden ? 0 : 28)))
         body.textContainer?.containerSize = NSSize(width: body.bounds.width, height: .greatestFiniteMagnitude)
-        note.frame = NSRect(x: x, y: 6, width: width, height: 17)
+        note.frame = NSRect(x: x, y: 6, width: width - inset * 2, height: 17)
         disclosure.frame = NSRect(x: x, y: bounds.height - 26, width: width, height: 20)
     }
 }

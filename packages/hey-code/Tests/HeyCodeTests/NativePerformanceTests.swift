@@ -138,9 +138,9 @@ final class NativePerformanceTests: XCTestCase {
         try await store.write(["projects": [["id": "p", "title": "Native stress"]], "threads": [["id": "t", "projectId": "p", "title": "Long native transcript", "provider": "codex", "status": "running"]]])
         let text = String(repeating: "**Native history** with `code` and selectable text. A paragraph that wraps across the window.\n\n", count: 100)
         for batch in 0..<2 {
-            try await store.write(["messages": (0..<1000).map { ["threadId": "t", "id": "m\(batch * 1000 + $0)", "kind": "assistant", "text": "Message \(batch * 1000 + $0)\n\n" + text] }])
+            try await store.write(["messages": (0..<1000).map { ["threadId": "t", "id": "m\(batch * 1000 + $0)", "kind": $0 % 2 == 0 ? "user" : "assistant", "text": "Message \(batch * 1000 + $0)\n\n" + ($0 % 2 == 0 ? String(text.prefix(8000)) : text)] }])
         }
-        try await store.write(["threads": [["id": "other", "projectId": "p", "title": "Other conversation", "provider": "claude"]], "messages": (1920..<2000).map { ["threadId": "other", "id": "m\($0)", "kind": "assistant", "text": "Other \($0)\n\n" + text] }])
+        try await store.write(["threads": [["id": "other", "projectId": "p", "title": "Other conversation", "provider": "claude"]], "messages": (1920..<2000).map { ["threadId": "other", "id": "m\($0)", "kind": $0 % 2 == 0 ? "user" : "assistant", "text": "Other \($0)\n\n" + ($0 % 2 == 0 ? String(text.prefix(8000)) : text)] }])
         let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
         await navigation.refresh(); await conversation.open("t")
         let start = ContinuousClock.now
@@ -194,7 +194,7 @@ final class NativePerformanceTests: XCTestCase {
         #else
         let configuration = "release"
         #endif
-        let metrics: [String: Any] = ["configuration": configuration, "measurement": "AppKit layout/display completion, excluding GPU presentation; refresh/model includes 16 ms coalescing; layout is time after model refresh returns; page reads time Rust query and Swift decoding within the store actor, excluding actor scheduling", "samplesPerOperation": 20, "initialNativePaintMs": firstPaint, "refreshToNativePaintP95Ms": p95(refresh), "refreshModelP95Ms": p95(refreshModel), "refreshLayoutP95Ms": p95(refreshLayout), "fullPageReadP95Ms": p95(fullRead), "changedPageReadP95Ms": p95(changedRead), "resizeLayoutP95Ms": p95(resize), "scrollLayoutP95Ms": p95(scroll), "switchToNativePaintP95Ms": p95(switching), "storedMessages": 2080, "retainedMessages": conversation.items.count, "liveNativeRows": liveRows, "excerptCharacters": 8192]
+        let metrics: [String: Any] = ["configuration": configuration, "measurement": "AppKit layout/display completion, excluding GPU presentation; refresh/model includes 16 ms coalescing; layout is time after model refresh returns; page reads time Rust query and Swift decoding within the store actor, excluding actor scheduling", "samplesPerOperation": 20, "initialNativePaintMs": firstPaint, "refreshToNativePaintP95Ms": p95(refresh), "refreshModelP95Ms": p95(refreshModel), "refreshLayoutP95Ms": p95(refreshLayout), "fullPageReadP95Ms": p95(fullRead), "changedPageReadP95Ms": p95(changedRead), "resizeLayoutP95Ms": p95(resize), "scrollLayoutP95Ms": p95(scroll), "switchToNativePaintP95Ms": p95(switching), "workload": "Alternating 8,000-character user text and maximum-length assistant excerpts", "storedMessages": 2080, "retainedMessages": conversation.items.count, "liveNativeRows": liveRows, "excerptCharacters": 8192]
         print("NATIVE_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: metrics, options: [.sortedKeys]), as: UTF8.self))
     }
     private func milliseconds(_ duration: Duration) -> Double { Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15 }

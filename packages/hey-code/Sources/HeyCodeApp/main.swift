@@ -240,6 +240,11 @@ import HeyCode
             selector.sendEvent(enter)
             try await Task.sleep(for: .milliseconds(300))
             try await capture(selector, path: directory + "/native-project-selector-next-page.png"); selector.close()
+            try await store.write(["messages": [["threadId": "core-0", "id": "u", "kind": "user", "text": "Looks good. Keep going."]]])
+            await navigation.refresh(); navigation.selectedThreadID = "core-0"; await conversation.open("core-0")
+            window.makeKeyAndOrderFront(nil)
+            try await Task.sleep(for: .milliseconds(300))
+            try await capture(window, path: directory + "/native-short-user-message.png")
         }
     }
     func preparePreviewWindow(_ window: NSWindow) {
