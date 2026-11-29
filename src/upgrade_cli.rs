@@ -878,7 +878,7 @@ fn apply(
         if installed_id(&built).as_deref() != Some(&source.build) {
             return Err(error("Built CLI does not match source snapshot"));
         }
-        install::publish(snapshot, binary, &built, &state, &receipt)?;
+        install::publish(&target.join("source"), binary, &built, &state, &receipt)?;
         inspect_unlocked(binary, &state)
     })?;
     // Release the installation lock before invoking the installed binary. This

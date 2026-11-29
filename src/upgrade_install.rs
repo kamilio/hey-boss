@@ -21,6 +21,51 @@ fn desktop_is_current(snapshot: &Path, app: &Path) -> io::Result<bool> {
         ))),
     }
 }
+
+fn build_desktop(source: &Path, executable: &Path) -> io::Result<()> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let sdk = output(Command::new("/usr/bin/xcrun").arg("--show-sdk-path"))?;
+    let sdk = std::str::from_utf8(&sdk).map_err(io::Error::other)?.trim();
+    let mut compiler = Command::new("/usr/bin/xcrun");
+    compiler
+        .args([
+            "swiftc",
+            "-O",
+            "-whole-module-optimization",
+            "-parse-as-library",
+            "-target",
+        ])
+        .arg(if cfg!(target_arch = "aarch64") {
+            "arm64-apple-macos15.0"
+        } else {
+            "x86_64-apple-macos15.0"
+        })
+        .args(["-sdk", sdk])
+        .arg(source.join("hey_boss_daemon.swift"))
+        .arg("-o")
+        .arg(executable);
+    let mut key = DefaultHasher::new();
+    fingerprint(source, &["hey_boss_daemon.swift"])?.hash(&mut key);
+    for arg in compiler.get_args() {
+        arg.hash(&mut key);
+    }
+    output(Command::new("/usr/bin/xcrun").args(["swiftc", "--version"]))?.hash(&mut key);
+    output(Command::new("/usr/bin/xcrun").arg("--show-sdk-build-version"))?.hash(&mut key);
+    let key = format!("{:016x}", key.finish());
+    let stamp = executable.with_extension("inputs");
+    if executable.is_file() && fs::read_to_string(&stamp).ok().as_deref() == Some(key.as_str()) {
+        return Ok(());
+    }
+    // A failed or interrupted compiler must never leave a valid cache stamp.
+    match fs::remove_file(&stamp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    output(&mut compiler)?;
+    atomic_write(&stamp, key.as_bytes(), 0o600)
+}
+
 fn restart_companion_processes() {
     let _ = Command::new("/usr/bin/pkill")
         .args(["-TERM", "-f", "hey-boss fleet companion"])
@@ -287,34 +332,14 @@ fn publish_to(
     let temp = Temp::new()?;
     let staged_app = temp.0.join("Hey Boss.app");
     if app.is_some() {
-        output(
-            Command::new("/usr/bin/xcrun")
-                .args([
-                    "swiftc",
-                    "-O",
-                    "-whole-module-optimization",
-                    "-parse-as-library",
-                ])
-                .arg("-target")
-                .arg(if cfg!(target_arch = "aarch64") {
-                    "arm64-apple-macos15.0"
-                } else {
-                    "x86_64-apple-macos15.0"
-                })
-                .arg(snapshot.join("hey_boss_daemon.swift"))
-                .arg("-o")
-                .arg(temp.0.join("daemon")),
-        )?;
-        // Keep packaging work separate from the immutable fleet snapshot.
-        let packager = temp.0.join("package_hey_boss.swift");
-        fs::copy(snapshot.join("package_hey_boss.swift"), &packager)?;
-        fs::copy(snapshot.join("hey_boss_daemon.swift"), temp.0.join("hey_boss_daemon.swift"))?;
-        fs::copy(snapshot.join("Cargo.toml"), temp.0.join("Cargo.toml"))?;
-        copy_tree(&snapshot.join("assets"), &temp.0.join("assets"))?;
+        let daemon = built.with_file_name("hey-boss-daemon");
+        build_desktop(snapshot, &daemon)?;
+        // Packaging reads the locked sources without changing them. Keep helper
+        // paths and mtimes stable so a desktop-only edit can reuse their binaries.
         output(
             Command::new("/usr/bin/swift")
-                .arg(packager)
-                .arg(temp.0.join("daemon"))
+                .arg(snapshot.join("package_hey_boss.swift"))
+                .arg(daemon)
                 .arg(&staged_app),
         )?;
         output(
@@ -522,6 +547,36 @@ fn publish_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn desktop_compiler_cache_tracks_sources_and_recovers_after_failure() {
+        let temp = Temp::new().unwrap();
+        let source = temp.0.join("hey_boss_daemon.swift");
+        let executable = temp.0.join("daemon");
+        let first = "@main struct App { static func main() { print(\"first\") } }";
+        fs::write(&source, first).unwrap();
+        build_desktop(&temp.0, &executable).unwrap();
+        let modified = fs::metadata(&executable).unwrap().modified().unwrap();
+        fs::write(temp.0.join("conversation.md"), "changed prompt").unwrap();
+        build_desktop(&temp.0, &executable).unwrap();
+        assert_eq!(
+            fs::metadata(&executable).unwrap().modified().unwrap(),
+            modified
+        );
+        fs::write(&source, first.replace("first", "other")).unwrap();
+        fs::File::open(&source)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        build_desktop(&temp.0, &executable).unwrap();
+        assert_eq!(output(&mut Command::new(&executable)).unwrap(), b"other\n");
+        fs::write(&source, "invalid Swift").unwrap();
+        assert!(build_desktop(&temp.0, &executable).is_err());
+        assert!(!executable.with_extension("inputs").exists());
+        fs::write(&source, first).unwrap();
+        build_desktop(&temp.0, &executable).unwrap();
+        assert_eq!(output(&mut Command::new(&executable)).unwrap(), b"first\n");
+    }
     #[cfg(target_os = "macos")]
     #[test]
     fn desktop_check_errors_do_not_authorize_app_replacement() {
