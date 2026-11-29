@@ -70,12 +70,15 @@ public actor NativeAgentExecution {
         let paths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init) + [NSHomeDirectory() + "/.local/bin", NSHomeDirectory() + "/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin"]
         self.executable = executable ?? paths.map { URL(fileURLWithPath: $0).appendingPathComponent("hey-boss") }.first { FileManager.default.isExecutableFile(atPath: $0.path) } ?? URL(fileURLWithPath: "/opt/homebrew/bin/hey-boss")
     }
-    public func synchronizeTargets() async throws {
+    @discardableResult public func synchronizeTargets() async throws -> Bool {
+        let before: ProjectPage = try await store.call(["op": "projects", "limit": 1])
         let result = try await run(["agent", "targets"], input: [:])
         let targets = result["targets"] as? [[String: Any]] ?? []
         for offset in stride(from: 0, to: targets.count, by: 1000) {
             _ = try await store.json(["op": "executionTargets", "items": Array(targets[offset..<min(offset + 1000, targets.count)])])
         }
+        let after: ProjectPage = try await store.call(["op": "projects", "limit": 1])
+        return after.revision != before.revision
     }
     public func newThread(project: String) async throws -> String {
         let lookup = try await store.json(["op": "executionTarget", "projectId": project])

@@ -17,6 +17,38 @@ final class ExecutionTests: XCTestCase {
         _ = try await store.json(["op": "bindExecution", "threadId": "t", "session": "owned-session"])
         return (store, NativeAgentExecution(store: store, executable: executable), directory)
     }
+    @MainActor func testTargetRefreshRecoversWithoutReloadingUnchangedSidebar() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let navigation = NavigationModel(store: store); await navigation.refresh()
+        let originalGroup = try XCTUnwrap(navigation.groups.first), originalRevision = navigation.revision
+        var target: [String: Any] = ["id": "p", "host": "local", "node_id": "owner-node", "cwd": "/owner/project", "repository": "owner/repo", "title": "Orchestrator", "available": false, "local": false]
+        func publish(_ targets: [[String: Any]]) throws {
+            try JSONSerialization.data(withJSONObject: ["ok": true, "targets": targets]).write(to: directory.appendingPathComponent("targets.json"))
+        }
+        try publish([target])
+        if try await execution.synchronizeTargets() { await navigation.refresh() }
+        do { _ = try await execution.newThread(project: "p"); XCTFail("The offline host must remain unavailable") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("available execution host")) }
+        let failure = directory.appendingPathComponent("targets-failure")
+        try Data().write(to: failure)
+        do { _ = try await execution.synchronizeTargets(); XCTFail("Expected discovery failure") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("unavailable")) }
+        try FileManager.default.removeItem(at: failure)
+        target["available"] = true; try publish([target])
+        if try await execution.synchronizeTargets() { await navigation.refresh() }
+        let created = try await execution.newThread(project: "p")
+        let detail: ThreadDetail = try await store.call(["op": "thread", "id": created])
+        XCTAssertEqual(detail.thread?.projectId, "p")
+        XCTAssertEqual(navigation.revision, originalRevision)
+        XCTAssertTrue(navigation.groups.first === originalGroup, "Availability updates must not rebuild unchanged sidebar rows")
+        var added = target; added["id"] = "new-project"; added["cwd"] = "/owner/new-project"; added["title"] = "New project"
+        try publish([target, added])
+        if try await execution.synchronizeTargets() { await navigation.refresh() }
+        XCTAssertTrue(navigation.groups.contains { $0.project.id == "new-project" })
+        let stableRevision = navigation.revision
+        if try await execution.synchronizeTargets() { await navigation.refresh() }
+        XCTAssertEqual(navigation.revision, stableRevision)
+    }
     private func calls(_ directory: URL) throws -> [[String: Any]] {
         let data = try String(contentsOf: directory.appendingPathComponent("calls.jsonl"), encoding: .utf8)
         return try data.split(separator: "\n").map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }

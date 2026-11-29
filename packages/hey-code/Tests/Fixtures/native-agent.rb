@@ -4,7 +4,11 @@ args = ARGV
 input = JSON.parse(STDIN.read)
 File.open(File.join(__dir__, 'calls.jsonl'), 'a') { |f| f.flock(File::LOCK_EX); f.puts(JSON.generate({'args'=>args, 'input'=>input})) }
 if args == ['agent', 'targets']
-  puts JSON.generate({'ok'=>true, 'targets'=>[]}); exit
+  if File.exist?(File.join(__dir__, 'targets-failure'))
+    STDERR.puts('Execution host is unavailable'); exit 7
+  end
+  path = File.join(__dir__, 'targets.json')
+  puts File.exist?(path) ? File.read(path) : JSON.generate({'ok'=>true, 'targets'=>[]}); exit
 end
 session = args[args.index('--session') + 1]
 action = args.last

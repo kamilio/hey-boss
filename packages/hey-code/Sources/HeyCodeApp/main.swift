@@ -58,9 +58,19 @@ import HeyCode
             else if let first = navigation.groups.first?.threads.first?.thread { navigation.selectedThreadID = first.id; await conversation.open(first.id) }
             if let execution {
                 executionRecovery = Task {
-                    do { try await execution.synchronizeTargets(); await navigation.refresh(project: navigation.selectedProject) }
-                    catch { navigation.error = error.localizedDescription }
+                    var nextTargetRefresh = ContinuousClock.now
+                    var targetError: String?
                     while !Task.isCancelled {
+                        if ContinuousClock.now >= nextTargetRefresh {
+                            nextTargetRefresh = ContinuousClock.now.advanced(by: .seconds(30))
+                            do {
+                                if try await execution.synchronizeTargets() { await navigation.refresh(project: navigation.selectedProject) }
+                                if navigation.error == targetError { navigation.error = nil }
+                                targetError = nil
+                            } catch {
+                                targetError = error.localizedDescription; navigation.error = targetError
+                            }
+                        }
                         if let changed = try? await execution.reconcilePending() { for thread in changed { navigation.updateExecutionThread(thread) } }
                         try? await Task.sleep(for: .seconds(5))
                     }
