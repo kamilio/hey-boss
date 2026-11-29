@@ -33,10 +33,11 @@ import HeyCode
                     let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
                     guard let thread = detail.thread else { return }
                     try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "goal": ["objective": objective, "status": status]]]])
+                    await navigation.refresh(project: navigation.selectedProject)
                 }
                 conversation.actions.stop = { id in
                     let detail: ThreadDetail = try await store.call(["op": "thread", "id": id]); guard let thread = detail.thread else { return }
-                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "status": "interrupted"]]]); await conversation.refreshLatest(); await navigation.refresh()
+                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "status": "interrupted"]]]); await conversation.refreshLatest(); await navigation.refresh(project: navigation.selectedProject)
                 }
                 conversation.actions.newThread = { project in
                     let id = UUID().uuidString
@@ -378,7 +379,14 @@ import HeyCode
             window.appearance = NSAppearance(named: .darkAqua)
             try await Task.sleep(for: .seconds(10))
             try await capture(window, path: directory + "/native-composer-stop-retry.png")
-            if let id = conversation.thread?.id { try await interrupt?(id) }
+            let scopeBeforeStop = navigation?.selectedProject
+            guard let scopedNavigation = navigation, let id = conversation.thread?.id,
+                  let stopProject = scopedNavigation.groups.first(where: { $0.project.id == conversation.thread?.projectId })?.project else { throw CodeError(message: "The scoped Stop fixture is unavailable") }
+            await scopedNavigation.refresh(project: stopProject)
+            try await interrupt?(id)
+            guard scopedNavigation.selectedProject?.id == stopProject.id,
+                  scopedNavigation.groups.first?.threads.first(where: { $0.thread.id == id })?.thread.status == "interrupted" else { throw CodeError(message: "Stopping a conversation lost its project scope or left the sidebar status stale") }
+            await scopedNavigation.refresh(project: scopeBeforeStop)
             try await Task.sleep(for: .milliseconds(100))
             try await capture(window, path: directory + "/native-composer-stopped-draft.png")
             conversation.draft = ""
