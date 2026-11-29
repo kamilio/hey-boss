@@ -484,6 +484,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     private var drafts: [String: (text: String, revision: Int)] = [:]
     @ObservationIgnored private var dirtyDrafts = Set<String>()
     @ObservationIgnored private var draftSaveTask: Task<Void, Error>?
+    @ObservationIgnored private var draftSaveDelay: Task<Void, Never>?
     @ObservationIgnored private var refreshing = false
     @ObservationIgnored private var refreshAgain = false
     @ObservationIgnored private var refreshAfterLoading = false
@@ -502,11 +503,15 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     }
     private func saveDrafts() -> Task<Void, Error> {
         if let draftSaveTask { return draftSaveTask }
+        // Flush wakes only the coalescing timer; an in-flight write must finish.
+        let delay = Task { try? await Task.sleep(for: .milliseconds(250)); return }
+        draftSaveDelay = delay
         let task = Task<Void, Error> {
             defer { draftSaveTask = nil }
             do {
                 // Coalesce input without waiting for the user to stop typing.
-                try await Task.sleep(for: .milliseconds(250))
+                await delay.value
+                draftSaveDelay = nil
                 while !dirtyDrafts.isEmpty {
                     let snapshot = Dictionary(uniqueKeysWithValues: dirtyDrafts.compactMap { id in drafts[id].map { (id, $0) } })
                     try await store.write(["drafts": snapshot.map { ["threadId": $0.key, "text": $0.value.text] }])
@@ -525,7 +530,11 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     }
     /// Hosts await this before closing their store or terminating the application.
     public func flushDrafts() async throws {
-        while !dirtyDrafts.isEmpty || draftSaveTask != nil { try await saveDrafts().value }
+        while !dirtyDrafts.isEmpty || draftSaveTask != nil {
+            let task = saveDrafts()
+            draftSaveDelay?.cancel()
+            try await task.value
+        }
     }
     public init(store: HistoryStore) { self.store = store }
     deinit { stopTimer?.cancel(); executionPoll?.cancel() }

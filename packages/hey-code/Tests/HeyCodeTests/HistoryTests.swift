@@ -161,6 +161,31 @@ final class HistoryTests: XCTestCase {
         await recovered.open("b"); await recovered.open("a"); XCTAssertEqual(recovered.draft, "Retry this")
     }
 
+    @MainActor func testSendFlushesDraftWithoutWaitingForAutosave() async throws {
+        let store = try await seeded(), model = ConversationModel(store: store)
+        await model.open("a")
+        var latencies: [Duration] = []
+        var started = ContinuousClock.now
+        model.actions.send = { id, text, _ in
+            latencies.append(started.duration(to: .now))
+            let saved: DraftText = try await store.call(["op": "draft", "threadId": id])
+            XCTAssertEqual(saved.text, text, "Delivery must still wait for durable draft storage")
+        }
+        model.actions.acknowledgeSend = { _, _, _ in }
+        for index in 0..<5 {
+            model.draft = "Send immediately \(index)"
+            started = .now
+            await model.send()
+            XCTAssertNil(model.error)
+            XCTAssertEqual(model.draft, "")
+        }
+        try await model.flushDrafts()
+        XCTAssertEqual(latencies.count, 5)
+        let median = try XCTUnwrap(latencies.sorted().dropFirst(2).first)
+        print("NATIVE_SEND_DRAFT_FLUSH median=\(median)")
+        XCTAssertLessThan(median, .milliseconds(200), "Send must bypass the 250 ms autosave delay")
+    }
+
     @MainActor func testContendedDraftWriteKeepsInputResponsiveAndSavesNewestEdit() async throws {
         let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/draft-contention-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
