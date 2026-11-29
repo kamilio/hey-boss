@@ -288,8 +288,8 @@ final class NativePerformanceTests: XCTestCase {
             visibleRows.append(rows.filter { !$0.isHiddenOrHasHiddenAncestor && outline.visibleRect.intersects($0.convert($0.bounds, to: outline)) }.count)
             let viewportRows = outline.rows(in: outline.visibleRect).length
             XCTAssertLessThanOrEqual(visibleRows.last!, viewportRows + 2)
-            // A full reload can keep native rows around the old and new viewport in its reuse pool.
-            XCTAssertLessThanOrEqual(rows.count, 3 * viewportRows + 8)
+            // Batched expansion keeps reuse bounded to the old and final viewports.
+            XCTAssertLessThanOrEqual(rows.count, 2 * viewportRows + 8)
             XCTAssertLessThanOrEqual(rows.count, retainedRows[0] + 2, "Repeated refreshes must not grow the native reuse pool")
         }
         print("NATIVE_BROWSED_REFRESH_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: ["samples": 10, "storedProjects": 1000, "storedConversations": 50000, "refreshedProjects": 80, "refreshedConversations": 4000, "retainedNativeRows": retainedRows, "visibleNativeRows": visibleRows, "refreshP95Ms": refreshes.sorted()[9], "modelP95Ms": refreshModel.sorted()[9], "layoutP95Ms": refreshLayout.sorted()[9], "measurement": "Full catalog refresh after browsing every project; fresh pages for the returned 80 projects through native layout/display completion, excluding GPU presentation"], options: [.sortedKeys]), as: UTF8.self))

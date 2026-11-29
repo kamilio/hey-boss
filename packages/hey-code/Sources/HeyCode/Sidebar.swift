@@ -415,7 +415,10 @@ private struct SidebarOutline: NSViewRepresentable {
             } else {
                 let expanded = Set(c.groups.filter { outline.isItemExpanded($0) }.map { $0.project.id })
                 outline.reloadData()
+                // Restore expansion together; per-project layout creates transient offscreen rows.
+                outline.beginUpdates()
                 for group in model.groups where expanded.contains(group.project.id) || (group.loaded && !c.collapsed.contains(group.project.id)) { outline.expandItem(group) }
+                outline.endUpdates()
             }
             if !sameContext { offset.y = 0 }
             else if let anchor {
