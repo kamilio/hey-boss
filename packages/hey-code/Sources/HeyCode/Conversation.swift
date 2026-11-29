@@ -438,8 +438,8 @@ private struct ComposerField: NSViewRepresentable {
             setSelectedRange(selection); scrollRangeToVisible(selection)
         }
         private func submit(_ event: NSEvent) -> Bool {
-            guard [36, 76].contains(event.keyCode), event.modifierFlags.intersection([.shift, .option, .control]).isEmpty, !hasMarkedText() else { return false }
-            if isEditable, !event.isARepeat { send?(event.modifierFlags.contains(.command)) }
+            guard [36, 76].contains(event.keyCode), event.modifierFlags.intersection([.shift, .option]).isEmpty, !hasMarkedText() else { return false }
+            if isEditable, !event.isARepeat { send?(event.modifierFlags.intersection([.command, .control]) == .command) }
             return true
         }
     }

@@ -545,6 +545,14 @@ final class NativeViewTests: XCTestCase {
         try key("\r")
         try await settle()
         XCTAssertEqual(sent.last, ["a", "Continue now", "steer"])
+        for modifiers: NSEvent.ModifierFlags in [.control, [.command, .control]] {
+            conversation.draft = "Ordinary modified send"; try await settle()
+            let count = sent.count
+            try key("\r", modifiers: modifiers); try await settle()
+            XCTAssertEqual(sent.count, count + 1)
+            XCTAssertEqual(sent.last, ["a", "Ordinary modified send", "steer"], "Control+Return uses ordinary delivery even with Command held")
+            XCTAssertEqual(conversation.draft, "")
+        }
         var failedDeliveries: [String] = []
         conversation.actions.send = { _, _, mode in failedDeliveries.append(mode); throw CodeError(message: "Send failed") }
         editor.insertText("Retry this draft", replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -552,8 +560,9 @@ final class NativeViewTests: XCTestCase {
         try key("\r"); try await settle()
         XCTAssertEqual(failedDeliveries, ["steer"])
         for code: UInt16 in [36, 76] {
-            try key("\r", code: code, repeating: true)
-            try key("\r", code: code, modifiers: .command, repeating: true)
+            for modifiers: NSEvent.ModifierFlags in [[], .command, .control, [.command, .control]] {
+                try key("\r", code: code, modifiers: modifiers, repeating: true)
+            }
         }
         try await settle()
         XCTAssertEqual(failedDeliveries, ["steer"], "Held Return or Command-Return must not retry a failed send")
@@ -588,11 +597,13 @@ final class NativeViewTests: XCTestCase {
         conversation.draft = ""; try await settle()
         XCTAssertEqual(scroll.frame.height, compactHeight, accuracy: 1)
         XCTAssertEqual(editor.convert(editor.textContainerOrigin, to: scroll).y, initialTextOrigin.y, accuracy: 1, "Clearing a long draft must not shift the placeholder vertically")
-        editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
         let count = sent.count
-        try key("\r"); try await settle()
-        XCTAssertEqual(sent.count, count, "Confirming an input-method candidate must not send the draft")
-        editor.unmarkText()
+        for modifiers: NSEvent.ModifierFlags in [[], .control] {
+            editor.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+            try key("\r", modifiers: modifiers); try await settle()
+            XCTAssertEqual(sent.count, count, "Confirming an input-method candidate must not send the draft")
+            editor.unmarkText()
+        }
     }
     @MainActor func testCommandKSearchAndNewThreadShortcutsPreserveComposerDraft() async throws {
         _ = NSApplication.shared
