@@ -32,14 +32,14 @@ struct SidebarSearchResults: NSViewRepresentable {
         c.applying = true; defer { c.applying = false }
         if c.revision != model.searchResultsRevision {
             let offset = scroll.contentView.bounds.origin
-            let replaced = model.searchResultsCurrent && (c.query != model.search || c.projectID != model.selectedProject?.id)
+            let replaced = model.searchResultsCurrent && (c.query != model.searchQuery || c.projectID != model.selectedProject?.id)
             let previousCount = c.results.count
             let wasPaging = !replaced && selection == Self.moreID
             c.results = model.searchResults; c.more = model.hasMoreSearchResults
             c.rowsByID = Dictionary(uniqueKeysWithValues: c.results.enumerated().map { ($0.element.id, $0.offset) })
             c.revision = model.searchResultsRevision
             table.reloadData()
-            if model.searchResultsCurrent { c.query = model.search; c.projectID = model.selectedProject?.id }
+            if model.searchResultsCurrent { c.query = model.searchQuery; c.projectID = model.selectedProject?.id }
             scroll.contentView.scroll(to: replaced ? .zero : offset)
             scroll.reflectScrolledClipView(scroll.contentView)
             if model.searchResultsCurrent {
@@ -171,9 +171,9 @@ struct SidebarSearchResults: NSViewRepresentable {
         @objc func loadMore() {
             guard current, more, !owner.model.searching else { return }
             owner.selection = SidebarSearchResults.moreID
-            let query = owner.model.search, projectID = owner.model.selectedProject?.id
+            let query = owner.model.searchQuery, projectID = owner.model.selectedProject?.id
             Task {
-                guard owner.model.search == query, owner.model.selectedProject?.id == projectID else { return }
+                guard owner.model.searchQuery == query, owner.model.selectedProject?.id == projectID else { return }
                 await owner.model.searchThreads(append: true)
             }
         }

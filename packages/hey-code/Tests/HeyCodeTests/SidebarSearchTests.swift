@@ -4,6 +4,58 @@ import XCTest
 @testable import HeyCode
 
 final class SidebarSearchTests: XCTestCase {
+    @MainActor func testWhitespaceKeepsCatalogAndEquivalentQueryKeepsSearchPosition() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": (0..<180).map { ["id": "t\($0)", "projectId": "p", "title": "Match \($0)", "provider": "codex", "updatedAt": 180 - $0] as [String: Any] }])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await conversation.open("t0"); navigation.selectedThreadID = "t0"
+        conversation.draft = "Keep this draft"
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(220)); window.contentView?.layoutSubtreeIfNeeded() }
+        try await settle()
+        let content = try XCTUnwrap(window.contentView)
+        let outline = try XCTUnwrap(descendants(content).compactMap { $0 as? NSOutlineView }.first)
+        outline.scrollRowToVisible(50); try await settle()
+        let catalogOffset = outline.enclosingScrollView?.contentView.bounds.origin, catalogRevision = navigation.revision
+        let field = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        func replace(_ text: String) { editor.insertText(text, replacementRange: NSRange(location: 0, length: editor.string.utf16.count)) }
+        func searchTable() -> NSTableView? { descendants(content).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "sidebar-search-results" } }
+        replace("   "); try await settle()
+        XCTAssertNil(searchTable(), "Whitespace-only input must keep the project outline visible")
+        XCTAssertEqual(outline.enclosingScrollView?.contentView.bounds.origin, catalogOffset)
+        replace("Match"); try await settle()
+        await navigation.searchThreads(append: true); try await settle()
+        let table = try XCTUnwrap(searchTable())
+        XCTAssertEqual(table.numberOfRows, 161)
+        table.selectRowIndexes(IndexSet(integer: 100), byExtendingSelection: false)
+        table.scrollRowToVisible(100); try await settle()
+        let offset = table.enclosingScrollView?.contentView.bounds.origin, revision = navigation.searchResultsRevision
+        let row = try XCTUnwrap(table.view(atColumn: 0, row: 100, makeIfNecessary: false))
+        replace("  Match  "); try await settle()
+        XCTAssertTrue(searchTable() === table)
+        XCTAssertEqual(table.numberOfRows, 161)
+        XCTAssertEqual(table.selectedRow, 100)
+        XCTAssertEqual(table.enclosingScrollView?.contentView.bounds.origin, offset)
+        XCTAssertTrue(table.view(atColumn: 0, row: 100, makeIfNecessary: false) === row)
+        XCTAssertEqual(navigation.searchResultsRevision, revision)
+        XCTAssertEqual(editor.string, "  Match  ")
+        XCTAssertTrue(window.firstResponder === editor)
+        replace("   "); try await settle()
+        XCTAssertNil(searchTable())
+        XCTAssertEqual(outline.enclosingScrollView?.contentView.bounds.origin, catalogOffset)
+        XCTAssertEqual(navigation.revision, catalogRevision)
+        XCTAssertEqual(conversation.thread?.id, "t0"); XCTAssertEqual(conversation.draft, "Keep this draft")
+        window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)))
+        try await settle()
+        XCTAssertEqual(navigation.search, "", "Escape must still clear raw whitespace")
+        XCTAssertTrue(window.firstResponder === editor)
+    }
+
     @MainActor func testPointerHighlightPreservesTypingAndRestoresProjectIcons() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

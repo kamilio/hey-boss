@@ -76,8 +76,8 @@ public struct ProjectSidebar: View {
                     SidebarOutline(model: navigation, activate: activate, newChat: newChat).padding(.horizontal, 8)
                     if let error = navigation.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
                     if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8).disabled(navigation.isLoading) }
-                }.opacity(navigation.search.isEmpty ? 1 : 0).allowsHitTesting(navigation.search.isEmpty).accessibilityHidden(!navigation.search.isEmpty)
-                if !navigation.search.isEmpty {
+                }.opacity(navigation.searchQuery.isEmpty ? 1 : 0).allowsHitTesting(navigation.searchQuery.isEmpty).accessibilityHidden(!navigation.searchQuery.isEmpty)
+                if !navigation.searchQuery.isEmpty {
                     VStack(spacing: 0) {
                         SidebarSearchResults(model: navigation, activate: activate, selection: $searchSelection, scrollRequest: searchScrollRequest)
                             .overlay(alignment: .top) {
@@ -102,8 +102,8 @@ public struct ProjectSidebar: View {
             }) { mode in
                 CommandPalette(store: navigation.store, currentProjectID: currentProjectID, startsWithProjects: mode == .projects, open: { id in searchAction = { activate(id) } }, chooseProject: { project in Task { await navigation.refresh(project: project) } }, newThread: { projectID in searchAction = { newChat(projectID) } })
             }
-            .task(id: navigation.search) {
-                if !navigation.search.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }; guard !Task.isCancelled else { return }; await navigation.searchThreads()
+            .task(id: navigation.searchQuery) {
+                if !navigation.searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }; guard !Task.isCancelled else { return }; await navigation.searchThreads()
             }
             .onDisappear { newThreadRequest += 1; preparingNewThread = false }
     }
@@ -111,12 +111,12 @@ public struct ProjectSidebar: View {
         guard !navigation.creatingThread, !navigation.isLoading, !preparingNewThread, palette == nil else { return }
         preparingNewThread = true
         newThreadRequest += 1
-        let request = newThreadRequest, scope = navigation.selectedProject?.id, selection = navigation.selectedThreadID, query = navigation.search
+        let request = newThreadRequest, scope = navigation.selectedProject?.id, selection = navigation.selectedThreadID, query = navigation.searchQuery
         Task {
             defer { if request == newThreadRequest { preparingNewThread = false } }
             do {
                 let page: Page<Project> = try await navigation.store.call(["op": "projects", "limit": 2])
-                guard request == newThreadRequest, scope == navigation.selectedProject?.id, selection == navigation.selectedThreadID, query == navigation.search, !navigation.creatingThread, palette == nil else { return }
+                guard request == newThreadRequest, scope == navigation.selectedProject?.id, selection == navigation.selectedThreadID, query == navigation.searchQuery, !navigation.creatingThread, palette == nil else { return }
                 if page.items.count == 1, !page.hasMore { newChat(page.items[0].id) }
                 else { palette = .projects }
             } catch { if request == newThreadRequest { navigation.error = error.localizedDescription } }

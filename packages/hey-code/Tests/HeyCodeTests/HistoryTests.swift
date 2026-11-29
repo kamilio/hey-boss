@@ -699,6 +699,56 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(navigation.groups.first?.threads.first?.thread.title, "After")
         XCTAssertFalse(navigation.isLoading); XCTAssertNil(navigation.error)
     }
+    @MainActor func testEquivalentSidebarQueriesKeepPagesAndInFlightRequests() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": (0..<180).map { ["id": "t\($0)", "projectId": "p", "title": "Work \($0)", "provider": "codex"] }])
+        let navigation = NavigationModel(store: store)
+        await navigation.refresh()
+        let group = try XCTUnwrap(navigation.groups.first), revision = navigation.revision
+        navigation.search = " \t\n\u{00a0}"; await navigation.searchThreads()
+        XCTAssertTrue(navigation.searchResults.isEmpty, "Whitespace-only input must not load recent conversations as search results")
+        XCTAssertFalse(navigation.searchResultsCurrent)
+        navigation.search = " Work "; await navigation.searchThreads(); await navigation.searchThreads(append: true)
+        XCTAssertEqual(navigation.searchResults.count, 160)
+        let resultRevision = navigation.searchResultsRevision
+        navigation.search = "Work\t"
+        XCTAssertTrue(navigation.searchResultsCurrent, "Padding changes must preserve the loaded query and cursor")
+        XCTAssertEqual(navigation.searchResultsRevision, resultRevision)
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        let paging = Task { await navigation.searchThreads(append: true) }
+        for _ in 0..<100 { if navigation.searching { break }; try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(navigation.searching)
+        navigation.search = "\nWork \u{00a0}"
+        XCTAssertTrue(navigation.searching, "Equivalent edits must not invalidate a pending page")
+        release.signal(); await held.value; await paging.value
+        XCTAssertEqual(navigation.searchResults.count, 180)
+        XCTAssertFalse(navigation.hasMoreSearchResults)
+        XCTAssertTrue(navigation.searchResultsCurrent)
+        XCTAssertEqual(navigation.search, "\nWork \u{00a0}", "Query normalization must not rewrite the editable text")
+        navigation.search = "   "; await navigation.searchThreads()
+        XCTAssertTrue(navigation.searchResults.isEmpty)
+        XCTAssertFalse(navigation.searchResultsCurrent)
+        XCTAssertFalse(navigation.searching)
+        XCTAssertTrue(navigation.groups.first === group)
+        XCTAssertEqual(navigation.revision, revision)
+    }
+    @MainActor func testPaddingOnlySearchEditsDoNotInvalidateThreadCreation() async throws {
+        let store = try await seeded(), navigation = NavigationModel(store: store)
+        await navigation.refresh(); navigation.selectedThreadID = "a"; navigation.search = "Work"
+        let created = await navigation.createThread(projectID: "p") { project in
+            navigation.search = "  Work  "
+            try await store.write(["threads": [["id": "new", "projectId": project, "title": "New conversation", "provider": "codex"]]])
+            return "new"
+        }
+        XCTAssertEqual(created, "new")
+        XCTAssertEqual(navigation.selectedThreadID, "new")
+        XCTAssertEqual(navigation.search, "")
+        XCTAssertFalse(navigation.creatingThread)
+        XCTAssertNil(navigation.error)
+    }
     @MainActor func testUnchangedSearchDoesNotRestartInFlightResultPaging() async throws {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": (0..<180).map { ["id": "t\($0)", "projectId": "p", "title": "Work \($0)", "provider": "codex"] }])

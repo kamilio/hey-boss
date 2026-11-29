@@ -28,20 +28,21 @@ import Observation
     public var error: String?
     public var search = "" {
         didSet {
-            guard oldValue != search else { return }
+            guard oldValue.trimmingCharacters(in: .whitespacesAndNewlines) != searchQuery else { return }
             navigationContext += 1; searchGeneration += 1; searching = false; searchError = nil
-            if search.isEmpty {
+            if searchQuery.isEmpty {
                 searchResults = []; hasMoreSearchResults = false; searchCursor = nil; loadedSearchQuery = nil
                 searchResultsRevision += 1
             }
         }
     }
+    var searchQuery: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
     private(set) var searchResults: [SearchThread] = []
     private(set) var searchResultsRevision = 0
     private(set) var hasMoreSearchResults = false
     private(set) var searching = false
     private(set) var searchError: String?
-    var searchResultsCurrent: Bool { !search.isEmpty && loadedSearchQuery == search && loadedSearchProjectID == selectedProject?.id }
+    var searchResultsCurrent: Bool { !searchQuery.isEmpty && loadedSearchQuery == searchQuery && loadedSearchProjectID == selectedProject?.id }
     public var hasMoreProjects = false
     public var isLoading = false
     public private(set) var creatingThread = false
@@ -140,10 +141,10 @@ import Observation
         }
     }
     public func searchThreads(append: Bool = false) async {
-        guard !search.isEmpty, !searching else { return }
+        guard !searchQuery.isEmpty, !searching else { return }
         if append { guard searchResultsCurrent, hasMoreSearchResults else { return } }
         else if searchResultsCurrent && searchError == nil { return }
-        searchGeneration += 1; let current = searchGeneration, query = search, projectID = selectedProject?.id
+        searchGeneration += 1; let current = searchGeneration, query = searchQuery, projectID = selectedProject?.id
         searching = true
         defer { if current == searchGeneration { searching = false } }
         do {
@@ -151,7 +152,7 @@ import Observation
             if let projectID { request["projectId"] = projectID }
             if append, let cursor = searchCursor { request["afterTime"] = cursor.updatedAt; request["afterId"] = cursor.id }
             let page: Page<SearchThread> = try await store.call(request)
-            guard current == searchGeneration, query == search, projectID == selectedProject?.id, !Task.isCancelled else { return }
+            guard current == searchGeneration, query == searchQuery, projectID == selectedProject?.id, !Task.isCancelled else { return }
             if append {
                 let existing = Dictionary(uniqueKeysWithValues: searchResults.enumerated().map { ($0.element.id, $0.offset) })
                 var merged = searchResults
@@ -166,7 +167,7 @@ import Observation
             searchResultsRevision += 1
         } catch is CancellationError {
         } catch {
-            if current == searchGeneration, query == search, projectID == selectedProject?.id { searchError = error.localizedDescription }
+            if current == searchGeneration, query == searchQuery, projectID == selectedProject?.id { searchError = error.localizedDescription }
         }
     }
     public func createThread(projectID requestedProjectID: String? = nil, using create: ((String) async throws -> String)?) async -> String? {
