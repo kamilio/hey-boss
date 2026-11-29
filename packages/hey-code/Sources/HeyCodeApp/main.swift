@@ -225,20 +225,25 @@ import HeyCode
             try await capture(window, path: directory + "/native-conversation-search.png")
             navigation.search = ""; await navigation.searchThreads()
         }
-        let selector = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let selector = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 368), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        func captureSelector(_ name: String) async throws {
+            guard let content = selector.contentView else { throw CodeError(message: "Project selector has no content") }
+            content.layoutSubtreeIfNeeded(); selector.setContentSize(content.fittingSize)
+            try await capture(selector, path: directory + "/\(name).png")
+        }
         selector.title = "Switch project"; selector.appearance = NSAppearance(named: .darkAqua); selector.isReleasedWhenClosed = false
         selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { _ in })
         preparePreviewWindow(selector)
         selector.center(); selector.makeKeyAndOrderFront(nil)
-        try await Task.sleep(for: .milliseconds(600)); try await capture(selector, path: directory + "/native-project-selector.png")
+        try await Task.sleep(for: .milliseconds(600)); try await captureSelector("native-project-selector")
         selector.appearance = NSAppearance(named: .aqua)
-        try await Task.sleep(for: .milliseconds(200)); try await capture(selector, path: directory + "/native-project-selector-light.png")
+        try await Task.sleep(for: .milliseconds(200)); try await captureSelector("native-project-selector-light")
         selector.appearance = NSAppearance(named: .darkAqua)
         if let field = selector.firstResponder as? NSTextView {
             field.insertText("Poe", replacementRange: NSRange(location: NSNotFound, length: 0))
-            try await Task.sleep(for: .milliseconds(300)); try await capture(selector, path: directory + "/native-project-search.png")
+            try await Task.sleep(for: .milliseconds(300)); try await captureSelector("native-project-search")
             field.selectAll(nil); field.insertText("no-matching-fixture-result", replacementRange: NSRange(location: NSNotFound, length: 0))
-            try await Task.sleep(for: .milliseconds(300)); try await capture(selector, path: directory + "/native-project-empty.png")
+            try await Task.sleep(for: .milliseconds(300)); try await captureSelector("native-project-empty")
         }
         selector.close()
         if value("--fixture") != nil, let navigation, let conversation {
@@ -276,17 +281,17 @@ import HeyCode
             selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "catalog-199") { _ in })
             selector.makeKeyAndOrderFront(nil)
             try await Task.sleep(for: .milliseconds(600))
-            try await capture(selector, path: directory + "/native-project-selector-current.png")
+            try await captureSelector("native-project-selector-current")
             for _ in 0..<81 {
                 guard let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125) else { throw CodeError(message: "Could not navigate project picker") }
                 selector.sendEvent(down)
             }
             try await Task.sleep(for: .milliseconds(200))
-            try await capture(selector, path: directory + "/native-project-selector-more.png")
+            try await captureSelector("native-project-selector-more")
             guard let enter = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) else { throw CodeError(message: "Could not page project picker") }
             selector.sendEvent(enter)
             try await Task.sleep(for: .milliseconds(300))
-            try await capture(selector, path: directory + "/native-project-selector-next-page.png"); selector.close()
+            try await captureSelector("native-project-selector-next-page"); selector.close()
             try await store.write(["messages": [["threadId": "core-0", "id": "u", "kind": "user", "text": "Looks good. Keep going."]]])
             await navigation.refresh(); navigation.selectedThreadID = "core-0"; await conversation.open("core-0")
             window.makeKeyAndOrderFront(nil)

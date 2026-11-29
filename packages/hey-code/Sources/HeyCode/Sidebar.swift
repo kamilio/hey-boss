@@ -33,10 +33,10 @@ public struct ProjectSidebar: View {
                     }.frame(width: 28, height: 28).contentShape(Rectangle())
                 }
                     .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Projects").help(navigation.selectedProject?.title ?? "All projects")
-                    .accessibilityIdentifier("project-selector-trigger").popover(isPresented: $choosing, arrowEdge: .trailing) {
+                    .accessibilityIdentifier("project-selector-trigger").popover(isPresented: $choosing, arrowEdge: .bottom) {
                         ProjectSelector(store: navigation.store, selected: navigation.selectedProject?.id) { project in
                             choosing = false; Task { await navigation.refresh(project: project) }
-                        }.frame(width: 430, height: 430)
+                        }
                     }
                 Button(action: newChat) { Image(nsImage: CodeIcon.newThread).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
                     .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("New thread").help("New thread (⌘N)")
@@ -84,63 +84,76 @@ public struct ProjectSelector: View {
         guard loadedQuery?.isEmpty == true, let currentProject else { return projects }
         return [currentProject] + projects.filter { $0.id != currentProject.id }
     }
+    private var listHeight: CGFloat { min(325, max(40, CGFloat(visibleProjects.count + (loadedQuery?.isEmpty == true ? 1 : 0) + (hasMore ? 1 : 0)) * 32 + 8)) }
+    private var selectedBadge: some View {
+        Image(nsImage: CodeIcon.check).resizable().frame(width: 8, height: 8).foregroundStyle(.white)
+            .frame(width: 12, height: 12).background(Color.blue, in: Circle())
+            .background(Circle().fill(Color(nsColor: CodeColor.popover)).padding(-2))
+            .offset(x: 4, y: 4).accessibilityHidden(true)
+    }
     public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
     public var body: some View {
         VStack(spacing: 0) {
-            HStack { Text("Switch project").font(.system(size: 14, weight: .medium)); Spacer() }.padding(.horizontal, 16).frame(height: 44)
-            HStack(spacing: 8) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary); TextField("Find a project…", text: $query).textFieldStyle(.plain).font(.system(size: 14)).focused($focused).onSubmit(chooseSelection)
+            HStack(spacing: 8) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary); TextField("Search projects…", text: $query).textFieldStyle(.plain).font(.system(size: 14)).focused($focused).onSubmit(chooseSelection)
                     .onKeyPress(.downArrow) { moveSelection(1); return .handled }
                     .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
             }
-                .padding(.horizontal, 16).frame(height: 40)
-            Divider().opacity(0.5).padding(.horizontal, 16)
+                .frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6)
+            Divider().opacity(0.5).frame(height: 1).padding(.horizontal, 12)
             ScrollViewReader { scroll in
                 List {
                     if loadedQuery?.isEmpty == true {
                         Button { if resultsCurrent { choose(nil) } } label: {
-                            HStack(spacing: 8) { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary); Text("All projects").font(.system(size: 14)); Spacer() }
-                                .padding(.horizontal, 8).frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
+                            HStack(spacing: 8) {
+                                Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary)
+                                    .overlay(alignment: .bottomTrailing) { if selected == nil { selectedBadge } }
+                                Text("All projects").font(.system(size: 14)).lineLimit(1); Spacer()
+                            }
+                                .frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
                         }.buttonStyle(.plain).id(Selection.all)
                             .accessibilityAddTraits(selected == nil ? .isSelected : [])
                             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
-                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .all ? 0.09 : 0)).padding(.horizontal, 8))
+                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .all ? 0.09 : 0)))
                             .onHover { inside in if inside && resultsCurrent { selection = .all } }
                     }
                     ForEach(visibleProjects) { project in
                         Button { if resultsCurrent { choose(project) } } label: {
                             HStack(spacing: 8) {
                                 ProjectIcon(project: project).frame(width: 16, height: 16)
-                                VStack(alignment: .leading, spacing: 2) { Text(project.title).font(.system(size: 14)).lineLimit(1); Text([project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
-                                Spacer(minLength: 8); if project.id == selected { Image(nsImage: CodeIcon.check).resizable().frame(width: 14, height: 14).foregroundStyle(.secondary) }
-                            }.padding(.horizontal, 8).frame(maxWidth: .infinity, alignment: .leading).frame(height: 50).contentShape(Rectangle())
+                                    .overlay(alignment: .bottomTrailing) { if project.id == selected { selectedBadge } }
+                                Text(project.title).font(.system(size: 14)).lineLimit(1)
+                                Spacer(minLength: 0)
+                            }.frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
                         }.buttonStyle(.plain).id(Selection.project(project.id))
+                            .help(([project.title, project.environment, project.path].filter { !$0.isEmpty }).joined(separator: " · "))
+                            .accessibilityHint(([project.environment, project.path].filter { !$0.isEmpty }).joined(separator: " · "))
                             .accessibilityAddTraits(project.id == selected ? .isSelected : [])
                             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
-                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .project(project.id) ? 0.09 : project.id == selected ? 0.06 : 0)).padding(.horizontal, 8))
+                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .project(project.id) ? 0.09 : project.id == selected ? 0.06 : 0)))
                             .onHover { inside in if inside && resultsCurrent { selection = .project(project.id) } }
                     }
                     if hasMore {
                         Button { Task { await load(append: true) } } label: {
                             HStack(spacing: 8) { Image(nsImage: CodeIcon.more).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary); Text("More projects").font(.system(size: 14)); Spacer() }
-                                .padding(.horizontal, 8).frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
+                                .frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
                         }.buttonStyle(.plain).disabled(loading || !resultsCurrent).id(Selection.more)
                             .accessibilityAddTraits(selection == .more ? .isSelected : [])
                             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)).listRowSeparator(.hidden)
-                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .more ? 0.09 : 0)).padding(.horizontal, 8))
+                            .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .more ? 0.09 : 0)))
                             .onHover { inside in if inside && resultsCurrent { selection = .more } }
                     }
                 }.id(loadedQuery).listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 32)
-                .padding(.vertical, 8)
+                .padding(4)
                 .overlay(alignment: .top) {
-                    if resultsCurrent && projects.isEmpty && !query.isEmpty { Text("No projects found").font(.system(size: 14)).foregroundStyle(.secondary).padding(16) }
+                    if resultsCurrent && projects.isEmpty && !query.isEmpty { Text("No matching projects.").font(.system(size: 14)).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity) }
                 }
                 .onChange(of: scrollRequest) { _, _ in if let selection { scroll.scrollTo(selection) } }
-            }
+            }.frame(height: listHeight)
             if let error { Text(error).font(.caption).foregroundStyle(.red).padding(8) }
-            Divider().opacity(0.5); Text("Search names, paths, and environments").font(.system(size: 12)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 12)
-        }.background(Color(nsColor: CodeColor.popover)).presentationBackground(Color(nsColor: CodeColor.popover))
+        }.frame(width: 288).background(Color(nsColor: CodeColor.popover)).presentationBackground(Color(nsColor: CodeColor.popover))
             .task { focused = true }.task(id: query) {
-                try? await Task.sleep(for: .milliseconds(100)); guard !Task.isCancelled else { return }; await load()
+                if !query.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+                guard !Task.isCancelled else { return }; await load()
             }.accessibilityIdentifier("project-selector")
     }
     private func chooseSelection() {

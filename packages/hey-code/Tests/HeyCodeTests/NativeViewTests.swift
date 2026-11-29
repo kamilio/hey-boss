@@ -224,7 +224,7 @@ final class NativeViewTests: XCTestCase {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<81).map { ["id": String(format: "p%03d", $0), "title": String(format: "Project %03d", $0)] }])
         var picked: [String] = []
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 576, height: 460), styleMask: [.titled], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 368), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "p080") { picked.append($0?.id ?? "all") })
         window.makeKeyAndOrderFront(nil); defer { window.close() }
@@ -253,6 +253,7 @@ final class NativeViewTests: XCTestCase {
 
         try await store.write(["projects": (0..<9).map { ["id": "w\($0)", "title": "Workspace \($0)"] }])
         picked = []
+        window.setContentSize(NSSize(width: 576, height: 460))
         window.contentView = NSHostingView(rootView: CommandPalette(store: store, open: { picked.append($0) }, chooseProject: { picked.append($0?.id ?? "all") }, newThread: { picked.append("new") }))
         try await waitForRows(3)
         let search = try XCTUnwrap(window.firstResponder as? NSTextView)
@@ -272,9 +273,9 @@ final class NativeViewTests: XCTestCase {
         try await store.write(["projects": (0..<180).map { ["id": String(format: "p%03d", $0), "title": String(format: "Project %03d", $0)] }, "threads": [["id": "parent", "projectId": "p000", "title": "Parent", "provider": "codex", "updatedAt": -1]]])
         try await store.write(["threads": (0..<180).map { ["id": String(format: "c%03d", $0), "projectId": "p000", "parentId": "parent", "title": String(format: "Worker %03d", $0), "provider": "codex", "updatedAt": $0] as [String: Any] }])
         var picked: [String] = []
-        func check<Content: View>(_ content: Content, initialRows: Int, down: Int, next: String, previous: String, finalRows: Int) async throws {
+        func check<Content: View>(_ content: Content, size: NSSize = NSSize(width: 576, height: 460), initialRows: Int, down: Int, next: String, previous: String, finalRows: Int) async throws {
             picked = []
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 576, height: 460), styleMask: [.titled], backing: .buffered, defer: false)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false; window.contentView = NSHostingView(rootView: content)
             window.makeKeyAndOrderFront(nil); defer { window.close() }
             try await Task.sleep(for: .milliseconds(200))
@@ -316,7 +317,7 @@ final class NativeViewTests: XCTestCase {
             XCTAssertEqual(picked, [next, previous], "A completed page must not replace a newer keyboard selection")
             XCTAssertLessThanOrEqual(table.subviews.compactMap { $0 as? NSTableRowView }.count, table.rows(in: table.visibleRect).length + 8)
         }
-        try await check(ProjectSelector(store: store, selected: nil) { picked.append($0?.id ?? "all") }, initialRows: 82, down: 81, next: "p080", previous: "p159", finalRows: 181)
+        try await check(ProjectSelector(store: store, selected: nil) { picked.append($0?.id ?? "all") }, size: NSSize(width: 288, height: 368), initialRows: 82, down: 81, next: "p080", previous: "p159", finalRows: 181)
         try await check(SubagentList(store: store, parentID: "parent") { picked.append($0) }, initialRows: 81, down: 80, next: "c099", previous: "c020", finalRows: 180)
         try await check(CommandPalette(store: store, open: { picked.append($0) }, chooseProject: { picked.append($0?.id ?? "all") }, newThread: { picked.append("new") }), initialRows: 85, down: 82, next: "c099", previous: "c020", finalRows: 185)
     }
@@ -791,7 +792,7 @@ final class NativeViewTests: XCTestCase {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<400).map { ["id": "p\($0)", "title": $0 == 399 ? "Zebra workspace" : String(format: "Project %03d", $0)] }])
         var chosen: [String?] = []
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 368), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "p399") { chosen.append($0?.id) })
         window.makeKeyAndOrderFront(nil); defer { window.close() }
@@ -855,9 +856,11 @@ final class NativeViewTests: XCTestCase {
         var chosen: [String?] = []
         let parent = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
         parent.isReleasedWhenClosed = false; parent.center(); parent.makeKeyAndOrderFront(nil)
-        let popover = NSPopover(); popover.behavior = .transient; popover.contentSize = NSSize(width: 440, height: 460)
-        popover.contentViewController = NSHostingController(rootView: ProjectSelector(store: store, selected: nil) { chosen.append($0?.id) })
-        popover.show(relativeTo: NSRect(x: 40, y: 280, width: 28, height: 28), of: try XCTUnwrap(parent.contentView), preferredEdge: .maxX)
+        let popover = NSPopover(); popover.behavior = .transient
+        let controller = NSHostingController(rootView: ProjectSelector(store: store, selected: nil) { chosen.append($0?.id) })
+        controller.sizingOptions = [.preferredContentSize]
+        popover.contentViewController = controller
+        popover.show(relativeTo: NSRect(x: 40, y: 500, width: 28, height: 28), of: try XCTUnwrap(parent.contentView), preferredEdge: .minY)
         defer { popover.close(); parent.close() }
         try await Task.sleep(for: .milliseconds(300))
         let window = try XCTUnwrap(popover.contentViewController?.view.window)
@@ -868,6 +871,22 @@ final class NativeViewTests: XCTestCase {
             if try currentTable().numberOfRows > 1, window.firstResponder is NSTextView { break }
             try await Task.sleep(for: .milliseconds(25))
         }
+        controller.view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(controller.view.fittingSize.width, 288, accuracy: 1)
+        XCTAssertEqual(controller.view.fittingSize.height, 368, accuracy: 1, "Long project lists stay bounded")
+        XCTAssertEqual(popover.contentSize.width, 288, accuracy: 1)
+        XCTAssertLessThanOrEqual(popover.contentSize.height, 368)
+        XCTAssertEqual(try currentTable().rect(ofRow: 0).height, 32, accuracy: 1)
+        XCTAssertEqual(try currentTable().rect(ofRow: 1).height, 32, accuracy: 1)
+        let search = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSTextField }.first { $0.placeholderString == "Search projects…" })
+        let list = try XCTUnwrap(try currentTable().enclosingScrollView)
+        let listRect = list.convert(list.bounds, to: controller.view)
+        let listTop = controller.view.isFlipped ? listRect.minY : controller.view.bounds.maxY - listRect.maxY
+        XCTAssertEqual(listTop, 47, accuracy: 1, "Only the 43-point search and four-point list inset precede results")
+        XCTAssertEqual(controller.view.bounds.height - listRect.height - listTop, 4, accuracy: 1, "There is no footer below the list")
+        XCTAssertEqual(search.font?.pointSize, 14)
+        let icon = try XCTUnwrap(descendants(try currentTable()).compactMap { $0 as? ProjectIconView }.first)
+        XCTAssertEqual(icon.convert(icon.bounds, to: controller.view).minX, 12, accuracy: 1, "Native row insets must not duplicate the dropdown's icon padding")
         func key(_ characters: String, code: UInt16) throws {
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
             window.sendEvent(event)
@@ -902,6 +921,8 @@ final class NativeViewTests: XCTestCase {
         XCTAssertEqual(chosen.last ?? nil, "p179", "Search must find a project outside the first page")
         window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
         XCTAssertTrue(window.firstResponder === field, "Replacing results must preserve search input focus")
+        XCTAssertEqual(controller.view.fittingSize.height, 83, accuracy: 1, "A single match shrinks the selector to one 32-point row")
+        XCTAssertEqual(popover.contentSize.height, 83, accuracy: 1, "The native popover follows content sizing")
         let table = try currentTable()
         let rect = table.rect(ofRow: 0), beforeClick = chosen.count
         let point = table.convert(NSPoint(x: rect.maxX - 16, y: rect.midY), to: nil)
@@ -914,6 +935,15 @@ final class NativeViewTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(chosen.count, beforeClick + 1, "A styled result must remain clickable while its search field has focus")
         XCTAssertEqual(chosen.last ?? nil, "p179")
+        field.selectAll(nil); field.insertText("no-such-project", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(try currentTable().numberOfRows, 0)
+        XCTAssertEqual(controller.view.fittingSize.height, 83, accuracy: 1, "Empty results keep a compact readable message")
+        field.selectAll(nil); field.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(try currentTable().numberOfRows, 82)
+        XCTAssertEqual(controller.view.fittingSize.height, 368, accuracy: 1)
+        XCTAssertTrue(window.firstResponder === field, "Resizing search results must preserve the field editor")
     }
     @MainActor func testSubagentPickerOpensSelectedChildWithReturn() async throws {
         _ = NSApplication.shared
