@@ -149,7 +149,7 @@ struct CommandPaletteRows: NSViewRepresentable {
             switch value(for: row) {
             case .project, .thread: return 48
             case .newThread, .allProjects, .moreProjects, .moreThreads: return 32
-            case nil: return 28
+            case nil: return row == 0 ? 28 : 34
             }
         }
         func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { Row() }
@@ -223,7 +223,7 @@ struct CommandPaletteRows: NSViewRepresentable {
         override func layout() {
             super.layout()
             let height = label.alignmentRect(forFrame: NSRect(origin: .zero, size: label.intrinsicContentSize)).height
-            label.frame = label.frame(forAlignmentRect: NSRect(x: 16, y: (bounds.height - height) / 2, width: max(0, bounds.width - 32), height: height))
+            label.frame = label.frame(forAlignmentRect: NSRect(x: 16, y: bounds.height - 28 + (28 - height) / 2, width: max(0, bounds.width - 32), height: height))
         }
     }
 

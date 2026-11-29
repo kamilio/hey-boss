@@ -178,7 +178,7 @@ public struct CommandPalette: View {
         let projectCount = model.visibleProjects.count, threadCount = model.projectsOnly ? 0 : model.threads.count
         let headings = (actions.isEmpty ? 0 : 1) + (model.projectsOnly || projectCount > 0 ? 1 : 0) + (threadCount > 0 ? 1 : 0)
         let more = (model.moreProjects ? 1 : 0) + (!model.projectsOnly && model.moreThreads ? 1 : 0)
-        let rows = headings * 28 + (actions.count + more) * 32 + (projectCount + threadCount) * 48
+        let rows = headings * 28 + max(0, headings - 1) * 6 + (actions.count + more) * 32 + (projectCount + threadCount) * 48
         return min(420, 48 + 16 + CGFloat(max(choiceCount == 0 ? 96 : 0, rows)) + 41 + 2 + (model.error == nil ? 0 : 40))
     }
     public var body: some View {
