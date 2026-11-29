@@ -63,6 +63,18 @@ final class ProjectIconTests: XCTestCase {
             XCTAssertGreaterThan(try pixel(XCTUnwrap(fallback))[1], 240)
         }
     }
+    func testRasterPayloadKeepsThumbnailSizingWithSVGExtension() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        try png(root.appendingPathComponent("small.png"), red: 1, green: 0, size: 16, height: 8)
+        let data = try Data(contentsOf: root.appendingPathComponent("small.png"))
+        for name in ["small.svg", "small.SVG"] {
+            try data.write(to: root.appendingPathComponent(name))
+            let image = await ProjectIconCache().entry(for: .init(project(root, icon: name)))?.image
+            let bitmap = try XCTUnwrap(image)
+            XCTAssertEqual(bitmap.width, 16); XCTAssertEqual(bitmap.height, 8)
+            XCTAssertGreaterThan(try pixel(bitmap)[0], 240)
+        }
+    }
     func testNextAndAssetIconsPrecedeLegacyAndWebFallbacks() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         let candidates = [

@@ -89,7 +89,8 @@ actor ProjectIconCache {
         guard count == data.count else { return nil }
         let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
         let options: CFDictionary = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 48, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-        if let source, let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options) { return thumbnail }
+        // ImageIO returns an empty source for SVG; requesting index zero logs a decode error.
+        if let source, CGImageSourceGetCount(source) > 0, let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options) { return thumbnail }
         // An explicit pixel bitmap avoids NSImage's ambient Retina backing scale.
         guard url.pathExtension.lowercased() == "svg", let vector = NSImage(data: data),
               vector.size.width.isFinite, vector.size.height.isFinite,
