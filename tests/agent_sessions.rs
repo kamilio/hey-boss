@@ -5,8 +5,10 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::Write,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -111,6 +113,71 @@ impl Drop for Fixture {
         }
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[test]
+fn local_node_cli_reads_sessions_without_fleet_or_issue_database() {
+    let f = Fixture::new("codex");
+    f.start("start", Value::Null);
+    let unusable_database = f.root.join("unusable-issues.db");
+    fs::create_dir(&unusable_database).unwrap();
+    let node = hey_boss::issues::identity::machine().unwrap();
+    let request = |host: &str, action: &str, payload: Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hey-boss"))
+            .args([
+                "agent",
+                "session",
+                "--host",
+                host,
+                "--session",
+                "fixture-chat",
+                action,
+            ])
+            .env("HEY_BOSS_FLEET_STATE", &f.root)
+            .env("HEY_BOSS_ISSUE_DB", &unusable_database)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for host in ["local", node.as_str()] {
+        for action in ["inspect", "events"] {
+            let output = request(host, action, json!({"request_id":"start"}));
+            assert!(
+                output.status.success(),
+                "{host}/{action}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(result["session"], "fixture-chat");
+            assert_eq!(result["receipt"]["status"], "completed");
+            assert_eq!(result["owner"]["alive"], true);
+            if action == "events" {
+                assert!(!result["events"].as_array().unwrap().is_empty());
+            }
+        }
+    }
+    // A different node must still use fleet routing, never the local session.
+    assert!(
+        !request("unavailable-remote-node", "inspect", json!({}))
+            .status
+            .success()
+    );
+    assert!(
+        !request(
+            &node,
+            "inspect",
+            json!({"node_id":"unavailable-remote-node"})
+        )
+        .status
+        .success()
+    );
+    assert!(!f.root.join("fleet.sock").exists());
+    assert_eq!(fs::read_dir(&unusable_database).unwrap().count(), 0);
+    f.stop("stop");
 }
 
 #[test]

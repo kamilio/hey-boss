@@ -30,7 +30,11 @@ impl Options {
             }
         }
         let request = self.request(&bytes)?;
-        let result = if self.host == "local" {
+        // Native chats bind to node IDs. This node's sessions do not need fleet or issue storage.
+        let result = if self.host == "local"
+            || (request.get("node_id").is_none()
+                && hey_boss::issues::identity::machine().is_ok_and(|node| node == self.host))
+        {
             let state = std::env::var_os("HEY_BOSS_FLEET_STATE")
                 .map(PathBuf::from)
                 .or_else(|| {
