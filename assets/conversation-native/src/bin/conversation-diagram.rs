@@ -1,4 +1,4 @@
-use safe_bash_rust::render_dot_svg;
+use diagram_renderer_rust::render_dot_svg;
 use std::io::{self, Read, Write};
 
 fn graphviz(input: &str) -> Result<Vec<u8>, String> {

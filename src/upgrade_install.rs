@@ -305,7 +305,7 @@ fn publish_to(
                 .arg("-o")
                 .arg(temp.0.join("daemon")),
         )?;
-        // The packager generates a Cargo.lock. Keep the fleet snapshot immutable.
+        // Keep packaging work separate from the immutable fleet snapshot.
         let packager = temp.0.join("package_hey_boss.swift");
         fs::copy(snapshot.join("package_hey_boss.swift"), &packager)?;
         fs::copy(snapshot.join("hey_boss_daemon.swift"), temp.0.join("hey_boss_daemon.swift"))?;

@@ -21,22 +21,17 @@ precondition(identity.count == 40 && identity.allSatisfy { $0.isHexDigit }, "Inv
 var resolvedAgentRevision: String?
 func agentRevision() throws -> String {
     if let revision = resolvedAgentRevision { return revision }
-    let git = Process(), output = Pipe()
-    git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-    git.arguments = ["ls-remote", "https://github.com/poe-platform/poe-code.git", "refs/heads/main"]
-    git.standardOutput = output
-    try git.run()
-    let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-    git.waitUntilExit()
-    let revision = String(text.split(whereSeparator: \.isWhitespace).first ?? "")
-    require(git.terminationStatus == 0 && revision.count == 40 && revision.allSatisfy { $0.isHexDigit }, "Could not resolve Nova Agent’s GitHub revision")
+    let lock = try String(contentsOf: root.appendingPathComponent("assets/conversation-native/Cargo.lock"), encoding: .utf8)
+    let upstream = lock.components(separatedBy: .newlines).first { $0.hasPrefix("source = \"git+https://github.com/poe-platform/poe-code?branch=main#") }
+    let revision = String(upstream?.split(separator: "#").last?.dropLast() ?? "")
+    require(revision.count == 40 && revision.allSatisfy { $0.isHexDigit }, "Cargo.lock must pin Nova Agent’s GitHub revision")
     resolvedAgentRevision = revision; return revision
 }
 func desktopBuild() throws -> String {
     var hash = SHA256()
     // CLI changes must not rewrite the app. Include every desktop packaging input.
     let rust = "assets/conversation-native"
-    var inputs = ["assets/hey-t3.mjs", "hey_boss_daemon.swift", "package_hey_boss.swift", "Cargo.toml", "assets/hey-boss.icns", "assets/chats.icns", "assets/chats-dock.swift", "assets/package-smart-turn.sh", "assets/smart-turn-LICENSE", "assets/onnxruntime-LICENSE", "assets/mermaid-LICENSE", "assets/poe-code-LICENSE", "assets/signing-identity.sha1", rust + "/Cargo.toml"]
+    var inputs = ["assets/hey-t3.mjs", "hey_boss_daemon.swift", "package_hey_boss.swift", "Cargo.toml", "assets/hey-boss.icns", "assets/chats.icns", "assets/chats-dock.swift", "assets/package-smart-turn.sh", "assets/smart-turn-LICENSE", "assets/onnxruntime-LICENSE", "assets/mermaid-LICENSE", "assets/poe-code-LICENSE", "assets/signing-identity.sha1", rust + "/Cargo.toml", rust + "/Cargo.lock"]
     for folder in ["assets", "assets/conversation-tools"] {
         inputs += try files.contentsOfDirectory(atPath: root.appendingPathComponent(folder).path)
             .filter { $0.hasSuffix(".md") }.map { folder + "/" + $0 }
@@ -159,13 +154,6 @@ func cargo(_ args: [String]) throws {
     try process.run(); process.waitUntilExit()
     require(process.terminationStatus == 0, "Conversation build failed: cargo " + args.joined(separator: " "))
 }
-// Resolve main for each package; fingerprint the revision Cargo actually built.
-try cargo(["generate-lockfile"])
-let lock = try String(contentsOf: native.appendingPathComponent("Cargo.lock"), encoding: .utf8)
-let upstream = lock.components(separatedBy: .newlines).first { $0.hasPrefix("source = \"git+https://github.com/poe-platform/poe-code?branch=main#") }
-let revision = upstream?.split(separator: "#").last?.dropLast()
-require(revision?.count == 40, "Cargo did not resolve the Poe Code revision")
-resolvedAgentRevision = revision.map(String.init)
 try cargo(["build", "--release", "--locked", "--bins", "--target-dir", target.path])
 let contents = app.appendingPathComponent("Contents", isDirectory: true)
 let executables = contents.appendingPathComponent("MacOS", isDirectory: true)

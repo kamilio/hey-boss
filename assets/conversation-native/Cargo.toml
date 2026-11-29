@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-safe-bash-rust = { git = "https://github.com/poe-platform/poe-code", branch = "main" }
+diagram-renderer-rust = { git = "https://github.com/poe-platform/poe-code", branch = "main" }
 poe-agent-rust = { git = "https://github.com/poe-platform/poe-code", branch = "main" }
 anyhow = "1"
 base64 = "0.22"

@@ -449,7 +449,7 @@ conversation:
 
 Commands use your account’s login shell and load its interactive startup files, so tools, aliases, and functions from your terminal are available. `conversation.shell` is optional; set it to an absolute shell path to override your account’s shell.
 
-Desktop builds compile the conversation agent and diagram renderer with Cargo. Each build resolves the Rust packages from [Poe Code’s main branch](https://github.com/poe-platform/poe-code) and bundles both executables. Conversations need neither Node nor ImageMagick.
+Desktop builds compile the conversation agent and diagram renderer from [Poe Code](https://github.com/poe-platform/poe-code), using the committed `assets/conversation-native/Cargo.lock`. Update upstream dependencies explicitly with `cargo update --manifest-path assets/conversation-native/Cargo.toml -p poe-agent-rust` and commit the lockfile. Conversations need neither Node nor ImageMagick.
 
 To diagnose a voice cutoff, run `/usr/bin/log show --last 1h --predicate 'subsystem == "local.hey-boss.desktop" AND category == "voice"'`. The local log records turn timing, send reasons, microphone reconnects, and transcript lengths without storing audio or message text.
 
