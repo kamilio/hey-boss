@@ -106,7 +106,7 @@ struct CommandPaletteRows: NSViewRepresentable {
         var revision = -1, scrollRequest = -1
         var projectsOnly = false, moreProjects = false, moreThreads = false
         var loading = false, resultsCurrent = false, queryEmpty = true
-        var loadedQuery: String?
+        var loadedQuery: NSString?
         init(_ owner: CommandPaletteRows) { self.owner = owner }
         var current: Bool { owner.model.resultsCurrent && revision == owner.model.resultsRevision && projectsOnly == owner.model.projectsOnly }
         private var actionRows: Int { actions.isEmpty ? 0 : actions.count + 1 }

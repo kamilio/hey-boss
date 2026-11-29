@@ -200,7 +200,7 @@ public struct ProjectSelector: View {
     let choose: (Project?) -> Void
     var maximumHeight: CGFloat = 368
     var catalogRevision: Int64 = 0
-    @State private var query = ""
+    @State private var query: NSString = ""
     @State private var searchFocused = true
     @State private var projects: [Project] = []
     @State private var projectIndices: [String: Int] = [:]
@@ -210,7 +210,7 @@ public struct ProjectSelector: View {
     @State private var selection: Selection?
     @State private var keyboardPointerPosition: NSPoint? = NSEvent.mouseLocation
     @State private var scrollRequest = 0
-    @State private var loadedQuery: String?
+    @State private var loadedQuery: NSString?
     @State private var loadedSelected: String?
     @State private var hasMore = false
     @State private var loading = false
@@ -218,20 +218,20 @@ public struct ProjectSelector: View {
     @State private var loadedRevision: Int64?
     @State private var requestedRevision: Int64 = 0
     @State private var error: (message: String, append: Bool, refresh: Bool)?
-    private var searchQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var resultsCurrent: Bool { loadedQuery == searchQuery && loadedSelected == selected }
-    private var listHeight: CGFloat { min(max(40, maximumHeight - 43), max(40, CGFloat(projects.count + (loadedQuery?.isEmpty == true ? 1 : 0) + (hasMore || error != nil ? 1 : 0)) * 32 + 8)) }
+    private var searchQuery: String { (query as String).trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var resultsCurrent: Bool { loadedQuery == (searchQuery as NSString) && loadedSelected == selected }
+    private var listHeight: CGFloat { min(max(40, maximumHeight - 43), max(40, CGFloat(projects.count + (loadedQuery?.length == 0 ? 1 : 0) + (hasMore || error != nil ? 1 : 0)) * 32 + 8)) }
     public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText).opacity(0.55)).offset(y: 1)
-                PickerSearchField(text: $query, label: "Search projects", identifier: "project-selector-search", focused: $searchFocused, command: searchCommand).frame(maxWidth: .infinity)
+                PickerSearchField(text: Binding(get: { query as String }, set: { query = $0 as NSString }), label: "Search projects", identifier: "project-selector-search", focused: $searchFocused, command: searchCommand).frame(maxWidth: .infinity)
             }
                 .frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6).offset(y: -1)
             Rectangle().fill(Color(nsColor: searchFocused ? CodeColor.pickerFocusRing : CodeColor.pickerBorder))
                 .frame(height: 1).padding(.horizontal, 12).offset(y: -1)
             ProjectSelectorRows(projects: projects, indices: projectIndices, revision: projectsRevision,
-                selected: selected, selection: selection, showsAll: loadedQuery?.isEmpty == true,
+                selected: selected, selection: selection, showsAll: loadedQuery?.length == 0,
                 hasMore: hasMore, error: error?.message, loading: loading, resultsCurrent: resultsCurrent,
                 scrollRequest: scrollRequest, choose: { value in selection = value; chooseSelection() }, hover: hover)
                 .overlay {
@@ -247,7 +247,7 @@ public struct ProjectSelector: View {
                     selection = currentProject.map { .project($0.id) } ?? .all; scrollRequest += 1
                 }
             }
-            .task(id: [searchQuery, selected]) {
+            .task(id: [searchQuery as NSString, selected.map { $0 as NSString }]) {
                 if !searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }; await load()
             }
@@ -320,14 +320,14 @@ public struct ProjectSelector: View {
     private func load(append: Bool = false) async {
         guard !append || (!loading && resultsCurrent) else { return }
         requestGeneration += 1; let generation = requestGeneration, current = searchQuery
-        let appending = append && loadedQuery == current
+        let appending = append && loadedQuery == (current as NSString)
         loading = true; error = nil
         defer { if generation == requestGeneration { loading = false } }
         do {
             var request: [String: Any] = ["op": "projects", "query": current, "limit": 80]
             if appending, let last = cursor { request["afterTitle"] = last.title; request["afterId"] = last.id }
             let page: ProjectPage = try await store.call(request)
-            guard generation == requestGeneration, current == searchQuery, !Task.isCancelled else { return }
+            guard generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), !Task.isCancelled else { return }
             var picked = currentProject
             if appending, let updated = page.items.first(where: { $0.id == currentProject?.id }) { picked = updated }
             if !appending {
@@ -341,7 +341,7 @@ public struct ProjectSelector: View {
                     }
                 }
             }
-            guard generation == requestGeneration, current == searchQuery, !Task.isCancelled else { return }
+            guard generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), !Task.isCancelled else { return }
             currentProject = picked
             var firstAdded: String?
             if appending {
@@ -363,7 +363,7 @@ public struct ProjectSelector: View {
             }
             projectsRevision += 1
             cursor = page.items.last ?? (appending ? cursor : nil)
-            hasMore = page.hasMore; error = nil; loadedQuery = current; loadedSelected = selected
+            hasMore = page.hasMore; error = nil; loadedQuery = current as NSString; loadedSelected = selected
             if !appending {
                 loadedRevision = page.revision
                 if current.isEmpty { selection = currentProject.map { .project($0.id) } ?? .all }
@@ -376,7 +376,7 @@ public struct ProjectSelector: View {
                 scrollRequest += 1
             }
         } catch {
-            if generation == requestGeneration, current == searchQuery, !Task.isCancelled {
+            if generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), !Task.isCancelled {
                 self.error = (error.localizedDescription, appending, false); selection = .retry; scrollRequest += 1
             }
         }
@@ -398,7 +398,7 @@ public struct ProjectSelector: View {
                 var request: [String: Any] = ["op": "projectChanges", "afterRevision": after, "query": current]
                 if let cursor { request["afterTitle"] = cursor.title; request["afterId"] = cursor.id }
                 let page: ProjectChanges = try await store.call(request)
-                guard generation == requestGeneration, current == searchQuery, scope == selected, !Task.isCancelled else { return }
+                guard generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), scope == selected, !Task.isCancelled else { return }
                 changes += page.items
                 if !page.hasMore { after = page.revision; break }
                 guard let last = page.items.last else { throw CodeError(message: "Project changes did not advance") }
@@ -433,7 +433,7 @@ public struct ProjectSelector: View {
             }
             loadedRevision = after
         } catch {
-            if generation == requestGeneration, current == searchQuery, scope == selected, !Task.isCancelled {
+            if generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), scope == selected, !Task.isCancelled {
                 self.error = (error.localizedDescription, false, true)
             }
         }

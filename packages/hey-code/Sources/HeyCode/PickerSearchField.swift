@@ -25,9 +25,9 @@ struct PickerSearchField: NSViewRepresentable {
         context.coordinator.owner = self
         let focusChanged = field.shouldFocus != (focused?.wrappedValue ?? true)
         field.shouldFocus = focused?.wrappedValue ?? true
-        if context.coordinator.representedText != text {
-            context.coordinator.representedText = text
-            if field.stringValue != text { field.stringValue = text }
+        if context.coordinator.representedText != (text as NSString) {
+            context.coordinator.representedText = text as NSString
+            if !(field.stringValue as NSString).isEqual(to: text) { field.stringValue = text }
         }
         if field.focusRequest != focusRequest { field.focusRequest = focusRequest; field.focusWhenReady() }
         else if focusChanged, field.shouldFocus { field.focusWhenReady() }
@@ -64,13 +64,13 @@ struct PickerSearchField: NSViewRepresentable {
     }
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var owner: PickerSearchField
-        var representedText: String?
+        var representedText: NSString?
         init(_ owner: PickerSearchField) { self.owner = owner }
         func controlTextDidBeginEditing(_ notification: Notification) { owner.focused?.wrappedValue = true }
         func controlTextDidEndEditing(_ notification: Notification) { owner.focused?.wrappedValue = false }
         func controlTextDidChange(_ notification: Notification) {
             if let field = notification.object as? NSTextField {
-                representedText = field.stringValue
+                representedText = field.stringValue as NSString
                 owner.text = field.stringValue
             }
         }

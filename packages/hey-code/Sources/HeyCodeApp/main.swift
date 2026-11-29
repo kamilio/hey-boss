@@ -585,6 +585,18 @@ import HeyCode
         guard field.hasMarkedText() else { throw CodeError(message: "Project search lost composition before capture") }
         try await captureSelector(selector, directory: directory, name: "native-project-composition")
         field.unmarkText(); field.selectAll(nil)
+        field.insertText("oe", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(300))
+        guard let substringTable = descendants(selectorContent).compactMap({ $0 as? NSTableView }).first,
+              let substringCell = substringTable.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NSTableCellView,
+              substringCell.textField?.stringValue == "Poe" else { throw CodeError(message: "Project search did not match text within a name") }
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            try await Task.sleep(for: .milliseconds(150))
+            try capture([window, selector], path: directory + "/native-project-substring-\(theme).png")
+        }
+        window.appearance = NSAppearance(named: .darkAqua)
+        field.selectAll(nil)
         field.insertText("Poe", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(300)); try await captureSelector(selector, directory: directory, name: "native-project-search")
         if let navigation, let project = navigation.groups.first(where: { $0.project.id == "poe" })?.project,

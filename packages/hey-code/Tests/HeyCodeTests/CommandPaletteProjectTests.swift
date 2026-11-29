@@ -4,6 +4,56 @@ import SwiftUI
 @testable import HeyCode
 
 final class CommandPaletteProjectTests: XCTestCase {
+    @MainActor func testCanonicalEquivalentQueryEditsInvalidateResults() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "é"]]])
+        for submenu in [false, true] {
+            let model = CommandPaletteModel(store: store, startsWithProjects: submenu)
+            model.query = "é"; await model.load()
+            XCTAssertEqual(model.visibleProjects.map(\.id), ["p"])
+            model.query = "e\u{301}"
+            XCTAssertFalse(model.resultsCurrent, "A different UTF-16 query must invalidate the old window-length results")
+            await model.load()
+            XCTAssertTrue(model.resultsCurrent)
+            XCTAssertTrue(model.visibleProjects.isEmpty, "A two-unit query cannot fit the one-unit project title")
+            model.query = "é"; await model.load()
+            XCTAssertEqual(model.visibleProjects.map(\.id), ["p"])
+        }
+    }
+
+    @MainActor func testCanonicalEquivalentEditorReplacementReloadsPalette() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "é"]]])
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 576, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: CommandPalette(store: store, startsWithProjects: true, open: { _ in }, chooseProject: { _ in }, newThread: { _ in }))
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(250))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first)
+        for (text, expected) in [("é", true), ("e\u{301}", false), ("é", true)] {
+            editor.selectAll(nil); editor.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await Task.sleep(for: .milliseconds(250)); window.contentView?.layoutSubtreeIfNeeded()
+            let labels = (0..<table.numberOfRows).compactMap { table.view(atColumn: 0, row: $0, makeIfNecessary: true)?.accessibilityLabel() }
+            XCTAssertEqual(labels.contains("é"), expected, "Query UTF-16: \(Array(text.utf16))")
+            XCTAssertEqual(Array(editor.string.utf16), Array(text.utf16))
+        }
+    }
+
+    @MainActor func testProjectSubstringSearchPreservesInternalSpaces() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "a", "title": "Alpha Beta"], ["id": "b", "title": "Alpha  Beta"]]])
+        for submenu in [false, true] {
+            let model = CommandPaletteModel(store: store, startsWithProjects: submenu)
+            model.query = "  ha  be  "
+            await model.load()
+            XCTAssertEqual(model.visibleProjects.map(\.id), ["b"])
+            XCTAssertEqual(model.query, "  ha  be  ")
+        }
+    }
+
     @MainActor func testWhitespaceKeepsDefaultGroupsAndPinnedProject() async throws {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<81).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }, "threads": [["id": "chat", "projectId": "p0", "title": "Saved chat", "provider": "codex"]]])
@@ -184,7 +234,7 @@ final class CommandPaletteProjectTests: XCTestCase {
         XCTAssertNil(immediate); XCTAssertTrue(model.projectsOnly); XCTAssertEqual(model.query, "")
         await model.load()
         XCTAssertEqual(model.projects.count, 80); XCTAssertTrue(model.threads.isEmpty)
-        model.query = "179"
+        model.query = "ject 179"
         XCTAssertFalse(model.resultsCurrent)
         await model.load()
         XCTAssertEqual(model.visibleProjects.map(\.id), ["p179"], "Search must reach unloaded projects and must not pin a nonmatching current project")

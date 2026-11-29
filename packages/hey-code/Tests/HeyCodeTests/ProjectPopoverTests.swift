@@ -5,6 +5,62 @@ import XCTest
 @testable import HeyCode
 
 final class ProjectPopoverTests: XCTestCase {
+    @MainActor func testCanonicalEquivalentEditorReplacementReloadsSelector() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "é"]]])
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 250), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { _ in })
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(250))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first)
+        let rows = try XCTUnwrap(table.delegate as? ProjectSelectorRows.Coordinator)
+        for (text, expected) in [("é", ["p"]), ("e\u{301}", []), ("é", ["p"])] {
+            editor.selectAll(nil); editor.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await Task.sleep(for: .milliseconds(250)); window.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertTrue(rows.owner.resultsCurrent)
+            XCTAssertEqual(rows.owner.projects.map(\.id), expected, "Query UTF-16: \(Array(text.utf16))")
+            XCTAssertEqual(Array(editor.string.utf16), Array(text.utf16))
+        }
+    }
+
+    @MainActor func testProjectSearchFindsContiguousTextInsideNames() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [
+            ["id": "a", "title": "Alpha Beta"], ["id": "b", "title": "Project navigation", "path": "/work/native-tools"],
+            ["id": "c", "title": "Café Notes"], ["id": "d", "title": "Rates 100%_ready"],
+            ["id": "e", "title": "Beta Alpha"], ["id": "f", "title": "カフェ・道具"],
+            ["id": "g", "title": "Łódź tools"], ["id": "h", "title": "Ａlpha width"],
+            ["id": "i", "title": "ガイド"], ["id": "j", "title": "नमस्ते"],
+            ["id": "k", "title": "Alpha-Beta"], ["id": "l", "title": "Straße"],
+        ]])
+        var chosen: [String?] = []
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { chosen.append($0?.id) })
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        try await Task.sleep(for: .milliseconds(200))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first)
+        let rows = try XCTUnwrap(table.delegate as? ProjectSelectorRows.Coordinator)
+        for (query, expected) in [("roj", ["b"]), ("ha be", ["a", "k"]), ("al be", []), ("CAFE", ["c"]), ("%_", ["d"]), ("フェ", ["f"]), ("ive-tools", ["b"]), ("lodz", ["g"]), ("alpha width", ["h"]), ("नमसत", []), ("strasse", []), ("alpha beta", ["a", "k"]), ("ガ", ["f", "i"]), ("beta alpha", ["e"])] {
+            editor.selectAll(nil); editor.insertText(query, replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await Task.sleep(for: .milliseconds(200)); window.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertTrue(rows.owner.resultsCurrent)
+            XCTAssertEqual(rows.owner.projects.map(\.id), expected, "Project query: \(query)")
+            XCTAssertTrue(window.firstResponder === editor)
+            XCTAssertEqual(editor.string, query)
+        }
+        window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)))
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(chosen, ["e"])
+    }
+
     @MainActor func testOpenSelectorRefreshPreservesBrowsedPagesAndSearchPosition() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

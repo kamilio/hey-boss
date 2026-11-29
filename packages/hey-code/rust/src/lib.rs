@@ -5,6 +5,8 @@ use std::ffi::{CStr, CString, c_char};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 mod import;
+mod project_query;
+use project_query::ProjectQuery;
 
 pub struct Store {
     db: Connection,
@@ -53,7 +55,6 @@ impl Store {
         tx.execute_batch("
           CREATE TABLE IF NOT EXISTS imports(path TEXT PRIMARY KEY,provider TEXT NOT NULL,device INTEGER NOT NULL,inode INTEGER NOT NULL,offset INTEGER NOT NULL,length INTEGER NOT NULL,modified INTEGER NOT NULL,nanos INTEGER NOT NULL,anchor BLOB NOT NULL,thread_id TEXT UNIQUE,title_set INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,title TEXT NOT NULL,path TEXT NOT NULL DEFAULT '',environment TEXT NOT NULL DEFAULT '',icon_path TEXT);
-          CREATE INDEX IF NOT EXISTS project_order ON projects(title COLLATE NOCASE,id);
           CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),title TEXT NOT NULL,provider TEXT NOT NULL,status TEXT NOT NULL,updated_at INTEGER NOT NULL,goal TEXT,parent_id TEXT,model TEXT,effort TEXT,model_override INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS drafts(thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,text TEXT NOT NULL);
           CREATE INDEX IF NOT EXISTS thread_root_order ON threads(project_id,updated_at DESC,id) WHERE parent_id IS NULL;
@@ -74,6 +75,8 @@ impl Store {
         if !has_icon {
             tx.execute_batch("ALTER TABLE projects ADD COLUMN icon_path TEXT")?;
         }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS project_catalog ON projects(title COLLATE NOCASE,id,path,environment,icon_path);
+            DROP INDEX IF EXISTS project_order;")?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS project_revisions(id TEXT PRIMARY KEY,revision INTEGER NOT NULL UNIQUE);
             CREATE TRIGGER IF NOT EXISTS project_revision_insert AFTER INSERT ON projects BEGIN
                 INSERT INTO project_revisions(id,revision) VALUES(new.id,(SELECT COALESCE(MAX(revision),0)+1 FROM project_revisions)) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision;
@@ -252,11 +255,29 @@ impl Store {
     fn projects(&self, v: &Value) -> Result<Value> {
         // Sample first: a concurrent write may be returned again, but cannot be skipped.
         let revision = self.project_revision()?;
-        let query = search(&v["query"]);
+        let mut query = ProjectQuery::new(v["query"].as_str().unwrap_or(""))?;
         let thread_query = search(&v["threadQuery"]);
         let max = limit(v);
-        let mut stmt=self.db.prepare_cached("SELECT id,title,path,environment,icon_path FROM projects WHERE (?1='' OR id IN(SELECT id FROM project_search WHERE project_search MATCH ?1)) AND (?5='' OR id IN(SELECT t.project_id FROM thread_search JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('title: ('||?5||')') AND t.parent_id IS NULL)) AND (title COLLATE NOCASE>?2 OR (title COLLATE NOCASE=?2 AND id>?3)) ORDER BY title COLLATE NOCASE,id LIMIT ?4")?;
-        let items=stmt.query_map(params![query,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,thread_query],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        // Collation on the cursor lets SQLite seek both columns of the covering index.
+        let mut stmt=self.db.prepare_cached("SELECT id,title,path,environment,icon_path FROM projects WHERE (?3='' OR id IN(SELECT t.project_id FROM thread_search JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('title: ('||?3||')') AND t.parent_id IS NULL)) AND (title,id)>(?1 COLLATE NOCASE,?2) ORDER BY title COLLATE NOCASE,id")?;
+        let mut rows = stmt.query(params![
+            v["afterTitle"].as_str().unwrap_or(""),
+            v["afterId"].as_str().unwrap_or(""),
+            thread_query
+        ])?;
+        let mut items = Vec::with_capacity(max + 1);
+        while let Some(row) = rows.next()? {
+            if !query.contains(row.get_ref(1)?.as_str()?)
+                && !query.contains(row.get_ref(2)?.as_str()?)
+                && !query.contains(row.get_ref(3)?.as_str()?)
+            {
+                continue;
+            }
+            items.push(json!({"id":row.get_ref(0)?.as_str()?,"title":row.get_ref(1)?.as_str()?,"path":row.get_ref(2)?.as_str()?,"environment":row.get_ref(3)?.as_str()?,"iconPath":row.get::<_,Option<String>>(4)?}));
+            if items.len() > max {
+                break;
+            }
+        }
         let more = items.len() > max;
         Ok(
             json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more,"revision":revision}),
@@ -264,16 +285,17 @@ impl Store {
     }
     fn project_changes(&self, v: &Value) -> Result<Value> {
         let revision = self.project_revision()?;
-        let query = search(&v["query"]);
+        let mut query = ProjectQuery::new(v["query"].as_str().unwrap_or(""))?;
         let max = limit(v);
-        let mut stmt = self.db.prepare_cached("SELECT p.id,p.title,p.path,p.environment,p.icon_path,c.revision,
-            (?3='' OR EXISTS(SELECT 1 FROM project_search WHERE rowid=p.rowid AND project_search MATCH ?3)),
-            (p.title COLLATE NOCASE<?4 OR (p.title COLLATE NOCASE=?4 AND p.id<=?5))
+        let mut stmt = self.db.prepare_cached(
+            "SELECT p.id,p.title,p.path,p.environment,p.icon_path,c.revision,
+            (p.title COLLATE NOCASE<?3 OR (p.title COLLATE NOCASE=?3 AND p.id<=?4))
             FROM project_revisions AS c CROSS JOIN projects AS p ON p.id=c.id
-            WHERE c.revision>?1 AND c.revision<=?2 ORDER BY c.revision LIMIT ?6")?;
-        let items = stmt.query_map(params![v["afterRevision"].as_i64().unwrap_or(0),revision,query,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64], |r| Ok(json!({
+            WHERE c.revision>?1 AND c.revision<=?2 ORDER BY c.revision LIMIT ?5",
+        )?;
+        let items = stmt.query_map(params![v["afterRevision"].as_i64().unwrap_or(0),revision,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64], |r| Ok(json!({
             "project":{"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?},
-            "revision":r.get::<_,i64>(5)?,"matches":r.get::<_,bool>(6)?,"beforeCursor":r.get::<_,bool>(7)?
+            "revision":r.get::<_,i64>(5)?,"matches":query.contains(r.get_ref(1)?.as_str()?) || query.contains(r.get_ref(2)?.as_str()?) || query.contains(r.get_ref(3)?.as_str()?),"beforeCursor":r.get::<_,bool>(6)?
         })))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let more = items.len() > max;
         Ok(
@@ -943,6 +965,7 @@ mod tests {
             .db
             .execute_batch("DROP TABLE drafts; DROP INDEX message_excerpt_page; DROP INDEX message_thread_lookup; CREATE INDEX message_page ON messages(thread_id,seq);
                 DROP TRIGGER project_revision_insert; DROP TRIGGER project_revision_update; DROP TABLE project_revisions;
+                DROP INDEX project_catalog; CREATE INDEX project_order ON projects(title COLLATE NOCASE,id);
                 ALTER TABLE projects DROP COLUMN icon_path;
                 ALTER TABLE messages DROP COLUMN revision;
                 ALTER TABLE threads DROP COLUMN model;
@@ -1444,6 +1467,113 @@ mod metadata_tests {
         s.call(&json!({"op":"write","threads":[{"id":"t","projectId":"p","title":"Chat","provider":"claude"}]})).unwrap();
         assert!(s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["model"].is_null());
     }
+    #[test]
+    fn project_substrings_page_and_update_membership_without_changing_chat_search() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        s.call(&json!({"op":"write","projects":[
+            {"id":"a","title":"Alpha Beta"}, {"id":"b","title":"Alpha-Beta"},
+            {"id":"c","title":"Beta Alpha"}, {"id":"d","title":"Other","path":"/work/native-tools"},
+            {"id":"e","title":"Elsewhere","environment":"Studio desktop"}
+        ],"threads":[{"id":"chat","projectId":"a","title":"Project navigation","provider":"codex"}]})).unwrap();
+        let first = s
+            .call(&json!({"op":"projects","query":"  ha be  ","limit":1}))
+            .unwrap();
+        assert_eq!(first["items"][0]["id"], "a");
+        assert_eq!(first["hasMore"], true);
+        let next = s.call(&json!({"op":"projects","query":"ha be","limit":1,"afterTitle":first["items"][0]["title"],"afterId":"a"})).unwrap();
+        assert_eq!(next["items"][0]["id"], "b");
+        assert_eq!(next["hasMore"], false);
+        assert_eq!(
+            s.call(&json!({"op":"projects","query":"al be"})).unwrap()["items"],
+            json!([])
+        );
+        assert_eq!(
+            s.call(&json!({"op":"projects","query":"ive-tools"}))
+                .unwrap()["items"][0]["id"],
+            "d"
+        );
+        assert_eq!(
+            s.call(&json!({"op":"projects","query":"dio des"})).unwrap()["items"][0]["id"],
+            "e"
+        );
+        let revision = first["revision"].as_i64().unwrap();
+        s.call(&json!({"op":"write","projects":[{"id":"a","title":"No longer matches"},{"id":"c","title":"Another Alpha Beta"}]})).unwrap();
+        let changes = s
+            .call(&json!({"op":"projectChanges","afterRevision":revision,"query":"ha be"}))
+            .unwrap();
+        assert_eq!(changes["items"][0]["project"]["id"], "a");
+        assert_eq!(changes["items"][0]["matches"], false);
+        assert_eq!(changes["items"][1]["project"]["id"], "c");
+        assert_eq!(changes["items"][1]["matches"], true);
+        assert_eq!(
+            s.call(&json!({"op":"threads","projectId":"a","query":"roj"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        assert_eq!(
+            s.call(&json!({"op":"threads","projectId":"a","query":"nav pro"}))
+                .unwrap()["items"][0]["id"],
+            "chat"
+        );
+        assert_eq!(
+            s.call(&json!({"op":"projects","threadQuery":"nav pro"}))
+                .unwrap()["items"][0]["id"],
+            "a"
+        );
+    }
+
+    #[test]
+    fn project_catalog_migration_preserves_metadata_and_seeks_covering_pages() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../.build/project-catalog-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut original = Store::open(&path).unwrap();
+        original.call(&json!({"op":"write","projects":[
+            {"id":"a","title":"Alpha","path":"/work/a","environment":"Studio","iconPath":"brand.svg"},
+            {"id":"b","title":"aLPHa"}, {"id":"c","title":"Beta"}
+        ]})).unwrap();
+        original.db.execute_batch("DROP INDEX project_catalog; CREATE INDEX project_order ON projects(title COLLATE NOCASE,id)").unwrap();
+        drop(original);
+        let mut upgraded = Store::open(&path).unwrap();
+        let first = upgraded.call(&json!({"op":"projects","limit":1})).unwrap();
+        assert_eq!(
+            first["items"][0],
+            json!({"id":"a","title":"Alpha","path":"/work/a","environment":"Studio","iconPath":"brand.svg"})
+        );
+        let next = upgraded
+            .call(&json!({"op":"projects","afterTitle":"ALPHA","afterId":"a","limit":1}))
+            .unwrap();
+        assert_eq!(next["items"][0]["id"], "b");
+        assert_eq!(next["hasMore"], true);
+        let plan: Vec<String> = upgraded.db.prepare("EXPLAIN QUERY PLAN SELECT id,title,path,environment,icon_path FROM projects WHERE (title,id)>(?1 COLLATE NOCASE,?2) ORDER BY title COLLATE NOCASE,id").unwrap().query_map(params!["ALPHA","a"],|r|r.get(3)).unwrap().map(|r|r.unwrap()).collect();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH projects USING COVERING INDEX project_catalog")),
+            "{plan:?}"
+        );
+        assert_eq!(
+            upgraded
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE name='project_order'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+        drop(upgraded);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
     #[test]
     fn project_changes_track_only_changed_metadata_and_keep_search_nonmatches() {
         let mut s = Store::open(Path::new(":memory:")).unwrap();

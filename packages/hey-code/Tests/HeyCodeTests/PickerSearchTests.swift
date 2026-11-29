@@ -191,6 +191,10 @@ final class PickerSearchTests: XCTestCase {
         text = ""; host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(editor.string, "", "An explicit mode reset must still clear the native input")
         XCTAssertFalse(editor.hasMarkedText())
+        for value in ["é", "e\u{301}", "é"] {
+            text = value; host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(Array(editor.string.utf16), Array(value.utf16), "Explicit resets must retain exact UTF-16 input")
+        }
         XCTAssertTrue(window.firstResponder === editor)
         XCTAssertTrue(window.makeFirstResponder(nil))
         focusRequest += 1; host.rootView = search(); try await Task.sleep(for: .milliseconds(50))

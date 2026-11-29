@@ -1,5 +1,6 @@
 module HeyCodeCore {
     header "hey_code_core.h"
     link "hey_code_core"
+    link "icucore"
     export *
 }

@@ -18,13 +18,18 @@ struct SearchThread: Decodable, Identifiable {
     enum More { case projects, threads }
     let store: HistoryStore
     let currentProjectID: String?
-    var query = "" {
+    // Search windows use UTF-16 length, so canonically equivalent edits differ.
+    private(set) var queryText: NSString = "" {
         didSet {
-            if query != oldValue {
+            if queryText != oldValue {
                 searchQuery = query.split(whereSeparator: \.isWhitespace).joined(separator: " ")
                 generation += 1; loading = false
             }
         }
+    }
+    var query: String {
+        get { queryText as String }
+        set { queryText = newValue as NSString }
     }
     private(set) var searchQuery = ""
     private(set) var projectsOnly: Bool { didSet { if projectsOnly != oldValue { generation += 1; loading = false } } }
@@ -38,14 +43,14 @@ struct SearchThread: Decodable, Identifiable {
     private(set) var moreThreads = false
     private(set) var loading = false
     private(set) var error: String?
-    private(set) var loadedQuery: String?
+    private(set) var loadedQuery: NSString?
     private var loadedProjectsOnly: Bool?
     private var currentProject: Project?
     private var projectCursor: Project?
     private var threadCursor: SearchThread?
     private var generation = 0
     private var parentQuery = ""
-    var resultsCurrent: Bool { query == loadedQuery && projectsOnly == loadedProjectsOnly }
+    var resultsCurrent: Bool { queryText == loadedQuery && projectsOnly == loadedProjectsOnly }
     init(store: HistoryStore, currentProjectID: String? = nil, startsWithProjects: Bool = false) {
         self.store = store; self.currentProjectID = currentProjectID; projectsOnly = startsWithProjects
     }
@@ -58,7 +63,7 @@ struct SearchThread: Decodable, Identifiable {
         defer { if generation == current { loading = false } }
         do {
             let page: Page<Project> = try await store.call(["op": "projects", "limit": 2])
-            guard current == generation, query == search, projectsOnly == mode, !Task.isCancelled else { return nil }
+            guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return nil }
             if page.items.count == 1, !page.hasMore { return page.items[0].id }
             if !mode { parentQuery = search }
             projectsOnly = true; query = ""; error = nil
@@ -76,11 +81,11 @@ struct SearchThread: Decodable, Identifiable {
         do {
             var projectPage: Page<Project>?, threadPage: Page<SearchThread>?, pinned = currentProject
             if more != .threads && (mode || !normalizedSearch.isEmpty) {
-                var request: [String: Any] = ["op": "projects", "query": normalizedSearch, "limit": mode ? 80 : 8]
+                var request: [String: Any] = ["op": "projects", "query": search.trimmingCharacters(in: .whitespacesAndNewlines), "limit": mode ? 80 : 8]
                 if more == .projects, let cursor = projectCursor { request["afterTitle"] = cursor.title; request["afterId"] = cursor.id }
                 projectPage = try await store.call(request)
             }
-            guard current == generation, query == search, projectsOnly == mode, !Task.isCancelled else { return }
+            guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return }
             if mode, normalizedSearch.isEmpty, let currentProjectID {
                 if let refreshed = projectPage?.items.first(where: { $0.id == currentProjectID }) { pinned = refreshed }
                 else if more == nil {
@@ -89,13 +94,13 @@ struct SearchThread: Decodable, Identifiable {
                     pinned = lookup.project
                 }
             } else { pinned = nil }
-            guard current == generation, query == search, projectsOnly == mode, !Task.isCancelled else { return }
+            guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return }
             if !mode && more != .projects {
                 var request: [String: Any] = ["op": "searchThreads", "query": normalizedSearch, "limit": 80]
                 if more == .threads, let cursor = threadCursor { request["afterTime"] = cursor.updatedAt; request["afterId"] = cursor.id }
                 threadPage = try await store.call(request)
             }
-            guard current == generation, query == search, projectsOnly == mode, !Task.isCancelled else { return }
+            guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return }
             if more == nil { projects = []; threads = []; threadIndices = [:]; moreProjects = false; moreThreads = false; projectCursor = nil; threadCursor = nil }
             if let page = projectPage {
                 let existing = Dictionary(uniqueKeysWithValues: projects.enumerated().map { ($0.element.id, $0.offset) })
@@ -118,10 +123,10 @@ struct SearchThread: Decodable, Identifiable {
                 else { visibleProjects = projects }
                 projectIndices = Dictionary(uniqueKeysWithValues: visibleProjects.enumerated().map { ($0.element.id, $0.offset) })
             }
-            currentProject = pinned; loadedQuery = search; loadedProjectsOnly = mode; error = nil
+            currentProject = pinned; loadedQuery = search as NSString; loadedProjectsOnly = mode; error = nil
             resultsRevision += 1
         } catch is CancellationError {
-        } catch { if current == generation, query == search, projectsOnly == mode { self.error = error.localizedDescription } }
+        } catch { if current == generation, queryText.isEqual(to: search), projectsOnly == mode { self.error = error.localizedDescription } }
     }
 }
 
@@ -214,8 +219,8 @@ public struct CommandPalette: View {
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 1))
             .presentationBackground(.clear).presentationCornerRadius(16)
             .background(PaletteWindow { close(); newThread(nil) })
-            .onChange(of: model.query) { _, _ in keyboardPointerPosition = NSEvent.mouseLocation }
-            .task(id: (model.projectsOnly ? "projects:" : "main:") + model.query) {
+            .onChange(of: model.queryText) { _, _ in keyboardPointerPosition = NSEvent.mouseLocation }
+            .task(id: ((model.projectsOnly ? "projects:" : "main:") + model.query) as NSString) {
                 if !model.searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }
                 await model.load(); guard model.resultsCurrent, !Task.isCancelled else { return }; selection = model.projectsOnly ? nil : choice(at: 0); scrollRequest += 1
@@ -290,7 +295,7 @@ public struct CommandPalette: View {
             let loadingRow: Selection = more == .projects ? .moreProjects : .moreThreads
             let previousIndex = index(of: loadingRow) ?? 0
             await model.load(more: more)
-            guard model.resultsCurrent, model.query == query, model.projectsOnly == mode, selection == loadingRow else { return }
+            guard model.resultsCurrent, model.queryText.isEqual(to: query), model.projectsOnly == mode, selection == loadingRow else { return }
             if more == .projects, model.visibleProjects.count > count { selection = .project(model.visibleProjects[count].id) }
             else if more == .threads, model.threads.count > count { selection = .thread(model.threads[count].id) }
             else {
