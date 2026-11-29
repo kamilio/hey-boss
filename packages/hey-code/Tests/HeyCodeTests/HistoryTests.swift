@@ -731,6 +731,109 @@ final class HistoryTests: XCTestCase {
         XCTAssertNil(missing); XCTAssertEqual(targets.count, 4)
         XCTAssertEqual(navigation.error, "The selected conversation is no longer available.")
     }
+    @MainActor func testProjectRowCreationOverridesActiveScopeAndPreservesBrowsedCatalog() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<180).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }, "threads": (0..<180).map { ["id": "t\($0)", "projectId": "p0", "title": "Existing \($0)", "provider": "codex", "updatedAt": $0] as [String: Any] }])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await navigation.refresh(append: true)
+        let original = try XCTUnwrap(navigation.groups.first), target = navigation.groups[120]
+        await navigation.load(original, append: true)
+        await conversation.open("t179"); conversation.draft = "Unsent in the active project"
+        navigation.selectedThreadID = "t179"
+        navigation.search = "Existing"; await navigation.searchThreads()
+        let groups = navigation.groups, originalThreads = original.threads
+        var targets: [String] = []
+        let create: (String) async throws -> String = { project in
+            targets.append(project)
+            let id = "created-\(targets.count)"
+            try await store.write(["threads": [["id": id, "projectId": project, "title": "New conversation", "provider": "codex", "updatedAt": 1000]]])
+            return id
+        }
+        let created = await navigation.createThread(projectID: target.project.id, using: create)
+        XCTAssertEqual(created, "created-1"); XCTAssertEqual(targets, ["p120"], "The project-row target overrides the active conversation's project")
+        XCTAssertEqual(navigation.groups.count, 160); XCTAssertTrue(navigation.hasMoreProjects)
+        XCTAssertTrue(navigation.groups.elementsEqual(groups, by: { $0 === $1 }), "Creation must preserve browsed project pages and their row identities")
+        XCTAssertTrue(original.threads.elementsEqual(originalThreads, by: { $0 === $1 }), "Unrelated project thread pages remain intact")
+        XCTAssertEqual(original.threads.count, 160)
+        XCTAssertTrue(target.loaded); XCTAssertEqual(target.threads.map(\.thread.id), ["created-1"])
+        XCTAssertEqual(navigation.selectedThreadID, "created-1"); XCTAssertEqual(navigation.search, "")
+        XCTAssertEqual(conversation.thread?.id, "t179"); XCTAssertEqual(conversation.draft, "Unsent in the active project")
+        await navigation.refresh(append: true)
+        XCTAssertEqual(navigation.groups.count, 180, "The retained catalog cursor continues beyond the browsed pages")
+        await navigation.refresh(project: original.project); navigation.selectedThreadID = "t179"
+        let overridden = await navigation.createThread(projectID: "p120", using: create)
+        XCTAssertEqual(overridden, "created-2"); XCTAssertEqual(targets, ["p120", "p120"], "An explicit row target also overrides the selected project filter")
+        XCTAssertEqual(navigation.selectedProject?.id, "p0", "The unloaded-target fallback preserves the user's project scope")
+        XCTAssertEqual(navigation.groups.map(\.project.id), ["p0"])
+        XCTAssertEqual(navigation.selectedThreadID, "created-2")
+        XCTAssertEqual(conversation.draft, "Unsent in the active project")
+        XCTAssertFalse(navigation.creatingThread); XCTAssertNil(navigation.error)
+        try await conversation.flushDrafts()
+    }
+    @MainActor func testProjectRowCreationSupersedesPendingThreadPaging() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": (0..<160).map { ["id": "t\($0)", "projectId": "p", "title": "Existing \($0)", "provider": "codex", "updatedAt": $0] as [String: Any] }])
+        let navigation = NavigationModel(store: store)
+        await navigation.refresh(); navigation.selectedThreadID = "t159"
+        let group = try XCTUnwrap(navigation.groups.first)
+        XCTAssertEqual(group.threads.count, 80); XCTAssertTrue(group.hasMore)
+        var finish: CheckedContinuation<String, Error>?
+        let creating = Task {
+            await navigation.createThread(projectID: "p") { _ in
+                try await withCheckedThrowingContinuation { finish = $0 }
+            }
+        }
+        for _ in 0..<100 { if finish != nil { break }; try await Task.sleep(for: .milliseconds(2)) }
+        let continuation = try XCTUnwrap(finish)
+        try await store.write(["threads": [["id": "new", "projectId": "p", "title": "New conversation", "provider": "codex", "updatedAt": 1000]]])
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        let paging = Task { await navigation.load(group, append: true) }
+        for _ in 0..<100 { if group.loading { break }; try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(group.loading)
+        let pagingRequest = group.request
+        continuation.resume(returning: "new")
+        for _ in 0..<100 { if group.request > pagingRequest { break }; try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertGreaterThan(group.request, pagingRequest, "Creation must supersede the pending page with a fresh group read")
+        release.signal(); await held.value; await paging.value
+        let created = await creating.value
+        XCTAssertEqual(created, "new"); XCTAssertEqual(navigation.selectedThreadID, "new")
+        XCTAssertTrue(navigation.groups.first === group)
+        XCTAssertEqual(group.threads.first?.thread.id, "new", "The old paging cursor must not hide the newly created conversation")
+        XCTAssertEqual(group.threads.count, 80, "The obsolete append must not overwrite or merge into the refreshed first page")
+        XCTAssertTrue(group.hasMore); XCTAssertFalse(group.loading); XCTAssertFalse(navigation.creatingThread)
+        XCTAssertNil(navigation.error)
+    }
+    @MainActor func testProjectRowCreationRejectsDuplicatesAndStaleNavigationWithoutClearingSearchOnFailure() async throws {
+        let store = try await seeded(), navigation = NavigationModel(store: store)
+        try await store.write(["projects": [["id": "target", "title": "Target project"]]])
+        await navigation.refresh(); navigation.selectedThreadID = "a"
+        navigation.search = "Original filter"
+        var finish: CheckedContinuation<String, Error>?, calls = 0
+        let create: (String) async throws -> String = { project in
+            XCTAssertEqual(project, "target"); calls += 1
+            return try await withCheckedThrowingContinuation { finish = $0 }
+        }
+        let pending = Task { await navigation.createThread(projectID: "target", using: create) }
+        for _ in 0..<100 { if finish != nil { break }; try await Task.sleep(for: .milliseconds(2)) }
+        let continuation = try XCTUnwrap(finish)
+        let duplicate = await navigation.createThread(projectID: "target", using: create)
+        XCTAssertNil(duplicate); XCTAssertEqual(calls, 1); XCTAssertTrue(navigation.creatingThread)
+        navigation.search = "Newer filter"; navigation.selectedThreadID = "b"
+        try await store.write(["threads": [["id": "created", "projectId": "target", "title": "New conversation", "provider": "codex"]]])
+        continuation.resume(returning: "created")
+        let stale = await pending.value
+        XCTAssertNil(stale); XCTAssertEqual(navigation.selectedThreadID, "b"); XCTAssertEqual(navigation.search, "Newer filter")
+        XCTAssertFalse(navigation.creatingThread); XCTAssertNil(navigation.error)
+        let groups = navigation.groups
+        let failed = await navigation.createThread(projectID: "target") { _ in throw CodeError(message: "Project unavailable") }
+        XCTAssertNil(failed); XCTAssertEqual(navigation.error, "Project unavailable")
+        XCTAssertEqual(navigation.search, "Newer filter"); XCTAssertEqual(navigation.selectedThreadID, "b")
+        XCTAssertTrue(navigation.groups.elementsEqual(groups, by: { $0 === $1 }))
+        XCTAssertFalse(navigation.creatingThread)
+    }
     @MainActor func testProjectSwitchKeepsItsScopeWhenADelayedSearchStarts() async throws {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "a", "title": "First"], ["id": "b", "title": "Second"]], "threads": [

@@ -14,9 +14,9 @@ private struct NativeWorkspace: NSViewRepresentable {
     let navigation: NavigationModel
     let conversation: ConversationModel
     private var sidebar: ProjectSidebar {
-        ProjectSidebar(navigation: navigation, open: activate, newChat: {
+        ProjectSidebar(navigation: navigation, open: activate, newChat: { projectID in
                 Task {
-                    if let id = await navigation.createThread(using: conversation.actions.newThread), navigation.selectedThreadID == id {
+                    if let id = await navigation.createThread(projectID: projectID, using: conversation.actions.newThread), navigation.selectedThreadID == id {
                         await conversation.open(id)
                         if navigation.selectedThreadID == id, conversation.thread?.id == id, !conversation.loading {
                             conversation.composerFocusRequest += 1

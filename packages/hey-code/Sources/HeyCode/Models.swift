@@ -166,7 +166,7 @@ import Observation
             if current == searchGeneration, query == search, projectID == selectedProject?.id { searchError = error.localizedDescription }
         }
     }
-    public func createThread(using create: ((String) async throws -> String)?) async -> String? {
+    public func createThread(projectID requestedProjectID: String? = nil, using create: ((String) async throws -> String)?) async -> String? {
         guard !creatingThread else { return nil }
         guard let create else { error = "Connect the orchestrator to create conversations."; return nil }
         creatingThread = true; error = nil
@@ -174,7 +174,7 @@ import Observation
         let scope = selectedProject, selection = selectedThreadID, fallback = groups.first?.project.id
         var context = navigationContext
         do {
-            var projectID = scope?.id
+            var projectID = requestedProjectID ?? scope?.id
             if projectID == nil, let selection {
                 let detail: ThreadDetail = try await store.call(["op": "thread", "id": selection])
                 guard let id = detail.thread?.projectId else { throw CodeError(message: "The selected conversation is no longer available.") }
@@ -184,7 +184,11 @@ import Observation
             let id = try await create(projectID)
             guard navigationContext == context else { return nil }
             search = ""; context = navigationContext
-            await refresh(project: scope)
+            if let group = groups.first(where: { $0.project.id == projectID }) {
+                group.request += 1; group.loading = false
+                await load(group)
+            }
+            else { await refresh(project: scope) }
             guard navigationContext == context else { return nil }
             selectedThreadID = id
             return id

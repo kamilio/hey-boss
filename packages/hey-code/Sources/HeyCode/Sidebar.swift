@@ -4,7 +4,7 @@ import AppKit
 public struct ProjectSidebar: View {
     @Bindable var navigation: NavigationModel
     let activate: (String) -> Void
-    let newChat: () -> Void
+    let newChat: (String?) -> Void
     @State private var searchSelection: String?
     @State private var searchScrollRequest = 0
     @State private var searchHovered = false
@@ -12,7 +12,7 @@ public struct ProjectSidebar: View {
     @State private var choosing = false
     @State private var searching = false
     @State private var searchAction: (() -> Void)?
-    public init(navigation: NavigationModel, open: @escaping (String) -> Void, activate: ((String) -> Void)? = nil, newChat: @escaping () -> Void) {
+    public init(navigation: NavigationModel, open: @escaping (String) -> Void, activate: ((String) -> Void)? = nil, newChat: @escaping (String?) -> Void) {
         self.navigation = navigation; self.activate = activate ?? open; self.newChat = newChat
     }
     public var body: some View {
@@ -56,7 +56,7 @@ public struct ProjectSidebar: View {
                                 choosing = false; Task { await navigation.refresh(project: project) }
                             }
                         }
-                    Button(action: newChat) { Image(nsImage: CodeIcon.newThread).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
+                    Button { newChat(nil) } label: { Image(nsImage: CodeIcon.newThread).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
                         .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("New thread").help("New thread (⌘N)")
                         .keyboardShortcut("n", modifiers: .command)
                         .disabled(navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProject == nil && navigation.selectedThreadID == nil))
@@ -64,7 +64,7 @@ public struct ProjectSidebar: View {
             }.padding(.horizontal, 8).padding(.bottom, 8)
             ZStack {
                 VStack(spacing: 0) {
-                    SidebarOutline(model: navigation, activate: activate).padding(.horizontal, 8)
+                    SidebarOutline(model: navigation, activate: activate, newChat: newChat).padding(.horizontal, 8)
                     if let error = navigation.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
                     if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8).disabled(navigation.isLoading) }
                 }.opacity(navigation.search.isEmpty ? 1 : 0).allowsHitTesting(navigation.search.isEmpty).accessibilityHidden(!navigation.search.isEmpty)
@@ -86,7 +86,7 @@ public struct ProjectSidebar: View {
             .sheet(isPresented: $searching, onDismiss: {
                 let action = searchAction; searchAction = nil; action?()
             }) {
-                CommandPalette(store: navigation.store, open: { id in searchAction = { activate(id) } }, chooseProject: { project in Task { await navigation.refresh(project: project) } }, newThread: { searchAction = newChat })
+                CommandPalette(store: navigation.store, open: { id in searchAction = { activate(id) } }, chooseProject: { project in Task { await navigation.refresh(project: project) } }, newThread: { searchAction = { newChat(nil) } })
             }
             .task(id: navigation.search) {
                 if !navigation.search.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }; guard !Task.isCancelled else { return }; await navigation.searchThreads()
@@ -276,6 +276,7 @@ public struct ProjectSelector: View {
 private struct SidebarOutline: NSViewRepresentable {
     let model: NavigationModel
     let activate: (String) -> Void
+    let newChat: (String?) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
@@ -291,6 +292,17 @@ private struct SidebarOutline: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator; c.owner = self
         guard let outline = c.outline else { return }
+        let canCreate = !model.creatingThread && !model.isLoading
+        if c.canCreate != canCreate {
+            c.canCreate = canCreate
+            // Disabling the focused control can rebuild AppKit's key loop. Let the hosting update finish first.
+            DispatchQueue.main.async { [weak c] in
+                guard let c else { return }
+                c.outline?.enumerateAvailableRowViews { row, _ in
+                    for case let cell as SidebarCell in row.subviews { cell.newThreadButton?.isEnabled = c.canCreate }
+                }
+            }
+        }
         let changed = c.revision != model.revision, activeChanged = c.selectedID != model.selectedThreadID
         let focusedItem = outline.item(atRow: outline.selectedRow), focusedRow = outline.selectedRow
         let focusedProjectID = (focusedItem as? ThreadNode)?.thread.projectId ?? (focusedItem as? MoreNode)?.group?.project.id
@@ -380,7 +392,7 @@ private struct SidebarOutline: NSViewRepresentable {
         }
         override func frameOfCell(atColumn column: Int, row: Int) -> NSRect {
             var rect = contentRect(atRow: row)
-            if item(atRow: row) is ProjectGroup { rect.size.width -= 26 }
+            if item(atRow: row) is ProjectGroup { rect.size.width -= 24 }
             else if item(atRow: row) is MoreNode { rect.origin.x += 36; rect.size.width -= 36 }
             return rect
         }
@@ -411,6 +423,10 @@ private struct SidebarOutline: NSViewRepresentable {
             keyboardFocus = true; updateFocusAppearance()
             let item = item(atRow: selectedRow)
             switch event.charactersIgnoringModifiers {
+            case "\t":
+                if let cell = view(atColumn: 0, row: selectedRow, makeIfNecessary: false) as? SidebarCell,
+                   let button = cell.newThreadButton, button.isEnabled { window?.makeFirstResponder(button) }
+                else { super.keyDown(with: event) }
             case "\r", "\u{3}", " ":
                 if let group = item as? ProjectGroup {
                     if isItemExpanded(group) { collapseItem(group) } else { expandItem(group) }
@@ -438,6 +454,7 @@ private struct SidebarOutline: NSViewRepresentable {
         var owner: SidebarOutline
         weak var outline: NSOutlineView?
         var revision = -1, applying = false
+        var canCreate = true
         var groups: [ProjectGroup] = []
         var groupRevisions: [String: Int] = [:]
         var selectedID: String?
@@ -489,6 +506,11 @@ private struct SidebarOutline: NSViewRepresentable {
             guard let outline, let more = outline.item(atRow: outline.row(for: sender)) as? MoreNode else { return }
             loadPage(more)
         }
+        @objc func newThread(_ sender: NSButton) {
+            guard !owner.model.creatingThread, !owner.model.isLoading,
+                  let outline, let group = outline.item(atRow: outline.row(for: sender)) as? ProjectGroup else { return }
+            owner.newChat(group.project.id)
+        }
         func outlineViewSelectionDidChange(_ notification: Notification) { (outline as? Outline)?.updateFocusAppearance() }
         func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
             if let more = item as? MoreNode {
@@ -502,11 +524,13 @@ private struct SidebarOutline: NSViewRepresentable {
                 button.target = self; button.action = #selector(loadPageFromButton(_:))
                 return button
             }
-            let identifier = NSUserInterfaceItemIdentifier("row")
+            let identifier = NSUserInterfaceItemIdentifier(item is ProjectGroup ? "project-row" : "row")
             let cell = (outlineView.makeView(withIdentifier: identifier, owner: self) as? SidebarCell) ?? SidebarCell()
             cell.identifier = identifier
             if let group = item as? ProjectGroup {
                 cell.configure(title: group.project.title, status: nil, project: group.project)
+                cell.newThreadButton?.target = self; cell.newThreadButton?.action = #selector(newThread(_:))
+                cell.newThreadButton?.isEnabled = canCreate
                 cell.toolTip = [group.project.title, group.project.environment, group.project.path].joined(separator: "\n")
             } else if let node = item as? ThreadNode {
                 cell.configure(title: node.thread.title, status: node.thread.status)
@@ -529,9 +553,13 @@ final class SidebarRow: NSTableRowView {
     override func didAddSubview(_ subview: NSView) {
         super.didAddSubview(subview)
         (subview as? NSTableCellView)?.backgroundStyle = interiorBackgroundStyle
+        (subview as? SidebarCell)?.newThreadButton?.rowHovered = hovered
     }
     private func updateContentStyle() {
-        for case let cell as NSTableCellView in subviews { cell.backgroundStyle = interiorBackgroundStyle }
+        for case let cell as NSTableCellView in subviews {
+            cell.backgroundStyle = interiorBackgroundStyle
+            (cell as? SidebarCell)?.newThreadButton?.rowHovered = hovered
+        }
     }
     private var surface: NSRect {
         var rect = NSRect(x: visibleRect.minX, y: bounds.minY, width: visibleRect.width, height: bounds.height - topInset)
@@ -574,6 +602,7 @@ final class SidebarRow: NSTableRowView {
 
 private final class SidebarCell: NSTableCellView {
     let label = NSTextField(labelWithString: ""), glyph = ProjectIconView(), dot = NSView()
+    var newThreadButton: ProjectNewThreadButton?
     var bold = false, active = false, attention = false
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet { updateTextColor() }
@@ -585,12 +614,24 @@ private final class SidebarCell: NSTableCellView {
     }
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
+    override func viewWillMove(toSuperview newSuperview: NSView?) {
+        if newSuperview == nil { newThreadButton?.resetHover() }
+        super.viewWillMove(toSuperview: newSuperview)
+    }
     func configure(title: String, status: String?, project: Project? = nil) {
         bold = project != nil; active = ["running", "starting", "queued", "waiting", "failed"].contains(status ?? "")
         attention = ["waiting", "failed"].contains(status ?? ""); label.stringValue = title
         updateTextColor()
         glyph.isHidden = !bold
-        if let project { glyph.configure(project) }
+        if let project {
+            glyph.configure(project)
+            if newThreadButton == nil {
+                let button = ProjectNewThreadButton(); addSubview(button); newThreadButton = button
+            }
+            newThreadButton?.setAccessibilityLabel("New thread in \(title)")
+            newThreadButton?.setAccessibilityIdentifier("project-new-thread-\(project.id)")
+            newThreadButton?.toolTip = "New thread in \(title)"
+        }
         else { glyph.reset() }
         dot.isHidden = !active
         dot.layer?.backgroundColor = (status == "waiting" ? NSColor.systemOrange : status == "failed" ? .systemRed : .systemGreen).cgColor
@@ -603,8 +644,66 @@ private final class SidebarCell: NSTableCellView {
     override func layout() {
         super.layout(); glyph.frame = NSRect(x: 10, y: (bounds.height - 16) / 2, width: 16, height: 16)
         let trailing = min(bounds.maxX, visibleRect.maxX)
-        label.frame = NSRect(x: 36, y: (bounds.height - 20) / 2, width: max(0, trailing - 36 - (active ? 24 : 10)), height: 20)
+        label.frame = NSRect(x: 36, y: (bounds.height - 20) / 2, width: max(0, trailing - 36 - (bold ? 28 : active ? 24 : 10)), height: 20)
+        newThreadButton?.frame = NSRect(x: trailing - 24, y: (bounds.height - 24) / 2, width: 24, height: 24)
         dot.frame = NSRect(x: trailing - 15, y: (bounds.height - 5) / 2, width: 5, height: 5)
+    }
+}
+
+private final class ProjectNewThreadButton: NSButton {
+    var rowHovered = false { didSet { if oldValue != rowHovered { needsDisplay = true } } }
+    private var hovered = false
+    override var acceptsFirstResponder: Bool { isEnabled }
+    override var canBecomeKeyView: Bool { isEnabled && !isHiddenOrHasHiddenAncestor }
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        title = ""; isBordered = false; focusRingType = .none
+        image = CodeIcon.newThread.copy() as? NSImage; image?.size = NSSize(width: 14, height: 14)
+        imagePosition = .imageOnly; contentTintColor = CodeColor.sidebarSecondaryText
+        setAccessibilityRole(.button)
+    }
+    convenience init() { self.init(frame: .zero) }
+    required init?(coder: NSCoder) { fatalError() }
+    override func becomeFirstResponder() -> Bool { let result = super.becomeFirstResponder(); needsDisplay = true; return result }
+    override func resignFirstResponder() -> Bool { let result = super.resignFirstResponder(); needsDisplay = true; return result }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+    func resetHover() { hovered = false; rowHovered = false; needsDisplay = true }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 48, event.modifierFlags.intersection([.command, .control, .option, .shift]) == .shift {
+            var ancestor = superview
+            while let view = ancestor {
+                if let outline = view as? NSOutlineView {
+                    let row = outline.row(for: self)
+                    if row >= 0 { outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+                    window?.makeFirstResponder(outline); return
+                }
+                ancestor = view.superview
+            }
+        }
+        if ["\r", " "].contains(event.charactersIgnoringModifiers ?? ""), event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+            performClick(nil); return
+        }
+        super.keyDown(with: event)
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        let focused = window?.firstResponder === self
+        guard rowHovered || hovered || focused else { return }
+        if hovered || isHighlighted {
+            CodeColor.sidebarHover.setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4).fill()
+        }
+        super.draw(dirtyRect)
+        if focused {
+            NSColor.keyboardFocusIndicatorColor.setStroke()
+            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 3, yRadius: 3)
+            ring.lineWidth = 2; ring.stroke()
+        }
     }
 }
 

@@ -122,7 +122,23 @@ import HeyCode
             try await Task.sleep(for: .milliseconds(200))
             try await capture(window, path: directory + "/native-sidebar-keyboard-thread-light.png")
             window.appearance = NSAppearance(named: .darkAqua)
+            if let action = descendants(outline).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "project-new-thread-core" }) {
+                window.makeFirstResponder(action)
+                try await Task.sleep(for: .milliseconds(200))
+                try await capture(window, path: directory + "/native-project-action-focus.png")
+                window.appearance = NSAppearance(named: .aqua)
+                try await Task.sleep(for: .milliseconds(200))
+                try await capture(window, path: directory + "/native-project-action-focus-light.png")
+                window.appearance = NSAppearance(named: .darkAqua)
+            }
             if let composer = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }) { window.makeFirstResponder(composer) }
+            if let row = outline.rowView(atRow: outline.row(forItem: group), makeIfNecessary: false),
+               let hover = NSEvent.enterExitEvent(with: .mouseEntered, location: row.convert(NSPoint(x: 40, y: 16), to: nil), modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil),
+               let exit = NSEvent.enterExitEvent(with: .mouseExited, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil) {
+                row.mouseEntered(with: hover)
+                try await capture(window, path: directory + "/native-project-action-hover.png")
+                row.mouseExited(with: exit)
+            }
             outline.collapseItem(group)
             try await Task.sleep(for: .milliseconds(200))
             try await capture(window, path: directory + "/native-sidebar-collapsed.png")

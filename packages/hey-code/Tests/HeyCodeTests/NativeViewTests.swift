@@ -731,6 +731,79 @@ final class NativeViewTests: XCTestCase {
         let activeRow = try XCTUnwrap(outline.rowView(atRow: 1, makeIfNecessary: false) as? SidebarRow)
         XCTAssertTrue(activeRow.isCurrent, "Reopening a project restores the active thread fill independently of focused header")
     }
+    @MainActor func testProjectRowNewThreadTargetsProjectAndPreservesDraftWithKeyboardAndPointer() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "a", "title": "Alpha"], ["id": "b", "title": "Beta"]], "threads": [["id": "original", "projectId": "a", "title": "Original chat", "provider": "codex"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); navigation.selectedThreadID = "original"; await conversation.open("original")
+        conversation.actions.send = { _, _, _ in }; conversation.draft = "Keep the original draft"
+        var projects: [String] = [], pending: CheckedContinuation<Void, Never>?, reject = true
+        conversation.actions.newThread = { project in
+            projects.append(project)
+            await withCheckedContinuation { pending = $0 }
+            if reject { throw CodeError(message: "Creation unavailable") }
+            try await store.write(["threads": [["id": "created", "projectId": project, "title": "Created chat", "provider": "codex"]]])
+            return "created"
+        }
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { pending?.resume(); window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(180)); window.contentView?.layoutSubtreeIfNeeded() }
+        func key(_ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            window.sendEvent(event)
+        }
+        try await settle()
+        let content = try XCTUnwrap(window.contentView)
+        let outline = try XCTUnwrap(descendants(content).compactMap { $0 as? NSOutlineView }.first)
+        func action(_ project: String) throws -> NSButton {
+            try XCTUnwrap(descendants(outline).compactMap { $0 as? NSButton }.first { $0.accessibilityIdentifier() == "project-new-thread-\(project)" })
+        }
+        let group = try XCTUnwrap(navigation.groups.first { $0.project.id == "b" })
+        let row = outline.row(forItem: group), button = try action("b")
+        XCTAssertEqual(button.frame.size, NSSize(width: 24, height: 24))
+        XCTAssertEqual(button.image?.size, NSSize(width: 14, height: 14))
+        XCTAssertEqual(button.convert(button.bounds, to: outline).maxX, outline.bounds.maxX - 24, accuracy: 1)
+        XCTAssertEqual(button.convert(button.bounds, to: outline).midY, outline.frameOfCell(atColumn: 0, row: row).midY, accuracy: 1)
+        XCTAssertEqual(button.accessibilityLabel(), "New thread in Beta")
+        XCTAssertFalse(button.isHidden, "Hover actions remain available to accessibility and keyboard navigation")
+        XCTAssertTrue(window.makeFirstResponder(outline)); outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        try key("\t", code: 48); try await settle()
+        XCTAssertTrue(window.firstResponder === button, "Tab from the project header reaches its action")
+        try key("\u{19}", code: 48, modifiers: .shift); try await settle()
+        XCTAssertTrue(window.firstResponder === outline)
+        XCTAssertEqual(outline.selectedRow, row)
+        outline.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false); XCTAssertTrue(window.makeFirstResponder(button))
+        try key("\u{19}", code: 48, modifiers: .shift); try await settle()
+        XCTAssertTrue(window.firstResponder === outline); XCTAssertEqual(outline.selectedRow, row, "Backtab returns to the action's own project")
+        try key("\t", code: 48); try key(" ", code: 49); try await settle()
+        XCTAssertEqual(projects, ["b"]); XCTAssertTrue(navigation.creatingThread)
+        XCTAssertFalse(try action("a").isEnabled); XCTAssertFalse(try action("b").isEnabled)
+        try action("a").performClick(nil); try key("\r", code: 36); try await settle()
+        XCTAssertEqual(projects, ["b"], "Pending creation disables every project action")
+        pending?.resume(); pending = nil; try await settle()
+        XCTAssertEqual(navigation.error, "Creation unavailable"); XCTAssertEqual(conversation.thread?.id, "original")
+        XCTAssertEqual(conversation.draft, "Keep the original draft"); XCTAssertTrue(try action("b").isEnabled)
+        reject = false
+        let point = button.convert(NSPoint(x: 12, y: 12), to: nil)
+        func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+        }
+        NSApp.postEvent(try mouse(.leftMouseUp), atStart: true); window.sendEvent(try mouse(.leftMouseDown)); try await settle()
+        XCTAssertEqual(projects, ["b", "b"])
+        pending?.resume(); pending = nil; try await settle()
+        XCTAssertNil(navigation.selectedProject, "The project action preserves the sidebar scope")
+        XCTAssertEqual(conversation.thread?.id, "created"); XCTAssertEqual(conversation.thread?.projectId, "b")
+        XCTAssertEqual(conversation.draft, "")
+        XCTAssertEqual((window.firstResponder as? NSTextView)?.accessibilityIdentifier(), "message-composer")
+        XCTAssertTrue(outline.isItemExpanded(group), "Clicking the action must not toggle the header")
+        XCTAssertEqual(group.threads.map(\.thread.id), ["created"])
+        await conversation.open("original"); XCTAssertEqual(conversation.draft, "Keep the original draft")
+        let threadRow = outline.row(forItem: try XCTUnwrap(group.threads.first))
+        let threadCell = try XCTUnwrap(outline.view(atColumn: 0, row: threadRow, makeIfNecessary: true))
+        XCTAssertFalse(descendants(threadCell).contains { $0 is NSButton }, "Thread cells never inherit project actions")
+    }
     @MainActor func testSidebarBrowsingRetainsFocusUntilThreadActivation() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
