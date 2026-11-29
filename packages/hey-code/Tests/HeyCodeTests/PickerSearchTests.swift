@@ -4,6 +4,26 @@ import XCTest
 @testable import HeyCode
 
 final class PickerSearchTests: XCTestCase {
+    @MainActor func testHomeAndEndMoveTheSearchCaretWithoutChangingTheQuery() async throws {
+        _ = NSApplication.shared
+        let original = "Alpha 🦀 beta"
+        var query = original
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 80), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: PickerSearchField(text: Binding(get: { query }, set: { query = $0 }), label: "Search", identifier: "picker-search-test", command: { _ in false }))
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(100))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        for (characters, code, destination) in [("\u{f729}", UInt16(115), 0), ("\u{f72b}", UInt16(119), original.utf16.count)] {
+            editor.setSelectedRange(NSRange(location: 6, length: 2))
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            window.sendEvent(event)
+            XCTAssertEqual(editor.selectedRange(), NSRange(location: destination, length: 0))
+            XCTAssertEqual(query, original)
+            XCTAssertTrue(window.firstResponder === editor)
+        }
+    }
+
     @MainActor func testSearchFieldsKeepTheirOwnTextAndFontAcrossFocusChanges() async throws {
         _ = NSApplication.shared
         var sidebar = "Alpha", picker = "Beta", sidebarFocused = false, pickerFocused = false

@@ -254,6 +254,10 @@ public struct ProjectSelector: View {
         switch command {
         case #selector(NSResponder.moveDown(_:)): moveSelection(1)
         case #selector(NSResponder.moveUp(_:)): moveSelection(-1)
+        case #selector(NSResponder.scrollToBeginningOfDocument(_:)), #selector(NSResponder.scrollToEndOfDocument(_:)):
+            guard resultsCurrent || error != nil else { return true }
+            selection = nil
+            moveSelection(command == #selector(NSResponder.scrollToBeginningOfDocument(_:)) ? 1 : -1)
         case #selector(NSResponder.insertNewline(_:)): chooseSelection()
         default: return false
         }

@@ -244,6 +244,10 @@ public struct CommandPalette: View {
         switch command {
         case #selector(NSResponder.moveDown(_:)): move(1)
         case #selector(NSResponder.moveUp(_:)): move(-1)
+        case #selector(NSResponder.scrollToBeginningOfDocument(_:)), #selector(NSResponder.scrollToEndOfDocument(_:)):
+            guard model.resultsCurrent else { return true }
+            selection = choice(at: command == #selector(NSResponder.scrollToBeginningOfDocument(_:)) ? 0 : choiceCount - 1)
+            scrollRequest += 1
         case #selector(NSResponder.insertNewline(_:)): activateSelection()
         case #selector(NSResponder.deleteBackward(_:)):
             guard model.projectsOnly, model.query.isEmpty else { return false }

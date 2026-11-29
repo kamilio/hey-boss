@@ -1,0 +1,88 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import HeyCode
+
+final class PickerNavigationTests: XCTestCase {
+    @MainActor func testHomeAndEndNavigateResultsWithoutChangingSearchOrPaging() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        let projects = (0..<100).map { ["id": "p\($0)", "title": String(format: "Catalog %03d", $0)] }
+            + (0..<3).map { ["id": "s\($0)", "title": "Small \($0)"] }
+        let threads = (0..<100).map { ["id": "t\($0)", "projectId": "p0", "title": "Catalog chat \($0)", "provider": "codex", "updatedAt": 100 - $0] as [String: Any] }
+            + (0..<3).map { ["id": "st\($0)", "projectId": "s0", "title": "Small chat \($0)", "provider": "codex", "updatedAt": 3 - $0] as [String: Any] }
+        try await store.write(["projects": projects, "threads": threads])
+        for commands in [false, true] {
+            var actions = 0
+            let content: AnyView = commands
+                ? AnyView(CommandPalette(store: store, open: { _ in actions += 1 }, chooseProject: { _ in actions += 1 }, newThread: { _ in actions += 1 }))
+                : AnyView(ProjectSelector(store: store, selected: nil) { _ in actions += 1 })
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: commands ? 576 : 288, height: 320), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            let host = NSHostingView(rootView: content); window.contentView = host
+            window.makeKeyAndOrderFront(nil); defer { window.close() }
+            func settle() async throws {
+                try await Task.sleep(for: .milliseconds(250))
+                host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            }
+            func key(_ characters: String, code: UInt16) async throws {
+                window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+                try await settle()
+            }
+            try await settle()
+            let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+            let table = try XCTUnwrap(descendants(host).compactMap { $0 as? NSTableView }.first)
+            let paletteRows = table.delegate as? CommandPaletteRows.Coordinator
+            let projectRows = table.delegate as? ProjectSelectorRows.Coordinator
+            for query in ["Small", "Catalog"] {
+                editor.selectAll(nil); editor.insertText(query, replacementRange: NSRange(location: NSNotFound, length: 0))
+                try await settle()
+                let rowCount = table.numberOfRows, long = query == "Catalog"
+                if commands {
+                    let rows = try XCTUnwrap(paletteRows)
+                    XCTAssertEqual(rows.owner.model.visibleProjects.count, long ? 8 : 3)
+                    XCTAssertEqual(rows.owner.model.threads.count, long ? 80 : 3)
+                } else {
+                    XCTAssertEqual(try XCTUnwrap(projectRows).owner.projects.count, long ? 80 : 3)
+                }
+                for (characters, code, end) in [("\u{f72b}", UInt16(119), true), ("\u{f729}", UInt16(115), false)] {
+                    editor.setSelectedRange(NSRange(location: 1, length: 2))
+                    try await key(characters, code: code)
+                    XCTAssertEqual(editor.selectedRange(), NSRange(location: end ? query.utf16.count : 0, length: 0))
+                    XCTAssertEqual(editor.string, query)
+                    XCTAssertTrue(window.firstResponder === editor)
+                    XCTAssertEqual(table.numberOfRows, rowCount, "End must highlight More without loading another page")
+                    XCTAssertTrue(table.visibleRect.intersects(table.rect(ofRow: table.selectedRow)), "The destination must scroll into view")
+                    if commands {
+                        let rows = try XCTUnwrap(paletteRows)
+                        let expected: CommandPaletteSelection = end ? (long ? .moreThreads : .thread("st2")) : .project(long ? "p0" : "s0")
+                        XCTAssertEqual(rows.owner.selection, expected)
+                        XCTAssertEqual(rows.value(for: table.selectedRow), expected)
+                        XCTAssertEqual(rows.owner.model.query, query)
+                        XCTAssertFalse(rows.owner.model.loading)
+                    } else {
+                        let rows = try XCTUnwrap(projectRows)
+                        let expected: ProjectPickerSelection = end ? (long ? .more : .project("s2")) : .project(long ? "p0" : "s0")
+                        XCTAssertEqual(rows.owner.selection, expected)
+                        XCTAssertEqual(rows.value(for: table.selectedRow), expected)
+                        XCTAssertFalse(rows.owner.loading)
+                    }
+                    XCTAssertEqual(actions, 0)
+                }
+                try await key("\u{f701}", code: 125)
+                let highlighted = table.selectedRow
+                XCTAssertGreaterThan(highlighted, commands ? 1 : 0, "Composition starts with an interior result highlighted")
+                for (characters, code) in [("\u{f729}", UInt16(115)), ("\u{f72b}", UInt16(119))] {
+                    editor.setMarkedText(query, selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: query.utf16.count))
+                    XCTAssertTrue(editor.hasMarkedText())
+                    try await key(characters, code: code)
+                    XCTAssertEqual(table.selectedRow, highlighted, "Home/End during composition must not navigate results")
+                    XCTAssertTrue(window.firstResponder === editor)
+                    XCTAssertEqual(actions, 0)
+                    editor.unmarkText()
+                }
+            }
+        }
+    }
+}
