@@ -82,7 +82,54 @@ final class NativePerformanceTests: XCTestCase {
             XCTAssertLessThan(descendants(table).filter { $0 is NSTableRowView }.count, 40)
         }
         print("NATIVE_SEARCH_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: ["samples": 10, "storedConversations": 50000, "loadedResults": 80, "searchP95Ms": p95(searches), "measurement": "Full-text query through native search layout/display completion, excluding GPU presentation"], options: [.sortedKeys]), as: UTF8.self))
-
+        window.makeKeyAndOrderFront(nil)
+        let content = try XCTUnwrap(window.contentView)
+        let field = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
+        XCTAssertTrue(window.makeFirstResponder(field))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        let searchDelegate = try XCTUnwrap(field.delegate as? SidebarSearchField.Coordinator)
+        let table = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "sidebar-search-results" })
+        var keyboardMetrics: [[String: Any]] = []
+        for loadedCount in [80, 10000] {
+            while navigation.searchResults.count < loadedCount { await navigation.searchThreads(append: true) }
+            try await Task.sleep(for: .milliseconds(100))
+            content.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            XCTAssertEqual(table.numberOfRows, loadedCount + 1)
+            let revision = navigation.searchResultsRevision
+            table.selectRowIndexes(IndexSet(integer: loadedCount - 2), byExtendingSelection: false)
+            table.scrollRowToVisible(loadedCount - 2)
+            try await Task.sleep(for: .milliseconds(50))
+            for directCommand in [false, true] {
+                var dispatch: [Double] = [], paint: [Double] = []
+                for sample in 0..<110 {
+                    let down = sample % 2 == 0, expected = table.selectedRow + (down ? 1 : -1)
+                    let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: down ? "\u{f701}" : "\u{f700}", charactersIgnoringModifiers: down ? "\u{f701}" : "\u{f700}", isARepeat: false, keyCode: down ? 125 : 126))
+                    var accepted = true
+                    let start = ContinuousClock.now
+                    if directCommand {
+                        accepted = searchDelegate.control(field, textView: editor, doCommandBy: down ? #selector(NSResponder.moveDown(_:)) : #selector(NSResponder.moveUp(_:)))
+                    } else { window.sendEvent(event) }
+                    let handled = ContinuousClock.now
+                    XCTAssertTrue(accepted)
+                    let deadline = Date().addingTimeInterval(2)
+                    repeat {
+                        content.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                        if table.selectedRow == expected { break }
+                        try await Task.sleep(for: .milliseconds(1))
+                    } while Date() < deadline
+                    if sample >= 10 {
+                        dispatch.append(milliseconds(start.duration(to: handled)))
+                        paint.append(milliseconds(start.duration(to: .now)))
+                    }
+                    XCTAssertEqual(table.selectedRow, expected)
+                }
+                keyboardMetrics.append(["loadedResults": loadedCount, "path": directCommand ? "fieldCommand" : "nativeKey", "dispatchP95Ms": p95(dispatch), "keyToLayoutP95Ms": p95(paint)])
+            }
+            XCTAssertEqual(navigation.searchResultsRevision, revision, "Keyboard navigation must not reload search results")
+            XCTAssertTrue(window.firstResponder === editor)
+            XCTAssertLessThan(descendants(table).filter { $0 is NSTableRowView }.count, 40)
+        }
+        print("NATIVE_SEARCH_KEYBOARD_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: ["samples": 100, "storedConversations": 50000, "results": keyboardMetrics, "measurement": "Arrows near the end of loaded results; native key events and direct text-field commands, followed through native layout/display completion, excluding GPU presentation"], options: [.sortedKeys]), as: UTF8.self))
     }
     @MainActor func testNativeSidebarAfterExtendedBrowsing() async throws {
         _ = NSApplication.shared

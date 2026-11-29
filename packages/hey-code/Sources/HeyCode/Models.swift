@@ -37,7 +37,10 @@ import Observation
         }
     }
     var searchQuery: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private(set) var searchResults: [SearchThread] = []
+    private(set) var searchResults: [SearchThread] = [] {
+        didSet { searchResultIndices = Dictionary(uniqueKeysWithValues: searchResults.enumerated().map { ($0.element.id, $0.offset) }) }
+    }
+    @ObservationIgnored private(set) var searchResultIndices: [String: Int] = [:]
     private(set) var searchResultsRevision = 0
     private(set) var hasMoreSearchResults = false
     private(set) var searching = false
@@ -154,10 +157,9 @@ import Observation
             let page: Page<SearchThread> = try await store.call(request)
             guard current == searchGeneration, query == searchQuery, projectID == selectedProject?.id, !Task.isCancelled else { return }
             if append {
-                let existing = Dictionary(uniqueKeysWithValues: searchResults.enumerated().map { ($0.element.id, $0.offset) })
                 var merged = searchResults
                 for thread in page.items {
-                    if let index = existing[thread.id] { merged[index] = thread }
+                    if let index = searchResultIndices[thread.id] { merged[index] = thread }
                     else { merged.append(thread) }
                 }
                 searchResults = merged

@@ -137,16 +137,19 @@ public struct ProjectSidebar: View {
     }
     private func moveSearchSelection(_ direction: Int) {
         guard navigation.searchResultsCurrent else { return }
-        let choices = navigation.searchResults.map(\.id) + (navigation.hasMoreSearchResults ? [SidebarSearchResults.moreID] : [])
-        guard !choices.isEmpty else { return }
-        let index = searchSelection.flatMap { choices.firstIndex(of: $0) } ?? (direction > 0 ? -1 : choices.count)
-        searchSelection = choices[(index + direction + choices.count) % choices.count]
+        let count = navigation.searchResults.count + (navigation.hasMoreSearchResults ? 1 : 0)
+        guard count > 0 else { return }
+        let index = searchSelection == SidebarSearchResults.moreID && navigation.hasMoreSearchResults
+            ? navigation.searchResults.count
+            : searchSelection.flatMap { navigation.searchResultIndices[$0] } ?? (direction > 0 ? -1 : count)
+        let next = (index + direction + count) % count
+        searchSelection = next < navigation.searchResults.count ? navigation.searchResults[next].id : SidebarSearchResults.moreID
         searchScrollRequest += 1
     }
     private func activateSearchSelection() {
         guard navigation.searchResultsCurrent else { return }
         if searchSelection == SidebarSearchResults.moreID { Task { await navigation.searchThreads(append: true) } }
-        else if let id = searchSelection, navigation.searchResults.contains(where: { $0.id == id }) { navigation.search = ""; activate(id) }
+        else if let id = searchSelection, navigation.searchResultIndices[id] != nil { navigation.search = ""; activate(id) }
     }
 
 }

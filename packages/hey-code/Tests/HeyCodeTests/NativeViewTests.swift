@@ -860,7 +860,16 @@ final class NativeViewTests: XCTestCase {
         editor.insertText("Match", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
         let table = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "sidebar-search-results" })
         XCTAssertEqual(table.numberOfRows, 81)
-        table.selectRowIndexes(IndexSet(integer: 80), byExtendingSelection: false)
+        func arrow(_ down: Bool) throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: down ? "\u{f701}" : "\u{f700}", charactersIgnoringModifiers: down ? "\u{f701}" : "\u{f700}", isARepeat: false, keyCode: down ? 125 : 126)))
+        }
+        for _ in 0..<80 { try arrow(true) }
+        try await settle()
+        XCTAssertEqual(table.selectedRow, 80, "Consecutive keys before rendering must reach More without losing steps")
+        XCTAssertEqual(navigation.searchResults.count, 80, "Highlighting More must not fetch its page")
+        try arrow(true); try await settle()
+        XCTAssertEqual(table.selectedRow, 0, "Down wraps through More to the first result")
+        try arrow(false)
         try enter(); try await settle()
         XCTAssertEqual(table.numberOfRows, 161)
         XCTAssertEqual(table.selectedRow, 80, "Paging highlights the first new result without opening it")

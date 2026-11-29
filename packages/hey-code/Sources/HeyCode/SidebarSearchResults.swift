@@ -36,7 +36,7 @@ struct SidebarSearchResults: NSViewRepresentable {
             let previousCount = c.results.count
             let wasPaging = !replaced && selection == Self.moreID
             c.results = model.searchResults; c.more = model.hasMoreSearchResults
-            c.rowsByID = Dictionary(uniqueKeysWithValues: c.results.enumerated().map { ($0.element.id, $0.offset) })
+            c.rowsByID = model.searchResultIndices
             c.revision = model.searchResultsRevision
             table.reloadData()
             if model.searchResultsCurrent { c.query = model.searchQuery; c.projectID = model.selectedProject?.id }
