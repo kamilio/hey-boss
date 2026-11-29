@@ -8,6 +8,7 @@ struct SidebarSearchField: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSTextField {
         let field = Field()
+        field.cell = SearchTextFieldCell(textCell: ""); field.isEditable = true; field.isSelectable = true
         field.didFocus = { [weak coordinator = context.coordinator] in coordinator?.owner.focused = true }
         field.isBordered = false; field.isBezeled = false; field.drawsBackground = false; field.focusRingType = .none
         field.font = .systemFont(ofSize: 14, weight: .medium); field.textColor = CodeColor.sidebarText

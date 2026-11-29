@@ -4,6 +4,38 @@ import XCTest
 @testable import HeyCode
 
 final class PickerSearchTests: XCTestCase {
+    @MainActor func testSearchFieldsKeepTheirOwnTextAndFontAcrossFocusChanges() async throws {
+        _ = NSApplication.shared
+        var sidebar = "Alpha", picker = "Beta", sidebarFocused = false, pickerFocused = false
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: VStack {
+            SidebarSearchField(text: Binding(get: { sidebar }, set: { sidebar = $0 }), focused: Binding(get: { sidebarFocused }, set: { sidebarFocused = $0 }), command: { _ in false })
+            PickerSearchField(text: Binding(get: { picker }, set: { picker = $0 }), label: "Models", identifier: "picker-search-test", focused: Binding(get: { pickerFocused }, set: { pickerFocused = $0 }), command: { _ in false })
+        })
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(100))
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let fields = descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextField }
+        let first = try XCTUnwrap(fields.first { $0.accessibilityIdentifier() == "sidebar-search" })
+        let second = try XCTUnwrap(fields.first { $0.accessibilityIdentifier() == "picker-search-test" })
+        for field in [first, second, first, second] {
+            XCTAssertTrue(window.makeFirstResponder(field))
+            let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+            XCTAssertTrue(editor.isFieldEditor); XCTAssertFalse(editor.drawsBackground)
+            XCTAssertEqual(editor.font, .systemFont(ofSize: 14, weight: field === first ? .medium : .regular))
+            XCTAssertEqual(editor.string, field === first ? sidebar : picker)
+            editor.insertText("x", replacementRange: NSRange(location: editor.string.utf16.count, length: 0))
+            XCTAssertEqual(field.stringValue, editor.string)
+            XCTAssertTrue(field.currentEditor() === editor)
+            XCTAssertNil((field === first ? second : first).currentEditor())
+        }
+        XCTAssertEqual(sidebar, "Alphaxx"); XCTAssertEqual(picker, "Betaxx")
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        XCTAssertEqual(first.stringValue, sidebar); XCTAssertEqual(second.stringValue, picker)
+        XCTAssertFalse(sidebarFocused); XCTAssertFalse(pickerFocused)
+    }
+
     @MainActor func testModelSearchMatchesTokensAcrossNamesAndProvider() async throws {
         _ = NSApplication.shared
         var selected: [String] = []

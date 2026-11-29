@@ -11,6 +11,7 @@ struct PickerSearchField: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> Field {
         let field = Field()
+        field.cell = SearchTextFieldCell(textCell: ""); field.isEditable = true; field.isSelectable = true
         field.shouldFocus = focused?.wrappedValue ?? true
         field.didFocus = { [weak coordinator = context.coordinator] in coordinator?.owner.focused?.wrappedValue = true }
         field.isBordered = false; field.isBezeled = false; field.drawsBackground = false; field.focusRingType = .none

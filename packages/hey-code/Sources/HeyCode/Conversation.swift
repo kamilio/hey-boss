@@ -272,6 +272,9 @@ private struct ComposerField: NSViewRepresentable {
         var placeholder = "Ask anything…" { didSet { if oldValue != placeholder { needsDisplay = true } } }
         var send: ((Bool) -> Void)?
         override func draw(_ dirtyRect: NSRect) {
+            let context = NSGraphicsContext.current?.cgContext
+            context?.saveGState(); context?.setShouldSmoothFonts(false)
+            defer { context?.restoreGState() }
             super.draw(dirtyRect)
             if string.isEmpty {
                 var attributes = typingAttributes; attributes[.foregroundColor] = CodeColor.mutedText
