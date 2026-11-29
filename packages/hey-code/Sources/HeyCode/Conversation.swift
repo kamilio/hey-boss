@@ -93,7 +93,15 @@ public struct ConversationView: View {
             Task { if showStop { await model.stop() } else { await model.send(alternate: alternate) } }
         }
         return VStack(spacing: 0) {
-            ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.actions.send != nil && model.thread != nil && !model.loading, focusRequest: model.composerFocusRequest) { alternate in Task { await model.send(alternate: alternate) } }
+            ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.actions.send != nil && model.thread != nil && !model.loading, focusRequest: model.composerFocusRequest, history: model.items, readPrompt: { threadID, itemID in
+                do {
+                    let result: FullItem = try await model.store.call(["op": "item", "threadId": threadID, "itemId": itemID])
+                    guard !Task.isCancelled, model.thread?.id == threadID else { return nil }
+                    guard let item = result.item else { throw CodeError(message: "This message is no longer available") }
+                    guard !item.truncated else { throw CodeError(message: "This message is too long to recall in the composer") }
+                    return item.text
+                } catch { if !Task.isCancelled, model.thread?.id == threadID { model.error = error.localizedDescription }; return nil }
+            }) { alternate in Task { await model.send(alternate: alternate) } }
                 .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 8)
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
@@ -199,6 +207,8 @@ private struct ComposerField: NSViewRepresentable {
     let threadID: String?
     let enabled: Bool
     let focusRequest: Int
+    let history: [TranscriptItem]
+    let readPrompt: (String, String) async -> String?
     let send: (Bool) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
@@ -224,11 +234,14 @@ private struct ComposerField: NSViewRepresentable {
         context.coordinator.owner = self
         guard let editor = scroll.documentView as? Editor else { return }
         if editor.threadID != threadID {
+            editor.endRecall()
             editor.threadID = threadID; editor.pendingFocus = false; editor.undoManager?.removeAllActions()
             editor.setSelectedRange(NSRange(location: 0, length: 0))
             scroll.contentView.scroll(to: .zero)
         }
-        if editor.string != text { editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
+        if editor.string != text { editor.endRecall(); editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
+        editor.history = history; editor.readPrompt = readPrompt
+        if !enabled { editor.endRecall() }
         editor.isEditable = enabled; editor.send = send
         editor.placeholder = enabled ? "Ask anything…" : "Read-only conversation"
         if editor.focusRequest != focusRequest {
@@ -249,6 +262,10 @@ private struct ComposerField: NSViewRepresentable {
         private let inputUndo = UndoManager()
         override var undoManager: UndoManager? { inputUndo }
         var threadID: String?
+        var history: [TranscriptItem] = []
+        var readPrompt: ((String, String) async -> String?)?
+        private var recalled: (id: String, text: String)?
+        private var recallTask: Task<Void, Never>?
         var focusRequest = 0
         var pendingFocus = false
         private var initialFocus = true
@@ -283,6 +300,8 @@ private struct ComposerField: NSViewRepresentable {
         }
         override func keyDown(with event: NSEvent) {
             let flags = event.modifierFlags
+            if [125, 126].contains(event.keyCode), flags.intersection([.command, .control, .option, .shift]).isEmpty,
+               !hasMarkedText(), recall(backward: event.keyCode == 126) { return }
             let tab = event.keyCode == 48 && flags.intersection([.command, .option, .control]).isEmpty
             let newline = [36, 76].contains(event.keyCode) && flags.intersection([.command, .control]).isEmpty && !flags.intersection([.shift, .option]).isEmpty
             if tab || newline, !hasMarkedText() {
@@ -301,6 +320,64 @@ private struct ComposerField: NSViewRepresentable {
             }
             if submit(event) { return }
             super.keyDown(with: event)
+        }
+        func endRecall() { recalled = nil; recallTask?.cancel(); recallTask = nil }
+        private func recall(backward: Bool) -> Bool {
+            guard isEditable, let threadID, selectedRange().length == 0,
+                  (recalled?.text == string || string.isEmpty), onVisualEdge(start: backward) else { return false }
+            if recallTask != nil { return true }
+            // The transcript window is bounded; navigation never scans the saved history.
+            var prompts: [(item: TranscriptItem, text: String)] = []
+            for item in history where item.kind == "user" {
+                let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty || item.truncated else { continue }
+                if let last = prompts.last, !last.item.truncated, !item.truncated, last.text == text { prompts[prompts.count - 1] = (item, text) }
+                else { prompts.append((item, text)) }
+            }
+            let current = recalled.flatMap { recalled in prompts.firstIndex { $0.item.id == recalled.id } ?? prompts.lastIndex { !$0.item.truncated && $0.text == recalled.text } }
+            if current == nil && !string.isEmpty { return false }
+            if !backward && current == nil { return false }
+            let index = (current ?? prompts.count) + (backward ? -1 : 1)
+            guard index >= 0 else { return false }
+            guard index < prompts.count else { replacePrompt("", id: nil); return true }
+            let item = prompts[index].item
+            if !item.truncated { replacePrompt(prompts[index].text, id: item.id); return true }
+            guard let readPrompt else { return false }
+            let previousText = string, previousSelection = selectedRange()
+            recallTask = Task { [weak self] in
+                let prompt = await readPrompt(threadID, item.id)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !Task.isCancelled, let self else { return }
+                self.recallTask = nil
+                guard let prompt, self.threadID == threadID, self.isEditable, !self.hasMarkedText(),
+                      self.string == previousText, self.selectedRange() == previousSelection else { return }
+                if prompt.isEmpty || prompt == self.recalled?.text {
+                    self.recalled = (item.id, self.string)
+                    _ = self.recall(backward: backward)
+                    return
+                }
+                self.replacePrompt(prompt, id: item.id)
+            }
+            return true
+        }
+        private func onVisualEdge(start: Bool) -> Bool {
+            let count = (string as NSString).length, cursor = selectedRange().location
+            if count == 0 { return true }
+            if cursor == count && string.last?.isNewline == true { return !start }
+            guard let layout = layoutManager else { return false }
+            var range = NSRange()
+            let lineStart = (string as NSString).lineRange(for: NSRange(location: cursor, length: 0)).location
+            let character = selectionAffinity == .upstream && cursor > lineStart ? cursor - 1 : min(cursor, count - 1)
+            let glyph = layout.glyphIndexForCharacter(at: character)
+            _ = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &range)
+            let characters = layout.characterRange(forGlyphRange: range, actualGlyphRange: nil)
+            return start ? characters.location == 0 : NSMaxRange(characters) == count && string.last?.isNewline != true
+        }
+        private func replacePrompt(_ text: String, id: String?) {
+            breakUndoCoalescing()
+            insertText(text, replacementRange: NSRange(location: 0, length: (string as NSString).length))
+            setSelectedRange(NSRange(location: (text as NSString).length, length: 0)); scrollRangeToVisible(selectedRange())
+            breakUndoCoalescing()
+            recalled = id.map { ($0, text) }
         }
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             if event.modifierFlags.contains(.command), submit(event) { return true }
@@ -326,7 +403,7 @@ private struct ComposerField: NSViewRepresentable {
     }
     final class Coordinator: NSObject, NSTextViewDelegate {
         var owner: ComposerField; init(_ owner: ComposerField) { self.owner = owner }
-        func textDidChange(_ notification: Notification) { if let view = notification.object as? NSTextView { owner.text = view.string } }
+        func textDidChange(_ notification: Notification) { if let view = notification.object as? Editor { view.endRecall(); owner.text = view.string } }
     }
 }
 

@@ -108,6 +108,19 @@ import HeyCode
             try await Task.sleep(for: .milliseconds(700))
             try await capture(window, path: directory + "/\(name).png")
         }
+        if let content = window.contentView, let conversation,
+           let editor = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }) {
+            window.makeFirstResponder(editor)
+            guard let up = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f700}", charactersIgnoringModifiers: "\u{f700}", isARepeat: false, keyCode: 126) else { throw CodeError(message: "Could not recall a prompt") }
+            window.sendEvent(up)
+            for (name, appearance) in [("native-composer-history", NSAppearance.Name.darkAqua), ("native-composer-history-light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(200))
+                try await capture(window, path: directory + "/\(name).png")
+            }
+            conversation.draft = ""
+            window.appearance = NSAppearance(named: .darkAqua)
+        }
         if let navigation, let content = window.contentView,
            let group = navigation.groups.first(where: { $0.project.id == "core" }),
            let outline = descendants(content).compactMap({ $0 as? NSOutlineView }).first {
