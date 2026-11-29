@@ -209,12 +209,13 @@ public struct ProjectSelector: View {
     @State private var keyboardPointerPosition: NSPoint? = NSEvent.mouseLocation
     @State private var scrollRequest = 0
     @State private var loadedQuery: String?
+    @State private var loadedSelected: String?
     @State private var hasMore = false
     @State private var loading = false
     @State private var requestGeneration = 0
     @State private var error: (message: String, append: Bool)?
     private var searchQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var resultsCurrent: Bool { loadedQuery == searchQuery }
+    private var resultsCurrent: Bool { loadedQuery == searchQuery && loadedSelected == selected }
     private var listHeight: CGFloat { min(max(40, maximumHeight - 43), max(40, CGFloat(projects.count + (loadedQuery?.isEmpty == true ? 1 : 0) + (hasMore || error != nil ? 1 : 0)) * 32 + 8)) }
     public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
     public var body: some View {
@@ -242,7 +243,7 @@ public struct ProjectSelector: View {
                     selection = currentProject.map { .project($0.id) } ?? .all; scrollRequest += 1
                 }
             }
-            .task(id: searchQuery) {
+            .task(id: [searchQuery, selected]) {
                 if !searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }; await load()
             }.accessibilityIdentifier("project-selector")
@@ -346,7 +347,7 @@ public struct ProjectSelector: View {
             }
             projectsRevision += 1
             cursor = page.items.last ?? (appending ? cursor : nil)
-            hasMore = page.hasMore; error = nil; loadedQuery = current
+            hasMore = page.hasMore; error = nil; loadedQuery = current; loadedSelected = selected
             if !appending {
                 if current.isEmpty { selection = currentProject.map { .project($0.id) } ?? .all }
                 else { selection = projects.first.map { .project($0.id) } }

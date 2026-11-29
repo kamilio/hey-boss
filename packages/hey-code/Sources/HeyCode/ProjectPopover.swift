@@ -31,6 +31,14 @@ struct ProjectPopover: NSViewRepresentable {
         override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); panel?.appearance = window?.effectiveAppearance }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if window == nil { close(keyboard: false) } }
         func show(store: HistoryStore, selected: String?) {
+            if let controller = panel?.contentViewController as? NSHostingController<ProjectSelector> {
+                guard controller.rootView.selected != selected else { return }
+                var picker = ProjectSelector(store: store, selected: selected, choose: controller.rootView.choose)
+                picker.maximumHeight = controller.rootView.maximumHeight
+                controller.rootView = picker
+                position()
+                return
+            }
             guard panel == nil, let window else { return }
             let panel = Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             panel.isReleasedWhenClosed = false; panel.isOpaque = false; panel.backgroundColor = .clear

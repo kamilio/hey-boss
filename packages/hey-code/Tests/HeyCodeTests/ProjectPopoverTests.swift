@@ -5,6 +5,60 @@ import XCTest
 @testable import HeyCode
 
 final class ProjectPopoverTests: XCTestCase {
+    @MainActor func testOpenProjectPopoverFollowsHostScopeWithoutClearingSearch() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<100).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }])
+        let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 500, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let anchor = ProjectPopover.Anchor(frame: NSRect(x: 20, y: 430, width: 28, height: 28))
+        window.contentView?.addSubview(anchor)
+        var chosen: [String?] = []
+        anchor.choose = { chosen.append($0?.id) }
+        window.makeKeyAndOrderFront(nil)
+        defer { anchor.close(keyboard: false); window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(200)); window.contentView?.layoutSubtreeIfNeeded() }
+        anchor.show(store: store, selected: "p0"); try await settle()
+        let panel = try XCTUnwrap(window.childWindows?.first as? ProjectPopover.Panel)
+        let content = try XCTUnwrap(panel.contentView)
+        let table = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first)
+        let rows = try XCTUnwrap(table.delegate as? ProjectSelectorRows.Coordinator)
+        let editor = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        XCTAssertEqual(rows.owner.projects.first?.id, "p0")
+
+        anchor.show(store: store, selected: "p99"); try await settle()
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertTrue(panel.firstResponder === editor)
+        XCTAssertEqual(rows.owner.selected, "p99", "An open picker follows the host's current project")
+        XCTAssertEqual(rows.owner.projects.first?.id, "p99", "The new scope is pinned even outside the first catalog page")
+        XCTAssertEqual(rows.value(for: table.selectedRow), .project("p99"))
+
+        editor.insertText("Project 00", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        XCTAssertEqual(rows.owner.projects.count, 10)
+        anchor.show(store: store, selected: nil); try await settle()
+        XCTAssertTrue(panel.firstResponder === editor)
+        XCTAssertEqual(editor.string, "Project 00")
+        XCTAssertNil(rows.owner.selected)
+        XCTAssertEqual(rows.owner.projects.count, 10, "All projects preserves the active filtered search")
+        anchor.show(store: store, selected: "p2"); try await settle()
+        XCTAssertTrue(panel.firstResponder === editor)
+        XCTAssertEqual(editor.string, "Project 00", "Host scope changes preserve the user's typed query")
+        XCTAssertEqual(rows.owner.selected, "p2")
+        XCTAssertEqual(rows.owner.projects.count, 10)
+        editor.selectAll(nil); editor.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        XCTAssertEqual(rows.owner.projects.first?.id, "p2")
+        anchor.show(store: store, selected: nil); try await settle()
+        XCTAssertNil(rows.owner.selected)
+        XCTAssertEqual(rows.value(for: table.selectedRow), .all, "Cleared host scope selects All projects")
+        anchor.show(store: store, selected: "p2"); try await settle()
+        XCTAssertEqual(rows.value(for: table.selectedRow), .project("p2"))
+        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        panel.sendEvent(enter); try await settle()
+        XCTAssertEqual(chosen, ["p2"], "Return must not restore the project from when the picker opened")
+        XCTAssertFalse(panel.isVisible)
+    }
+
     @MainActor func testConstrainedSelectorKeepsLoadErrorsInsideItsViewport() async throws {
         _ = NSApplication.shared
         let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/project-error-\(UUID().uuidString)")
