@@ -84,6 +84,8 @@ public struct ConversationView: View {
         let showStop = model.active && !hasDraft && model.actions.stop != nil
         let queue = model.active && (model.thread?.provider == "claude" || model.delivery == "queue")
         let actionLabel = showStop ? (stopping ? "Stopping" : "Stop generation") : (queue ? "Queue message" : model.active ? "Steer message" : "Send message")
+        let actionDisabled = model.loading || (showStop ? stopping : model.actions.send == nil || !hasDraft || sending || model.configuringModel)
+        let performAction: () -> Void = { Task { if showStop { await model.stop() } else { await model.send() } } }
         return VStack(spacing: 0) {
             ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.actions.send != nil && model.thread != nil && !model.loading, focusRequest: model.composerFocusRequest) { alternate in Task { await model.send(alternate: alternate) } }
                 .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 8)
@@ -92,30 +94,59 @@ public struct ConversationView: View {
                 ModelControl(model: model)
                 if model.active && hasDraft {
                     if model.thread?.provider == "codex" {
-                        Menu {
-                            Picker("Follow-up behavior", selection: $model.delivery) {
-                                Text("Send now").tag("steer")
-                                Text("Queue next turn").tag("queue")
-                            }
-                        } label: { Text(model.delivery == "queue" ? "Queue" : "Send now").font(.system(size: 12)) }
-                            .menuStyle(.borderlessButton).fixedSize().help("Return uses this action; ⌘Return uses the other action")
+                        DeliveryControl(delivery: $model.delivery).fixedSize()
                     } else { Text("Queue").font(.system(size: 12)).foregroundStyle(.secondary) }
                 }
-                Button { Task { if showStop { await model.stop() } else { await model.send() } } } label: {
+                Button { performAction() } label: {
                     Group {
                         if (showStop && stopping) || (!showStop && sending) { ProgressView().controlSize(.small).tint(showStop ? .white : .secondary) }
                         else if showStop { RoundedRectangle(cornerRadius: 1.5).fill(.white).frame(width: 8, height: 8) }
                         else { Image(nsImage: model.active ? (queue ? CodeIcon.queue : CodeIcon.steer) : CodeIcon.send).resizable().frame(width: model.active ? 16 : 14, height: model.active ? 16 : 14) }
                     }
                 }.buttonStyle(ComposerActionStyle(stopping: showStop))
+                    .focusable(interactions: .edit)
+                    .onKeyPress(keys: [.space, .return]) { _ in guard !actionDisabled else { return .ignored }; performAction(); return .handled }
                     .accessibilityIdentifier("composer-primary-action")
                     .accessibilityLabel(actionLabel)
                     .help(showStop ? actionLabel : "\(actionLabel) (Return) · New line (Shift+Return)")
-                    .disabled(model.loading || (showStop ? stopping : model.actions.send == nil || !hasDraft || sending || model.configuringModel))
+                    .disabled(actionDisabled)
             }.frame(height: 32).padding(.horizontal, 8).padding(.bottom, 8)
         }.background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.09)))
             .accessibilityElement(children: .contain).accessibilityIdentifier("message-composer-surface")
+    }
+}
+
+private struct DeliveryControl: NSViewRepresentable {
+    @Binding var delivery: String
+    func makeNSView(context: Context) -> Button {
+        let button = Button(frame: .zero, pullsDown: true)
+        button.isBordered = false; button.font = .systemFont(ofSize: 12)
+        button.addItems(withTitles: ["", "Send now", "Queue next turn"])
+        button.setAccessibilityLabel("Follow-up behavior")
+        button.setAccessibilityIdentifier("delivery-picker-trigger")
+        button.toolTip = "Return uses this action; ⌘Return uses the other action"
+        button.target = button; button.action = #selector(Button.choose)
+        return button
+    }
+    func updateNSView(_ button: Button, context: Context) {
+        button.chooseDelivery = { delivery = $0 }
+        let title = delivery == "queue" ? "Queue" : "Send now"
+        if button.item(at: 0)?.title != title {
+            button.item(at: 0)?.title = title; button.invalidateIntrinsicContentSize()
+        }
+        button.item(at: 1)?.state = delivery == "steer" ? .on : .off
+        button.item(at: 2)?.state = delivery == "queue" ? .on : .off
+    }
+    final class Button: NSPopUpButton {
+        var chooseDelivery: ((String) -> Void)?
+        override var acceptsFirstResponder: Bool { true }
+        override var canBecomeKeyView: Bool { isEnabled && !isHiddenOrHasHiddenAncestor }
+        override func keyDown(with event: NSEvent) {
+            if [36, 49, 76].contains(event.keyCode), event.modifierFlags.intersection([.command, .control, .option]).isEmpty { performClick(nil) }
+            else { super.keyDown(with: event) }
+        }
+        @objc func choose() { if indexOfSelectedItem > 0 { chooseDelivery?(indexOfSelectedItem == 2 ? "queue" : "steer") } }
     }
 }
 
@@ -224,6 +255,11 @@ private struct ComposerField: NSViewRepresentable {
             }
         }
         override func keyDown(with event: NSEvent) {
+            if event.keyCode == 48, event.modifierFlags.intersection([.command, .option, .control]).isEmpty, !hasMarkedText() {
+                if event.modifierFlags.contains(.shift) { window?.selectPreviousKeyView(self) }
+                else { window?.selectNextKeyView(self) }
+                return
+            }
             if submit(event) { return }
             super.keyDown(with: event)
         }

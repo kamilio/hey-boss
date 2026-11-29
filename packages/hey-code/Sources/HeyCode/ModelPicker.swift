@@ -15,7 +15,8 @@ struct ModelControl: View {
             if model.configuringModel { ProgressView().controlSize(.small) }
             if canChoose {
                 Button { choosing.toggle() } label: { label.padding(.leading, 8).padding(.trailing, displaysEffort ? 2 : 8).frame(height: 28).contentShape(Rectangle()) }
-                    .buttonStyle(.plain).disabled(disabled)
+                    .buttonStyle(.plain).focusable(interactions: .edit).disabled(disabled)
+                    .onKeyPress(keys: [.space, .return]) { _ in guard !disabled else { return .ignored }; choosing.toggle(); return .handled }
                     .keyboardShortcut("m", modifiers: [.command, .shift])
                     .accessibilityLabel("Model: \(title)").accessibilityIdentifier("model-picker-trigger")
                     .help("Choose model (⇧⌘M)")
@@ -28,7 +29,8 @@ struct ModelControl: View {
             } else { label.padding(.leading, 8).padding(.trailing, displaysEffort ? 2 : 8) }
             if canChoose, let current, !current.efforts.isEmpty {
                 Button { choosingEffort.toggle() } label: { Text(model.thread?.effort?.capitalized ?? "Default").foregroundStyle(hovering || choosingEffort ? .primary : .secondary).padding(.leading, 2).padding(.trailing, 8).frame(height: 28).contentShape(Rectangle()) }
-                    .buttonStyle(.plain).fixedSize()
+                    .buttonStyle(.plain).fixedSize().focusable(interactions: .edit)
+                    .onKeyPress(keys: [.space, .return]) { _ in guard !disabled else { return .ignored }; choosingEffort.toggle(); return .handled }
                     .disabled(disabled).keyboardShortcut("e", modifiers: [.command, .shift])
                     .accessibilityLabel("Reasoning effort: \(model.thread?.effort ?? "default")")
                     .accessibilityIdentifier("effort-picker-trigger").help("Reasoning effort (⇧⌘E)")

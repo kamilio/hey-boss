@@ -4,6 +4,50 @@ import XCTest
 @testable import HeyCode
 
 final class NativeViewTests: XCTestCase {
+    @MainActor func testComposerKeyboardControlsPreserveDraft() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex", "model": "first", "status": "running"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        conversation.models = [ChatModel(id: "first", provider: "codex", title: "First model", efforts: ["high"])]
+        conversation.actions.send = { _, _, _ in }; conversation.actions.configureModel = { _, _, _ in }
+        await navigation.refresh(); await conversation.open("t"); conversation.draft = "Keep this draft."
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(200))
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let editor = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        editor.setSelectedRange(NSRange(location: 5, length: 4))
+        func tab(_ modifiers: NSEvent.ModifierFlags = []) async throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48))
+            window.sendEvent(event); try await Task.sleep(for: .milliseconds(75))
+        }
+        try await tab()
+        XCTAssertEqual(conversation.draft, "Keep this draft.")
+        XCTAssertFalse(window.firstResponder === editor, "Tab must leave the editor")
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        try await tab(.shift)
+        XCTAssertFalse(window.firstResponder === editor, "Shift+Tab must leave the editor")
+        XCTAssertEqual(conversation.draft, "Keep this draft.")
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 4))
+        try await tab(.option)
+        XCTAssertEqual(conversation.draft, "Keep \t draft.")
+        XCTAssertTrue(window.firstResponder === editor)
+        let delivery = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSPopUpButton }.first { $0.accessibilityIdentifier() == "delivery-picker-trigger" })
+        XCTAssertEqual(delivery.numberOfItems, 3)
+        XCTAssertTrue(window.makeFirstResponder(delivery))
+        for (index, value, title) in [(2, "queue", "Queue"), (1, "steer", "Send now")] {
+            delivery.selectItem(at: index)
+            XCTAssertTrue(delivery.sendAction(try XCTUnwrap(delivery.action), to: delivery.target))
+            try await Task.sleep(for: .milliseconds(75))
+            XCTAssertEqual(conversation.delivery, value)
+            XCTAssertEqual(delivery.item(at: 0)?.title, title)
+            XCTAssertEqual(delivery.item(at: index)?.state, .on)
+            XCTAssertEqual(conversation.draft, "Keep \t draft.")
+        }
+    }
     @MainActor func testPickerFinalPageWithPinnedDuplicateAndCommandProjects() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
