@@ -236,6 +236,20 @@ final class NativeViewTests: XCTestCase {
         XCTAssertEqual(configured.count, beforeEmptyResultNavigation)
         XCTAssertEqual(conversation.thread?.model, "second"); XCTAssertEqual(conversation.thread?.effort, "high")
         XCTAssertEqual(conversation.draft, "Keep this draft.")
+        let effortResponder = picker.firstResponder
+        for modifiers: NSEvent.ModifierFlags in [.option, .control, .command] {
+            let arrow = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: picker.windowNumber, context: nil, characters: "\u{f702}", charactersIgnoringModifiers: "\u{f702}", isARepeat: false, keyCode: 123))
+            NSApp.postEvent(arrow, atStart: true)
+            NSApp.sendEvent(try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: Date(), inMode: .default, dequeue: true))); try await settle(30)
+            XCTAssertTrue(picker.firstResponder === effortResponder, "Option/Ctrl/Cmd+Left must keep effort focus")
+            XCTAssertEqual(searchField.stringValue, "zzzz")
+            XCTAssertEqual(configured.count, beforeEmptyResultNavigation)
+            try key(picker, "E", code: 14, modifiers: [.command, .shift]); try await settle(30)
+        }
+        try key(picker, "\u{f702}", code: 123, modifiers: .shift); try await settle(30)
+        XCTAssertTrue(picker.firstResponder === search, "Shift+Left returns to model search")
+        XCTAssertEqual(search.string, "zzzz")
+        try key(picker, "E", code: 14, modifiers: [.command, .shift]); try await settle(30)
         try key(picker, "\u{f702}", code: 123); try await settle(30)
         XCTAssertTrue(picker.firstResponder === search); XCTAssertEqual(search.string, "zzzz")
         try key(picker, "E", code: 14, modifiers: [.command, .shift]); try await settle(30)

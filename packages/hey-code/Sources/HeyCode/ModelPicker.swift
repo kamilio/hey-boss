@@ -189,7 +189,10 @@ private struct EffortPicker: View {
             .onChange(of: selected) { _, _ in highlighted = options.firstIndex(of: selected) ?? 0 }
             .onKeyPress(.downArrow) { highlighted = min(max(0, options.count - 1), highlighted + 1); return .handled }
             .onKeyPress(.upArrow) { highlighted = max(0, highlighted - 1); return .handled }
-            .onKeyPress(.leftArrow) { focusSearch(); return .handled }
+            .onKeyPress(keys: [.leftArrow]) { key in
+                guard key.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
+                focusSearch(); return .handled
+            }
             .onKeyPress(keys: [.return, .space]) { _ in if options.indices.contains(highlighted) { choose(options[highlighted]) }; return .handled }
             .onKeyPress(phases: [.down, .repeat]) { key in
                 guard focused, enabled, !options.isEmpty,
