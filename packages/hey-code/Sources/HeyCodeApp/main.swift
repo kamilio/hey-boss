@@ -150,6 +150,16 @@ import HeyCode
                let exit = NSEvent.enterExitEvent(with: .mouseExited, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil) {
                 row.mouseEntered(with: hover)
                 try await capture(window, path: directory + "/native-project-action-hover.png")
+                if let action = descendants(row).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "project-new-thread-core" }) {
+                    action.mouseEntered(with: hover)
+                    for (name, appearance) in [("native-project-action-button-hover", NSAppearance.Name.darkAqua), ("native-project-action-button-hover-light", .aqua)] {
+                        window.appearance = NSAppearance(named: appearance)
+                        try await Task.sleep(for: .milliseconds(200))
+                        try await capture(window, path: directory + "/\(name).png")
+                    }
+                    action.mouseExited(with: exit)
+                    window.appearance = NSAppearance(named: .darkAqua)
+                }
                 row.mouseExited(with: exit)
             }
             outline.collapseItem(group)

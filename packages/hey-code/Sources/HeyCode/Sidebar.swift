@@ -798,12 +798,14 @@ private final class ProjectNewThreadButton: NSButton {
         guard rowHovered || hovered || focused else { return }
         if hovered || isHighlighted {
             CodeColor.sidebarHover.setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4).fill()
+            NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
         }
+        // The custom row surface never uses AppKit's emphasized selection fill.
+        cell?.backgroundStyle = .normal
         super.draw(dirtyRect)
         if focused {
             NSColor.keyboardFocusIndicatorColor.setStroke()
-            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 3, yRadius: 3)
+            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 7, yRadius: 7)
             ring.lineWidth = 2; ring.stroke()
         }
     }
