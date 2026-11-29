@@ -1640,6 +1640,9 @@ final class NativeViewTests: XCTestCase {
         XCTAssertFalse(views.contains { String(describing: type(of: $0)).contains("WebView") })
         transcript.scrollRowToVisible(0)
         let scroll = try XCTUnwrap(transcript.enclosingScrollView)
+        // A wheel gesture declares user intent even while measured row heights are settling.
+        NotificationCenter.default.post(name: NSScrollView.didLiveScrollNotification, object: scroll)
+        XCTAssertFalse(conversation.followsLatest)
         let firstVisible = transcript.rows(in: scroll.contentView.bounds).location
         let anchor = conversation.items[firstVisible].id
         let position = transcript.rect(ofRow: firstVisible).minY - scroll.contentView.bounds.minY
