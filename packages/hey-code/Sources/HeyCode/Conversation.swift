@@ -146,7 +146,7 @@ public struct ConversationView: View {
                         .disabled(stopping || model.loading || model.actions.stop == nil)
                 }
             }.frame(height: 32).padding(.horizontal, 8).padding(.bottom, 8)
-        }.background {
+        }.padding(1).background {
             RoundedRectangle(cornerRadius: 16)
                 .fill(Color(nsColor: CodeColor.composer).shadow(.inner(color: colorScheme == .dark ? .white.opacity(0.03) : .clear, radius: 0.5, x: 0, y: 1)))
                 .shadow(color: colorScheme == .light ? .black.opacity(0.05) : .clear, radius: 1, x: 0, y: 1)
