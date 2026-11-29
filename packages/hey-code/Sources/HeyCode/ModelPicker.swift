@@ -219,6 +219,7 @@ public struct ModelPicker: View {
     @State private var highlighted: String?
     @State private var scrollRequest = 0
     @State private var focused = false
+    @State private var keyboardPointerPosition: NSPoint? = NSEvent.mouseLocation
     private var matches: [ChatModel] { Self.matchingModels(models, query: query) }
     public init(models: [ChatModel], selected: String?, choose: @escaping (ChatModel) -> Void) {
         self.models = models; self.selected = selected; self.choose = choose
@@ -251,7 +252,12 @@ public struct ModelPicker: View {
                                 .accessibilityLabel(model.title)
                                 .accessibilityAddTraits(selected == model.id ? .isSelected : [])
                                 .background(highlighted == model.id ? Color(nsColor: CodeColor.text).opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 4))
-                                .onHover { inside in if inside { highlighted = model.id } }
+                                .onContinuousHover { phase in
+                                    guard case .active = phase, highlighted != model.id,
+                                          keyboardPointerPosition == nil || keyboardPointerPosition != NSEvent.mouseLocation else { return }
+                                    keyboardPointerPosition = nil
+                                    highlighted = model.id
+                                }
                         }
                     }.padding(.horizontal, 8).padding(.vertical, 6)
                 }.overlay(alignment: .top) {
@@ -261,6 +267,7 @@ public struct ModelPicker: View {
         }.foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.modelPicker))
             .onAppear { if searchFocus == nil { focused = true }; highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id; scrollRequest += 1 }
             .onChange(of: query) { _, _ in
+                keyboardPointerPosition = NSEvent.mouseLocation
                 onSearchInteraction?()
                 let current = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? selected : nil
                 highlighted = matches.first { $0.id == current }?.id ?? matches.first?.id
@@ -268,6 +275,7 @@ public struct ModelPicker: View {
             }
     }
     private func searchCommand(_ command: Selector) -> Bool {
+        keyboardPointerPosition = NSEvent.mouseLocation
         switch command {
         case #selector(NSResponder.moveDown(_:)): move(1); return true
         case #selector(NSResponder.moveUp(_:)): move(-1); return true

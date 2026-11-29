@@ -102,6 +102,7 @@ import HeyCode
     }
     func screenshots(_ directory: String, store: HistoryStore) async throws {
         guard let window else { return }
+        try await verifyModelPointer(directory)
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         func verifyScrollerPointer(_ target: NSWindow, rows: NSTableView) async throws {
             guard let content = target.contentView, let scroll = rows.enclosingScrollView,
@@ -1136,6 +1137,53 @@ import HeyCode
                 try await capture(window, path: directory + "/native-sidebar-status-\(theme).png")
             }
         }
+    }
+    func verifyModelPointer(_ directory: String) async throws {
+        guard let screen = NSScreen.screens.first else { throw CodeError(message: "Model pointer check requires a screen") }
+        let originalPointer = NSEvent.mouseLocation
+        func warp(_ point: NSPoint) { CGWarpMouseCursorPosition(CGPoint(x: point.x, y: screen.frame.maxY - point.y)) }
+        defer { warp(originalPointer); window?.makeKeyAndOrderFront(nil) }
+        let models = (0..<50).map { ChatModel(id: "m\($0)", provider: "codex", title: String(format: "Model %02d", $0), efforts: []) }
+        var selected: [String] = []
+        let picker = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 346), styleMask: [.titled], backing: .buffered, defer: false)
+        picker.isReleasedWhenClosed = false; picker.acceptsMouseMovedEvents = true
+        let host = NSHostingView(rootView: ModelPicker(models: models, selected: "m0") { selected.append($0.id) })
+        picker.contentView = host; preparePreviewWindow(picker)
+        picker.center(); picker.makeKeyAndOrderFront(nil); defer { picker.close() }
+        NSApp.activate(ignoringOtherApps: true)
+        for _ in 0..<40 {
+            if NSApp.isActive && picker.isKeyWindow { break }
+            try await Task.sleep(for: .milliseconds(25)); NSApp.activate(ignoringOtherApps: true); picker.makeKeyAndOrderFront(nil)
+        }
+        guard NSApp.isActive, picker.isKeyWindow else { throw CodeError(message: "Model pointer check requires an active picker") }
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(150)); host.layoutSubtreeIfNeeded(); picker.displayIfNeeded()
+        }
+        func key(_ characters: String, code: UInt16) async throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: picker.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code) else { throw CodeError(message: "Could not create model navigation key") }
+            picker.sendEvent(event); try await settle()
+        }
+        func move(_ point: NSPoint) async throws {
+            warp(picker.convertPoint(toScreen: point))
+            guard let event = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: picker.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0) else { throw CodeError(message: "Could not move model pointer") }
+            NSApp.sendEvent(event); try await settle()
+        }
+        try await settle()
+        guard let editor = picker.firstResponder as? NSTextView else { throw CodeError(message: "Model pointer check needs search focus") }
+        let middle = host.convert(NSPoint(x: host.bounds.midX, y: host.bounds.midY), to: nil)
+        try await move(NSPoint(x: -20, y: -20)); try await move(middle)
+        try await key("\r", code: 36)
+        guard let hovered = selected.last, hovered != "m0" else { throw CodeError(message: "Model pointer check did not hover another visible model: \(String(describing: selected.last))") }
+        let stationary = NSEvent.mouseLocation
+        for (characters, code, expected) in [("\u{f72b}", UInt16(119), "m49"), ("\u{f729}", UInt16(115), "m0")] {
+            try await key(characters, code: code)
+            try await capture(picker, path: directory + "/native-model-pointer-\(code == 119 ? "end" : "home").png")
+            try await key("\r", code: 36)
+            guard NSEvent.mouseLocation == stationary, selected.last == expected, picker.firstResponder === editor else { throw CodeError(message: "Stationary model pointer changed keyboard target: expected=\(expected), actual=\(String(describing: selected.last)), pointerMoved=\(NSEvent.mouseLocation != stationary), focused=\(picker.firstResponder === editor)") }
+        }
+        try await move(NSPoint(x: middle.x + 2, y: middle.y)); try await key("\r", code: 36)
+        guard selected.last != "m0", picker.firstResponder === editor, editor.string.isEmpty else { throw CodeError(message: "Model pointer did not take over after moving within its row") }
+        print("NATIVE_MODEL_POINTER_HANDOFF passed")
     }
     func preparePreviewWindow(_ window: NSWindow) {
         window.isOpaque = false; window.backgroundColor = .clear
