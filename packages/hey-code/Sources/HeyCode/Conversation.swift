@@ -9,6 +9,7 @@ public struct ConversationView: View {
     let openSubagent: (String) -> Void
     let newThreadInProject: ((String) -> Void)?
     @State private var editingGoal = false
+    @State private var goalThreadID: String?
     @State private var objective = ""
     @State private var choosingSubagent = false
     @State private var alternateSend = false
@@ -17,7 +18,9 @@ public struct ConversationView: View {
         self.model = model; self.openSubagent = openSubagent; self.newThreadInProject = newThreadInProject
     }
     public var body: some View {
-        VStack(spacing: 0) {
+        let goalIsEmpty = objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let editingThreadID = goalThreadID
+        return VStack(spacing: 0) {
             ConversationHeader(project: model.project, parentID: model.thread?.parentId, parentTitle: model.parentTitle,
                                title: model.thread?.title ?? "Choose a conversation", loading: model.loading,
                                openParent: openSubagent, newThread: newThreadInProject).frame(height: 52)
@@ -48,7 +51,7 @@ public struct ConversationView: View {
                             Spacer(minLength: 0)
                         }
                     }
-                    if let goal = model.thread?.goal {
+                    if let thread = model.thread, let goal = thread.goal {
                         HStack(spacing: 8) {
                             Image(nsImage: CodeIcon.goal).resizable().frame(width: 14, height: 14).foregroundStyle(.secondary)
                             Text("Goal \(goal.status)").fixedSize()
@@ -56,12 +59,12 @@ public struct ConversationView: View {
                             Text(goal.objective).foregroundStyle(.secondary).lineLimit(1).layoutPriority(-1).help(goal.objective)
                             Spacer(minLength: 0)
                             if model.actions.goal != nil {
-                                Button(goal.status == "active" ? "Pause" : "Resume") { Task { await model.setGoal(objective: goal.objective, status: goal.status == "active" ? "paused" : "active") } }
-                                Button("Edit") { objective = goal.objective; editingGoal = true }
+                                Button(goal.status == "active" ? "Pause" : "Resume") { changeGoal(goal.objective, status: goal.status == "active" ? "paused" : "active", threadID: thread.id) }
+                                Button("Edit") { goalThreadID = thread.id; objective = goal.objective; editingGoal = true }
                             }
-                        }.font(.system(size: 12)).buttonStyle(.plain).frame(height: 28)
-                    } else if model.actions.goal != nil && model.thread != nil {
-                        HStack { Button { objective = ""; editingGoal = true } label: { HStack(spacing: 5) { Image(nsImage: CodeIcon.goal).resizable().frame(width: 14, height: 14); Text("Set a goal") } }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary); Spacer() }
+                        }.font(.system(size: 12)).buttonStyle(.plain).frame(height: 28).disabled(model.loading)
+                    } else if model.actions.goal != nil, let thread = model.thread {
+                        HStack { Button { goalThreadID = thread.id; objective = ""; editingGoal = true } label: { HStack(spacing: 5) { Image(nsImage: CodeIcon.goal).resizable().frame(width: 14, height: 14); Text("Set a goal") } }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary); Spacer() }.disabled(model.loading)
                     }
                     if let error = model.draftSaveError ?? model.error { Text(error).font(.system(size: 12)).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
                     composer
@@ -71,9 +74,17 @@ public struct ConversationView: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Conversation goal").font(.headline)
                 TextField("What should the agent accomplish?", text: $objective, axis: .vertical).lineLimit(3...6).textFieldStyle(.roundedBorder)
-                HStack { Button("Cancel") { editingGoal = false }; Spacer(); if model.thread?.goal != nil { Button("Complete goal") { let text = objective; editingGoal = false; Task { await model.setGoal(objective: text, status: "complete") } } }; Button("Start goal") { let text = objective; editingGoal = false; Task { await model.setGoal(objective: text, status: "active") } }.keyboardShortcut(.defaultAction).disabled(objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) }
+                HStack { Button("Cancel") { editingGoal = false }; Spacer(); if model.thread?.goal != nil { Button("Complete goal") { changeGoal(objective, status: "complete", threadID: editingThreadID); editingGoal = false } }; Button("Start goal") { changeGoal(objective, status: "active", threadID: editingThreadID); editingGoal = false }.keyboardShortcut(.defaultAction).disabled(goalIsEmpty) }
             }.padding(24).frame(width: 460)
-        }.accessibilityElement(children: .contain).accessibilityIdentifier("conversation-window")
+        }.onChange(of: model.thread?.id) { _, _ in editingGoal = false }
+            .onChange(of: model.loading) { _, loading in if loading { editingGoal = false } }
+            .accessibilityElement(children: .contain).accessibilityIdentifier("conversation-window")
+    }
+    private func changeGoal(_ objective: String, status: String, threadID: String?) {
+        Task {
+            guard let threadID, !model.loading, model.thread?.id == threadID else { return }
+            await model.setGoal(objective: objective, status: status)
+        }
     }
     private var composer: some View {
         let hasDraft = !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
