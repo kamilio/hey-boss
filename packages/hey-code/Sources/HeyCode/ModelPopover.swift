@@ -44,7 +44,13 @@ struct ModelPopover: NSViewRepresentable {
             controller.view.wantsLayer = true; controller.view.layer?.cornerRadius = 8; controller.view.layer?.masksToBounds = true
             panel.contentViewController = controller; self.panel = panel
             window.addChildWindow(panel, ordered: .above)
-            position(); panel.makeKeyAndOrderFront(nil)
+            position()
+            // Key-window changes revisit SwiftUI tooltip responders; finish this view update first.
+            DispatchQueue.main.async { [weak self, weak panel] in
+                guard let self, let panel, self.panel === panel, self.window != nil else { return }
+                guard self.window?.attachedSheet == nil else { self.close(keyboard: false); return }
+                panel.makeKeyAndOrderFront(nil)
+            }
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
                 guard let self, let panel = self.panel, event.window !== panel else { return event }
                 if event.window === self.window, self.bounds.contains(self.convert(event.locationInWindow, from: nil)) { return event }

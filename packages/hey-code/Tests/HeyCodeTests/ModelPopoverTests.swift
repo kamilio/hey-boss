@@ -99,8 +99,18 @@ final class ModelPopoverTests: XCTestCase {
         let palette = try XCTUnwrap(window.attachedSheet)
         XCTAssertTrue(palette.firstResponder is NSTextView)
         try key(palette, "\u{1b}", code: 53); try await settle()
-        let fourth = try await open()
+        let anchor = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? ModelPopover.Anchor }.first)
+        anchor.show(model: conversation, effortFocusRequest: 0)
+        let pending = try XCTUnwrap(window.childWindows?.compactMap { $0 as? ModelPopover.Panel }.first)
+        let sheet = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 100), styleMask: [.titled], backing: .buffered, defer: false)
+        sheet.isReleasedWhenClosed = false
+        window.beginSheet(sheet, completionHandler: nil); try await settle()
+        XCTAssertFalse(pending.isVisible, "A sheet opened before picker focus must cancel the pending picker")
+        XCTAssertTrue(window.attachedSheet === sheet)
+        window.endSheet(sheet); sheet.orderOut(nil); try await settle()
+        anchor.show(model: conversation, effortFocusRequest: 0)
+        let fourth = try XCTUnwrap(window.childWindows?.compactMap { $0 as? ModelPopover.Panel }.first)
         window.close(); try await settle()
-        XCTAssertFalse(fourth.isVisible, "Closing the workspace tears down its child panel")
+        XCTAssertFalse(fourth.isVisible, "Closing the workspace must also cancel a picker whose focus change is still pending")
     }
 }
