@@ -4,6 +4,66 @@ import SwiftUI
 @testable import HeyCode
 
 final class CommandPaletteProjectTests: XCTestCase {
+    @MainActor func testWhitespaceKeepsDefaultGroupsAndPinnedProject() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<81).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }, "threads": [["id": "chat", "projectId": "p0", "title": "Saved chat", "provider": "codex"]]])
+        let model = CommandPaletteModel(store: store, currentProjectID: "p80")
+        model.query = " \t\n "
+        await model.load()
+        XCTAssertTrue(model.resultsCurrent); XCTAssertTrue(model.projects.isEmpty)
+        XCTAssertEqual(model.threads.map(\.id), ["chat"])
+        _ = await model.beginNewThread()
+        XCTAssertTrue(model.projectsOnly)
+        model.query = " \t "
+        await model.load()
+        XCTAssertEqual(model.visibleProjects.first?.id, "p80")
+        XCTAssertEqual(model.visibleProjects.count, 81)
+        await model.load(more: .projects)
+        XCTAssertEqual(model.visibleProjects.count, 81); XCTAssertFalse(model.moreProjects)
+        model.back()
+        XCTAssertEqual(model.query, " \t\n ", "Back restores the original editor text")
+        XCTAssertFalse(model.resultsCurrent)
+    }
+
+    @MainActor func testSpacedActionSearchAndSubmenuBackPreserveEditor() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "a", "title": "Alpha"], ["id": "z", "title": "Zulu"]], "threads": [["id": "chat", "projectId": "a", "title": "Saved chat", "provider": "codex"]]])
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 576, height: 420), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: CommandPalette(store: store, currentProjectID: "z", open: { _ in XCTFail("Unexpected conversation") }, chooseProject: { _ in XCTFail("Unexpected scope") }, newThread: { _ in XCTFail("Unexpected creation") }))
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        try await Task.sleep(for: .milliseconds(250))
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first)
+        func labels() -> [String] { (0..<table.numberOfRows).compactMap { table.view(atColumn: 0, row: $0, makeIfNecessary: true)?.accessibilityLabel() } }
+        func type(_ text: String) async throws {
+            editor.selectAll(nil); editor.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        func key(_ characters: String, code: UInt16) async throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        try await type("   ")
+        XCTAssertEqual(labels(), ["Actions", "New thread in…", "All projects", "Recent Threads", "Saved chat"])
+        let query = "  new   thread  "
+        try await type(query)
+        XCTAssertEqual(labels(), ["Actions", "New thread in…"])
+        try await key("\r", code: 36)
+        XCTAssertEqual(editor.string, ""); XCTAssertEqual(labels(), ["Projects", "Zulu", "Alpha"])
+        try await type("  ")
+        XCTAssertEqual(labels(), ["Projects", "Zulu", "Alpha"])
+        try await key("\u{7f}", code: 51)
+        XCTAssertEqual(editor.string, " "); XCTAssertEqual(labels().first, "Projects")
+        try await key("\u{7f}", code: 51)
+        XCTAssertEqual(editor.string, ""); XCTAssertEqual(labels().first, "Projects")
+        try await key("\u{7f}", code: 51)
+        XCTAssertEqual(editor.string, query); XCTAssertEqual(labels(), ["Actions", "New thread in…"])
+        XCTAssertTrue(window.firstResponder === editor)
+    }
+
     @MainActor func testMixedSectionsKeepDistinctIDsAndPageAcrossHeadings() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

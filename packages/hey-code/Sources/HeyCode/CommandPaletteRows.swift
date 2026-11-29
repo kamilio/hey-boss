@@ -40,11 +40,11 @@ struct CommandPaletteRows: NSViewRepresentable {
             c.projectIndices = model.projectIndices; c.threadIndices = model.threadIndices
             c.actions = actions; c.projectsOnly = model.projectsOnly
             c.moreProjects = model.moreProjects; c.moreThreads = model.moreThreads
-            c.loadedQuery = model.loadedQuery; c.queryEmpty = model.query.isEmpty; c.revision = model.resultsRevision
+            c.loadedQuery = model.loadedQuery; c.queryEmpty = model.searchQuery.isEmpty; c.revision = model.resultsRevision
             table.reloadData()
             scroll.contentView.scroll(to: offset); scroll.reflectScrolledClipView(scroll.contentView)
-        } else if c.queryEmpty != model.query.isEmpty {
-            c.queryEmpty = model.query.isEmpty
+        } else if c.queryEmpty != model.searchQuery.isEmpty {
+            c.queryEmpty = model.searchQuery.isEmpty
             if c.showsThreads { c.refresh(c.threadOffset - 1) }
         }
         if c.loading != model.loading || c.resultsCurrent != model.resultsCurrent {

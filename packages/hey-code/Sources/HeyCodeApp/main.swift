@@ -343,6 +343,21 @@ import HeyCode
         palette.appearance = NSAppearance(named: .aqua)
         try await Task.sleep(for: .milliseconds(200)); try await capture(palette, path: directory + "/native-command-palette-light.png")
         palette.appearance = NSAppearance(named: .darkAqua)
+        search.insertText("   ", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(250)); try await capture(palette, path: directory + "/native-command-whitespace.png")
+        search.selectAll(nil); search.insertText("  new   thread  ", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(250))
+        guard let enterSubmenu = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: palette.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36),
+              let leaveSubmenu = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: palette.windowNumber, context: nil, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: false, keyCode: 51) else { throw CodeError(message: "Could not navigate command submenu") }
+        palette.sendEvent(enterSubmenu); try await Task.sleep(for: .milliseconds(250))
+        guard search.string.isEmpty else { throw CodeError(message: "Command action did not open project selection") }
+        search.insertText("  ", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(250)); try await capture(palette, path: directory + "/native-command-project-whitespace.png")
+        search.selectAll(nil); search.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
+        palette.sendEvent(leaveSubmenu); try await Task.sleep(for: .milliseconds(250))
+        guard search.string == "  new   thread  " else { throw CodeError(message: "Command submenu did not restore its parent query") }
+        try await capture(palette, path: directory + "/native-command-restored-query.png")
+        search.selectAll(nil); search.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
         search.setMarkedText("候補", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 0))
         try await Task.sleep(for: .milliseconds(200))
         guard search.hasMarkedText() else { throw CodeError(message: "Command search lost composition during its appearance update") }

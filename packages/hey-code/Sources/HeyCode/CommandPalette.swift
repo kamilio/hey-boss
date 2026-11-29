@@ -18,7 +18,15 @@ struct SearchThread: Decodable, Identifiable {
     enum More { case projects, threads }
     let store: HistoryStore
     let currentProjectID: String?
-    var query = "" { didSet { if query != oldValue { generation += 1; loading = false } } }
+    var query = "" {
+        didSet {
+            if query != oldValue {
+                searchQuery = query.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                generation += 1; loading = false
+            }
+        }
+    }
+    private(set) var searchQuery = ""
     private(set) var projectsOnly: Bool { didSet { if projectsOnly != oldValue { generation += 1; loading = false } } }
     private(set) var projects: [Project] = []
     private(set) var threads: [SearchThread] = []
@@ -36,11 +44,12 @@ struct SearchThread: Decodable, Identifiable {
     private var projectCursor: Project?
     private var threadCursor: SearchThread?
     private var generation = 0
+    private var parentQuery = ""
     var resultsCurrent: Bool { query == loadedQuery && projectsOnly == loadedProjectsOnly }
     init(store: HistoryStore, currentProjectID: String? = nil, startsWithProjects: Bool = false) {
         self.store = store; self.currentProjectID = currentProjectID; projectsOnly = startsWithProjects
     }
-    func back() { projectsOnly = false; query = "" }
+    func back() { projectsOnly = false; query = parentQuery }
     func cancel() { generation += 1; loading = false }
     func beginNewThread() async -> String? {
         guard resultsCurrent, !loading else { return nil }
@@ -51,6 +60,7 @@ struct SearchThread: Decodable, Identifiable {
             let page: Page<Project> = try await store.call(["op": "projects", "limit": 2])
             guard current == generation, query == search, projectsOnly == mode, !Task.isCancelled else { return nil }
             if page.items.count == 1, !page.hasMore { return page.items[0].id }
+            if !mode { parentQuery = search }
             projectsOnly = true; query = ""; error = nil
         } catch is CancellationError {
         } catch { if current == generation { self.error = error.localizedDescription } }
@@ -60,17 +70,18 @@ struct SearchThread: Decodable, Identifiable {
         guard more == nil || (!loading && resultsCurrent) else { return }
         guard !projectsOnly || more != .threads else { return }
         generation += 1; let current = generation, search = query, mode = projectsOnly
+        let normalizedSearch = searchQuery
         loading = true
         defer { if generation == current { loading = false } }
         do {
             var projectPage: Page<Project>?, threadPage: Page<SearchThread>?, pinned = currentProject
-            if more != .threads && (mode || !search.isEmpty) {
-                var request: [String: Any] = ["op": "projects", "query": search, "limit": mode ? 80 : 8]
+            if more != .threads && (mode || !normalizedSearch.isEmpty) {
+                var request: [String: Any] = ["op": "projects", "query": normalizedSearch, "limit": mode ? 80 : 8]
                 if more == .projects, let cursor = projectCursor { request["afterTitle"] = cursor.title; request["afterId"] = cursor.id }
                 projectPage = try await store.call(request)
             }
             guard current == generation, query == search, projectsOnly == mode, !Task.isCancelled else { return }
-            if mode, search.isEmpty, let currentProjectID {
+            if mode, normalizedSearch.isEmpty, let currentProjectID {
                 if let refreshed = projectPage?.items.first(where: { $0.id == currentProjectID }) { pinned = refreshed }
                 else if more == nil {
                     struct Lookup: Decodable { let project: Project? }
@@ -80,7 +91,7 @@ struct SearchThread: Decodable, Identifiable {
             } else { pinned = nil }
             guard current == generation, query == search, projectsOnly == mode, !Task.isCancelled else { return }
             if !mode && more != .projects {
-                var request: [String: Any] = ["op": "searchThreads", "query": search, "limit": 80]
+                var request: [String: Any] = ["op": "searchThreads", "query": normalizedSearch, "limit": 80]
                 if more == .threads, let cursor = threadCursor { request["afterTime"] = cursor.updatedAt; request["afterId"] = cursor.id }
                 threadPage = try await store.call(request)
             }
@@ -103,7 +114,7 @@ struct SearchThread: Decodable, Identifiable {
                 threads = merged; threadIndices = existing; threadCursor = page.items.last ?? threadCursor; moreThreads = page.hasMore
             }
             if projectPage != nil || more == nil {
-                if mode, search.isEmpty, let pinned { visibleProjects = [pinned] + projects.filter { $0.id != pinned.id } }
+                if mode, normalizedSearch.isEmpty, let pinned { visibleProjects = [pinned] + projects.filter { $0.id != pinned.id } }
                 else { visibleProjects = projects }
                 projectIndices = Dictionary(uniqueKeysWithValues: visibleProjects.enumerated().map { ($0.element.id, $0.offset) })
             }
@@ -132,8 +143,9 @@ public struct CommandPalette: View {
     private var actions: [Selection] {
         guard !model.projectsOnly else { return [] }
         var result: [Selection] = []
-        if model.query.isEmpty || "New thread in…".localizedStandardContains(model.query) { result.append(.newThread) }
-        if model.query.isEmpty || "All projects".localizedStandardContains(model.query) { result.append(.allProjects) }
+        let terms = model.searchQuery.split(separator: " ")
+        if terms.allSatisfy({ "New thread in…".localizedStandardContains($0) }) { result.append(.newThread) }
+        if terms.allSatisfy({ "All projects".localizedStandardContains($0) }) { result.append(.allProjects) }
         return result
     }
     private var choiceCount: Int {
@@ -204,7 +216,7 @@ public struct CommandPalette: View {
             .background(PaletteWindow { close(); newThread(nil) })
             .onChange(of: model.query) { _, _ in keyboardPointerPosition = NSEvent.mouseLocation }
             .task(id: (model.projectsOnly ? "projects:" : "main:") + model.query) {
-                if !model.query.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+                if !model.searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }
                 await model.load(); guard model.resultsCurrent, !Task.isCancelled else { return }; selection = model.projectsOnly ? nil : choice(at: 0); scrollRequest += 1
             }
