@@ -32,7 +32,7 @@ import HeyCode
                 conversation.actions.goal = { id, objective, status in
                     let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
                     guard let thread = detail.thread else { return }
-                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "goal": ["objective": objective, "status": status]]]])
+                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "goal": ["objective": objective, "status": status, "tokensUsed": thread.goal?.tokensUsed as Any? ?? NSNull()]]]])
                     await navigation.refresh(project: navigation.selectedProject)
                 }
                 conversation.actions.stop = { id in
@@ -172,6 +172,23 @@ import HeyCode
                   title.stringValue == "Project navigation", title.font?.pointSize == 14,
                   descendants(breadcrumb).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" })?.isHiddenOrHasHiddenAncestor != false else { throw CodeError(message: "The root conversation breadcrumb is incomplete or incorrectly sized") }
             try await capture(window, path: directory + "/\(name).png")
+        }
+        if let conversation, let navigation, let id = conversation.thread?.id, let goal = conversation.thread?.goal,
+           let project = navigation.groups.first(where: { $0.project.id == conversation.thread?.projectId })?.project {
+            let scope = navigation.selectedProject
+            await navigation.refresh(project: project)
+            for (status, name) in [("paused", "paused"), (goal.status, "resumed")] {
+                await conversation.setGoal(objective: goal.objective, status: status)
+                guard conversation.error == nil, conversation.thread?.goal?.tokensUsed == goal.tokensUsed,
+                      conversation.thread?.goal?.status == status, navigation.selectedProject?.id == project.id,
+                      let node = navigation.groups.first?.threads.first(where: { $0.thread.id == id }), node.thread.goalStatus == status else { throw CodeError(message: "Goal controls lost token usage, sidebar status, or project scope") }
+                try await Task.sleep(for: .milliseconds(150))
+                guard let content = window.contentView, let outline = descendants(content).compactMap({ $0 as? NSOutlineView }).first,
+                      let cell = outline.view(atColumn: 0, row: outline.row(forItem: node), makeIfNecessary: true),
+                      descendants(cell).compactMap({ $0 as? NSTextField }).contains(where: { $0.accessibilityIdentifier() == "sidebar-thread-status" && $0.stringValue == (status == "active" ? "Goal" : "Working") }) else { throw CodeError(message: "Goal controls left a stale native sidebar badge") }
+                try await capture(window, path: directory + "/native-goal-\(name).png")
+            }
+            await navigation.refresh(project: scope)
         }
         if let content = window.contentView, let conversation,
            let editor = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }) {
