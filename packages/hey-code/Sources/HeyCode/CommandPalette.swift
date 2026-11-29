@@ -112,7 +112,7 @@ public struct CommandPalette: View {
                     if !model.projects.isEmpty {
                         heading("Projects")
                         ForEach(model.projects) { project in
-                            row(.project(project.id), title: project.title, detail: [project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.folder)
+                            row(.project(project.id), title: project.title, detail: [project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.folder, project: project)
                         }
                         if model.moreProjects { row(.moreProjects, title: "More projects…", icon: CodeIcon.folder).disabled(model.loading) }
                     }
@@ -155,10 +155,11 @@ public struct CommandPalette: View {
             .accessibilityAddTraits(.isHeader)
             .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8)).listRowSeparator(.hidden)
     }
-    private func row(_ value: Selection, title: String, detail: String? = nil, icon: NSImage, shortcut: String? = nil) -> some View {
+    private func row(_ value: Selection, title: String, detail: String? = nil, icon: NSImage, shortcut: String? = nil, project: Project? = nil) -> some View {
         Button { activate(value) } label: {
             HStack(spacing: 8) {
-                Image(nsImage: icon).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary)
+                if let project { ProjectIcon(project: project).frame(width: 16, height: 16) }
+                else { Image(nsImage: icon).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary) }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.system(size: 14)).lineLimit(1)
                     if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }

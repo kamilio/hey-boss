@@ -26,7 +26,12 @@ public struct ProjectSidebar: View {
                         Text("⌘K").font(.system(size: 11)).foregroundStyle(.tertiary)
                     }.font(.system(size: 14, weight: .medium)).padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
                 }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Search commands, projects, and threads").help("Search commands, projects, and threads (⌘K)").keyboardShortcut("k", modifiers: .command)
-                Button { choosing = true } label: { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
+                Button { choosing = true } label: {
+                    Group {
+                        if let project = navigation.selectedProject { ProjectIcon(project: project).frame(width: 16, height: 16) }
+                        else { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16) }
+                    }.frame(width: 28, height: 28).contentShape(Rectangle())
+                }
                     .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Projects").help(navigation.selectedProject?.title ?? "All projects")
                     .accessibilityIdentifier("project-selector-trigger").popover(isPresented: $choosing, arrowEdge: .trailing) {
                         ProjectSelector(store: navigation.store, selected: navigation.selectedProject?.id) { project in
@@ -104,7 +109,7 @@ public struct ProjectSelector: View {
                     ForEach(visibleProjects) { project in
                         Button { if resultsCurrent { choose(project) } } label: {
                             HStack(spacing: 8) {
-                                Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary)
+                                ProjectIcon(project: project).frame(width: 16, height: 16)
                                 VStack(alignment: .leading, spacing: 2) { Text(project.title).font(.system(size: 14)).lineLimit(1); Text([project.environment, project.path].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
                                 Spacer(minLength: 8); if project.id == selected { Image(nsImage: CodeIcon.check).resizable().frame(width: 14, height: 14).foregroundStyle(.secondary) }
                             }.padding(.horizontal, 8).frame(maxWidth: .infinity, alignment: .leading).frame(height: 50).contentShape(Rectangle())
@@ -361,10 +366,10 @@ private struct SidebarOutline: NSViewRepresentable {
             let cell = (outlineView.makeView(withIdentifier: identifier, owner: self) as? SidebarCell) ?? SidebarCell()
             cell.identifier = identifier
             if let group = item as? ProjectGroup {
-                cell.configure(title: group.project.title, status: nil, bold: true)
+                cell.configure(title: group.project.title, status: nil, project: group.project)
                 cell.toolTip = [group.project.title, group.project.environment, group.project.path].joined(separator: "\n")
             } else if let node = item as? ThreadNode {
-                cell.configure(title: node.thread.title, status: node.thread.status, bold: false)
+                cell.configure(title: node.thread.title, status: node.thread.status)
                 cell.toolTip = "\(node.thread.title)\n\(node.thread.provider) · \(node.thread.status)"
             }
             return cell
@@ -398,7 +403,7 @@ private final class SidebarRow: NSTableRowView {
 }
 
 private final class SidebarCell: NSTableCellView {
-    let label = NSTextField(labelWithString: ""), glyph = NSImageView(), dot = NSView()
+    let label = NSTextField(labelWithString: ""), glyph = ProjectIconView(), dot = NSView()
     var bold = false
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet { label.textColor = backgroundStyle == .emphasized || bold ? CodeColor.text : .secondaryLabelColor }
@@ -410,10 +415,12 @@ private final class SidebarCell: NSTableCellView {
     }
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
-    func configure(title: String, status: String?, bold: Bool) {
-        self.bold = bold; label.stringValue = title; label.font = .systemFont(ofSize: 14, weight: bold ? .medium : .regular)
+    func configure(title: String, status: String?, project: Project? = nil) {
+        bold = project != nil; label.stringValue = title; label.font = .systemFont(ofSize: 14, weight: bold ? .medium : .regular)
         label.textColor = backgroundStyle == .emphasized || bold ? CodeColor.text : .secondaryLabelColor
-        glyph.image = bold ? CodeIcon.folder : nil; glyph.isHidden = !bold; glyph.contentTintColor = .secondaryLabelColor
+        glyph.isHidden = !bold
+        if let project { glyph.configure(project) }
+        else { glyph.reset() }
         dot.isHidden = !["running", "starting", "queued", "waiting", "failed"].contains(status ?? "")
         dot.layer?.backgroundColor = (status == "waiting" ? NSColor.systemOrange : status == "failed" ? .systemRed : .systemGreen).cgColor
         setAccessibilityLabel(status.map { "\(title), \($0)" } ?? title)

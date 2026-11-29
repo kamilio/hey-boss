@@ -51,7 +51,12 @@ import Observation
         do {
             let next: [ProjectGroup], more: Bool, cursor: Project?
             if let project {
-                next = [ProjectGroup(project)]; more = false; cursor = nil
+                struct Lookup: Decodable { let project: Project? }
+                let lookup: Lookup = try await store.call(["op": "project", "id": project.id])
+                guard current == generation, query == search, !Task.isCancelled else { return }
+                let refreshed = lookup.project ?? project
+                selectedProject = refreshed
+                next = [ProjectGroup(refreshed)]; more = false; cursor = nil
             } else {
                 var request: [String: Any] = ["op": "projects", "limit": 80, "threadQuery": query]
                 if appending, let last = projectCursor { request["afterTitle"] = last.title; request["afterId"] = last.id }

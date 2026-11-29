@@ -66,10 +66,20 @@ import HeyCode
         return .terminateLater
     }
     func seed(_ store: HistoryStore) async throws {
+        let icons = URL(fileURLWithPath: value("--fixture")!).appendingPathExtension("icons")
+        let faviconProject = icons.appendingPathComponent("poe")
+        try FileManager.default.createDirectory(at: faviconProject, withIntermediateDirectories: true)
+        let customIcon = icons.appendingPathComponent("orchestrator.svg")
+        try Data("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><rect width=\"32\" height=\"32\" rx=\"8\" fill=\"#5261d8\"/><path d=\"m12 10-6 6 6 6m8-12 6 6-6 6\" fill=\"none\" stroke=\"white\" stroke-width=\"3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>".utf8).write(to: customIcon)
+        try Data("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><rect width=\"32\" height=\"32\" rx=\"8\" fill=\"#df704c\"/><path d=\"M8 8h16v12H14l-6 5Z\" fill=\"white\"/></svg>".utf8).write(to: faviconProject.appendingPathComponent("favicon.svg"))
         let titles = ["Orchestrator", "Poe", "Personal tools", "Design system"]
         let ids = ["core", "poe", "tools", "design"]
         let names = [["Project navigation", "Session recovery", "Subagent conversations", "Streaming performance"], ["Polish the composer", "Keyboard focus", "Safari scroll recovery"], ["Calendar sync", "Voice command routing", "Clipboard history"], ["Component colors", "Responsive navigation", "Typography cleanup"]]
         try await store.write(["projects": zip(ids,titles).map { ["id": $0, "title": $1, "path": "~/Workspace/\($0)", "environment": $0 == "tools" ? "Studio" : "MacBook Pro"] }])
+        try await store.write(["projects": [
+            ["id": "core", "title": "Orchestrator", "iconPath": customIcon.path],
+            ["id": "poe", "title": "Poe", "path": faviconProject.path],
+        ]])
         for (p, id) in ids.enumerated() {
             for (i, title) in names[p].enumerated() {
                 let thread = "\(id)-\(i)"
@@ -96,6 +106,12 @@ import HeyCode
             window.appearance = NSAppearance(named: appearance)
             try await Task.sleep(for: .milliseconds(700))
             try await capture(window, path: directory + "/\(name).png")
+        }
+        if let navigation, let project = navigation.groups.first(where: { $0.project.id == "core" })?.project {
+            await navigation.refresh(project: project)
+            try await Task.sleep(for: .milliseconds(300))
+            try await capture(window, path: directory + "/native-project-filter.png")
+            await navigation.refresh()
         }
         if let conversation, !conversation.availableModels.isEmpty {
             let picker = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 346), styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -162,6 +178,9 @@ import HeyCode
         search.insertText("native", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(400))
         try await capture(palette, path: directory + "/native-command-search.png")
+        search.selectAll(nil); search.insertText("Orchestrator", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(300))
+        try await capture(palette, path: directory + "/native-command-project.png")
         search.selectAll(nil); search.insertText("no-matching-fixture-result", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(300))
         try await capture(palette, path: directory + "/native-command-empty.png")

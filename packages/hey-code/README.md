@@ -6,6 +6,8 @@ The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `Proj
 
 Typography follows T3's macOS system-font stack: 14-point primary text, 12-point secondary labels, and 11-point hints. Control and provider icons are cached native PDF templates, including T3's send arrow, with 16-point sidebar controls and aligned project/conversation labels. Upstream notices are in `LUCIDE-LICENSE` and `T3-LICENSE`.
 
+Project icons follow T3's order: a host-supplied `iconPath`, a local repository favicon, then a stable colored monogram. They appear in the sidebar, selected-project button, project selector, and Cmd+K project results. Absolute and project-relative image paths work, including native SVG, PNG, and ICO. Favicon discovery checks the project root, `public`, `static`, `app`, and `src/app`; it does not query an external favicon service.
+
 Assistant text uses native Markdown blocks with 10.4-point paragraph gaps, tighter list spacing, and preserved code whitespace. Rendering stays cached within the retained transcript window. The native split view keeps the sidebar width while the window resizes; selection and hover use rounded, subtle fills in both appearances.
 
 User messages align to the transcript's right edge, shrink to fit short replies, and wrap at 80% of its width. Their 12-point padding and 16-point corners follow T3. CoreText measures intrinsic width once per visible excerpt and reuses it during resizing; offscreen rows retain estimated heights.
@@ -40,6 +42,7 @@ packages/hey-code/.build/debug/hey-code --database /absolute/path/history.db
 ```
 
 Use `--fixture /absolute/path/new-fixture.db --screenshots /absolute/path/output` to capture the native window and selector in light/dark appearances. Captures rasterize the app’s own AppKit window frame; no desktop capture permission or browser is involved.
+The fixture also creates a sibling `.db.icons` directory with example custom and favicon images; remove it with the disposable database.
 
 ## Host integration
 
@@ -52,6 +55,8 @@ Supply the host's available `ChatModel` entries through `conversation.models` an
 `ProjectSidebar` reports new-chat intent through a parameterless callback. `NavigationModel.createThread(using:)` resolves the explicit project filter, then the selected conversation's project (including subagents), then the first loaded project. Duplicate creation is blocked while pending; a late result does not replace a newer navigation selection.
 
 `HistoryStore.write` accepts native JSON-shaped `projects`, `threads`, and `messages` arrays. Projects have `id/title/path/environment`; threads have `id/projectId/title/provider/status/updatedAt`, optional `goal`, and optional `parentId` for subagents. Messages have `threadId/id/kind/text/status`; kinds are `user`, `assistant`, `tool`, or `reasoning`. Writes are transactional and message IDs are idempotent per thread. Stream by updating the same message ID, then call `conversation.refreshLatest()`. Refresh navigation only when its metadata changes.
+
+Hey Boss can set an icon through a project write such as `{"id":"core","title":"Orchestrator","iconPath":"branding/icon.svg"}`. Omitted `iconPath` preserves the saved choice; `null` restores automatic discovery. Imports preserve it. Refresh navigation after changing it, including `navigation.refresh(project: navigation.selectedProject)` when a project is selected. Paths refer to files available on the Mac displaying the UI; hosts with remote repositories can supply a local cached icon.
 
 `drafts` writes contain `threadId/text`; an empty string deletes the saved draft. Read with `{"op":"draft","threadId":"…"}`. Drafts do not enter search indexes, change activity order, or become transcript messages.
 
@@ -83,6 +88,7 @@ Logs must be append-only. Detected truncation, replacement, or changes at the sa
 - Queries return 80 rows by default, with a hard maximum of 200. Swift retains at most 160 transcript rows.
 - Transcript pages carry an 8,192-character excerpt per item. Full text stays in SQLite; the core’s `item` operation retrieves up to 1 MiB for a focused detail view. The current UI marks excerpts explicitly.
 - Project and conversation lists load in pages. AppKit reuses visible cells. Transcripts never enter navigation state.
+- Icon discovery and decoding run on a separate serial actor. Images are reduced to 48 pixels, files are limited to 2 MiB, and the cache retains at most 512 successes or misses. Repeated requests share cached work; reused rows discard stale results. File changes are rechecked on the next configuration after 60 seconds, while a changed `iconPath` takes effect immediately.
 - A project switch updates its scope before disk reads, so delayed searches cannot restore the previous scope. A selected project queries its conversations directly without searching the full project catalog.
 - Initial conversation pages publish with their project groups in one update, avoiding a full native outline rebuild after every project query. Additional groups load only when expanded.
 - Refreshing or paging a project's conversations reloads only that native outline group. Other projects keep their existing rows and expansion state.

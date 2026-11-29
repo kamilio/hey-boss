@@ -6,6 +6,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     public var title: String
     public var path: String
     public var environment: String
+    public var iconPath: String?
 }
 public struct Goal: Codable, Sendable {
     public var objective: String

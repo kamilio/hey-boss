@@ -52,7 +52,7 @@ impl Store {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch("
           CREATE TABLE IF NOT EXISTS imports(path TEXT PRIMARY KEY,provider TEXT NOT NULL,device INTEGER NOT NULL,inode INTEGER NOT NULL,offset INTEGER NOT NULL,length INTEGER NOT NULL,modified INTEGER NOT NULL,nanos INTEGER NOT NULL,anchor BLOB NOT NULL,thread_id TEXT UNIQUE,title_set INTEGER NOT NULL DEFAULT 0);
-          CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,title TEXT NOT NULL,path TEXT NOT NULL DEFAULT '',environment TEXT NOT NULL DEFAULT '');
+          CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,title TEXT NOT NULL,path TEXT NOT NULL DEFAULT '',environment TEXT NOT NULL DEFAULT '',icon_path TEXT);
           CREATE INDEX IF NOT EXISTS project_order ON projects(title COLLATE NOCASE,id);
           CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),title TEXT NOT NULL,provider TEXT NOT NULL,status TEXT NOT NULL,updated_at INTEGER NOT NULL,goal TEXT,parent_id TEXT,model TEXT,effort TEXT,model_override INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS drafts(thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,text TEXT NOT NULL);
@@ -66,6 +66,14 @@ impl Store {
           CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(id UNINDEXED,title,project_key);
           CREATE TRIGGER IF NOT EXISTS project_insert AFTER INSERT ON projects BEGIN INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;
           CREATE TRIGGER IF NOT EXISTS project_update AFTER UPDATE ON projects BEGIN DELETE FROM project_search WHERE rowid=old.rowid; INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;")?;
+        let has_icon: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='icon_path')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_icon {
+            tx.execute_batch("ALTER TABLE projects ADD COLUMN icon_path TEXT")?;
+        }
         let has_model: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='model')",
             [],
@@ -125,7 +133,7 @@ impl Store {
             "import" => self.import(request),
             "projects" => self.projects(request),
             "project" => {
-                let project = self.db.query_row("SELECT id,title,path,environment FROM projects WHERE id=?1", [string(request, "id")?], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?}))).optional()?;
+                let project = self.db.query_row("SELECT id,title,path,environment,icon_path FROM projects WHERE id=?1", [string(request, "id")?], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?}))).optional()?;
                 Ok(json!({"project":project}))
             }
             "threads" => self.threads(request),
@@ -157,7 +165,13 @@ impl Store {
     fn write(&mut self, v: &Value) -> Result<Value> {
         let tx = self.db.transaction()?;
         for p in v["projects"].as_array().into_iter().flatten() {
-            tx.execute("INSERT INTO projects(id,title,path,environment) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET title=excluded.title,path=CASE WHEN ?5 THEN excluded.path ELSE projects.path END,environment=CASE WHEN ?6 THEN excluded.environment ELSE projects.environment END",params![string(p,"id")?,string(p,"title")?,p["path"].as_str().unwrap_or(""),p["environment"].as_str().unwrap_or(""),p.get("path").is_some(),p.get("environment").is_some()])?;
+            if let Some(value) = p.get("iconPath")
+                && !value.is_null()
+                && !value.is_string()
+            {
+                return Err("iconPath must be a string or null".into());
+            }
+            tx.execute("INSERT INTO projects(id,title,path,environment,icon_path) VALUES(?1,?2,?3,?4,?7) ON CONFLICT(id) DO UPDATE SET title=excluded.title,path=CASE WHEN ?5 THEN excluded.path ELSE projects.path END,environment=CASE WHEN ?6 THEN excluded.environment ELSE projects.environment END,icon_path=CASE WHEN ?8 THEN excluded.icon_path ELSE projects.icon_path END",params![string(p,"id")?,string(p,"title")?,p["path"].as_str().unwrap_or(""),p["environment"].as_str().unwrap_or(""),p.get("path").is_some(),p.get("environment").is_some(),p["iconPath"].as_str(),p.get("iconPath").is_some()])?;
         }
         for t in v["threads"].as_array().into_iter().flatten() {
             let provider = string(t, "provider")?;
@@ -209,8 +223,8 @@ impl Store {
         let query = search(&v["query"]);
         let thread_query = search(&v["threadQuery"]);
         let max = limit(v);
-        let mut stmt=self.db.prepare_cached("SELECT id,title,path,environment FROM projects WHERE (?1='' OR id IN(SELECT id FROM project_search WHERE project_search MATCH ?1)) AND (?5='' OR id IN(SELECT t.project_id FROM thread_search JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('title: ('||?5||')') AND t.parent_id IS NULL)) AND (title COLLATE NOCASE>?2 OR (title COLLATE NOCASE=?2 AND id>?3)) ORDER BY title COLLATE NOCASE,id LIMIT ?4")?;
-        let items=stmt.query_map(params![query,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,thread_query],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let mut stmt=self.db.prepare_cached("SELECT id,title,path,environment,icon_path FROM projects WHERE (?1='' OR id IN(SELECT id FROM project_search WHERE project_search MATCH ?1)) AND (?5='' OR id IN(SELECT t.project_id FROM thread_search JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('title: ('||?5||')') AND t.parent_id IS NULL)) AND (title COLLATE NOCASE>?2 OR (title COLLATE NOCASE=?2 AND id>?3)) ORDER BY title COLLATE NOCASE,id LIMIT ?4")?;
+        let items=stmt.query_map(params![query,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,thread_query],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let more = items.len() > max;
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
     }
@@ -620,6 +634,7 @@ mod tests {
         original
             .db
             .execute_batch("DROP TABLE drafts; DROP INDEX message_excerpt_page; DROP INDEX message_thread_lookup; CREATE INDEX message_page ON messages(thread_id,seq);
+                ALTER TABLE projects DROP COLUMN icon_path;
                 ALTER TABLE messages DROP COLUMN revision;
                 ALTER TABLE threads DROP COLUMN model;
                 ALTER TABLE threads DROP COLUMN effort;
@@ -634,6 +649,11 @@ mod tests {
             .unwrap();
         drop(original);
         let mut upgraded = Store::open(&path).unwrap();
+        assert!(
+            upgraded.call(&json!({"op":"project","id":"p"})).unwrap()["project"]["iconPath"]
+                .is_null()
+        );
+        upgraded.call(&json!({"op":"write","projects":[{"id":"p","title":"Saved project","iconPath":"assets/icon.png"}]})).unwrap();
         let new_page = upgraded
             .call(&json!({"op":"messages","threadId":"t"}))
             .unwrap();
@@ -671,6 +691,10 @@ mod tests {
             .unwrap();
         drop(upgraded);
         let mut reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened.call(&json!({"op":"project","id":"p"})).unwrap()["project"]["iconPath"],
+            "assets/icon.png"
+        );
         assert_eq!(
             reopened
                 .call(&json!({"op":"draft","threadId":"t"}))
@@ -754,7 +778,7 @@ mod tests {
         let mut s = store();
         assert_eq!(
             s.call(&json!({"op":"project","id":"p"})).unwrap()["project"],
-            json!({"id":"p","title":"Project","path":"/work/rust","environment":""})
+            json!({"id":"p","title":"Project","path":"/work/rust","environment":"","iconPath":null})
         );
         assert!(s.call(&json!({"op":"project","id":"p*"})).unwrap()["project"].is_null());
         assert_eq!(
@@ -940,6 +964,56 @@ mod metadata_tests {
         assert_eq!(t["thread"]["goal"]["status"], "active");
         s.call(&json!({"op":"write","threads":[{"id":"t","projectId":"p","title":"Chat","provider":"claude"}]})).unwrap();
         assert!(s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["model"].is_null());
+    }
+    #[test]
+    fn project_icons_preserve_paths_and_survive_imports() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        for path in ["assets/project icon.png", "/Users/example/图标.ico"] {
+            s.call(
+                &json!({"op":"write","projects":[{"id":"p","title":"Project","iconPath":path}]}),
+            )
+            .unwrap();
+            s.call(&json!({"op":"write","projects":[{"id":"p","title":"Renamed"}]}))
+                .unwrap();
+            assert_eq!(
+                s.call(&json!({"op":"project","id":"p"})).unwrap()["project"]["iconPath"],
+                path
+            );
+            assert_eq!(
+                s.call(&json!({"op":"projects","query":"Renamed","limit":1}))
+                    .unwrap()["items"][0]["iconPath"],
+                path
+            );
+        }
+        assert!(s.call(&json!({"op":"write","projects":[{"id":"p","title":"Should roll back","iconPath":false}]})).is_err());
+        let project = s.call(&json!({"op":"project","id":"p"})).unwrap();
+        assert_eq!(project["project"]["title"], "Renamed");
+        assert_eq!(project["project"]["iconPath"], "/Users/example/图标.ico");
+        s.call(&json!({"op":"write","projects":[{"id":"p","title":"Renamed","iconPath":null}]}))
+            .unwrap();
+        assert!(
+            s.call(&json!({"op":"project","id":"p"})).unwrap()["project"]["iconPath"].is_null()
+        );
+
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../.build/icon-import-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::write(&source, "{\"type\":\"session_meta\",\"payload\":{\"id\":\"icon-test\",\"cwd\":\"/work/icon-test\"}}\n").unwrap();
+        s.call(&json!({"op":"write","projects":[{"id":"local:/work/icon-test","title":"Host project","path":"/work/icon-test","iconPath":"brand.png"}]})).unwrap();
+        let imported = s.call(&json!({"op":"import","provider":"codex","path":source}));
+        std::fs::remove_file(source).unwrap();
+        imported.unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"project","id":"local:/work/icon-test"}))
+                .unwrap()["project"]["iconPath"],
+            "brand.png"
+        );
     }
     #[test]
     fn omitted_metadata_is_preserved_and_explicit_defaults_still_replace_it() {

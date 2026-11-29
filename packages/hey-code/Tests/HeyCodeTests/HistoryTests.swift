@@ -3,6 +3,21 @@ import SQLite3
 @testable import HeyCode
 
 final class HistoryTests: XCTestCase {
+    func testProjectIconMetadataDecodesThroughTheNativeStore() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project", "iconPath": "assets/project icon.png"], ["id": "plain", "title": "Plain"]]])
+        let page: Page<Project> = try await store.call(["op": "projects"])
+        XCTAssertEqual(page.items.first { $0.id == "p" }?.iconPath, "assets/project icon.png")
+        XCTAssertNil(page.items.first { $0.id == "plain" }?.iconPath)
+        try await store.write(["projects": [["id": "p", "title": "Renamed"]]])
+        struct Lookup: Decodable { let project: Project }
+        let lookup: Lookup = try await store.call(["op": "project", "id": "p"])
+        XCTAssertEqual(lookup.project.iconPath, "assets/project icon.png")
+        try await store.write(["projects": [["id": "p", "title": "Renamed", "iconPath": NSNull()]]])
+        let cleared: Lookup = try await store.call(["op": "project", "id": "p"])
+        XCTAssertNil(cleared.project.iconPath)
+    }
+
     @MainActor func testDraftsRecoverAcrossStoreReopenWithoutChangingHistory() async throws {
         let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/draft-recovery-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
