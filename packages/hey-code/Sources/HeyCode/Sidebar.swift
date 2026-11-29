@@ -76,7 +76,7 @@ public struct ProjectSelector: View {
     @FocusState private var focused: Bool
     private var resultsCurrent: Bool { loadedQuery == query }
     private var visibleProjects: [Project] {
-        guard query.isEmpty, let currentProject else { return projects }
+        guard loadedQuery?.isEmpty == true, let currentProject else { return projects }
         return [currentProject] + projects.filter { $0.id != currentProject.id }
     }
     public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
@@ -91,7 +91,7 @@ public struct ProjectSelector: View {
             Divider().opacity(0.5).padding(.horizontal, 16)
             ScrollViewReader { scroll in
                 List {
-                    if query.isEmpty {
+                    if loadedQuery?.isEmpty == true {
                         Button { if resultsCurrent { choose(nil) } } label: {
                             HStack(spacing: 8) { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary); Text("All projects").font(.system(size: 14)); Spacer() }
                                 .padding(.horizontal, 8).frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
@@ -124,7 +124,7 @@ public struct ProjectSelector: View {
                             .listRowBackground(RoundedRectangle(cornerRadius: 4).fill(Color.primary.opacity(selection == .more ? 0.09 : 0)).padding(.horizontal, 8))
                             .onHover { inside in if inside && resultsCurrent { selection = .more } }
                     }
-                }.listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 32)
+                }.id(loadedQuery).listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 32)
                 .padding(.vertical, 8)
                 .overlay(alignment: .top) {
                     if resultsCurrent && projects.isEmpty && !query.isEmpty { Text("No projects found").font(.system(size: 14)).foregroundStyle(.secondary).padding(16) }

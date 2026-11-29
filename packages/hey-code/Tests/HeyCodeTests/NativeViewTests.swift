@@ -759,9 +759,9 @@ final class NativeViewTests: XCTestCase {
         let window = try XCTUnwrap(popover.contentViewController?.view.window)
         XCTAssertTrue(popover.isShown)
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-        let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first)
+        func currentTable() throws -> NSTableView { try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first) }
         for _ in 0..<40 {
-            if table.numberOfRows > 1, window.firstResponder is NSTextView { break }
+            if try currentTable().numberOfRows > 1, window.firstResponder is NSTextView { break }
             try await Task.sleep(for: .milliseconds(25))
         }
         func key(_ characters: String, code: UInt16) throws {
@@ -783,17 +783,22 @@ final class NativeViewTests: XCTestCase {
         let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
         defer { release.signal() }
         XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        let previousTable = try currentTable(), previousRows = try currentTable().numberOfRows
         field.insertText("needle", replacementRange: NSRange(location: NSNotFound, length: 0))
         let count = chosen.count
         try key("\r", code: 36)
         try await Task.sleep(for: .milliseconds(150))
         XCTAssertEqual(chosen.count, count, "Return must not choose a row belonging to the previous query")
+        XCTAssertTrue(try currentTable() === previousTable, "Pending input must leave the displayed result set intact")
+        XCTAssertEqual(try currentTable().numberOfRows, previousRows, "Pending search must not insert or remove catalog rows")
         release.signal(); await held.value
         try await Task.sleep(for: .milliseconds(150))
         try key("\r", code: 36)
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertEqual(chosen.last ?? nil, "p179", "Search must find a project outside the first page")
         window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        XCTAssertTrue(window.firstResponder === field, "Replacing results must preserve search input focus")
+        let table = try currentTable()
         let rect = table.rect(ofRow: 0), beforeClick = chosen.count
         let point = table.convert(NSPoint(x: rect.maxX - 16, y: rect.midY), to: nil)
         func mouse(_ type: NSEvent.EventType) throws -> NSEvent {

@@ -28,6 +28,8 @@ Project, command, and subagent pickers keep reusable native list rows, with inse
 
 The project picker pins the current project above the unfiltered catalog, even when it is beyond the first page. Rust fetches that one project by its indexed ID; catalog paging keeps its original cursor and excludes the pinned duplicate. Search results still contain only matches.
 
+Pending project searches preserve the displayed rows until their results arrive. Each completed query resets the native list's row-height cache; paging within that query reuses the list and its visible rows. The search field keeps focus throughout.
+
 Sidebar paging rows are native buttons with accessibility press actions. With the outline focused, Return or Space loads the selected paging row; Down continues into the newly loaded conversations without changing the open chat during paging.
 
 Tool and reasoning rows use native disclosure buttons. Space toggles a focused disclosure; expanded output keeps its collapse control. Visible cells update in place, preserving keyboard focus and the reader's position during live updates.
