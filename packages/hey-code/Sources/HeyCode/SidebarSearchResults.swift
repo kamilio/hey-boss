@@ -181,12 +181,13 @@ struct SidebarSearchResults: NSViewRepresentable {
 }
 
 private final class SearchCell: NSTableCellView {
-    private let title = NSTextField(labelWithString: ""), glyph = ProjectIconView()
+    private let title = SidebarLabel(labelWithString: ""), glyph = ProjectIconView()
     var press: (() -> Bool)?
-    private var settled = false
+    private var settled = false, attention = false
     override var backgroundStyle: NSView.BackgroundStyle { didSet { updateAppearance() } }
     private func updateAppearance() {
         let subdued = settled && backgroundStyle != .emphasized
+        title.font = .systemFont(ofSize: 14, weight: attention || (superview as? SidebarRow)?.isCurrent == true ? .medium : .regular)
         title.textColor = subdued ? CodeColor.sidebarSecondaryText.withAlphaComponent(0.7) : CodeColor.sidebarText
         let opacity: CGFloat = subdued ? 0.4 : 1
         if glyph.alphaValue != opacity {
@@ -205,7 +206,7 @@ private final class SearchCell: NSTableCellView {
     required init?(coder: NSCoder) { fatalError() }
     func configure(_ result: SearchThread) {
         title.stringValue = result.title; settled = ["completed", "idle"].contains(result.status)
-        title.font = .systemFont(ofSize: 14, weight: settled ? .regular : .medium); updateAppearance()
+        attention = ["waiting", "failed"].contains(result.status); updateAppearance()
         let detail = [result.projectTitle, result.environment, result.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · ")
         toolTip = [result.title, detail, result.path].filter { !$0.isEmpty }.joined(separator: "\n")
         setAccessibilityLabel(result.title); setAccessibilityHelp(detail)
@@ -216,6 +217,7 @@ private final class SearchCell: NSTableCellView {
         super.layout()
         glyph.frame = NSRect(x: 10, y: (bounds.height - 16) / 2, width: 16, height: 16)
         let width = max(0, min(bounds.maxX, visibleRect.maxX) - 46)
-        title.frame = NSRect(x: 36, y: (bounds.height - 20) / 2, width: width, height: 20)
+        let height = title.alignmentRect(forFrame: NSRect(origin: .zero, size: title.intrinsicContentSize)).height
+        title.frame = title.frame(forAlignmentRect: NSRect(x: 36, y: (bounds.height - height) / 2, width: width, height: height))
     }
 }

@@ -655,8 +655,19 @@ final class SidebarRow: NSTableRowView {
     }
 }
 
+final class SidebarLabel: NSTextField {
+    override func draw(_ dirtyRect: NSRect) {
+        guard let context = NSGraphicsContext.current?.cgContext else { super.draw(dirtyRect); return }
+        context.saveGState()
+        // Match T3's antialiased text without macOS's heavier font smoothing.
+        context.setShouldSmoothFonts(false)
+        super.draw(dirtyRect)
+        context.restoreGState()
+    }
+}
+
 private final class SidebarCell: NSTableCellView {
-    let label = NSTextField(labelWithString: ""), glyph = ProjectIconView(), dot = NSView()
+    let label = SidebarLabel(labelWithString: ""), glyph = ProjectIconView(), dot = NSView()
     var newThreadButton: ProjectNewThreadButton?
     var bold = false, active = false, attention = false
     override var backgroundStyle: NSView.BackgroundStyle {
@@ -699,7 +710,8 @@ private final class SidebarCell: NSTableCellView {
     override func layout() {
         super.layout(); glyph.frame = NSRect(x: 10, y: (bounds.height - 16) / 2, width: 16, height: 16)
         let trailing = min(bounds.maxX, visibleRect.maxX)
-        label.frame = NSRect(x: 36, y: (bounds.height - 20) / 2, width: max(0, trailing - 36 - (bold ? 28 : active ? 24 : 10)), height: 20)
+        let height = label.alignmentRect(forFrame: NSRect(origin: .zero, size: label.intrinsicContentSize)).height
+        label.frame = label.frame(forAlignmentRect: NSRect(x: 36, y: (bounds.height - height) / 2, width: max(0, trailing - 36 - (bold ? 28 : active ? 24 : 10)), height: height))
         newThreadButton?.frame = NSRect(x: trailing - 24, y: (bounds.height - 24) / 2, width: 24, height: 24)
         dot.frame = NSRect(x: trailing - 15, y: (bounds.height - 5) / 2, width: 5, height: 5)
     }

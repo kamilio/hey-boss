@@ -783,7 +783,7 @@ final class NativeViewTests: XCTestCase {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [
             ["id": "root", "projectId": "p", "title": "Original", "provider": "codex", "updatedAt": 1],
-            ["id": "child", "projectId": "p", "title": "Worker", "provider": "claude", "parentId": "root", "updatedAt": 2],
+            ["id": "child", "projectId": "p", "title": "Worker", "provider": "claude", "parentId": "root", "status": "running", "updatedAt": 2],
             ["id": "child2", "projectId": "p", "title": "Other worker", "provider": "claude", "parentId": "root", "updatedAt": 0],
         ], "messages": [["threadId": "child", "id": "m", "kind": "assistant", "text": "archivedneedle focusword"], ["threadId": "child2", "id": "m", "kind": "assistant", "text": "archivedneedle"]]])
         let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
@@ -804,10 +804,16 @@ final class NativeViewTests: XCTestCase {
         let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
         editor.insertText("Project", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
         let initialTable = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "sidebar-search-results" })
+        let searchCell = try XCTUnwrap(initialTable.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NSTableCellView)
+        let searchTitle = try XCTUnwrap(searchCell.textField)
+        XCTAssertEqual(searchCell.convert(searchTitle.alignmentRect(forFrame: searchTitle.frame), to: content).minX, 44, accuracy: 1)
         let activeRow = try XCTUnwrap(initialTable.rowView(atRow: 1, makeIfNecessary: true) as? SidebarRow)
         XCTAssertEqual(navigation.searchResults.map(\.id), ["child", "root", "child2"])
         XCTAssertTrue(activeRow.isCurrent)
         XCTAssertEqual(activeRow.interiorBackgroundStyle, .emphasized)
+        XCTAssertEqual(searchTitle.font, .systemFont(ofSize: 14), "An inactive running conversation keeps regular weight")
+        let currentTitle = try XCTUnwrap((initialTable.view(atColumn: 0, row: 1, makeIfNecessary: true) as? NSTableCellView)?.textField)
+        XCTAssertEqual(currentTitle.font, .systemFont(ofSize: 14, weight: .medium), "The current conversation remains emphasized regardless of status")
         try key("\u{f700}", code: 126); try await settle()
         XCTAssertEqual(initialTable.selectedRow, 2, "Up wraps from the first result to the last")
         XCTAssertTrue(activeRow.isCurrent, "Keyboard highlight does not remove the current conversation's fill")
@@ -816,6 +822,7 @@ final class NativeViewTests: XCTestCase {
         let searchRevision = navigation.searchResultsRevision
         navigation.selectedThreadID = "child2"; try await settle()
         XCTAssertFalse(activeRow.isCurrent)
+        XCTAssertEqual(currentTitle.font, .systemFont(ofSize: 14), "Changing the current conversation refreshes its weight without reloading results")
         XCTAssertTrue((initialTable.rowView(atRow: 2, makeIfNecessary: true) as? SidebarRow)?.isCurrent == true)
         XCTAssertEqual(navigation.searchResultsRevision, searchRevision, "Current-row styling must not query or reload the result list")
         navigation.selectedThreadID = "root"; editor.selectAll(nil)
@@ -925,8 +932,8 @@ final class NativeViewTests: XCTestCase {
         let selected = try XCTUnwrap(outline.view(atColumn: 0, row: 1, makeIfNecessary: false) as? NSTableCellView)
         let quiet = try XCTUnwrap(outline.view(atColumn: 0, row: 2, makeIfNecessary: false) as? NSTableCellView)
         let projectTitle = try XCTUnwrap(project.textField), selectedTitle = try XCTUnwrap(selected.textField)
-        XCTAssertEqual(projectTitle.convert(projectTitle.bounds, to: content).minX, 44, accuracy: 1)
-        XCTAssertEqual(selectedTitle.convert(selectedTitle.bounds, to: content).minX, 44, accuracy: 1)
+        XCTAssertEqual(project.convert(projectTitle.alignmentRect(forFrame: projectTitle.frame), to: content).minX, 44, accuracy: 1)
+        XCTAssertEqual(selected.convert(selectedTitle.alignmentRect(forFrame: selectedTitle.frame), to: content).minX, 44, accuracy: 1)
         let icon = try XCTUnwrap(project.imageView)
         XCTAssertEqual(icon.convert(icon.bounds, to: content).minX, 18, accuracy: 1)
         XCTAssertEqual(icon.bounds.size, NSSize(width: 16, height: 16))
