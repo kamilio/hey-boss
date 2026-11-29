@@ -286,6 +286,8 @@ private struct ComposerField: NSViewRepresentable {
     }
     final class Editor: NSTextView {
         private let inputUndo = UndoManager()
+        private var interpretingTyping = false
+        private static let selectionDelimiters = ["(": ")", "[": "]", "{": "}", "'": "'", "\"": "\"", "“": "”", "`": "`", "<": ">", "«": "»", "*": "*", "_": "_"]
         override var undoManager: UndoManager? { inputUndo }
         @objc func undo(_ sender: Any?) {
             if isEditable, !hasMarkedText(), inputUndo.canUndo { inputUndo.undo() }
@@ -382,7 +384,7 @@ private struct ComposerField: NSViewRepresentable {
                 let edit = isEditable ? (tab ? ComposerList.edit(string as NSString, selection: selectedRange(), outdent: flags.contains(.shift)) : ComposerList.newline(string as NSString, selection: selectedRange())) : nil
                 if let edit {
                     breakUndoCoalescing()
-                    replaceListText(in: edit.range, with: edit.replacement, selection: NSRange(location: edit.cursor, length: 0))
+                    replaceText(in: edit.range, with: edit.replacement, selection: NSRange(location: edit.cursor, length: 0))
                     breakUndoCoalescing()
                     return
                 }
@@ -393,7 +395,24 @@ private struct ComposerField: NSViewRepresentable {
                 }
             }
             if submit(event) { return }
+            interpretingTyping = flags.intersection([.command, .control]).isEmpty && !hasMarkedText()
+            defer { interpretingTyping = false }
             super.keyDown(with: event)
+        }
+        override func insertText(_ insertString: Any, replacementRange: NSRange) {
+            let selected = selectedRange()
+            if interpretingTyping, isEditable, !hasMarkedText(), selected.length > 0,
+               replacementRange.location == NSNotFound || replacementRange == selected,
+               let text = (insertString as? String) ?? (insertString as? NSAttributedString)?.string,
+               let closing = Self.selectionDelimiters[text] {
+                let content = (string as NSString).substring(with: selected)
+                breakUndoCoalescing()
+                replaceText(in: selected, with: text + content + closing,
+                            selection: NSRange(location: selected.location + text.utf16.count, length: selected.length))
+                breakUndoCoalescing()
+                return
+            }
+            super.insertText(insertString, replacementRange: replacementRange)
         }
         func endRecall() { recalled = nil; recallTask?.cancel(); recallTask = nil }
         private func recall(backward: Bool) -> Bool {
@@ -457,12 +476,12 @@ private struct ComposerField: NSViewRepresentable {
             if event.modifierFlags.contains(.command), submit(event) { return true }
             return super.performKeyEquivalent(with: event)
         }
-        private func replaceListText(in range: NSRange, with text: String, selection: NSRange) {
+        private func replaceText(in range: NSRange, with text: String, selection: NSRange) {
             // NSTextView's range replacement undo selects the prefix instead of restoring the caret.
             let previousSelection = selectedRange(), previousText = (string as NSString).substring(with: range)
             let inserted = NSRange(location: range.location, length: text.utf16.count)
             inputUndo.registerUndo(withTarget: self) { editor in
-                editor.replaceListText(in: inserted, with: previousText, selection: previousSelection)
+                editor.replaceText(in: inserted, with: previousText, selection: previousSelection)
             }
             inputUndo.disableUndoRegistration()
             insertText(text, replacementRange: range)

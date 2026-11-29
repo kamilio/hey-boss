@@ -4,6 +4,73 @@ import XCTest
 @testable import HeyCode
 
 final class ComposerTypingTests: XCTestCase {
+    @MainActor func testTypedDelimitersWrapSelectedUnicodeAndUndoAsOneEdit() async throws {
+        let chat = try await Chat.make()
+        defer { chat.window.close() }
+        let content = "λ🦀 café\n第二行", source = "Keep \(content) ready"
+        let selected = (source as NSString).range(of: content)
+        let pairs: [(String, String, UInt16, NSEvent.ModifierFlags)] = [
+            ("(", ")", 25, .shift), ("[", "]", 33, []), ("{", "}", 33, .shift),
+            ("'", "'", 39, []), ("\"", "\"", 39, .shift), ("“", "”", 33, .option),
+            ("`", "`", 50, []), ("<", ">", 43, .shift), ("«", "»", 42, .option),
+            ("*", "*", 28, .shift), ("_", "_", 27, .shift),
+        ]
+        for (opening, closing, code, modifiers) in pairs {
+            chat.model.draft = source; try await chat.settle()
+            XCTAssertTrue(chat.window.makeFirstResponder(chat.editor))
+            chat.editor.setSelectedRange(selected)
+            try chat.key(opening, code: code, modifiers: modifiers); try await chat.settle()
+            let expected = "Keep \(opening)\(content)\(closing) ready"
+            let interior = NSRange(location: selected.location + opening.utf16.count, length: selected.length)
+            XCTAssertEqual(chat.model.draft, expected, opening)
+            XCTAssertEqual(chat.editor.selectedRange(), interior, opening)
+            XCTAssertTrue(chat.window.firstResponder === chat.editor)
+            XCTAssertTrue(chat.editor.tryToPerform(Selector("undo:"), with: nil))
+            try await chat.settle()
+            XCTAssertEqual(chat.model.draft, source, opening)
+            XCTAssertEqual(chat.editor.selectedRange(), selected, opening)
+            XCTAssertFalse(chat.editor.undoManager?.canUndo ?? true, "Wrapping must be one edit")
+            XCTAssertTrue(chat.editor.tryToPerform(Selector("redo:"), with: nil))
+            try await chat.settle()
+            XCTAssertEqual(chat.model.draft, expected, opening)
+            XCTAssertEqual(chat.editor.selectedRange(), interior, opening)
+            XCTAssertFalse(chat.editor.undoManager?.canRedo ?? true)
+        }
+    }
+
+    @MainActor func testDelimiterWrappingKeepsReplacementPasteAndCompositionNative() async throws {
+        let clipboard = try Clipboard(); defer { clipboard.restore() }
+        let chat = try await Chat.make()
+        defer { chat.window.close() }
+        let source = "Keep this draft", selection = NSRange(location: 5, length: 4)
+        func reset(_ range: NSRange? = nil) async throws {
+            chat.model.draft = source; try await chat.settle()
+            XCTAssertTrue(chat.window.makeFirstResponder(chat.editor))
+            chat.editor.setSelectedRange(range ?? selection)
+        }
+        try await reset(); try chat.key("z", code: 6); try await chat.settle()
+        XCTAssertEqual(chat.model.draft, "Keep z draft")
+        try await reset(); try chat.key(")", code: 29, modifiers: .shift); try await chat.settle()
+        XCTAssertEqual(chat.model.draft, "Keep ) draft", "A closing delimiter replaces the selection")
+        try await reset(NSRange(location: 5, length: 0)); try chat.key("(", code: 25, modifiers: .shift); try await chat.settle()
+        XCTAssertEqual(chat.model.draft, "Keep (this draft", "A caret does not insert an automatic closing delimiter")
+        try await reset()
+        clipboard.set([[.string: Data("(".utf8)]])
+        chat.editor.paste(nil); try await chat.settle()
+        XCTAssertEqual(chat.model.draft, "Keep ( draft", "Pasting a delimiter still replaces selected text")
+        try await reset()
+        chat.editor.setMarkedText("候", selectedRange: NSRange(location: 0, length: 1), replacementRange: selection)
+        chat.editor.insertText("(", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await chat.settle()
+        XCTAssertEqual(chat.model.draft, "Keep ( draft", "An input-method commit does not wrap its marked selection")
+        XCTAssertFalse(chat.editor.hasMarkedText())
+        try await reset()
+        chat.model.actions.send = nil; try await chat.settle()
+        XCTAssertFalse(chat.editor.isEditable)
+        try chat.key("(", code: 25, modifiers: .shift); try await chat.settle()
+        XCTAssertEqual(chat.model.draft, source)
+    }
+
     @MainActor func testSwitchingChatsPlacesCaretAfterRestoredDraftWithoutStealingSearchFocus() async throws {
         let chat = try await Chat.make(workspace: true)
         defer { chat.window.close() }
