@@ -12,10 +12,10 @@ function queued() {
     .map(key=>JSON.parse(localStorage.getItem(key))).sort((a,b)=>a.created-b.created || a.id.localeCompare(b.id));
 }
 function connection() {
-  text($('connection'), voice?.disconnected ? 'Disconnected · voice paused. Reconnecting automatically…' : connected ? '' : connected===null ? 'Connecting to your Mac…' : 'Offline · messages stay on this device until your Mac reconnects.');
+  text($('connection'), voice?.interrupted ? 'Audio paused · tap voice to resume.' : voice?.disconnected ? 'Disconnected · voice paused. Reconnecting automatically…' : connected ? '' : connected===null ? 'Connecting to your Mac…' : 'Offline · messages stay on this device until your Mac reconnects.');
   if(voice?.disconnected) {
-    text($('status'),'Disconnected'); text($('voice-label'),'End voice');
-    $('talk').ariaLabel='End voice'; $('talk').dataset.phase='disconnected';
+    text($('status'),voice.interrupted ? 'Paused' : 'Disconnected'); text($('voice-label'),'End voice');
+    $('talk').ariaLabel=voice.interrupted ? 'Resume voice' : 'End voice'; $('talk').dataset.phase='disconnected';
     $('end').hidden=true;
   }
   for(const id of ['mute','pause','interrupt','end']) $(id).disabled=!!voice?.disconnected;
@@ -25,6 +25,13 @@ function connection() {
   $('newChat').disabled = !connected;
   for(const row of $('list').children) row.disabled=!connected;
   $('composer').querySelector('button').disabled = !chat;
+  const phase=snapshot?.voice.phase;
+  const symbol=voice?.disconnected || connected===false ? 'offline' : snapshot?.paused || snapshot?.muted ? 'pause'
+    : phase==='speaking' ? 'speaker' : phase==='listening' || phase==='recording' ? 'mic' : phase==='idle' ? 'ready' : 'thinking';
+  $('statusBadge').querySelector('use').setAttribute('href','#i-'+symbol);
+  $('statusBadge').toggleAttribute('data-alert',connected===false || !!voice?.disconnected || !!snapshot?.voice.approval);
+  $('statusBadge').title=$('status').textContent; $('talk').title=$('status').textContent+' · '+$('talk').ariaLabel;
+  text($('pocketStatus'),voice?.disconnected ? 'Disconnected · reconnecting' : voice && !voice.wake ? 'Screen wake lock unavailable · check Low Power Mode' : snapshot?.voice.message || 'Voice stays on');
 }
 function outbox() {
   const list=$('outbox'), old=new Map(Array.from(list.children,el=>[el.key,el]));
@@ -45,7 +52,7 @@ function outbox() {
     action.hidden=item.remote || (!item.error && item.chat===chat);
     text(action,item.chat!==chat ? 'Open chat' : 'Retry');
     action.onclick=async()=>{try{
-      if(item.chat!==chat) { await api('open',{chat:item.chat}); before=null; rendered=null; await refresh(); }
+      if(item.chat!==chat) { await switchConversation('open',{chat:item.chat}); }
       else { text($('notice'),''); delete item.error; localStorage.setItem(queuePrefix+item.id,JSON.stringify(item)); outbox(); await flushQueue(); }
     }catch(e){notice(e);}};
     const cancel=row.lastChild; text(cancel,'Cancel'); cancel.disabled=item.chat!==chat;
@@ -84,8 +91,8 @@ async function flushQueue() {
         if(connected && !$('pair').open) { item.error=e.message; localStorage.setItem(queuePrefix+item.id,JSON.stringify(item)); }
         notice(e,!connected);
       }
-      outbox();
       await refresh().catch(e=>notice(e,true));
+      outbox();
     });
   } catch(e) { notice(e); }
   finally { sending=false; }
@@ -116,8 +123,13 @@ async function api(action, fields = {}) {
   if (data.status !== 'ok') throw Error(data.error || 'The Mac could not complete this action.');
   return data;
 }
-function button(id, available, label) {
-  const el = $(id); el.hidden = !available; if (label) text(el, label);
+function button(id, available, label, symbol) {
+  const el = $(id); el.hidden = !available;
+  if (label) {
+    if(el.classList.contains('icon-button')) { el.ariaLabel=label; el.title=label; }
+    else text(el,label);
+  }
+  if(symbol)el.querySelector('use').setAttribute('href','#i-'+symbol);
 }
 async function refresh() {
   const sequence = ++refreshCount;
@@ -128,6 +140,7 @@ async function refresh() {
   }
   if (chat && chat !== s.chat) {
     if (starting) cleanup(starting);
+    if (voice) resetVoiceChat(voice);
     try { saveDraft(); $('draft').value=localStorage.getItem(draftKey(s.chat)) || ''; }
     catch { notice(Error('Could not save the draft on this device.')); }
     if (before!=null) { before=null; rendered=null; chat=s.chat; return refresh(); }
@@ -160,9 +173,10 @@ async function refresh() {
     }
   }
   button('mute', mine && v.phase !== 'starting', v.listeningPaused != null
-    ? (v.listeningPaused ? 'Resume listening' : 'Pause listening') : (s.muted ? 'Unmute microphone' : 'Mute microphone'));
-  button('pause', mine && v.phase === 'speaking', s.paused ? 'Resume reply' : 'Pause reply');
-  button('interrupt', mine && v.interrupt, s.interruptLabel || 'Interrupt reply');
+    ? (v.listeningPaused ? 'Resume listening' : 'Pause listening') : (s.muted ? 'Unmute microphone' : 'Mute microphone'),
+    v.listeningPaused != null ? (v.listeningPaused ? 'play' : 'pause') : (s.muted ? 'muted' : 'mic'));
+  button('pause', mine && v.phase === 'speaking', s.paused ? 'Resume reply' : 'Pause reply',s.paused ? 'play' : 'pause');
+  button('interrupt', mine && v.interrupt, s.interruptLabel || 'Interrupt reply',s.interruptLabel==='Skip reading' ? 'skip' : 'hand');
   button('end', recording);
   button('cancel', !!s.canCancel);
   button('resumeQueue', !!s.queuePaused && !!s.queue?.length);
@@ -194,13 +208,25 @@ async function refresh() {
         text(row.firstChild,tool.label+' · '+tool.state); text(row.lastChild,tool.detail);
       }
       for (const visual of s.visuals.filter(v=>v.at===at)) {
-        const b=rowFor('image:'+visual.id,'button');
-        if (b.tagName==='IMG') continue;
-        text(b,visual.title || 'Show image');
-        b.onclick=async()=>{b.disabled=true;try{const r=await api('image',{media:visual.id});
-          if (!b.isConnected) return;
-          const img=document.createElement('img'); img.key=b.key; img.alt=b.textContent;
-          img.src='data:image/png;base64,'+r.png;b.replaceWith(img);}catch(e){b.disabled=false;notice(e);}};
+        const card=rowFor('image:'+visual.id,'figure');
+        if(card.firstChild)continue;
+        card.className='visual-card';
+        const b=document.createElement('button'), caption=document.createElement('figcaption');
+        caption.textContent=visual.title || 'Diagram'; text(b,'Loading image…'); card.append(b,caption);
+        const target=chat;
+        const load=async()=>{b.disabled=true;try{
+          const r=await api('image',{chat:target,media:visual.id});
+          if(!card.isConnected)return;
+          const img=document.createElement('img'); img.alt=caption.textContent;
+          img.src='data:image/'+(r.svg ? 'svg+xml' : 'png')+';base64,'+(r.svg || r.png);
+          await img.decode();if(!card.isConnected)return;
+          const followImage=before==null && timeline.scrollHeight-timeline.clientHeight-timeline.scrollTop<80;
+          b.replaceChildren(img); b.ariaLabel='Open image: '+caption.textContent; b.title='Expand image';
+          b.onclick=()=>openVisual(img); b.disabled=false;
+          if(followImage)timeline.scrollTop=timeline.scrollHeight;
+        }catch(e){text(b,'Image unavailable · retry');b.disabled=false;b.onclick=load;}};
+        // The card is inserted into the transcript below before the request resolves.
+        void load();
       }
     };
     inserts(s.start);
@@ -232,6 +258,7 @@ async function refresh() {
 function cleanup(v) {
   if (!v || v.closed) return;
   v.closed = true; clearTimeout(v.timer);
+  if(navigator.audioSession)navigator.audioSession.type='auto';
   v.track?.getTracks().forEach(t => { t.onended=null; t.stop(); });
   for (const node of v.nodes) { try { node.stop(); } catch {} }
   v.nodes.clear();
@@ -259,6 +286,8 @@ function cleanup(v) {
   } else closeAudio();
   if (voice === v) voice = null;
   if (starting === v) starting = null;
+  voiceExpanded(false); document.body.classList.remove('voice-active');
+  button('expandVoice',false);button('pocket',false);$('pocketLock').close();
   $('talk').disabled = false; $('talk').ariaLabel = 'Start voice'; $('talk').dataset.phase = 'idle';
   text($('voice-label'), 'Start voice'); button('end', false);
 }
@@ -281,6 +310,25 @@ function position(v) {
     v.played = Math.max(v.played,s.offset+Math.min(elapsed,s.length));
   }
   v.segments = v.segments.filter(s => s.offset+s.length > v.played);
+}
+function resetVoiceChat(v) {
+  v.epoch++; v.input.length=0; v.mic.port.postMessage(true);
+  for(const node of v.nodes) { try { node.stop(); } catch {} }
+  v.nodes.clear(); v.segments=[]; v.gen=-1; v.played=v.received=0; v.end=v.ctx.currentTime;
+  v.muted=true;
+}
+async function switchConversation(action, fields={}) {
+  const v=voice;
+  if(v) {
+    position(v);v.switching=true;v.epoch++;v.setMuted(true);
+    for(const node of v.nodes) { try { node.stop(); } catch {} }
+    v.nodes.clear();v.segments=[];v.received=v.played;v.end=v.ctx.currentTime;
+  }
+  try { await api(action,fields); before=null; rendered=null; }
+  finally {
+    if(v) v.switching=false;
+    await refresh();
+  }
 }
 function disconnect(v) {
   if(!v || v.closed || v.disconnected)return;
@@ -310,6 +358,7 @@ function play(v, r) {
   const buffer = v.ctx.createBuffer(1,pcm.length,r.rate), out = buffer.getChannelData(0);
   for (let i=0;i<pcm.length;i++) out[i] = pcm[i]/32768;
   const n = v.ctx.createBufferSource(); n.buffer = buffer; n.connect(v.ctx.destination);
+  n.connect(v.mic,0,1);
   const at = Math.max(now+0.012,v.end);
   v.segments.push({at,offset:r.offset,length:pcm.length,rate:r.rate});
   v.end = at+buffer.duration; v.received += pcm.length;
@@ -320,23 +369,24 @@ async function pump(v) {
   clearTimeout(v.timer); v.timer = null; v.pumping=true;
   let delay=65;
   try {
-    if (v.ctx.state !== 'running') throw Error('Audio interrupted. Tap Start voice to reconnect.');
-    if (!v.track.getAudioTracks()[0].enabled) v.lastCapture = performance.now();
+    if(v.switching)return;
+    if (v.ctx.state !== 'running') { v.interrupted=true; disconnect(v);connection();delay=1000;return; }
+    if (v.muted) v.lastCapture = performance.now();
     else if (performance.now()-v.lastCapture > 8000) throw Error('No microphone audio. Tap Start voice to reconnect.');
     position(v);
     // Keep brief stalls in order; discard unsent microphone audio when offline.
     // A failed request may already have reached the Mac, so never resend its input.
     if (v.input.length > 60) disconnect(v);
-    const chunks = v.input.splice(0,6);
-    const bytes = new Uint8Array(chunks.length*2560);
-    chunks.forEach((c,i)=>bytes.set(new Uint8Array(c),i*2560));
+    const chunks = v.input.splice(0,3);
+    const bytes = new Uint8Array(chunks.length*5120);
+    chunks.forEach((c,i)=>bytes.set(new Uint8Array(c),i*5120));
     const epoch=v.epoch;
     const r = await api('exchange',{session:v.id,generation:v.gen,played:v.played,received:v.received,
       pcm:bytes.length ? btoa(String.fromCharCode(...bytes)) : undefined});
     if (!v.closed && epoch===v.epoch) {
-      v.disconnected=false; v.setMuted(!!snapshot?.muted); connected=true; connection();
+      v.disconnected=false; v.interrupted=false; v.setMuted(!!snapshot?.muted); connected=true; connection();
       play(v,r);
-      delay = v.input.length >= 6 ? 0 : snapshot?.voice.listeningPaused && !v.segments.length ? 450 : 65;
+      delay = v.input.length >= 3 ? 0 : snapshot?.voice.listeningPaused && !v.segments.length ? 450 : 65;
     }
   } catch(e) {
     if (!v.closed) {
@@ -353,52 +403,60 @@ async function start() {
   const selected = chat;
   $('notice').textContent = '';
   if (!navigator.mediaDevices?.getUserMedia) throw Error('Open the trusted HTTPS address in Safari to use the microphone.');
+  if(navigator.audioSession)navigator.audioSession.type='play-and-record';
   const ctx = new AudioContext(), v = {ctx,id:crypto.randomUUID(),nodes:new Set(),segments:[],input:[],gen:-1,played:0,received:0,end:0,epoch:0};
   starting = v; $('talk').disabled = true;
   try {
     // Unlock output inside the tap, before waiting for microphone permission.
     await Promise.all([ctx.resume(),
-      navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}}).then(track=>{
+      // Safari's voice processing ducks playback when the microphone hears noise.
+      // Send the actual playback reference to the Mac's echo canceller instead.
+      navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}}).then(track=>{
         if (v.closed) track.getTracks().forEach(t=>t.stop()); else v.track=track;
       })]);
     if (v.closed) return;
     await ctx.audioWorklet.addModule('/mic.js');
     if (v.closed) return;
-    const source = ctx.createMediaStreamSource(v.track), mic = new AudioWorkletNode(ctx,'conversation-mic');
+    const source = ctx.createMediaStreamSource(v.track), mic = new AudioWorkletNode(ctx,'conversation-mic',{numberOfInputs:2,processorOptions:{duplex:true}});
     source.connect(mic); mic.connect(ctx.destination); v.mic = mic; v.source = source;
     const heights = Array(11).fill(4);
     const drawMeter = () => $('levels').firstElementChild.setAttribute('d', heights.map((h,i)=>`M${2+i*5} ${12-h/2}v${h}`).join(' '));
     drawMeter();
     const track = v.track.getAudioTracks()[0];
     v.setMuted = muted => {
-      muted ||= v.disconnected;
-      if (track.enabled === !muted) return;
-      track.enabled = !muted; mic.port.postMessage(muted);
+      muted ||= v.disconnected || v.switching;
+      if (v.muted === !!muted) return;
+      v.muted = !!muted; mic.port.postMessage(v.muted);
       if (muted) { v.input.length=0; heights.fill(4); drawMeter(); }
       else v.lastCapture=performance.now();
     };
     mic.port.onmessage = e => {
-      if (voice !== v || !track.enabled) return;
+      if (voice !== v || v.muted) return;
+      if(e.data.byteLength!==5120) {void stop(v).catch(()=>{});notice(Error('Voice updated. Reload this page and start voice again.'));return;}
       v.lastCapture = performance.now();
       if (v.input.length <= 60) v.input.push(e.data);
       if (!['listening','recording'].includes($('talk').dataset.phase)) return;
       const pcm = new Int16Array(e.data);
       let sum = 0;
-      for (const n of pcm) sum += n*n;
-      heights.shift(); heights.push(4 + 18 * Math.min(1, Math.sqrt(sum/pcm.length)/4096)**0.75);
+      for (let i=0;i<pcm.length;i+=2) sum += pcm[i]*pcm[i];
+      heights.shift(); heights.push(4 + 18 * Math.min(1, Math.sqrt(sum/(pcm.length/2))/4096)**0.75);
       drawMeter();
     };
     track.onended = () => { if (!v.closed) { stop(v).catch(()=>{}); notice(Error('Microphone disconnected.')); } };
     await finishStop();
     if(v.closed)return;
     sessionStorage.setItem('conversation-voice',v.id);
-    await api('start',{session:v.id,chat:selected});
+    const ready=await api('start',{session:v.id,chat:selected,duplex:true});
+    if(!ready.duplex)throw Error('Update Hey Boss on your Mac to use this version of voice.');
     if (v.closed) { stopping=v.id; await finishStop(); return; }
     voice = v; starting = null; v.lastCapture = performance.now(); pump(v);
-    navigator.wakeLock?.request('screen').then(lock=>{
-      if (v.closed) return lock.release();
-      v.wake=lock;
-    }).catch(()=>{});
+    $('empty').hidden=true;$('talk').disabled=false;$('talk').ariaLabel='End voice';$('talk').dataset.phase='listening';
+    ctx.onstatechange=()=>{
+      if(v.closed)return;
+      if(ctx.state!=='running') {v.interrupted=true;disconnect(v);connection();}
+      else {v.lastCapture=performance.now();pump(v);}
+    };
+    document.body.classList.add('voice-active');button('pocket',true);voiceExpanded(true);holdScreen(v);
     await refresh().catch(e=>notice(e,true));
   } catch(e) {
     const closed=v.closed;
@@ -411,9 +469,103 @@ const act = (id, fn) => { const el=$(id); el.onclick=async()=>{
   el.disabled=true; $('notice').textContent='';
   try { await fn(); } catch(e) { notice(e); } finally { el.disabled=false; }
 }; };
+async function holdScreen(v) {
+  if(v.closed || document.hidden || v.waking || (v.wake && !v.wake.released))return;
+  v.waking=true;
+  try {
+    const lock=await navigator.wakeLock?.request('screen');
+    if(!lock)return;
+    if(v.closed) {await lock.release();return;}
+    v.wake=lock;lock.onrelease=()=>{v.wake=null;};
+  }catch {} finally {v.waking=false;}
+}
+function voiceExpanded(expanded) {
+  const sheet=$('voiceSheet'), timeline=$('timeline'), dock=$('dock');
+  if(expanded && voice && !wide.matches) {
+    const focused=document.activeElement;
+    $('voiceGrab').insertBefore($('pocket'),$('sheetHistory'));
+    sheet.append(timeline,dock);if(!sheet.open)sheet.show();
+    (focused===document.body || focused===$('expandVoice') ? $('talk') : focused).focus({preventScroll:true});
+  }else{
+    $('dock').querySelector('.controls').append($('pocket'));
+    $('conversation').prepend(timeline,dock);sheet.close();
+  }
+  button('expandVoice',!!voice && !wide.matches && !sheet.open);
+}
+$('expandVoice').onclick=()=>voiceExpanded(true);
+$('minimizeVoice').onclick=()=>voiceExpanded(false);
+$('sheetHistory').onclick=()=>$('history').click();
+let dragVoice;
+$('voiceGrab').onpointerdown=e=>{
+  if(e.target.closest('#sheetHistory, #pocket'))return;
+  dragVoice=e.clientY;$('voiceGrab').setPointerCapture(e.pointerId);
+};
+$('voiceGrab').onpointermove=e=>{if(dragVoice!=null)$('voiceSheet').style.transform=`translateY(${Math.max(0,e.clientY-dragVoice)}px)`;};
+$('voiceGrab').onpointerup=e=>{
+  if(dragVoice!=null && (e.clientY-dragVoice>65 || Math.abs(e.clientY-dragVoice)<6))voiceExpanded(false);
+  dragVoice=null;$('voiceSheet').style.transform='';
+};
+$('voiceGrab').onpointercancel=()=>{dragVoice=null;$('voiceSheet').style.transform='';};
+wide.addEventListener('change',()=>voiceExpanded(false));
+$('pocket').onclick=async()=>{
+  if(!voice)return;
+  await holdScreen(voice);$('unlockVoice').value=0;$('pocketLock').showModal();
+  if(!voice.wake)text($('pocketStatus'),'Screen wake lock unavailable · check Low Power Mode');
+};
+let unlockStart;
+$('unlockVoice').onpointerdown=e=>{
+  const slider=$('unlockVoice');
+  unlockStart=null;
+  if(e.clientX-slider.getBoundingClientRect().left>44){e.preventDefault();return;}
+  unlockStart=e.clientX;slider.setPointerCapture(e.pointerId);
+};
+$('unlockVoice').onpointerup=e=>{
+  const slider=$('unlockVoice');
+  if(unlockStart!=null && e.clientX-unlockStart>slider.clientWidth*.65 && Number(slider.value)>=95)$('pocketLock').close();
+  unlockStart=null;slider.value=0;
+};
+$('unlockVoice').onpointercancel=()=>{unlockStart=null;$('unlockVoice').value=0;};
+$('unlockVoice').onkeyup=()=>{if(Number($('unlockVoice').value)>=95)$('pocketLock').close();};
+$('pocketLock').oncancel=e=>e.preventDefault();
+let zoom=1, fittedWidth=0;
+const touches=new Map();
+function zoomVisual(next,x,y) {
+  const stage=$('visualStage'), image=$('visualImage'), old=zoom;
+  const margin=Math.max(0,(stage.clientWidth-fittedWidth*old)/2);
+  zoom=Math.max(1,Math.min(8,next));
+  x ??=stage.clientWidth/2;y ??=stage.clientHeight/2;
+  image.style.width=fittedWidth*zoom+'px';
+  stage.scrollLeft=(stage.scrollLeft+x-margin)*zoom/old+Math.max(0,(stage.clientWidth-fittedWidth*zoom)/2)-x;
+  stage.scrollTop=(stage.scrollTop+y)*zoom/old-y;
+  $('zoomOut').disabled=zoom===1;$('zoomIn').disabled=zoom===8;
+}
+function fitVisual() {
+  const img=$('visualImage'),stage=$('visualStage');
+  fittedWidth=Math.min(img.naturalWidth || stage.clientWidth,stage.clientWidth,(img.naturalWidth/img.naturalHeight || 1)*stage.clientHeight);
+  zoom=1;zoomVisual(1);stage.scrollLeft=stage.scrollTop=0;
+}
+function openVisual(source) {
+  const img=$('visualImage');text($('visualTitle'),source.alt);img.alt=source.alt;img.onload=fitVisual;
+  img.src=source.src;$('visualViewer').showModal();if(img.complete)fitVisual();
+}
+$('closeVisual').onclick=()=>$('visualViewer').close();
+$('visualViewer').onclose=()=>{touches.clear();$('visualImage').removeAttribute('src');};
+$('zoomIn').onclick=()=>zoomVisual(zoom*1.5);$('zoomOut').onclick=()=>zoomVisual(zoom/1.5);$('fitVisual').onclick=fitVisual;
+$('visualStage').onpointerdown=e=>{e.preventDefault();touches.set(e.pointerId,{x:e.clientX,y:e.clientY});$('visualStage').setPointerCapture(e.pointerId);};
+$('visualStage').onpointermove=e=>{
+  const old=touches.get(e.pointerId);if(!old)return;
+  const other=[...touches].find(([id])=>id!==e.pointerId)?.[1], stage=$('visualStage');
+  if(other){
+    const before=Math.hypot(old.x-other.x,old.y-other.y), after=Math.hypot(e.clientX-other.x,e.clientY-other.y), rect=stage.getBoundingClientRect();
+    if(before>0)zoomVisual(zoom*after/before,(e.clientX+other.x)/2-rect.left,(e.clientY+other.y)/2-rect.top);
+  }else{stage.scrollLeft-=e.clientX-old.x;stage.scrollTop-=e.clientY-old.y;}
+  touches.set(e.pointerId,{x:e.clientX,y:e.clientY});
+};
+for(const event of ['pointerup','pointercancel'])$('visualStage').addEventListener(event,e=>touches.delete(e.pointerId));
 // Start the AudioContext synchronously in the Safari user gesture.
 $('talk').onclick = () => {
   if (!voice) return start().catch(notice);
+  if(voice.interrupted)return voice.ctx.resume().catch(notice);
   const action = !voice.disconnected && snapshot.voice.phase==='recording' ? api('finish') : stop(voice);
   action.then(refresh).catch(notice);
 };
@@ -424,7 +576,7 @@ for (const id of ['mute','pause','interrupt']) act(id,async()=>{await api(id); a
 act('earlier',async()=>{before=snapshot.start;rendered=null;await refresh();});
 act('latest',async()=>{before=null;rendered=null;await refresh();});
 for (const action of ['allow','decline']) act(action,async()=>{await api(action,{text:snapshot.approval.id});await refresh();});
-for(const id of ['fresh','newChat']) act(id,async()=>{ if (voice) await stop(voice); await api('new'); if(!wide.matches)$('chats').close(); before=null; rendered=null; await refresh(); });
+for(const id of ['fresh','newChat']) act(id,async()=>{ await switchConversation('new'); if(!wide.matches)$('chats').close(); });
 $('draft').onkeydown = e => {
   if (e.key==='Enter' && !e.shiftKey && !e.isComposing && e.keyCode!==229) {
     e.preventDefault(); if (!e.repeat) $('composer').requestSubmit();
@@ -458,7 +610,7 @@ async function list(reset=false) {
     b.onclick=async()=>{
       if(!wide.matches) $('chats').close();
       if (c.id===chat) return;
-      try{if(voice)await stop(voice);await api('open',{chat:c.id});before=null;rendered=null;await refresh();}catch(e){notice(e);}
+      try{await switchConversation('open',{chat:c.id});}catch(e){notice(e);}
     };
     $('list').append(b);
   }
@@ -509,7 +661,9 @@ async function enableOffline() {
 }
 $('retryOffline').onclick=enableOffline;
 void enableOffline();
-document.addEventListener('visibilitychange',()=>{if(document.hidden)leave();});
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden && voice) {holdScreen(voice);voice.ctx.resume().catch(()=>{});pump(voice);}
+});
 async function observe(){if(!document.hidden && !$('pair').open){try{await finishStop();await refresh();}catch(e){notice(e,true);}}
   setTimeout(observe,!voice?.disconnected && (voice || snapshot?.voice.phase==='thinking') ? 450 : 1400);
 }

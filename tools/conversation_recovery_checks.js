@@ -18,6 +18,7 @@ async page => {
     } else if (p.action === 'image') {
       const image=await page.request.get(origin+'/brand.png');
       r.png=(await image.body()).toString('base64');
+      r.svg=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600"><rect x="40" y="40" width="720" height="520" fill="#40b9aa"/><text x="80" y="300" font-size="48">Phone diagram</text></svg>').toString('base64');
     } else if (p.action === 'send') {
       if (denySend) return route.fulfill({json:{status:'error',error:'Wait for the current turn to finish.'}});
       messages.get(chat).push({speaker:'You',text:p.text}); revision++; sends++; r.accepted=p.message;
@@ -97,8 +98,20 @@ async page => {
   tools.push({at,label:'Tool output',state:'Running',detail:'Progress'});
   visuals.push({at,id:'preview',title:'Show preview'}); revision++;
   await page.getByText('Tool output · Running').click();
-  await page.getByRole('button',{name:'Show preview'}).click();
   await page.getByRole('img',{name:'Show preview'}).waitFor();
+  await page.getByRole('button',{name:'Open image: Show preview'}).click();
+  await page.getByRole('dialog',{name:'Show preview'}).waitFor();
+  await page.waitForFunction(()=>document.querySelector('#visualImage').complete && document.querySelector('#visualImage').naturalWidth>0);
+  await page.getByRole('button',{name:'Zoom in',exact:true}).click();
+  await page.getByRole('button',{name:'Zoom in',exact:true}).click();
+  if(!await page.evaluate(()=>zoom>1 && document.querySelector('#visualImage').src.startsWith('data:image/svg+xml')))
+    throw Error('Diagram viewer did not zoom the original vector image');
+  const stage=await page.locator('#visualStage').boundingBox();
+  const beforePan=await page.locator('#visualStage').evaluate(el=>el.scrollLeft);
+  await page.mouse.move(stage.x+stage.width*.7,stage.y+stage.height/2);await page.mouse.down();
+  await page.mouse.move(stage.x+stage.width*.4,stage.y+stage.height/2,{steps:5});await page.mouse.up();
+  if(await page.locator('#visualStage').evaluate(el=>el.scrollLeft)<=beforePan)throw Error('Zoomed diagram did not pan: '+JSON.stringify(await page.evaluate(beforePan=>({beforePan,zoom,left:$('visualStage').scrollLeft,width:$('visualStage').clientWidth,scrollWidth:$('visualStage').scrollWidth,image:$('visualImage').getBoundingClientRect().width,touches:touches.size}),beforePan)));
+  await page.getByRole('button',{name:'Close image'}).click();
   await page.locator('#messages summary').focus();
   tools[0].state='Done'; messages.get(chat).push({speaker:'Hey Boss',html:'<p>Next paragraph</p>'}); revision++;
   await page.getByText('Next paragraph').waitFor();

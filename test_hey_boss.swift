@@ -5105,15 +5105,17 @@ func auditDictationHandoff(_ root: String) {
 func auditPhone(_ path: String) throws {
     let root = URL(fileURLWithPath:path), session = UUID().uuidString
     let chat = VoiceConversation(cli:ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"]!, saveURL:root.appendingPathComponent("phone/current.json"))
+    let sessions = VoiceConversation.Sessions(chat)
     var id = "", generation = -1, received = 0, played = 0
     func call(_ action: String, _ fields: [String:Any] = [:]) throws -> [String:Any] {
         var p: [String:Any] = ["action":action, "session":session, "generation":generation,"received":received,"played":played]
         if !id.isEmpty { p["chat"] = id }
         p.merge(fields) { _,n in n }
-        return try chat.phone(JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject:p)))
+        return try sessions.current.phone(JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject:p)))
     }
     id = try call("state")["chat"] as! String
-    _ = try call("start")
+    let started = try call("start", ["duplex":true])
+    precondition(started["duplex"] as? Bool == true)
     precondition(chat.phase == .listening && !chat.audio!.engine.isRunning)
     precondition(chat.backgroundEscape == nil, "Phone voice must leave the Mac's global Escape key alone")
     let stale = try? call("stop", ["session":UUID().uuidString]); precondition(stale == nil)
@@ -5125,7 +5127,9 @@ func auditPhone(_ path: String) throws {
     let deadline = Date().addingTimeInterval(90)
     while Date() < deadline {
         let end = min(bytes.count, offset + 2560)
-        let packet = bytes.subdata(in:offset..<end); offset = end
+        let packet = bytes.subdata(in:offset..<end).withUnsafeBytes { raw in
+            raw.bindMemory(to: Int16.self).flatMap { [$0, Int16(0)] }.withUnsafeBytes { Data($0) }
+        }; offset = end
         let r = try call("exchange", ["pcm":packet.base64EncodedString()])
         if generation != r["generation"] as! Int { generation = r["generation"] as! Int; received = 0; played = 0 }
         if let encoded = r["pcm"] as? String {
@@ -5166,9 +5170,31 @@ func auditPhone(_ path: String) throws {
     RunLoop.main.run(until:Date(timeIntervalSinceNow:6.2))
     precondition(chat.audio != nil && chat.phase == .listening, "An offline phone retains its conversation")
     _ = try call("exchange")
+    let microphone = chat.audio, firstID = UUID(uuidString: id)!
+    chat.receive(.began)
+    chat.receive(.pcm(try Data(contentsOf: root.appendingPathComponent("first.pcm"))))
+    precondition(chat.phase == .recording)
+    let next = try sessions.select(nil)
+    precondition(next.audio === microphone && chat.audio == nil && chat.phase == .decoding,
+                 "Switch immediately while transcription continues in its original chat")
+    id = try call("state")["chat"] as! String
+    precondition(id != firstID.uuidString && next.conversationHistory.isEmpty)
+    let transcriptionDeadline = Date().addingTimeInterval(30)
+    while chat.phase == .decoding && Date() < transcriptionDeadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
+    precondition(chat.phase == .thinking && chat.conversationHistory.filter { $0["role"] == "user" }.count == 2,
+                 "Speech recorded before switching must submit in the old thread")
+    precondition(next.conversationHistory.isEmpty && next.audio === microphone)
+    let oldState = try chat.phone(JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"state"}"#.utf8)))
+    chat.event(["InputAccepted":["message":oldState["turn"] as! String]])
+    chat.event(["TurnCompleted":["status":"Completed","output":"Still an apple."]])
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
+    let restored = try sessions.select(firstID)
+    precondition(restored.audio === microphone && restored.conversationHistory.last?["content"] == "Still an apple.",
+                 "Returning to the old chat must restore its background reply without reopening the mic")
+    id = firstID.uuidString
     _ = try call("stop")
-    precondition(chat.audio == nil && chat.phase == .idle)
-    print("PASS phone PCM → detector → transcript → shared reply → acknowledged narration; stale sessions, pause and disconnect")
+    precondition(restored.audio == nil && restored.phase == .idle)
+    print("PASS phone PCM → detector → transcript → shared reply → acknowledged narration; pause, disconnect and background chat handoff with one microphone")
 }
 
 @available(macOS 26, *)
@@ -5695,7 +5721,8 @@ func auditConversation(_ root: String) {
         preparing.respond("Hello"); preparing.input.stringValue = "Follow-up draft"
         precondition(!preparing.listenNext.isHidden && preparing.listenNext.title == "Interrupt reply" && preparing.send.isEnabled && preparing.send.toolTip == "Queue message after this reply")
         preparing.receive(.began); preparing.receive(.pcm(preRoll))
-        precondition(preparing.phase == .recording && preparing.recording == preRoll && preparing.audio === voice && !voice.stopped && preparing.reply == nil)
+        precondition(preparing.phase == .recording && preparing.recording == preRoll && preparing.audio === voice && !voice.stopped && preparing.reply != nil,
+                     "Keep the pending reply until the interruption is transcribed")
         precondition(preparing.input.stringValue == "Follow-up draft" && preparing.rows.last?.stringValue == "Hello")
         preparing.window.close()
     }
@@ -5806,7 +5833,9 @@ func auditConversation(_ root: String) {
     ui.listenNext.performClick(nil)
     precondition(ui.phase == .listening && ui.audio === audio && !audio.player.isPlaying)
     // Hold a streamed reply open long enough to speak over it.
-    ui.respond("Tell me more."); ui.reply?.cancel()
+    ui.input.stringValue = "Tell me more."; ui.sendTyped(); ui.reply?.cancel()
+    let pending = try! ui.phone(JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"state"}"#.utf8)))
+    ui.event(["InputAccepted": ["message": pending["turn"] as! String]])
     ui.event(["TextDelta": ["text": "Here is a longer sentence that should stop as soon as you speak over it. There is more to come."]])
     wait("playing the unfinished reply") { ui.phase == .speaking && audio.player.isPlaying }
     ui.receive(.candidate)
@@ -5820,7 +5849,7 @@ func auditConversation(_ root: String) {
     precondition(!ui.window.isVisible, "A spoken reply must keep the transcript hidden")
     ui.show(); ui.window.contentView?.layoutSubtreeIfNeeded()
     precondition(ui.meter.accessibilityLabel() == "Stop voice" && ui.turns.bounds.width > 320)
-    precondition(ui.status.stringValue == "Speaking" && ui.status.bounds.width >= ui.status.attributedStringValue.size().width)
+    precondition(ui.status.stringValue == "Speaking" && ui.meter.accessibilityValue() as? String == "Speaking")
     // Playback can begin before the fixture finishes writing its trailing silence.
     microphone.sync {}
     ui.window.close()
@@ -5948,6 +5977,12 @@ func auditConversation(_ root: String) {
         ui.window.appearance = NSAppearance(named: i.isMultiple(of: 2) ? .aqua : .darkAqua)
         if i == 0 { ui.window.orderOut(nil) }
         ui.event(["ConversationMedia": item])
+        let phoneState = try! ui.phone(JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"state"}"#.utf8)))
+        let visual = (phoneState["visuals"] as! [[String: Any]]).last!
+        let request = try! JSONSerialization.data(withJSONObject: ["action":"image", "chat":phoneState["chat"]!, "media":visual["id"]!])
+        let phoneImage = try! ui.phone(JSONDecoder().decode(PhoneRequest.self, from: request))
+        precondition(!(phoneImage["png"] as! String).isEmpty)
+        if item["kind"] as? String != "Image" { precondition(phoneImage["svg"] as? String == item["data"] as? String) }
         if i == 0 { precondition(!ui.window.isVisible, "Pill media must not open the transcript") }
         precondition(ui.caption.imagePanel.isVisible && !ui.caption.isVisible && !ui.caption.imagePanel.isKeyWindow)
         ui.window.orderFrontRegardless()
@@ -5994,6 +6029,8 @@ func auditConversation(_ root: String) {
     ui.event(["ConversationMedia": ["data": "YWJj"]])
     precondition(ui.media.picture.image === image)
     ui.window.setContentSize(.init(width: 450, height: 520))
+    ui.window.contentView?.layoutSubtreeIfNeeded()
+    ui.media.scrollToVisible(ui.media.bounds)
     ui.media.toggleFit(); await snapshot("media-compact-fit")
     precondition(ui.media.picture.frame.width <= ui.media.viewport.contentSize.width)
     ui.caption.display("Keep speaking.", word: NSRange(location: 0, length: 4))

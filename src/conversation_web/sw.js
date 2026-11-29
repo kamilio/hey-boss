@@ -1,5 +1,5 @@
 'use strict';
-const cacheName = 'conversations-shell-v2';
+const cacheName = 'conversations-shell-v3';
 const assets = ['/', '/app.js', '/app.css', '/components.css', '/brand.png', '/icon.png', '/manifest.webmanifest', '/mic.js'];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(cacheName).then(cache => cache.addAll(assets)));

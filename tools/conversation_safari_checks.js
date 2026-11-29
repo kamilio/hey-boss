@@ -4,6 +4,7 @@ async (page) => {
   const origin = await page.evaluate(()=>location.origin);
   const silence = await page.evaluate(()=>btoa('\0'.repeat(3200)));
   let chat = "10000000-0000-4000-8000-000000000000";
+  const firstChat=chat, secondChat="30000000-0000-4000-8000-000000000000";
   let active = false, muted = false, recorded = false, heard = false, stall = false;
   let phase = 'listening', paused = false, approval = null, failStartPoll = true, interruptLabel = 'Interrupt reply';
   const frames = [];
@@ -14,8 +15,9 @@ async (page) => {
     requests.push(p.action);
     if(offline)return route.fulfill({status:503,body:''});
     const r = {status:"ok"};
-    if (p.action === "list") r.chats=[{id:chat,title:"Current chat"}];
-    if (p.action === "start") active = true;
+    if (p.action === "list") r.chats=[{id:firstChat,title:"Current chat"},{id:secondChat,title:"Second chat"}];
+    if (p.action === 'open') {chat=p.chat;phase='listening';r.chat=chat;}
+    if (p.action === "start") { active = true; r.duplex=p.duplex; }
     if (active && p.action === "state" && failStartPoll) {
       failStartPoll = false;
       return route.fulfill({status:503,body:''});
@@ -42,7 +44,7 @@ async (page) => {
           const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
           if(bytes.length>16384) throw Error("Microphone packet exceeds native limit");
           const pcm=new Int16Array(bytes.buffer), numbered=[];
-          for(let i=0;i<pcm.length;i+=1280) if(pcm[i]===-31337) numbered.push(pcm[i+1]);
+          for(let i=0;i<pcm.length;i+=2560) if(pcm[i]===-31337) numbered.push(pcm[i+2]);
           return {numbered,nonzero:pcm.some(x=>x!==0)};
         },p.pcm);
         frames.push(...audio.numbered); recorded ||= audio.nonzero;
@@ -59,7 +61,9 @@ async (page) => {
   await page.route(origin+"/app.js", async route => {
     const response=await route.fetch();
     // Install the synthetic source in the same WebKit world as the app.
-    const mock = () => Object.defineProperty(MediaDevices.prototype,"getUserMedia",{value:async()=>{
+    const mock = () => Object.defineProperty(MediaDevices.prototype,"getUserMedia",{value:async constraints=>{
+      if(constraints.audio.echoCancellation!==false || constraints.audio.noiseSuppression!==false || constraints.audio.autoGainControl!==false)
+        throw Error('Browser voice processing must not duck playback');
       if (window.denyMic) { window.deniedContext=starting.ctx; throw new DOMException('Microphone permission denied','NotAllowedError'); }
       const context=starting.ctx, oscillator=context.createOscillator(), dest=context.createMediaStreamDestination();
       if (window.leaveDuringLoad) {
@@ -143,11 +147,36 @@ async (page) => {
   const deadline=Date.now()+10000;
   while (!(recorded&&heard) && Date.now()<deadline) await page.waitForTimeout(50);
   if (!recorded || !heard) throw Error("Missing microphone frames or playback acknowledgment");
+  await page.evaluate(()=>{window.sessionMic=testMic;window.sessionContext=voice.ctx;window.sessionID=voice.id;});
+  phase='recording';
+  await page.getByRole('button',{name:'Send voice message'}).waitFor();
+  await page.getByRole('button',{name:'Switch conversation'}).click();
+  await page.getByRole('button',{name:'Second chat',exact:true}).click();
+  await page.waitForFunction(id=>chat===id && voice?.id===sessionID && !voice.muted,secondChat);
+  if(requests.includes('stop') || !await page.evaluate(()=>voice.ctx===sessionContext && testMic===sessionMic && testMic.enabled))
+    throw Error('Switching chats restarted the microphone');
+  await page.getByRole('button',{name:'Pocket mode',exact:true}).click();
+  await page.getByRole('dialog',{name:'Pocket mode',exact:true}).waitFor();
+  await page.keyboard.press('Escape');
+  if(!await page.locator('#pocketLock').isVisible())throw Error('Pocket lock dismissed without unlocking');
+  const slider=await page.locator('#unlockVoice').boundingBox();
+  await page.mouse.move(slider.x+8,slider.y+slider.height/2);await page.mouse.down();
+  await page.mouse.move(slider.x+slider.width-4,slider.y+slider.height/2,{steps:12});await page.mouse.up();
+  await page.locator('#pocketLock').waitFor({state:'hidden'});
+  await page.getByRole('button',{name:'Minimize voice'}).click();
+  await page.locator('#voiceSheet').waitFor({state:'hidden'});
+  await page.getByRole('button',{name:'Expand voice'}).click();
+  await page.locator('#voiceSheet').waitFor();
+  await page.evaluate(()=>voice.ctx.suspend());
+  await page.getByRole('button',{name:'Resume voice',exact:true}).waitFor();
+  await page.getByRole('button',{name:'Resume voice',exact:true}).click();
+  await page.waitForFunction(()=>!voice.disconnected && voice.ctx===sessionContext && testMic===sessionMic);
+  await page.evaluate(()=>{delete window.sessionMic;delete window.sessionContext;});
   await page.evaluate(()=>{
     window.finishedCall = new WeakRef(voice.ctx);
     const port=voice.mic.port, receive=port.onmessage;
     window.micPackets=0;
-    port.onmessage=e=>{const pcm=new Int16Array(e.data);pcm[0]=-31337;pcm[1]=++window.micPackets;receive(e);};
+    port.onmessage=e=>{const pcm=new Int16Array(e.data);pcm[0]=-31337;pcm[2]=++window.micPackets;receive(e);};
   });
   stall=true;
   const resumeDeadline=Date.now()+7000;
@@ -164,7 +193,7 @@ async (page) => {
   });
   await page.getByText('Disconnected',{exact:true}).waitFor();
   await page.waitForTimeout(7000);
-  if(!await page.evaluate(saved=>voice?.id===saved.id && voice.played===saved.played && voice.received===saved.played && !voice.nodes.size && !voice.input.length && !testMic.enabled,frozen) || requests.includes('stop'))
+  if(!await page.evaluate(saved=>voice?.id===saved.id && voice.played===saved.played && voice.received===saved.played && !voice.nodes.size && !voice.input.length && voice.muted && testMic.enabled,frozen) || requests.includes('stop'))
     throw Error('Wi-Fi loss discarded the session, advanced playback, or kept recording');
   exchangesAfterLoss=[]; offline=false;
   await page.evaluate(()=>dispatchEvent(new Event('online')));
@@ -182,7 +211,7 @@ async (page) => {
   await page.waitForFunction(()=>voice.gen===1 && voice.played===1600);
   await page.locator("#levels:visible").waitFor();
   await page.getByRole("button",{name:"Pause listening"}).click();
-  await page.waitForFunction(()=>!window.testMic.enabled);
+  await page.waitForFunction(()=>voice.muted && window.testMic.enabled);
   const exchanges=()=>requests.filter(action=>action==='exchange').length, beforePause=exchanges();
   await page.waitForTimeout(200);
   const pausedPackets=await page.evaluate(()=>window.micPackets);
@@ -192,7 +221,7 @@ async (page) => {
   const heartbeats=exchanges()-beforePause;
   if(heartbeats<1 || heartbeats>5) throw Error('Unexpected paused microphone exchange count: '+heartbeats);
   await page.getByRole("button",{name:"Resume listening"}).click();
-  await page.waitForFunction(()=>window.testMic.enabled);
+  await page.waitForFunction(()=>!voice.muted && window.testMic.enabled);
   await page.waitForFunction(base=>window.micPackets>base, pausedPackets);
   phase='speaking';
   await page.getByRole("button",{name:"Mute microphone",exact:true}).waitFor();
@@ -257,18 +286,22 @@ async (page) => {
   await page.evaluate(()=>{window.leaveDuringLoad=false; delete window.cancelledCall;});
   // Two seconds of input must reach the Mac at the same duration and pitch at 16 kHz.
   await page.evaluate(async()=>{
-    for (const rate of [8000,11025,44100,48000]) {
+    for (const rate of [8000,11025,44100,48000]) for(const duplex of [false,true]) {
       // Leave one render quantum beyond the last 80 ms packet so it isn't on WebKit's shutdown boundary.
       const ctx=new OfflineAudioContext(1,rate*2+128,rate); await ctx.audioWorklet.addModule('/mic.js');
-      const mic=new AudioWorkletNode(ctx,'conversation-mic'), tone=ctx.createOscillator();
-      let samples=0, cycles=0, last=0;
+      const mic=new AudioWorkletNode(ctx,'conversation-mic',{numberOfInputs:2,processorOptions:{duplex}}), tone=ctx.createOscillator(), reference=ctx.createOscillator();
+      let samples=0, cycles=0, last=0, renderCycles=0, renderLast=0;
       const received=new Promise(resolve=>{mic.port.onmessage=({data})=>{
-        for(const value of new Int16Array(data)){if(last<=0 && value>0) cycles++;last=value;}
-        samples+=data.byteLength/2;if(samples>=32000) resolve();
+        const pcm=new Int16Array(data);
+        for(let i=0;i<pcm.length;i+=duplex?2:1){const value=pcm[i];if(last<=0 && value>0)cycles++;last=value;
+          if(duplex){if(renderLast<=0 && pcm[i+1]>0)renderCycles++;renderLast=pcm[i+1];}}
+        samples+=data.byteLength/(duplex?4:2);if(samples>=32000) resolve();
       };});
       tone.frequency.value=300; tone.connect(mic).connect(ctx.destination); tone.start();
+      reference.frequency.value=500;reference.connect(mic,0,1);reference.start();
       await ctx.startRendering(); await Promise.race([received,new Promise(r=>setTimeout(r,1500))]);
       if(samples!==32000 || Math.abs(cycles-600)>1) throw Error('Incorrect microphone conversion at '+rate+' Hz: '+samples+' samples, '+cycles+' cycles');
+      if(duplex && Math.abs(renderCycles-1000)>1)throw Error('Playback reference lost alignment at '+rate+' Hz: '+renderCycles+' cycles');
     }
   });
   return 'Conversations Safari checks passed';
