@@ -108,6 +108,16 @@ import HeyCode
             try await Task.sleep(for: .milliseconds(700))
             try await capture(window, path: directory + "/\(name).png")
         }
+        if let navigation, let content = window.contentView,
+           let group = navigation.groups.first(where: { $0.project.id == "core" }),
+           let outline = descendants(content).compactMap({ $0 as? NSOutlineView }).first {
+            outline.collapseItem(group)
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-sidebar-collapsed.png")
+            outline.expandItem(group)
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-sidebar-expanded.png")
+        }
         if let navigation, let project = navigation.groups.first(where: { $0.project.id == "core" })?.project {
             await navigation.refresh(project: project)
             try await Task.sleep(for: .milliseconds(300))

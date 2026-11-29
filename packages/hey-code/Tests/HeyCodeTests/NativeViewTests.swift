@@ -681,6 +681,54 @@ final class NativeViewTests: XCTestCase {
         XCTAssertEqual(conversation.thread?.id, "t0")
         XCTAssertTrue(window.firstResponder === editor)
     }
+    @MainActor func testSidebarProjectHeadersAlignAndToggleFromTitleAndTrailingDisclosure() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "a", "title": "Alpha"], ["id": "b", "title": "Beta"]], "threads": (0..<3).map { ["id": "t\($0)", "projectId": $0 < 2 ? "a" : "b", "title": "Thread \($0)", "provider": "codex", "status": "completed", "updatedAt": 3 - $0] as [String: Any] }])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh(); navigation.selectedThreadID = "t0"
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(150)); window.contentView?.layoutSubtreeIfNeeded() }
+        try await settle()
+        let content = try XCTUnwrap(window.contentView)
+        let outline = try XCTUnwrap(descendants(content).compactMap { $0 as? NSOutlineView }.first)
+        XCTAssertEqual(outline.frameOfCell(atColumn: 0, row: 0).height, 32)
+        XCTAssertEqual(outline.frameOfCell(atColumn: 0, row: 1).height, 36)
+        XCTAssertEqual(outline.frameOfCell(atColumn: 0, row: 3).height, 32)
+        XCTAssertEqual(outline.frameOfCell(atColumn: 0, row: 3).minY - outline.rect(ofRow: 3).minY, 8, "Later project headers include an eight-point group gap")
+        XCTAssertEqual(outline.intercellSpacing.height, 1)
+        let project = try XCTUnwrap(outline.view(atColumn: 0, row: 0, makeIfNecessary: false) as? NSTableCellView)
+        let selected = try XCTUnwrap(outline.view(atColumn: 0, row: 1, makeIfNecessary: false) as? NSTableCellView)
+        let quiet = try XCTUnwrap(outline.view(atColumn: 0, row: 2, makeIfNecessary: false) as? NSTableCellView)
+        let projectTitle = try XCTUnwrap(project.textField), selectedTitle = try XCTUnwrap(selected.textField)
+        XCTAssertEqual(projectTitle.convert(projectTitle.bounds, to: content).minX, 44, accuracy: 1)
+        XCTAssertEqual(selectedTitle.convert(selectedTitle.bounds, to: content).minX, 44, accuracy: 1)
+        let icon = try XCTUnwrap(project.imageView)
+        XCTAssertEqual(icon.convert(icon.bounds, to: content).minX, 18, accuracy: 1)
+        XCTAssertEqual(icon.bounds.size, NSSize(width: 16, height: 16))
+        XCTAssertEqual(selectedTitle.textColor?.alphaComponent, 1)
+        XCTAssertEqual(quiet.textField?.textColor?.alphaComponent ?? 0, 0.75, accuracy: 0.01)
+        func click(_ point: NSPoint) throws {
+            func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+            }
+            NSApp.postEvent(try mouse(.leftMouseUp), atStart: true)
+            window.sendEvent(try mouse(.leftMouseDown))
+        }
+        try click(projectTitle.convert(NSPoint(x: 10, y: 10), to: nil)); try await settle()
+        XCTAssertFalse(outline.isItemExpanded(navigation.groups[0]))
+        XCTAssertTrue(window.firstResponder === outline, "Clicking the project title must move keyboard navigation into the sidebar")
+        XCTAssertEqual(outline.numberOfRows, 3)
+        let disclosure = outline.frameOfOutlineCell(atRow: 0)
+        XCTAssertEqual(disclosure.maxX, outline.bounds.maxX - 10, accuracy: 1)
+        try click(outline.convert(NSPoint(x: disclosure.midX, y: disclosure.midY), to: nil)); try await settle()
+        XCTAssertTrue(outline.isItemExpanded(navigation.groups[0]))
+        XCTAssertEqual(outline.numberOfRows, 5)
+        XCTAssertEqual(navigation.selectedThreadID, "t0", "Toggling projects must preserve the active conversation")
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t0", "Reopening a project restores its active conversation highlight")
+    }
     @MainActor func testSidebarBrowsingRetainsFocusUntilThreadActivation() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

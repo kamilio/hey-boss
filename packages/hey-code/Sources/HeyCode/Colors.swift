@@ -9,6 +9,31 @@ enum CodeColor {
         let value: CGFloat = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 0 : 250/255
         return NSColor(srgbRed: value, green: value, blue: value, alpha: 1)
     }
+    static let sidebarText = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 241/255, green: 243/255, blue: 247/255, alpha: 1)
+            : NSColor(srgbRed: 24/255, green: 24/255, blue: 27/255, alpha: 1)
+    }
+    static let sidebarSecondaryText = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 143/255, green: 143/255, blue: 143/255, alpha: 1)
+            : NSColor(srgbRed: 113/255, green: 113/255, blue: 123/255, alpha: 1)
+    }
+    static let sidebarHover = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 241/255, green: 243/255, blue: 247/255, alpha: 0.08)
+            : NSColor(srgbRed: 252/255, green: 252/255, blue: 252/255, alpha: 1)
+    }
+    static let sidebarSelection = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 241/255, green: 243/255, blue: 247/255, alpha: 0.11)
+            : NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+    }
+    static let sidebarSelectionBorder = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? .clear
+            : NSColor(srgbRed: 228/255, green: 228/255, blue: 231/255, alpha: 0.7)
+    }
     static let canvas = NSColor(name: nil) { appearance in
         let value: CGFloat = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 0 : 252/255
         return NSColor(srgbRed: value, green: value, blue: value, alpha: 1)

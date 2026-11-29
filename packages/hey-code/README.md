@@ -30,6 +30,8 @@ The model popup places reasoning effort beside the searchable model list. Model 
 
 Project and subagent pickers support Up/Down and Return while searching. In all three pickers, Return on “More” loads the next page and selects its first new result without opening it. Navigation during loading keeps the newer selection. Keyboard selection scrolls into view; hovering does not request a scroll, and pending searches cannot open results from the previous query.
 
+The sidebar uses 32-point project headers with trailing native disclosures, 36-point conversations, one-point row gaps, and eight-point spacing between projects. Icons start 18 points from the window edge; project and conversation titles align at 44. Clicking a project title toggles its group. Selection uses T3's white light surface and translucent dark surface, with borders only in light appearance.
+
 The project picker follows T3's compact 288-point dropdown: search first, 32-point rows, 16-point icons, and a selected-icon badge. It shrinks for short results; large lists scroll. Paths and environments remain searchable and appear in native tooltips and accessibility hints. Command and subagent pickers retain their 12-point detail lines.
 
 The project picker pins the current project above the unfiltered catalog, even when it is beyond the first page. Rust fetches that one project by its indexed ID; catalog paging keeps its original cursor and excludes the pinned duplicate. Search results still contain only matches.

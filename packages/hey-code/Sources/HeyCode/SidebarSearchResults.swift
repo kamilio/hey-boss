@@ -16,7 +16,7 @@ struct SidebarSearchResults: NSViewRepresentable {
         let table = Table()
         table.headerView = nil; table.style = .plain; table.backgroundColor = .clear
         table.rowHeight = 36; table.usesAutomaticRowHeights = false
-        table.intercellSpacing = .zero
+        table.intercellSpacing = NSSize(width: 0, height: 1)
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.allowsMultipleSelection = false; table.allowsEmptySelection = true
         let column = NSTableColumn(identifier: .init("search-result"))
@@ -162,6 +162,11 @@ struct SidebarSearchResults: NSViewRepresentable {
 private final class SearchCell: NSTableCellView {
     private let title = NSTextField(labelWithString: ""), glyph = ProjectIconView()
     var press: (() -> Bool)?
+    private var settled = false
+    override var backgroundStyle: NSView.BackgroundStyle { didSet { updateTextColor() } }
+    private func updateTextColor() {
+        title.textColor = settled && backgroundStyle != .emphasized ? CodeColor.sidebarSecondaryText.withAlphaComponent(0.7) : CodeColor.sidebarText
+    }
     override init(frame: NSRect) {
         super.init(frame: frame)
         title.font = .systemFont(ofSize: 14); title.textColor = CodeColor.text
@@ -172,7 +177,8 @@ private final class SearchCell: NSTableCellView {
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
     func configure(_ result: SearchThread) {
-        title.stringValue = result.title
+        title.stringValue = result.title; settled = ["completed", "idle"].contains(result.status)
+        title.font = .systemFont(ofSize: 14, weight: settled ? .regular : .medium); updateTextColor()
         let detail = [result.projectTitle, result.environment, result.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · ")
         toolTip = [result.title, detail, result.path].filter { !$0.isEmpty }.joined(separator: "\n")
         setAccessibilityLabel(result.title); setAccessibilityHelp(detail)

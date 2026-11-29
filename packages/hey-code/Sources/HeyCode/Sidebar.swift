@@ -63,13 +63,9 @@ public struct ProjectSidebar: View {
                         .disabled(navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProject == nil && navigation.selectedThreadID == nil))
                 }
             }.padding(.horizontal, 8).padding(.bottom, 8)
-            if let project = navigation.selectedProject {
-                HStack { Text(project.title).lineLimit(1); Spacer(); Button("All projects") { Task { await navigation.refresh() } }.buttonStyle(.plain) }
-                    .font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.bottom, 8)
-            }
             ZStack {
                 VStack(spacing: 0) {
-                    SidebarOutline(model: navigation, open: open, activate: activate).padding(.horizontal, 7)
+                    SidebarOutline(model: navigation, open: open, activate: activate).padding(.horizontal, 8)
                     if let error = navigation.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
                     if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8).disabled(navigation.isLoading) }
                 }.opacity(navigation.search.isEmpty ? 1 : 0).allowsHitTesting(navigation.search.isEmpty).accessibilityHidden(!navigation.search.isEmpty)
@@ -83,7 +79,7 @@ public struct ProjectSidebar: View {
                                 }
                             }
                         if let error = navigation.searchError { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
-                    }.padding(.horizontal, 7)
+                    }.padding(.horizontal, 8)
                 }
             }
         }.frame(minWidth: 230, idealWidth: 264, maxWidth: 330).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.sidebar))
@@ -286,8 +282,8 @@ private struct SidebarOutline: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
         let outline = Outline(); outline.headerView = nil
-        outline.style = .inset; outline.backgroundColor = .clear; outline.rowHeight = 34; outline.usesAutomaticRowHeights = false; outline.intercellSpacing = NSSize(width: 0, height: 2)
-        outline.indentationPerLevel = 22; outline.selectionHighlightStyle = .regular; outline.allowsEmptySelection = true
+        outline.style = .plain; outline.backgroundColor = .clear; outline.rowHeight = 36; outline.usesAutomaticRowHeights = false; outline.intercellSpacing = NSSize(width: 0, height: 1)
+        outline.indentationPerLevel = 0; outline.selectionHighlightStyle = .regular; outline.allowsEmptySelection = true
         outline.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         let column = NSTableColumn(identifier: .init("conversation")); column.resizingMask = .autoresizingMask; outline.addTableColumn(column); outline.outlineTableColumn = column
         outline.delegate = context.coordinator; outline.dataSource = context.coordinator
@@ -351,7 +347,32 @@ private struct SidebarOutline: NSViewRepresentable {
     }
     private final class Outline: NSOutlineView {
         var clicking = false
+        private func contentRect(atRow row: Int) -> NSRect {
+            var rect = rect(ofRow: row)
+            rect.size.height -= intercellSpacing.height
+            if row > 0, item(atRow: row) is ProjectGroup { rect.origin.y += 8; rect.size.height -= 8 }
+            return rect
+        }
+        override func frameOfCell(atColumn column: Int, row: Int) -> NSRect {
+            var rect = contentRect(atRow: row)
+            if item(atRow: row) is ProjectGroup { rect.size.width -= 26 }
+            else if item(atRow: row) is MoreNode { rect.origin.x += 36; rect.size.width -= 36 }
+            return rect
+        }
+        override func frameOfOutlineCell(atRow row: Int) -> NSRect {
+            guard item(atRow: row) is ProjectGroup else { return .zero }
+            let rect = contentRect(atRow: row)
+            return NSRect(x: rect.maxX - 22, y: rect.midY - 6, width: 12, height: 12)
+        }
         override func mouseDown(with event: NSEvent) {
+            let point = convert(event.locationInWindow, from: nil)
+            let clickedRow = row(at: point)
+            if let group = item(atRow: clickedRow) as? ProjectGroup,
+               contentRect(atRow: clickedRow).contains(point), !frameOfOutlineCell(atRow: clickedRow).contains(point) {
+                window?.makeFirstResponder(self)
+                if isItemExpanded(group) { collapseItem(group) } else { expandItem(group) }
+                return
+            }
             clicking = true
             super.mouseDown(with: event)
             clicking = false
@@ -395,11 +416,27 @@ private struct SidebarOutline: NSViewRepresentable {
             return index < group.threads.count ? group.threads[index] : group.more
         }
         func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool { item is ProjectGroup }
-        func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? { SidebarRow() }
+        func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
+            guard let group = item as? ProjectGroup else { return 36 }
+            return group === owner.model.groups.first ? 32 : 40
+        }
+        func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
+            let row = SidebarRow()
+            if let group = item as? ProjectGroup { row.topInset = group === owner.model.groups.first ? 0 : 8; row.cornerRadius = 8 }
+            return row
+        }
         func outlineViewItemDidExpand(_ notification: Notification) {
             guard !applying, let group = notification.userInfo?["NSObject"] as? ProjectGroup else { return }
             collapsed.remove(group.project.id)
             if !group.loaded { Task { await owner.model.load(group) } }
+            else if let outline, let thread = group.threads.first(where: { $0.thread.id == owner.model.selectedThreadID }) {
+                let row = outline.row(forItem: thread)
+                if row >= 0 {
+                    applying = true
+                    outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                    applying = false
+                }
+            }
         }
         func outlineViewItemDidCollapse(_ notification: Notification) {
             if !applying, let group = notification.userInfo?["NSObject"] as? ProjectGroup { collapsed.insert(group.project.id) }
@@ -446,35 +483,50 @@ private struct SidebarOutline: NSViewRepresentable {
 }
 
 final class SidebarRow: NSTableRowView {
+    var topInset: CGFloat = 0
+    var cornerRadius: CGFloat = 6
     private var hovered = false
-    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { isSelected || hovered ? .emphasized : .normal }
+    override var isSelected: Bool { didSet { updateContentStyle(); needsDisplay = true } }
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        (subview as? NSTableCellView)?.backgroundStyle = interiorBackgroundStyle
+    }
+    private func updateContentStyle() {
+        for case let cell as NSTableCellView in subviews { cell.backgroundStyle = interiorBackgroundStyle }
+    }
+    private var surface: NSRect {
+        var rect = NSRect(x: visibleRect.minX, y: bounds.minY, width: visibleRect.width, height: bounds.height - topInset)
+        if isFlipped { rect.origin.y += topInset }
+        return rect
+    }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         for area in trackingAreas { removeTrackingArea(area) }
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self))
     }
-    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
-    override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+    override func mouseEntered(with event: NSEvent) { hovered = true; updateContentStyle(); needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; updateContentStyle(); needsDisplay = true }
     override func drawSelection(in dirtyRect: NSRect) {
-        let rect = NSRect(x: visibleRect.minX, y: bounds.minY, width: visibleRect.width, height: bounds.height).insetBy(dx: 0.5, dy: 1)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
-        NSColor.labelColor.withAlphaComponent(0.07).setFill(); path.fill()
-        NSColor.separatorColor.withAlphaComponent(0.35).setStroke(); path.lineWidth = 0.5; path.stroke()
+        CodeColor.sidebarSelection.setFill()
+        NSBezierPath(roundedRect: surface, xRadius: cornerRadius, yRadius: cornerRadius).fill()
+        CodeColor.sidebarSelectionBorder.setStroke()
+        let border = NSBezierPath(roundedRect: surface.insetBy(dx: 0.5, dy: 0.5), xRadius: cornerRadius - 0.5, yRadius: cornerRadius - 0.5)
+        border.lineWidth = 1; border.stroke()
     }
     override func drawBackground(in dirtyRect: NSRect) {
         if hovered && !isSelected {
-            NSColor.labelColor.withAlphaComponent(0.035).setFill()
-            let rect = NSRect(x: visibleRect.minX, y: bounds.minY, width: visibleRect.width, height: bounds.height).insetBy(dx: 0.5, dy: 1)
-            NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).fill()
+            CodeColor.sidebarHover.setFill()
+            NSBezierPath(roundedRect: surface, xRadius: cornerRadius, yRadius: cornerRadius).fill()
         }
     }
 }
 
 private final class SidebarCell: NSTableCellView {
     let label = NSTextField(labelWithString: ""), glyph = ProjectIconView(), dot = NSView()
-    var bold = false
+    var bold = false, active = false, attention = false
     override var backgroundStyle: NSView.BackgroundStyle {
-        didSet { label.textColor = backgroundStyle == .emphasized || bold ? CodeColor.text : .secondaryLabelColor }
+        didSet { updateTextColor() }
     }
     override init(frame: NSRect) {
         super.init(frame: frame); label.lineBreakMode = .byTruncatingTail; label.maximumNumberOfLines = 1
@@ -484,21 +536,25 @@ private final class SidebarCell: NSTableCellView {
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
     func configure(title: String, status: String?, project: Project? = nil) {
-        bold = project != nil; label.stringValue = title; label.font = .systemFont(ofSize: 14, weight: bold ? .medium : .regular)
-        label.textColor = backgroundStyle == .emphasized || bold ? CodeColor.text : .secondaryLabelColor
+        bold = project != nil; active = ["running", "starting", "queued", "waiting", "failed"].contains(status ?? "")
+        attention = ["waiting", "failed"].contains(status ?? ""); label.stringValue = title
+        updateTextColor()
         glyph.isHidden = !bold
         if let project { glyph.configure(project) }
         else { glyph.reset() }
-        dot.isHidden = !["running", "starting", "queued", "waiting", "failed"].contains(status ?? "")
+        dot.isHidden = !active
         dot.layer?.backgroundColor = (status == "waiting" ? NSColor.systemOrange : status == "failed" ? .systemRed : .systemGreen).cgColor
         setAccessibilityLabel(status.map { "\(title), \($0)" } ?? title)
     }
+    private func updateTextColor() {
+        label.font = .systemFont(ofSize: 14, weight: bold || attention || (superview as? NSTableRowView)?.isSelected == true ? .medium : .regular)
+        label.textColor = backgroundStyle == .emphasized || attention ? CodeColor.sidebarText : CodeColor.sidebarText.withAlphaComponent(bold ? 0.9 : 0.75)
+    }
     override func layout() {
-        super.layout(); glyph.frame = NSRect(x: 0, y: (bounds.height - 16) / 2, width: 16, height: 16)
-        let textX: CGFloat = bold ? 24 : 2
+        super.layout(); glyph.frame = NSRect(x: 10, y: (bounds.height - 16) / 2, width: 16, height: 16)
         let trailing = min(bounds.maxX, visibleRect.maxX)
-        label.frame = NSRect(x: textX, y: (bounds.height - 20) / 2, width: max(0, trailing - textX - 22), height: 20)
-        dot.frame = NSRect(x: trailing - 14, y: 14, width: 5, height: 5)
+        label.frame = NSRect(x: 36, y: (bounds.height - 20) / 2, width: max(0, trailing - 36 - (active ? 24 : 10)), height: 20)
+        dot.frame = NSRect(x: trailing - 15, y: (bounds.height - 5) / 2, width: 5, height: 5)
     }
 }
 
