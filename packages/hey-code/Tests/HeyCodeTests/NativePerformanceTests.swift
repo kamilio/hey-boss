@@ -248,6 +248,53 @@ final class NativePerformanceTests: XCTestCase {
             _ = try await waitForPaint(window, containing: visibleText)
             scroll.append(milliseconds(scrollStart.duration(to: .now)))
         }
+        conversation.actions.send = { _, _, _ in XCTFail("Page navigation must not send a message") }
+        window.makeKeyAndOrderFront(nil)
+        try await Task.sleep(for: .milliseconds(100))
+        let composer = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.makeFirstResponder(composer))
+        let clip = try XCTUnwrap(table.enclosingScrollView).contentView
+        let motionRow = table.rows(in: clip.bounds).location
+        let motionOffset = table.rect(ofRow: motionRow).minY - clip.bounds.minY
+        let motionRevision = conversation.revision
+        let motionStart = ContinuousClock.now
+        var updateTimes: [Double] = []
+        updateTimes.reserveCapacity(256)
+        var previousOrigin = clip.bounds.origin
+        let observer = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: nil) { _ in
+            MainActor.assumeIsolated {
+                guard clip.bounds.origin != previousOrigin else { return }
+                previousOrigin = clip.bounds.origin
+                if updateTimes.count < 2048 { updateTimes.append(self.milliseconds(motionStart.duration(to: .now))) }
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        func pageEvent(_ type: NSEvent.EventType) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: "\u{f72c}", charactersIgnoringModifiers: "\u{f72c}", isARepeat: false, keyCode: 116))
+            window.sendEvent(event)
+        }
+        try pageEvent(.keyDown)
+        try await Task.sleep(for: .seconds(1))
+        let motionDuration = milliseconds(motionStart.duration(to: .now))
+        try pageEvent(.keyUp)
+        NotificationCenter.default.removeObserver(observer)
+        XCTAssertGreaterThan(updateTimes.count, 10, "A held page key must deliver continuing native scroll updates")
+        XCTAssertLessThan(updateTimes.count, 2048, "The bounded cadence sample buffer must not overflow")
+        XCTAssertGreaterThan(table.rect(ofRow: motionRow).minY - clip.bounds.minY - motionOffset, clip.bounds.height, "Holding must move farther than the initial page")
+        XCTAssertEqual(conversation.revision, motionRevision, "Page motion must not reload the transcript")
+        XCTAssertEqual(conversation.items.count, 80)
+        let motionRows = descendants(table).filter { $0 is NSTableRowView }.count
+        XCTAssertLessThan(motionRows, 35)
+        // Settle any deferred row measurement before checking that the released key stays still.
+        try await Task.sleep(for: .milliseconds(80))
+        let releasedRow = table.rows(in: clip.bounds).location
+        let releasedOffset = table.rect(ofRow: releasedRow).minY - clip.bounds.minY
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(table.rect(ofRow: releasedRow).minY - clip.bounds.minY, releasedOffset, accuracy: 1)
+        let boundaries = [0] + updateTimes + [motionDuration]
+        let updateGaps = zip(boundaries, boundaries.dropFirst()).map { $0.1 - $0.0 }.sorted()
+        let motionMetrics: [String: Any] = ["measurement": "Native clip-origin notification cadence during initial page animation and a held PageUp over long excerpts; gaps include startup and the final interval before key release; excludes GPU presentation and is not display-frame timing", "heldDurationMs": motionDuration, "clipUpdates": updateTimes.count, "keyToFirstClipUpdateMs": try XCTUnwrap(updateTimes.first), "clipUpdateGapP95Ms": updateGaps[updateGaps.count * 95 / 100], "maxClipUpdateGapMs": try XCTUnwrap(updateGaps.last), "retainedMessages": conversation.items.count, "liveNativeRows": motionRows]
+        print("NATIVE_PAGE_MOTION_PERFORMANCE " + String(decoding: try JSONSerialization.data(withJSONObject: motionMetrics, options: [.sortedKeys]), as: UTF8.self))
         for sample in 0..<20 {
             let start = ContinuousClock.now
             await conversation.open(sample % 2 == 0 ? "other" : "t")

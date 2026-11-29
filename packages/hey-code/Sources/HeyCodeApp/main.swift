@@ -638,7 +638,9 @@ import HeyCode
                   let editor = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }),
                   let transcript = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "conversation-transcript" })?.enclosingScrollView,
                   let pageUp = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72c}", charactersIgnoringModifiers: "\u{f72c}", isARepeat: false, keyCode: 116),
-                  let pageDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72d}", charactersIgnoringModifiers: "\u{f72d}", isARepeat: false, keyCode: 121) else { throw CodeError(message: "Page scrolling fixture is unavailable") }
+                  let pageDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72d}", charactersIgnoringModifiers: "\u{f72d}", isARepeat: false, keyCode: 121),
+                  let releaseUp = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72c}", charactersIgnoringModifiers: "\u{f72c}", isARepeat: false, keyCode: 116),
+                  let releaseDown = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\u{f72d}", charactersIgnoringModifiers: "\u{f72d}", isARepeat: false, keyCode: 121) else { throw CodeError(message: "Page scrolling fixture is unavailable") }
             window.makeFirstResponder(editor)
             let selection = NSRange(location: 10, length: 5)
             editor.setSelectedRange(selection)
@@ -647,12 +649,37 @@ import HeyCode
                 try await Task.sleep(for: .milliseconds(200))
                 let latest = transcript.contentView.bounds.minY
                 try await capture(window, path: directory + "/native-composer-page-latest-\(theme).png")
-                window.sendEvent(pageUp); try await Task.sleep(for: .milliseconds(200))
+                window.sendEvent(pageUp); window.sendEvent(releaseUp)
+                try await Task.sleep(for: .milliseconds(60))
+                try await capture(window, path: directory + "/native-composer-page-moving-\(theme).png")
+                try await Task.sleep(for: .milliseconds(140))
                 guard transcript.contentView.bounds.minY < latest - 100, window.firstResponder === editor, editor.selectedRange() == selection else { throw CodeError(message: "PageUp did not preserve editing while reading earlier replies") }
                 try await capture(window, path: directory + "/native-composer-page-earlier-\(theme).png")
-                window.sendEvent(pageDown); try await Task.sleep(for: .milliseconds(200))
+                window.sendEvent(pageDown); window.sendEvent(releaseDown); try await Task.sleep(for: .milliseconds(200))
                 guard abs(transcript.contentView.bounds.minY - latest) < 1, editor.selectedRange() == selection else { throw CodeError(message: "PageDown did not return to the latest reply") }
             }
+            // Window activation needs the real application event loop, which XCTest does not run.
+            try await store.write(["messages": [["threadId": "core-0", "id": "b", "kind": "assistant", "text": String(repeating: "Keep the conversation ready while reading earlier replies.\n\n", count: 120)]]])
+            await conversation.open("core-0")
+            window.makeKeyAndOrderFront(nil); window.makeFirstResponder(editor)
+            try await Task.sleep(for: .milliseconds(250))
+            guard window.isKeyWindow else { throw CodeError(message: "Native page motion check requires an active window") }
+            window.sendEvent(pageUp); try await Task.sleep(for: .milliseconds(250))
+            guard transcript.contentView.bounds.minY > 100,
+                  transcript.contentView.bounds.maxY < (transcript.documentView?.bounds.maxY ?? 0) - 100 else { throw CodeError(message: "Held page motion did not remain inside the transcript") }
+            let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+            other.isReleasedWhenClosed = false; other.makeKeyAndOrderFront(nil)
+            guard other.isKeyWindow else { throw CodeError(message: "Native page motion check could not switch windows") }
+            let stopped = transcript.contentView.bounds.minY
+            try await Task.sleep(for: .milliseconds(250))
+            guard abs(transcript.contentView.bounds.minY - stopped) < 1 else { throw CodeError(message: "Held page motion continued in an inactive window") }
+            other.close(); window.makeKeyAndOrderFront(nil)
+            try await Task.sleep(for: .milliseconds(250))
+            guard abs(transcript.contentView.bounds.minY - stopped) < 1 else { throw CodeError(message: "An old held key resumed after returning to its window") }
+            window.sendEvent(releaseUp)
+            print("NATIVE_PAGE_WINDOW_DEACTIVATION passed")
+            try await store.write(["messages": [["threadId": "core-0", "id": "b", "kind": "assistant", "text": longReply]]])
+            await conversation.open("core-0")
             let monogramNames = ["नमस्ते", "Aↁz", "A৴z", "A𐄇z", "ᄀ ᅡ", "Café", "Design system"]
             try await store.write(["projects": monogramNames.enumerated().map { ["id": "monogram-\($0.offset)", "title": $0.element, "environment": "Icon typography"] }])
             await navigation.refresh()

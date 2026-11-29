@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import CoreText
+import QuartzCore
 
 public struct ConversationView: View {
     @Bindable var model: ConversationModel
@@ -94,7 +95,7 @@ public struct ConversationView: View {
             Task { if showStop { await model.stop() } else { await model.send(alternate: alternate) } }
         }
         return VStack(spacing: 0) {
-            ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.actions.send != nil && model.thread != nil && !model.loading, focusRequest: model.composerFocusRequest, history: model.items, pageScroll: { transcriptScroll.coordinator?.pageScroll(up: $0) }, readPrompt: { threadID, itemID in
+            ComposerField(text: $model.draft, threadID: model.thread?.id, enabled: model.actions.send != nil && model.thread != nil && !model.loading, focusRequest: model.composerFocusRequest, history: model.items, transcriptScroll: transcriptScroll, readPrompt: { threadID, itemID in
                 do {
                     let result: FullItem = try await model.store.call(["op": "item", "threadId": threadID, "itemId": itemID])
                     guard !Task.isCancelled, model.thread?.id == threadID else { return nil }
@@ -209,7 +210,7 @@ private struct ComposerField: NSViewRepresentable {
     let enabled: Bool
     let focusRequest: Int
     let history: [TranscriptItem]
-    let pageScroll: (Bool) -> Void
+    let transcriptScroll: TranscriptTable.ScrollTarget
     let readPrompt: (String, String) async -> String?
     let send: (Bool) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -227,7 +228,7 @@ private struct ComposerField: NSViewRepresentable {
         // sizeThatFits owns width; clip-view autoresizing can reenter text layout during measurement.
         editor.isHorizontallyResizable = false; editor.isVerticallyResizable = true
         editor.layoutManager?.allowsNonContiguousLayout = true
-        editor.textContainer?.widthTracksTextView = true; editor.delegate = context.coordinator; editor.send = send; editor.pageScroll = pageScroll
+        editor.textContainer?.widthTracksTextView = true; editor.delegate = context.coordinator; editor.send = send; editor.transcriptScroll = transcriptScroll
         editor.setAccessibilityLabel("Message"); editor.setAccessibilityIdentifier("message-composer")
         scroll.documentView = editor
         // NSTextView can move its origin while configuring itself before attachment.
@@ -237,6 +238,7 @@ private struct ComposerField: NSViewRepresentable {
         context.coordinator.owner = self
         guard let editor = scroll.documentView as? Editor else { return }
         if editor.threadID != threadID {
+            editor.transcriptScroll?.coordinator?.cancelPageScroll()
             editor.endRecall()
             editor.threadID = threadID; editor.pendingFocus = false; editor.undoManager?.removeAllActions()
             editor.setSelectedRange(NSRange(location: 0, length: 0))
@@ -245,7 +247,7 @@ private struct ComposerField: NSViewRepresentable {
         if editor.string != text { editor.endRecall(); editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
         editor.history = history; editor.readPrompt = readPrompt
         if !enabled { editor.endRecall() }
-        editor.isEditable = enabled; editor.send = send; editor.pageScroll = pageScroll
+        editor.isEditable = enabled; editor.send = send; editor.transcriptScroll = transcriptScroll
         editor.placeholder = enabled ? "Ask anything…" : "Read-only conversation"
         if editor.focusRequest != focusRequest {
             editor.focusRequest = focusRequest
@@ -291,7 +293,20 @@ private struct ComposerField: NSViewRepresentable {
         }
         var placeholder = "Ask anything…" { didSet { if oldValue != placeholder { needsDisplay = true } } }
         var send: ((Bool) -> Void)?
-        var pageScroll: ((Bool) -> Void)?
+        var transcriptScroll: TranscriptTable.ScrollTarget?
+        override func resignFirstResponder() -> Bool {
+            let resigned = super.resignFirstResponder()
+            if resigned { transcriptScroll?.coordinator?.releasePageKey() }
+            return resigned
+        }
+        override func flagsChanged(with event: NSEvent) {
+            if !event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty { transcriptScroll?.coordinator?.releasePageKey() }
+            super.flagsChanged(with: event)
+        }
+        override func keyUp(with event: NSEvent) {
+            if [116, 121].contains(event.keyCode) { transcriptScroll?.coordinator?.releasePageKey(up: event.keyCode == 116); return }
+            super.keyUp(with: event)
+        }
         override func draw(_ dirtyRect: NSRect) {
             let context = NSGraphicsContext.current?.cgContext
             context?.saveGState(); context?.setShouldSmoothFonts(false)
@@ -304,13 +319,17 @@ private struct ComposerField: NSViewRepresentable {
         }
         override func keyDown(with event: NSEvent) {
             let flags = event.modifierFlags
-            if [116, 121].contains(event.keyCode), flags.intersection([.command, .control, .option, .shift]).isEmpty,
-               !hasMarkedText(), let scroll = enclosingScrollView, let pageScroll {
-                let up = event.keyCode == 116, visible = scroll.documentVisibleRect
-                if up ? visible.minY <= bounds.minY + 1 : visible.maxY >= bounds.maxY - 1 {
-                    pageScroll(up)
-                    return
+            if !flags.intersection([.command, .control, .option, .shift]).isEmpty { transcriptScroll?.coordinator?.releasePageKey() }
+            if [116, 121].contains(event.keyCode) {
+                if flags.intersection([.command, .control, .option, .shift]).isEmpty,
+                   !hasMarkedText(), let scroll = enclosingScrollView, let coordinator = transcriptScroll?.coordinator {
+                    let up = event.keyCode == 116, visible = scroll.documentVisibleRect
+                    if up ? visible.minY <= bounds.minY + 1 : visible.maxY >= bounds.maxY - 1 {
+                        coordinator.pageScroll(up: up)
+                        return
+                    }
                 }
+                transcriptScroll?.coordinator?.releasePageKey()
             }
             if [115, 119].contains(event.keyCode), flags.intersection([.command, .control, .option]).isEmpty, !hasMarkedText() {
                 // T3 uses the browser's Mac line-boundary behavior, which matches NSTextView.
@@ -434,23 +453,37 @@ private struct TranscriptTable: NSViewRepresentable {
     let model: ConversationModel
     let scrollTarget: ScrollTarget
     @MainActor final class ScrollTarget { weak var coordinator: Coordinator? }
+    @MainActor final class ScrollView: NSScrollView {
+        weak var coordinator: Coordinator?
+        override func scrollWheel(with event: NSEvent) {
+            coordinator?.cancelPageScroll()
+            super.scrollWheel(with: event)
+        }
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            if window !== newWindow { coordinator?.cancelPageScroll() }
+            super.viewWillMove(toWindow: newWindow)
+        }
+    }
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
+        let scroll = ScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
         let table = NSTableView(); table.headerView = nil; table.backgroundColor = .clear; table.selectionHighlightStyle = .none
         table.intercellSpacing = NSSize(width: 0, height: 8); table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         let column = NSTableColumn(identifier: .init("transcript")); column.resizingMask = .autoresizingMask; table.addTableColumn(column)
         table.delegate = context.coordinator; table.dataSource = context.coordinator
         table.setAccessibilityIdentifier("conversation-transcript"); scroll.documentView = table
         context.coordinator.table = table; context.coordinator.scroll = scroll
+        scroll.coordinator = context.coordinator
         scrollTarget.coordinator = context.coordinator
         scroll.contentView.postsBoundsChangedNotifications = true
         scroll.contentView.postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.viewportChanged), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.viewportResized), name: NSView.frameDidChangeNotification, object: scroll.contentView)
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.userScrolled), name: NSScrollView.didLiveScrollNotification, object: scroll)
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.windowResignedKey), name: NSWindow.didResignKeyNotification, object: nil)
         return scroll
     }
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) { coordinator.cancelPageScroll() }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator; c.owner = self
         guard c.revision != model.revision, let table = c.table else { return }
@@ -460,6 +493,7 @@ private struct TranscriptTable: NSViewRepresentable {
         position.bottom = model.scrollToLatest || (model.followsLatest && position.bottom)
         c.pendingPosition = position; c.restoringViewport = true
         let switchedThread = c.threadID != model.thread?.id
+        if switchedThread { c.cancelPageScroll() }
         c.threadID = model.thread?.id; c.items = model.items; c.revision = model.revision
         let ids = Set(model.items.map(\.id))
         if switchedThread { c.cache.removeAll(); c.heights.removeAll(); c.expanded.removeAll() }
@@ -495,6 +529,13 @@ private struct TranscriptTable: NSViewRepresentable {
         var restoringViewport = false
         var lastViewport: NSRect?
         var detailWindow: NSWindow?
+        struct PageMotion {
+            let up: Bool, started: CFTimeInterval, distance: CGFloat
+            var keyHeld = true, progress: CGFloat = 0
+            var lastFrame: CFTimeInterval
+        }
+        var pageMotion: PageMotion?
+        var pageDisplayLink: CADisplayLink?
         init(_ owner: TranscriptTable) { self.owner = owner }
         deinit { NotificationCenter.default.removeObserver(self) }
         @objc func viewportResized() {
@@ -507,7 +548,11 @@ private struct TranscriptTable: NSViewRepresentable {
             }
             scheduleReflow()
         }
-        @objc func userScrolled() {
+        @objc func windowResignedKey(_ notification: Notification) {
+            if notification.object as? NSWindow === scroll?.window { cancelPageScroll() }
+        }
+        @objc func userScrolled(_ notification: Notification? = nil) {
+            if notification != nil { cancelPageScroll() }
             guard !applying, revision == owner.model.revision, !owner.model.loading else { return }
             let position = position()
             owner.model.followsLatest = position.bottom && !owner.model.hasNewer
@@ -518,7 +563,60 @@ private struct TranscriptTable: NSViewRepresentable {
             guard let table, let scroll, revision == owner.model.revision, !owner.model.loading else { return }
             let viewport = scroll.contentView.bounds
             let distance = max(0, viewport.height - 36)
-            let y = min(max(0, table.bounds.maxY - viewport.height), max(0, viewport.minY + (up ? -distance : distance)))
+            guard distance > 0, up ? viewport.minY > 1 : viewport.maxY < table.bounds.maxY - 1 else { return }
+            if let motion = pageMotion, motion.keyHeld, motion.up == up { return }
+            cancelPageScroll()
+            let now = CACurrentMediaTime()
+            pageMotion = PageMotion(up: up, started: now, distance: distance, lastFrame: now)
+            // Release follow before the first small animation frame, including pending resize restoration.
+            owner.model.followsLatest = false
+            if pendingPosition != nil { pendingPosition?.bottom = false }
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                pageMotion?.progress = 1
+                movePage(by: up ? -distance : distance)
+            }
+            let link = scroll.displayLink(target: self, selector: #selector(pageFrame))
+            pageDisplayLink = link; link.add(to: .main, forMode: .common)
+        }
+        func releasePageKey(up: Bool? = nil) {
+            guard var motion = pageMotion, up == nil || up == motion.up else { return }
+            motion.keyHeld = false; pageMotion = motion
+            if motion.progress >= 1 || CACurrentMediaTime() - motion.started >= 0.15 { cancelPageScroll() }
+        }
+        func cancelPageScroll() {
+            pageDisplayLink?.invalidate(); pageDisplayLink = nil; pageMotion = nil
+        }
+        @objc func pageFrame(_ link: CADisplayLink) {
+            guard var motion = pageMotion, scroll?.window != nil, threadID == owner.model.thread?.id, !owner.model.loading else { cancelPageScroll(); return }
+            guard revision == owner.model.revision else { return }
+            let now = link.timestamp, elapsed = max(0, now - motion.started)
+            let progress = Self.pageEase(min(1, elapsed / 0.15))
+            var delta = motion.distance * max(0, progress - motion.progress)
+            motion.progress = max(progress, motion.progress)
+            if motion.keyHeld, elapsed > 0.15 {
+                let frameTime = max(0, now - max(motion.lastFrame, motion.started + 0.15))
+                let speed = max(0, (scroll?.contentView.bounds.height ?? 0) - 36) / 0.15 * (1 + min((elapsed - 0.15) / 0.4, 1))
+                delta += speed * frameTime
+            }
+            motion.lastFrame = now; pageMotion = motion
+            let before = scroll?.contentView.bounds.minY
+            if delta > 0 { movePage(by: motion.up ? -delta : delta) }
+            if (!motion.keyHeld && progress >= 1) || (delta > 0 && scroll?.contentView.bounds.minY == before) { cancelPageScroll() }
+        }
+        static func pageEase(_ progress: Double) -> CGFloat {
+            // T3's cubic-bezier(.42, 0, .58, 1).
+            var t = progress
+            for _ in 0..<5 {
+                let error = ((0.52 * t - 0.78) * t + 1.26) * t - progress
+                if abs(error) < 0.0001 { break }
+                t = min(1, max(0, t - error / ((1.56 * t - 1.56) * t + 1.26)))
+            }
+            return (-2 * t + 3) * t * t
+        }
+        func movePage(by delta: CGFloat) {
+            guard let table, let scroll else { return }
+            let viewport = scroll.contentView.bounds
+            let y = min(max(0, table.bounds.maxY - viewport.height), max(0, viewport.minY + delta))
             scroll.contentView.scroll(to: NSPoint(x: viewport.minX, y: y))
             scroll.reflectScrolledClipView(scroll.contentView)
             userScrolled()
@@ -612,8 +710,9 @@ private struct TranscriptTable: NSViewRepresentable {
         func position() -> Position {
             guard let table, let scroll else { return Position(id: nil, offset: 0, bottom: true) }
             let row = firstVisibleRow()
-            return Position(id: row.map { items[$0].id }, offset: row.map { scroll.contentView.bounds.minY - table.rect(ofRow: $0).minY } ?? 0,
-                            bottom: scroll.contentView.bounds.maxY >= table.bounds.maxY - 60)
+            let bottom = pageMotion.map { !$0.up && scroll.contentView.bounds.maxY >= table.bounds.maxY - 1 }
+                ?? (scroll.contentView.bounds.maxY >= table.bounds.maxY - 60)
+            return Position(id: row.map { items[$0].id }, offset: row.map { scroll.contentView.bounds.minY - table.rect(ofRow: $0).minY } ?? 0, bottom: bottom)
         }
         func restore(_ position: Position) {
             guard let table, let scroll else { return }
