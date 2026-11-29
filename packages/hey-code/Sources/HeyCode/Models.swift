@@ -373,6 +373,8 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     public var actions = ChatActions()
     public var models: [ChatModel] = []
     public private(set) var thread: ThreadSummary? { didSet { updateStopPhase(previousThreadID: oldValue?.id) } }
+    public private(set) var project: Project?
+    public private(set) var parentTitle: String?
     public private(set) var subagents: [ThreadSummary] = []
     public private(set) var hasMoreSubagents = false
     public private(set) var items: [TranscriptItem] = []
@@ -454,7 +456,8 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
             guard current == generation else { return }
             guard let thread = detail.thread else { throw CodeError(message: "This conversation is no longer available") }
             let previousID = self.thread?.id
-            self.thread = thread; subagents = detail.subagents; hasMoreSubagents = detail.hasMoreSubagents; items = page.items
+            self.thread = thread; project = detail.project; parentTitle = detail.parentTitle
+            subagents = detail.subagents; hasMoreSubagents = detail.hasMoreSubagents; items = page.items
             if drafts[id] == nil { drafts[id] = (saved?.text ?? "", 0) }
             if let previousID { discardSavedDraft(previousID) }
             hasOlder = page.hasOlder; hasNewer = page.hasNewer; followsLatest = true; scrollToLatest = true; revision += 1
@@ -513,7 +516,8 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         do {
             let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
             guard current == generation, version == revision else { refreshAgain = refreshAgain || (thread?.id == id); return }
-            thread = detail.thread; subagents = detail.subagents; hasMoreSubagents = detail.hasMoreSubagents
+            thread = detail.thread; project = detail.project; parentTitle = detail.parentTitle
+            subagents = detail.subagents; hasMoreSubagents = detail.hasMoreSubagents
             guard !loading else { refreshAfterLoading = true; return }
             let follow = followsLatest && !hasNewer
             var request: [String: Any] = ["op": "messages", "threadId": id, "limit": follow ? max(80, items.count) : max(1, items.count)]

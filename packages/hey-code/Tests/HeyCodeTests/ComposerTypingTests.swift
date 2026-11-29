@@ -312,7 +312,7 @@ final class ComposerTypingTests: XCTestCase {
                 let host = NSHostingView(rootView: HeyCodeWorkspace(navigation: navigation, conversation: model))
                 host.sizingOptions = []; window.contentView = host
             } else {
-                let host = NSHostingView(rootView: ConversationView(model: model, openSubagent: { _ in }))
+                let host = NSHostingView(rootView: ConversationView(model: model) { _ in })
                 host.sizingOptions = []; window.contentView = host
             }
             window.makeKeyAndOrderFront(nil)

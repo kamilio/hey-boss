@@ -12,7 +12,6 @@ enum CodeIcon {
     static let send = load("arrow-up")
     static let steer = load("corner-up-right")
     static let queue = load("list-plus")
-    static let parent = load("corner-up-left")
     static let refresh = load("rotate-cw")
     static let more = load("ellipsis")
     static let goal = load("target")

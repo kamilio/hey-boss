@@ -271,13 +271,16 @@ impl Store {
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
     }
     fn thread(&self, id: &str) -> Result<Value> {
-        let value=self.db.query_row("SELECT id,project_id,title,provider,status,updated_at,goal,parent_id,model,effort FROM threads WHERE id=?1",[id],|r|{
+        let (value, project, parent_title)=self.db.query_row("SELECT t.id,t.project_id,t.title,t.provider,t.status,t.updated_at,t.goal,t.parent_id,t.model,t.effort,p.id,p.title,p.path,p.environment,p.icon_path,parent.title FROM threads AS t LEFT JOIN projects AS p ON p.id=t.project_id LEFT JOIN threads AS parent ON parent.id=t.parent_id WHERE t.id=?1",[id],|r|{
             let goal:Option<String>=r.get(6)?;
-            Ok(json!({"id":r.get::<_,String>(0)?,"projectId":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"provider":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"updatedAt":r.get::<_,i64>(5)?,"goal":goal.and_then(|g|serde_json::from_str::<Value>(&g).ok()),"parentId":r.get::<_,Option<String>>(7)?,"model":r.get::<_,Option<String>>(8)?,"effort":r.get::<_,Option<String>>(9)?}))
-        }).optional()?;
+            let project=if let Some(project_id)=r.get::<_,Option<String>>(10)? {
+                json!({"id":project_id,"title":r.get::<_,String>(11)?,"path":r.get::<_,String>(12)?,"environment":r.get::<_,String>(13)?,"iconPath":r.get::<_,Option<String>>(14)?})
+            } else { Value::Null };
+            Ok((json!({"id":r.get::<_,String>(0)?,"projectId":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"provider":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"updatedAt":r.get::<_,i64>(5)?,"goal":goal.and_then(|g|serde_json::from_str::<Value>(&g).ok()),"parentId":r.get::<_,Option<String>>(7)?,"model":r.get::<_,Option<String>>(8)?,"effort":r.get::<_,Option<String>>(9)?}),project,r.get::<_,Option<String>>(15)?))
+        }).optional()?.unwrap_or((Value::Null, Value::Null, None));
         let children = self.subagents(&json!({"parentId":id,"limit":2}))?;
         Ok(
-            json!({"thread":value,"subagents":children["items"],"hasMoreSubagents":children["hasMore"]}),
+            json!({"thread":value,"project":project,"parentTitle":parent_title,"subagents":children["items"],"hasMoreSubagents":children["hasMore"]}),
         )
     }
     fn subagents(&self, v: &Value) -> Result<Value> {
@@ -1013,6 +1016,44 @@ mod tests {
 #[cfg(test)]
 mod metadata_tests {
     use super::*;
+    #[test]
+    fn thread_breadcrumbs_follow_metadata_without_requiring_related_rows() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        store.call(&json!({"op":"write","projects":[{"id":"p","title":"Project","path":"/work/native","environment":"Mac","iconPath":"icons/project.png"},{"id":"q","title":"Moved project"}],"threads":[{"id":"parent","projectId":"p","title":"Parent title","provider":"codex"},{"id":"child","projectId":"p","title":"Child","provider":"claude","parentId":"parent"}]})).unwrap();
+        let root = store.call(&json!({"op":"thread","id":"parent"})).unwrap();
+        assert_eq!(root["project"], json!({"id":"p","title":"Project","path":"/work/native","environment":"Mac","iconPath":"icons/project.png"}));
+        assert!(root["parentTitle"].is_null());
+        let child = store.call(&json!({"op":"thread","id":"child"})).unwrap();
+        assert_eq!(child["project"], root["project"]);
+        assert_eq!(child["parentTitle"], "Parent title");
+
+        store.call(&json!({"op":"write","projects":[{"id":"p","title":"Renamed project"}],"threads":[{"id":"parent","projectId":"p","title":"Renamed parent","provider":"codex"}]})).unwrap();
+        let renamed = store.call(&json!({"op":"thread","id":"child"})).unwrap();
+        assert_eq!(renamed["project"]["title"], "Renamed project");
+        assert_eq!(renamed["project"]["iconPath"], "icons/project.png");
+        assert_eq!(renamed["parentTitle"], "Renamed parent");
+        store.call(&json!({"op":"write","threads":[{"id":"child","projectId":"q","title":"Child","provider":"claude"}]})).unwrap();
+        let moved = store.call(&json!({"op":"thread","id":"child"})).unwrap();
+        assert_eq!(moved["project"]["id"], "q");
+        assert_eq!(moved["project"]["title"], "Moved project");
+        assert_eq!(moved["parentTitle"], "Renamed parent");
+
+        store.call(&json!({"op":"write","threads":[{"id":"child","projectId":"q","title":"Child","provider":"claude","parentId":"missing-parent"}]})).unwrap();
+        let missing_parent = store.call(&json!({"op":"thread","id":"child"})).unwrap();
+        assert_eq!(missing_parent["thread"]["id"], "child");
+        assert!(missing_parent["parentTitle"].is_null());
+        // Imported or older indexes may contain a dangling project reference.
+        store.db.execute_batch("PRAGMA foreign_keys=OFF; UPDATE threads SET project_id='missing-project' WHERE id='child';").unwrap();
+        let missing_project = store.call(&json!({"op":"thread","id":"child"})).unwrap();
+        assert_eq!(missing_project["thread"]["id"], "child");
+        assert_eq!(missing_project["thread"]["projectId"], "missing-project");
+        assert!(missing_project["project"].is_null());
+        assert!(missing_project["parentTitle"].is_null());
+        let missing = store.call(&json!({"op":"thread","id":"missing-thread"})).unwrap();
+        assert!(missing["thread"].is_null());
+        assert!(missing["project"].is_null());
+        assert!(missing["parentTitle"].is_null());
+    }
     #[test]
     fn all_subagents_are_reachable_with_stable_bounded_pages() {
         let mut store = Store::open(Path::new(":memory:")).unwrap();

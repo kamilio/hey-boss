@@ -80,6 +80,41 @@ final class HistoryTests: XCTestCase {
         XCTAssertNil(cleared.project.iconPath)
     }
 
+    @MainActor func testConversationBreadcrumbsRefreshProjectAndParentMetadata() async throws {
+        let store = try await HistoryStore(path: ":memory:"), model = ConversationModel(store: store)
+        try await store.write(["projects": [
+            ["id": "p", "title": "Project", "path": "/work/native", "environment": "Mac", "iconPath": "icons/project.png"],
+            ["id": "q", "title": "Moved project", "path": "/work/moved", "environment": "Remote"],
+        ], "threads": [
+            ["id": "parent", "projectId": "p", "title": "Parent title", "provider": "codex"],
+            ["id": "child", "projectId": "p", "title": "Worker", "provider": "claude", "parentId": "parent"],
+        ]])
+        await model.open("parent")
+        XCTAssertEqual(model.project?.id, "p"); XCTAssertEqual(model.project?.title, "Project")
+        XCTAssertEqual(model.project?.path, "/work/native"); XCTAssertEqual(model.project?.environment, "Mac")
+        XCTAssertEqual(model.project?.iconPath, "icons/project.png"); XCTAssertNil(model.parentTitle)
+        await model.open("child")
+        XCTAssertEqual(model.thread?.id, "child"); XCTAssertEqual(model.parentTitle, "Parent title")
+        XCTAssertEqual(model.project?.id, "p")
+        try await store.write(["projects": [["id": "p", "title": "Renamed project", "iconPath": "icons/new.png"]],
+                               "threads": [["id": "parent", "projectId": "p", "title": "Renamed parent", "provider": "codex"]]])
+        await model.refreshLatest()
+        XCTAssertEqual(model.thread?.id, "child"); XCTAssertEqual(model.parentTitle, "Renamed parent")
+        XCTAssertEqual(model.project?.title, "Renamed project"); XCTAssertEqual(model.project?.iconPath, "icons/new.png")
+        try await store.write(["threads": [["id": "child", "projectId": "q", "title": "Moved worker", "provider": "claude"]]])
+        await model.refreshLatest()
+        XCTAssertEqual(model.thread?.projectId, "q"); XCTAssertEqual(model.thread?.title, "Moved worker")
+        XCTAssertEqual(model.project?.id, "q"); XCTAssertEqual(model.project?.title, "Moved project")
+        XCTAssertEqual(model.project?.path, "/work/moved"); XCTAssertEqual(model.project?.environment, "Remote")
+        XCTAssertNil(model.project?.iconPath); XCTAssertEqual(model.parentTitle, "Renamed parent")
+        try await store.write(["threads": [["id": "child", "projectId": "q", "title": "Worker", "provider": "claude", "parentId": "missing"]]])
+        await model.refreshLatest()
+        XCTAssertEqual(model.thread?.id, "child"); XCTAssertEqual(model.thread?.parentId, "missing")
+        XCTAssertEqual(model.project?.id, "q"); XCTAssertNil(model.parentTitle)
+        await model.open("parent")
+        XCTAssertEqual(model.project?.id, "p"); XCTAssertNil(model.parentTitle); XCTAssertNil(model.error)
+    }
+
     @MainActor func testDraftsRecoverAcrossStoreReopenWithoutChangingHistory() async throws {
         let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent(".build/draft-recovery-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -495,6 +530,8 @@ final class HistoryTests: XCTestCase {
     }
     @MainActor func testDelayedRefreshCannotReplaceAnotherConversation() async throws {
         let store = try await seeded(), model = ConversationModel(store: store)
+        try await store.write(["projects": [["id": "q", "title": "Other project", "iconPath": "other.png"]],
+                               "threads": [["id": "b", "projectId": "q", "title": "Second", "provider": "claude", "parentId": "a"]]])
         await model.open("a")
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
         let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
@@ -509,6 +546,8 @@ final class HistoryTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(model.thread?.id, "b")
         XCTAssertEqual(model.thread?.provider, "claude")
+        XCTAssertEqual(model.project?.id, "q"); XCTAssertEqual(model.project?.title, "Other project")
+        XCTAssertEqual(model.project?.iconPath, "other.png"); XCTAssertEqual(model.parentTitle, "First")
         XCTAssertTrue(model.items.isEmpty)
         XCTAssertFalse(model.active); XCTAssertNil(model.error)
     }

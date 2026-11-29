@@ -111,6 +111,15 @@ import HeyCode
                   let node = navigation?.groups.first(where: { $0.project.id == "core" })?.threads.first(where: { $0.thread.id == "core-0" }),
                   let cell = outline.view(atColumn: 0, row: outline.row(forItem: node), makeIfNecessary: false),
                   descendants(cell).compactMap({ $0 as? NSTextField }).contains(where: { $0.accessibilityIdentifier() == "sidebar-thread-status" && $0.stringValue == "Goal" && !$0.isHiddenOrHasHiddenAncestor }) else { throw CodeError(message: "The running goal has no native sidebar badge") }
+            guard let breadcrumb = descendants(content).first(where: { $0.accessibilityIdentifier() == "conversation-breadcrumb" }),
+                  abs(breadcrumb.frame.height - 52) <= 1 / window.backingScaleFactor,
+                  let projectButton = descendants(breadcrumb).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-project" }),
+                  projectButton.accessibilityLabel() == "New thread in Orchestrator",
+                  let projectIcon = descendants(projectButton).compactMap({ $0 as? NSImageView }).first(where: { !$0.isHiddenOrHasHiddenAncestor }),
+                  projectIcon.image != nil, abs(projectIcon.bounds.width - 14) <= 1 / window.backingScaleFactor, abs(projectIcon.bounds.height - 14) <= 1 / window.backingScaleFactor,
+                  let title = descendants(breadcrumb).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-title" }),
+                  title.stringValue == "Project navigation", title.font?.pointSize == 14,
+                  descendants(breadcrumb).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" })?.isHiddenOrHasHiddenAncestor != false else { throw CodeError(message: "The root conversation breadcrumb is incomplete or incorrectly sized") }
             try await capture(window, path: directory + "/\(name).png")
         }
         if let content = window.contentView, let conversation,
@@ -556,7 +565,61 @@ import HeyCode
             children.appearance = NSAppearance(named: .aqua)
             try await Task.sleep(for: .milliseconds(200)); try await capture(children, path: directory + "/native-subagent-selector-light.png"); children.close()
             navigation.selectedThreadID = "child"; await conversation.open("child")
-            try await Task.sleep(for: .milliseconds(400)); try await capture(window, path: directory + "/native-subagent-chat.png")
+            window.makeKeyAndOrderFront(nil)
+            let breadcrumbFrame = window.frame, breadcrumbScope = navigation.selectedProject
+            let childTitle = conversation.thread?.title ?? "Check history paging", childDraft = conversation.draft
+            guard let breadcrumbContent = window.contentView,
+                  let alternateScope = navigation.groups.first(where: { $0.project.id == "poe" })?.project else { throw CodeError(message: "Breadcrumb action fixture is unavailable") }
+            for (name, appearance) in [("native-subagent-chat", NSAppearance.Name.darkAqua), ("native-subagent-chat-light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(200))
+                guard let parent = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" }),
+                      !parent.isHiddenOrHasHiddenAncestor, parent.toolTip == conversation.parentTitle,
+                      descendants(breadcrumbContent).compactMap({ $0 as? NSTextField }).contains(where: { $0.accessibilityIdentifier() == "breadcrumb-title" && $0.stringValue == childTitle }) else { throw CodeError(message: "The subagent breadcrumb is missing its parent or current title") }
+                try await capture(window, path: directory + "/\(name).png")
+            }
+            let longChildTitle = "Check history paging and preserve the reading position throughout a long-running conversation"
+            try await store.write(["threads": [["id": "child", "projectId": "core", "title": longChildTitle, "provider": "claude"]]])
+            await conversation.refreshLatest()
+            window.setContentSize(NSSize(width: 800, height: 880))
+            for (name, appearance) in [("native-subagent-chat-narrow", NSAppearance.Name.darkAqua), ("native-subagent-chat-narrow-light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(200))
+                guard let parent = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" }),
+                      parent.title == "..." || descendants(parent).compactMap({ $0 as? NSTextField }).contains(where: { $0.stringValue == "..." }),
+                      parent.toolTip == conversation.parentTitle,
+                      let title = descendants(breadcrumbContent).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-title" }),
+                      title.stringValue == longChildTitle, title.bounds.width > 0 else { throw CodeError(message: "The narrow subagent breadcrumb did not abbreviate its parent") }
+                try await capture(window, path: directory + "/\(name).png")
+            }
+            conversation.draft = "Keep this subagent draft."
+            await navigation.refresh(project: alternateScope)
+            try await Task.sleep(for: .milliseconds(150))
+            guard let parentButton = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" }) else { throw CodeError(message: "Parent breadcrumb action is unavailable") }
+            parentButton.performClick(nil)
+            try await Task.sleep(for: .milliseconds(250))
+            guard conversation.thread?.id == "core-0", navigation.selectedProject?.id == alternateScope.id else { throw CodeError(message: "Parent breadcrumb did not open the parent while preserving sidebar scope") }
+            let createFromBreadcrumb = conversation.actions.newThread
+            defer { conversation.actions.newThread = createFromBreadcrumb }
+            var requestedProjects: [String] = []
+            conversation.actions.newThread = { projectID in requestedProjects.append(projectID); return "core-1" }
+            guard let projectButton = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-project" }) else { throw CodeError(message: "Project breadcrumb action is unavailable") }
+            projectButton.performClick(nil)
+            try await Task.sleep(for: .milliseconds(250))
+            guard requestedProjects == ["core"], conversation.thread?.id == "core-1", navigation.selectedProject?.id == alternateScope.id else { throw CodeError(message: "Project breadcrumb created in the sidebar filter instead of the conversation project") }
+            conversation.actions.newThread = createFromBreadcrumb
+            try await store.write(["threads": [["id": "child", "projectId": "core", "title": childTitle, "provider": "claude"]]])
+            navigation.selectedThreadID = "child"; await conversation.open("child")
+            guard conversation.draft == "Keep this subagent draft." else { throw CodeError(message: "Breadcrumb navigation lost the subagent draft") }
+            conversation.draft = childDraft
+            await navigation.refresh(project: breadcrumbScope)
+            window.setFrame(breadcrumbFrame, display: true); window.appearance = NSAppearance(named: .darkAqua)
+            try await Task.sleep(for: .milliseconds(150))
+            guard abs(window.frame.width - breadcrumbFrame.width) <= 1, abs(window.frame.height - breadcrumbFrame.height) <= 1,
+                  conversation.thread?.id == "child", conversation.thread?.title == childTitle, conversation.draft == childDraft,
+                  navigation.selectedThreadID == "child", navigation.selectedProject?.id == breadcrumbScope?.id,
+                  let restoredParent = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" }),
+                  descendants(restoredParent).compactMap({ $0 as? NSTextField }).contains(where: { $0.stringValue == conversation.parentTitle }) else { throw CodeError(message: "Breadcrumb checks did not restore the expanded parent or original fixture state") }
             try await store.write(["threads": [["id": "history", "projectId": "core", "title": "Long-running session", "provider": "codex", "status": "running", "updatedAt": 200]], "messages": (0..<240).map { ["threadId": "history", "id": "history-\($0)", "kind": $0 % 4 == 0 ? "user" : "assistant", "text": $0 % 4 == 0 ? "Continue the native performance work." : "Checkpoint \($0): the history stays indexed in Rust. The native transcript retains a bounded window while older messages remain available."] }])
             await navigation.refresh(); navigation.selectedThreadID = "history"; await conversation.open("history")
             await conversation.page(older: true); await conversation.page(older: true)

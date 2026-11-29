@@ -14,19 +14,21 @@ private struct NativeWorkspace: NSViewRepresentable {
     let navigation: NavigationModel
     let conversation: ConversationModel
     private var sidebar: ProjectSidebar {
-        ProjectSidebar(navigation: navigation, currentProjectID: conversation.thread?.projectId, open: activate, newChat: { projectID in
-                Task {
-                    if let id = await navigation.createThread(projectID: projectID, using: conversation.actions.newThread), navigation.selectedThreadID == id {
-                        activate(id)
-                    }
-                }
-            })
+        ProjectSidebar(navigation: navigation, currentProjectID: conversation.thread?.projectId, open: activate, newChat: newThread)
+    }
+    private var detail: ConversationView {
+        ConversationView(model: conversation, newThreadInProject: conversation.actions.newThread == nil ? nil : newThread, openSubagent: activate)
+    }
+    private func newThread(_ projectID: String?) {
+        Task {
+            if let id = await navigation.createThread(projectID: projectID, using: conversation.actions.newThread), navigation.selectedThreadID == id { activate(id) }
+        }
     }
     func makeNSView(context: Context) -> Split {
         let split = Split()
         split.isVertical = true; split.dividerStyle = .thin; split.delegate = split
         let sidebar = NSHostingView(rootView: sidebar)
-        let detail = NSHostingView(rootView: ConversationView(model: conversation, openSubagent: activate))
+        let detail = NSHostingView(rootView: detail)
         sidebar.sizingOptions = []; sidebar.safeAreaRegions = []
         detail.sizingOptions = []; detail.safeAreaRegions = []
         split.addArrangedSubview(sidebar); split.addArrangedSubview(detail)
@@ -34,7 +36,7 @@ private struct NativeWorkspace: NSViewRepresentable {
     }
     func updateNSView(_ split: Split, context: Context) {
         (split.arrangedSubviews[0] as? NSHostingView<ProjectSidebar>)?.rootView = sidebar
-        (split.arrangedSubviews[1] as? NSHostingView<ConversationView>)?.rootView = ConversationView(model: conversation, openSubagent: activate)
+        (split.arrangedSubviews[1] as? NSHostingView<ConversationView>)?.rootView = detail
     }
     private func activate(_ id: String) {
         navigation.search = ""

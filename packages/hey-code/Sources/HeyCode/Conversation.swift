@@ -7,25 +7,20 @@ public struct ConversationView: View {
     @Bindable var model: ConversationModel
     @Environment(\.colorScheme) private var colorScheme
     let openSubagent: (String) -> Void
+    let newThreadInProject: ((String) -> Void)?
     @State private var editingGoal = false
     @State private var objective = ""
     @State private var choosingSubagent = false
     @State private var alternateSend = false
     @State private var transcriptScroll = TranscriptTable.ScrollTarget()
-    public init(model: ConversationModel, openSubagent: @escaping (String) -> Void) { self.model = model; self.openSubagent = openSubagent }
+    public init(model: ConversationModel, newThreadInProject: ((String) -> Void)? = nil, openSubagent: @escaping (String) -> Void) {
+        self.model = model; self.openSubagent = openSubagent; self.newThreadInProject = newThreadInProject
+    }
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                if let parent = model.thread?.parentId {
-                    Button { openSubagent(parent) } label: { Image(nsImage: CodeIcon.parent).resizable().frame(width: 16, height: 16) }
-                        .buttonStyle(.plain).help("Parent conversation").accessibilityLabel("Parent conversation")
-                }
-                Text(model.thread?.title ?? "Choose a conversation").font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                if let thread = model.thread { Text(thread.provider == "codex" ? "Codex" : "Claude").font(.system(size: 12)).foregroundStyle(.secondary) }
-                Spacer()
-                if model.loading { ProgressView().controlSize(.small) }
-            }.padding(.horizontal, 24).padding(.top, 17).padding(.bottom, 18)
-            Divider().opacity(0.5)
+            ConversationHeader(project: model.project, parentID: model.thread?.parentId, parentTitle: model.parentTitle,
+                               title: model.thread?.title ?? "Choose a conversation", loading: model.loading,
+                               openParent: openSubagent, newThread: newThreadInProject).frame(height: 52)
             if model.thread == nil && !model.loading {
                 ContentUnavailableView("Your conversations", systemImage: "bubble.left.and.bubble.right", description: Text("Choose a conversation from a project in the sidebar."))
             } else {
