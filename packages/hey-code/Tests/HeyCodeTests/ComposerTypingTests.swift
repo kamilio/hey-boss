@@ -192,6 +192,84 @@ final class ComposerTypingTests: XCTestCase {
         XCTAssertGreaterThan(provider.requests, 0, "The paste action requests the deferred payload")
     }
 
+    @MainActor func testClipboardLineEndingsNormalizeWithoutChangingOtherTextInsertion() async throws {
+        let clipboard = try Clipboard(); defer { clipboard.restore() }
+        let chat = try await Chat.make()
+        defer { chat.window.close() }
+        let draft = "Keep this draft", selected = NSRange(location: 5, length: 4)
+        let raw = "λ\r\n🦀\t code\r第二行\nlast", normalized = "λ\n🦀\t code\n第二行\nlast"
+        let cases = [(raw, normalized), ("λ\r\n🦀\t code\r\n", "λ\n🦀\t code\n"),
+                     ("λ\r🦀\t code\r", "λ\n🦀\t code\n"), ("λ\n🦀\t code\n", "λ\n🦀\t code\n")]
+        for (pasted, expectedText) in cases {
+            for source: NSView in [chat.editor, chat.body, chat.table] {
+                chat.model.draft = draft; try await chat.settle()
+                chat.editor.setSelectedRange(selected)
+                clipboard.set([[.string: Data(pasted.utf8)]])
+                XCTAssertTrue(chat.window.makeFirstResponder(source))
+                XCTAssertTrue(source.tryToPerform(#selector(NSText.paste(_:)), with: nil))
+                try await chat.settle()
+                let direct = source === chat.editor
+                let expected = direct ? "Keep \(expectedText) draft" : draft + expectedText
+                let insertion = direct ? selected.location : draft.utf16.count
+                let caret = NSRange(location: insertion + expectedText.utf16.count, length: 0)
+                XCTAssertEqual(chat.model.draft, expected, direct ? "Direct paste" : "Transcript paste")
+                XCTAssertEqual(chat.editor.selectedRange(), caret)
+                XCTAssertTrue(chat.window.firstResponder === chat.editor)
+                XCTAssertTrue(chat.editor.tryToPerform(Selector("undo:"), with: nil))
+                try await chat.settle()
+                XCTAssertEqual(chat.model.draft, draft)
+                XCTAssertEqual(chat.editor.selectedRange(), direct ? selected : NSRange(location: draft.utf16.count, length: 0))
+                XCTAssertFalse(chat.editor.undoManager?.canUndo ?? true)
+                XCTAssertTrue(chat.editor.tryToPerform(Selector("redo:"), with: nil))
+                try await chat.settle()
+                XCTAssertEqual(chat.model.draft, expected)
+                XCTAssertEqual(chat.editor.selectedRange(), caret)
+            }
+        }
+        chat.model.draft = draft; try await chat.settle()
+        chat.editor.insertText(raw, replacementRange: selected)
+        try await chat.settle()
+        XCTAssertEqual(chat.model.draft, "Keep \(raw) draft", "Programmatic insertion preserves its original line endings")
+        try await chat.store.write(["drafts": [["threadId": "other", "text": raw]]])
+        await chat.model.open("other"); try await chat.settle()
+        XCTAssertEqual(chat.model.draft, raw, "Loading a stored draft must not rewrite its text")
+        XCTAssertEqual(chat.editor.string, raw)
+    }
+
+    @MainActor func testNormalizedPasteMatchesNativePasteInsideMarkedText() async throws {
+        let clipboard = try Clipboard(); defer { clipboard.restore() }
+        let chat = try await Chat.make()
+        defer { chat.window.close() }
+        var native: [(text: String, selection: NSRange, marked: NSRange, composing: Bool)] = []
+        for pasted in ["λ\n🦀", "λ\r\n🦀"] {
+            chat.editor.unmarkText()
+            chat.model.draft = "Keep this draft"; try await chat.settle()
+            XCTAssertTrue(chat.window.makeFirstResponder(chat.editor))
+            chat.editor.setMarkedText("候補", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 5, length: 4))
+            try await chat.settle()
+            XCTAssertTrue(chat.editor.hasMarkedText())
+            XCTAssertEqual(chat.editor.selectedRange(), NSRange(location: 6, length: 0))
+            clipboard.set([[.string: Data(pasted.utf8)]])
+            chat.editor.paste(nil); try await chat.settle()
+            for (index, action) in [nil, "undo:", "redo:"].enumerated() {
+                if let action {
+                    XCTAssertTrue(chat.editor.tryToPerform(Selector(action), with: nil))
+                    try await chat.settle()
+                }
+                let state = (text: chat.editor.string, selection: chat.editor.selectedRange(), marked: chat.editor.markedRange(), composing: chat.editor.hasMarkedText())
+                XCTAssertEqual(state.text, index == 1 ? "Keep 候補 draft" : "Keep 候補λ\n🦀 draft")
+                XCTAssertFalse(state.composing)
+                if pasted.contains("\r\n") {
+                    XCTAssertEqual(state.text, native[index].text)
+                    XCTAssertEqual(state.selection, native[index].selection)
+                    XCTAssertEqual(state.marked, native[index].marked)
+                    XCTAssertEqual(state.composing, native[index].composing)
+                } else { native.append(state) }
+            }
+        }
+        chat.editor.unmarkText()
+    }
+
     @MainActor func testTranscriptPasteRejectsEmptyAndFileBearingClipboard() async throws {
         let clipboard = try Clipboard(); defer { clipboard.restore() }
         let chat = try await Chat.make(); defer { chat.window.close() }

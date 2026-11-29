@@ -414,6 +414,24 @@ private struct ComposerField: NSViewRepresentable {
             }
             super.insertText(insertString, replacementRange: replacementRange)
         }
+        override func readSelection(from pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+            // AppKit still dispatches plain-text paste through the legacy type.
+            guard type == .string || type.rawValue == "NSStringPboardType",
+                  let text = pasteboard.string(forType: type), text.utf8.contains(13) else {
+                return super.readSelection(from: pasteboard, type: type)
+            }
+            guard isEditable else { return false }
+            insertClipboardText(text)
+            return true
+        }
+        func insertClipboardText(_ text: String) {
+            let normalized = text.utf8.contains(13) ? text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n") : text
+            // Native paste commits composition and moves the caret after it.
+            if hasMarkedText() { unmarkText() }
+            breakUndoCoalescing()
+            insertText(normalized, replacementRange: selectedRange())
+            breakUndoCoalescing()
+        }
         func endRecall() { recalled = nil; recallTask?.cancel(); recallTask = nil }
         private func recall(backward: Bool) -> Bool {
             guard isEditable, let threadID, selectedRange().length == 0,
@@ -543,10 +561,8 @@ private struct TranscriptTable: NSViewRepresentable {
             guard canPaste(from: source), let text = NSPasteboard.general.string(forType: .string), !text.isEmpty,
                   let editor = composer(from: source), let storage = editor.textStorage,
                   window?.makeFirstResponder(editor) == true else { return }
-            editor.breakUndoCoalescing()
             editor.setSelectedRange(NSRange(location: storage.length, length: 0))
-            editor.insertText(text, replacementRange: NSRange(location: storage.length, length: 0))
-            editor.breakUndoCoalescing()
+            editor.insertClipboardText(text)
         }
         @objc func paste(_ sender: Any?) { pasteInComposer(from: self) }
         override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
