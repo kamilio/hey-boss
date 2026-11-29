@@ -3,6 +3,68 @@ import SQLite3
 @testable import HeyCode
 
 final class HistoryTests: XCTestCase {
+    @MainActor func testCancelledQueuedStoreRequestsDoNotReachRust() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Original"]]])
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        var started = 0
+        let read = Task { () throws -> Page<Project> in
+            started += 1
+            return try await store.call(["op": "projects", "query": "Original"])
+        }
+        let write = Task {
+            started += 1
+            try await store.write(["projects": [["id": "p", "title": "Cancelled edit"]]])
+        }
+        for _ in 0..<100 { if started == 2 { break }; await Task.yield() }
+        XCTAssertEqual(started, 2)
+        read.cancel(); write.cancel(); release.signal(); await held.value
+        do { _ = try await read.value; XCTFail("A cancelled queued search must not execute") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        do { try await write.value; XCTFail("A cancelled queued write must not execute") }
+        catch { XCTAssertTrue(error is CancellationError) }
+        let current: Page<Project> = try await store.call(["op": "projects"])
+        XCTAssertEqual(current.items.map(\.title), ["Original"], "Cancellation is checked before crossing into Rust, not after a mutation")
+    }
+
+    @MainActor func testCancelledNavigationReadsKeepResultsAndCanRetry() async throws {
+        let store = try await seeded()
+        try await store.write(["threads": [["id": "child", "projectId": "p", "parentId": "a", "title": "Worker", "provider": "claude"]]])
+        let navigation = NavigationModel(store: store), palette = CommandPaletteModel(store: store, currentProjectID: nil)
+        let children = SubagentListModel(store: store, parentID: "a"), conversation = ConversationModel(store: store)
+        await navigation.refresh(); await palette.load(); await children.load(); await conversation.open("a")
+        let transcript = conversation.items, recent = palette.threads.map(\.id)
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        navigation.search = "Worker"; palette.query = "Worker"; children.search = "Worker"
+        let tasks = [Task { await navigation.searchThreads() }, Task { await palette.load() }, Task { await children.load() }, Task { await conversation.page(older: true) }]
+        for _ in 0..<100 {
+            if navigation.searching && palette.loading && children.loading && conversation.loading { break }
+            await Task.yield()
+        }
+        XCTAssertTrue(navigation.searching && palette.loading && children.loading && conversation.loading)
+        tasks.forEach { $0.cancel() }; release.signal(); await held.value
+        for task in tasks { await task.value }
+        XCTAssertFalse(navigation.searching || palette.loading || children.loading || conversation.loading)
+        XCTAssertNil(navigation.searchError); XCTAssertNil(palette.error); XCTAssertNil(children.error); XCTAssertNil(conversation.error)
+        XCTAssertFalse(navigation.searchResultsCurrent); XCTAssertFalse(palette.resultsCurrent); XCTAssertFalse(children.resultsCurrent)
+        XCTAssertEqual(palette.threads.map(\.id), recent); XCTAssertEqual(children.items.map(\.id), ["child"])
+        XCTAssertEqual(conversation.items, transcript)
+        XCTAssertTrue(conversation.followsLatest, "Cancelling an older page must not detach a live conversation from its latest messages")
+        try await store.write(["messages": [["threadId": "a", "id": "after-cancellation", "kind": "assistant", "text": "New live reply"]]])
+        await conversation.refreshLatest()
+        XCTAssertEqual(conversation.items.last?.id, "after-cancellation")
+        await navigation.searchThreads(); await palette.load(); await children.load(); await conversation.page(older: true)
+        XCTAssertEqual(navigation.searchResults.map(\.id), ["child"]); XCTAssertEqual(palette.threads.map(\.id), ["child"])
+        XCTAssertTrue(navigation.searchResultsCurrent && palette.resultsCurrent && children.resultsCurrent)
+        XCTAssertEqual(conversation.items.count, 160)
+    }
+
     func testProjectIconMetadataDecodesThroughTheNativeStore() async throws {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "p", "title": "Project", "iconPath": "assets/project icon.png"], ["id": "plain", "title": "Plain"]]])

@@ -52,6 +52,7 @@ struct SearchThread: Decodable, Identifiable {
             guard current == generation, query == search, projectsOnly == mode, !Task.isCancelled else { return nil }
             if page.items.count == 1, !page.hasMore { return page.items[0].id }
             projectsOnly = true; query = ""; error = nil
+        } catch is CancellationError {
         } catch { if current == generation { self.error = error.localizedDescription } }
         return nil
     }
@@ -102,6 +103,7 @@ struct SearchThread: Decodable, Identifiable {
                 threads = merged; threadCursor = page.items.last ?? threadCursor; moreThreads = page.hasMore
             }
             currentProject = pinned; loadedQuery = search; loadedProjectsOnly = mode; error = nil
+        } catch is CancellationError {
         } catch { if current == generation, query == search, projectsOnly == mode { self.error = error.localizedDescription } }
     }
 }

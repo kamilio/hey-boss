@@ -65,6 +65,7 @@ public actor HistoryStore {
     }
     deinit { hc_close(handle) }
     public func call<T: Decodable>(_ request: [String: Any], as type: T.Type = T.self) throws -> T {
+        try Task.checkCancellation()
         let data = try JSONSerialization.data(withJSONObject: request)
         guard let json = String(data: data, encoding: .utf8), let raw = json.withCString({ hc_call(handle, $0) }) else { throw CodeError(message: "The history core returned no response") }
         defer { hc_free(raw) }

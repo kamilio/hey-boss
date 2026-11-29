@@ -110,6 +110,7 @@ import Observation
             } else { groups = next }
             projectCursor = cursor
             hasMoreProjects = more; revision += 1; error = nil
+        } catch is CancellationError {
         } catch { if current == generation { self.error = error.localizedDescription } }
         if !appending, current == generation, !Task.isCancelled { await searchThreads() }
     }
@@ -133,6 +134,7 @@ import Observation
             } else { group.threads = page.items.map(ThreadNode.init) }
             group.cursor = page.items.last ?? (appending ? group.cursor : nil)
             group.loaded = true; group.hasMore = page.hasMore; group.revision += 1; revision += 1
+        } catch is CancellationError {
         } catch {
             if current == group.request, groups.contains(where: { $0 === group }) { self.error = error.localizedDescription }
         }
@@ -162,6 +164,7 @@ import Observation
             searchCursor = page.items.last ?? (append ? searchCursor : nil)
             hasMoreSearchResults = page.hasMore; loadedSearchQuery = query; loadedSearchProjectID = projectID; searchError = nil
             searchResultsRevision += 1
+        } catch is CancellationError {
         } catch {
             if current == searchGeneration, query == search, projectID == selectedProject?.id { searchError = error.localizedDescription }
         }
@@ -250,6 +253,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
             let page: Page<ThreadSummary> = try await store.call(request)
             guard current == generation, query == search, !Task.isCancelled else { return }
             items = appending ? items + page.items : page.items; hasMore = page.hasMore; loadedQuery = query; error = nil
+        } catch is CancellationError {
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
 }
@@ -344,13 +348,13 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
             if drafts[id] == nil { drafts[id] = (saved?.text ?? "", 0) }
             if let previousID { discardSavedDraft(previousID) }
             hasOlder = page.hasOlder; hasNewer = page.hasNewer; followsLatest = true; scrollToLatest = true; revision += 1
+        } catch is CancellationError {
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
     /// Keep a maximum of 160 transcript rows in Swift, regardless of history size.
     public func page(older: Bool) async {
         guard let id = thread?.id, !loading else { return }
         generation += 1; let current = generation; loading = true
-        followsLatest = false
         defer { finishLoading(current) }
         do {
             var request: [String: Any] = ["op": "messages", "threadId": id, "limit": 80]
@@ -365,7 +369,8 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
                 let combined = items + page.items; items = Array(combined.suffix(160))
                 hasNewer = page.hasNewer; hasOlder = hasOlder || combined.count > 160
             }
-            scrollToLatest = false; revision += 1
+            followsLatest = false; scrollToLatest = false; revision += 1
+        } catch is CancellationError {
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
     private func finishLoading(_ current: Int) {
@@ -415,6 +420,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
             }
             if items != next { items = next; revision += 1 }
             hasOlder = page.hasOlder; hasNewer = page.hasNewer; scrollToLatest = false
+        } catch is CancellationError {
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
     public func send(alternate: Bool = false) async {
