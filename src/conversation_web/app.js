@@ -517,7 +517,7 @@ $('unlockVoice').onpointerdown=e=>{
   const slider=$('unlockVoice');
   unlockStart=null;
   if(e.clientX-slider.getBoundingClientRect().left>44){e.preventDefault();return;}
-  unlockStart=e.clientX;slider.setPointerCapture(e.pointerId);
+  unlockStart=e.clientX;
 };
 $('unlockVoice').onpointerup=e=>{
   const slider=$('unlockVoice');
