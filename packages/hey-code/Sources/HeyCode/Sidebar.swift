@@ -2,7 +2,9 @@ import SwiftUI
 import AppKit
 
 public struct ProjectSidebar: View {
+    private enum PaletteMode: String, Identifiable { case commands, projects; var id: String { rawValue } }
     @Bindable var navigation: NavigationModel
+    let currentProjectID: String?
     let activate: (String) -> Void
     let newChat: (String?) -> Void
     @State private var searchSelection: String?
@@ -10,9 +12,12 @@ public struct ProjectSidebar: View {
     @State private var searchHovered = false
     @FocusState private var searchFocused: Bool
     @State private var choosing = false
-    @State private var searching = false
+    @State private var palette: PaletteMode?
+    @State private var preparingNewThread = false
+    @State private var newThreadRequest = 0
     @State private var searchAction: (() -> Void)?
-    public init(navigation: NavigationModel, open: @escaping (String) -> Void, activate: ((String) -> Void)? = nil, newChat: @escaping (String?) -> Void) {
+    public init(navigation: NavigationModel, currentProjectID: String? = nil, open: @escaping (String) -> Void, activate: ((String) -> Void)? = nil, newChat: @escaping (String?) -> Void) {
+        self.currentProjectID = currentProjectID
         self.navigation = navigation; self.activate = activate ?? open; self.newChat = newChat
     }
     public var body: some View {
@@ -56,10 +61,14 @@ public struct ProjectSidebar: View {
                                 choosing = false; Task { await navigation.refresh(project: project) }
                             }
                         }
-                    Button { newChat(nil) } label: { Image(nsImage: CodeIcon.newThread).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
+                    Button {
+                        if NSApp.currentEvent?.modifierFlags.contains(.shift) == true { newChat(nil) }
+                        else if let project = navigation.selectedProject { newChat(project.id) }
+                        else { beginNewThread() }
+                    } label: { Image(nsImage: CodeIcon.newThread).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
                         .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("New thread").help("New thread (⌘N)")
-                        .keyboardShortcut("n", modifiers: .command)
-                        .disabled(navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProject == nil && navigation.selectedThreadID == nil))
+                        .accessibilityIdentifier("new-thread-trigger")
+                        .disabled(preparingNewThread || navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProject == nil && navigation.selectedThreadID == nil))
                 }
             }.padding(.horizontal, 8).padding(.bottom, 8)
             ZStack {
@@ -82,15 +91,36 @@ public struct ProjectSidebar: View {
                 }
             }
         }.frame(minWidth: 230, idealWidth: 264, maxWidth: 330).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.sidebar))
-            .background(SidebarShortcuts { searching = true })
-            .sheet(isPresented: $searching, onDismiss: {
+            .background(SidebarShortcuts(open: {
+                newThreadRequest += 1; preparingNewThread = false; palette = .commands
+            }, newThread: beginNewThread, newLocalThread: {
+                guard !navigation.creatingThread, !navigation.isLoading, !preparingNewThread else { return }
+                newChat(nil)
+            }))
+            .sheet(item: $palette, onDismiss: {
                 let action = searchAction; searchAction = nil; action?()
-            }) {
-                CommandPalette(store: navigation.store, open: { id in searchAction = { activate(id) } }, chooseProject: { project in Task { await navigation.refresh(project: project) } }, newThread: { searchAction = { newChat(nil) } })
+            }) { mode in
+                CommandPalette(store: navigation.store, currentProjectID: currentProjectID, startsWithProjects: mode == .projects, open: { id in searchAction = { activate(id) } }, chooseProject: { project in Task { await navigation.refresh(project: project) } }, newThread: { projectID in searchAction = { newChat(projectID) } })
             }
             .task(id: navigation.search) {
                 if !navigation.search.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }; guard !Task.isCancelled else { return }; await navigation.searchThreads()
             }
+            .onDisappear { newThreadRequest += 1; preparingNewThread = false }
+    }
+    private func beginNewThread() {
+        guard !navigation.creatingThread, !navigation.isLoading, !preparingNewThread, palette == nil else { return }
+        preparingNewThread = true
+        newThreadRequest += 1
+        let request = newThreadRequest, scope = navigation.selectedProject?.id, selection = navigation.selectedThreadID, query = navigation.search
+        Task {
+            defer { if request == newThreadRequest { preparingNewThread = false } }
+            do {
+                let page: Page<Project> = try await navigation.store.call(["op": "projects", "limit": 2])
+                guard request == newThreadRequest, scope == navigation.selectedProject?.id, selection == navigation.selectedThreadID, query == navigation.search, !navigation.creatingThread, palette == nil else { return }
+                if page.items.count == 1, !page.hasMore { newChat(page.items[0].id) }
+                else { palette = .projects }
+            } catch { if request == newThreadRequest { navigation.error = error.localizedDescription } }
+        }
     }
     private func moveSearchSelection(_ direction: Int) {
         guard navigation.searchResultsCurrent else { return }
@@ -709,15 +739,26 @@ private final class ProjectNewThreadButton: NSButton {
 
 private struct SidebarShortcuts: NSViewRepresentable {
     let open: () -> Void
+    let newThread: () -> Void
+    let newLocalThread: () -> Void
     func makeNSView(context: Context) -> KeyView { KeyView() }
-    func updateNSView(_ view: KeyView, context: Context) { view.open = open }
+    func updateNSView(_ view: KeyView, context: Context) { view.open = open; view.newThread = newThread; view.newLocalThread = newLocalThread }
     final class KeyView: NSView {
         var open: (() -> Void)?
+        var newThread: (() -> Void)?
+        var newLocalThread: (() -> Void)?
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
-            guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
-                  event.charactersIgnoringModifiers?.lowercased() == "k", let open else { return false }
-            if !event.isARepeat { open() }
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            let action: (() -> Void)?
+            switch (event.charactersIgnoringModifiers?.lowercased(), modifiers) {
+            case ("k", .command): action = open
+            case ("n", .command): action = newThread
+            case ("n", [.command, .shift]): action = newLocalThread
+            default: return false
+            }
+            guard let action else { return false }
+            if !event.isARepeat { action() }
             return true
         }
     }

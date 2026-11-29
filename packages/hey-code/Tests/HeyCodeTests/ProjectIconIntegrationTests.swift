@@ -57,7 +57,7 @@ final class ProjectIconIntegrationTests: XCTestCase {
         picker.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "p") { _ in })
         picker.makeKeyAndOrderFront(nil); defer { picker.close() }
         try await waitForIcons(picker, count: 1, red: true)
-        picker.contentView = NSHostingView(rootView: CommandPalette(store: store, open: { _ in }, chooseProject: { _ in }, newThread: {}))
+        picker.contentView = NSHostingView(rootView: CommandPalette(store: store, open: { _ in }, chooseProject: { _ in }, newThread: { _ in }))
         for _ in 0..<40 {
             if picker.firstResponder is NSTextView { break }
             try await Task.sleep(for: .milliseconds(25))

@@ -231,6 +231,24 @@ import HeyCode
             }
         }
         window.makeKeyAndOrderFront(nil)
+        guard let commandN = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "n", charactersIgnoringModifiers: "n", isARepeat: false, keyCode: 45), window.performKeyEquivalent(with: commandN) else { throw CodeError(message: "New thread shortcut is unavailable") }
+        try await Task.sleep(for: .milliseconds(400))
+        guard let projects = window.attachedSheet, let projectSearch = projects.firstResponder as? NSTextView else { throw CodeError(message: "New thread project picker is unavailable") }
+        try await capture(projects, path: directory + "/native-new-thread-projects.png")
+        projects.appearance = NSAppearance(named: .aqua)
+        try await Task.sleep(for: .milliseconds(200)); try await capture(projects, path: directory + "/native-new-thread-projects-light.png")
+        projects.appearance = NSAppearance(named: .darkAqua)
+        projectSearch.insertText("Poe", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(250)); try await capture(projects, path: directory + "/native-new-thread-search.png")
+        projectSearch.selectAll(nil); projectSearch.insertText("no-matching-project", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(250)); try await capture(projects, path: directory + "/native-new-thread-empty.png")
+        projectSearch.selectAll(nil); projectSearch.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(150))
+        guard let back = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: projects.windowNumber, context: nil, characters: "\u{7f}", charactersIgnoringModifiers: "\u{7f}", isARepeat: false, keyCode: 51),
+              let close = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: projects.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) else { throw CodeError(message: "Could not navigate project picker") }
+        projects.sendEvent(back); try await Task.sleep(for: .milliseconds(200))
+        try await capture(projects, path: directory + "/native-new-thread-back.png")
+        projects.sendEvent(close); try await Task.sleep(for: .milliseconds(300))
         guard let commandK = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40), window.performKeyEquivalent(with: commandK) else { throw CodeError(message: "Command palette shortcut is unavailable") }
         try await Task.sleep(for: .milliseconds(500))
         guard let palette = window.attachedSheet, let search = palette.firstResponder as? NSTextView else { throw CodeError(message: "Command palette search is unavailable") }

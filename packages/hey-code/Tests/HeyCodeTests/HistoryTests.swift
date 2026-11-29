@@ -717,19 +717,53 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(child, "created-2"); XCTAssertEqual(targets, ["z", "z"])
         XCTAssertEqual(navigation.search, "", "A successful creation clears the previous conversation filter")
         let explicit = try XCTUnwrap(navigation.groups.first { $0.project.id == "a" }?.project)
+        let working = try XCTUnwrap(navigation.groups.first { $0.project.id == "z" }?.project)
         await navigation.refresh(project: explicit)
         navigation.selectedThreadID = "child"
         _ = await navigation.createThread(using: create)
-        XCTAssertEqual(targets, ["z", "z", "a"], "An explicit project filter overrides the visible conversation")
-        await navigation.refresh(); navigation.selectedThreadID = nil
+        XCTAssertEqual(targets, ["z", "z", "z"], "Current-project creation follows the active subagent and ignores the sidebar filter")
+        XCTAssertEqual(navigation.selectedProject?.id, "a", "Creating in the active project preserves the sidebar filter")
+        _ = await navigation.createThread(projectID: navigation.selectedProject?.id, using: create)
+        XCTAssertEqual(targets, ["z", "z", "z", "a"], "An explicit selected-filter ID overrides the active conversation")
+        await navigation.refresh(project: working); navigation.selectedThreadID = nil
         _ = await navigation.createThread(using: create)
-        XCTAssertEqual(targets, ["z", "z", "a", "a"])
-        XCTAssertEqual(navigation.selectedThreadID, "created-4")
+        XCTAssertEqual(targets, ["z", "z", "z", "a", "a"], "Without an active chat, the first global project wins over the selected filter")
+        XCTAssertEqual(navigation.selectedProject?.id, "z")
+        XCTAssertEqual(navigation.selectedThreadID, "created-5")
         XCTAssertFalse(navigation.creatingThread); XCTAssertNil(navigation.error)
         navigation.selectedThreadID = "missing"
         let missing = await navigation.createThread(using: create)
-        XCTAssertNil(missing); XCTAssertEqual(targets.count, 4)
+        XCTAssertNil(missing); XCTAssertEqual(targets.count, 5)
         XCTAssertEqual(navigation.error, "The selected conversation is no longer available.")
+    }
+    @MainActor func testDelayedNewChatProjectResolutionDoesNotCallHostAfterNavigationChanges() async throws {
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "parent", "projectId": "p", "title": "Parent", "provider": "codex"], ["id": "child", "projectId": "p", "parentId": "parent", "title": "Child", "provider": "claude"]]])
+        let navigation = NavigationModel(store: store)
+        await navigation.refresh()
+        for selection in ["parent", nil] {
+            navigation.selectedThreadID = selection
+            navigation.search = "Keep this filter"
+            let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+            let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+            defer { release.signal() }
+            XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+            var calls = 0
+            let create: (String) async throws -> String = { _ in calls += 1; return "unexpected" }
+            let creating = Task { await navigation.createThread(using: create) }
+            for _ in 0..<100 { if navigation.creatingThread { break }; try await Task.sleep(for: .milliseconds(2)) }
+            XCTAssertTrue(navigation.creatingThread)
+            let duplicate = await navigation.createThread(using: create)
+            XCTAssertNil(duplicate)
+            let next = selection == nil ? "parent" : "child"
+            navigation.selectedThreadID = next
+            release.signal(); await held.value
+            let created = await creating.value
+            XCTAssertNil(created); XCTAssertEqual(calls, 0, "A stale project lookup must not start creation on the host")
+            XCTAssertEqual(navigation.selectedThreadID, next)
+            XCTAssertEqual(navigation.search, "Keep this filter")
+            XCTAssertFalse(navigation.creatingThread); XCTAssertNil(navigation.error)
+        }
     }
     @MainActor func testProjectRowCreationOverridesActiveScopeAndPreservesBrowsedCatalog() async throws {
         let store = try await HistoryStore(path: ":memory:")

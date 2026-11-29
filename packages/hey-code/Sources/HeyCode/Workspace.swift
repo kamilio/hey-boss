@@ -14,7 +14,7 @@ private struct NativeWorkspace: NSViewRepresentable {
     let navigation: NavigationModel
     let conversation: ConversationModel
     private var sidebar: ProjectSidebar {
-        ProjectSidebar(navigation: navigation, open: activate, newChat: { projectID in
+        ProjectSidebar(navigation: navigation, currentProjectID: conversation.thread?.projectId, open: activate, newChat: { projectID in
                 Task {
                     if let id = await navigation.createThread(projectID: projectID, using: conversation.actions.newThread), navigation.selectedThreadID == id {
                         await conversation.open(id)

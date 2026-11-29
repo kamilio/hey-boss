@@ -254,7 +254,7 @@ final class NativeViewTests: XCTestCase {
         try await store.write(["projects": (0..<9).map { ["id": "w\($0)", "title": "Workspace \($0)"] }])
         picked = []
         window.setContentSize(NSSize(width: 576, height: 460))
-        window.contentView = NSHostingView(rootView: CommandPalette(store: store, open: { picked.append($0) }, chooseProject: { picked.append($0?.id ?? "all") }, newThread: { picked.append("new") }))
+        window.contentView = NSHostingView(rootView: CommandPalette(store: store, open: { picked.append($0) }, chooseProject: { picked.append($0?.id ?? "all") }, newThread: { _ in picked.append("new") }))
         try await waitForRows(3)
         let search = try XCTUnwrap(window.firstResponder as? NSTextView)
         search.insertText("Workspace", replacementRange: NSRange(location: NSNotFound, length: 0))
@@ -319,7 +319,8 @@ final class NativeViewTests: XCTestCase {
         }
         try await check(ProjectSelector(store: store, selected: nil) { picked.append($0?.id ?? "all") }, size: NSSize(width: 288, height: 368), initialRows: 82, down: 81, next: "p080", previous: "p159", finalRows: 181)
         try await check(SubagentList(store: store, parentID: "parent") { picked.append($0) }, initialRows: 81, down: 80, next: "c099", previous: "c020", finalRows: 180)
-        try await check(CommandPalette(store: store, open: { picked.append($0) }, chooseProject: { picked.append($0?.id ?? "all") }, newThread: { picked.append("new") }), initialRows: 85, down: 82, next: "c099", previous: "c020", finalRows: 185)
+        try await check(CommandPalette(store: store, open: { picked.append($0) }, chooseProject: { picked.append($0?.id ?? "all") }, newThread: { _ in picked.append("new") }), initialRows: 85, down: 82, next: "c099", previous: "c020", finalRows: 185)
+        try await check(CommandPalette(store: store, currentProjectID: "p179", startsWithProjects: true, open: { picked.append($0) }, chooseProject: { picked.append($0?.id ?? "all") }, newThread: { picked.append($0 ?? "new") }), initialRows: 83, down: 82, next: "p080", previous: "p159", finalRows: 181)
     }
     @MainActor func testCreatingFirstThreadFocusesNewlyMountedComposer() async throws {
         _ = NSApplication.shared
@@ -592,6 +593,150 @@ final class NativeViewTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === composer, "A new thread must be ready to type into")
         await conversation.open("t")
         XCTAssertEqual(conversation.draft, "Keep my unfinished reply")
+        try key(window, "k", code: 40, modifiers: .command)
+        try await Task.sleep(for: .milliseconds(250))
+        let delayedPalette = try XCTUnwrap(window.attachedSheet)
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        try key(delayedPalette, "\r", code: 36)
+        try await Task.sleep(for: .milliseconds(25))
+        try key(delayedPalette, "\u{1b}", code: 53)
+        release.signal(); await held.value
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(window.attachedSheet); XCTAssertEqual(created, ["p"], "Cancelling a pending project lookup cannot create a chat")
+        try key(window, "k", code: 40, modifiers: .command)
+        try await Task.sleep(for: .milliseconds(250))
+        try key(try XCTUnwrap(window.attachedSheet), "\u{1b}", code: 53)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(created, ["p"], "A cancelled lookup cannot leave an action queued for the next dismissal")
+        XCTAssertEqual(conversation.draft, "Keep my unfinished reply")
+        let enteredOuter = DispatchSemaphore(value: 0), releaseOuter = DispatchSemaphore(value: 0)
+        let heldOuter = Task.detached { await store.holdForRaceTest(entered: enteredOuter, release: releaseOuter) }
+        defer { releaseOuter.signal() }
+        XCTAssertEqual(enteredOuter.wait(timeout: .now() + 2), .success)
+        try key(window, "n", code: 45, modifiers: .command)
+        try await Task.sleep(for: .milliseconds(25))
+        try key(window, "k", code: 40, modifiers: .command)
+        try await Task.sleep(for: .milliseconds(200))
+        try key(try XCTUnwrap(window.attachedSheet), "\u{1b}", code: 53)
+        try await Task.sleep(for: .milliseconds(250))
+        releaseOuter.signal(); await heldOuter.value
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertNil(window.attachedSheet); XCTAssertEqual(created, ["p"], "Opening and cancelling commands invalidates the earlier global new-thread lookup")
+    }
+    @MainActor func testNewThreadProjectPickerShortcutsPreserveDraftAndDistinguishScope() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "a", "title": "Alpha"], ["id": "z", "title": "Zulu"]], "threads": [["id": "original", "projectId": "z", "title": "Original chat", "provider": "codex"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        await navigation.refresh()
+        let filtered = try XCTUnwrap(navigation.groups.first?.project)
+        await navigation.refresh(project: filtered); navigation.selectedThreadID = "original"; await conversation.open("original")
+        conversation.actions.send = { _, _, _ in }; conversation.draft = "Keep my draft and selection"
+        var created: [String] = []
+        conversation.actions.newThread = { project in
+            created.append(project)
+            let id = "new-\(created.count)"
+            try await store.write(["threads": [["id": id, "projectId": project, "title": "New chat", "provider": "codex"]]])
+            return id
+        }
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(240)); window.contentView?.layoutSubtreeIfNeeded() }
+        func waitForCreation(_ count: Int) async throws {
+            for _ in 0..<60 {
+                if conversation.thread?.id == "new-\(count)", !conversation.loading, !navigation.creatingThread, window.attachedSheet == nil { return }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertEqual(conversation.thread?.id, "new-\(count)")
+        }
+        func key(_ target: NSWindow, _ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: target.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters.lowercased(), isARepeat: false, keyCode: code))
+            if modifiers.contains(.command) { XCTAssertTrue(target.performKeyEquivalent(with: event)) }
+            else { target.sendEvent(event) }
+        }
+        try await settle()
+        let content = try XCTUnwrap(window.contentView)
+        let editor = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.makeFirstResponder(editor)); editor.setSelectedRange(NSRange(location: 5, length: 2))
+        try key(window, "n", code: 45, modifiers: .command); try await settle()
+        var sheet = try XCTUnwrap(window.attachedSheet)
+        for _ in 0..<40 {
+            if sheet.contentView?.bounds.height == 231 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(try XCTUnwrap(sheet.contentView).bounds.height, 231, accuracy: 2, "Short project lists fit their rows instead of filling the height cap")
+        let frame = try XCTUnwrap(sheet.contentView?.superview)
+        frame.layoutSubtreeIfNeeded(); sheet.displayIfNeeded()
+        let bitmap = try XCTUnwrap(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
+        frame.cacheDisplay(in: frame.bounds, to: bitmap)
+        XCTAssertLessThan(try XCTUnwrap(bitmap.colorAt(x: 0, y: 0)).alphaComponent, 0.05, "The native sheet has no square backing outside the rounded surface")
+        XCTAssertLessThan(try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide - 1, y: 0)).alphaComponent, 0.05)
+        XCTAssertTrue(created.isEmpty, "Cmd+N must ask across the whole catalog even under a single project filter")
+        XCTAssertEqual(conversation.draft, "Keep my draft and selection")
+        XCTAssertTrue(sheet.firstResponder is NSTextView)
+        try key(sheet, "\u{7f}", code: 51); try await settle()
+        let mainSearch = try XCTUnwrap(sheet.firstResponder as? NSTextView)
+        mainSearch.insertText("New thread", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        try key(sheet, "\r", code: 36); try await settle()
+        XCTAssertTrue(created.isEmpty, "New thread in Cmd+K enters the project submenu")
+        XCTAssertEqual((sheet.firstResponder as? NSTextView)?.string, "")
+        try key(sheet, "\u{1b}", code: 53); try await settle()
+        XCTAssertNil(window.attachedSheet); XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertEqual(conversation.draft, "Keep my draft and selection"); XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 2))
+
+        try key(window, "n", code: 45, modifiers: .command); try await settle()
+        sheet = try XCTUnwrap(window.attachedSheet)
+        // The first Down must highlight the first row, rather than skipping the current project.
+        try key(sheet, "\u{f701}", code: 125); try key(sheet, "\r", code: 36); try await waitForCreation(1); try await settle()
+        XCTAssertEqual(created, ["z"]); XCTAssertEqual(conversation.thread?.projectId, "z")
+        XCTAssertEqual(navigation.selectedProject?.id, "a"); XCTAssertNil(window.attachedSheet)
+        XCTAssertTrue(window.firstResponder === editor); XCTAssertEqual(conversation.draft, "")
+        navigation.selectedThreadID = "original"; await conversation.open("original"); try await settle()
+        XCTAssertEqual(conversation.draft, "Keep my draft and selection")
+
+        try key(window, "N", code: 45, modifiers: [.command, .shift]); try await waitForCreation(2); try await settle()
+        XCTAssertEqual(created, ["z", "z"], "Cmd+Shift+N uses the active chat rather than the project filter")
+        XCTAssertNil(window.attachedSheet); XCTAssertEqual(navigation.selectedProject?.id, "a")
+        navigation.selectedThreadID = "original"; await conversation.open("original"); try await settle()
+        try key(window, "n", code: 45, modifiers: .command); try await settle()
+        sheet = try XCTUnwrap(window.attachedSheet)
+        let search = try XCTUnwrap(sheet.firstResponder as? NSTextView)
+        search.insertText("Alpha", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try key(sheet, "\r", code: 36)
+        XCTAssertEqual(created.count, 2, "Return cannot activate the prior project while search is pending")
+        try await settle()
+        XCTAssertEqual(try XCTUnwrap(sheet.contentView).bounds.height, 183, accuracy: 2, "The picker shrinks around a single matching project")
+        try key(sheet, "\r", code: 36); try await waitForCreation(3); try await settle()
+        XCTAssertEqual(created, ["z", "z", "a"]); XCTAssertEqual(conversation.thread?.projectId, "a")
+        navigation.selectedThreadID = "original"; await conversation.open("original"); try await settle()
+
+        let split = try XCTUnwrap(descendants(content).compactMap { $0 as? NSSplitView }.first)
+        let sidebar = try XCTUnwrap(split.arrangedSubviews.first)
+        let point = sidebar.convert(NSPoint(x: sidebar.bounds.maxX - 22, y: sidebar.isFlipped ? 68 : sidebar.bounds.maxY - 68), to: nil)
+        func mouse(_ type: NSEvent.EventType, modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0))
+        }
+        NSApp.postEvent(try mouse(.leftMouseUp), atStart: true); window.sendEvent(try mouse(.leftMouseDown))
+        if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { window.sendEvent(up) }
+        try await waitForCreation(4); try await settle()
+        XCTAssertEqual(created, ["z", "z", "a", "a"], "The toolbar uses the explicit project filter")
+        XCTAssertNil(window.attachedSheet)
+        navigation.selectedThreadID = "original"; await conversation.open("original"); try await settle()
+        NSApp.postEvent(try mouse(.leftMouseUp, modifiers: .shift), atStart: true); window.sendEvent(try mouse(.leftMouseDown, modifiers: .shift))
+        if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { window.sendEvent(up) }
+        try await waitForCreation(5)
+        XCTAssertEqual(created, ["z", "z", "a", "a", "z"], "Shift-click follows the active conversation")
+        navigation.selectedThreadID = "original"; await conversation.open("original"); try await settle()
+        try key(window, "n", code: 45, modifiers: .command); try await settle()
+        try key(try XCTUnwrap(window.attachedSheet), "N", code: 45, modifiers: [.command, .shift])
+        try await waitForCreation(6)
+        XCTAssertEqual(created, ["z", "z", "a", "a", "z", "z"], "The current-project shortcut also works while the picker owns keyboard focus")
+        XCTAssertNil(window.attachedSheet)
+        await conversation.open("original"); XCTAssertEqual(conversation.draft, "Keep my draft and selection")
     }
     @MainActor func testSidebarFullTextSearchKeyboardAndClearPreserveDraft() async throws {
         _ = NSApplication.shared

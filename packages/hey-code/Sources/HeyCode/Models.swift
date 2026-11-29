@@ -171,16 +171,21 @@ import Observation
         guard let create else { error = "Connect the orchestrator to create conversations."; return nil }
         creatingThread = true; error = nil
         defer { creatingThread = false }
-        let scope = selectedProject, selection = selectedThreadID, fallback = groups.first?.project.id
+        let scope = selectedProject, selection = selectedThreadID
         var context = navigationContext
         do {
-            var projectID = requestedProjectID ?? scope?.id
+            var projectID = requestedProjectID
             if projectID == nil, let selection {
                 let detail: ThreadDetail = try await store.call(["op": "thread", "id": selection])
                 guard let id = detail.thread?.projectId else { throw CodeError(message: "The selected conversation is no longer available.") }
                 projectID = id
             }
-            guard let projectID = projectID ?? fallback else { throw CodeError(message: "Choose a project before starting a conversation.") }
+            if projectID == nil {
+                let page: Page<Project> = try await store.call(["op": "projects", "limit": 1])
+                projectID = page.items.first?.id
+            }
+            guard let projectID else { throw CodeError(message: "Choose a project before starting a conversation.") }
+            guard navigationContext == context else { return nil }
             let id = try await create(projectID)
             guard navigationContext == context else { return nil }
             search = ""; context = navigationContext
