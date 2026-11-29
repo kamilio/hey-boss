@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         store.call(&json!({"op":"write","threads":(0..1000).map(|i|{let n=batch*1000+i;json!({"id":format!("t{n}"),"projectId":format!("p{}",if n<10000 {0} else {n/50}),"title":format!("Conversation {n:05}"),"provider":if n%2==0{"codex"}else{"claude"},"status":"completed","updatedAt":n})}).collect::<Vec<_>>()}))?;
     }
     for batch in 0..100 {
-        store.call(&json!({"op":"write","messages":(0..1000).map(|i|json!({"threadId":"t0","id":format!("m{}",batch*1000+i),"kind":"assistant","text":"A long-running conversation with persisted tool activity and replies. ".repeat(8)})).collect::<Vec<_>>()}))?;
+        store.call(&json!({"op":"write","messages":(0..1000).map(|i|json!({"threadId":"t0","id":format!("m{}",batch*1000+i),"kind":"assistant","text":"A long-running conversation with persisted tool activity and replies. ".repeat(8) + if batch == 99 && i == 999 { "terminalcheckpoint" } else { "" }})).collect::<Vec<_>>()}))?;
     }
     for batch in 0..10 {
         store.call(&json!({"op":"write","threads":(0..1000).map(|i|{let n=batch*1000+i;json!({"id":format!("child{n}"),"projectId":"p0","parentId":"t0","title":format!("Worker {n:05}"),"provider":"claude","status":"completed","updatedAt":n})}).collect::<Vec<_>>()}))?;
@@ -46,6 +46,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (
             "command_palette_deep_titles",
             json!({"op":"searchThreads","query":"Conversation","afterTime":1000,"afterId":"t1000"}),
+        ),
+        (
+            "scoped_titles",
+            json!({"op":"searchThreads","query":"Conversation","projectId":"p999"}),
+        ),
+        (
+            "scoped_title_prefix",
+            json!({"op":"searchThreads","query":"Conversation 4","projectId":"p999"}),
+        ),
+        (
+            "scoped_project",
+            json!({"op":"searchThreads","query":"Project","projectId":"p999"}),
+        ),
+        (
+            "scoped_outside_messages",
+            json!({"op":"searchThreads","query":"persisted","projectId":"p999"}),
+        ),
+        (
+            "scoped_local_messages",
+            json!({"op":"searchThreads","query":"persisted","projectId":"p0"}),
+        ),
+        (
+            "scoped_rare_message",
+            json!({"op":"searchThreads","query":"terminalcheckpoint","projectId":"p0"}),
+        ),
+        (
+            "scoped_missing",
+            json!({"op":"searchThreads","query":"missingtoken","projectId":"p0"}),
+        ),
+        (
+            "scoped_deep_titles",
+            json!({"op":"searchThreads","query":"Conversation 4","projectId":"p999","afterTime":49970,"afterId":"t49970"}),
         ),
         ("parent_metadata", json!({"op":"thread","id":"t0"})),
         ("subagent_page", json!({"op":"subagents","parentId":"t0"})),

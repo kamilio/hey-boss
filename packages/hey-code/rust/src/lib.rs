@@ -255,9 +255,9 @@ impl Store {
             "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path FROM threads t JOIN projects p ON p.id=t.project_id WHERE (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
         } else {
             "WITH matched(rowid) AS (
-                SELECT rowid FROM thread_search WHERE thread_search MATCH ('title: ('||?1||')')
-                UNION SELECT t.rowid FROM project_search CROSS JOIN threads t ON t.project_id=project_search.id WHERE project_search MATCH ?1
-                UNION SELECT rowid FROM threads WHERE id IN (
+                SELECT rowid FROM thread_search WHERE thread_search MATCH (CASE WHEN ?5 IS NULL THEN 'title: ('||?1||')' ELSE 'project_key: \"'||hex(?5)||'\" AND title: ('||?1||')' END)
+                UNION SELECT t.rowid FROM project_search CROSS JOIN threads t ON t.project_id=project_search.id WHERE project_search MATCH ?1 AND (?5 IS NULL OR project_search.id=?5)
+                UNION SELECT rowid FROM threads WHERE (?5 IS NULL OR project_id=?5) AND id IN (
                     SELECT m.thread_id FROM message_search CROSS JOIN messages m INDEXED BY message_thread_lookup ON m.seq=message_search.rowid WHERE message_search MATCH ?1
                 )
             ), page AS MATERIALIZED (
@@ -543,6 +543,59 @@ mod tests {
         );
     }
     #[test]
+    fn scoped_search_work_does_not_grow_with_unrelated_title_and_project_hits() {
+        fn steps(s: &Store) -> i64 {
+            // Include cached FTS statements, not just the outer SELECT, and reset each counter.
+            unsafe {
+                let mut statement =
+                    rusqlite::ffi::sqlite3_next_stmt(s.db.handle(), std::ptr::null_mut());
+                let mut total = 0;
+                while !statement.is_null() {
+                    total += i64::from(rusqlite::ffi::sqlite3_stmt_status(
+                        statement,
+                        rusqlite::ffi::SQLITE_STMTSTATUS_VM_STEP,
+                        1,
+                    ));
+                    statement = rusqlite::ffi::sqlite3_next_stmt(s.db.handle(), statement);
+                }
+                total
+            }
+        }
+        let mut s = store();
+        s.call(&json!({"op":"write","projects":[{"id":"scope/A-b","title":"Workspace chosen"},{"id":"scope/A/b","title":"Workspace unrelated"}],
+            "threads":(0..5).map(|i|json!({"id":format!("inside-{i}"),"projectId":"scope/A-b","title":"Needle chat","provider":"codex"})).collect::<Vec<_>>()
+        })).unwrap();
+        let queries = ["needle", "workspace"];
+        let before = queries.map(|query| {
+            steps(&s);
+            let result = s
+                .call(&json!({"op":"searchThreads","query":query,"projectId":"scope/A-b"}))
+                .unwrap();
+            assert_eq!(result["items"].as_array().unwrap().len(), 5);
+            steps(&s)
+        });
+        for batch in 0..20 {
+            s.call(&json!({"op":"write","threads":(0..1000).map(|i|json!({"id":format!("outside-{}",batch*1000+i),"projectId":"scope/A/b","title":"Needle chat","provider":"codex"})).collect::<Vec<_>>()})).unwrap();
+        }
+        for (query, before) in queries.into_iter().zip(before) {
+            steps(&s);
+            let result = s
+                .call(&json!({"op":"searchThreads","query":query,"projectId":"scope/A-b"}))
+                .unwrap();
+            let after = steps(&s);
+            assert_eq!(result["items"].as_array().unwrap().len(), 5);
+            assert_eq!(result["hasMore"], false);
+            println!(
+                "SCOPED_SEARCH_WORK {}",
+                json!({"query":query,"beforeSteps":before,"afterSteps":after,"unrelatedChatsAdded":20000})
+            );
+            assert!(
+                after < before * 3 + 2000,
+                "Scoped {query} search grew from {before} to {after} VM steps after adding unrelated chats"
+            );
+        }
+    }
+    #[test]
     fn command_search_scopes_before_paging_titles_and_full_message_matches() {
         let mut s = store();
         s.call(&json!({"op":"write","projects":[{"id":"scope/A-b","title":"Target workspace","iconPath":"branding/project.svg"},{"id":"scope/A/b","title":"Other workspace"}],
@@ -570,7 +623,11 @@ mod tests {
                 assert_eq!(items.len(), count);
                 assert_eq!(page["hasMore"], count == 2);
                 assert!(items.iter().all(|t| t["projectId"] == "scope/A-b"));
-                assert!(items.iter().all(|t| t["iconPath"] == "branding/project.svg"));
+                assert!(
+                    items
+                        .iter()
+                        .all(|t| t["iconPath"] == "branding/project.svg")
+                );
                 found.extend(items.iter().map(|t| t["id"].as_str().unwrap().to_owned()));
                 let last = items.last().unwrap();
                 request["afterTime"] = last["updatedAt"].clone();
