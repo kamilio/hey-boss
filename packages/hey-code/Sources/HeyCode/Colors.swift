@@ -19,6 +19,11 @@ enum CodeColor {
             ? NSColor(srgbRed: 143/255, green: 143/255, blue: 143/255, alpha: 1)
             : NSColor(srgbRed: 113/255, green: 113/255, blue: 123/255, alpha: 1)
     }
+    static let mutedText = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 163/255, green: 163/255, blue: 163/255, alpha: 1)
+            : NSColor(srgbRed: 113/255, green: 113/255, blue: 123/255, alpha: 1)
+    }
     static let sidebarHover = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             ? NSColor(srgbRed: 241/255, green: 243/255, blue: 247/255, alpha: 0.08)

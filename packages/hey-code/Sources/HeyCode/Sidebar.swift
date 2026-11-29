@@ -23,13 +23,13 @@ public struct ProjectSidebar: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("hey-code").font(.system(size: 14, weight: .semibold))
+                Text("hey-code").font(.system(size: 14, weight: .medium)).tracking(-0.35)
                 Spacer()
             }.padding(.leading, 84).padding(.trailing, 18).frame(height: 52)
             HStack(spacing: 4) {
                 HStack(spacing: 8) {
-                    Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary)
-                    TextField("Search", text: $navigation.search).textFieldStyle(.plain)
+                    Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText))
+                    TextField("Search", text: $navigation.search, prompt: Text("Search").foregroundStyle(Color(nsColor: CodeColor.mutedText))).textFieldStyle(.plain)
                         .font(.system(size: 14, weight: .medium)).focused($searchFocused)
                         .accessibilityLabel("Search threads").accessibilityIdentifier("sidebar-search")
                         .onSubmit(activateSearchSelection)
@@ -42,7 +42,7 @@ public struct ProjectSidebar: View {
                     if !navigation.search.isEmpty {
                         Button { navigation.search = ""; searchFocused = true } label: {
                             Image(systemName: "xmark").resizable().frame(width: 12, height: 12)
-                        }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Clear thread search")
+                        }.buttonStyle(.plain).foregroundStyle(Color(nsColor: CodeColor.mutedText)).accessibilityLabel("Clear thread search")
                     }
                 }.padding(.horizontal, 8).frame(height: 32)
                     .background(Color.primary.opacity(searchFocused ? 0.045 : searchHovered ? 0.025 : 0), in: RoundedRectangle(cornerRadius: 6))
@@ -55,7 +55,7 @@ public struct ProjectSidebar: View {
                             else { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16) }
                         }.frame(width: 28, height: 28).contentShape(Rectangle())
                     }
-                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Projects").help(navigation.selectedProject?.title ?? "All projects")
+                        .buttonStyle(.plain).foregroundStyle(Color(nsColor: CodeColor.mutedText)).accessibilityLabel("Projects").help(navigation.selectedProject?.title ?? "All projects")
                         .accessibilityIdentifier("project-selector-trigger").popover(isPresented: $choosing, arrowEdge: .bottom) {
                             ProjectSelector(store: navigation.store, selected: navigation.selectedProject?.id) { project in
                                 choosing = false; Task { await navigation.refresh(project: project) }
@@ -66,7 +66,7 @@ public struct ProjectSidebar: View {
                         else if let project = navigation.selectedProject { newChat(project.id) }
                         else { beginNewThread() }
                     } label: { Image(nsImage: CodeIcon.newThread).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
-                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("New thread").help("New thread (⌘N)")
+                        .buttonStyle(.plain).foregroundStyle(Color(nsColor: CodeColor.mutedText)).accessibilityLabel("New thread").help("New thread (⌘N)")
                         .accessibilityIdentifier("new-thread-trigger")
                         .disabled(preparingNewThread || navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProject == nil && navigation.selectedThreadID == nil))
                 }
@@ -83,7 +83,7 @@ public struct ProjectSidebar: View {
                             .overlay(alignment: .top) {
                                 if navigation.searchResults.isEmpty {
                                     Text(navigation.searchResultsCurrent ? "No matching threads" : "Searching…")
-                                        .font(.system(size: 13)).foregroundStyle(.secondary).padding(.top, 18)
+                                        .font(.system(size: 13)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(.top, 18)
                                 }
                             }
                         if let error = navigation.searchError { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
@@ -170,7 +170,7 @@ public struct ProjectSelector: View {
     public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
     public var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary); TextField("Search projects…", text: $query).textFieldStyle(.plain).font(.system(size: 14)).focused($focused).onSubmit(chooseSelection)
+            HStack(spacing: 8) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText)); TextField("Search projects…", text: $query, prompt: Text("Search projects…").foregroundStyle(Color(nsColor: CodeColor.mutedText))).textFieldStyle(.plain).font(.system(size: 14)).focused($focused).onSubmit(chooseSelection)
                     .onKeyPress(.downArrow) { moveSelection(1); return .handled }
                     .onKeyPress(.upArrow) { moveSelection(-1); return .handled }
             }
@@ -181,7 +181,7 @@ public struct ProjectSelector: View {
                     if loadedQuery?.isEmpty == true {
                         Button { if resultsCurrent { choose(nil) } } label: {
                             HStack(spacing: 8) {
-                                Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary)
+                                Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText))
                                     .overlay(alignment: .bottomTrailing) { if selected == nil { selectedBadge } }
                                 Text("All projects").font(.system(size: 14)).lineLimit(1); Spacer()
                             }
@@ -210,7 +210,7 @@ public struct ProjectSelector: View {
                     }
                     if hasMore {
                         Button { Task { await load(append: true) } } label: {
-                            HStack(spacing: 8) { Image(nsImage: CodeIcon.more).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary); Text("More projects").font(.system(size: 14)); Spacer() }
+                            HStack(spacing: 8) { Image(nsImage: CodeIcon.more).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText)); Text("More projects").font(.system(size: 14)); Spacer() }
                                 .frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).contentShape(Rectangle())
                         }.buttonStyle(.plain).disabled(loading || !resultsCurrent).id(Selection.more)
                             .accessibilityAddTraits(selection == .more ? .isSelected : [])
@@ -221,12 +221,12 @@ public struct ProjectSelector: View {
                 }.id(loadedQuery).listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 32)
                 .padding(4)
                 .overlay(alignment: .top) {
-                    if resultsCurrent && projects.isEmpty && !query.isEmpty { Text("No matching projects.").font(.system(size: 14)).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity) }
+                    if resultsCurrent && projects.isEmpty && !query.isEmpty { Text("No matching projects.").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(maxWidth: .infinity, maxHeight: .infinity) }
                 }
                 .onChange(of: scrollRequest) { _, _ in if let selection { scroll.scrollTo(selection) } }
             }.frame(height: listHeight)
             if let error { Text(error).font(.caption).foregroundStyle(.red).padding(8) }
-        }.frame(width: 288).background(Color(nsColor: CodeColor.popover)).presentationBackground(Color(nsColor: CodeColor.popover))
+        }.frame(width: 288).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.popover)).presentationBackground(Color(nsColor: CodeColor.popover))
             .task { focused = true }.task(id: query) {
                 if !query.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }; await load()
@@ -689,7 +689,7 @@ private final class ProjectNewThreadButton: NSButton {
         super.init(frame: frame)
         title = ""; isBordered = false; focusRingType = .none
         image = CodeIcon.newThread.copy() as? NSImage; image?.size = NSSize(width: 14, height: 14)
-        imagePosition = .imageOnly; contentTintColor = CodeColor.sidebarSecondaryText
+        imagePosition = .imageOnly; contentTintColor = CodeColor.mutedText
         setAccessibilityRole(.button)
     }
     convenience init() { self.init(frame: .zero) }

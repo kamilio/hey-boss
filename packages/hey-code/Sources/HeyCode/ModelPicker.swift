@@ -44,14 +44,14 @@ struct ModelControl: View {
         HStack(spacing: 6) {
             Group {
                 if model.configuringModel { ProgressView().controlSize(.small) }
-                else { Image(nsImage: model.thread?.provider == "claude" ? CodeIcon.claude : CodeIcon.openAI).resizable().foregroundStyle(model.thread?.provider == "claude" ? Color(red: 215/255, green: 119/255, blue: 87/255) : .secondary) }
+                else { Image(nsImage: model.thread?.provider == "claude" ? CodeIcon.claude : CodeIcon.openAI).resizable().foregroundStyle(model.thread?.provider == "claude" ? Color(red: 215/255, green: 119/255, blue: 87/255) : Color(nsColor: CodeColor.mutedText)) }
             }.frame(width: 16, height: 16)
-            Text(title).foregroundStyle(Color.primary.opacity(hovering || choosing ? 1 : 0.8))
+            Text(title).foregroundStyle(Color(nsColor: CodeColor.text).opacity(hovering || choosing ? 1 : 0.8))
             if displaysEffort {
-                Text(model.thread?.effort?.capitalized ?? "Default").foregroundStyle(hovering || choosing ? .primary : .secondary)
+                Text(model.thread?.effort?.capitalized ?? "Default").foregroundStyle(Color(nsColor: hovering || choosing ? CodeColor.text : CodeColor.mutedText))
                     .fixedSize().padding(.leading, -2)
             }
-        }.padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
+        }.padding(.horizontal, 9).frame(height: 28).contentShape(Rectangle())
     }
     private func toggle() {
         if choosing { close() }

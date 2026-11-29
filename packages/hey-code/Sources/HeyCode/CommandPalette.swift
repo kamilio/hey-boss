@@ -142,9 +142,9 @@ public struct CommandPalette: View {
             HStack(spacing: 8) {
                 if model.projectsOnly {
                     Button(action: back) { Image(nsImage: CodeIcon.send).resizable().frame(width: 16, height: 16).rotationEffect(.degrees(-90)) }
-                        .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Back to commands")
-                } else { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary) }
-                TextField("Search…", text: $model.query)
+                        .buttonStyle(.plain).foregroundStyle(Color(nsColor: CodeColor.mutedText)).accessibilityLabel("Back to commands")
+                } else { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText)) }
+                TextField("Search…", text: $model.query, prompt: Text("Search…").foregroundStyle(Color(nsColor: CodeColor.mutedText)))
                     .textFieldStyle(.plain).font(.system(size: 14)).focused($focused).onSubmit(activateSelection)
                     .accessibilityIdentifier("command-palette-search")
                     .onKeyPress(.downArrow) { move(1); return .handled }
@@ -178,23 +178,23 @@ public struct CommandPalette: View {
                 }.id((model.projectsOnly ? "projects:" : "main:") + (model.loadedQuery ?? "")).listStyle(.plain).scrollContentBackground(.hidden).environment(\.defaultMinListRowHeight, 28)
                     .padding(.vertical, 8)
                     .overlay(alignment: .top) {
-                        if model.resultsCurrent && choices.isEmpty { Text("No results found").font(.system(size: 14)).foregroundStyle(.secondary).padding(.horizontal, 16).padding(.top, model.projectsOnly ? 44 : 16) }
+                        if model.resultsCurrent && choices.isEmpty { Text("No results found").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(.horizontal, 16).padding(.top, model.projectsOnly ? 44 : 16) }
                     }
                     .onChange(of: scrollRequest) { _, _ in if let selection { scroll.scrollTo(selection) } }
             }
             if let error = model.error { Text(error).font(.system(size: 12)).foregroundStyle(.red).padding(12) }
             Divider().opacity(0.5)
-            HStack(spacing: 5) {
-                Text("↑ ↓").padding(.horizontal, 4).background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 3)); Text("Navigate").padding(.trailing, 8)
-                Text("Enter").padding(.horizontal, 4).background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 3)); Text("Select").padding(.trailing, 8)
+            HStack(spacing: 12) {
+                HStack(spacing: 4) { keycap("↑"); keycap("↓"); Text("Navigate") }
+                HStack(spacing: 4) { keycap("Enter"); Text("Select") }
                 if model.projectsOnly {
-                    Button(action: back) { HStack(spacing: 4) { Text("Backspace").padding(.horizontal, 4).background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 3)); Text("Back") } }.buttonStyle(.plain).padding(.trailing, 8)
+                    Button(action: back) { HStack(spacing: 4) { keycap("Backspace"); Text("Back") } }.buttonStyle(.plain)
                 }
-                Button(action: close) { HStack(spacing: 4) { Text("Esc").padding(.horizontal, 4).background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 3)); Text("Close") } }.buttonStyle(.plain).keyboardShortcut(.cancelAction)
+                Button(action: close) { HStack(spacing: 4) { keycap("Esc"); Text("Close") } }.buttonStyle(.plain).keyboardShortcut(.cancelAction)
                 Spacer()
                 if model.loading { ProgressView().controlSize(.small) }
-            }.font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary).padding(.horizontal, 16).frame(height: 40).background(.primary.opacity(0.025))
-        }.frame(width: 576, height: height).background(Color(nsColor: CodeColor.popover), in: RoundedRectangle(cornerRadius: 16))
+            }.font(.system(size: 14, weight: .medium)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(.horizontal, 16).frame(height: 40).background(Color(nsColor: CodeColor.text).opacity(0.025))
+        }.frame(width: 576, height: height).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.popover), in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 1))
             .presentationBackground(.clear).presentationCornerRadius(16)
             .background(PaletteWindow { close(); newThread(nil) })
@@ -209,22 +209,32 @@ public struct CommandPalette: View {
             .accessibilityIdentifier("command-palette")
     }
     private func heading(_ title: String) -> some View {
-        Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+        Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(Color(nsColor: CodeColor.mutedText))
             .frame(maxWidth: .infinity, alignment: .leading).frame(height: 28)
             .accessibilityAddTraits(.isHeader)
             .listRowInsets(EdgeInsets(top: 0, leading: 8, bottom: 0, trailing: 8)).listRowSeparator(.hidden)
     }
+    private func keycap(_ label: String) -> some View {
+        Group {
+            if label == "↑" || label == "↓" { Image(nsImage: CodeIcon.send).resizable().frame(width: 12, height: 12).rotationEffect(.degrees(label == "↑" ? 0 : 180)).accessibilityLabel(label) }
+            else { Text(label) }
+        }.font(.system(size: 12, weight: .medium)).padding(.horizontal, 4).frame(minWidth: 20).frame(height: 20)
+            .foregroundStyle(Color(nsColor: CodeColor.text))
+            .background(Color(nsColor: CodeColor.text).opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+    }
     private func row(_ value: Selection, title: String, detail: String? = nil, icon: NSImage, shortcut: String? = nil, project: Project? = nil) -> some View {
         Button { activate(value) } label: {
-            HStack(spacing: 8) {
-                if let project { ProjectIcon(project: project).frame(width: 16, height: 16) }
-                else { Image(nsImage: icon).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary) }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.system(size: 14)).lineLimit(1)
-                    if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
+            HStack(alignment: .top, spacing: 8) {
+                Group {
+                    if let project { ProjectIcon(project: project) }
+                    else { Image(nsImage: icon).resizable().foregroundStyle(Color(nsColor: CodeColor.mutedText)) }
+                }.frame(width: 16, height: 16).padding(.top, 2)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(title).font(.system(size: 14)).lineLimit(1).frame(height: 20)
+                    if let detail { Text(detail).font(.system(size: 12)).foregroundStyle(Color(nsColor: CodeColor.mutedText).opacity(0.7)).lineLimit(1).frame(height: 16) }
                 }
                 Spacer(minLength: 8)
-                if let shortcut { Text(shortcut).font(.system(size: 12)).foregroundStyle(.secondary) }
+                if let shortcut { Text(shortcut).font(.system(size: 12, weight: .medium)).tracking(1.2).foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(height: 20) }
             }.padding(.horizontal, 8).frame(maxWidth: .infinity, alignment: .leading).frame(height: detail == nil ? 32 : 48).contentShape(Rectangle())
         }.buttonStyle(.plain).id(value)
             .accessibilityAddTraits(selection == value ? .isSelected : [])

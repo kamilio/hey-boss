@@ -188,7 +188,7 @@ private struct ComposerField: NSViewRepresentable {
         editor.insertionPointColor = CodeColor.text
         editor.allowsUndo = true
         editor.isAutomaticQuoteSubstitutionEnabled = false; editor.isAutomaticDashSubstitutionEnabled = false
-        let paragraph = NSMutableParagraphStyle(); paragraph.minimumLineHeight = 23; paragraph.maximumLineHeight = 23
+        let paragraph = NSMutableParagraphStyle(); paragraph.minimumLineHeight = 22.75; paragraph.maximumLineHeight = 22.75
         editor.defaultParagraphStyle = paragraph
         // Split the extra line leading above/below the glyphs, as in T3's CSS line box.
         editor.typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .foregroundColor: CodeColor.text, .baselineOffset: 3]
@@ -220,11 +220,11 @@ private struct ComposerField: NSViewRepresentable {
     }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView scroll: NSScrollView, context: Context) -> NSSize? {
         guard let width = proposal.width, let editor = scroll.documentView as? Editor, let container = editor.textContainer, let layout = editor.layoutManager else { return nil }
-        editor.setFrameSize(NSSize(width: width, height: max(46, editor.frame.height)))
+        editor.setFrameSize(NSSize(width: width, height: max(45.5, editor.frame.height)))
         container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
-        layout.ensureLayout(forBoundingRect: NSRect(x: 0, y: 0, width: width, height: 208), in: container)
+        layout.ensureLayout(forBoundingRect: NSRect(x: 0, y: 0, width: width, height: 200), in: container)
         let height = layout.usedRect(for: container).height + editor.textContainerInset.height * 2
-        return NSSize(width: width, height: min(208, max(46, ceil(height))))
+        return NSSize(width: width, height: min(200, max(45.5, height)))
     }
     final class Editor: NSTextView {
         private let inputUndo = UndoManager()
@@ -255,8 +255,8 @@ private struct ComposerField: NSViewRepresentable {
         override func draw(_ dirtyRect: NSRect) {
             super.draw(dirtyRect)
             if string.isEmpty {
-                var attributes = typingAttributes; attributes[.foregroundColor] = NSColor.placeholderTextColor
-                NSAttributedString(string: placeholder, attributes: attributes).draw(in: NSRect(origin: textContainerOrigin, size: NSSize(width: textContainer?.containerSize.width ?? bounds.width, height: 23)))
+                var attributes = typingAttributes; attributes[.foregroundColor] = CodeColor.mutedText
+                NSAttributedString(string: placeholder, attributes: attributes).draw(in: NSRect(origin: textContainerOrigin, size: NSSize(width: textContainer?.containerSize.width ?? bounds.width, height: 22.75)))
             }
         }
         override func keyDown(with event: NSEvent) {
