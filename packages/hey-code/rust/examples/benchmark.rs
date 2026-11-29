@@ -85,6 +85,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "subagent_search",
             json!({"op":"subagents","parentId":"t0","query":"Worker 000"}),
         ),
+        (
+            "subagent_common_word",
+            json!({"op":"subagents","parentId":"t0","query":"Worker"}),
+        ),
+        (
+            "subagent_missing",
+            json!({"op":"subagents","parentId":"t0","query":"missingtoken"}),
+        ),
         ("latest", json!({"op":"messages","threadId":"t0"})),
         (
             "large_output_page",

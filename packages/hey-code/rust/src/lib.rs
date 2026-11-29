@@ -63,7 +63,7 @@ impl Store {
           CREATE INDEX IF NOT EXISTS thread_project ON threads(project_id,id);
           CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,thread_id TEXT NOT NULL REFERENCES threads(id),item_id TEXT NOT NULL,kind TEXT NOT NULL,text TEXT NOT NULL,text_chars INTEGER NOT NULL,status TEXT NOT NULL DEFAULT '',revision INTEGER NOT NULL DEFAULT 0,UNIQUE(thread_id,item_id));
           CREATE VIRTUAL TABLE IF NOT EXISTS project_search USING fts5(id UNINDEXED,title,path,environment);
-          CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(id UNINDEXED,title,project_key);
+          CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(id UNINDEXED,title,project_key,parent_key);
           CREATE TRIGGER IF NOT EXISTS project_insert AFTER INSERT ON projects BEGIN INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;
           CREATE TRIGGER IF NOT EXISTS project_update AFTER UPDATE ON projects BEGIN DELETE FROM project_search WHERE rowid=old.rowid; INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;")?;
         let has_icon: bool = tx.query_row(
@@ -86,16 +86,16 @@ impl Store {
                 ALTER TABLE threads ADD COLUMN model_override INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
-        let scoped_search: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_search') WHERE name='project_key')", [], |r| r.get(0))?;
+        let scoped_search: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_search') WHERE name='parent_key')", [], |r| r.get(0))?;
         if !scoped_search {
             tx.execute_batch("DROP TRIGGER IF EXISTS thread_insert; DROP TRIGGER IF EXISTS thread_update;
                 DROP TABLE thread_search;
-                CREATE VIRTUAL TABLE thread_search USING fts5(id UNINDEXED,title,project_key);
-                INSERT INTO thread_search(rowid,id,title,project_key) SELECT rowid,id,title,hex(project_id) FROM threads;")?;
+                CREATE VIRTUAL TABLE thread_search USING fts5(id UNINDEXED,title,project_key,parent_key);
+                INSERT INTO thread_search(rowid,id,title,project_key,parent_key) SELECT rowid,id,title,hex(project_id),hex(parent_id) FROM threads;")?;
         }
-        // Hex keeps arbitrary project IDs in one exact FTS token, including punctuation-only IDs.
-        tx.execute_batch("CREATE TRIGGER IF NOT EXISTS thread_insert AFTER INSERT ON threads BEGIN INSERT INTO thread_search(rowid,id,title,project_key) VALUES(new.rowid,new.id,new.title,hex(new.project_id)); END;
-            CREATE TRIGGER IF NOT EXISTS thread_update AFTER UPDATE OF title,project_id ON threads WHEN old.title != new.title OR old.project_id != new.project_id BEGIN DELETE FROM thread_search WHERE rowid=old.rowid; INSERT INTO thread_search(rowid,id,title,project_key) VALUES(new.rowid,new.id,new.title,hex(new.project_id)); END;")?;
+        // Hex keeps arbitrary owner IDs in one exact FTS token, including punctuation-only IDs.
+        tx.execute_batch("CREATE TRIGGER IF NOT EXISTS thread_insert AFTER INSERT ON threads BEGIN INSERT INTO thread_search(rowid,id,title,project_key,parent_key) VALUES(new.rowid,new.id,new.title,hex(new.project_id),hex(new.parent_id)); END;
+            CREATE TRIGGER IF NOT EXISTS thread_update AFTER UPDATE OF title,project_id,parent_id ON threads WHEN old.title != new.title OR old.project_id != new.project_id OR old.parent_id IS NOT new.parent_id BEGIN DELETE FROM thread_search WHERE rowid=old.rowid; INSERT INTO thread_search(rowid,id,title,project_key,parent_key) VALUES(new.rowid,new.id,new.title,hex(new.project_id),hex(new.parent_id)); END;")?;
         let has_revision: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='revision')",
             [],
@@ -298,9 +298,15 @@ impl Store {
     }
     fn subagents(&self, v: &Value) -> Result<Value> {
         let max = limit(v);
+        let query = search(&v["query"]);
         // The parent index includes rowid. Creation order stays stable during status updates.
-        let mut stmt = self.db.prepare_cached("SELECT rowid,id,project_id,title,provider,status,updated_at FROM threads WHERE parent_id=?1 AND rowid<?2 AND (?3='' OR rowid IN(SELECT rowid FROM thread_search WHERE thread_search MATCH ('title: ('||?3||')'))) ORDER BY rowid DESC LIMIT ?4")?;
-        let items = stmt.query_map(params![string(v,"parentId")?,v["before"].as_i64().unwrap_or(i64::MAX),search(&v["query"]),(max+1) as i64], |r| Ok(json!({"sequence":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?,"projectId":r.get::<_,String>(2)?,"title":r.get::<_,String>(3)?,"provider":r.get::<_,String>(4)?,"status":r.get::<_,String>(5)?,"updatedAt":r.get::<_,i64>(6)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let sql = if query.is_empty() {
+            "SELECT rowid,id,project_id,title,provider,status,updated_at FROM threads WHERE parent_id=?1 AND rowid<?2 ORDER BY rowid DESC LIMIT ?4"
+        } else {
+            "SELECT t.rowid,t.id,t.project_id,t.title,t.provider,t.status,t.updated_at FROM thread_search CROSS JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('parent_key: \"'||hex(?1)||'\" AND title: ('||?3||')') AND t.parent_id=?1 AND thread_search.rowid<?2 ORDER BY thread_search.rowid DESC LIMIT ?4"
+        };
+        let mut stmt = self.db.prepare_cached(sql)?;
+        let items = stmt.query_map(params![string(v,"parentId")?,v["before"].as_i64().unwrap_or(i64::MAX),query,(max+1) as i64], |r| Ok(json!({"sequence":r.get::<_,i64>(0)?,"id":r.get::<_,String>(1)?,"projectId":r.get::<_,String>(2)?,"title":r.get::<_,String>(3)?,"provider":r.get::<_,String>(4)?,"status":r.get::<_,String>(5)?,"updatedAt":r.get::<_,i64>(6)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let more = items.len() > max;
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
     }
@@ -558,25 +564,25 @@ mod tests {
             json!([])
         );
     }
+    fn steps(s: &Store) -> i64 {
+        // Include cached FTS statements, not just the outer SELECT, and reset each counter.
+        unsafe {
+            let mut statement =
+                rusqlite::ffi::sqlite3_next_stmt(s.db.handle(), std::ptr::null_mut());
+            let mut total = 0;
+            while !statement.is_null() {
+                total += i64::from(rusqlite::ffi::sqlite3_stmt_status(
+                    statement,
+                    rusqlite::ffi::SQLITE_STMTSTATUS_VM_STEP,
+                    1,
+                ));
+                statement = rusqlite::ffi::sqlite3_next_stmt(s.db.handle(), statement);
+            }
+            total
+        }
+    }
     #[test]
     fn scoped_search_work_does_not_grow_with_unrelated_matches() {
-        fn steps(s: &Store) -> i64 {
-            // Include cached FTS statements, not just the outer SELECT, and reset each counter.
-            unsafe {
-                let mut statement =
-                    rusqlite::ffi::sqlite3_next_stmt(s.db.handle(), std::ptr::null_mut());
-                let mut total = 0;
-                while !statement.is_null() {
-                    total += i64::from(rusqlite::ffi::sqlite3_stmt_status(
-                        statement,
-                        rusqlite::ffi::SQLITE_STMTSTATUS_VM_STEP,
-                        1,
-                    ));
-                    statement = rusqlite::ffi::sqlite3_next_stmt(s.db.handle(), statement);
-                }
-                total
-            }
-        }
         let mut s = store();
         s.call(&json!({"op":"write","projects":[{"id":"scope/A-b","title":"Workspace chosen"},{"id":"scope/A/b","title":"Workspace unrelated"}],
             "threads":(0..5).map(|i|json!({"id":format!("inside-{i}"),"projectId":"scope/A-b","title":"Needle chat","provider":"codex"})).collect::<Vec<_>>(),
@@ -615,6 +621,54 @@ mod tests {
                 "Scoped {query} search grew from {before} to {after} VM steps after adding unrelated chats"
             );
         }
+    }
+    #[test]
+    fn subagent_search_work_does_not_grow_with_unrelated_matches() {
+        let mut s = store();
+        s.call(&json!({"op":"write","threads":(0..5).map(|i|json!({"id":format!("inside-{i}"),"projectId":"p","parentId":"small","title":"Worker needle","provider":"codex"})).collect::<Vec<_>>()})).unwrap();
+        for batch in 0..12 {
+            s.call(&json!({"op":"write","threads":(0..1000).map(|i|json!({"id":format!("large-{}",batch*1000+i),"projectId":"p","parentId":"large","title":format!("Worker {:05}",batch*1000+i),"provider":"claude"})).collect::<Vec<_>>()})).unwrap();
+        }
+        let request = json!({"op":"subagents","parentId":"small","query":"Worker"});
+        steps(&s);
+        let expected = s.call(&request).unwrap();
+        let before = steps(&s);
+        assert_eq!(expected["items"].as_array().unwrap().len(), 5);
+        assert_eq!(expected["hasMore"], false);
+        for batch in 0..20 {
+            s.call(&json!({"op":"write","threads":(0..1000).map(|i|json!({"id":format!("outside-{}",batch*1000+i),"projectId":"p","parentId":"unrelated","title":"Worker needle","provider":"codex"})).collect::<Vec<_>>()})).unwrap();
+        }
+        steps(&s);
+        assert_eq!(s.call(&request).unwrap(), expected);
+        let after = steps(&s);
+        println!(
+            "SUBAGENT_SCOPED_WORK {}",
+            json!({"beforeSteps":before,"afterSteps":after,"unrelatedChatsAdded":20000})
+        );
+        for (query, count) in [("Worker", 80), ("Worker 00007", 1), ("missing", 0)] {
+            let mut samples = Vec::new();
+            for _ in 0..30 {
+                let start = std::time::Instant::now();
+                let result = s
+                    .call(&json!({"op":"subagents","parentId":"large","query":query}))
+                    .unwrap();
+                samples.push(start.elapsed().as_micros());
+                assert_eq!(result["items"].as_array().unwrap().len(), count);
+            }
+            samples.sort_unstable();
+            println!(
+                "SUBAGENT_LARGE_SEARCH {}",
+                json!({"query":query,"children":12000,"p95Micros":samples[28]})
+            );
+        }
+        assert!(
+            after < before + 2000,
+            "Subagent search grew from {before} to {after} VM steps after adding unrelated chats"
+        );
+        assert!(
+            before < 2000,
+            "Small subagent group searched unrelated titles: {before} VM steps"
+        );
     }
     #[test]
     fn command_search_scopes_before_paging_titles_and_full_message_matches() {
@@ -954,6 +1008,48 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
     #[test]
+    fn subagent_index_migration_preserves_saved_children() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../.build/subagent-migration-{}.db",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut original = Store::open(&path).unwrap();
+        original.call(&json!({"op":"write","projects":[{"id":"p","title":"Project"}],"threads":[{"id":"c","projectId":"p","parentId":"parent","title":"Saved worker","provider":"claude"}]})).unwrap();
+        let request = json!({"op":"subagents","parentId":"parent","query":"Saved"});
+        let expected = original.call(&request).unwrap();
+        original.db.execute_batch("DROP TRIGGER thread_insert; DROP TRIGGER thread_update; DROP TABLE thread_search;
+            CREATE VIRTUAL TABLE thread_search USING fts5(id UNINDEXED,title,project_key);
+            INSERT INTO thread_search(rowid,id,title,project_key) SELECT rowid,id,title,hex(project_id) FROM threads;
+            CREATE TRIGGER thread_insert AFTER INSERT ON threads BEGIN INSERT INTO thread_search(rowid,id,title,project_key) VALUES(new.rowid,new.id,new.title,hex(new.project_id)); END;
+            CREATE TRIGGER thread_update AFTER UPDATE OF title,project_id ON threads WHEN old.title != new.title OR old.project_id != new.project_id BEGIN DELETE FROM thread_search WHERE rowid=old.rowid; INSERT INTO thread_search(rowid,id,title,project_key) VALUES(new.rowid,new.id,new.title,hex(new.project_id)); END;").unwrap();
+        drop(original);
+        let mut upgraded = Store::open(&path).unwrap();
+        assert_eq!(upgraded.call(&request).unwrap(), expected);
+        upgraded.call(&json!({"op":"write","threads":[{"id":"c","projectId":"p","parentId":"other","title":"Saved worker","provider":"claude"}]})).unwrap();
+        assert_eq!(upgraded.call(&request).unwrap()["items"], json!([]));
+        drop(upgraded);
+        let mut reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .call(&json!({"op":"subagents","parentId":"other","query":"Saved"}))
+                .unwrap(),
+            expected
+        );
+        reopened.call(&json!({"op":"write","threads":[{"id":"new","projectId":"p","parentId":"other","title":"Saved child","provider":"codex"}]})).unwrap();
+        assert_eq!(
+            reopened
+                .call(&json!({"op":"subagents","parentId":"other","query":"Saved"}))
+                .unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
     fn title_search_preserves_exact_project_ownership_and_paging() {
         let mut s = store();
         let ids = ["A-b", "A/b", "!!!", "日本/🔧"];
@@ -1172,6 +1268,62 @@ mod metadata_tests {
         assert!(missing["thread"].is_null());
         assert!(missing["project"].is_null());
         assert!(missing["parentTitle"].is_null());
+    }
+    #[test]
+    fn subagent_search_preserves_parent_ownership_updates_and_paging() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        s.call(&json!({"op":"write","projects":[{"id":"p","title":"Project"}]}))
+            .unwrap();
+        let parents = ["A-b", "A/b", "!!!", "日本/🔧"];
+        for (i, parent) in parents.iter().enumerate() {
+            s.call(&json!({"op":"write","threads":(0..7).map(|j|json!({"id":format!("c{i}-{j}"),"projectId":"p","parentId":parent,"title":"Shared worker","provider":"claude"})).collect::<Vec<_>>()})).unwrap();
+            let mut request =
+                json!({"op":"subagents","parentId":parent,"query":"Sha work","limit":3});
+            let mut ids = Vec::new();
+            for count in [3, 3, 1] {
+                let page = s.call(&request).unwrap();
+                let items = page["items"].as_array().unwrap();
+                assert_eq!(items.len(), count);
+                assert_eq!(page["hasMore"], count == 3);
+                ids.extend(items.iter().map(|t| t["id"].as_str().unwrap().to_owned()));
+                request["before"] = items.last().unwrap()["sequence"].clone();
+            }
+            assert_eq!(
+                ids,
+                (0..7)
+                    .rev()
+                    .map(|j| format!("c{i}-{j}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        for parent in [Some("A/b"), None, Some("!!!")] {
+            s.call(&json!({"op":"write","threads":[{"id":"c0-0","projectId":"p","parentId":parent,"title":"Moved worker","provider":"claude"}]})).unwrap();
+            for owner in parents {
+                let page = s
+                    .call(&json!({"op":"subagents","parentId":owner,"query":"Moved"}))
+                    .unwrap();
+                assert_eq!(
+                    page["items"].as_array().unwrap().len(),
+                    usize::from(parent == Some(owner))
+                );
+            }
+        }
+        // An omitted parent retains ownership; ownership tokens never match title searches.
+        s.call(&json!({"op":"write","threads":[{"id":"c0-0","projectId":"p","title":"Renamed worker","provider":"claude","status":"running"}]})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"subagents","parentId":"!!!","query":"Renamed"}))
+                .unwrap()["items"][0]["id"],
+            "c0-0"
+        );
+        for query in ["Moved", "212121"] {
+            assert_eq!(
+                s.call(&json!({"op":"subagents","parentId":"!!!","query":query}))
+                    .unwrap()["items"],
+                json!([])
+            );
+        }
+        s.db.execute_batch("INSERT INTO thread_search(thread_search) VALUES('integrity-check')")
+            .unwrap();
     }
     #[test]
     fn all_subagents_are_reachable_with_stable_bounded_pages() {
