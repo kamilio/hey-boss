@@ -272,7 +272,7 @@ import HeyCode
             window.appearance = NSAppearance(named: .aqua)
             try await Task.sleep(for: .milliseconds(150)); try await capture(window, path: directory + "/native-composer-newline-light.png")
             window.appearance = NSAppearance(named: .darkAqua)
-            conversation.draft = "Keep the native input precise.\nHome and End follow the current visual line.\nShift preserves the original selection anchor."
+            conversation.draft = "Keep the native input precise.\nHome and End follow the current visual line.\nShift extends selection to the line boundary."
             try await Task.sleep(for: .milliseconds(150))
             let selectedLine = (editor.string as NSString).range(of: "Home and End follow the current visual line.")
             editor.setSelectedRange(NSRange(location: selectedLine.location + 12, length: 0))

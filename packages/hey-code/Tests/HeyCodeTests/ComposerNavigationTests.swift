@@ -3,7 +3,7 @@ import XCTest
 @testable import HeyCode
 
 final class ComposerNavigationTests: XCTestCase {
-    @MainActor func testHomeAndEndStayOnTheVisualLineAndPreserveSelectionAnchor() async throws {
+    @MainActor func testHomeAndEndFollowMacVisualLineSelection() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex"]]])
@@ -35,14 +35,22 @@ final class ComposerNavigationTests: XCTestCase {
         try key(true, modifiers: .shift)
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 11, length: 4))
         try key(false, modifiers: .shift)
-        XCTAssertEqual(editor.selectedRange(), NSRange(location: 15, length: 7), "Reversing direction preserves the original selection anchor")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 11, length: 11), "T3 follows Mac boundary selection: reversing direction grows the selection")
         XCTAssertEqual(conversation.draft, draft)
+        for affinity: NSSelectionAffinity in [.downstream, .upstream] {
+            editor.setSelectedRange(NSRange(location: 5, length: 22), affinity: affinity, stillSelecting: false)
+            try key(true)
+            XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 0), "Home uses the start of an existing selection")
+            editor.setSelectedRange(NSRange(location: 5, length: 22), affinity: affinity, stillSelecting: false)
+            try key(false)
+            XCTAssertEqual(editor.selectedRange(), NSRange(location: 32, length: 0), "End uses the end of an existing selection")
+        }
         editor.setSelectedRange(NSRange(location: 5, length: 22), affinity: .downstream, stillSelecting: false)
         try key(true, modifiers: .shift)
-        XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 18), "An existing forward selection moves its head on the last line")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 0, length: 27), "Shift-Home extends from the selection's start")
         editor.setSelectedRange(NSRange(location: 5, length: 22), affinity: .upstream, stillSelecting: false)
         try key(false, modifiers: .shift)
-        XCTAssertEqual(editor.selectedRange(), NSRange(location: 10, length: 17), "An existing backward selection moves its head on the first line")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 27), "Shift-End extends from the selection's end")
 
         conversation.draft = String(repeating: "漢字🙂", count: 120); try await settle()
         let layout = try XCTUnwrap(editor.layoutManager), container = try XCTUnwrap(editor.textContainer)
