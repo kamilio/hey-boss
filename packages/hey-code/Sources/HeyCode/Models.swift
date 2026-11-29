@@ -541,7 +541,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         guard !loading, !configuringModel, let thread, let send = actions.send, !pending.contains("send:\(thread.id)") else { return }
         let text = draft; guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let draftRevision = drafts[thread.id]?.revision
-        let lock = "send:\(thread.id)"; pending.insert(lock); defer { pending.remove(lock); discardSavedDraft(thread.id) }
+        let lock = "send:\(thread.id)"; pending.insert(lock); error = nil; defer { pending.remove(lock); discardSavedDraft(thread.id) }
         let selectedDelivery = alternate ? (delivery == "queue" ? "steer" : "queue") : delivery
         let mode = active ? (thread.provider == "codex" ? selectedDelivery : "queue") : "send"
         do {
@@ -583,17 +583,17 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
               let choice = availableModels.first(where: { $0.id == id }),
               effort.map(choice.efforts.contains) ?? true else { return }
         guard thread.model != id || thread.effort != effort else { return }
-        let lock = "model:\(thread.id)"; pending.insert(lock); defer { pending.remove(lock) }
+        let lock = "model:\(thread.id)"; pending.insert(lock); error = nil; defer { pending.remove(lock) }
         do {
             try await configure(thread.id, id, effort)
             let detail: ThreadDetail = try await store.call(["op": "thread", "id": thread.id])
             guard let updated = detail.thread else { throw CodeError(message: "This conversation is no longer available") }
-            if self.thread?.id == thread.id { self.thread = updated; error = nil }
+            if self.thread?.id == thread.id { self.thread = updated }
         } catch { if self.thread?.id == thread.id { self.error = error.localizedDescription } }
     }
     public func setGoal(objective: String, status: String) async {
         guard let id = thread?.id, let goal = actions.goal, !pending.contains("goal:\(id)") else { return }
-        let lock = "goal:\(id)"; pending.insert(lock); defer { pending.remove(lock) }
+        let lock = "goal:\(id)"; pending.insert(lock); error = nil; defer { pending.remove(lock) }
         do { try await goal(id, objective, status); if thread?.id == id { await refreshLatest() } }
         catch { if thread?.id == id { self.error = error.localizedDescription } }
     }
