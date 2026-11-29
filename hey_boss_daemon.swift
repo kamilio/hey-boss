@@ -8951,13 +8951,12 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         refreshHistory()
     }
-    private var phoneDeadline: Timer?
-    private var phoneLastSeen = TimeInterval.zero
     func phone(_ p: PhoneRequest) throws -> [String: Any] {
         let owns = p.session != nil && audio?.phoneSession == p.session
         if p.action == "exchange" {
             guard owns, let audio else { throw StorageError(description: "Voice session ended.") }
-            phoneLastSeen = ProcessInfo.processInfo.systemUptime
+            // No input arrives and narration cannot advance without acknowledged
+            // frames while the phone is offline. Retain both until it reconnects.
             return try audio.exchange(p)
         }
         if p.action == "state" {
@@ -9053,11 +9052,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 remote.failed = { [weak self] message in self?.stop(message) }
                 do { _ = try remote.listen(cli: cli) } catch { remote.stop(); state(.idle, error.localizedDescription); throw error }
                 connect(remote)
-                phoneLastSeen = ProcessInfo.processInfo.systemUptime
-                phoneDeadline = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self, weak remote] timer in
-                    guard let self, let remote, self.audio === remote else { timer.invalidate(); return }
-                    if ProcessInfo.processInfo.systemUptime - self.phoneLastSeen > 5 { self.stop("Phone disconnected") }
-                }
             } else if p.action == "send" {
                 guard acceptsTypedMessage, let text = p.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, beginSession() else {
                     throw StorageError(description: "Wait for the current turn to finish.")
@@ -9808,14 +9802,29 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         } else {
             let raw = stream as NSString, start = min(published.utf16.count, raw.length)
             let tail = NSRange(location: start, length: raw.length - start)
+            var openingEnd = 0
+            if messageLabel == nil, !stream.isEmpty {
+                openingSentence.string = stream
+                let first = openingSentence.tokenRange(at: stream.startIndex)
+                if stream[first].split(whereSeparator: { $0.isWhitespace }).count < 3 {
+                    guard let next = stream[first.upperBound...].firstIndex(where: { $0.isLetter || $0.isNumber }) else { return }
+                    let second = openingSentence.tokenRange(at: next)
+                    let end = stream[second].lastIndex(where: { !$0.isWhitespace }).map { stream.index(after: $0) } ?? second.upperBound
+                    let rest = String(stream[end...])
+                    guard rest.contains(where: { !$0.isWhitespace }) || Self.paragraphBreak.firstMatch(in: rest, range: NSRange(location: 0, length: rest.utf16.count)) != nil else { return }
+                    openingEnd = NSRange(stream.startIndex..<end, in: stream).length
+                }
+            }
             if let boundary = Self.paragraphBreak.matches(in: stream, range: tail).last, boundary.range.location > start {
-                text = raw.substring(to: boundary.range.location)
+                // Formatted openings still need a complete paragraph to render safely.
+                guard openingEnd <= boundary.range.location || raw.substring(to: openingEnd).rangeOfCharacter(from: CharacterSet(charactersIn: "`*_[]<>|\\")) == nil else { return }
+                text = raw.substring(to: max(openingEnd, boundary.range.location))
             } else {
                 guard messageLabel == nil, stream.first?.isLetter == true else { return }
                 openingSentence.string = stream
                 let range = openingSentence.tokenRange(at: stream.startIndex)
                 guard stream[range.upperBound...].contains(where: { !$0.isWhitespace }) else { return }
-                let sentence = stream[range].trimmingCharacters(in: .whitespacesAndNewlines)
+                let sentence = raw.substring(to: max(openingEnd, NSRange(range, in: stream).length)).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard sentence.rangeOfCharacter(from: CharacterSet(charactersIn: "`*_[]<>|\\")) == nil else { return }
                 text = sentence
             }
@@ -9844,7 +9853,11 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             var runs = Self.repeatedDigit.matches(in: rendered.string, range: NSRange(location: offset, length: visible.length - offset)).makeIterator()
             var run = runs.next()?.range
             var checkedThrough = offset
-            while let span = SpokenReview.passage(in: visible, from: offset) {
+            while var span = SpokenReview.passage(in: visible, from: offset) {
+                if old.isEmpty, offset == 0, visible.substring(with: span).split(whereSeparator: { $0.isWhitespace }).count < 3,
+                   let next = SpokenReview.passage(in: visible, from: NSMaxRange(span)) {
+                    span.length = NSMaxRange(next) - span.location
+                }
                 let item = visible.substring(with: span); offset = NSMaxRange(span)
                 if item.first == "|", item.range(of: #"^\|(?:[ \t]*:?-+:?[ \t]*\|)+$"#, options: .regularExpression) != nil {
                     let line = visible.lineRange(for: span)
@@ -10438,7 +10451,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     func stop(_ message: String) {
         if let watcher = t3Watcher { t3Watcher = nil; if watcher.isRunning { watcher.terminate() } }
         t3Pending = nil; t3Processing = nil
-        phoneDeadline?.invalidate(); phoneDeadline = nil
         hideMedia()
         pauseID = nil
         if answering || heldReply { interruptPlayback() }

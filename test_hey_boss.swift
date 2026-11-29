@@ -5121,7 +5121,7 @@ func auditPhone(_ path: String) throws {
     // Keep the agent side deterministic; the detector, Mac transcription and voice are real.
     let pipe = Pipe(); chat.process = Process(); chat.writer = pipe.fileHandleForWriting
     var bytes = Data(count: 25600); bytes.append(try Data(contentsOf:root.appendingPathComponent("first.pcm"))); bytes.append(Data(count:128000))
-    var offset = 0, answered = false, heard = false, paused = false
+    var offset = 0, answered = false, heard = false, paused = false, reconnected = false, recordingReconnected = false
     let deadline = Date().addingTimeInterval(90)
     while Date() < deadline {
         let end = min(bytes.count, offset + 2560)
@@ -5134,19 +5134,39 @@ func auditPhone(_ path: String) throws {
             heard = heard || data.contains(where: { $0 != 0 }); received += data.count / 2
         }
         played = min(received, played+1600)
+        if !recordingReconnected, chat.phase == .recording {
+            let remote = chat.audio
+            RunLoop.main.run(until:Date(timeIntervalSinceNow:6.2))
+            precondition(chat.audio === remote && chat.phase == .recording, "Disconnect must retain unfinished speech")
+            recordingReconnected = true
+        }
         if !answered, chat.phase == .thinking {
             precondition(chat.conversationHistory.last?["content"]?.lowercased().contains("fruit") == true)
+            chat.event(["InputAccepted":["message":try call("state")["turn"] as! String]])
             chat.event(["TurnCompleted":["status":"Completed","output":"An apple."]]); answered = true
         }
         if heard, !paused, chat.phase == .speaking {
             _ = try call("pause"); let p = try call("exchange"); precondition(p["paused"] as? Bool == true && p["pcm"] == nil)
+            let remote = chat.audio
+            RunLoop.main.run(until:Date(timeIntervalSinceNow:6.2))
+            precondition(chat.audio === remote && chat.phase == .speaking, "Disconnect must retain the speaking session")
+            let offlinePause = try call("exchange")
+            precondition(offlinePause["paused"] as? Bool == true && offlinePause["generation"] as? Int == generation, "Reconnect must preserve manual pause and passage")
+            received = played // Safari discards scheduled but unheard frames on disconnect.
             _ = try call("pause"); paused = true
+            let resumed = try call("exchange")
+            precondition(resumed["generation"] as? Int == generation && resumed["offset"] as? Int == played, "Replay only unheard frames")
+            received += Data(base64Encoded: resumed["pcm"] as! String)!.count / 2
+            reconnected = true
         }
         if answered && heard && paused && chat.phase == .listening { break }
         RunLoop.main.run(until:Date(timeIntervalSinceNow:0.08))
     }
-    precondition(answered && heard && paused && chat.phase == .listening, "Phone turn failed: " + chat.status.stringValue)
+    precondition(answered && heard && paused && reconnected && recordingReconnected && chat.phase == .listening, "Phone turn failed: " + chat.status.stringValue)
     RunLoop.main.run(until:Date(timeIntervalSinceNow:6.2))
+    precondition(chat.audio != nil && chat.phase == .listening, "An offline phone retains its conversation")
+    _ = try call("exchange")
+    _ = try call("stop")
     precondition(chat.audio == nil && chat.phase == .idle)
     print("PASS phone PCM → detector → transcript → shared reply → acknowledged narration; stale sessions, pause and disconnect")
 }
@@ -6325,15 +6345,15 @@ func auditSolChat(_ root: String) {
         while !condition(), Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         precondition(condition(), description)
     }
-    chat.event(["TextDelta": ["text": "First sentence. Another sentence"]])
-    precondition(chat.rows.last?.stringValue == "First sentence.", "Speak the opening sentence while the rest of the paragraph arrives")
+    chat.event(["TextDelta": ["text": "The first sentence. Another sentence"]])
+    precondition(chat.rows.last?.stringValue == "The first sentence.", "Speak the opening sentence while the rest of the paragraph arrives")
     wait("Speak the opening sentence before the full response arrives") { played > 0 }
     chat.event(["TextDelta": ["text": ".\r\n"]])
-    precondition(chat.rows.last?.stringValue == "First sentence.", "Wait for the rest of the first paragraph")
+    precondition(chat.rows.last?.stringValue == "The first sentence.", "Wait for the rest of the first paragraph")
     chat.event(["TextDelta": ["text": "\r\n"]])
-    precondition(chat.rows.last?.stringValue == "First sentence. Another sentence.", "Recognize a split CRLF paragraph boundary")
+    precondition(chat.rows.last?.stringValue == "The first sentence. Another sentence.", "Recognize a split CRLF paragraph boundary")
     chat.event(["TextDelta": ["text": "Last paragraph without a trailing newline."]])
-    chat.event(["TurnCompleted": ["status": "Completed", "output": "First sentence. Another sentence.\n\nLast paragraph without a trailing newline."]])
+    chat.event(["TurnCompleted": ["status": "Completed", "output": "The first sentence. Another sentence.\n\nLast paragraph without a trailing newline."]])
     precondition(chat.rows.last!.stringValue.contains("Last paragraph"))
     chat.window.close()
     precondition(chat.rows.last!.stringValue.contains("Last paragraph"), "Closing after a completed reply must not mark it interrupted")
@@ -6343,6 +6363,24 @@ func auditSolChat(_ root: String) {
     let stopped = VoiceConversation(cli: chat.cli, saveURL: saved)
     precondition(stopped.rows.suffix(2).map(\.stringValue) == ["A partial reply", "Reply stopped before it finished."], "Keep an interruption between Message and TurnCompleted after reopening an ordinary chat")
     print("PASS streaming: opening sentence spoken, split newlines, final paragraph")
+    for (index, opening) in ["Okay. ", "All right.\n\n", "**Okay.**\n\n"].enumerated() {
+        let short = VoiceConversation(cli: chat.cli, saveURL: URL(fileURLWithPath: root).appendingPathComponent("short-\(index)/current.json"))
+        let remote = ReviewAudio(); remote.phoneSession = UUID(); short.connect(remote)
+        short.event(["TextDelta": ["text": opening + "Here is the explanation"]])
+        precondition(short.rows.isEmpty, "A tiny opening must wait even across paragraphs")
+        short.event(["TextDelta": ["text": opening.hasPrefix("**") ? ".\n\nMore" : ". More"]])
+        precondition(short.rows.last!.stringValue.contains("Here is the explanation."))
+        let request = try! JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject: ["action":"state", "session":remote.phoneSession!.uuidString]))
+        precondition(((try! short.phone(request))["passage"] as? String)?.contains("Here is the explanation.") == true, "The short opener and next sentence must share the first speech passage")
+        short.stop("Done")
+    }
+    let tiny = VoiceConversation(cli: chat.cli, saveURL: URL(fileURLWithPath: root).appendingPathComponent("tiny/current.json"))
+    let remote = ReviewAudio(); remote.phoneSession = UUID(); tiny.connect(remote)
+    tiny.event(["TextDelta": ["text": "Yes."]]); precondition(tiny.rows.isEmpty)
+    tiny.event(["TurnCompleted": ["status":"Completed", "output":"Yes."]])
+    precondition(tiny.rows.last?.stringValue == "Yes.", "A final short reply must not wait for another sentence")
+    tiny.stop("Done")
+    print("PASS streaming: one/two-word openings wait for the next sentence; final short replies flush")
     let legacy = URL(fileURLWithPath: root).appendingPathComponent("legacy.json")
     let fixture: [String: Any] = ["messages": [
         ["speaker": "You", "text": "Which fruit is on this page? Answer in one word.", "capture": ["source": "Test Editor", "text": "The fruit on this page is pineapple."]],
@@ -6439,6 +6477,7 @@ func auditPhoneQueue(_ path: String) throws {
     precondition(try! call("cancel", ["chat":target,"message":message])["stale"] as? Bool == true)
     precondition(chat.phase == .thinking)
     _ = try call("send", ["chat":target,"text":"After completion","message":UUID().uuidString])
+    chat.event(["InputAccepted":["message":try call("state")["turn"] as! String]])
     chat.event(["TurnCompleted":["status":"Completed","output":"Finished"]])
     let deadline = Date(timeIntervalSinceNow: 2)
     while chat.conversationHistory.last?["content"] != "After completion", Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }

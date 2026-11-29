@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 let chat, voice, starting, snapshot, after, refreshCount = 0, rendered, before;
 let connected = null, sending = false;
+let stopping = null;
 let listing = false;
 const wide = matchMedia('(min-width: 800px)');
 const draftKey = id => 'conversation-draft:' + (id || 'new');
@@ -11,7 +12,13 @@ function queued() {
     .map(key=>JSON.parse(localStorage.getItem(key))).sort((a,b)=>a.created-b.created || a.id.localeCompare(b.id));
 }
 function connection() {
-  text($('connection'), connected ? '' : connected===null ? 'Connecting to your Mac…' : 'Offline · messages stay on this device until your Mac reconnects.');
+  text($('connection'), voice?.disconnected ? 'Disconnected · voice paused. Reconnecting automatically…' : connected ? '' : connected===null ? 'Connecting to your Mac…' : 'Offline · messages stay on this device until your Mac reconnects.');
+  if(voice?.disconnected) {
+    text($('status'),'Disconnected'); text($('voice-label'),'End voice');
+    $('talk').ariaLabel='End voice'; $('talk').dataset.phase='disconnected';
+    $('end').hidden=true;
+  }
+  for(const id of ['mute','pause','interrupt','end']) $(id).disabled=!!voice?.disconnected;
   $('talk').disabled = !!starting || (!voice && (!connected || (!!snapshot && snapshot.voice.phase!=='idle')));
   if(!connected && !voice) text($('status'),connected===null ? 'Connecting…' : 'Offline');
   $('fresh').disabled = !connected; $('history').disabled = !connected;
@@ -89,19 +96,23 @@ function notice(e, polling = false) {
   $('notice').toggleAttribute('data-connection', polling);
 }
 async function api(action, fields = {}) {
+  const unavailable = message => {
+    connected=false; connection();
+    return Object.assign(Error(message),{retryable:true});
+  };
   let res;
   try { res = await fetch('/api', {method:'POST', headers:{'Content-Type':'application/json'},
     body:JSON.stringify({action, chat, session:voice?.id, ...fields}), signal:AbortSignal.timeout(6500)}); }
-  catch { connected=false; connection(); throw Error('The Mac is unavailable. Check the connection and try again.'); }
+  catch { throw unavailable('The Mac is unavailable. Check the connection and try again.'); }
   if (res.status === 403) {
     connected=false; connection();
     $('chats').close();
     if (!$('pair').open) $('pair').show();
     throw Error('Pair this device to continue.');
   }
-  if (!res.ok) { connected=false; connection(); throw Error('The Mac is unavailable. Check the connection and try again.'); }
+  if (!res.ok) throw unavailable('The Mac is unavailable. Check the connection and try again.');
   let data;
-  try { data=await res.json(); } catch { connected=false; connection(); throw Error('The Mac’s reply was interrupted. Reconnecting…'); }
+  try { data=await res.json(); } catch { throw unavailable('The Mac’s reply was interrupted. Reconnecting…'); }
   if (data.status !== 'ok') throw Error(data.error || 'The Mac could not complete this action.');
   return data;
 }
@@ -254,7 +265,36 @@ function cleanup(v) {
 async function stop(v, tell = true) {
   if (!v || v.closed) return;
   cleanup(v);
-  if (tell) await api('stop', {session:v.id});
+  if (tell) { stopping=v.id; await finishStop(); }
+  else sessionStorage.removeItem('conversation-voice');
+}
+async function finishStop() {
+  const id=stopping; if(!id)return;
+  try { await api('stop',{session:id}); }
+  catch(e) { if(e.retryable || $('pair').open)throw e; }
+  if(stopping===id) { stopping=null; sessionStorage.removeItem('conversation-voice'); }
+}
+function position(v) {
+  for (const s of v.segments) {
+    const elapsed = Math.floor((v.ctx.currentTime-s.at)*s.rate);
+    if (elapsed < 0) break;
+    v.played = Math.max(v.played,s.offset+Math.min(elapsed,s.length));
+  }
+  v.segments = v.segments.filter(s => s.offset+s.length > v.played);
+}
+function disconnect(v) {
+  if(!v || v.closed || v.disconnected)return;
+  position(v);
+  v.disconnected=true; v.epoch++; v.setMuted(true); v.input.length=0;
+  for(const n of v.nodes) { try { n.stop(); } catch {} }
+  v.nodes.clear(); v.segments=[]; v.received=v.played; v.end=v.ctx.currentTime;
+  if(v.ctx.state==='running') {
+    const tone=v.ctx.createOscillator(), gain=v.ctx.createGain(), at=v.ctx.currentTime;
+    tone.frequency.value=520; gain.gain.setValueAtTime(0.06,at); gain.gain.exponentialRampToValueAtTime(0.001,at+0.18);
+    tone.connect(gain).connect(v.ctx.destination); tone.start(); tone.stop(at+0.2);
+    tone.onended=()=>{tone.disconnect();gain.disconnect();};
+  }
+  connection();
 }
 function play(v, r) {
   const now = v.ctx.currentTime;
@@ -276,39 +316,44 @@ function play(v, r) {
   v.nodes.add(n); n.onended = () => v.nodes.delete(n); n.start(at);
 }
 async function pump(v) {
-  v.timer = null;
-  if (v.closed) return;
+  if (v.closed || v.pumping) return;
+  clearTimeout(v.timer); v.timer = null; v.pumping=true;
+  let delay=65;
   try {
     if (v.ctx.state !== 'running') throw Error('Audio interrupted. Tap Start voice to reconnect.');
     if (!v.track.getAudioTracks()[0].enabled) v.lastCapture = performance.now();
     else if (performance.now()-v.lastCapture > 8000) throw Error('No microphone audio. Tap Start voice to reconnect.');
-    for (const s of v.segments) {
-      const elapsed = Math.floor((v.ctx.currentTime-s.at)*s.rate);
-      if (elapsed < 0) break;
-      v.played = Math.max(v.played,s.offset+Math.min(elapsed,s.length));
-    }
-    v.segments = v.segments.filter(s => s.offset+s.length > v.played);
-    // Each chunk is 80 ms. Keep short stalls in order until the Mac's five-second
-    // disconnect deadline, but send at most 15 KiB per exchange.
-    if (v.input.length > 60) throw Error('Microphone connection fell behind. Start voice again.');
+    position(v);
+    // Keep brief stalls in order; discard unsent microphone audio when offline.
+    // A failed request may already have reached the Mac, so never resend its input.
+    if (v.input.length > 60) disconnect(v);
     const chunks = v.input.splice(0,6);
     const bytes = new Uint8Array(chunks.length*2560);
     chunks.forEach((c,i)=>bytes.set(new Uint8Array(c),i*2560));
+    const epoch=v.epoch;
     const r = await api('exchange',{session:v.id,generation:v.gen,played:v.played,received:v.received,
       pcm:bytes.length ? btoa(String.fromCharCode(...bytes)) : undefined});
-    if (!v.closed) {
+    if (!v.closed && epoch===v.epoch) {
+      v.disconnected=false; v.setMuted(!!snapshot?.muted); connected=true; connection();
       play(v,r);
-      const delay = snapshot?.voice.listeningPaused && !v.segments.length ? 450 : 65;
-      v.timer = setTimeout(()=>pump(v),v.input.length >= 6 ? 0 : delay);
+      delay = v.input.length >= 6 ? 0 : snapshot?.voice.listeningPaused && !v.segments.length ? 450 : 65;
     }
-  } catch(e) { if (!v.closed) { stop(v).catch(()=>{}); notice(e); } }
+  } catch(e) {
+    if (!v.closed) {
+      if(e.retryable) { disconnect(v); delay=1000; }
+      else { stop(v).catch(()=>{}); notice(e); }
+    }
+  } finally {
+    v.pumping=false;
+    if(!v.closed)v.timer=setTimeout(()=>pump(v),delay);
+  }
 }
 async function start() {
   if (starting || voice || !chat) return;
   const selected = chat;
   $('notice').textContent = '';
   if (!navigator.mediaDevices?.getUserMedia) throw Error('Open the trusted HTTPS address in Safari to use the microphone.');
-  const ctx = new AudioContext(), v = {ctx,id:crypto.randomUUID(),nodes:new Set(),segments:[],input:[],gen:-1,played:0,received:0,end:0};
+  const ctx = new AudioContext(), v = {ctx,id:crypto.randomUUID(),nodes:new Set(),segments:[],input:[],gen:-1,played:0,received:0,end:0,epoch:0};
   starting = v; $('talk').disabled = true;
   try {
     // Unlock output inside the tap, before waiting for microphone permission.
@@ -326,6 +371,7 @@ async function start() {
     drawMeter();
     const track = v.track.getAudioTracks()[0];
     v.setMuted = muted => {
+      muted ||= v.disconnected;
       if (track.enabled === !muted) return;
       track.enabled = !muted; mic.port.postMessage(muted);
       if (muted) { v.input.length=0; heights.fill(4); drawMeter(); }
@@ -343,15 +389,23 @@ async function start() {
       drawMeter();
     };
     track.onended = () => { if (!v.closed) { stop(v).catch(()=>{}); notice(Error('Microphone disconnected.')); } };
+    await finishStop();
+    if(v.closed)return;
+    sessionStorage.setItem('conversation-voice',v.id);
     await api('start',{session:v.id,chat:selected});
-    if (v.closed) { await api('stop',{session:v.id}); return; }
+    if (v.closed) { stopping=v.id; await finishStop(); return; }
     voice = v; starting = null; v.lastCapture = performance.now(); pump(v);
     navigator.wakeLock?.request('screen').then(lock=>{
       if (v.closed) return lock.release();
       v.wake=lock;
     }).catch(()=>{});
     await refresh().catch(e=>notice(e,true));
-  } catch(e) { if (!v.closed) { cleanup(v); throw e; } }
+  } catch(e) {
+    const closed=v.closed;
+    cleanup(v);
+    if(sessionStorage.getItem('conversation-voice')===v.id) { stopping=v.id; void finishStop().catch(()=>{}); }
+    if(!closed)throw e;
+  }
 }
 const act = (id, fn) => { const el=$(id); el.onclick=async()=>{
   el.disabled=true; $('notice').textContent='';
@@ -360,7 +414,7 @@ const act = (id, fn) => { const el=$(id); el.onclick=async()=>{
 // Start the AudioContext synchronously in the Safari user gesture.
 $('talk').onclick = () => {
   if (!voice) return start().catch(notice);
-  const action = snapshot.voice.phase==='recording' ? api('finish') : stop(voice);
+  const action = !voice.disconnected && snapshot.voice.phase==='recording' ? api('finish') : stop(voice);
   action.then(refresh).catch(notice);
 };
 act('cancel',async()=>{await api('cancel',{message:snapshot.turn});await refresh();});
@@ -429,13 +483,14 @@ finally{$('pairForm').querySelector('button').disabled=false;}}
 $('pairForm').onsubmit=e=>{e.preventDefault();void pair($('code').value.trim());};
 function leave() {
   const v=voice || starting; if(!v)return;
-  cleanup(v); navigator.sendBeacon('/api',JSON.stringify({action:'stop',chat,session:v.id}));
+  stopping=v.id; cleanup(v); navigator.sendBeacon('/api',JSON.stringify({action:'stop',chat,session:v.id}));
 }
 addEventListener('pagehide',leave);
-addEventListener('offline',()=>{connected=false;connection();outbox();});
-addEventListener('online',()=>refresh().catch(e=>notice(e,true)));
+addEventListener('offline',()=>{connected=false;disconnect(voice);connection();outbox();});
+addEventListener('online',()=>{if(voice)pump(voice);void refresh().catch(e=>notice(e,true));});
 addEventListener('storage',()=>{outbox();void flushQueue();});
 try {
+  stopping=sessionStorage.getItem('conversation-voice');
   chat=localStorage.getItem('conversation-chat');
   $('draft').value=localStorage.getItem(draftKey(chat)) || '';
   connection(); outbox();
@@ -455,8 +510,8 @@ async function enableOffline() {
 $('retryOffline').onclick=enableOffline;
 void enableOffline();
 document.addEventListener('visibilitychange',()=>{if(document.hidden)leave();});
-async function observe(){if(!document.hidden && !$('pair').open){try{await refresh();}catch(e){notice(e,true);}}
-  setTimeout(observe,voice || snapshot?.voice.phase==='thinking' ? 450 : 1400);
+async function observe(){if(!document.hidden && !$('pair').open){try{await finishStop();await refresh();}catch(e){notice(e,true);}}
+  setTimeout(observe,!voice?.disconnected && (voice || snapshot?.voice.phase==='thinking') ? 450 : 1400);
 }
 async function pairFromLink() {
   const code=new URLSearchParams(location.hash.slice(1)).get('pair');

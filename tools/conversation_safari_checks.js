@@ -8,9 +8,11 @@ async (page) => {
   let phase = 'listening', paused = false, approval = null, failStartPoll = true, interruptLabel = 'Interrupt reply';
   const frames = [];
   const requests = [];
+  let offline=false, continuous=false, loseReply=false, exchangesAfterLoss=[];
   await page.route(origin + "/api", async route => {
     const p = route.request().postDataJSON();
     requests.push(p.action);
+    if(offline)return route.fulfill({status:503,body:''});
     const r = {status:"ok"};
     if (p.action === "list") r.chats=[{id:chat,title:"Current chat"}];
     if (p.action === "start") active = true;
@@ -47,8 +49,10 @@ async (page) => {
       }
       if (stall) { stall=false; await page.waitForTimeout(1200); }
       heard ||= p.played === 1600;
-      Object.assign(r,{generation:1,paused:false});
-      if (!p.received) Object.assign(r,{rate:16000,offset:0,pcm:silence});
+      Object.assign(r,{generation:continuous?2:1,paused});
+      if (!paused && (continuous || !p.received)) Object.assign(r,{rate:16000,offset:p.generation===(continuous?2:1) ? p.received : 0,pcm:silence});
+      if(loseReply) { loseReply=false; offline=true; return route.abort(); }
+      if(continuous)exchangesAfterLoss.push(p);
     }
     await route.fulfill({json:r});
   });
@@ -149,6 +153,33 @@ async (page) => {
   const resumeDeadline=Date.now()+7000;
   while(frames.length<22 && Date.now()<resumeDeadline) await page.waitForTimeout(50);
   if(frames.length<22 || frames.some((n,i)=>n!==i+1)) throw Error("A short connection stall interrupted or lost microphone audio");
+  continuous=true;
+  await page.waitForFunction(()=>voice.gen===2 && voice.received>voice.played);
+  stall=true;
+  while(stall)await page.waitForTimeout(25);
+  offline=true;
+  const frozen=await page.evaluate(()=>{
+    dispatchEvent(new Event('offline'));
+    return {id:voice.id,played:voice.played};
+  });
+  await page.getByText('Disconnected',{exact:true}).waitFor();
+  await page.waitForTimeout(7000);
+  if(!await page.evaluate(saved=>voice?.id===saved.id && voice.played===saved.played && voice.received===saved.played && !voice.nodes.size && !voice.input.length && !testMic.enabled,frozen) || requests.includes('stop'))
+    throw Error('Wi-Fi loss discarded the session, advanced playback, or kept recording');
+  exchangesAfterLoss=[]; offline=false;
+  await page.evaluate(()=>dispatchEvent(new Event('online')));
+  await page.waitForFunction(saved=>voice?.id===saved.id && !voice.disconnected && voice.played>saved.played && testMic.enabled,frozen);
+  if(exchangesAfterLoss[0].received!==frozen.played || exchangesAfterLoss[0].pcm)
+    throw Error('Reconnect skipped unheard audio or sent microphone audio captured offline');
+  loseReply=true;
+  await page.waitForFunction(()=>voice.disconnected);
+  const lost=await page.evaluate(()=>({id:voice.id,played:voice.played}));
+  exchangesAfterLoss=[]; offline=false;
+  await page.waitForFunction(saved=>voice?.id===saved.id && !voice.disconnected && voice.played>saved.played,lost);
+  if(exchangesAfterLoss[0].received!==lost.played || requests.includes('stop'))throw Error('Lost exchange reply did not resume from the heard frame');
+  if(new Set(frames).size!==frames.length)throw Error('Reconnect sent a microphone packet twice');
+  continuous=false;
+  await page.waitForFunction(()=>voice.gen===1 && voice.played===1600);
   await page.locator("#levels:visible").waitFor();
   await page.getByRole("button",{name:"Pause listening"}).click();
   await page.waitForFunction(()=>!window.testMic.enabled);
@@ -166,6 +197,12 @@ async (page) => {
   phase='speaking';
   await page.getByRole("button",{name:"Mute microphone",exact:true}).waitFor();
   await page.getByRole("button",{name:"Pause reply"}).click();
+  await page.waitForFunction(()=>!voice.nodes.size);
+  offline=true; await page.evaluate(()=>dispatchEvent(new Event('offline')));
+  await page.waitForTimeout(1100);
+  offline=false; await page.evaluate(()=>dispatchEvent(new Event('online')));
+  await page.waitForFunction(()=>!voice.disconnected);
+  if(!paused || await page.evaluate(()=>voice.nodes.size))throw Error('Reconnect resumed a manually paused reply');
   await page.getByRole("button",{name:"Resume reply"}).click();
   if (paused || await page.locator('#caption b').textContent()!=='A ') throw Error("Playback controls or spoken caption lost their place");
   await page.getByRole("button",{name:"Interrupt reply",exact:true}).waitFor();
@@ -182,9 +219,13 @@ async (page) => {
     await page.getByRole("button",{name:label}).click();
     await page.locator('#approval').waitFor({state:'hidden'});
   }
+  phase='recording'; await page.getByRole('button',{name:'Send voice message'}).waitFor();
+  offline=true; await page.evaluate(()=>dispatchEvent(new Event('offline')));
   await page.getByRole("button",{name:"End voice"}).click();
   await page.waitForFunction(()=>window.testMic.readyState==="ended");
   if(await page.evaluate(()=>window.screenLocks)!==0) throw Error("Ending voice kept the display awake");
+  offline=false; await page.evaluate(()=>dispatchEvent(new Event('online')));
+  await page.waitForFunction(()=>!stopping && !sessionStorage.getItem('conversation-voice'));
   await page.getByRole("button",{name:"Start voice"}).waitFor();
   await page.getByRole("heading",{name:"Work with Codex"}).waitFor();
   if (!requests.includes("stop")) throw Error("The Mac session was left running");
