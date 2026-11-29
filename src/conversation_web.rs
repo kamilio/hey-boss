@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
     path::Path,
@@ -157,7 +157,7 @@ fn handle(mut req: Request, host: &str, key: &str, socket: &Path) -> io::Result<
     }
     reply(req, 200, "application/json", data, None)
 }
-pub(super) fn run(install: bool, pairing_code: bool) -> io::Result<()> {
+pub(super) fn run(install: bool, pairing_code: bool, copy_link: bool) -> io::Result<()> {
     let exe = std::env::current_exe()?.canonicalize()?;
     if !cfg!(target_os = "macos") || exe.with_file_name("hey-boss.companion").exists() {
         return Err(io::Error::other(
@@ -198,6 +198,23 @@ pub(super) fn run(install: bool, pairing_code: bool) -> io::Result<()> {
         return Ok(());
     }
     let host = fs::read_to_string(web.join("host"))?;
+    if copy_link {
+        let mut child = std::process::Command::new("/usr/bin/pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()?;
+        let copied = write!(
+            child.stdin.take().unwrap(),
+            "https://{}/#pair={key}",
+            host.trim()
+        );
+        let status = child.wait()?;
+        copied?;
+        if !status.success() {
+            return Err(io::Error::other("Could not copy the sign-in link"));
+        }
+        println!("Sign-in link copied. Paste it into Safari on your iPhone.");
+        return Ok(());
+    }
     let server = Server::https(
         ("0.0.0.0", 4785),
         SslConfig {

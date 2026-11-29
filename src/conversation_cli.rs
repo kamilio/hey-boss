@@ -110,6 +110,9 @@ pub enum Chats {
         /// Print the existing pairing code without restarting the service.
         #[arg(long, conflicts_with = "install")]
         pairing_code: bool,
+        /// Copy a link that signs Safari in automatically to this Mac's clipboard.
+        #[arg(long, conflicts_with_all = ["install", "pairing_code"])]
+        copy_link: bool,
     },
     /// Show one page, newest first.
     List {
@@ -147,7 +150,8 @@ impl Chats {
             Self::Web {
                 install,
                 pairing_code,
-            } => return web::run(*install, *pairing_code),
+                copy_link,
+            } => return web::run(*install, *pairing_code, *copy_link),
             Self::List {
                 archived, after, ..
             } => {

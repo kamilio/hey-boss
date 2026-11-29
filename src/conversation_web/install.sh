@@ -52,4 +52,5 @@ launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$plist"
 echo "Safari: https://$host:4785/"
 echo "AirDrop certificate: $web/Hey Boss Wi-Fi.cer"
+echo "Copy sign-in link: hey-boss agent chats web --copy-link"
 echo "Pairing code: hey-boss agent chats web --pairing-code"

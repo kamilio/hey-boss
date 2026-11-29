@@ -419,13 +419,14 @@ act('more',()=>list()); act('retryChats',()=>list(true)); act('close',()=>$('cha
 $('chats').addEventListener('close',()=>{$('history').ariaExpanded=String($('chats').open);});
 $('chats').onclick=e=>{if(wide.matches || e.target!==$('chats'))return;const r=$('chats').getBoundingClientRect();if(e.clientX<r.left || e.clientX>r.right || e.clientY<r.top || e.clientY>r.bottom)$('chats').close();};
 wide.addEventListener('change',()=>{$('chats').close();if(wide.matches && !$('pair').open){$('chats').show();if(connected)void list(true);}});
-$('pairForm').onsubmit=async e=>{e.preventDefault();try{
+async function pair(code) {try{
   $('pairForm').querySelector('button').disabled=true; $('pairError').textContent='';
-  const r=await fetch('/pair',{method:'POST',body:$('code').value.trim(),signal:AbortSignal.timeout(6500)});
+  const r=await fetch('/pair',{method:'POST',body:code,signal:AbortSignal.timeout(6500)});
   if(!r.ok)throw Error(r.status===403 ? 'That code didn’t match. Copy the pairing code from your Mac and try again.' : 'Your Mac could not connect. Try again.');
   $('code').value=''; $('pair').close(); $('notice').textContent=''; await refresh().catch(e=>notice(e,true));
 }catch(e){$('pairError').textContent=e instanceof TypeError || e.name==='TimeoutError' ? 'Couldn’t reach your Mac. Check that it’s awake and on the same Wi-Fi, then try again.' : e.message;}
-finally{$('pairForm').querySelector('button').disabled=false;}};
+finally{$('pairForm').querySelector('button').disabled=false;}}
+$('pairForm').onsubmit=e=>{e.preventDefault();void pair($('code').value.trim());};
 function leave() {
   const v=voice || starting; if(!v)return;
   cleanup(v); navigator.sendBeacon('/api',JSON.stringify({action:'stop',chat,session:v.id}));
@@ -454,6 +455,15 @@ async function enableOffline() {
 $('retryOffline').onclick=enableOffline;
 void enableOffline();
 document.addEventListener('visibilitychange',()=>{if(document.hidden)leave();});
-(async function observe(){if(!document.hidden && !$('pair').open){try{await refresh();}catch(e){notice(e,true);}}
+async function observe(){if(!document.hidden && !$('pair').open){try{await refresh();}catch(e){notice(e,true);}}
   setTimeout(observe,voice || snapshot?.voice.phase==='thinking' ? 450 : 1400);
-})();
+}
+async function pairFromLink() {
+  const code=new URLSearchParams(location.hash.slice(1)).get('pair');
+  if(code===null)return;
+  history.replaceState(null,'',location.pathname+location.search);
+  $('chats').close(); $('pair').show();
+  await pair(code);
+}
+addEventListener('hashchange',pairFromLink);
+void pairFromLink().then(observe);

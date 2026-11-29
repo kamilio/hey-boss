@@ -37,5 +37,21 @@ async (page, fixture) => {
   fixture.failWorker=false;
   await page.getByRole('button',{name:'Retry',exact:true}).click();
   await page.waitForFunction(()=>document.querySelector('#offlineNotice').hidden && !!navigator.serviceWorker.controller);
-  return 'Conversations pairing checks passed: first visit, phone layout, code help, rejected code, unreachable Mac, offline setup retry';
+  const origin=new URL(page.url()).origin;
+  fixture.paired=false;
+  await page.goto(origin+'/#pair=incorrect-code');
+  await page.locator('#pairError').getByText('That code didn’t match.',{exact:false}).waitFor();
+  if(new URL(page.url()).hash || fixture.paired) throw Error('Rejected sign-in link kept its token or authenticated');
+  await page.getByLabel('Pairing code',{exact:true}).fill('test-pairing-code');
+  await page.getByRole('button',{name:'Connect',exact:true}).click();
+  await page.waitForFunction(()=>connected && !document.querySelector('#pair').open);
+  fixture.paired=false;
+  await page.goto('about:blank');
+  await page.goto(origin+'/#pair=test-pairing-code');
+  await page.waitForFunction(()=>connected && !document.querySelector('#pair').open);
+  if(new URL(page.url()).hash || !fixture.paired) throw Error('Sign-in link did not authenticate and clear its token');
+  if(await page.evaluate(()=>JSON.stringify(localStorage).includes('test-pairing-code'))) throw Error('Sign-in token persisted in local storage');
+  await page.reload();
+  await page.waitForFunction(()=>connected && !document.querySelector('#pair').open);
+  return 'Conversations pairing checks passed: first visit, phone layout, code help, rejected code, unreachable Mac, offline setup retry, sign-in links, reload after sign-in';
 }
