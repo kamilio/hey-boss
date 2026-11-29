@@ -72,9 +72,9 @@ final class ComposerNavigationTests: XCTestCase {
         let scroll = try XCTUnwrap(editor.enclosingScrollView)
         for width: CGFloat in [800, 1260] {
             window.setContentSize(NSSize(width: width, height: 880)); try await settle()
-            XCTAssertEqual(editor.frame.width, scroll.contentSize.width, accuracy: 1, "The editor follows the actual viewport after window resizing")
-            XCTAssertEqual(container.containerSize.width, scroll.contentSize.width, accuracy: 1)
-            XCTAssertLessThanOrEqual(scroll.frame.height, 200)
+            XCTAssertEqual(editor.frame.width, scroll.contentSize.width - scroll.contentInsets.left - scroll.contentInsets.right, accuracy: 1, "The editor follows the padded viewport after window resizing")
+            XCTAssertEqual(container.containerSize.width, editor.frame.width, accuracy: 1)
+            XCTAssertLessThanOrEqual(scroll.frame.height - scroll.contentInsets.top - scroll.contentInsets.bottom, 200)
         }
 
         conversation.draft = draft; try await settle()

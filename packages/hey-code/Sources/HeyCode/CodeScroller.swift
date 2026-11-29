@@ -4,10 +4,12 @@ class CodeScrollView: NSScrollView {
     override func tile() {
         super.tile()
         guard let bar = verticalScroller else { return }
-        // AppKit shortens tracks in titled windows; popup tracks fill their list viewport.
+        // Native part drawing clips to its full-width metrics, even with a six-point gutter.
         var frame = bar.frame
+        frame.size.width = NSScroller.scrollerWidth(for: bar.controlSize, scrollerStyle: scrollerStyle)
+        if bar.frame != frame { bar.frame = frame }
         let slot = bar.rect(for: .knobSlot)
-        if scrollerStyle == .overlay, !slot.isEmpty { frame.origin.x = contentView.frame.maxX - scrollerInsets.right - slot.maxX }
+        if !slot.isEmpty { frame.origin.x = bounds.maxX - scrollerInsets.right - slot.maxX }
         frame.origin.y = contentView.frame.minY + scrollerInsets.bottom
         frame.size.height = max(0, contentView.frame.height - scrollerInsets.top - scrollerInsets.bottom)
         if bar.frame != frame { bar.frame = frame }
@@ -27,8 +29,12 @@ final class CodeScroller: NSScroller {
     private var hoverTracking: NSTrackingArea?
     override func rect(for part: NSScroller.Part) -> NSRect {
         var rect = super.rect(for: part)
-        if !rect.isEmpty { rect.origin.x = scrollerStyle == .overlay ? rect.maxX - 6 : 0; rect.size.width = 6 }
+        if !rect.isEmpty { rect.origin.x = rect.maxX - 6; rect.size.width = 6 }
         return rect
+    }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard rect(for: .knobSlot).contains(convert(point, from: superview)) else { return nil }
+        return super.hitTest(point)
     }
     override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {}
     override func drawKnob() {

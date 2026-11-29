@@ -61,6 +61,15 @@ final class PopupScrollerTests: XCTestCase {
                 try await paint()
                 XCTAssertGreaterThan(scroll.contentView.bounds.minY, 100, "The six-point thumb must retain AppKit's drag behavior")
                 XCTAssertTrue(window.firstResponder === editor, "Dragging must leave typing focus in search")
+                let beforePage = scroll.contentView.bounds.minY
+                let page = bar.rect(for: .decrementPage)
+                XCTAssertFalse(page.isEmpty)
+                let pagePoint = bar.convert(NSPoint(x: page.midX, y: page.midY), to: nil)
+                NSApp.postEvent(try event(.leftMouseUp, pagePoint), atStart: true)
+                window.sendEvent(try event(.leftMouseDown, pagePoint))
+                try await paint()
+                XCTAssertLessThan(scroll.contentView.bounds.minY, beforePage, "Clicking the track above the thumb must retain native paging")
+                XCTAssertTrue(window.firstResponder === editor)
             }
         }
     }

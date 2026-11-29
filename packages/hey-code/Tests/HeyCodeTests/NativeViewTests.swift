@@ -554,7 +554,7 @@ final class NativeViewTests: XCTestCase {
         editor.insertText(longDraft, replacementRange: NSRange(location: NSNotFound, length: 0))
         try await settle()
         XCTAssertGreaterThan(scroll.frame.height, compactHeight + 50)
-        XCTAssertLessThanOrEqual(scroll.frame.height, 200)
+        XCTAssertLessThanOrEqual(scroll.frame.height - scroll.contentInsets.top - scroll.contentInsets.bottom, 200)
         XCTAssertGreaterThan(editor.frame.height, scroll.contentSize.height, "Long drafts must scroll inside the bounded input")
         XCTAssertTrue(window.firstResponder === editor)
         XCTAssertFalse(editor.isAutomaticQuoteSubstitutionEnabled); XCTAssertFalse(editor.isAutomaticDashSubstitutionEnabled)

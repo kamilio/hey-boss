@@ -98,7 +98,7 @@ public struct ConversationView: View {
                     return item.text
                 } catch { if !Task.isCancelled, model.thread?.id == threadID { model.error = error.localizedDescription }; return nil }
             }) { alternate in Task { await model.send(alternate: alternate) } }
-                .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 8)
+                .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 4)
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
                 ModelControl(model: model)
@@ -209,7 +209,11 @@ private struct ComposerField: NSViewRepresentable {
     let send: (Bool) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
+        let scroll = CodeScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
+        scroll.verticalScroller = CodeScroller()
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
+        scroll.scrollerInsets = NSEdgeInsets(top: -3, left: 0, bottom: -3, right: 0)
         let editor = Editor(); editor.drawsBackground = false; editor.isRichText = false; editor.isEditable = enabled; editor.font = .systemFont(ofSize: 14)
         editor.insertionPointColor = CodeColor.text
         editor.allowsUndo = true
@@ -237,7 +241,7 @@ private struct ComposerField: NSViewRepresentable {
             editor.endRecall()
             editor.threadID = threadID; editor.pendingFocus = false; editor.undoManager?.removeAllActions()
             editor.setSelectedRange(NSRange(location: 0, length: 0))
-            scroll.contentView.scroll(to: .zero)
+            scroll.contentView.scroll(to: NSPoint(x: -scroll.contentInsets.left, y: -scroll.contentInsets.top))
         }
         if editor.string != text { editor.endRecall(); editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
         editor.history = history; editor.readPrompt = readPrompt
@@ -252,11 +256,12 @@ private struct ComposerField: NSViewRepresentable {
     }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView scroll: NSScrollView, context: Context) -> NSSize? {
         guard let width = proposal.width, let editor = scroll.documentView as? Editor, let container = editor.textContainer, let layout = editor.layoutManager else { return nil }
-        editor.setFrameSize(NSSize(width: width, height: max(45.5, editor.frame.height)))
-        container.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
-        layout.ensureLayout(forBoundingRect: NSRect(x: 0, y: 0, width: width, height: 200), in: container)
+        let textWidth = max(0, width - scroll.contentInsets.left - scroll.contentInsets.right)
+        editor.setFrameSize(NSSize(width: textWidth, height: max(45.5, editor.frame.height)))
+        container.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
+        layout.ensureLayout(forBoundingRect: NSRect(x: 0, y: 0, width: textWidth, height: 200), in: container)
         let height = layout.usedRect(for: container).height + editor.textContainerInset.height * 2
-        return NSSize(width: width, height: min(200, max(45.5, height)))
+        return NSSize(width: width, height: min(200, max(45.5, height)) + scroll.contentInsets.top + scroll.contentInsets.bottom)
     }
     final class Editor: NSTextView {
         private let inputUndo = UndoManager()

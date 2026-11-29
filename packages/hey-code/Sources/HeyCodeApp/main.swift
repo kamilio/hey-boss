@@ -352,6 +352,16 @@ import HeyCode
             conversation.draft = (1...12).map { "\($0). Check input sizing, keyboard focus, and draft recovery." }.joined(separator: "\n")
             try await Task.sleep(for: .milliseconds(250))
             try await capture(window, path: directory + "/native-composer-multiline.png")
+            guard let inputScroll = editor.enclosingScrollView, let inputBar = inputScroll.verticalScroller else { throw CodeError(message: "Overflowing input scrollbar is unavailable") }
+            for (name, appearance) in [("native-composer-scroll", NSAppearance.Name.darkAqua), ("native-composer-scroll-light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                inputScroll.flashScrollers(); try await Task.sleep(for: .milliseconds(150))
+                let track = inputBar.convert(inputBar.rect(for: .knobSlot), to: inputScroll)
+                guard abs(inputScroll.frame.height - 208) < 1, abs(inputBar.rect(for: .knob).width - 6) < 1,
+                      abs(track.minY) < 1, abs(inputScroll.bounds.maxY - track.maxY) < 1 else { throw CodeError(message: "Overflowing input did not preserve its padded viewport and full-height thin scrollbar") }
+                try await capture(window, path: directory + "/\(name).png")
+            }
+            window.appearance = NSAppearance(named: .darkAqua)
             conversation.draft = ""
             let interrupt = conversation.actions.stop
             conversation.actions.stop = { _ in }
