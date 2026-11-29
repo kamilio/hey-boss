@@ -18,7 +18,7 @@ async page => {
     } else if (p.action === 'image') {
       const image=await page.request.get(origin+'/brand.png');
       r.png=(await image.body()).toString('base64');
-      r.svg=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600"><rect x="40" y="40" width="720" height="520" fill="#40b9aa"/><text x="80" y="300" font-size="48">Phone diagram</text></svg>').toString('base64');
+      r.svg=await page.evaluate(svg=>btoa(svg),'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600"><rect x="40" y="40" width="720" height="520" fill="#40b9aa"/><text x="80" y="300" font-size="48">Phone diagram</text></svg>');
     } else if (p.action === 'send') {
       if (denySend) return route.fulfill({json:{status:'error',error:'Wait for the current turn to finish.'}});
       messages.get(chat).push({speaker:'You',text:p.text}); revision++; sends++; r.accepted=p.message;
