@@ -4,6 +4,27 @@ import XCTest
 @testable import HeyCode
 
 final class ComposerTypingTests: XCTestCase {
+    @MainActor func testComposerInputCannotCrossAnUnrenderedConversationSwitch() async throws {
+        let chat = try await Chat.make(workspace: true)
+        defer { chat.window.close() }
+        try await chat.store.write(["drafts": [["threadId": "other", "text": "Second draft"]]])
+        var sent: [[String]] = []
+        chat.model.actions.send = { id, text, _ in sent.append([id, text]) }
+        XCTAssertTrue(chat.window.makeFirstResponder(chat.editor))
+        chat.editor.setSelectedRange(NSRange(location: chat.editor.string.utf16.count, length: 0))
+        await chat.model.open("other")
+        XCTAssertEqual(chat.model.draft, "Second draft")
+        XCTAssertEqual(chat.editor.string, "Keep this draft", "Exercise the gap before AppKit renders the newly opened conversation")
+        try chat.key("x", code: 7)
+        try chat.key("\r", code: 36)
+        try await chat.settle()
+        XCTAssertTrue(sent.isEmpty, "Input from the previous native editor must not submit the new conversation's draft")
+        XCTAssertEqual(chat.model.draft, "Second draft", "A stale editor must not overwrite the destination draft")
+        XCTAssertEqual(chat.editor.string, "Second draft")
+        await chat.model.open("t")
+        XCTAssertEqual(chat.model.draft, "Keep this draft")
+    }
+
     @MainActor func testTranscriptPasteAppendsPlainTextAndKeepsNativeUndo() async throws {
         let clipboard = try Clipboard(); defer { clipboard.restore() }
         let chat = try await Chat.make(); defer { chat.window.close() }
