@@ -7,7 +7,7 @@ public struct ProjectSidebar: View {
     let currentProjectID: String?
     let activate: (String) -> Void
     let newChat: (String?) -> Void
-    @State private var searchSelection: String?
+    @State private var searchSelection: SidebarSearchSelection?
     @State private var searchScrollRequest = 0
     @State private var searchHovered = false
     @State private var searchFocused = false
@@ -157,17 +157,20 @@ public struct ProjectSidebar: View {
         guard navigation.searchResultsCurrent else { return }
         let count = navigation.searchResults.count + (navigation.hasMoreSearchResults ? 1 : 0)
         guard count > 0 else { return }
-        let index = searchSelection == SidebarSearchResults.moreID && navigation.hasMoreSearchResults
-            ? navigation.searchResults.count
-            : searchSelection.flatMap { navigation.searchResultIndices[$0] } ?? (direction > 0 ? -1 : count)
-        let next = (index + direction + count) % count
-        searchSelection = next < navigation.searchResults.count ? navigation.searchResults[next].id : SidebarSearchResults.moreID
+        let index: Int?
+        switch searchSelection {
+        case .thread(let id)?: index = navigation.searchResultIndices[id]
+        case .more?: index = navigation.hasMoreSearchResults ? navigation.searchResults.count : nil
+        case nil: index = nil
+        }
+        let next = ((index ?? (direction > 0 ? -1 : count)) + direction + count) % count
+        searchSelection = next < navigation.searchResults.count ? .thread(navigation.searchResults[next].id) : .more
         searchScrollRequest += 1
     }
     private func activateSearchSelection() {
         guard navigation.searchResultsCurrent else { return }
-        if searchSelection == SidebarSearchResults.moreID { Task { await navigation.searchThreads(append: true) } }
-        else if let id = searchSelection, navigation.searchResultIndices[id] != nil { navigation.search = ""; activate(id) }
+        if searchSelection == .more, navigation.hasMoreSearchResults { Task { await navigation.searchThreads(append: true) } }
+        else if case let .thread(id)? = searchSelection, navigation.searchResultIndices[id] != nil { navigation.search = ""; activate(id) }
     }
 
 }

@@ -692,6 +692,29 @@ import HeyCode
                 try await captureSelector("native-project-monograms-\(theme)")
                 try await closeProjectSelector(selector)
             }
+            try await store.write(["threads": [["id": "__more__", "projectId": "core", "title": "Performance review", "provider": "claude", "status": "completed", "updatedAt": 1000]], "messages": [["threadId": "__more__", "id": "reply", "kind": "assistant", "text": "Keep long conversations comfortable to read.\n\n- Find a session from the sidebar.\n- Return to the draft without losing your place.\n- Keep the interface responsive as history grows."]]])
+            await navigation.refresh()
+            navigation.search = "Performance"; await navigation.searchThreads()
+            try await Task.sleep(for: .milliseconds(250))
+            guard let content = window.contentView,
+                  let searchField = descendants(content).compactMap({ $0 as? NSTextField }).first(where: { $0.accessibilityIdentifier() == "sidebar-search" }),
+                  let results = descendants(content).compactMap({ $0 as? NSTableView }).first(where: { $0.accessibilityIdentifier() == "sidebar-search-results" }) else { throw CodeError(message: "Sidebar search selection fixture is unavailable") }
+            window.makeFirstResponder(searchField)
+            guard results.numberOfRows == 81, results.selectedRow == 0,
+                  (results.view(atColumn: 0, row: 0, makeIfNecessary: false) as? NSTableCellView)?.textField?.stringValue == "Performance review" else { throw CodeError(message: "A thread ID collided with the sidebar pagination row") }
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(200))
+                try await capture(window, path: directory + "/native-sidebar-search-target-\(theme).png")
+            }
+            guard let openResult = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36) else { throw CodeError(message: "Could not open the sidebar search result") }
+            window.sendEvent(openResult); try await Task.sleep(for: .milliseconds(250))
+            guard conversation.thread?.id == "__more__", navigation.search.isEmpty else { throw CodeError(message: "Return did not open the selected sidebar result") }
+            for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                window.appearance = NSAppearance(named: appearance)
+                try await Task.sleep(for: .milliseconds(200))
+                try await capture(window, path: directory + "/native-sidebar-search-opened-\(theme).png")
+            }
         }
     }
     func preparePreviewWindow(_ window: NSWindow) {

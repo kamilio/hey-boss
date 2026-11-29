@@ -4,6 +4,69 @@ import XCTest
 @testable import HeyCode
 
 final class SidebarSearchTests: XCTestCase {
+    @MainActor func testThreadIDCannotBeMistakenForThePaginationRow() async throws {
+        _ = NSApplication.shared
+        for additionalMatches in [0, 85] {
+            let store = try await HistoryStore(path: ":memory:")
+            let threads: [[String: Any]] = [
+                ["id": "original", "projectId": "p", "title": "Original", "provider": "codex"],
+                ["id": "__more__", "projectId": "p", "title": "Match target", "provider": "claude", "updatedAt": 1000],
+            ] + (0..<additionalMatches).map { ["id": "t\($0)", "projectId": "p", "title": "Match \($0)", "provider": "codex", "updatedAt": 100 - $0] }
+            try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": threads])
+            let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+            await navigation.refresh(); await conversation.open("original"); navigation.selectedThreadID = "original"
+            let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+            window.makeKeyAndOrderFront(nil); defer { window.close() }
+            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+            func settle() async throws { try await Task.sleep(for: .milliseconds(220)); window.contentView?.layoutSubtreeIfNeeded() }
+            try await settle()
+            let content = try XCTUnwrap(window.contentView)
+            let field = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
+            func search() async throws -> (NSTableView, NSTextView) {
+                XCTAssertTrue(window.makeFirstResponder(field))
+                let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+                editor.insertText("Match", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                try await settle()
+                let table = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "sidebar-search-results" })
+                return (table, editor)
+            }
+            func key(_ characters: String, _ code: UInt16) throws {
+                window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+            }
+            let (table, editor) = try await search()
+            XCTAssertEqual(navigation.searchResults.first?.id, "__more__", "The store accepts this thread ID unchanged")
+            XCTAssertEqual(navigation.hasMoreSearchResults, additionalMatches > 0)
+            XCTAssertEqual(table.selectedRow, 0, "A matching thread must not highlight the pagination footer")
+            try key("\u{f701}", 125); try await settle()
+            XCTAssertEqual(table.selectedRow, additionalMatches > 0 ? 1 : 0)
+            try key("\u{f700}", 126); try await settle()
+            XCTAssertEqual(table.selectedRow, 0)
+            XCTAssertTrue(window.firstResponder === editor)
+            try key("\r", 36); try await settle()
+            XCTAssertEqual(conversation.thread?.id, "__more__", "Return opens the thread even when its ID resembles an action")
+            XCTAssertEqual(navigation.search, "")
+            guard additionalMatches > 0, conversation.thread?.id == "__more__" else { continue }
+
+            let (pagedTable, pagedEditor) = try await search()
+            XCTAssertEqual(navigation.searchResults.count, 80)
+            XCTAssertTrue(navigation.hasMoreSearchResults)
+            pagedTable.selectRowIndexes(IndexSet(integer: 80), byExtendingSelection: false)
+            pagedTable.scrollRowToVisible(80); try await settle()
+            XCTAssertEqual(pagedTable.selectedRow, 80)
+            try key("\r", 36); try await settle()
+            XCTAssertEqual(navigation.searchResults.count, 86)
+            XCTAssertFalse(navigation.hasMoreSearchResults)
+            XCTAssertEqual(pagedTable.selectedRow, 80, "Paging selects the first appended conversation")
+            XCTAssertEqual(conversation.thread?.id, "__more__", "The pagination row does not open a conversation")
+            XCTAssertTrue(window.firstResponder === pagedEditor)
+            pagedTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            try await settle()
+            XCTAssertEqual(pagedTable.selectedRow, 0)
+            try key("\r", 36); try await settle()
+            XCTAssertEqual(navigation.search, "", "The original result still opens after pagination finishes")
+        }
+    }
+
     @MainActor func testWhitespaceKeepsCatalogAndEquivalentQueryKeepsSearchPosition() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

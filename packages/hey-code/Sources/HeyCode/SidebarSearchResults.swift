@@ -1,11 +1,12 @@
 import AppKit
 import SwiftUI
 
+enum SidebarSearchSelection: Equatable { case thread(String), more }
+
 struct SidebarSearchResults: NSViewRepresentable {
-    static let moreID = "__more__"
     let model: NavigationModel
     let activate: (String) -> Void
-    @Binding var selection: String?
+    @Binding var selection: SidebarSearchSelection?
     let scrollRequest: Int
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -34,7 +35,7 @@ struct SidebarSearchResults: NSViewRepresentable {
             let offset = scroll.contentView.bounds.origin
             let replaced = model.searchResultsCurrent && (c.query != model.searchQuery || c.projectID != model.selectedProject?.id)
             let previousCount = c.results.count
-            let wasPaging = !replaced && selection == Self.moreID
+            let wasPaging = !replaced && selection == .more
             c.results = model.searchResults; c.more = model.hasMoreSearchResults
             c.rowsByID = model.searchResultIndices
             c.revision = model.searchResultsRevision
@@ -44,11 +45,11 @@ struct SidebarSearchResults: NSViewRepresentable {
             scroll.reflectScrolledClipView(scroll.contentView)
             if model.searchResultsCurrent {
                 var next = selection
-                if replaced { next = c.results.first?.id }
+                if replaced { next = c.results.first.map { .thread($0.id) } }
                 else if wasPaging {
-                    if c.results.count > previousCount { next = c.results[previousCount].id }
-                    else if !c.more { next = c.results.last?.id }
-                } else if c.row(for: selection) == nil { next = c.results.first?.id }
+                    if c.results.count > previousCount { next = .thread(c.results[previousCount].id) }
+                    else if !c.more { next = c.results.last.map { .thread($0.id) } }
+                } else if c.row(for: selection) == nil { next = c.results.first.map { .thread($0.id) } }
                 if next != selection {
                     let revision = c.revision, previousSelection = selection, resolved = next
                     DispatchQueue.main.async { [weak c] in
@@ -120,17 +121,19 @@ struct SidebarSearchResults: NSViewRepresentable {
         var query: String?, projectID: String?
         var current: Bool { owner.model.searchResultsCurrent && revision == owner.model.searchResultsRevision }
         init(_ owner: SidebarSearchResults) { self.owner = owner }
-        func row(for id: String?) -> Int? {
-            guard let id else { return nil }
-            if id == SidebarSearchResults.moreID && more { return results.count }
-            return rowsByID[id]
+        func row(for selection: SidebarSearchSelection?) -> Int? {
+            switch selection {
+            case .thread(let id)?: return rowsByID[id]
+            case .more?: return more ? results.count : nil
+            case nil: return nil
+            }
         }
         func numberOfRows(in tableView: NSTableView) -> Int { results.count + (more ? 1 : 0) }
         func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { current }
         func tableViewSelectionDidChange(_ notification: Notification) {
             guard !applying, current, let table else { return }
-            if results.indices.contains(table.selectedRow) { owner.selection = results[table.selectedRow].id }
-            else if table.selectedRow == results.count && more { owner.selection = SidebarSearchResults.moreID }
+            if results.indices.contains(table.selectedRow) { owner.selection = .thread(results[table.selectedRow].id) }
+            else if table.selectedRow == results.count && more { owner.selection = .more }
             else { owner.selection = nil }
         }
         func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
@@ -166,11 +169,11 @@ struct SidebarSearchResults: NSViewRepresentable {
             if row == results.count && more { loadMore(); return }
             guard results.indices.contains(row) else { return }
             let id = results[row].id
-            owner.selection = id; owner.model.search = ""; owner.activate(id)
+            owner.selection = .thread(id); owner.model.search = ""; owner.activate(id)
         }
         @objc func loadMore() {
             guard current, more, !owner.model.searching else { return }
-            owner.selection = SidebarSearchResults.moreID
+            owner.selection = .more
             let query = owner.model.searchQuery, projectID = owner.model.selectedProject?.id
             Task {
                 guard owner.model.searchQuery == query, owner.model.selectedProject?.id == projectID else { return }
