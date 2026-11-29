@@ -4,7 +4,7 @@ import XCTest
 @testable import HeyCode
 
 final class PickerNavigationTests: XCTestCase {
-    @MainActor func testModelHomeAndEndNavigateFilteredCatalogWithoutActivatingDuringComposition() async throws {
+    @MainActor func testModelEdgeAndOptionNavigationPreservesSearchAndComposition() async throws {
         _ = NSApplication.shared
         let models = [ChatModel(id: "unrelated-first", provider: "claude", title: "Unrelated first", efforts: [])]
             + (0..<50).map { ChatModel(id: "m\($0)", provider: "codex", title: String(format: "Catalog %02d", $0), efforts: []) }
@@ -18,8 +18,8 @@ final class PickerNavigationTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(120))
             host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
         }
-        func key(_ characters: String, code: UInt16) async throws {
-            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+        func key(_ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) async throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
             try await settle()
         }
         try await settle()
@@ -39,22 +39,48 @@ final class PickerNavigationTests: XCTestCase {
             XCTAssertEqual(editor.string, query)
             XCTAssertTrue(window.firstResponder === editor)
         }
+        for (up, expected) in [(true, "m49"), (false, "m0"), (false, "m1"), (true, "m0")] {
+            let count = selected.count, caret = NSRange(location: 2, length: 0)
+            editor.setSelectedRange(caret)
+            try await key(up ? "\u{f700}" : "\u{f701}", code: up ? 126 : 125, modifiers: .option)
+            XCTAssertEqual(selected.count, count, "Option arrows navigate without applying a model")
+            XCTAssertEqual(editor.string, query)
+            XCTAssertEqual(editor.selectedRange(), caret, "Option arrows must preserve the search caret")
+            XCTAssertTrue(window.firstResponder === editor)
+            try await key("\r", code: 36)
+            XCTAssertEqual(selected.count, count + 1)
+            XCTAssertEqual(selected.last, expected, "Option arrows move one model and wrap at either end")
+        }
         try await key("\u{f701}", code: 125)
-        for (characters, code) in [("\u{f729}", UInt16(115)), ("\u{f72b}", UInt16(119))] {
+        for (characters, code, modifiers) in [
+            ("\u{f729}", UInt16(115), NSEvent.ModifierFlags()), ("\u{f72b}", 119, []), ("\u{f700}", 126, .option), ("\u{f701}", 125, .option),
+        ] {
             let count = selected.count
             editor.setMarkedText(query, selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: query.utf16.count))
             XCTAssertTrue(editor.hasMarkedText())
-            try await key(characters, code: code)
+            try await key(characters, code: code, modifiers: modifiers)
             XCTAssertEqual(selected.count, count)
             XCTAssertEqual(editor.string, query)
             XCTAssertTrue(window.firstResponder === editor)
             editor.unmarkText(); try await key("\r", code: 36)
             XCTAssertEqual(selected.count, count + 1)
-            XCTAssertEqual(selected.last, "m1", "Home/End during composition must keep the interior result highlighted")
+            XCTAssertEqual(selected.last, "m1", "Edge and Option navigation during composition must keep the interior result highlighted")
+        }
+        for up in [true, false] {
+            let count = selected.count
+            editor.setSelectedRange(NSRange(location: 2, length: 0))
+            try await key(up ? "\u{f700}" : "\u{f701}", code: up ? 126 : 125, modifiers: [.option, .shift])
+            XCTAssertEqual(editor.selectedRange(), up ? NSRange(location: 0, length: 2) : NSRange(location: 2, length: query.utf16.count - 2), "Option+Shift arrows retain native text selection")
+            XCTAssertEqual(editor.string, query)
+            XCTAssertTrue(window.firstResponder === editor)
+            XCTAssertEqual(selected.count, count)
+            try await key("\r", code: 36)
+            XCTAssertEqual(selected.count, count + 1)
+            XCTAssertEqual(selected.last, "m1", "Extending text selection must not navigate models")
         }
     }
 
-    @MainActor func testHomeAndEndNavigateResultsWithoutChangingSearchOrPaging() async throws {
+    @MainActor func testPickerEdgeAndOptionNavigationPreservesSearchWithoutPaging() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
         let projects = (0..<100).map { ["id": "p\($0)", "title": String(format: "Catalog %03d", $0)] }
@@ -75,8 +101,8 @@ final class PickerNavigationTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(250))
                 host.layoutSubtreeIfNeeded(); window.displayIfNeeded()
             }
-            func key(_ characters: String, code: UInt16) async throws {
-                window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
+            func key(_ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) async throws {
+                window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)))
                 try await settle()
             }
             try await settle()
@@ -120,6 +146,17 @@ final class PickerNavigationTests: XCTestCase {
                     }
                     XCTAssertEqual(actions, 0)
                 }
+                let firstRow = table.selectedRow, caret = NSRange(location: 2, length: 0)
+                for (up, expectedRow) in [(true, rowCount - 1), (false, firstRow), (false, firstRow + 1), (true, firstRow)] {
+                    editor.setSelectedRange(caret)
+                    try await key(up ? "\u{f700}" : "\u{f701}", code: up ? 126 : 125, modifiers: .option)
+                    XCTAssertEqual(table.selectedRow, expectedRow, "Option arrows move one result and wrap at either end")
+                    XCTAssertEqual(editor.string, query)
+                    XCTAssertEqual(editor.selectedRange(), caret, "Option arrows must preserve the search caret")
+                    XCTAssertTrue(window.firstResponder === editor)
+                    XCTAssertEqual(table.numberOfRows, rowCount, "Wrapping onto More must not load a page")
+                    XCTAssertEqual(actions, 0)
+                }
                 try await key("\u{f701}", code: 125)
                 let highlighted = table.selectedRow
                 XCTAssertGreaterThan(highlighted, commands ? 1 : 0, "Composition starts with an interior result highlighted")
@@ -133,6 +170,8 @@ final class PickerNavigationTests: XCTestCase {
                     editor.unmarkText()
                 }
             }
+            try await key("\r", code: 36)
+            XCTAssertEqual(actions, 1, "Only Return activates the highlighted result")
         }
     }
 }
