@@ -139,7 +139,7 @@ public struct CommandPalette: View {
                 Spacer()
                 if model.loading { ProgressView().controlSize(.small) }
             }.font(.system(size: 12)).foregroundStyle(.secondary).padding(.horizontal, 16).frame(height: 40).background(.primary.opacity(0.025))
-        }.frame(width: 576, height: 420).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        }.frame(width: 576, height: 420).background(Color(nsColor: CodeColor.popover), in: RoundedRectangle(cornerRadius: 12))
             .presentationBackground(.clear).presentationCornerRadius(12)
             .task { focused = true }
             .task(id: model.query) {

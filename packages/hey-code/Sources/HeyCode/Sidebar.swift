@@ -138,9 +138,10 @@ public struct ProjectSelector: View {
             }
             if let error { Text(error).font(.caption).foregroundStyle(.red).padding(8) }
             Divider().opacity(0.5); Text("Search names, paths, and environments").font(.system(size: 12)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 12)
-        }.task { focused = true }.task(id: query) {
-            try? await Task.sleep(for: .milliseconds(100)); guard !Task.isCancelled else { return }; await load()
-        }.accessibilityIdentifier("project-selector")
+        }.background(Color(nsColor: CodeColor.popover)).presentationBackground(Color(nsColor: CodeColor.popover))
+            .task { focused = true }.task(id: query) {
+                try? await Task.sleep(for: .milliseconds(100)); guard !Task.isCancelled else { return }; await load()
+            }.accessibilityIdentifier("project-selector")
     }
     private func chooseSelection() {
         guard resultsCurrent else { return }

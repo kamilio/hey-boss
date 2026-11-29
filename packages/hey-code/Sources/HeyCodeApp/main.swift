@@ -117,7 +117,7 @@ import HeyCode
         if let conversation, !conversation.availableModels.isEmpty {
             let picker = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 346), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             picker.title = "Models"; picker.isReleasedWhenClosed = false; picker.appearance = NSAppearance(named: .darkAqua)
-            picker.contentView = NSHostingView(rootView: ModelPicker(models: conversation.availableModels, selected: conversation.thread?.model) { _ in }.background(.regularMaterial))
+            picker.contentView = NSHostingView(rootView: ModelPicker(models: conversation.availableModels, selected: conversation.thread?.model) { _ in })
             preparePreviewWindow(picker); picker.center(); picker.makeKeyAndOrderFront(nil)
             try await Task.sleep(for: .milliseconds(250))
             try await capture(picker, path: directory + "/native-model-picker.png")
@@ -197,6 +197,9 @@ import HeyCode
         try await Task.sleep(for: .milliseconds(500))
         guard let palette = window.attachedSheet, let search = palette.firstResponder as? NSTextView else { throw CodeError(message: "Command palette search is unavailable") }
         try await capture(palette, path: directory + "/native-command-palette.png")
+        palette.appearance = NSAppearance(named: .aqua)
+        try await Task.sleep(for: .milliseconds(200)); try await capture(palette, path: directory + "/native-command-palette-light.png")
+        palette.appearance = NSAppearance(named: .darkAqua)
         search.insertText("native", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(400))
         try await capture(palette, path: directory + "/native-command-search.png")
@@ -224,10 +227,13 @@ import HeyCode
         }
         let selector = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         selector.title = "Switch project"; selector.appearance = NSAppearance(named: .darkAqua); selector.isReleasedWhenClosed = false
-        selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { _ in }.background(.regularMaterial))
+        selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: nil) { _ in })
         preparePreviewWindow(selector)
         selector.center(); selector.makeKeyAndOrderFront(nil)
         try await Task.sleep(for: .milliseconds(600)); try await capture(selector, path: directory + "/native-project-selector.png")
+        selector.appearance = NSAppearance(named: .aqua)
+        try await Task.sleep(for: .milliseconds(200)); try await capture(selector, path: directory + "/native-project-selector-light.png")
+        selector.appearance = NSAppearance(named: .darkAqua)
         if let field = selector.firstResponder as? NSTextView {
             field.insertText("Poe", replacementRange: NSRange(location: NSNotFound, length: 0))
             try await Task.sleep(for: .milliseconds(300)); try await capture(selector, path: directory + "/native-project-search.png")
@@ -238,10 +244,12 @@ import HeyCode
         if value("--fixture") != nil, let navigation, let conversation {
             let children = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 460), styleMask: [.titled, .closable], backing: .buffered, defer: false)
             children.title = "Subagents"; children.appearance = NSAppearance(named: .darkAqua); children.isReleasedWhenClosed = false
-            children.contentView = NSHostingView(rootView: SubagentList(store: store, parentID: "core-0") { _ in }.background(.regularMaterial))
+            children.contentView = NSHostingView(rootView: SubagentList(store: store, parentID: "core-0") { _ in })
             preparePreviewWindow(children)
             children.center(); children.makeKeyAndOrderFront(nil)
-            try await Task.sleep(for: .milliseconds(600)); try await capture(children, path: directory + "/native-subagent-selector.png"); children.close()
+            try await Task.sleep(for: .milliseconds(600)); try await capture(children, path: directory + "/native-subagent-selector.png")
+            children.appearance = NSAppearance(named: .aqua)
+            try await Task.sleep(for: .milliseconds(200)); try await capture(children, path: directory + "/native-subagent-selector-light.png"); children.close()
             navigation.selectedThreadID = "child"; await conversation.open("child")
             try await Task.sleep(for: .milliseconds(400)); try await capture(window, path: directory + "/native-subagent-chat.png")
             try await store.write(["threads": [["id": "history", "projectId": "core", "title": "Long-running session", "provider": "codex", "status": "running", "updatedAt": 200]], "messages": (0..<240).map { ["threadId": "history", "id": "history-\($0)", "kind": $0 % 4 == 0 ? "user" : "assistant", "text": $0 % 4 == 0 ? "Continue the native performance work." : "Checkpoint \($0): the history stays indexed in Rust. The native transcript retains a bounded window while older messages remain available."] }])
@@ -265,7 +273,7 @@ import HeyCode
             try await Task.sleep(for: .milliseconds(200))
             try await capture(window, path: directory + "/native-sidebar-paging.png")
             try await store.write(["projects": (0..<200).map { ["id": "catalog-\($0)", "title": String(format: "Workspace %03d", $0), "path": "~/Workspace/catalog-\($0)", "environment": "Local"] }])
-            selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "catalog-199") { _ in }.background(.regularMaterial))
+            selector.contentView = NSHostingView(rootView: ProjectSelector(store: store, selected: "catalog-199") { _ in })
             selector.makeKeyAndOrderFront(nil)
             try await Task.sleep(for: .milliseconds(600))
             try await capture(selector, path: directory + "/native-project-selector-current.png")

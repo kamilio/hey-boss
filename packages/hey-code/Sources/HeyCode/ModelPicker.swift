@@ -238,7 +238,8 @@ public struct ModelPicker: View {
                     if matches.isEmpty { Text("No models found").font(.system(size: 14)).foregroundStyle(.secondary).padding(12) }
                 }.onChange(of: scrollRequest) { _, _ in if let highlighted { scroll.scrollTo(highlighted) } }
             }
-        }.onAppear { if searchFocus == nil { focused = true }; highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id; scrollRequest += 1 }
+        }.background(Color(nsColor: CodeColor.popover))
+            .onAppear { if searchFocus == nil { focused = true }; highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id; scrollRequest += 1 }
             .onChange(of: query) { _, _ in onSearchInteraction?(); highlighted = matches.first?.id; scrollRequest += 1 }
     }
     private func move(_ direction: Int) {

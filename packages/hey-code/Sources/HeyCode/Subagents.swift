@@ -66,11 +66,12 @@ public struct SubagentList: View {
                 Spacer()
                 Button(selection == .more ? "Load more" : "Open", action: chooseSelection).keyboardShortcut(.defaultAction).disabled(model.items.isEmpty || !model.resultsCurrent || (selection == .more && model.loading))
             }.padding(.horizontal, 16).padding(.vertical, 12)
-        }.task { searchFocused = true }.task(id: model.search) {
-            try? await Task.sleep(for: .milliseconds(100)); guard !Task.isCancelled else { return }
-            await model.load(); guard model.resultsCurrent, !Task.isCancelled else { return }
-            selection = model.items.first.map { .child($0.id) }; scrollRequest += 1
-        }.accessibilityIdentifier("subagent-selector")
+        }.background(Color(nsColor: CodeColor.popover)).presentationBackground(Color(nsColor: CodeColor.popover))
+            .task { searchFocused = true }.task(id: model.search) {
+                try? await Task.sleep(for: .milliseconds(100)); guard !Task.isCancelled else { return }
+                await model.load(); guard model.resultsCurrent, !Task.isCancelled else { return }
+                selection = model.items.first.map { .child($0.id) }; scrollRequest += 1
+            }.accessibilityIdentifier("subagent-selector")
     }
     private func moveSelection(_ direction: Int) {
         guard model.resultsCurrent else { return }
