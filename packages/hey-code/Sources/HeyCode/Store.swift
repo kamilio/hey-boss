@@ -8,12 +8,12 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     public var environment: String
     public var iconPath: String?
 }
-public struct Goal: Codable, Sendable {
+public struct Goal: Codable, Sendable, Equatable {
     public var objective: String
     public var status: String
     public var tokensUsed: Int?
 }
-public struct ThreadSummary: Codable, Identifiable, Sendable {
+public struct ThreadSummary: Codable, Identifiable, Sendable, Equatable {
     public var id: String
     public var projectId: String?
     public var title: String
