@@ -278,7 +278,7 @@ public struct ModelPicker: View {
             if !query.isEmpty {
                 guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.selectedRange() == NSRange(location: (query as NSString).length, length: 0) else { return false }
             }
-            if highlighted == selected { focusEffort() } else { chooseHighlighted() }
+            if highlighted == nil || highlighted == selected { focusEffort() } else { chooseHighlighted() }
             return true
         default: return false
         }
