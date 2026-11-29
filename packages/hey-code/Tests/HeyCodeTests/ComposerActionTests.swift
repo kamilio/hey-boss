@@ -3,6 +3,30 @@ import XCTest
 @testable import HeyCode
 
 final class ComposerActionTests: XCTestCase {
+    @MainActor private func attribute(_ object: NSObject, _ name: String) -> Any? {
+        // SwiftUI exposes these public getters without adopting the full AppKit protocol.
+        let selector = NSSelectorFromString(name)
+        return object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil
+    }
+    @MainActor private func control(_ identifier: String, in window: NSWindow) -> NSObject? {
+        func find(_ value: Any) -> NSObject? {
+            guard let element = value as? NSObject else { return nil }
+            if attribute(element, "accessibilityIdentifier") as? String == identifier { return element }
+            return (attribute(element, "accessibilityChildren") as? [Any] ?? []).lazy.compactMap(find).first
+        }
+        return find(window)
+    }
+    @MainActor private func click(_ button: NSObject, in window: NSWindow, modifiers: NSEvent.ModifierFlags = []) throws {
+        let frame = try XCTUnwrap(button as? NSAccessibilityElementProtocol).accessibilityFrame()
+        let point = window.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
+        func event(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        NSApp.postEvent(try event(.leftMouseUp), atStart: true)
+        NSApp.sendEvent(try event(.leftMouseDown))
+        if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { NSApp.sendEvent(up) }
+    }
+
     @MainActor func testModifiersUpdateActionAndClicksUseTheDisplayedDelivery() async throws {
         _ = NSApplication.shared
         NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
@@ -21,35 +45,14 @@ final class ComposerActionTests: XCTestCase {
         let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
         window.makeKeyAndOrderFront(nil); defer { window.close() }
         func settle() async throws { try await Task.sleep(for: .milliseconds(80)); window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded() }
-        func attribute(_ object: NSObject, _ name: String) -> Any? {
-            // SwiftUI exposes these public getters without adopting the full AppKit protocol.
-            let selector = NSSelectorFromString(name)
-            return object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil
-        }
-        func primary() throws -> NSObject {
-            func find(_ value: Any) -> NSObject? {
-                guard let element = value as? NSObject else { return nil }
-                let identifier = attribute(element, "accessibilityIdentifier") as? String
-                let children = attribute(element, "accessibilityChildren") as? [Any] ?? []
-                if identifier == "composer-primary-action" { return element }
-                return children.lazy.compactMap(find).first
-            }
-            return try XCTUnwrap(find(window))
-        }
+        func primary() throws -> NSObject { try XCTUnwrap(control("composer-primary-action", in: window)) }
         func label() throws -> String? { attribute(try primary(), "accessibilityLabel") as? String }
         func flags(_ modifiers: NSEvent.ModifierFlags) async throws {
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 55))
             NSApp.sendEvent(event); try await settle()
         }
         func click(_ modifiers: NSEvent.ModifierFlags) async throws {
-            let frame = try XCTUnwrap(primary() as? NSAccessibilityElementProtocol).accessibilityFrame()
-            let point = window.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
-            func event(_ type: NSEvent.EventType) throws -> NSEvent {
-                try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
-            }
-            NSApp.postEvent(try event(.leftMouseUp), atStart: true)
-            NSApp.sendEvent(try event(.leftMouseDown))
-            if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { NSApp.sendEvent(up) }
+            try self.click(try primary(), in: window, modifiers: modifiers)
             try await settle()
         }
         try await settle()
@@ -101,5 +104,57 @@ final class ComposerActionTests: XCTestCase {
         await conversation.open("codex"); conversation.draft = "Continue"; try await flags([])
         XCTAssertEqual(conversation.delivery, "queue")
         XCTAssertEqual(try label(), "Queue message")
+    }
+    @MainActor func testPendingStopStaysRightOfSendAndCompletionGuardsMouseOnly() async throws {
+        _ = NSApplication.shared
+        NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+        defer { NSApp.accessibilitySetValue(false, forAttribute: .init(rawValue: "AXEnhancedUserInterface")) }
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [["id": "t", "projectId": "p", "title": "Running", "provider": "codex", "status": "running"]]])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        var finish: CheckedContinuation<Void, Never>?, stopCount = 0, sent: [String] = []
+        defer { finish?.resume() }
+        conversation.actions.stop = { _ in stopCount += 1; await withCheckedContinuation { finish = $0 } }
+        conversation.actions.send = { _, text, _ in sent.append(text) }
+        await navigation.refresh(); await conversation.open("t")
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(80)); window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded() }
+        func primary() throws -> NSObject { try XCTUnwrap(control("composer-primary-action", in: window)) }
+        try await settle()
+        XCTAssertEqual(attribute(try primary(), "accessibilityLabel") as? String, "Stop generation")
+        try await settle(); try click(try primary(), in: window); try await settle()
+        XCTAssertEqual(stopCount, 1); XCTAssertEqual(conversation.stopPhase, .pending)
+        XCTAssertEqual(attribute(try primary(), "accessibilityLabel") as? String, "Stopping")
+        conversation.draft = "Next instruction"; try await settle()
+        let stop = try XCTUnwrap(control("composer-stop-action", in: window))
+        XCTAssertEqual(attribute(stop, "accessibilityLabel") as? String, "Stopping")
+        XCTAssertEqual(attribute(try primary(), "accessibilityLabel") as? String, "Steer message")
+        let stopFrame = try XCTUnwrap(stop as? NSAccessibilityElementProtocol).accessibilityFrame()
+        let sendFrame = try XCTUnwrap(primary() as? NSAccessibilityElementProtocol).accessibilityFrame()
+        XCTAssertEqual(stopFrame.width, 32, accuracy: 1); XCTAssertEqual(sendFrame.width, 32, accuracy: 1)
+        XCTAssertEqual(stopFrame.minX - sendFrame.maxX, 8, accuracy: 1)
+        try click(stop, in: window); try await settle(); XCTAssertEqual(stopCount, 1)
+        let acknowledgement = try XCTUnwrap(finish); finish = nil; acknowledgement.resume()
+        try await settle()
+        XCTAssertEqual(conversation.stopPhase, .pending, "An RPC acknowledgement is not confirmation that execution stopped")
+        XCTAssertNotNil(control("composer-stop-action", in: window))
+        try await store.write(["threads": [["id": "t", "projectId": "p", "title": "Running", "provider": "codex", "status": "interrupted"]]])
+        await conversation.refreshLatest(); try await settle()
+        XCTAssertEqual(conversation.stopPhase, .landed)
+        XCTAssertNil(control("composer-stop-action", in: window))
+        try click(try primary(), in: window); try await settle()
+        XCTAssertTrue(sent.isEmpty, "A click on the former Stop position must not submit the draft")
+        XCTAssertEqual(conversation.draft, "Next instruction")
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let editor = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        window.sendEvent(enter); try await settle()
+        XCTAssertEqual(sent, ["Next instruction"], "The short mouse guard must not delay intentional keyboard submission")
+        conversation.draft = "Later message"
+        try await Task.sleep(for: .milliseconds(550)); try await settle()
+        try click(try primary(), in: window); try await settle()
+        XCTAssertEqual(sent, ["Next instruction", "Later message"])
     }
 }

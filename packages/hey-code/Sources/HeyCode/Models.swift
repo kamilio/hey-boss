@@ -258,7 +258,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     public let store: HistoryStore
     public var actions = ChatActions()
     public var models: [ChatModel] = []
-    public private(set) var thread: ThreadSummary?
+    public private(set) var thread: ThreadSummary? { didSet { updateStopPhase(previousThreadID: oldValue?.id) } }
     public private(set) var subagents: [ThreadSummary] = []
     public private(set) var hasMoreSubagents = false
     public private(set) var items: [TranscriptItem] = []
@@ -272,6 +272,10 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     var composerFocusRequest = 0
     public private(set) var draftSaveError: String?
     public private(set) var pending = Set<String>()
+    enum StopPhase { case pending, timedOut, landed }
+    private(set) var stopPhase: StopPhase?
+    @ObservationIgnored private var stopTimer: Task<Void, Never>?
+    @ObservationIgnored private var stopRequests: [String: UUID] = [:]
     @ObservationIgnored private var generation = 0
     private var drafts: [String: (text: String, revision: Int)] = [:]
     @ObservationIgnored private var dirtyDrafts = Set<String>()
@@ -320,6 +324,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         while !dirtyDrafts.isEmpty || draftSaveTask != nil { try await saveDrafts().value }
     }
     public init(store: HistoryStore) { self.store = store }
+    deinit { stopTimer?.cancel() }
     public var active: Bool { ["running", "starting", "queued", "waiting"].contains(thread?.status ?? "") }
     public var availableModels: [ChatModel] { models.filter { $0.provider == thread?.provider } }
     public var configuringModel: Bool { pending.contains("model:\(thread?.id ?? "")") }
@@ -425,9 +430,32 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         } catch { if self.thread?.id == thread.id { self.error = error.localizedDescription } }
     }
     public func stop() async {
-        guard let id = thread?.id, let stop = actions.stop, !pending.contains("stop:\(id)") else { return }
-        let lock = "stop:\(id)"; pending.insert(lock); defer { pending.remove(lock) }
-        do { try await stop(id) } catch { if thread?.id == id { self.error = error.localizedDescription } }
+        guard !loading, let id = thread?.id, let stop = actions.stop, active || stopPhase == .timedOut,
+              stopPhase != .pending, !pending.contains("stop:\(id)") || stopPhase == .timedOut else { return }
+        let request = UUID(), lock = "stop:\(id)"
+        stopRequests[id] = request; pending.insert(lock); error = nil; setStopPhase(.pending)
+        defer { if stopRequests[id] == request { stopRequests.removeValue(forKey: id); pending.remove(lock) } }
+        do { try await stop(id) }
+        catch { if thread?.id == id, stopRequests[id] == request { self.error = error.localizedDescription } }
+    }
+    private func updateStopPhase(previousThreadID: String?) {
+        if previousThreadID != thread?.id {
+            setStopPhase(thread.map { pending.contains("stop:\($0.id)") } == true ? .pending : nil)
+        }
+        if !active && (stopPhase == .pending || stopPhase == .timedOut) {
+            if let id = thread?.id { stopRequests.removeValue(forKey: id); pending.remove("stop:\(id)") }
+            setStopPhase(.landed)
+        } else if active && stopPhase == .landed { setStopPhase(nil) }
+    }
+    private func setStopPhase(_ phase: StopPhase?) {
+        stopTimer?.cancel(); stopTimer = nil; stopPhase = phase
+        guard phase == .pending || phase == .landed else { return }
+        stopTimer = Task { [weak self] in
+            do { try await Task.sleep(for: phase == .pending ? .seconds(10) : .milliseconds(500)) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            self?.setStopPhase(phase == .pending ? .timedOut : nil)
+        }
     }
     public func configureModel(id: String, effort: String?) async {
         guard !loading, !configuringModel, let thread, !pending.contains("send:\(thread.id)"),

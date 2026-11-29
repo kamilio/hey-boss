@@ -81,9 +81,10 @@ public struct ConversationView: View {
     }
     private var composer: some View {
         let hasDraft = !model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let stopping = model.pending.contains("stop:\(model.thread?.id ?? "")")
+        let stopping = model.stopPhase == .pending
+        let stopRequested = stopping || model.stopPhase == .timedOut
         let sending = model.pending.contains("send:\(model.thread?.id ?? "")")
-        let showStop = model.active && !hasDraft && model.actions.stop != nil
+        let showStop = (model.active || stopRequested) && !hasDraft && model.actions.stop != nil && model.stopPhase != .landed
         let queue = model.active && (model.thread?.provider == "claude" || (alternateSend ? model.delivery != "queue" : model.delivery == "queue"))
         let actionLabel = showStop ? (stopping ? "Stopping" : "Stop generation") : (queue ? "Queue message" : model.active ? "Steer message" : "Send message")
         let actionDisabled = model.loading || (showStop ? stopping : model.actions.send == nil || !hasDraft || sending || model.configuringModel)
@@ -97,10 +98,13 @@ public struct ConversationView: View {
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
                 ModelControl(model: model)
-                Button { performAction(NSApp.currentEvent?.modifierFlags.intersection([.command, .control]).isEmpty == false) } label: {
+                Button {
+                    guard model.stopPhase != .landed else { return }
+                    performAction(NSApp.currentEvent?.modifierFlags.intersection([.command, .control]).isEmpty == false)
+                } label: {
                     Group {
-                        if (showStop && stopping) || (!showStop && sending) { ProgressView().controlSize(.small).tint(showStop ? .white : .secondary) }
-                        else if showStop { RoundedRectangle(cornerRadius: 1.5).fill(.white).frame(width: 8, height: 8) }
+                        if showStop { RoundedRectangle(cornerRadius: 1.5).fill(.white).frame(width: 8, height: 8) }
+                        else if sending { ProgressView().controlSize(.small).tint(.secondary) }
                         else { Image(nsImage: model.active ? (queue ? CodeIcon.queue : CodeIcon.steer) : CodeIcon.send).resizable().frame(width: model.active ? 16 : 14, height: model.active ? 16 : 14) }
                     }
                 }.buttonStyle(ComposerActionStyle(stopping: showStop))
@@ -108,8 +112,24 @@ public struct ConversationView: View {
                     .onKeyPress(keys: [.space, .return]) { event in guard !actionDisabled else { return .ignored }; performAction(!event.modifiers.intersection([.command, .control]).isEmpty); return .handled }
                     .accessibilityIdentifier("composer-primary-action")
                     .accessibilityLabel(actionLabel)
-                    .help(showStop ? actionLabel : model.active && model.thread?.provider == "codex" ? "\(model.delivery == "queue" ? "Queue" : "Steer") (Return) · \(model.delivery == "queue" ? "Steer" : "Queue") (⌘Return or ⌘click)" : "\(actionLabel) (Return) · New line (Shift+Return)")
+                    .help(showStop ? (stopping ? "Stopping…" : "Interrupt") : model.active && model.thread?.provider == "codex" ? "\(model.delivery == "queue" ? "Queue" : "Steer") (Return) · \(model.delivery == "queue" ? "Steer" : "Queue") (⌘Return or ⌘click)" : "\(actionLabel) (Return) · New line (Shift+Return)")
                     .disabled(actionDisabled)
+                if stopRequested && !showStop {
+                    Button {
+                        model.composerFocusRequest += 1
+                        Task { await model.stop() }
+                    } label: { RoundedRectangle(cornerRadius: 1.5).fill(.white).frame(width: 8, height: 8) }
+                        .buttonStyle(ComposerActionStyle(stopping: true))
+                        .focusable(interactions: .edit)
+                        .onKeyPress(keys: [.space, .return]) { _ in
+                            guard !stopping, !model.loading, model.actions.stop != nil else { return .ignored }
+                            model.composerFocusRequest += 1; Task { await model.stop() }; return .handled
+                        }
+                        .accessibilityIdentifier("composer-stop-action")
+                        .accessibilityLabel(stopping ? "Stopping" : "Stop generation")
+                        .help(stopping ? "Stopping…" : "Interrupt")
+                        .disabled(stopping || model.loading || model.actions.stop == nil)
+                }
             }.frame(height: 32).padding(.horizontal, 8).padding(.bottom, 8)
         }.background {
             RoundedRectangle(cornerRadius: 16)
@@ -160,7 +180,7 @@ private struct ComposerActionStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
     func makeBody(configuration: Configuration) -> some View {
-        let color = stopping ? Color.red : Color(nsColor: CodeColor.text)
+        let color = Color(nsColor: stopping ? CodeColor.destructive : CodeColor.text)
         let background = stopping ? color.opacity(hovering && enabled ? 1 : 0.9) : color.opacity(enabled ? (hovering ? 0.9 : 1) : 0.12)
         configuration.label.frame(width: 32, height: 32)
             .foregroundStyle(stopping ? .white : enabled ? Color(nsColor: CodeColor.canvas) : Color(nsColor: .secondaryLabelColor))

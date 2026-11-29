@@ -201,7 +201,25 @@ import HeyCode
             try await Task.sleep(for: .milliseconds(250))
             try await capture(window, path: directory + "/native-composer-multiline.png")
             conversation.draft = ""
+            let interrupt = conversation.actions.stop
+            conversation.actions.stop = { _ in }
             await conversation.stop()
+            conversation.actions.stop = interrupt
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-composer-stopping.png")
+            conversation.draft = "Start the next native interface pass."
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-composer-stopping-draft.png")
+            window.appearance = NSAppearance(named: .aqua)
+            try await Task.sleep(for: .milliseconds(200))
+            try await capture(window, path: directory + "/native-composer-stopping-light.png")
+            window.appearance = NSAppearance(named: .darkAqua)
+            try await Task.sleep(for: .seconds(10))
+            try await capture(window, path: directory + "/native-composer-stop-retry.png")
+            if let id = conversation.thread?.id { try await interrupt?(id) }
+            try await Task.sleep(for: .milliseconds(100))
+            try await capture(window, path: directory + "/native-composer-stopped-draft.png")
+            conversation.draft = ""
             try await Task.sleep(for: .milliseconds(250))
             try await capture(window, path: directory + "/native-composer-idle.png")
             window.appearance = NSAppearance(named: .aqua)

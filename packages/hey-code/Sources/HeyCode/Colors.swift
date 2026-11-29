@@ -24,6 +24,11 @@ enum CodeColor {
             ? NSColor(srgbRed: 163/255, green: 163/255, blue: 163/255, alpha: 1)
             : NSColor(srgbRed: 113/255, green: 113/255, blue: 123/255, alpha: 1)
     }
+    static let destructive = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 251/255, green: 65/255, blue: 74/255, alpha: 1)
+            : NSColor(srgbRed: 251/255, green: 44/255, blue: 54/255, alpha: 1)
+    }
     static let sidebarHover = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             ? NSColor(srgbRed: 241/255, green: 243/255, blue: 247/255, alpha: 0.08)
