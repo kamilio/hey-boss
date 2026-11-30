@@ -460,7 +460,7 @@ Every proxy change includes deployment:
 3. Run the newly installed `hey-proxy rollout` for every configured SSH host. Keep `TMPDIR` in the working directory and remove that staging directory afterward.
 4. On each machine, run `hey-proxy verify` and check that the listening process uses the installed executable: compare its executable inode on macOS with `lsof`/`stat`, or `/proc/<pid>/exe` on Linux. An updated file on disk does not update an existing process.
 
-Report unreachable hosts and failed checks as unfinished; do not declare the fleet updated until every target passes. Verify Claude inference through the user's Claude Code launcher and profile; a bare Messages API request is not a representative check.
+Report unreachable hosts and failed checks as unfinished. Cintia's MacBook Air (`kamil@Cintias-MacBook-Air.local`) is usually off: attempt its rollout best effort, and report it as skipped when offline without blocking completion. Every other target must pass. Verify Claude inference through the user's Claude Code launcher and profile; a bare Messages API request is not a representative check.
 
 ## Troubleshooting
 
