@@ -183,4 +183,73 @@ final class HistorySynchronizationTests: XCTestCase {
         XCTAssertNotNil(pages[1]["cursor"])
         XCTAssertNil(pages[2]["cursor"], "Expired discovery must restart without clearing saved transcript cursors")
     }
+    func testWorkerHandoffContinuesWithoutUIPollsAndSharesPagesBetweenProviders() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("unchanged.jsonl"); try Data().write(to: file)
+        let sources = (0..<193).map { index -> [String: Any] in
+            var item = source(file, path: "/owner/\(index).jsonl"); item["inode"] = index + 1000; return item
+        }
+        try publish(["local": ["sources": []], "remote-node": ["sources": sources]], to: directory)
+        for after in stride(from: 0, to: sources.count, by: 64) {
+            let page = try await execution.run(["agent", "history", "--host", "remote-node", "list"], input: ["provider": "codex", "cursor": ["scan": "fixture", "after": after]])
+            for var item in try XCTUnwrap(page["sources"] as? [[String: Any]]) {
+                item["op"] = "applyImport"; item["nodeId"] = "remote-node"; item["offset"] = 0
+                item["anchor"] = ""; item["data"] = ""; item["observedLength"] = 0
+                _ = try await store.json(item)
+            }
+        }
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("calls.jsonl"))
+        await execution.updateHistoryOwners([["node_id": "viewer-node", "local": true], ["node_id": "remote-node"]])
+        _ = await execution.synchronizeHistory()
+        let owner = HistoryOwner(node: "remote-node", provider: "codex")
+        var completed = false
+        for _ in 0..<400 {
+            let state = await execution.history
+            XCTAssertLessThanOrEqual(state.workers.count, 3)
+            XCTAssertLessThanOrEqual(state.sources.count, 3)
+            if let next = state.nextScan[owner], next > .now, state.workers[owner] == nil { completed = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await execution.stopHistorySynchronization()
+        XCTAssertTrue(completed, "Page handoff must continue without waiting for another UI notice poll")
+        let requests = try calls(directory).filter { ($0["args"] as? [String]) == ["agent", "history", "--host", "remote-node", "list"] }.compactMap { $0["input"] as? [String: Any] }
+        let providers = requests.compactMap { $0["provider"] as? String }
+        XCTAssertEqual(providers.filter { $0 == "codex" }.count, 4)
+        let claude = try XCTUnwrap(providers.firstIndex(of: "claude")), lastCodex = try XCTUnwrap(providers.lastIndex(of: "codex"))
+        XCTAssertLessThan(claude, lastCodex, "A large Codex catalog must not postpone Claude discovery until the catalog finishes")
+        XCTAssertFalse(try calls(directory).contains { ($0["args"] as? [String])?.last == "read" }, "Unchanged source pages must not download transcript bytes")
+    }
+    func testBusyNodesAlternateProvidersAndGiveWaitingNodesAWorker() async throws {
+        let (_, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let nodes = ["a-busy", "b-busy", "c-waiting", "d-waiting"]
+        var configuration: [String: Any] = ["local": ["sources": []]]
+        for (index, node) in nodes.enumerated() { configuration[node] = ["empty_pages": 40, "list_delay": Double(index + 1) * 0.02, "sources": []] }
+        try publish(configuration, to: directory)
+        await execution.updateHistoryOwners([["node_id": "viewer-node", "local": true]] + nodes.map { ["node_id": $0] })
+        _ = await execution.synchronizeHistory()
+        var providers: [String: [String]] = [:]
+        for _ in 0..<400 {
+            let state = await execution.history
+            XCTAssertLessThanOrEqual(state.workers.count, 3)
+            XCTAssertEqual(Set(state.workers.keys.map(\.node)).count, state.workers.count)
+            XCTAssertLessThanOrEqual(state.nextProvider.count, nodes.count + 1)
+            providers = [:]
+            for call in try calls(directory) {
+                guard let args = call["args"] as? [String], args.count == 5, args.last == "list",
+                      nodes.contains(args[3]), let input = call["input"] as? [String: Any], let provider = input["provider"] as? String else { continue }
+                providers[args[3], default: []].append(provider)
+            }
+            if nodes.allSatisfy({ providers[$0]?.contains("claude") == true }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await execution.stopHistorySynchronization()
+        for node in nodes {
+            XCTAssertEqual(Array((providers[node] ?? []).prefix(2)), ["codex", "claude"], "Each node must alternate due providers while other nodes still have more pages: \(node)")
+            XCTAssertLessThan((providers[node] ?? []).filter { $0 == "codex" }.count, 40)
+        }
+        while !(await execution.history.workers.isEmpty) { try await Task.sleep(for: .milliseconds(10)) }
+        await execution.updateHistoryOwners([["node_id": "viewer-node", "local": true], ["node_id": nodes[0]]])
+        let retained = await execution.history.nextProvider
+        XCTAssertTrue(Set(retained.keys).isSubset(of: ["local", nodes[0]]), "Removed nodes must not retain scheduler state")
+    }
 }

@@ -20,6 +20,11 @@ def metadata(source)
 end
 result = {'ok'=>true, 'node_id'=>owner.fetch('node', node == 'local' ? 'viewer-node' : node)}
 if ARGV.last == 'list'
+  if owner['empty_pages'] && input['provider'] == 'codex'
+    sleep owner.fetch('list_delay', 0)
+    after = input.dig('cursor', 'after') || 0
+    puts JSON.generate(result.merge({'sources'=>[], 'cursor'=>{'scan'=>'pages', 'after'=>after + 1}, 'has_more'=>after + 1 < owner['empty_pages']})); exit
+  end
   marker = File.join(__dir__, 'expired-once')
   if owner['expire_once'] && input['provider'] == 'codex' && !File.exist?(marker)
     if input['cursor']
@@ -28,7 +33,9 @@ if ARGV.last == 'list'
     end
     puts JSON.generate(result.merge({'sources'=>[], 'cursor'=>{'scan'=>'expired', 'after'=>1}, 'has_more'=>true})); exit
   end
-  result.merge!({'sources'=>sources.map { |s| metadata(s) }, 'cursor'=>{'scan'=>'fixture', 'after'=>sources.length}, 'has_more'=>false})
+  after = input.dig('cursor', 'after') || 0
+  page = sources.drop(after).first(64)
+  result.merge!({'sources'=>page.map { |s| metadata(s) }, 'cursor'=>{'scan'=>'fixture', 'after'=>after + page.length}, 'has_more'=>after + page.length < sources.length})
 else
   source = sources.find { |s| s['path'] == input['path'] }
   abort('Source unavailable') unless source

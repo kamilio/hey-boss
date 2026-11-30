@@ -9,7 +9,8 @@ struct NativeHistoryState {
     var nodes: [String] = []
     var localNode: String?
     var attemptedLocalDiscovery = false
-    var nextOwner = 0
+    var nextNode = 0
+    var nextProvider: [String: Int] = [:]
     var cursors: [HistoryOwner: [String: Any]] = [:]
     var nextScan: [HistoryOwner: ContinuousClock.Instant] = [:]
     var workers: [HistoryOwner: Task<Void, Never>] = [:]
@@ -29,6 +30,7 @@ extension NativeAgentExecution {
         let nodes = Set(history.nodes + ["local"])
         history.cursors = history.cursors.filter { nodes.contains($0.key.node) }
         history.nextScan = history.nextScan.filter { nodes.contains($0.key.node) }
+        history.nextProvider = history.nextProvider.filter { nodes.contains($0.key) }
         for (owner, task) in history.workers where !nodes.contains(owner.node) { task.cancel() }
     }
 
@@ -36,17 +38,26 @@ extension NativeAgentExecution {
     public func synchronizeHistory() -> HistorySynchronizationUpdate {
         let result = HistorySynchronizationUpdate(changed: history.changed, error: history.errors.isEmpty ? nil : history.errors.joined(separator: "\n"))
         history.changed = false; history.errors.removeAll(keepingCapacity: true)
+        scheduleHistoryWorkers()
+        return result
+    }
+    private func scheduleHistoryWorkers() {
         // Discover the viewer's immutable node before indexing configured nodes, avoiding duplicates.
         let nodes = ["local"] + (history.localNode == nil && !history.attemptedLocalDiscovery ? [] : history.nodes.filter { $0 != history.localNode })
-        let owners = nodes.flatMap { node in ["codex", "claude"].map { HistoryOwner(node: node, provider: $0) } }
-        for _ in owners.indices {
+        let providers = ["codex", "claude"], start = history.nextNode % nodes.count
+        for distance in nodes.indices {
             guard history.workers.count < 3 else { break }
-            let owner = owners[history.nextOwner % owners.count]; history.nextOwner = (history.nextOwner + 1) % owners.count
-            guard !history.workers.keys.contains(where: { $0.node == owner.node }),
-                  history.nextScan[owner].map({ $0 <= .now }) ?? true else { continue }
-            history.workers[owner] = Task { await self.synchronizeHistoryPage(owner) }
+            let index = (start + distance) % nodes.count, node = nodes[index]
+            guard !history.workers.keys.contains(where: { $0.node == node }) else { continue }
+            let firstProvider = history.nextProvider[node] ?? 0
+            for offset in providers.indices {
+                let provider = (firstProvider + offset) % providers.count, owner = HistoryOwner(node: node, provider: providers[provider])
+                guard history.nextScan[owner].map({ $0 <= .now }) ?? true else { continue }
+                history.nextNode = (index + 1) % nodes.count; history.nextProvider[node] = (provider + 1) % providers.count
+                history.workers[owner] = Task { await self.synchronizeHistoryPage(owner) }
+                break
+            }
         }
-        return result
     }
     public func stopHistorySynchronization() {
         for task in history.workers.values { task.cancel() }
@@ -58,7 +69,10 @@ extension NativeAgentExecution {
         if !history.errors.contains(message) { history.errors.append(message) }
     }
     private func synchronizeHistoryPage(_ owner: HistoryOwner) async {
-        defer { history.workers[owner] = nil }
+        defer {
+            history.workers[owner] = nil
+            if !Task.isCancelled { scheduleHistoryWorkers() }
+        }
         do {
             var input: [String: Any] = ["provider": owner.provider]
             input["cursor"] = history.cursors[owner]
@@ -86,7 +100,7 @@ extension NativeAgentExecution {
         } catch {
             if owner.node == "local" { history.attemptedLocalDiscovery = true }
             historyError(error, owner: owner.node)
-            let expired = error.localizedDescription.contains("History discovery expired or provider roots changed")
+            let expired = history.cursors[owner] != nil && error.localizedDescription.contains("History discovery expired or provider roots changed")
             if expired { history.cursors[owner] = nil }
             history.nextScan[owner] = expired ? .now : .now.advanced(by: .seconds(30))
         }
