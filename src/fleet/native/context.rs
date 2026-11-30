@@ -579,6 +579,7 @@ fn source_build(source: &Path) -> Result<String> {
         "packages/hey-boss-sync",
         "packages/hey-boss-secrets",
         "packages/hey-proxy",
+        "packages/hey-code/rust",
         "tools/upgrade_hey_boss.py",
         "tools/drain_github_issues.py",
         "hey_boss_daemon.swift",
@@ -697,6 +698,7 @@ pub(super) fn published_source_build(source: &Path) -> Result<String> {
         "packages/hey-boss-sync",
         "packages/hey-boss-secrets",
         "packages/hey-proxy",
+        "packages/hey-code/rust",
         "tools/upgrade_hey_boss.py",
         "tools/drain_github_issues.py",
         "hey_boss_daemon.swift",
@@ -1447,7 +1449,9 @@ pub(super) mod tests {
     }
     #[test]
     fn automatic_rollout_fingerprint_ignores_dirty_and_unpublished_changes() {
-        let root = std::env::temp_dir().join(format!("hey-boss-106-main-{}", id().unwrap()));
+        let root = std::env::current_dir()
+            .unwrap()
+            .join(format!(".hey-boss-main-{}", id().unwrap()));
         fs::create_dir(&root).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
@@ -1467,6 +1471,7 @@ pub(super) mod tests {
             "packages/hey-boss-sync/file",
             "packages/hey-boss-secrets/file",
             "packages/hey-proxy/file",
+            "packages/hey-code/rust/src/lib.rs",
             "tools/upgrade_hey_boss.py",
             "tools/drain_github_issues.py",
             "hey_boss_daemon.swift",
@@ -1522,7 +1527,11 @@ pub(super) mod tests {
         }})).unwrap();
         assert!(development_install_active(&root, &root, "hey-boss (build dev-build)").unwrap());
         assert!(!development_install_active(&root, &root, "hey-boss (build other-build)").unwrap());
-        fs::write(root.join("src/file"), "dirty changes").unwrap();
+        fs::write(
+            root.join("packages/hey-code/rust/src/lib.rs"),
+            "dirty changes",
+        )
+        .unwrap();
         assert_eq!(committed, published_source_build(&root).unwrap());
         assert_ne!(committed, source_build(&root).unwrap());
         git(&["add", "."]);
