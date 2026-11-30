@@ -128,6 +128,12 @@ fn bound(db: &Connection, cursor: &Cursor) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
+fn backfill_model(db: &Connection, thread: &Option<String>) -> Result<()> {
+    // Older imports stored the observed model only on the thread. A user
+    // override is not evidence of the model saved in the provider session.
+    db.execute("UPDATE imported_sessions SET reference=json_set(reference,'$.model',json_object('id',(SELECT model FROM threads WHERE id=?1))) WHERE thread_id=?1 AND reference IS NOT NULL AND json_extract(reference,'$.model') IS NULL AND EXISTS(SELECT 1 FROM threads WHERE id=?1 AND model IS NOT NULL AND model_override=0) AND NOT EXISTS(SELECT 1 FROM executions WHERE thread_id=?1)", [thread])?;
+    Ok(())
+}
 
 impl Store {
     pub(super) fn import_source(&self, request: &Value) -> Result<Value> {
@@ -161,6 +167,7 @@ impl Store {
         let (saved_key, saved) = source.saved(&self.db)?;
         let exists = saved.is_some();
         let cursor = saved.unwrap_or_else(|| source.empty_cursor());
+        backfill_model(&self.db, &cursor.thread)?;
         let stopped = bound(&self.db, &cursor)?;
         if !stopped {
             source.validate(&cursor)?;
@@ -259,6 +266,7 @@ impl Store {
         cursor.offset = next;
         if let Some(id) = &cursor.thread {
             if let Some((model, effort)) = imported_model {
+                tx.execute("UPDATE imported_sessions SET reference=json_set(reference,'$.model',json_object('id',?2)) WHERE thread_id=?1 AND reference IS NOT NULL",params![id,model])?;
                 tx.execute("UPDATE threads SET model=?2,effort=?3 WHERE id=?1 AND model_override=0 AND NOT EXISTS(SELECT 1 FROM executions WHERE thread_id=?1) AND (model IS NOT ?2 OR effort IS NOT ?3)",params![id,model,effort])?;
             }
             if !records.is_empty() {
@@ -349,6 +357,7 @@ impl Store {
                     }
                 }
             }
+            backfill_model(&tx, &c.thread)?;
             // A complete unchanged source, including a pending partial line, needs no reads.
             if saved_key == path_string
                 && meta.len() == c.length
@@ -442,6 +451,7 @@ impl Store {
         {
             // Publish once per bounded batch. A host choice is authoritative over imported logs.
             if let Some((model, effort)) = imported_model {
+                tx.execute("UPDATE imported_sessions SET reference=json_set(reference,'$.model',json_object('id',?2)) WHERE thread_id=?1 AND reference IS NOT NULL",params![id,model])?;
                 tx.execute("UPDATE threads SET model=?2,effort=?3 WHERE id=?1 AND model_override=0 AND NOT EXISTS(SELECT 1 FROM executions WHERE thread_id=?1) AND (model IS NOT ?2 OR effort IS NOT ?3)", params![id,model,effort])?;
             }
             tx.execute(
@@ -1299,6 +1309,118 @@ mod tests {
                 .unwrap()["execution"]
                 .is_null()
         );
+    }
+
+    #[test]
+    fn imported_models_pin_resume_references_for_both_providers_and_owner_routes() {
+        for provider in ["codex", "claude"] {
+            for node in ["", "owner-node"] {
+                let f = Fixture::new();
+                let mut store = Store::open(&f.path("index.db")).unwrap();
+                let records = if provider == "codex" {
+                    vec![
+                        header("saved-model"),
+                        json!({"type":"turn_context","payload":{"model":"previous","effort":"high"}}),
+                        json!({"type":"turn_context","payload":{"model":"saved-model","effort":"medium"}}),
+                    ]
+                } else {
+                    vec![
+                        json!({"type":"assistant","uuid":"a","sessionId":"saved-model","cwd":"/work/native","message":{"model":"previous","content":[{"type":"text","text":"Earlier reply"}]}}),
+                        json!({"type":"assistant","uuid":"b","sessionId":"saved-model","cwd":"/work/native","message":{"model":"saved-model","content":[{"type":"text","text":"Latest reply"}]}}),
+                    ]
+                };
+                let data = jsonl(&records);
+                let source = remote(node, provider, "/logs/session.jsonl", data.len());
+                let result = if node.is_empty() {
+                    for record in records {
+                        f.record("session.jsonl", record);
+                    }
+                    f.import(&mut store, provider, "session.jsonl").unwrap()
+                } else {
+                    let cursor = prepare(&mut store, &source);
+                    apply(&mut store, &source, &cursor, &data, data.len()).unwrap()
+                };
+                let id = result["threadId"].as_str().unwrap();
+                let reference: String = store
+                    .db
+                    .query_row(
+                        "SELECT reference FROM imported_sessions WHERE thread_id=?1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&reference).unwrap()["model"],
+                    json!({"id":"saved-model"})
+                );
+
+                // Upgrade an unchanged catalog without rereading its transcript.
+                store.db.execute("UPDATE imported_sessions SET reference=json_remove(reference,'$.model') WHERE thread_id=?1",[id]).unwrap();
+                if node.is_empty() {
+                    assert_eq!(
+                        f.import(&mut store, provider, "session.jsonl").unwrap()["bytesRead"],
+                        0
+                    );
+                } else {
+                    assert_eq!(prepare(&mut store, &source)["unchanged"], true);
+                }
+                let launch = store
+                    .call(&json!({"op":"bindExecution","threadId":id,"session":"native-owner"}))
+                    .unwrap()["execution"]["launch"]
+                    .clone();
+                assert_eq!(launch["model"], json!({"id":"saved-model"}));
+                // The runtime requires an explicit selection to match the exact
+                // saved pin before starting either provider.
+                assert_eq!(launch["resume"]["model"], launch["model"]);
+                assert_eq!(launch["resume"]["provider"], provider);
+                assert_eq!(launch["resume"]["id"], "saved-model");
+            }
+        }
+    }
+
+    #[test]
+    fn imported_resume_pin_never_uses_a_user_model_override() {
+        let f = Fixture::new();
+        f.record("session.jsonl", header("saved-model"));
+        f.record(
+            "session.jsonl",
+            json!({"type":"turn_context","payload":{"model":"observed"}}),
+        );
+        let mut store = Store::open(&f.path("index.db")).unwrap();
+        f.import(&mut store, "codex", "session.jsonl").unwrap();
+        store.call(&json!({"op":"write","threads":[{"id":"codex:saved-model","projectId":"local:/work/native","title":"Model override","provider":"codex","model":"user-choice"}]})).unwrap();
+        f.record(
+            "session.jsonl",
+            json!({"type":"turn_context","payload":{"model":"latest-observed"}}),
+        );
+        f.import(&mut store, "codex", "session.jsonl").unwrap();
+        let reference: String = store
+            .db
+            .query_row(
+                "SELECT reference FROM imported_sessions WHERE thread_id='codex:saved-model'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&reference).unwrap()["model"]["id"],
+            "latest-observed"
+        );
+        // A legacy pin cannot be recovered from a deliberate user override.
+        store
+            .db
+            .execute(
+                "UPDATE imported_sessions SET reference=json_remove(reference,'$.model')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            f.import(&mut store, "codex", "session.jsonl").unwrap()["bytesRead"],
+            0
+        );
+        let launch=store.call(&json!({"op":"bindExecution","threadId":"codex:saved-model","session":"native-owner"})).unwrap()["execution"]["launch"].clone();
+        assert_eq!(launch["model"]["id"], "user-choice");
+        assert!(launch["resume"]["model"].is_null());
     }
 
     #[test]
