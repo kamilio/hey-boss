@@ -11,7 +11,7 @@ fn merged_tasks(db: &Connection) -> Result<Vec<(Project, i64)>> {
     if super::super::global_settings::read(db)?["auto_close_merged_prs"] != true {
         return Ok(Vec::new());
     }
-    Ok(db.prepare("SELECT i.project_id,p.name,i.number FROM issues i JOIN projects p ON p.id=i.project_id WHERE i.state<>'closed' AND i.deleted_at IS NULL AND i.draft=0 AND EXISTS(SELECT 1 FROM issue_pull_requests pr WHERE pr.project_id=i.project_id AND pr.issue_number=i.number AND pr.purpose='fix') AND NOT EXISTS(SELECT 1 FROM issue_pull_requests pr WHERE pr.project_id=i.project_id AND pr.issue_number=i.number AND pr.purpose='fix' AND pr.status<>'merged')")?
+    Ok(db.prepare("SELECT i.project_id,p.name,i.number FROM issues i JOIN projects p ON p.id=i.project_id WHERE i.assignment_target='github' AND i.state<>'closed' AND i.deleted_at IS NULL AND i.draft=0 AND EXISTS(SELECT 1 FROM issue_pull_requests pr WHERE pr.project_id=i.project_id AND pr.issue_number=i.number AND pr.purpose='fix') AND NOT EXISTS(SELECT 1 FROM issue_pull_requests pr WHERE pr.project_id=i.project_id AND pr.issue_number=i.number AND pr.purpose='fix' AND pr.status<>'merged')")?
         .query_map([], |r| Ok((Project { id:r.get(0)?, name:r.get(1)? },r.get::<_,i64>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -847,6 +847,13 @@ mod tests {
     #[test]
     fn closes_only_after_all_fix_prs_merge_and_only_once() {
         let (mut store, actor, root) = fixture();
+        store
+            .db
+            .execute(
+                "UPDATE issues SET assignment_target='github' WHERE number=1",
+                [],
+            )
+            .unwrap();
         assert_eq!(store.tracked_pull_requests().unwrap().len(), 3);
         store
             .record_pr_status("https://github.com/o/r/pull/1", Some("merged"), 10, None)
@@ -917,6 +924,13 @@ mod tests {
     #[test]
     fn disabled_setting_and_changed_links_are_rechecked_before_closing() {
         let (mut store, actor, root) = fixture();
+        store
+            .db
+            .execute(
+                "UPDATE issues SET assignment_target='github' WHERE number=1",
+                [],
+            )
+            .unwrap();
         for url in [
             "https://github.com/o/r/pull/1",
             "https://github.com/o/r/pull/2",
@@ -937,6 +951,53 @@ mod tests {
             .unwrap();
         store.db.execute("UPDATE issue_pull_requests SET purpose='fix' WHERE issue_number=1 AND purpose='supporting-evidence'",[]).unwrap();
         assert_eq!(store.close_merged_pull_requests(&actor).unwrap(), 0);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn merged_fix_prs_do_not_close_tasks_outside_the_github_watcher() {
+        let (mut store, actor, root) = fixture();
+        store
+            .db
+            .execute("UPDATE issue_pull_requests SET status='merged'", [])
+            .unwrap();
+        for target in [None, Some("machine:remote")] {
+            store
+                .db
+                .execute(
+                    "UPDATE issues SET assignment_target=?1 WHERE number=1",
+                    [target],
+                )
+                .unwrap();
+            for owner in [None, Some(actor.id.as_str())] {
+                store
+                    .db
+                    .execute("UPDATE issues SET assignee=?1 WHERE number=1", [owner])
+                    .unwrap();
+                for state in ["open", "ready"] {
+                    store
+                        .db
+                        .execute("UPDATE issues SET state=?1 WHERE number=1", [state])
+                        .unwrap();
+                    assert_eq!(store.close_merged_pull_requests(&actor).unwrap(), 0);
+                    let issue = get_issue(&store.db, "named:test", 1, false).unwrap();
+                    assert_eq!(issue.state, state);
+                    assert_eq!(issue.assignee.as_deref(), owner);
+                }
+            }
+        }
+        assert_eq!(
+            store
+                .db
+                .query_row(
+                    "SELECT count(*) FROM events WHERE action='closed'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

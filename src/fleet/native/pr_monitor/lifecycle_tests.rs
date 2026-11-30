@@ -85,7 +85,10 @@ fn one_lifecycle_batch_records_merges_for_ordinary_watched_and_closed_tasks() {
         let view = store
             .execute(&request(json!({"action":"view","number":number})))
             .unwrap();
-        assert_eq!(view["issue"]["state"], "closed");
+        assert_eq!(
+            view["issue"]["state"],
+            if number == 1 { "open" } else { "closed" }
+        );
         assert_eq!(view["issue"]["pull_requests"][0]["status"], "merged");
     }
     let history = store

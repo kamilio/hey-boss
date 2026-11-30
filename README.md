@@ -1310,8 +1310,9 @@ stops the batch until GitHub's retry deadline, persisted across supervisor resta
 Metadata checks do not fetch CI, comments or reviews or create extra watches.
 The PR list and task index show status icons, with delayed updates marked stale.
 
-**Settings → Close tasks when their fix PRs merge** is enabled by default. A task
-closes only after every PR classified as **Fix** is confirmed merged. Unspecified,
+**Settings → Close GitHub-watched tasks when their fix PRs merge** is enabled by
+default. It applies only to tasks assigned to the GitHub watcher, after every PR
+classified as **Fix** is confirmed merged. Unspecified,
 prerequisite, and supporting-evidence links never trigger completion. Closing
 adds a history comment and releases dependent tasks through the normal workflow.
 Disable automatic completion with `hey-boss settings set --auto-close-merged-prs false`;

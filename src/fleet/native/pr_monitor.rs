@@ -448,12 +448,9 @@ mod tests {
             .unwrap();
         request.operation = serde_json::from_value(json!({"action":"view","number":1})).unwrap();
         let value = store.execute(&request).unwrap();
-        assert_eq!(
-            value["issue"]["state"],
-            if rate_limited { "open" } else { "closed" }
-        );
+        assert_eq!(value["issue"]["state"], "open");
+        assert!(value["issue"]["closed_by"].is_null());
         if !rate_limited {
-            assert_eq!(value["issue"]["closed_by"], "human:pr-monitor");
             assert_eq!(value["issue"]["pull_requests"][0]["status"], "merged");
             request.operation = serde_json::from_value(
                 json!({"action":"merged_pull_requests","limit":10,"offset":0}),

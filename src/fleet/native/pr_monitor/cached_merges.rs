@@ -330,7 +330,14 @@ mod tests {
             assert_eq!(view["issue"]["assignee"], "watcher:github");
             assert!(history["pull_requests"].as_array().unwrap().is_empty());
         } else {
-            assert_eq!(view["issue"]["state"], "closed");
+            assert_eq!(
+                view["issue"]["state"],
+                if matches!(evidence, Evidence::Ordinary) {
+                    "open"
+                } else {
+                    "closed"
+                }
+            );
             assert_eq!(history["pull_requests"][0]["title"], "Cached merge");
             assert_eq!(history["pull_requests"][0]["merged_at"], 1791234289000_i64);
         }
