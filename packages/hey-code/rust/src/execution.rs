@@ -404,15 +404,25 @@ impl Store {
                     .push_str(text);
             } else {
                 if let Some((first, text)) = delta.take() {
-                    project_event(
-                        &tx,
-                        id,
-                        first,
-                        &json!({"TextDelta":{"text":text}}),
-                        &mut assistant,
-                        &mut final_id,
-                        &mut requests,
-                    )?;
+                    let event = &envelope["event"];
+                    if event.as_object().is_some_and(|fields| fields.len() == 1)
+                        && event["Message"]["role"] == "assistant"
+                        && event["Message"]["text"].is_string()
+                    {
+                        // The full message replaces these fragments in this transaction.
+                        // Reserve the same block ID without indexing an unseen intermediate body.
+                        assistant.get_or_insert_with(|| format!("execution:assistant:{first}"));
+                    } else {
+                        project_event(
+                            &tx,
+                            id,
+                            first,
+                            &json!({"TextDelta":{"text":text}}),
+                            &mut assistant,
+                            &mut final_id,
+                            &mut requests,
+                        )?;
+                    }
                 }
                 project_event(
                     &tx,
@@ -816,6 +826,150 @@ mod tests {
         assert_eq!(result[1]["text"], "First reply");
         assert_eq!(result[2]["text"], "contents");
         assert_eq!(result[3]["text"], "Final answer");
+    }
+    #[test]
+    fn authoritative_message_indexes_once_and_preserves_stream_ids_and_boundaries() {
+        let mut s = setup();
+        // Count message writes and the body changes that drive the FTS triggers.
+        s.db.execute_batch("CREATE TEMP TABLE message_writes(item_id TEXT,body_changed INTEGER);
+            CREATE TEMP TRIGGER count_message_insert AFTER INSERT ON messages BEGIN INSERT INTO message_writes VALUES(new.item_id,1); END;
+            CREATE TEMP TRIGGER count_message_update AFTER UPDATE ON messages BEGIN INSERT INTO message_writes VALUES(new.item_id,old.text IS NOT new.text); END;").unwrap();
+        project(
+            &mut s,
+            json!([
+                {"sequence":1,"event":{"TextDelta":{"text":"Temporary"}}},
+                {"sequence":2,"event":{"TextDelta":{"text":" draft"}}},
+                {"sequence":3,"event":{"Message":{"role":"assistant","text":"Authoritative body"}}}
+            ]),
+        );
+        let first = items(&mut s)[0].clone();
+        assert_eq!(first["id"], "execution:assistant:1");
+        assert_eq!(first["text"], "Authoritative body");
+        assert_eq!(first["status"], "");
+        assert_eq!(
+            s.db.query_row(
+                "SELECT count(*),sum(body_changed) FROM message_writes",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            )
+            .unwrap(),
+            (1, 1)
+        );
+        assert_eq!(first["revision"], 0);
+        project(
+            &mut s,
+            json!([{ "sequence":4,"event":{"TextDelta":{"text":"Previously displayed"}} }]),
+        );
+        let before = items(&mut s)[1].clone();
+        s.db.execute("DELETE FROM message_writes", []).unwrap();
+        project(
+            &mut s,
+            json!([
+                {"sequence":5,"event":{"TextDelta":{"text":" intermediate text"}}},
+                {"sequence":6,"event":{"Message":{"role":"assistant","text":"Final corrected body"}}}
+            ]),
+        );
+        let after = items(&mut s)[1].clone();
+        assert_eq!(after["id"], before["id"]);
+        assert_eq!(after["sequence"], before["sequence"]);
+        assert_eq!(after["text"], "Final corrected body");
+        assert_eq!(
+            after["revision"].as_i64().unwrap(),
+            before["revision"].as_i64().unwrap() + 1
+        );
+        assert_eq!(
+            s.db.query_row(
+                "SELECT count(*),sum(body_changed) FROM message_writes",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            )
+            .unwrap(),
+            (1, 1)
+        );
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"corrected"}))
+                .unwrap()["items"][0]["id"],
+            "t"
+        );
+        assert!(
+            s.call(&json!({"op":"searchThreads","query":"intermediate"}))
+                .unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        s.db.execute("DELETE FROM message_writes", []).unwrap();
+        project(
+            &mut s,
+            json!([
+                {"sequence":7,"event":{"TextDelta":{"text":"Before tool"}}},
+                {"sequence":8,"event":{"ToolStarted":{"id":"tool","name":"Read","input":{}}}},
+                {"sequence":9,"event":{"Message":{"role":"assistant","text":"After tool"}}}
+            ]),
+        );
+        let messages = items(&mut s);
+        assert_eq!(messages[2]["id"], "execution:assistant:7");
+        assert_eq!(messages[2]["text"], "Before tool");
+        assert_eq!(messages[3]["kind"], "tool");
+        assert_eq!(messages[4]["id"], "execution:assistant:9");
+        assert_eq!(messages[4]["text"], "After tool");
+        assert_eq!(
+            s.db.query_row("SELECT count(*) FROM message_writes", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        s.db.execute("DELETE FROM message_writes", []).unwrap();
+        project(
+            &mut s,
+            json!([
+                {"sequence":10,"event":{"TextDelta":{"text":"Before user"}}},
+                {"sequence":11,"event":{"Message":{"role":"user","text":"Interleaved input"}}},
+                {"sequence":12,"event":{"TextDelta":{"text":" continuation"}}},
+                {"sequence":13,"event":{"Message":{"role":"assistant","text":"Corrected continuation"}}}
+            ]),
+        );
+        let messages = items(&mut s);
+        assert_eq!(messages[5]["id"], "execution:assistant:10");
+        assert_eq!(messages[5]["text"], "Corrected continuation");
+        assert_eq!(messages[6]["id"], "execution:user:11");
+        let writes =
+            s.db.prepare("SELECT item_id FROM message_writes ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+        assert_eq!(
+            writes,
+            [
+                "execution:assistant:10",
+                "execution:user:11",
+                "execution:assistant:10"
+            ]
+        );
+    }
+    #[test]
+    fn combined_event_tags_and_empty_turn_completion_still_flush_deltas() {
+        let mut s = setup();
+        project(
+            &mut s,
+            json!([
+                {"sequence":1,"event":{"TextDelta":{"text":"Previous turn fragment"}}},
+                {"sequence":2,"event":{"TurnStarted":{"id":"next"},"Message":{"role":"assistant","text":"New turn message"}}},
+                {"sequence":3,"event":{"TextDelta":{"text":"Keep unfinished output"}}},
+                {"sequence":4,"event":{"TurnCompleted":{"output":"","status":"Interrupted"}}}
+            ]),
+        );
+        let messages = items(&mut s);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[0]["id"], "execution:assistant:1");
+        assert_eq!(messages[0]["text"], "Previous turn fragment");
+        assert_eq!(messages[1]["id"], "execution:assistant:2");
+        assert_eq!(messages[1]["text"], "New turn message");
+        assert_eq!(messages[2]["id"], "execution:assistant:3");
+        assert_eq!(messages[2]["text"], "Keep unfinished output");
+        assert_eq!(messages[2]["status"], "");
     }
     #[test]
     fn event_gap_rolls_back_messages_and_cursor_together() {
