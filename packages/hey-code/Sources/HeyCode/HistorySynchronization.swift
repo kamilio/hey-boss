@@ -1,0 +1,203 @@
+import Foundation
+import CoreFoundation
+
+struct HistoryOwner: Hashable {
+    let node: String
+    let provider: String
+}
+struct NativeHistoryState {
+    var nodes: [String] = []
+    var localNode: String?
+    var attemptedLocalDiscovery = false
+    var nextOwner = 0
+    var cursors: [HistoryOwner: [String: Any]] = [:]
+    var nextScan: [HistoryOwner: ContinuousClock.Instant] = [:]
+    var workers: [HistoryOwner: Task<Void, Never>] = [:]
+    var sources: [String: Task<Bool, Error>] = [:]
+    var changed = false
+    var errors: [String] = []
+}
+public struct HistorySynchronizationUpdate: Sendable {
+    public let changed: Bool
+    public let error: String?
+}
+
+extension NativeAgentExecution {
+    func updateHistoryOwners(_ targets: [[String: Any]]) {
+        if let local = targets.first(where: { $0["local"] as? Bool == true })?["node_id"] as? String { history.localNode = local }
+        history.nodes = Array(Set(targets.filter { $0["available"] as? Bool != false && $0["local"] as? Bool != true }.compactMap { $0["node_id"] as? String })).sorted()
+        let nodes = Set(history.nodes + ["local"])
+        history.cursors = history.cursors.filter { nodes.contains($0.key.node) }
+        history.nextScan = history.nextScan.filter { nodes.contains($0.key.node) }
+        for (owner, task) in history.workers where !nodes.contains(owner.node) { task.cancel() }
+    }
+
+    /// Starts at most three independent owners; polling never waits for their network requests.
+    public func synchronizeHistory() -> HistorySynchronizationUpdate {
+        let result = HistorySynchronizationUpdate(changed: history.changed, error: history.errors.isEmpty ? nil : history.errors.joined(separator: "\n"))
+        history.changed = false; history.errors.removeAll(keepingCapacity: true)
+        // Discover the viewer's immutable node before indexing configured nodes, avoiding duplicates.
+        let nodes = ["local"] + (history.localNode == nil && !history.attemptedLocalDiscovery ? [] : history.nodes.filter { $0 != history.localNode })
+        let owners = nodes.flatMap { node in ["codex", "claude"].map { HistoryOwner(node: node, provider: $0) } }
+        for _ in owners.indices {
+            guard history.workers.count < 3 else { break }
+            let owner = owners[history.nextOwner % owners.count]; history.nextOwner = (history.nextOwner + 1) % owners.count
+            guard !history.workers.keys.contains(where: { $0.node == owner.node }),
+                  history.nextScan[owner].map({ $0 <= .now }) ?? true else { continue }
+            history.workers[owner] = Task { await self.synchronizeHistoryPage(owner) }
+        }
+        return result
+    }
+    public func stopHistorySynchronization() {
+        for task in history.workers.values { task.cancel() }
+        for task in history.sources.values { task.cancel() }
+    }
+    private func historyError(_ error: Error, owner: String) {
+        guard !(error is CancellationError), history.errors.count < 3 else { return }
+        let message = "\(owner): \(String(error.localizedDescription.prefix(1000)))"
+        if !history.errors.contains(message) { history.errors.append(message) }
+    }
+    private func synchronizeHistoryPage(_ owner: HistoryOwner) async {
+        defer { history.workers[owner] = nil }
+        do {
+            var input: [String: Any] = ["provider": owner.provider]
+            input["cursor"] = history.cursors[owner]
+            let response = try await run(["agent", "history", "--host", owner.node, "list"], input: input)
+            try Task.checkCancellation()
+            guard let node = response["node_id"] as? String, !node.isEmpty, owner.node == "local" || node == owner.node,
+                  var sources = response["sources"] as? [[String: Any]], sources.count <= 64,
+                  let more = response["has_more"] as? Bool,
+                  let cursor = response["cursor"] as? [String: Any], cursor["scan"] is String, cursor["after"] is NSNumber else { throw CodeError(message: "The owner returned an invalid history page") }
+            if owner.node == "local" { history.localNode = node; history.attemptedLocalDiscovery = true }
+            for source in sources { try validateHistorySource(source, provider: owner.provider) }
+            // Give every source one bounded slice, then release this owner slot for other machines.
+            var unfinished = false
+            while !sources.isEmpty {
+                try Task.checkCancellation()
+                var source = sources.removeFirst(); source["nodeId"] = owner.node == "local" ? "" : node
+                do {
+                    if try await importHistorySource(source, finish: false) { unfinished = true }
+                } catch { historyError(error, owner: owner.node) }
+            }
+            if unfinished {
+                history.cursors[owner] = ["scan": cursor["scan"]!, "after": (input["cursor"] as? [String: Any])?["after"] ?? 0]
+            } else { history.cursors[owner] = more ? cursor : nil }
+            history.nextScan[owner] = more || unfinished ? .now : .now.advanced(by: .seconds(30))
+        } catch {
+            if owner.node == "local" { history.attemptedLocalDiscovery = true }
+            historyError(error, owner: owner.node)
+            let expired = error.localizedDescription.contains("History discovery expired or provider roots changed")
+            if expired { history.cursors[owner] = nil }
+            history.nextScan[owner] = expired ? .now : .now.advanced(by: .seconds(30))
+        }
+    }
+    private func validateHistorySource(_ source: [String: Any], provider: String) throws {
+        guard ["codex", "claude"].contains(provider), source["provider"] as? String == provider,
+              let path = source["path"] as? String, path.hasPrefix("/"), path.utf8.count <= 4096,
+              ["device", "inode", "length", "modified", "nanos"].allSatisfy({ key in
+                  guard let value = source[key] as? NSNumber else { return false }
+                  return CFGetTypeID(value) != CFBooleanGetTypeID() && (["device", "inode", "length"].contains(key) ? source[key] is UInt64 : source[key] is Int64)
+              }),
+              (source["length"] as? NSNumber)?.int64Value ?? -1 >= 0 else { throw CodeError(message: "The owner returned invalid history source metadata") }
+    }
+    private func importHistorySource(_ source: [String: Any], finish: Bool) async throws -> Bool {
+        let key = [source["nodeId"] as? String ?? "", source["provider"] as? String ?? "", source["path"] as? String ?? ""].joined(separator: "\0")
+        if let task = history.sources[key] {
+            let more = try await task.value
+            if !finish { return more }
+        }
+        let task = Task {
+            defer { self.history.sources[key] = nil }
+            return try await self.importHistorySlice(source, finish: finish)
+        }
+        history.sources[key] = task
+        return try await task.value
+    }
+    func finishImportedHistory(_ thread: String) async throws {
+        let lookup = try await store.json(["op": "importSource", "threadId": thread])
+        guard let source = lookup["source"] as? [String: Any] else { return }
+        _ = try await importHistorySource(source, finish: true)
+    }
+    private func importHistorySlice(_ original: [String: Any], finish: Bool) async throws -> Bool {
+        guard let provider = original["provider"] as? String, let path = original["path"] as? String else { throw CodeError(message: "Saved history source is incomplete") }
+        let node = original["nodeId"] as? String ?? ""
+        if node.isEmpty {
+            repeat {
+                try Task.checkCancellation()
+                let result = try await store.json(["op": "import", "provider": provider, "path": path])
+                if (result["records"] as? Int ?? 0) > 0 || (result["bytesRead"] as? Int ?? 0) > 0 { history.changed = true }
+                let more = result["hasMore"] as? Bool == true
+                if !finish || !more { return more }
+            } while true
+        }
+        var source = original
+        if finish {
+            let response = try await run(["agent", "history", "--host", node, "read"], input: ["provider": provider, "path": path, "offset": 0, "length": 0])
+            guard response["node_id"] as? String == node, let metadata = response["source"] as? [String: Any], metadata["path"] as? String == path else { throw CodeError(message: "The owner returned an invalid history source") }
+            try validateHistorySource(metadata, provider: provider)
+            source = metadata; source["nodeId"] = node
+        }
+        var prepare = source; prepare["op"] = "prepareImport"
+        let prepared = try await store.json(prepare)
+        if prepared["stopped"] as? Bool == true || prepared["unchanged"] as? Bool == true && !finish { return false }
+        guard var offset = prepared["offset"] as? Int,
+              let encoded = prepared["anchor"] as? String, var anchor = Data(base64Encoded: encoded), anchor.count <= 128,
+              let minimum = prepared["minimumLength"] as? Int, let length = source["length"] as? Int else { throw CodeError(message: "The saved history cursor is invalid") }
+        if offset == length {
+            // A renamed or metadata-changed complete file still needs its saved anchor checked by the owner.
+            let response = try await run(["agent", "history", "--host", node, "read"], input: ["provider": provider, "path": path, "device": source["device"]!, "inode": source["inode"]!, "offset": offset, "length": 0, "minimum_length": max(minimum, length), "anchor": anchor.base64EncodedString()])
+            guard response["node_id"] as? String == node, response["offset"] as? Int == offset,
+                  response["next_offset"] as? Int == offset, response["data"] as? String == "",
+                  let metadata = response["source"] as? [String: Any], metadata["path"] as? String == path,
+                  metadata["provider"] as? String == provider,
+                  (metadata["device"] as? NSNumber) == (source["device"] as? NSNumber), (metadata["inode"] as? NSNumber) == (source["inode"] as? NSNumber),
+                  let size = metadata["length"] as? Int, size >= length else { throw CodeError(message: "The owner returned an invalid history cursor check") }
+        }
+        var readOffset = offset, buffer = Data(), applications = 0, searched = 0
+        while true {
+            try Task.checkCancellation()
+            // Complete records are assembled outside HistoryStore; neither network nor partial lines hold its actor.
+            var batchLength = 0, records = 0
+            for index in buffer.index(buffer.startIndex, offsetBy: searched)..<buffer.endIndex where buffer[index] == 10 {
+                let end = buffer.distance(from: buffer.startIndex, to: index) + 1
+                if end > 16 * 1024 * 1024 && records == 0 { throw CodeError(message: "History record exceeds 16 MiB") }
+                if records > 0 && end > 8 * 1024 * 1024 { break }
+                batchLength = end; records += 1
+                if records == 128 || end >= 8 * 1024 * 1024 { break }
+            }
+            if batchLength > 0 || readOffset >= length {
+                let batch = Data(buffer.prefix(batchLength))
+                var request = source
+                request["op"] = "applyImport"; request["offset"] = offset; request["anchor"] = anchor.base64EncodedString()
+                request["data"] = batch.base64EncodedString(); request["observedLength"] = batchLength > 0 ? offset + batchLength : readOffset
+                let result = try await store.json(request)
+                if result["stopped"] as? Bool == true { return false }
+                history.changed = true
+                guard result["offset"] as? Int == offset + batchLength else { throw CodeError(message: "The history cursor did not advance as expected") }
+                offset += batchLength; anchor.append(batch); anchor = Data(anchor.suffix(128)); buffer.removeFirst(batchLength); applications += 1; searched = 0
+                if batchLength == 0 || offset == length {
+                    if finish && offset < length { throw CodeError(message: "The provider history ends in an incomplete record. Wait for the owner to finish writing before resuming.") }
+                    return false
+                }
+                if !finish && applications >= 8 { return true }
+                continue
+            }
+            guard buffer.count <= 16 * 1024 * 1024 else { throw CodeError(message: "History record exceeds 16 MiB") }
+            searched = buffer.count
+            let readAnchor = buffer.count >= 128 ? Data(buffer.suffix(128)) : Data((anchor + buffer).suffix(128))
+            var input: [String: Any] = ["provider": provider, "path": path, "device": source["device"]!, "inode": source["inode"]!, "offset": readOffset, "minimum_length": max(minimum, length), "anchor": readAnchor.base64EncodedString()]
+            let requestedLength = min(1024 * 1024, length - readOffset, 16 * 1024 * 1024 + 1 - buffer.count)
+            input["length"] = requestedLength
+            let response = try await run(["agent", "history", "--host", node, "read"], input: input)
+            guard response["node_id"] as? String == node, response["offset"] as? Int == readOffset,
+                  let metadata = response["source"] as? [String: Any], metadata["path"] as? String == path,
+                  metadata["provider"] as? String == provider,
+                  (metadata["device"] as? NSNumber) == (source["device"] as? NSNumber), (metadata["inode"] as? NSNumber) == (source["inode"] as? NSNumber),
+                  let size = metadata["length"] as? Int, size >= length,
+                  let encoded = response["data"] as? String, encoded.utf8.count <= 1_398_104,
+                  let bytes = Data(base64Encoded: encoded), !bytes.isEmpty, bytes.count <= requestedLength,
+                  response["next_offset"] as? Int == readOffset + bytes.count, bytes.count <= length - readOffset else { throw CodeError(message: "The owner returned an invalid history chunk") }
+            buffer.append(bytes); readOffset += bytes.count
+        }
+    }
+}

@@ -67,6 +67,7 @@ public actor NativeAgentExecution {
     private var recovering = false
     private var readyTasks: [String: Task<[String: Any], Error>] = [:]
     private var refreshTasks: [String: Task<ExecutionSnapshot?, Error>] = [:]
+    var history = NativeHistoryState()
     public init(store: HistoryStore, executable: URL? = nil) {
         self.store = store
         let paths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init) + [NSHomeDirectory() + "/.local/bin", NSHomeDirectory() + "/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin"]
@@ -127,6 +128,7 @@ public actor NativeAgentExecution {
             if end == targets.count { batch["currentIds"] = ids }
             _ = try await store.json(batch)
         }
+        updateHistoryOwners(targets)
         if !failures.isEmpty {
             let details = failures.prefix(5).map { String($0.prefix(1000)) }.joined(separator: "\n")
             throw CodeError(message: details + (failures.count > 5 ? "\n\(failures.count - 5) more execution targets are unavailable." : ""))
@@ -148,6 +150,7 @@ public actor NativeAgentExecution {
         let result = try await store.json(["op": "threadExecution", "threadId": id])
         if let execution = result["execution"] as? [String: Any] { return execution }
         guard create else { return nil }
+        try await finishImportedHistory(id)
         return try await store.json(["op": "bindExecution", "threadId": id, "session": UUID().uuidString])["execution"] as? [String: Any]
     }
     static func route(_ execution: [String: Any]) throws -> String {

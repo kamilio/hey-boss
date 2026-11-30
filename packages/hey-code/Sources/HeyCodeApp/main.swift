@@ -8,6 +8,8 @@ import HeyCode
     var conversation: ConversationModel?
     var execution: NativeAgentExecution?
     var executionRecovery: Task<Void, Never>?
+    var executionDiscovery: Task<Void, Never>?
+    var historySynchronization: Task<Void, Never>?
     let args = CommandLine.arguments
     func value(_ flag: String) -> String? { guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }; return args[i+1] }
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -58,21 +60,35 @@ import HeyCode
             if value("--fixture") != nil { navigation.selectedThreadID = "core-0"; await conversation.open("core-0") }
             else if let first = navigation.groups.first?.threads.first?.thread { navigation.selectedThreadID = first.id; await conversation.open(first.id) }
             if let execution {
-                executionRecovery = Task {
-                    var nextTargetRefresh = ContinuousClock.now
+                executionDiscovery = Task {
                     var targetError: String?
                     while !Task.isCancelled {
-                        if ContinuousClock.now >= nextTargetRefresh {
-                            nextTargetRefresh = ContinuousClock.now.advanced(by: .seconds(30))
-                            do {
-                                if try await execution.synchronizeTargets() { await navigation.refresh(project: navigation.selectedProject) }
-                                if navigation.error == targetError { navigation.error = nil }
-                                targetError = nil
-                            } catch {
-                                await navigation.refresh(project: navigation.selectedProject)
-                                targetError = error.localizedDescription; navigation.error = targetError
-                            }
+                        do {
+                            if try await execution.synchronizeTargets() { await navigation.refresh(project: navigation.selectedProject) }
+                            if navigation.error == targetError { navigation.error = nil }
+                            targetError = nil
+                        } catch {
+                            await navigation.refresh(project: navigation.selectedProject)
+                            targetError = error.localizedDescription; navigation.error = targetError
                         }
+                        try? await Task.sleep(for: .seconds(30))
+                    }
+                }
+                historySynchronization = Task {
+                    var historyError: String?
+                    while !Task.isCancelled {
+                        let update = await execution.synchronizeHistory()
+                        if update.changed {
+                            await navigation.refresh(project: navigation.selectedProject)
+                            await conversation.refreshLatest()
+                        }
+                        if let error = update.error { historyError = error; navigation.error = error }
+                        else if update.changed, navigation.error == historyError { navigation.error = nil; historyError = nil }
+                        try? await Task.sleep(for: .milliseconds(500))
+                    }
+                }
+                executionRecovery = Task {
+                    while !Task.isCancelled {
                         if let changed = try? await execution.reconcilePending() { for thread in changed { navigation.updateExecutionThread(thread) } }
                         try? await Task.sleep(for: .seconds(5))
                     }
@@ -90,7 +106,12 @@ import HeyCode
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let conversation else { return .terminateNow }
         Task {
-            do { try await conversation.flushDrafts(); executionRecovery?.cancel(); conversation.suspendExecutionPolling(); sender.reply(toApplicationShouldTerminate: true) }
+            do {
+                try await conversation.flushDrafts()
+                executionRecovery?.cancel(); executionDiscovery?.cancel(); historySynchronization?.cancel()
+                await execution?.stopHistorySynchronization()
+                conversation.suspendExecutionPolling(); sender.reply(toApplicationShouldTerminate: true)
+            }
             catch { window?.makeKeyAndOrderFront(nil); sender.reply(toApplicationShouldTerminate: false) }
         }
         return .terminateLater
