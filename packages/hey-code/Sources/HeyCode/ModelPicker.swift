@@ -264,6 +264,7 @@ private struct EffortPicker: View {
     let choose: (String?) -> Void
     @State private var highlighted = 0
     @State private var hovered: Int?
+    @State private var scrollRequest = 0
     private var options: [String?] { efforts.isEmpty ? [] : [nil] + efforts.map(Optional.some) }
     var body: some View {
         VStack(spacing: 0) {
@@ -273,30 +274,10 @@ private struct EffortPicker: View {
                 Text(modelTitle).font(.system(size: 12)).lineLimit(1)
             }.foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6).offset(y: -1)
             Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(height: 1).padding(.horizontal, 12).offset(y: -1)
-            ScrollViewReader { scroll in
-                ScrollView {
-                    VStack(spacing: 2) {
-                        if options.isEmpty { Text("No effort levels").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(maxWidth: .infinity, alignment: .leading).frame(height: 32).padding(.horizontal, 8) }
-                        ForEach(options.indices, id: \.self) { index in
-                            Button { highlighted = index; choose(options[index]) } label: {
-                                HStack(spacing: 8) {
-                                    Text(options[index]?.capitalized ?? "Default")
-                                    Spacer(minLength: 0)
-                                    Image(nsImage: CodeIcon.check).resizable().frame(width: 14, height: 14).opacity(options[index] == selected ? 1 : 0)
-                                }.font(.system(size: 14)).padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
-                            }.buttonStyle(.plain).id(index).disabled(!enabled)
-                                .accessibilityAddTraits(options[index] == selected ? .isSelected : [])
-                                .background((hovered == index || focused && highlighted == index) ? Color(nsColor: CodeColor.text).opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 4))
-                                .onHover { inside in hovered = inside ? index : nil }
-                        }
-                    }.padding(.horizontal, 8).padding(.top, 10).padding(.bottom, 6)
-                }.onChange(of: highlighted) { _, _ in if focused { scroll.scrollTo(highlighted) } }
-                    .onChange(of: focused ? focusRequest : nil) { _, request in
-                        if request != nil {
-                            highlighted = options.firstIndex(of: selected) ?? 0
-                            scroll.scrollTo(highlighted)
-                        }
-                    }
+            ModelPickerRows(choices: .efforts(options), selected: selected, highlighted: hovered ?? (focused ? highlighted : nil), enabled: enabled, scrollRequest: scrollRequest, hover: { index, _ in hovered = index }) { index in
+                highlighted = index; choose(options[index])
+            }.padding(.top, 4).overlay(alignment: .topLeading) {
+                if options.isEmpty { Text("No effort levels").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(.horizontal, 16).padding(.top, 16) }
             }
         }.foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.modelPicker))
             .focusable(!options.isEmpty).focusEffectDisabled().focused($focused)
@@ -304,6 +285,10 @@ private struct EffortPicker: View {
             .onAppear { highlighted = options.firstIndex(of: selected) ?? 0 }
             .onChange(of: efforts) { _, _ in highlighted = options.firstIndex(of: selected) ?? 0 }
             .onChange(of: selected) { _, _ in highlighted = options.firstIndex(of: selected) ?? 0 }
+            .onChange(of: highlighted) { _, _ in if focused { scrollRequest += 1 } }
+            .onChange(of: focused ? focusRequest : nil) { _, request in
+                if request != nil { highlighted = options.firstIndex(of: selected) ?? 0; scrollRequest += 1 }
+            }
             .onKeyPress(.downArrow) { highlighted = min(max(0, options.count - 1), highlighted + 1); return .handled }
             .onKeyPress(.upArrow) { highlighted = max(0, highlighted - 1); return .handled }
             .onKeyPress(keys: [.leftArrow]) { key in
@@ -362,38 +347,19 @@ public struct ModelPicker: View {
             }.font(.system(size: 14)).frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6).offset(y: -1)
             Rectangle().fill(Color(nsColor: (searchFocus?.wrappedValue ?? focused) ? CodeColor.pickerFocusRing : CodeColor.pickerBorder))
                 .frame(height: 1).padding(.horizontal, 12).offset(y: -1)
-            ScrollViewReader { scroll in
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(matches) { model in
-                            Button { choose(model) } label: {
-                                HStack(spacing: 8) {
-                                    Image(nsImage: model.provider == "claude" ? CodeIcon.claude : CodeIcon.openAI).resizable().frame(width: 16, height: 16).foregroundStyle(model.provider == "claude" ? Color(red: 215/255, green: 119/255, blue: 87/255) : Color(nsColor: CodeColor.mutedText))
-                                    Text(model.title).lineLimit(1)
-                                    if selected == model.id { Image(nsImage: CodeIcon.check).resizable().frame(width: 14, height: 14).foregroundStyle(Color(nsColor: CodeColor.mutedText)) }
-                                    Spacer(minLength: 8)
-                                }.font(.system(size: 14)).padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
-                            }.buttonStyle(.plain).id(model.id).disabled(!enabled)
-                                .accessibilityLabel(model.title)
-                                .accessibilityAddTraits(selected == model.id ? .isSelected : [])
-                                .background(highlighted == model.id ? Color(nsColor: CodeColor.text).opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 4))
-                                .onContinuousHover { phase in
-                                    guard case .active = phase, highlighted != model.id,
-                                          keyboardPointerPosition == nil || keyboardPointerPosition != NSEvent.mouseLocation else { return }
-                                    keyboardPointerPosition = nil
-                                    highlighted = model.id
-                                }
-                        }
-                    }.padding(.horizontal, 8).padding(.vertical, 6)
-                }.overlay(alignment: .top) {
-                    if matches.isEmpty && !emptyMessage.isEmpty { Text(query.isEmpty ? emptyMessage : "No models found").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(12) }
-                }.onChange(of: scrollRequest) { _, _ in if let highlighted { scroll.scrollTo(highlighted) } }
+            ModelPickerRows(choices: .models(matches), selected: selected, highlighted: matches.firstIndex { $0.id == highlighted }, enabled: enabled, scrollRequest: scrollRequest, hover: { index, pointer in
+                guard let index, matches.indices.contains(index), keyboardPointerPosition == nil || keyboardPointerPosition != pointer else { return }
+                keyboardPointerPosition = nil; highlighted = matches[index].id
+            }) { index in choose(matches[index]) }
+            .overlay(alignment: .top) {
+                if matches.isEmpty && !emptyMessage.isEmpty { Text(query.isEmpty ? emptyMessage : "No models found").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(12) }
             }
         }.foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.modelPicker))
             .onAppear { if searchFocus == nil { focused = true }; highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id; scrollRequest += 1 }
             .onChange(of: models) { previous, _ in
                 guard let index = Self.matchingModels(previous, query: query).firstIndex(where: { $0.id == highlighted }) else {
-                    highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id; return
+                    if previous.isEmpty { highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id }
+                    return
                 }
                 highlighted = matches.indices.contains(index) ? matches[index].id : nil
             }
