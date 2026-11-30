@@ -1074,7 +1074,7 @@ import HeyCode
         try await closeProjectSelector(selector)
         window.appearance = NSAppearance(named: .darkAqua)
         selector = try await openProjectSelector(window)
-        for _ in 0..<81 {
+        for _ in 0..<82 {
             guard let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: selector.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125) else { throw CodeError(message: "Could not navigate project picker") }
             selector.sendEvent(down)
         }

@@ -38,6 +38,7 @@ struct ProjectPopover: NSViewRepresentable {
             if let controller = panel?.contentViewController as? NSHostingController<ProjectSelector> {
                 guard controller.rootView.selectedIDs != selectedIDs || controller.rootView.catalogRevision != revision else { return }
                 var picker = ProjectSelector(store: store, selectedIDs: selectedIDs, choose: controller.rootView.choose)
+                picker.dismiss = controller.rootView.dismiss
                 picker.maximumHeight = controller.rootView.maximumHeight
                 picker.catalogRevision = revision
                 controller.rootView = picker
@@ -56,6 +57,7 @@ struct ProjectPopover: NSViewRepresentable {
                 if !toggling { self.close(keyboard: panel?.keyboardInteraction ?? false) }
                 self.choose?(project, toggling)
             })
+            controller.rootView.dismiss = { [weak self] in self?.close(keyboard: true) }
             controller.rootView.catalogRevision = revision
             controller.sizingOptions = [.preferredContentSize]
             controller.view.wantsLayer = true; controller.view.layer?.cornerRadius = 8; controller.view.layer?.masksToBounds = true

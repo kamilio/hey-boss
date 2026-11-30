@@ -222,6 +222,100 @@ final class ProjectPopoverTests: XCTestCase {
         XCTAssertEqual(chosen, ["p85"]); XCTAssertFalse(panel.isVisible)
     }
 
+    @MainActor func testProjectInitialHighlightAndUnselectedReturnDismissWithoutChangingScope() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<100).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }])
+        let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 500, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let trigger = NSButton(title: "Projects", target: nil, action: nil)
+        trigger.frame = NSRect(x: 20, y: 430, width: 120, height: 28)
+        let anchor = ProjectPopover.Anchor(frame: trigger.frame)
+        window.contentView?.addSubview(trigger); window.contentView?.addSubview(anchor)
+        window.makeKeyAndOrderFront(nil)
+        defer { anchor.close(keyboard: false); window.close() }
+        var chosen = 0, dismissals: [Bool] = []
+        anchor.choose = { _, _ in chosen += 1 }
+        anchor.dismissed = { keyboard in
+            dismissals.append(keyboard)
+            if keyboard { XCTAssertTrue(window.makeFirstResponder(trigger), "The native project trigger must accept restored keyboard focus") }
+        }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(180)); window.contentView?.layoutSubtreeIfNeeded() }
+        func key(_ panel: NSWindow, _ characters: String = "\r", code: UInt16 = 36, shift: Bool = false) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: shift ? [.shift] : [], timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            NSApp.postEvent(event, atStart: true)
+            NSApp.sendEvent(try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: .distantPast, inMode: .default, dequeue: true)))
+        }
+        func open(_ selected: Set<String>) async throws -> (ProjectPopover.Panel, NSTableView, ProjectSelectorRows.Coordinator, NSTextView) {
+            XCTAssertTrue(window.makeFirstResponder(trigger))
+            anchor.show(store: store, selectedIDs: selected); try await settle()
+            let panel = try XCTUnwrap(window.childWindows?.first as? ProjectPopover.Panel)
+            let table = try XCTUnwrap(descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSTableView }.first)
+            return (panel, table, try XCTUnwrap(table.delegate as? ProjectSelectorRows.Coordinator), try XCTUnwrap(panel.firstResponder as? NSTextView))
+        }
+        let cases: [(Set<String>, ProjectPickerSelection?)] = [([], .all), (["p2"], .project("p2")), (["p1", "p2"], nil), (["p99"], nil)]
+        for (selected, expected) in cases {
+            let (panel, table, rows, editor) = try await open(selected)
+            XCTAssertEqual(rows.value(for: table.selectedRow), expected)
+            XCTAssertEqual(rows.owner.selectedIDs, selected)
+            if selected.count > 1 {
+                var directory = URL(fileURLWithPath: #filePath)
+                for _ in 0..<5 { directory.deleteLastPathComponent() }
+                directory.appendPathComponent("out/hey-code-native/project-keyboard")
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                for (name, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+                    window.appearance = NSAppearance(named: appearance); try await settle()
+                    let surface = try XCTUnwrap(panel.contentView?.superview)
+                    let bitmap = try XCTUnwrap(surface.bitmapImageRepForCachingDisplay(in: surface.bounds))
+                    surface.cacheDisplay(in: surface.bounds, to: bitmap)
+                    XCTAssertEqual(try XCTUnwrap(bitmap.colorAt(x: 0, y: 0)).alphaComponent, 0, accuracy: 0.01)
+                    try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent("native-project-multi-opening-\(name).png"))
+                }
+            }
+            if expected == nil {
+                try key(panel, shift: true); try await settle()
+                XCTAssertTrue(panel.isVisible); XCTAssertTrue(panel.firstResponder === editor)
+                XCTAssertEqual(chosen, 0); XCTAssertEqual(rows.owner.selectedIDs, selected)
+                // Replacing the hosted root must retain its dismissal callback and empty highlight.
+                anchor.show(store: store, selectedIDs: ["p3", "p4"]); try await settle()
+                XCTAssertNil(rows.value(for: table.selectedRow))
+                try key(panel); try await settle()
+                XCTAssertFalse(panel.isVisible); XCTAssertEqual(chosen, 0)
+                XCTAssertEqual(dismissals.last, true)
+                XCTAssertTrue(window.firstResponder === trigger, "Return dismissal must restore focus to the project trigger")
+            } else {
+                try key(panel, "\u{1b}", code: 53); try await settle()
+            }
+        }
+
+        let (panel, table, rows, editor) = try await open(["p1", "p2"])
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        editor.insertText("No matching project", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await settle()
+        XCTAssertFalse(rows.owner.resultsCurrent)
+        try key(panel); try await settle()
+        XCTAssertTrue(panel.isVisible, "Return must not dismiss while a newer query is pending")
+        XCTAssertEqual(chosen, 0)
+        release.signal(); await held.value; try await settle()
+        XCTAssertTrue(rows.owner.resultsCurrent); XCTAssertNil(rows.value(for: table.selectedRow))
+        editor.setMarkedText("No matching project", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        XCTAssertTrue(editor.hasMarkedText())
+        try key(panel); try await settle()
+        XCTAssertTrue(panel.isVisible, "Return confirming composition must not dismiss an empty result list")
+        XCTAssertEqual(chosen, 0); editor.unmarkText(); try await settle()
+        try key(panel, shift: true); try await settle()
+        XCTAssertTrue(panel.isVisible, "Shift Return with no matching row must not dismiss")
+        XCTAssertEqual(rows.owner.selectedIDs, ["p1", "p2"])
+        try key(panel); try await settle()
+        XCTAssertFalse(panel.isVisible); XCTAssertEqual(chosen, 0)
+        XCTAssertEqual(dismissals.last, true)
+        XCTAssertTrue(window.firstResponder === trigger, "Empty-result Return dismissal must restore the project trigger")
+    }
+
     @MainActor func testProjectMultiselectPointerKeyboardBadgesAndAppearance() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

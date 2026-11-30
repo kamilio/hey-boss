@@ -317,7 +317,7 @@ final class NativeViewTests: XCTestCase {
             XCTAssertEqual(table()?.numberOfRows, count)
         }
         try await waitForRows(82)
-        try key("\u{f701}", code: 125, times: 81)
+        try key("\u{f701}", code: 125, times: 82)
         // The selected project appears only when its catalog page is loaded.
         try key("\r", code: 36); try await waitForRows(82)
         try await Task.sleep(for: .milliseconds(150))
@@ -1443,7 +1443,8 @@ final class NativeViewTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         try await key("\r", code: 36)
-        XCTAssertNil(chosen.last ?? nil, "Initial highlight is All projects even when selected scope is beyond the loaded page")
+        XCTAssertTrue(chosen.isEmpty, "An off-page scope opens without highlighting All projects")
+        try await key("\u{f701}", code: 125)
         try await key("\u{f701}", code: 125); try await key("\r", code: 36)
         XCTAssertEqual(chosen.last ?? nil, "p0", "Catalog order starts with the first project")
         let field = try XCTUnwrap(window.firstResponder as? NSTextView)
@@ -1452,7 +1453,7 @@ final class NativeViewTests: XCTestCase {
         XCTAssertEqual(chosen.last ?? nil, "p1", "The current project must not appear as a nonmatching search result")
         field.selectAll(nil); field.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await waitForRows(82); try await key("\r", code: 36)
-        XCTAssertNil(chosen.last ?? nil, "Clearing search restores the All projects highlight")
+        XCTAssertEqual(chosen.last ?? nil, "p1", "Clearing search restores no highlight for an off-page scope")
         let views = descendants(try XCTUnwrap(window.contentView))
         let table = try XCTUnwrap(views.compactMap { $0 as? NSTableView }.first)
         XCTAssertEqual(table.numberOfRows, 82, "Only the first catalog page should load")

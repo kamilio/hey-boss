@@ -214,6 +214,7 @@ public struct ProjectSelector: View {
     let store: HistoryStore
     let selectedIDs: Set<String>
     let choose: (Project?, Bool) -> Void
+    var dismiss: () -> Void = {}
     var maximumHeight: CGFloat = 368
     var catalogRevision: Int64 = 0
     @State private var query: NSString = ""
@@ -236,8 +237,9 @@ public struct ProjectSelector: View {
     private var resultsCurrent: Bool { loadedQuery == (searchQuery as NSString) }
     private var initialSelection: Selection? {
         if !searchQuery.isEmpty { return projects.first.map { .project($0.id) } }
+        if selectedIDs.isEmpty { return .all }
         if selectedIDs.count == 1, let id = selectedIDs.first, projectIndices[id] != nil { return .project(id) }
-        return .all
+        return nil
     }
     private var listHeight: CGFloat { min(max(40, maximumHeight - 43), max(40, CGFloat(projects.count + (loadedQuery?.length == 0 ? 1 : 0) + (hasMore || error != nil ? 1 : 0)) * 32 + 8)) }
     public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) {
@@ -297,6 +299,7 @@ public struct ProjectSelector: View {
             let modifiers = NSApp.currentEvent?.modifierFlags.intersection([.shift, .command, .control, .option]) ?? []
             guard modifiers.isEmpty || modifiers == .shift else { return false }
             if modifiers == .shift { guard case .project = selection else { return true } }
+            if selection == nil, resultsCurrent { dismiss(); return true }
             chooseSelection(selection, toggle: modifiers == .shift)
         default: return false
         }

@@ -38,7 +38,7 @@ final class ProjectSelectorPerformanceTests: XCTestCase {
         func milliseconds(_ duration: Duration) -> Double { Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15 }
         func p95(_ values: [Double]) -> Double { values.sorted()[values.count * 95 / 100] }
         command(#selector(NSResponder.insertNewline(_:)))
-        XCTAssertNil(chosen.last ?? nil, "Initial highlight stays on All projects, independent of scope")
+        XCTAssertTrue(chosen.isEmpty, "An off-page selected project must not highlight or activate All projects")
         command(#selector(NSResponder.moveUp(_:)))
         var loaded = 80, metrics: [[String: Any]] = [], pages: [Double] = []
         for target in [80, 10000] {
