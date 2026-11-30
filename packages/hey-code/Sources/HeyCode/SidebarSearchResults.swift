@@ -213,7 +213,7 @@ private final class SearchCell: NSTableCellView {
         let detail = [result.projectTitle, result.environment, result.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · ")
         toolTip = [result.title, detail, result.path].filter { !$0.isEmpty }.joined(separator: "\n")
         setAccessibilityLabel(result.title); setAccessibilityHelp(detail)
-        glyph.configure(Project(id: result.projectId, title: result.projectTitle, path: result.path, environment: result.environment, iconPath: result.iconPath, localFilesAvailable: result.localFilesAvailable))
+        glyph.configure(Project(id: result.projectId, title: result.projectTitle, path: result.path, environment: result.environment, iconPath: result.iconPath, localFilesAvailable: result.localFilesAvailable, iconSource: result.iconSource))
     }
     override func accessibilityPerformPress() -> Bool { press?() ?? false }
     override func layout() {

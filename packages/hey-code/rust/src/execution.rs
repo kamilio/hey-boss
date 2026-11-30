@@ -6,7 +6,7 @@ pub(super) fn schema(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS execution_targets (
         project_id TEXT PRIMARY KEY REFERENCES projects(id), host TEXT NOT NULL,
         node_id TEXT NOT NULL, cwd TEXT NOT NULL, repository TEXT NOT NULL,
-        available INTEGER NOT NULL DEFAULT 1, error TEXT, local_files INTEGER NOT NULL DEFAULT 0);
+        available INTEGER NOT NULL DEFAULT 1, error TEXT, local_files INTEGER NOT NULL DEFAULT 0, icon TEXT);
         CREATE TABLE IF NOT EXISTS imported_sessions (
         thread_id TEXT PRIMARY KEY REFERENCES threads(id), cwd TEXT NOT NULL, reference TEXT);
         CREATE TABLE IF NOT EXISTS executions (
@@ -38,6 +38,18 @@ pub(super) fn schema(tx: &Transaction<'_>) -> Result<()> {
             INSERT INTO project_revisions(id,revision) VALUES(new.project_id,(SELECT COALESCE(MAX(revision),0)+1 FROM project_revisions)) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision;
         END;
         CREATE TRIGGER IF NOT EXISTS execution_target_local_update AFTER UPDATE OF local_files ON execution_targets WHEN old.local_files IS NOT new.local_files BEGIN
+            INSERT INTO project_revisions(id,revision) VALUES(new.project_id,(SELECT COALESCE(MAX(revision),0)+1 FROM project_revisions)) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision;
+        END;")?;
+    let has_icon: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('execution_targets') WHERE name='icon')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_icon {
+        tx.execute_batch("ALTER TABLE execution_targets ADD COLUMN icon TEXT")?;
+    }
+    tx.execute_batch("CREATE TRIGGER IF NOT EXISTS execution_target_icon_update AFTER UPDATE OF icon,node_id,repository,cwd ON execution_targets
+        WHEN old.icon IS NOT new.icon OR old.node_id IS NOT new.node_id OR old.repository IS NOT new.repository OR old.cwd IS NOT new.cwd BEGIN
             INSERT INTO project_revisions(id,revision) VALUES(new.project_id,(SELECT COALESCE(MAX(revision),0)+1 FROM project_revisions)) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision;
         END;")?;
     let has_more: bool = tx.query_row(
@@ -100,13 +112,25 @@ pub(super) fn can_configure_provider(db: &Connection, id: &str) -> Result<bool> 
 impl Store {
     pub(super) fn project_local_files(&self, project: &mut Value, id_key: &str) -> Result<()> {
         if let Some(id) = project[id_key].as_str() {
-            let local: Option<bool> = self
+            let target: Option<(bool, Option<Value>)> = self
                 .db
-                .prepare_cached("SELECT local_files FROM execution_targets WHERE project_id=?1")?
-                .query_row([id], |r| r.get(0))
+                .prepare_cached("SELECT local_files,node_id,repository,cwd,icon FROM execution_targets WHERE project_id=?1")?
+                .query_row([id], |r| {
+                    let node: String = r.get(1)?;
+                    let repository: String = r.get(2)?;
+                    let source = if node.is_empty() || repository.is_empty() {
+                        None
+                    } else {
+                        Some(json!({"nodeId":node,"repository":repository,"cwd":r.get::<_,String>(3)?,"icon":r.get::<_,Option<String>>(4)?}))
+                    };
+                    Ok((r.get(0)?, source))
+                })
                 .optional()?;
-            if let Some(local) = local {
+            if let Some((local, source)) = target {
                 project["localFilesAvailable"] = json!(local);
+                if let Some(source) = source {
+                    project["iconSource"] = source;
+                }
             }
         }
         Ok(())
@@ -150,9 +174,15 @@ impl Store {
                     if !Path::new(cwd).is_absolute() {
                         return Err("Target cwd must be resolved on its owning machine".into());
                     }
+                    if let Some(icon) = t.get("icon")
+                        && !icon.is_null()
+                        && !icon.is_string()
+                    {
+                        return Err("Target icon must be a string or null".into());
+                    }
                     let title = t["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(cwd);
                     tx.execute("INSERT INTO projects(id,title,path,environment) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET title=excluded.title,path=excluded.path,environment=excluded.environment WHERE title IS NOT excluded.title OR path IS NOT excluded.path OR environment IS NOT excluded.environment",params![id,title,cwd,if host=="local" {""} else {host}])?;
-                    tx.execute("INSERT INTO execution_targets(project_id,host,node_id,cwd,repository,available,error,local_files) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(project_id) DO UPDATE SET host=excluded.host,node_id=excluded.node_id,cwd=excluded.cwd,repository=excluded.repository,available=excluded.available,error=excluded.error,local_files=excluded.local_files",params![id,host,node,cwd,t["repository"].as_str().unwrap_or(""),t["available"].as_bool().unwrap_or(true),t["error"].as_str(),t["local"].as_bool().unwrap_or(false)])?;
+                    tx.execute("INSERT INTO execution_targets(project_id,host,node_id,cwd,repository,available,error,local_files,icon) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(project_id) DO UPDATE SET host=excluded.host,node_id=excluded.node_id,cwd=excluded.cwd,repository=excluded.repository,available=excluded.available,error=excluded.error,local_files=excluded.local_files,icon=excluded.icon WHERE host IS NOT excluded.host OR node_id IS NOT excluded.node_id OR cwd IS NOT excluded.cwd OR repository IS NOT excluded.repository OR available IS NOT excluded.available OR error IS NOT excluded.error OR local_files IS NOT excluded.local_files OR icon IS NOT excluded.icon",params![id,host,node,cwd,t["repository"].as_str().unwrap_or(""),t["available"].as_bool().unwrap_or(true),t["error"].as_str(),t["local"].as_bool().unwrap_or(false),t["icon"].as_str()])?;
                     ids.push(id);
                 }
                 tx.commit()?;
@@ -1543,6 +1573,177 @@ mod tests {
                 .unwrap()["items"][0]["localFilesAvailable"],
             true
         );
+    }
+    #[test]
+    fn configured_icon_sources_reach_project_routes_without_changing_local_overrides() {
+        let mut s = setup();
+        for (host, local, icon) in [
+            ("local", true, "assets/brand.svg"),
+            ("remote-alias", false, "/srv/private/brand.png"),
+        ] {
+            s.call(&json!({"op":"write","projects":[{"id":"target","title":"Repo","iconPath":"/Users/viewer/custom.png"}],"threads":[{"id":"child","projectId":"target","provider":"codex","title":"Child","parentId":"t"}],"drafts":[{"threadId":"t","text":"Unsent reply"}]})).unwrap();
+            let before = s.call(&json!({"op":"projects"})).unwrap();
+            let inventory = json!({"op":"executionTargets","items":[{"id":"target","host":host,"node_id":"server-node","cwd":"/srv/repo","repository":"owner/repo","title":"Repo","local":local,"icon":icon}]});
+            s.call(&inventory).unwrap();
+            let source = json!({"nodeId":"server-node","repository":"owner/repo","cwd":"/srv/repo","icon":icon});
+            let routes = [
+                s.call(&json!({"op":"project","id":"target"})).unwrap()["project"].clone(),
+                s.call(&json!({"op":"projects"})).unwrap()["items"][0].clone(),
+                s.call(&json!({"op":"projectChanges","afterRevision":before["revision"]}))
+                    .unwrap()["items"][0]["project"]
+                    .clone(),
+                s.call(&json!({"op":"searchThreads","query":"Chat"}))
+                    .unwrap()["items"][0]
+                    .clone(),
+                s.call(&json!({"op":"thread","id":"t"})).unwrap()["project"].clone(),
+                s.call(&json!({"op":"thread","id":"child"})).unwrap()["project"].clone(),
+            ];
+            for route in routes {
+                assert_eq!(route["iconSource"], source);
+                assert_eq!(route["localFilesAvailable"], local);
+                assert_eq!(route["iconPath"], "/Users/viewer/custom.png");
+            }
+            let saved = s.call(&json!({"op":"project","id":"target"})).unwrap();
+            assert_eq!(saved["project"]["id"], "target");
+            assert_eq!(saved["project"]["title"], "Repo");
+            assert_eq!(
+                s.call(&json!({"op":"draft","threadId":"t"})).unwrap()["text"],
+                "Unsent reply"
+            );
+            let writes = s.db.total_changes();
+            s.call(&inventory).unwrap();
+            assert_eq!(s.db.total_changes(), writes);
+            assert_eq!(
+                s.call(&json!({"op":"project","id":"target"})).unwrap(),
+                saved
+            );
+        }
+        let plan: String = s.db.query_row("EXPLAIN QUERY PLAN SELECT local_files,node_id,repository,cwd,icon FROM execution_targets WHERE project_id=?1", ["target"], |r| r.get(3)).unwrap();
+        assert!(
+            plan.contains(
+                "SEARCH execution_targets USING INDEX sqlite_autoindex_execution_targets_1"
+            ),
+            "{plan}"
+        );
+        let plan: String = s.db.query_row("EXPLAIN QUERY PLAN SELECT id,title,path,environment,icon_path FROM projects WHERE (title,id)>(?1 COLLATE NOCASE,?2) ORDER BY title COLLATE NOCASE,id", params!["Repo", "target"], |r| r.get(3)).unwrap();
+        assert!(
+            plan.contains("SEARCH projects USING COVERING INDEX project_catalog"),
+            "{plan}"
+        );
+    }
+    #[test]
+    fn icon_only_sync_revisions_and_clears_owner_path_without_touching_project_identity() {
+        let mut s = setup();
+        s.call(&json!({"op":"write","projects":[{"id":"target","title":"Repo","iconPath":"viewer.svg"}],"drafts":[{"threadId":"t","text":"Keep this draft"}]})).unwrap();
+        let mut inventory = json!({"op":"executionTargets","items":[{"id":"target","host":"local","node_id":"server-node","cwd":"/srv/repo","repository":"owner/repo","title":"Repo","icon":"owner.svg"}]});
+        for icon in [json!("owner.svg"), json!("/srv/another.png"), Value::Null] {
+            let before = s.call(&json!({"op":"projects"})).unwrap();
+            inventory["items"][0]["icon"] = icon.clone();
+            s.call(&inventory).unwrap();
+            let changes = s
+                .call(&json!({"op":"projectChanges","afterRevision":before["revision"]}))
+                .unwrap();
+            assert!(changes["revision"].as_i64().unwrap() > before["revision"].as_i64().unwrap());
+            assert_eq!(changes["items"].as_array().unwrap().len(), 1);
+            let updated = &changes["items"][0]["project"];
+            assert_eq!(updated["iconSource"]["icon"], icon);
+            assert_eq!(updated["iconPath"], "viewer.svg");
+            assert_eq!(updated["id"], "target");
+            assert_eq!(updated["title"], "Repo");
+            assert_eq!(
+                s.call(&json!({"op":"draft","threadId":"t"})).unwrap()["text"],
+                "Keep this draft"
+            );
+        }
+        inventory["items"][0]["icon"] = json!("owner.svg");
+        s.call(&inventory).unwrap();
+        inventory["items"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("icon");
+        s.call(&inventory).unwrap();
+        let updated = s.call(&json!({"op":"project","id":"target"})).unwrap();
+        assert!(updated["project"]["iconSource"]["icon"].is_null());
+        assert_eq!(updated["project"]["iconPath"], "viewer.svg");
+        let writes = s.db.total_changes();
+        s.call(&inventory).unwrap();
+        assert_eq!(s.db.total_changes(), writes);
+    }
+    #[test]
+    fn icon_sources_require_routing_and_invalid_metadata_rolls_back_inventory() {
+        let mut s = setup();
+        s.call(&json!({"op":"write","projects":[{"id":"ordinary","title":"Ordinary"}]}))
+            .unwrap();
+        assert!(
+            s.call(&json!({"op":"project","id":"ordinary"})).unwrap()["project"]
+                .get("iconSource")
+                .is_none()
+        );
+        s.call(&json!({"op":"executionTargets","items":[{"id":"target","host":"local","node_id":"server-node","cwd":"/srv/repo","title":"Repo","icon":"owner.svg"}]})).unwrap();
+        assert!(
+            s.call(&json!({"op":"project","id":"target"})).unwrap()["project"]
+                .get("iconSource")
+                .is_none()
+        );
+        s.db.execute("UPDATE execution_targets SET node_id='',repository='owner/repo' WHERE project_id='target'", []).unwrap();
+        assert!(
+            s.call(&json!({"op":"project","id":"target"})).unwrap()["project"]
+                .get("iconSource")
+                .is_none()
+        );
+        let before = s.call(&json!({"op":"projects"})).unwrap();
+        for bad in [json!(42), json!(false), json!({"path":"brand.svg"})] {
+            assert!(s.call(&json!({"op":"executionTargets","items":[
+                {"id":"target","host":"local","node_id":"server-node","cwd":"/srv/repo","repository":"owner/repo","title":"Changed","icon":"changed.svg"},
+                {"id":"invalid","host":"local","node_id":"server-node","cwd":"/srv/invalid","repository":"owner/invalid","icon":bad}
+            ]})).is_err());
+            assert_eq!(s.call(&json!({"op":"projects"})).unwrap(), before);
+        }
+    }
+    #[test]
+    fn owner_icon_migration_preserves_local_icon_draft_and_revision_updates() {
+        let mut s = setup();
+        s.call(&json!({"op":"write","projects":[{"id":"target","title":"Repo","iconPath":"viewer.svg"}],"drafts":[{"threadId":"t","text":"Saved draft"}]})).unwrap();
+        s.db.execute_batch("DROP TRIGGER execution_target_icon_update; ALTER TABLE execution_targets DROP COLUMN icon").unwrap();
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../.build/execution-tests/icon-migration-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("index.db");
+        s.db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let mut reopened = Store::open(&path).unwrap();
+        let before = reopened
+            .call(&json!({"op":"project","id":"target"}))
+            .unwrap();
+        assert_eq!(
+            before["project"]["iconSource"],
+            json!({"nodeId":"server-node","repository":"owner/repo","cwd":"/srv/repo","icon":null})
+        );
+        assert_eq!(before["project"]["iconPath"], "viewer.svg");
+        assert_eq!(before["project"]["title"], "Repo");
+        assert_eq!(
+            reopened
+                .call(&json!({"op":"draft","threadId":"t"}))
+                .unwrap()["text"],
+            "Saved draft"
+        );
+        reopened.call(&json!({"op":"executionTargets","items":[{"id":"target","host":"local","node_id":"server-node","cwd":"/srv/repo","repository":"owner/repo","title":"Repo","icon":"owner.svg"}]})).unwrap();
+        let changes = reopened
+            .call(&json!({"op":"projectChanges","afterRevision":before["revision"]}))
+            .unwrap();
+        assert_eq!(
+            changes["items"][0]["project"]["iconSource"]["icon"],
+            "owner.svg"
+        );
+        assert_eq!(changes["items"][0]["project"]["iconPath"], "viewer.svg");
+        drop(reopened);
+        std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn reopened_index_continues_one_assistant_block_and_same_pending_command() {

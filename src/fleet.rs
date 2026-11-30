@@ -40,6 +40,24 @@ pub fn agent_targets() -> crate::issues::Result<Value> {
     }
     Ok(result)
 }
+/// Read one bounded icon candidate from the checkout's owning machine.
+pub fn project_icon(host: &str, mut request: Value) -> crate::issues::Result<Value> {
+    let fields = request
+        .as_object_mut()
+        .ok_or_else(|| crate::issues::Error::invalid("Supply a project icon JSON object"))?;
+    if fields
+        .keys()
+        .any(|key| !matches!(key.as_str(), "project" | "cwd" | "after"))
+    {
+        return Err(crate::issues::Error::invalid(
+            "Project icon input accepts only project, cwd and after",
+        ));
+    }
+    fields.insert("kind".into(), "agent_session".into());
+    fields.insert("action".into(), "icon".into());
+    fields.insert("host".into(), host.into());
+    call(&request)
+}
 /// Verify local worker executables and safely replace outdated running workers.
 pub fn rollout_workers(build: &str, apply: bool) -> std::io::Result<Value> {
     native::rollout_workers(build, apply)

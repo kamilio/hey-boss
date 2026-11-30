@@ -101,6 +101,9 @@ fn parse(text: &str) -> Result<Value> {
                 return Err(invalid("Project ID must match its Git repository"));
             }
             super::projects::validate_path(&checkout.path)?;
+            if let Some(icon) = &checkout.icon {
+                super::projects::validate_icon(icon)?;
+            }
         }
         for worker in machine.workers {
             if worker.id.is_empty()
@@ -502,6 +505,35 @@ fn machine_update(doc: &mut Value, update: &Value) -> Result<()> {
         .as_str()
         .filter(|h| context::valid_host(h))
         .ok_or_else(|| invalid("Choose a machine"))?;
+    if update["action"] == "project-icon" {
+        let project = update["project"]
+            .as_str()
+            .ok_or_else(|| invalid("Choose a configured project"))?;
+        let icon = match update.get("icon") {
+            Some(Value::Null) => None,
+            Some(Value::String(icon)) => {
+                super::projects::validate_icon(icon)?;
+                Some(icon.clone())
+            }
+            _ => {
+                return Err(invalid(
+                    "Supply an icon file path or null to restore automatic discovery",
+                ));
+            }
+        };
+        let checkout = doc["machines"]
+            .get_mut(host)
+            .and_then(|machine| machine.get_mut("projects"))
+            .and_then(|projects| projects.get_mut(project))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| invalid("Project is not configured on this machine"))?;
+        if let Some(icon) = icon {
+            checkout.insert("icon".into(), json!(icon));
+        } else {
+            checkout.remove("icon");
+        }
+        return Ok(());
+    }
     let machine = &mut doc["machines"][host];
     if !machine.is_object() {
         *machine = json!({"workers":[]});
@@ -615,6 +647,9 @@ fn machine_update(doc: &mut Value, update: &Value) -> Result<()> {
             }
             machine["workspace"] = json!(workspace);
             machine["projects"][&id] = json!({"git":git,"path":path});
+            if let Some(icon) = existing.get("icon") {
+                machine["projects"][&id]["icon"] = icon.clone();
+            }
             if automatic && (existing.is_null() || existing["reuse_existing"] == true) {
                 machine["projects"][&id]["reuse_existing"] = json!(true);
             }
@@ -669,6 +704,84 @@ fn changes(old: &Value, new: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn project_icons_set_reset_preserve_workers_and_validate_configured_targets() {
+        let original=parse("machines: {local: {workers: [{id: w, intent: pause, config: {concurrency: 2}}], projects: {github.com/acme/project: {git: 'git@github.com:acme/project.git', path: '~/project', reuse_existing: true}}}, remote: {projects: {github.com/acme/project: {git: 'git@github.com:acme/project.git', path: '~/project'}}}}\n").unwrap();
+        for host in ["local", "remote"] {
+            let mut doc = original.clone();
+            let mut update = json!({"action":"project-icon","host":host,"project":"github.com/acme/project","icon":"~/Icons/brand.svg"});
+            machine_update(&mut doc, &update).unwrap();
+            assert_eq!(
+                doc["machines"][host]["projects"]["github.com/acme/project"]["icon"],
+                "~/Icons/brand.svg"
+            );
+            assert_eq!(
+                parse(&serde_yaml_ng::to_string(&compact(&doc)).unwrap()).unwrap(),
+                doc
+            );
+            update["icon"] = Value::Null;
+            machine_update(&mut doc, &update).unwrap();
+            assert_eq!(doc, original);
+        }
+        for update in [
+            json!({"action":"project-icon","host":"missing","project":"github.com/acme/project","icon":"icon.png"}),
+            json!({"action":"project-icon","host":"local","project":"github.com/acme/missing","icon":"icon.png"}),
+            json!({"action":"project-icon","host":"local","project":"github.com/acme/project","icon":"https://example.com/icon.png"}),
+            json!({"action":"project-icon","host":"local","project":"github.com/acme/project","icon":true}),
+            json!({"action":"project-icon","host":"local","project":"github.com/acme/project"}),
+        ] {
+            let mut doc = original.clone();
+            assert!(machine_update(&mut doc, &update).is_err());
+            assert_eq!(doc, original);
+        }
+    }
+    #[test]
+    fn project_icons_save_uses_existing_configuration_revision_guard() {
+        let root = tempfile::Builder::new()
+            .prefix(".hb-project-icon-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let ctx = Context {
+            home: root.path().to_owned(),
+            state: root.path().to_owned(),
+            desired: root.path().join("fleet.yaml"),
+            path: root.path().join("issues.db"),
+            binary: std::env::current_exe().unwrap(),
+            node: "test".into(),
+            stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        fs::write(&ctx.desired,"machines: {local: {projects: {github.com/acme/project: {git: 'git@github.com:acme/project.git', path: '~/project'}}}}\n").unwrap();
+        let current = request(&ctx, &json!({})).unwrap();
+        let update = json!({"action":"project-icon","host":"local","project":"github.com/acme/project","icon":"assets/brand.svg"});
+        let saved = request(
+            &ctx,
+            &json!({"revision":current["revision"],"save":true,"machine_update":update}),
+        )
+        .unwrap();
+        assert_eq!(
+            saved["document"]["machines"]["local"]["projects"]["github.com/acme/project"]["icon"],
+            "assets/brand.svg"
+        );
+        let mut reset = update;
+        reset["icon"] = Value::Null;
+        assert!(
+            request(
+                &ctx,
+                &json!({"revision":current["revision"],"save":true,"machine_update":reset})
+            )
+            .is_err()
+        );
+        let reset = request(
+            &ctx,
+            &json!({"revision":saved["revision"],"save":true,"machine_update":reset}),
+        )
+        .unwrap();
+        assert!(
+            reset["document"]["machines"]["local"]["projects"]["github.com/acme/project"]
+                .get("icon")
+                .is_none()
+        );
+    }
+    #[test]
     fn peer_sync_addresses_survive_configuration_round_trips() {
         let doc = parse(
             "machines:\n  a: {sync_address: a.box.internal}\n  b: {sync_address: 10.100.15.63}\n",
@@ -717,11 +830,15 @@ mod tests {
 
     #[test]
     fn editing_checkout_preserves_workers_and_rejects_identity_changes() {
-        let mut doc = parse("machines: {local: {workers: [{id: w, intent: pause, config: {projects: [github.com/acme/atlas], directory: /custom/atlas}}], projects: {github.com/acme/atlas: {git: 'git@github.com:acme/atlas.git', path: '~/old/atlas'}}}}\n").unwrap();
+        let mut doc = parse("machines: {local: {workers: [{id: w, intent: pause, config: {projects: [github.com/acme/atlas], directory: /custom/atlas}}], projects: {github.com/acme/atlas: {git: 'git@github.com:acme/atlas.git', path: '~/old/atlas', icon: 'assets/brand.svg'}}}}\n").unwrap();
         let workers = doc["machines"]["local"]["workers"].clone();
         let update = json!({"host":"local","action":"edit-project","project":"github.com/acme/atlas","git":"https://github.com/acme/atlas.git","path":"~/new/atlas","workspace":"~/new"});
         machine_update(&mut doc, &update).unwrap();
         assert_eq!(doc["machines"]["local"]["workers"], workers);
+        assert_eq!(
+            doc["machines"]["local"]["projects"]["github.com/acme/atlas"]["icon"],
+            "assets/brand.svg"
+        );
         assert_eq!(
             doc["machines"]["local"]["projects"]["github.com/acme/atlas"]["path"],
             "~/new/atlas"

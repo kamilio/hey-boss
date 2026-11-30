@@ -21,6 +21,9 @@ pub(in crate::fleet::native) fn request(ctx: &Context, request: &Value) -> Resul
                 ["local", &ctx.node, &crate::issues::identity::host()].contains(&host)
             };
             if local {
+                if request["action"] == "icon" {
+                    return super::super::project_icons::request(ctx, request);
+                }
                 return Ok(crate::agent_sessions::request(
                     &ctx.state,
                     &ctx.binary,

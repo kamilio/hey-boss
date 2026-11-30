@@ -20,6 +20,7 @@ default-members = ["packages/hey-proxy", ".", "packages/hey-gh", "packages/hey-b
 resolver = "3"
 
 [dependencies]
+regex = "1"
 hey-gh = { version = "0.1.0", path = "packages/hey-gh" }
 hey-boss-sync = { path = "packages/hey-boss-sync" }
 hey-boss-secrets = { path = "packages/hey-boss-secrets" }
@@ -65,7 +66,6 @@ incremental = true
 strip = true
 
 [dev-dependencies]
-regex = "1"
 uuid = { version = "1", features = ["v4"] }
 
 [[example]]

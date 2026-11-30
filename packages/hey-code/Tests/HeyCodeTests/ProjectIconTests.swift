@@ -32,6 +32,160 @@ final class ProjectIconTests: XCTestCase {
         }
         return bytes
     }
+    private func owner(_ root: URL, icons: [String: Any]) async throws -> NativeAgentExecution {
+        let executable = root.appendingPathComponent("owner")
+        let script = #"""
+        #!/usr/bin/ruby
+        require 'json'
+        input = JSON.parse(STDIN.read)
+        File.open(File.join(__dir__, 'calls.jsonl'), 'a') { |f| f.puts(JSON.generate({'args'=>ARGV, 'input'=>input})) }
+        active = File.join(__dir__, 'active')
+        begin
+          Dir.mkdir(active)
+        rescue Errno::EEXIST
+          File.write(File.join(__dir__, 'overlap'), 'parallel icon process')
+        end
+        begin
+          sleep 0.01 while File.exist?(File.join(__dir__, 'hold'))
+          sleep 0.05
+          icons = JSON.parse(File.read(File.join(__dir__, 'icons.json')))[input['project']]
+          if icons == 'unavailable'
+            STDERR.puts('Owner unavailable'); exit 7
+          end
+          puts JSON.generate({'ok'=>true, 'icon'=>icons && icons[input.fetch('after', 0)]})
+        ensure
+          Dir.rmdir(active) rescue nil
+        end
+        """#
+        try Data(script.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        try JSONSerialization.data(withJSONObject: icons).write(to: root.appendingPathComponent("icons.json"))
+        return NativeAgentExecution(store: try await HistoryStore(path: ":memory:"), executable: executable)
+    }
+    private func ownerCalls(_ root: URL) throws -> [[String: Any]] {
+        try String(contentsOf: root.appendingPathComponent("calls.jsonl"), encoding: .utf8).split(separator: "\n").map {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }
+    }
+    func testLocalOwnerUsesConfiguredIconAndRemoteOwnerUsesTransportWithSameThumbnail() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        try png(root.appendingPathComponent("favicon.png"), red: 1, green: 0)
+        try png(root.appendingPathComponent("owner.png"), red: 0, green: 1, height: 64)
+        let icon: [String: Any] = ["data": try Data(contentsOf: root.appendingPathComponent("owner.png")).base64EncodedString(), "extension": "png", "next": 1]
+        let execution = try await owner(root, icons: ["owner/local": [icon], "owner/remote": [icon]])
+        let cache = ProjectIconCache(execution: execution)
+        for local in [true, false] {
+            var project = project(root)
+            project.localFilesAvailable = local
+            if local { project.path = root.appendingPathComponent("different-viewer-path").path }
+            project.iconSource = ProjectIconSource(nodeId: local ? "local-node" : "remote-node", repository: local ? "owner/local" : "owner/remote", cwd: root.path, icon: local ? "owner.png" : root.appendingPathComponent("favicon.png").path)
+            let entry = await cache.entry(for: .init(project))
+            let image = try XCTUnwrap(entry?.image), gray = try XCTUnwrap(entry?.grayscale)
+            XCTAssertEqual(image.width, 48); XCTAssertEqual(image.height, 24)
+            XCTAssertGreaterThan(try pixel(image)[1], 240, "The owning machine supplies the icon, even when its configured path exists on this Mac")
+            let sample = try pixel(gray)
+            XCTAssertLessThanOrEqual(abs(Int(sample[0]) - Int(sample[1])), 1)
+            _ = await cache.entry(for: .init(project))
+        }
+        let calls = try ownerCalls(root)
+        XCTAssertEqual(calls.count, 1, "Local owner discovery does not launch a CLI")
+        XCTAssertEqual(calls[0]["args"] as? [String], ["agent", "icon", "--host", "remote-node"])
+        let input = try XCTUnwrap(calls[0]["input"] as? [String: Any])
+        XCTAssertEqual(input["cwd"] as? String, root.path)
+        XCTAssertNil(input["icon"], "Configured paths are resolved against owner configuration, not accepted as arbitrary read requests")
+        var override = project(root, icon: root.appendingPathComponent("favicon.png").path)
+        override.localFilesAvailable = false
+        override.iconSource = ProjectIconSource(nodeId: "remote-node", repository: "owner/remote", cwd: root.path, icon: "remote.png")
+        let image = await cache.entry(for: .init(override))?.image
+        XCTAssertGreaterThan(try pixel(XCTUnwrap(image))[0], 240)
+        XCTAssertEqual(try ownerCalls(root).count, 1, "An explicit viewer-local override needs no owner process")
+    }
+    func testOwnerLoadsCoalesceSerializeAndInvalidateWithMetadata() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        try png(root.appendingPathComponent("icon.png"), red: 0, green: 1)
+        let icon: [String: Any] = ["data": try Data(contentsOf: root.appendingPathComponent("icon.png")).base64EncodedString(), "extension": "png", "next": 1]
+        let execution = try await owner(root, icons: ["owner/one": [icon], "owner/two": [icon]])
+        let cache = ProjectIconCache(execution: execution)
+        var first = project(root); first.localFilesAvailable = false
+        first.iconSource = ProjectIconSource(nodeId: "remote-node", repository: "owner/one", cwd: root.path, icon: nil)
+        var second = first; second.iconSource?.repository = "owner/two"
+        let firstKey = ProjectIconCache.Key(first), secondKey = ProjectIconCache.Key(second)
+        async let one = cache.entry(for: firstKey)
+        async let duplicate = cache.entry(for: firstKey)
+        async let two = cache.entry(for: secondKey)
+        let images = await [one, duplicate, two]
+        XCTAssertTrue(images.allSatisfy { $0?.image != nil })
+        XCTAssertEqual(try ownerCalls(root).count, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("overlap").path), "Actor reentrancy must not launch simultaneous icon processes")
+        first.iconSource?.icon = "brand/new.png"
+        XCTAssertNotEqual(firstKey, ProjectIconCache.Key(first))
+        _ = await cache.entry(for: .init(first))
+        XCTAssertEqual(try ownerCalls(root).count, 3, "Owner icon metadata changes invalidate the cached thumbnail")
+        var moved = first; moved.iconSource?.cwd = "/different/checkout"
+        XCTAssertNotEqual(ProjectIconCache.Key(first), ProjectIconCache.Key(moved))
+        moved = first; moved.iconSource?.nodeId = "other-node"
+        XCTAssertNotEqual(ProjectIconCache.Key(first), ProjectIconCache.Key(moved))
+    }
+    func testMalformedOwnerIconAdvancesAndUnavailableOwnerNeverUsesMacCheckout() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        try png(root.appendingPathComponent("favicon.png"), red: 1, green: 0)
+        let svg = Data(##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 16"><rect width="32" height="16" fill="#00ff00"/></svg>"##.utf8)
+        let execution = try await owner(root, icons: [
+            "owner/fallback": [["data": Data("invalid PNG".utf8).base64EncodedString(), "extension": "png", "next": 1], ["data": svg.base64EncodedString(), "extension": "svg", "next": 2]],
+            "owner/offline": "unavailable", "owner/offline-other": "unavailable"
+        ])
+        let cache = ProjectIconCache(execution: execution)
+        var project = project(root); project.localFilesAvailable = false
+        project.iconSource = ProjectIconSource(nodeId: "remote-node", repository: "owner/fallback", cwd: root.path, icon: "favicon.png")
+        let image = await cache.entry(for: .init(project))?.image
+        let bitmap = try XCTUnwrap(image)
+        XCTAssertEqual(bitmap.width, 48); XCTAssertEqual(bitmap.height, 24)
+        XCTAssertGreaterThan(try pixel(bitmap)[1], 240)
+        XCTAssertEqual(try ownerCalls(root).compactMap { ($0["input"] as? [String: Any])?["after"] as? Int }, [0, 1])
+        project.iconSource?.repository = "owner/offline"
+        let failed = await cache.entry(for: .init(project))
+        XCTAssertNil(failed?.image)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(failed).expires - ProcessInfo.processInfo.systemUptime, 10)
+        _ = await cache.entry(for: .init(project))
+        XCTAssertEqual(try ownerCalls(root).count, 3, "Failures are briefly cached rather than relaunched for every visible row")
+        project.iconSource?.repository = "owner/offline-other"
+        let otherOffline = await cache.entry(for: .init(project))
+        XCTAssertNil(otherOffline?.image)
+        XCTAssertEqual(try ownerCalls(root).count, 3, "Other projects on the same offline owner share its short transport cooldown")
+        project.iconSource?.repository = "owner/fallback"; project.iconSource?.nodeId = "healthy-node"
+        let healthy = await cache.entry(for: .init(project))
+        XCTAssertNotNil(healthy?.image)
+        XCTAssertEqual(try ownerCalls(root).count, 5, "One unavailable node must not block another owner")
+    }
+    func testCancelledWaitingRowsDoNotFetchAndLocalIconsBypassRemoteWait() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        try png(root.appendingPathComponent("favicon.png"), red: 0, green: 1)
+        let icon: [String: Any] = ["data": try Data(contentsOf: root.appendingPathComponent("favicon.png")).base64EncodedString(), "extension": "png", "next": 1]
+        let execution = try await owner(root, icons: ["owner/first": [icon], "owner/cancelled": [icon]])
+        let cache = ProjectIconCache(execution: execution)
+        var remote = project(root); remote.localFilesAvailable = false
+        remote.iconSource = ProjectIconSource(nodeId: "remote-node", repository: "owner/first", cwd: root.path, icon: nil)
+        let hold = root.appendingPathComponent("hold")
+        try Data().write(to: hold)
+        defer { try? FileManager.default.removeItem(at: hold) }
+        let firstKey = ProjectIconCache.Key(remote)
+        let first = Task { await cache.entry(for: firstKey) }
+        for _ in 0..<100 {
+            if FileManager.default.fileExists(atPath: root.appendingPathComponent("calls.jsonl").path) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        remote.iconSource?.repository = "owner/cancelled"
+        let secondKey = ProjectIconCache.Key(remote)
+        let cancelled = Task { await cache.entry(for: secondKey) }
+        try await Task.sleep(for: .milliseconds(20)); cancelled.cancel()
+        let local = await cache.entry(for: .init(project(root)))
+        XCTAssertNotNil(local?.image, "Local discovery must finish before the held remote process")
+        XCTAssertEqual(try ownerCalls(root).count, 1)
+        try FileManager.default.removeItem(at: hold)
+        let loaded = await first.value, skipped = await cancelled.value
+        XCTAssertNotNil(loaded?.image); XCTAssertNil(skipped)
+        XCTAssertEqual(try ownerCalls(root).count, 1, "A cancelled recycled row must not launch a queued owner request")
+    }
     func testExplicitIconPrecedesFaviconAndMissingOverrideFallsBack() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         try png(root.appendingPathComponent("custom.png"), red: 1, green: 0, height: 64)

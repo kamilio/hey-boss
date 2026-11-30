@@ -1,16 +1,19 @@
 //! Real owner processes across the configured supervisor/companion transport.
 #[path = "support/fleet_tunnel.rs"]
 mod fleet_tunnel;
+#[path = "support/projects.rs"]
+mod projects;
 #[path = "support/worker_fixtures.rs"]
 mod worker_fixtures;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use fleet_tunnel::Fleet;
 use serde_json::{Value, json};
 use std::{
     fs,
     io::Write,
     os::unix::{fs::PermissionsExt, net::UnixStream},
-    process::Stdio,
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -199,6 +202,201 @@ impl Drop for Fixture {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn configured_project_icons_match_local_and_remote_owner_checkouts_without_sessions() {
+    const PROJECT: &str = "github.com/fixture/chat-icons";
+    let source = tempfile::Builder::new()
+        .prefix(".icon-fleet-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
+    let wrapper = source.path().join("hey-boss");
+    let binary = env!("CARGO_BIN_EXE_hey-boss").replace('\'', "'\\''");
+    // The shared tunnel fixture otherwise uses legacy desired.json, which does
+    // not prepare configured checkouts. Keep this test on the real YAML path.
+    fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nexport HEY_BOSS_FLEET_DESIRED=\"$HEY_BOSS_FLEET_STATE/fleet.yaml\"\nexec '{binary}' \"$@\"\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut fleet = Fleet::with_binary(&wrapper, "Project icons", "codex:project-icons");
+    let mut machines = json!({});
+    for (side, host, color) in [
+        ("main", "local", "red"),
+        ("peer", "fixture.invalid", "green"),
+    ] {
+        projects::seed(&fleet.root.join(side).join("issues.db"), &[PROJECT]);
+        let checkout = fleet.root.join(side).join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        for args in [
+            vec!["init", "--quiet"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/fixture/chat-icons.git",
+            ],
+            vec![
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "--no-verify",
+                "-m",
+                "Fixture",
+            ],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&checkout)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(
+            checkout.join("brand.svg"),
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><invalid-{side}"#),
+        )
+        .unwrap();
+        fs::write(checkout.join("favicon.svg"), format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="{color}"/></svg>"#)).unwrap();
+        machines[host] = json!({"workers":[],"projects":{PROJECT:{"git":"https://github.com/fixture/chat-icons.git","path":checkout,"icon":"brand.svg"}}});
+        fs::write(fleet.root.join(side).join("fleet.yaml"), "machines: {}\n").unwrap();
+    }
+    fs::write(
+        fleet.root.join("main/fleet.yaml"),
+        json!({"machines":machines}).to_string(),
+    )
+    .unwrap();
+    fleet.start();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let targets = loop {
+        let value = fleet.cli("main", &["agent", "targets"], 0);
+        let targets = value["targets"].as_array().unwrap();
+        if targets.len() == 2 && targets.iter().all(|target| target["available"] == true) {
+            break targets.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Configured checkouts did not settle: {value}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    let request = |side: &str, host: &str, payload: Value, success: bool| {
+        let mut child = fleet
+            .command(side, &["agent", "icon", "--host", host])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{host}: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if success {
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        } else {
+            Value::Null
+        }
+    };
+    for (side, host) in [("main", "local"), ("peer", "fixture.invalid")] {
+        let target = targets
+            .iter()
+            .find(|target| target["host"] == host)
+            .unwrap();
+        let checkout = fleet.root.join(side).join("checkout");
+        assert_eq!(target["repository"], PROJECT);
+        assert_eq!(target["cwd"], checkout.to_str().unwrap());
+        assert_eq!(target["icon"], "brand.svg");
+        assert!(!target["node_id"].as_str().unwrap().is_empty());
+        let owner_targets = fleet.cli(side, &["agent", "targets"], 0);
+        assert!(
+            owner_targets["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|owner| owner["id"] == target["id"] && owner["node_id"] == target["node_id"])
+        );
+        // Both fixture sides have the same hardware node ID. The alias forces
+        // the companion roundtrip; the owner-local call uses the immutable ID.
+        let first = request(
+            "main",
+            host,
+            json!({"project":PROJECT,"cwd":checkout,"after":0}),
+            true,
+        );
+        let local = request(
+            side,
+            target["node_id"].as_str().unwrap(),
+            json!({"project":PROJECT,"cwd":checkout,"after":0}),
+            true,
+        );
+        assert_eq!(first, local);
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["icon"]["extension"], "svg");
+        assert_eq!(
+            STANDARD
+                .decode(first["icon"]["data"].as_str().unwrap())
+                .unwrap(),
+            fs::read(checkout.join("brand.svg")).unwrap()
+        );
+        let cursor = first["icon"]["next"].as_u64().unwrap();
+        assert!(cursor > 0);
+        let fallback = request(
+            "main",
+            host,
+            json!({"project":PROJECT,"cwd":checkout,"after":cursor}),
+            true,
+        );
+        assert_eq!(
+            STANDARD
+                .decode(fallback["icon"]["data"].as_str().unwrap())
+                .unwrap(),
+            fs::read(checkout.join("favicon.svg")).unwrap()
+        );
+        let next = fallback["icon"]["next"].as_u64().unwrap();
+        assert!(next > cursor);
+        let end = request(
+            "main",
+            host,
+            json!({"project":PROJECT,"cwd":checkout,"after":next}),
+            true,
+        );
+        assert_eq!(end, json!({"ok":true,"icon":null}));
+        request(
+            "main",
+            host,
+            json!({"project":PROJECT,"cwd":fleet.root.join(side),"after":0}),
+            false,
+        );
+        assert_eq!(
+            fleet.sql(
+                side,
+                "SELECT (SELECT count(*) FROM issue_workers),(SELECT count(*) FROM worker_runs)"
+            ),
+            json!([[0, 0]])
+        );
+        assert!(
+            !fleet
+                .root
+                .join(side)
+                .join("agent-sessions/sessions.db")
+                .exists(),
+            "Icon reads must not open an agent session store"
+        );
     }
 }
 

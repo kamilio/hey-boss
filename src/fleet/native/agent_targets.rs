@@ -114,6 +114,7 @@ fn append(
         result["targets"].as_array_mut().unwrap().push(json!({
             "id":format!("checkout:{}",super::context::hash(&json!([node,cwd]))),
             "node_id":node,"host":host,"cwd":cwd,"repository":repository,
+            "icon":spec["icon"],
             "title":repository.rsplit('/').next().unwrap_or(repository),
             "available":error.is_none(),"error":error
         }));
@@ -185,6 +186,22 @@ fn merge_local(mut remote: Value, mut local: Value, node: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn project_icons_target_metadata_keeps_remote_paths_and_receipts() {
+        let (mut spec, receipt) = definitions("/remote/home/project");
+        let machine = json!({"node":"remote-node","state":"connected","agent_sessions_v1":true});
+        let mut result = json!({"targets":[],"errors":[]});
+        append(&mut result, "remote", &machine, &spec, &receipt, false);
+        let original = result["targets"][0].clone();
+        assert!(original["icon"].is_null());
+        spec["github.com/acme/project"]["icon"] = json!("~/PrivateIcons/brand.svg");
+        append(&mut result, "remote", &machine, &spec, &receipt, false);
+        assert_eq!(result["targets"][1]["id"], original["id"]);
+        assert_eq!(result["targets"][1]["available"], true);
+        assert_eq!(result["targets"][1]["icon"], "~/PrivateIcons/brand.svg");
+        assert_eq!(result["targets"][1]["cwd"], "/remote/home/project");
+        assert!(result["errors"].as_array().unwrap().is_empty());
+    }
 
     #[test]
     fn agent_targets_inventory_is_local_and_cached_without_workers_or_new_config() {

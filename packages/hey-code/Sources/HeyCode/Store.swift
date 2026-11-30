@@ -1,6 +1,12 @@
 import Foundation
 import HeyCodeCore
 
+public struct ProjectIconSource: Codable, Hashable, Sendable {
+    public var nodeId: String
+    public var repository: String
+    public var cwd: String
+    public var icon: String?
+}
 public struct Project: Codable, Identifiable, Hashable, Sendable {
     public var id: String
     public var title: String
@@ -8,6 +14,7 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     public var environment: String
     public var iconPath: String?
     public var localFilesAvailable: Bool?
+    public var iconSource: ProjectIconSource?
 }
 public struct Goal: Codable, Sendable, Equatable {
     public var objective: String

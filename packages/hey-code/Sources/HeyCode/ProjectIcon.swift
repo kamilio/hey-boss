@@ -4,14 +4,25 @@ import ImageIO
 import CoreText
 import os
 
-// File discovery and rasterization stay off the UI executor. The serial actor also
-// coalesces simultaneous requests: the first fills the cache before the next reads it.
+// Discovery and rasterization stay off the UI executor. One shared owner task
+// limits CLI reads; waiting rows recheck cancellation and cache before proceeding.
 actor ProjectIconCache {
     static let shared = ProjectIconCache()
+    private var execution: NativeAgentExecution?
+    private var ownerLoad: Task<Entry, Never>?
+    private var failedOwners: [String: TimeInterval] = [:]
+    init(execution: NativeAgentExecution? = nil) { self.execution = execution }
+    func connect(_ execution: NativeAgentExecution) { self.execution = execution }
     struct Key: Hashable {
         let path: String
         let iconPath: String?
-        init(_ project: Project) { path = project.localFilesAvailable == false ? "" : project.path; iconPath = project.iconPath }
+        let source: ProjectIconSource?
+        let localSource: Bool
+        init(_ project: Project) {
+            path = project.localFilesAvailable == false || project.iconSource != nil && project.localFilesAvailable != true ? "" : project.path
+            iconPath = project.iconPath; source = project.iconSource
+            localSource = project.iconSource != nil && project.localFilesAvailable == true
+        }
     }
     struct Entry { let image: CGImage?; let grayscale: CGImage?; let expires: TimeInterval; var used: TimeInterval }
     nonisolated private let entries = OSAllocatedUnfairLock(initialState: [Key: Entry]())
@@ -22,16 +33,63 @@ actor ProjectIconCache {
             entry.used = now; entries[key] = entry; return entry
         }
     }
-    func entry(for key: Key) -> Entry? {
+    func entry(for key: Key) async -> Entry? {
         guard !Task.isCancelled else { return nil }
         if let entry = cached(for: key) { return entry }
         // LazyCollection.first evaluates the winning transform twice; consume it once.
-        var images = Self.candidates(key).lazy.compactMap(Self.load).makeIterator()
-        let image = images.next() ?? Self.sourceIcon(key)
+        let localDiscovery = key.source == nil || key.localSource
+        var images = Self.candidates(key, includeFallback: localDiscovery).lazy.compactMap(Self.load).makeIterator()
+        let local = images.next() ?? (localDiscovery ? Self.sourceIcon(key) : nil)
+        if local != nil || localDiscovery { return save(key, image: local) }
+        while let task = ownerLoad {
+            _ = await task.value
+            guard !Task.isCancelled else { return nil }
+            if let entry = cached(for: key) { return entry }
+        }
+        guard !Task.isCancelled else { return nil }
+        let task = Task {
+            let entry = await loadOwner(key)
+            ownerLoad = nil
+            return entry
+        }
+        ownerLoad = task
+        return await task.value
+    }
+    private func loadOwner(_ key: Key) async -> Entry {
+        var image: CGImage?
+        var unavailable = false
+        if let source = key.source, let execution {
+            if failedOwners[source.nodeId, default: 0] > ProcessInfo.processInfo.systemUptime {
+                return save(key, image: entries.withLock { $0[key]?.image }, lifetime: 10)
+            }
+            var after = 0
+            // The owner has a finite candidate list. Invalid images advance without
+            // ever interpreting the returned extension or owner path as a local URL.
+            for _ in 0..<64 {
+                do {
+                    guard let icon = try await execution.projectIcon(source, after: after), icon.next > after else { break }
+                    image = Self.decode(icon.data, extension: icon.fileExtension)
+                    if image != nil { break }
+                    after = icon.next
+                } catch {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    failedOwners = failedOwners.filter { $0.value > now }
+                    failedOwners[source.nodeId] = now + 10
+                    unavailable = true
+                    break
+                }
+            }
+        } else {
+            unavailable = true
+        }
+        if unavailable { image = entries.withLock { $0[key]?.image } }
+        return save(key, image: image, lifetime: unavailable || image == nil ? 10 : 60)
+    }
+    private func save(_ key: Key, image: CGImage?, lifetime: TimeInterval? = nil) -> Entry {
         let grayscale = image.flatMap(Self.grayscale)
         return entries.withLock { entries in
             let now = ProcessInfo.processInfo.systemUptime
-            let entry = Entry(image: image, grayscale: grayscale, expires: now + 60, used: now)
+            let entry = Entry(image: image, grayscale: grayscale, expires: now + (lifetime ?? (image == nil ? 10 : 60)), used: now)
             entries[key] = entry
             if entries.count > 512, let oldest = entries.min(by: { $0.value.used < $1.value.used })?.key { entries.removeValue(forKey: oldest) }
             return entry
@@ -51,16 +109,25 @@ actor ProjectIconCache {
         }
         return context.makeImage()
     }
-    private static func candidates(_ key: Key) -> [URL] {
+    private static func candidates(_ key: Key, includeFallback: Bool = true) -> [URL] {
         let root = (key.path as NSString).expandingTildeInPath
-        let localRoot = root.hasPrefix("/") ? URL(fileURLWithPath: root, isDirectory: true) : nil
+        var localRoot = root.hasPrefix("/") ? URL(fileURLWithPath: root, isDirectory: true) : nil
         var urls: [URL] = []
         if let path = key.iconPath, !path.isEmpty {
             let expanded = (path as NSString).expandingTildeInPath
             if expanded.hasPrefix("/") { urls.append(URL(fileURLWithPath: expanded)) }
             else if let localRoot, !expanded.contains("://") { urls.append(localRoot.appendingPathComponent(expanded)) }
         }
-        if let localRoot {
+        if key.localSource, let cwd = key.source?.cwd {
+            let root = (cwd as NSString).expandingTildeInPath
+            localRoot = root.hasPrefix("/") ? URL(fileURLWithPath: root, isDirectory: true) : nil
+        }
+        if key.localSource, let path = key.source?.icon, !path.isEmpty {
+            let expanded = (path as NSString).expandingTildeInPath
+            if expanded.hasPrefix("/") { urls.append(URL(fileURLWithPath: expanded)) }
+            else if let localRoot, !expanded.contains("://") { urls.append(localRoot.appendingPathComponent(expanded)) }
+        }
+        if includeFallback, let localRoot {
             for path in [
                 "favicon.svg", "favicon.ico", "favicon.png",
                 "public/favicon.svg", "public/favicon.ico", "public/favicon.png",
@@ -81,7 +148,7 @@ actor ProjectIconCache {
     // T3 checks source-declared local icons after standard filenames. Read only a
     // bounded prefix, once per cache fill; no source parsing occurs during drawing.
     private static func sourceIcon(_ key: Key) -> CGImage? {
-        let path = (key.path as NSString).expandingTildeInPath
+        let path = ((key.localSource ? key.source?.cwd ?? key.path : key.path) as NSString).expandingTildeInPath
         guard path.hasPrefix("/") else { return nil }
         let root = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
         let prefix = root.path.hasSuffix("/") ? root.path : root.path + "/"
@@ -149,12 +216,16 @@ actor ProjectIconCache {
         var data = Data(count: Int(info.st_size))
         let count = data.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
         guard count == data.count else { return nil }
+        return decode(data, extension: url.pathExtension)
+    }
+    private static func decode(_ data: Data, extension fileExtension: String) -> CGImage? {
+        guard !data.isEmpty, data.count <= 2 * 1024 * 1024 else { return nil }
         let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
         let options: CFDictionary = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 48, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
         // ImageIO returns an empty source for SVG; requesting index zero logs a decode error.
         if let source, CGImageSourceGetCount(source) > 0, let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options) { return thumbnail }
         // An explicit pixel bitmap avoids NSImage's ambient Retina backing scale.
-        guard url.pathExtension.lowercased() == "svg", let vector = NSImage(data: data),
+        guard fileExtension.lowercased() == "svg", let vector = NSImage(data: data),
               vector.size.width.isFinite, vector.size.height.isFinite,
               vector.size.width > 0, vector.size.height > 0 else { return nil }
         let scale = 48 / max(vector.size.width, vector.size.height)

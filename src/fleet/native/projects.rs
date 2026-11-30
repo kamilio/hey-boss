@@ -24,6 +24,8 @@ pub(super) struct Checkout {
     pub path: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reuse_existing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 pub(super) fn default_workspace() -> String {
     "~/Workspace".into()
@@ -39,6 +41,26 @@ pub(super) fn validate_path(path: &str) -> Result<()> {
             .any(|c| matches!(c, Component::ParentDir))
     {
         return Err(invalid("Use an absolute path, ~ or ~/folder, without .."));
+    }
+    Ok(())
+}
+pub(super) fn validate_icon(path: &str) -> Result<()> {
+    let scheme = path.split_once(':').is_some_and(|(prefix, _)| {
+        prefix.starts_with(|c: char| c.is_ascii_alphabetic())
+            && prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    if path.trim().is_empty()
+        || path.len() > 4096
+        || path.chars().any(char::is_control)
+        || scheme
+        || path.starts_with("//")
+        || path.starts_with('~') && !path.starts_with("~/")
+    {
+        return Err(invalid(
+            "Use a checkout-relative, absolute or ~/ icon file path, without a URL",
+        ));
     }
     Ok(())
 }
@@ -287,7 +309,9 @@ pub(super) fn resolved(ctx: &Context) -> Result<Value> {
 }
 
 fn checkout_key(id: &str, spec: &Checkout) -> String {
-    context::hash(&json!({"id":id,"checkout":spec}))
+    let mut checkout = json!(spec);
+    checkout.as_object_mut().unwrap().remove("icon");
+    context::hash(&json!({"id":id,"checkout":checkout}))
 }
 
 pub(super) fn project_status(projects: &Value, resolved: &Value) -> Value {
@@ -389,6 +413,7 @@ pub(super) fn prepare(ctx: &Context, projects: &Value, workers: &Value) -> Resul
                 git: spec.git.clone(),
                 path: path.to_string_lossy().into_owned(),
                 reuse_existing: false,
+                icon: spec.icon.clone(),
             };
             if let Err(error) = checkout(&ctx.home, &id, &chosen) {
                 let error = format!("{id}: {error}");
@@ -438,6 +463,56 @@ pub(super) fn prepare(ctx: &Context, projects: &Value, workers: &Value) -> Resul
 mod tests {
     use super::*;
     #[test]
+    fn project_icons_keep_legacy_checkout_receipts() {
+        for reuse in [false, true] {
+            let mut legacy =
+                json!({"git":"git@github.com:acme/project.git","path":"~/Workspace/project"});
+            if reuse {
+                legacy["reuse_existing"] = json!(true);
+            }
+            let expected =
+                context::hash(&json!({"id":"github.com/acme/project","checkout":legacy}));
+            let mut spec: Checkout = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(checkout_key("github.com/acme/project", &spec), expected);
+            spec.icon = Some("assets/brand.svg".into());
+            assert_eq!(checkout_key("github.com/acme/project", &spec), expected);
+            let status = project_status(
+                &json!({"github.com/acme/project":spec}),
+                &json!({"github.com/acme/project":{"key":expected,"path":"/owner/project"}}),
+            );
+            assert_eq!(
+                status["github.com/acme/project"]["resolved_path"],
+                "/owner/project"
+            );
+        }
+    }
+    #[test]
+    fn project_icons_validate_owner_paths_without_reading_them() {
+        for path in [
+            "assets/project.svg",
+            "/other-machine/icons/project.png",
+            "~/Icons/project.ico",
+            "./图标.svg",
+            "../shared/brand.svg",
+        ] {
+            assert!(validate_icon(path).is_ok(), "{path}");
+        }
+        for path in [
+            "",
+            "  ",
+            "https://example.com/icon.svg",
+            "data:image/png;base64,abc",
+            "file:/private/icon.svg",
+            "//example.com/icon.png",
+            "~someone/icon.png",
+            "bad\nicon.svg",
+            "bad\0icon.svg",
+        ] {
+            assert!(validate_icon(path).is_err(), "{path:?}");
+        }
+        assert!(validate_icon(&"x".repeat(4097)).is_err());
+    }
+    #[test]
     fn automatic_checkout_reuses_matching_home_repo_and_explicit_paths_stay_separate() {
         let (root, ctx, store) = super::super::context::tests::test_context();
         let existing = root.join("right");
@@ -452,6 +527,7 @@ mod tests {
             git: "https://github.com/acme/right.git".into(),
             path: "~/projects/right".into(),
             reuse_existing: true,
+            icon: None,
         };
         assert_eq!(
             resolve_path(&ctx, "github.com/acme/right", &spec, &json!([]), &json!({})).unwrap(),
@@ -518,6 +594,7 @@ mod tests {
             git: "https://github.com/acme/right.git".into(),
             path: "~/projects/right".into(),
             reuse_existing: true,
+            icon: None,
         };
         assert!(
             resolve_path(&ctx, "github.com/acme/right", &spec, &json!([]), &json!({}))
@@ -651,6 +728,7 @@ mod tests {
             git: "git@github.com:acme/right.git".into(),
             path: target.to_str().unwrap().into(),
             reuse_existing: false,
+            icon: None,
         };
         assert!(checkout(&root, "github.com/acme/right", &spec).is_ok());
         assert!(checkout(&root, "github.com/acme/wrong", &spec).is_err());
@@ -661,6 +739,7 @@ mod tests {
             git: spec.git,
             path: plain.to_str().unwrap().into(),
             reuse_existing: false,
+            icon: None,
         };
         assert!(checkout(&root, "github.com/acme/right", &spec).is_err());
         assert_eq!(fs::read_to_string(plain.join("keep")).unwrap(), "data");

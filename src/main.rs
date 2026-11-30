@@ -330,6 +330,11 @@ enum Command {
 enum AgentAction {
     /// List configured local and remote chat checkouts as JSON.
     Targets,
+    /// Read a configured project's icon candidate as JSON; request fields arrive on stdin.
+    Icon {
+        #[arg(long, default_value = "local")]
+        host: String,
+    },
     /// Control an owned local or remote chat, independent of worker capacity.
     Session(agent_session_cli::Options),
     #[command(hide = true)]
@@ -519,6 +524,25 @@ fn run() -> std::io::Result<()> {
     let cli = Cli::parse_from(args).canonicalize();
     // Dispatch utilities and private review captures before database service setup.
     match &cli.command {
+        Command::Agent(AgentAction::Icon { host }) => {
+            use std::io::{IsTerminal, Read};
+            if std::io::stdin().is_terminal() {
+                return Err(std::io::Error::other(
+                    "Supply project, cwd and optional after as JSON on stdin",
+                ));
+            }
+            let mut bytes = Vec::new();
+            std::io::stdin().take(16_385).read_to_end(&mut bytes)?;
+            if bytes.len() > 16_384 {
+                return Err(std::io::Error::other("Project icon request exceeds 16 KiB"));
+            }
+            let request = serde_json::from_slice(&bytes)?;
+            println!(
+                "{}",
+                hey_boss::fleet::project_icon(host, request).map_err(std::io::Error::other)?
+            );
+            return Ok(());
+        }
         Command::Agent(AgentAction::Targets) => {
             println!(
                 "{}",

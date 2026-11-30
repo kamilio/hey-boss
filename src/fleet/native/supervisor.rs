@@ -409,6 +409,9 @@ impl Supervisor {
             ["local", &self.ctx.node, &crate::issues::identity::host()].contains(&host)
         };
         if local {
+            if request["action"] == "icon" {
+                return super::project_icons::request(&self.ctx, request);
+            }
             return Ok(crate::agent_sessions::request(
                 &self.ctx.state,
                 &self.ctx.binary,

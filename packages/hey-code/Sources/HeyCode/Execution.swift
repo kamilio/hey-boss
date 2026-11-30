@@ -71,6 +71,23 @@ public actor NativeAgentExecution {
         let paths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init) + [NSHomeDirectory() + "/.local/bin", NSHomeDirectory() + "/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin"]
         self.executable = executable ?? paths.map { URL(fileURLWithPath: $0).appendingPathComponent("hey-boss") }.first { FileManager.default.isExecutableFile(atPath: $0.path) } ?? URL(fileURLWithPath: "/opt/homebrew/bin/hey-boss")
     }
+    public func connectProjectIcons() async { await ProjectIconCache.shared.connect(self) }
+    struct ProjectIconPayload: Sendable {
+        let data: Data
+        let fileExtension: String
+        let next: Int
+    }
+    func projectIcon(_ source: ProjectIconSource, after: Int) async throws -> ProjectIconPayload? {
+        guard !source.nodeId.isEmpty else { throw CodeError(message: "Project icon owner is missing") }
+        let result = try await run(["agent", "icon", "--host", source.nodeId], input: ["project": source.repository, "cwd": source.cwd, "after": after])
+        if result["icon"] is NSNull { return nil }
+        guard let icon = result["icon"] as? [String: Any] else { throw CodeError(message: "The owner returned an invalid project icon") }
+        guard let encoded = icon["data"] as? String, encoded.utf8.count <= 2_796_204,
+              let data = Data(base64Encoded: encoded), !data.isEmpty, data.count <= 2 * 1024 * 1024,
+              let fileExtension = icon["extension"] as? String,
+              let next = icon["next"] as? Int, next > after else { throw CodeError(message: "The owner returned an invalid project icon") }
+        return ProjectIconPayload(data: data, fileExtension: fileExtension, next: next)
+    }
     @discardableResult public func synchronizeTargets() async throws -> Bool {
         let before: ProjectPage = try await store.call(["op": "projects", "limit": 1])
         let result = try await run(["agent", "targets"], input: [:])

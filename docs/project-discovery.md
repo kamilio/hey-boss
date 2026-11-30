@@ -81,3 +81,10 @@ Worker project settings control whether agents create worktrees. For this projec
 keep `worktree_enabled` and `prs_enabled` disabled: work in the existing checkout,
 commit changes, and push to main. This does not delete old worktrees or interrupt
 agents that are already using them.
+
+Native chat checkout icons use the existing fleet configuration. Set one with
+`hey-boss project icon assets/brand.svg --host devbox --project github.com/acme/project`;
+use `--reset` instead of a path to restore favicon discovery and project initials.
+The host defaults to `local`; the project defaults to the current checkout's Git origin.
+Paths belong to that machine: relative paths start at its checkout, while absolute
+paths and `~/` refer to its filesystem. Icon changes preserve checkout and worker settings.

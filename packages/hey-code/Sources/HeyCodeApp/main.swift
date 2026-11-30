@@ -48,6 +48,7 @@ import HeyCode
             }
             if value("--fixture") == nil {
                 let execution = NativeAgentExecution(store: store)
+                await execution.connectProjectIcons()
                 self.execution = execution; conversation.connectExecution(execution)
                 conversation.executionDidChange = { [weak navigation] in navigation?.updateExecutionThread($0) }
             }
