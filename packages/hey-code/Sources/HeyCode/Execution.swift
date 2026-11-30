@@ -51,6 +51,7 @@ public struct ExecutionSnapshot: Sendable {
     public let requests: [AgentRequest]
     public let active: Bool
     public let hasMore: Bool
+    let ownerAlive: Bool
     public let canSetGoal: Bool
     public let canResume: Bool
     public let error: String?
@@ -200,15 +201,16 @@ public actor NativeAgentExecution {
         let lookup = try await store.json(["op": "threadExecution", "threadId": id])
         guard var execution = lookup["execution"] as? [String: Any] else {
             guard let root = lookup["ownerThreadId"] as? String, root != id, let snapshot = try await refresh(root) else { return nil }
-            return ExecutionSnapshot(requests: [], active: snapshot.active, hasMore: snapshot.hasMore, canSetGoal: false, canResume: false, error: snapshot.error)
+            return ExecutionSnapshot(requests: [], active: snapshot.active, hasMore: snapshot.hasMore, ownerAlive: snapshot.ownerAlive, canSetGoal: false, canResume: false, error: snapshot.error)
         }
         let response = try await call(execution, action: "events", payload: ["after": execution["cursor"] ?? 0, "limit": 200])
-        let result = try await store.json(["op": "applyExecutionEvents", "threadId": id, "response": response])
+        let result = try await store.json(["op": "applyExecutionEvents", "threadId": id, "response": response, "receiptRevision": execution["receiptRevision"] ?? 0])
         execution = result["execution"] as? [String: Any] ?? execution
         let state = execution["state"] as? [String: Any] ?? [:], capabilities = state["capabilities"] as? [String: Any] ?? [:]
         let requests = (execution["requests"] as? [[String: Any]] ?? []).compactMap { AgentRequest.parse($0, provider: state["provider"] as? String ?? "") }
         let phase = execution["phase"] as? String ?? ""
-        return ExecutionSnapshot(requests: requests, active: execution["active"] as? Bool == true, hasMore: response["has_more"] as? Bool == true,
+        return ExecutionSnapshot(requests: requests, active: execution["active"] as? Bool == true, hasMore: execution["hasMore"] as? Bool == true,
+                                 ownerAlive: (response["owner"] as? [String: Any])?["alive"] as? Bool == true,
                                  canSetGoal: capabilities["native_goal"] as? Bool == true, canResume: phase == "stopped" || state["outcome_uncertain"] as? Bool == true || phase == "uncertain", error: execution["error"] as? String ?? (state["outcome_uncertain"] as? Bool == true ? "The agent connection ended with an uncertain outcome." : nil))
     }
     @discardableResult public func reconcilePending() async throws -> [ThreadSummary] {
@@ -253,22 +255,30 @@ public actor NativeAgentExecution {
     }
     private func reconcileHost(_ batch: [(String, [String: Any], [String: Any])]) async -> [ThreadSummary] {
         var changed: [ThreadSummary] = []
-        var refreshed = Set<String>()
-        for (id, execution, command) in batch {
+        for (id, entries) in Dictionary(grouping: batch, by: { $0.0 }) {
             guard !Task.isCancelled else { return changed }
+            let execution = entries[0].1
             do {
-                if let request = command["requestId"] as? String {
+                guard let snapshot = try await refresh(id) else { continue }
+                var inspected = false
+                for (_, _, command) in entries {
+                    guard !Task.isCancelled else { return changed }
+                    // Live owners journal completed receipts. Unacknowledged deliveries and
+                    // dead owners still need inspection: uncertainty may have no journal event.
+                    guard let request = command["requestId"] as? String,
+                          command["status"] as? String == "pending" || !snapshot.ownerAlive else { continue }
                     let response = try await call(execution, action: "inspect", payload: ["request_id": request])
                     if try await record(id, request: request, response: response) == nil { _ = try await submit(id, execution: execution, command: command) }
+                    inspected = true
                 }
-                if refreshed.insert(id).inserted {
-                    _ = try await refresh(id)
-                    let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
-                    if let thread = detail.thread { changed.append(thread) }
-                }
+                // A recovered receipt can describe a turn newer than the first event page.
+                if inspected { _ = try await refresh(id) }
+                let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
+                if let thread = detail.thread { changed.append(thread) }
             } catch {
                 // A never-acknowledged start can legitimately have no owner yet. Retrying its ID is idempotent.
-                if command["status"] as? String == "pending", command["action"] as? String == "start", error.localizedDescription.contains("Session is not started") {
+                if error.localizedDescription.contains("Session is not started"),
+                   let (_, _, command) = entries.first(where: { $0.2["status"] as? String == "pending" && $0.2["action"] as? String == "start" }) {
                     _ = try? await submit(id, execution: execution, command: command)
                 }
                 return changed

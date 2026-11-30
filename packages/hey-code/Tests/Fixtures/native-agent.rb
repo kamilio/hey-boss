@@ -12,6 +12,14 @@ if args == ['agent', 'targets']
 end
 session = args[args.index('--session') + 1]
 action = args.last
+missing = File.join(__dir__, 'session-not-started')
+if File.exist?(missing)
+  if action == 'start'
+    File.delete(missing)
+  else
+    STDERR.puts('Session is not started'); exit 7
+  end
+end
 File.open(File.join(__dir__, 'state.json'), File::RDWR | File::CREAT, 0600) do |f|
   f.flock(File::LOCK_EX)
   source = f.read
@@ -22,10 +30,14 @@ File.open(File.join(__dir__, 'state.json'), File::RDWR | File::CREAT, 0600) do |
     result.merge!(JSON.parse(File.read(File.join(__dir__, 'response.json'))))
   end
   if action == 'events'
+    if result['events_error']
+      STDERR.puts(result['events_error']); exit 7
+    end
     after = input.fetch('after', 0)
-    result['events'] = result.fetch('events', []).select { |e| e['sequence'] > after }
+    events = result.fetch('events', []).select { |e| e['sequence'] > after }
+    result['events'] = events.first(input.fetch('limit', 200))
     result['cursor'] = result['events'].last&.fetch('sequence') || after
-    result['has_more'] = false
+    result['has_more'] = events.length > result['events'].length
     sleep 0.05
   elsif action == 'inspect'
     result['receipt'] = saved['receipts'][input['request_id']]
@@ -33,6 +45,11 @@ File.open(File.join(__dir__, 'state.json'), File::RDWR | File::CREAT, 0600) do |
     status = (action == 'prompt' && File.exist?(File.join(__dir__, 'queue')) || action == 'start' && File.exist?(File.join(__dir__, 'starting'))) ? 'queued' : 'completed'
     saved['receipts'][input['request_id']] ||= {'request_id'=>input['request_id'], 'status'=>status}
     result['receipt'] = saved['receipts'][input['request_id']]
+  end
+  recovered = File.join(__dir__, 'after-recovery.json')
+  if ['inspect', 'prompt'].include?(action) && result.dig('receipt', 'status') == 'completed' && File.exist?(recovered)
+    result.merge!(JSON.parse(File.read(recovered)))
+    File.rename(recovered, File.join(__dir__, 'response.json'))
   end
   f.rewind; f.write(JSON.generate(saved)); f.truncate(f.pos)
   if action == 'prompt' && File.exist?(File.join(__dir__, 'lose-response'))

@@ -186,6 +186,132 @@ final class ExecutionTests: XCTestCase {
         XCTAssertTrue(log.contains { ($0["input"] as? [String: Any])?["request_id"] as? String == "later-pending" })
         XCTAssertFalse(log.contains { (($0["input"] as? [String: Any])?["request_id"] as? String ?? "").hasPrefix("uncertain-") })
     }
+    func testQueuedRecoveryUsesOneEventPageInsteadOfInspectingEveryCommand() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try await state(store)
+        var receipts: [String: Any] = [:], completions: [[String: Any]] = []
+        for index in 0..<64 {
+            let request = "queued-\(index)", receipt: [String: Any] = ["request_id": request, "status": "queued"]
+            _ = try await store.json(["op": "enqueueExecution", "threadId": "t", "requestId": request, "action": "queue", "payload": ["text": "Message \(index)"]])
+            _ = try await store.json(["op": "executionReceipt", "threadId": "t", "requestId": request, "receipt": receipt])
+            receipts[request] = receipt
+            completions.append(["sequence": 201 + index, "event": ["Command": ["request_id": request, "status": "completed"]]])
+        }
+        try JSONSerialization.data(withJSONObject: ["receipts": receipts]).write(to: directory.appendingPathComponent("state.json"))
+        let start = ContinuousClock.now
+        let queued = try await execution.reconcilePending()
+        print("NATIVE_QUEUED_RECOVERY commands=64 duration=\(start.duration(to: .now)) calls=\(try calls(directory).count)")
+        XCTAssertEqual(queued.first?.status, "queued")
+        XCTAssertEqual(try calls(directory).compactMap { ($0["args"] as? [String])?.last }, ["events"])
+        let deltas = (1...200).map { ["sequence": $0, "event": ["TextDelta": ["text": "stream "]]] as [String: Any] }
+        try JSONSerialization.data(withJSONObject: ["events": deltas + completions]).write(to: directory.appendingPathComponent("response.json"))
+        _ = try await execution.reconcilePending()
+        let pending = try await store.json(["op": "executionCommands", "threadId": "t", "limit": 80])
+        XCTAssertEqual((pending["commands"] as? [Any])?.count, 64, "Receipts beyond the first bounded page remain pending")
+        let finished = try await execution.reconcilePending()
+        XCTAssertEqual(finished.first?.status, "idle")
+        let settled = try await store.json(["op": "executionCommands", "threadId": "t", "limit": 80])
+        XCTAssertEqual((settled["commands"] as? [Any])?.count, 0)
+        let log = try calls(directory)
+        XCTAssertEqual(log.compactMap { ($0["args"] as? [String])?.last }, ["events", "events", "events"])
+        XCTAssertEqual(log.compactMap { ($0["input"] as? [String: Any])?["after"] as? Int }, [0, 0, 200])
+    }
+    func testDeadOrUnknownOwnerStillInspectsAcknowledgedCommands() async throws {
+        for owner: Any in [["alive": false], NSNull()] {
+            let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+            try await state(store)
+            var receipts: [String: Any] = [:]
+            for status in ["queued", "running"] {
+                _ = try await store.json(["op": "enqueueExecution", "threadId": "t", "requestId": status, "action": "prompt", "payload": ["text": status]])
+                _ = try await store.json(["op": "executionReceipt", "threadId": "t", "requestId": status, "receipt": ["request_id": status, "status": status]])
+                receipts[status] = ["request_id": status, "status": "uncertain", "error": "Owner ended before acknowledgement"]
+            }
+            try JSONSerialization.data(withJSONObject: ["receipts": receipts]).write(to: directory.appendingPathComponent("state.json"))
+            try JSONSerialization.data(withJSONObject: ["owner": owner]).write(to: directory.appendingPathComponent("response.json"))
+            let changed = try await execution.reconcilePending()
+            XCTAssertEqual(changed.first?.status, "idle", "The returned summary must include inspected receipts")
+            let saved = try await store.json(["op": "executionCommands", "threadId": "t"])
+            XCTAssertEqual((saved["commands"] as? [[String: Any]])?.compactMap { $0["status"] as? String }, ["uncertain", "uncertain"])
+            _ = try await execution.reconcilePending()
+            XCTAssertEqual(try calls(directory).compactMap { ($0["args"] as? [String])?.last }, ["events", "inspect", "inspect", "events"], "Uncertain deliveries must not be replayed")
+        }
+    }
+    func testMissingOwnerRetriesSavedStartEvenWhenAnotherCommandPrecedesIt() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try await store.json(["op": "enqueueExecution", "threadId": "t", "requestId": "message", "action": "prompt", "payload": ["text": "Keep this identity"]])
+        _ = try await store.json(["op": "enqueueExecution", "threadId": "t", "requestId": "startup", "action": "start", "payload": ["launch": ["provider": "codex", "cwd": "/owner/project"]]])
+        try Data().write(to: directory.appendingPathComponent("session-not-started"))
+        _ = try await execution.reconcilePending()
+        _ = try await execution.reconcilePending()
+        let log = try calls(directory)
+        XCTAssertEqual(log.compactMap { ($0["args"] as? [String])?.last }, ["events", "start", "events", "inspect", "prompt", "events"])
+        XCTAssertEqual(log.filter { ($0["args"] as? [String])?.last == "start" }.compactMap { ($0["input"] as? [String: Any])?["request_id"] as? String }, ["startup"])
+        XCTAssertEqual(log.filter { ($0["args"] as? [String])?.last == "prompt" }.compactMap { ($0["input"] as? [String: Any])?["request_id"] as? String }, ["message"])
+    }
+    func testRecoveredDeliveryRefreshesStateAfterInspectOrResubmit() async throws {
+        for delivery in ["inspect", "submit"] {
+            let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+            try await state(store)
+            _ = try await store.json(["op": "enqueueExecution", "threadId": "t", "requestId": "recover", "action": "prompt", "payload": ["text": "Recover this turn"]])
+            if delivery == "inspect" {
+                try JSONSerialization.data(withJSONObject: ["receipts": ["recover": ["request_id": "recover", "status": "completed"]]]).write(to: directory.appendingPathComponent("state.json"))
+            }
+            // The initial event read is idle; inspecting or submitting the command sees a newer turn.
+            try JSONSerialization.data(withJSONObject: ["phase": "ready", "state": ["provider": "codex", "turn": "recovered-turn", "pending_requests": []]]).write(to: directory.appendingPathComponent("after-recovery.json"))
+            let changed = try await execution.reconcilePending()
+            XCTAssertEqual(changed.first?.status, "running")
+            let response: [String: Any] = ["phase": "idle", "state": ["provider": "codex", "turn": NSNull(), "pending_requests": []], "events": [["sequence": 1, "event": ["Message": ["role": "assistant", "text": "Recovered final output"]]]]]
+            try JSONSerialization.data(withJSONObject: response).write(to: directory.appendingPathComponent("response.json"))
+            _ = try await execution.reconcilePending()
+            let messages = try await store.json(["op": "messages", "threadId": "t"])
+            XCTAssertEqual((messages["items"] as? [[String: Any]])?.first?["text"] as? String, "Recovered final output")
+            let expected = delivery == "inspect" ? ["events", "inspect", "events", "events"] : ["events", "inspect", "prompt", "events", "events"]
+            XCTAssertEqual(try calls(directory).compactMap { ($0["args"] as? [String])?.last }, expected)
+        }
+    }
+    func testFailedPostReceiptFetchRemainsRecoverableAfterRestart() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try await state(store)
+        _ = try await store.json(["op": "enqueueExecution", "threadId": "t", "requestId": "recover", "action": "prompt", "payload": ["text": "Recover once"]])
+        try JSONSerialization.data(withJSONObject: ["receipts": ["recover": ["request_id": "recover", "status": "completed"]]]).write(to: directory.appendingPathComponent("state.json"))
+        try JSONSerialization.data(withJSONObject: ["phase": "ready", "state": ["provider": "codex", "turn": "recovered-turn", "pending_requests": []], "events_error": "Connection lost after inspection"]).write(to: directory.appendingPathComponent("after-recovery.json"))
+        _ = try await execution.reconcilePending()
+        let commands = try await store.json(["op": "executionCommands", "threadId": "t"])
+        XCTAssertEqual((commands["commands"] as? [Any])?.count, 0, "The recovered receipt is already durable")
+        let pending = try await store.json(["op": "executionActive"])
+        XCTAssertEqual((pending["executions"] as? [Any])?.count, 1, "A failed follow-up read must not abandon the session")
+        try JSONSerialization.data(withJSONObject: ["events": [["sequence": 1, "event": ["Message": ["role": "assistant", "text": "Output after reconnect"]]]]]).write(to: directory.appendingPathComponent("response.json"))
+        let reopened = try await HistoryStore(path: directory.appendingPathComponent("history.sqlite").path)
+        let restarted = NativeAgentExecution(store: reopened, executable: directory.appendingPathComponent("hey-boss"))
+        _ = try await restarted.reconcilePending()
+        let messages = try await reopened.json(["op": "messages", "threadId": "t"])
+        XCTAssertEqual((messages["items"] as? [[String: Any]])?.first?["text"] as? String, "Output after reconnect")
+        let finished = try await reopened.json(["op": "executionActive"])
+        XCTAssertEqual((finished["executions"] as? [Any])?.count, 0)
+        XCTAssertEqual(try calls(directory).compactMap { ($0["args"] as? [String])?.last }, ["events", "inspect", "events", "events"])
+    }
+    func testBackgroundRecoveryDrainsIdleTranscriptBacklogAfterRestart() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try await state(store)
+        _ = try await store.json(["op": "enqueueExecution", "threadId": "t", "requestId": "accepted", "action": "prompt", "payload": ["text": "Finish the response"]])
+        _ = try await store.json(["op": "executionReceipt", "threadId": "t", "requestId": "accepted", "receipt": ["request_id": "accepted", "status": "queued"]])
+        var events: [[String: Any]] = [["sequence": 1, "event": ["Command": ["request_id": "accepted", "status": "completed"]]]]
+        events += (2...200).map { ["sequence": $0, "event": ["TextDelta": ["text": "partial "]]] }
+        events.append(["sequence": 201, "event": ["Message": ["role": "assistant", "text": "Complete persisted response"]]])
+        try JSONSerialization.data(withJSONObject: ["events": events]).write(to: directory.appendingPathComponent("response.json"))
+        let first = try await execution.reconcilePending()
+        XCTAssertEqual(first.first?.status, "idle", "Unloaded history does not mean the provider is running")
+        let commands = try await store.json(["op": "executionCommands", "threadId": "t"])
+        XCTAssertEqual((commands["commands"] as? [Any])?.count, 0)
+        let reopened = try await HistoryStore(path: directory.appendingPathComponent("history.sqlite").path)
+        let restarted = NativeAgentExecution(store: reopened, executable: directory.appendingPathComponent("hey-boss"))
+        _ = try await restarted.reconcilePending()
+        let messages = try await reopened.json(["op": "messages", "threadId": "t"])
+        XCTAssertEqual((messages["items"] as? [[String: Any]])?.first?["text"] as? String, "Complete persisted response")
+        let active = try await reopened.json(["op": "executionActive"])
+        XCTAssertEqual((active["executions"] as? [Any])?.count, 0)
+        XCTAssertEqual(try calls(directory).compactMap { ($0["args"] as? [String])?.last }, ["events", "events"])
+    }
     func testBackgroundActiveExecutionRefreshesAfterSendReceiptHasCompleted() async throws {
         let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
         _ = try await store.json(["op": "applyExecutionEvents", "threadId": "t", "response": ["session": "owned-session", "events": [], "cursor": 0, "phase": "ready", "state": ["provider": "codex", "turn": "running-turn", "pending_requests": []]]])

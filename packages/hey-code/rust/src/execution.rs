@@ -14,6 +14,7 @@ pub(super) fn schema(tx: &Transaction<'_>) -> Result<()> {
         session TEXT NOT NULL, launch TEXT NOT NULL, state TEXT NOT NULL DEFAULT '{}',
         cursor INTEGER NOT NULL DEFAULT 0, assistant_id TEXT, final_id TEXT,
         requests TEXT NOT NULL DEFAULT '[]', phase TEXT, error TEXT, active INTEGER NOT NULL DEFAULT 0,
+        has_more INTEGER NOT NULL DEFAULT 0, receipt_revision INTEGER NOT NULL DEFAULT 0,
         UNIQUE(node_id,host,session));
         CREATE INDEX IF NOT EXISTS execution_active ON executions(thread_id) WHERE active=1;
         CREATE TABLE IF NOT EXISTS execution_commands (
@@ -38,16 +39,30 @@ pub(super) fn schema(tx: &Transaction<'_>) -> Result<()> {
         CREATE TRIGGER IF NOT EXISTS execution_target_local_update AFTER UPDATE OF local_files ON execution_targets WHEN old.local_files IS NOT new.local_files BEGIN
             INSERT INTO project_revisions(id,revision) VALUES(new.project_id,(SELECT COALESCE(MAX(revision),0)+1 FROM project_revisions)) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision;
         END;")?;
+    let has_more: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') WHERE name='has_more')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_more {
+        tx.execute_batch("ALTER TABLE executions ADD COLUMN has_more INTEGER NOT NULL DEFAULT 0")?;
+    }
+    let receipt_revision:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') WHERE name='receipt_revision')",[],|r|r.get(0))?;
+    if !receipt_revision {
+        tx.execute_batch(
+            "ALTER TABLE executions ADD COLUMN receipt_revision INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
     Ok(())
 }
 fn parse(text: String) -> Value {
     serde_json::from_str(&text).unwrap_or(Value::Null)
 }
 fn binding(db: &Connection, id: &str) -> Result<Option<Value>> {
-    Ok(db.query_row("SELECT host,node_id,session,launch,state,cursor,requests,phase,error,active FROM executions WHERE thread_id=?1", [id], |r| Ok(json!({
+    Ok(db.query_row("SELECT host,node_id,session,launch,state,cursor,requests,phase,error,active,has_more,receipt_revision FROM executions WHERE thread_id=?1", [id], |r| Ok(json!({
         "threadId":id,"host":r.get::<_,String>(0)?,"nodeId":r.get::<_,String>(1)?,"session":r.get::<_,String>(2)?,
         "launch":parse(r.get(3)?),"state":parse(r.get(4)?),"cursor":r.get::<_,i64>(5)?,"requests":parse(r.get(6)?),
-        "phase":r.get::<_,Option<String>>(7)?,"error":r.get::<_,Option<String>>(8)?,"active":r.get::<_,bool>(9)?
+        "phase":r.get::<_,Option<String>>(7)?,"error":r.get::<_,Option<String>>(8)?,"active":r.get::<_,bool>(9)?,"hasMore":r.get::<_,bool>(10)?,"receiptRevision":r.get::<_,i64>(11)?
     }))).optional()?)
 }
 fn command(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -155,6 +170,7 @@ impl Store {
                 let request = string(v, "requestId")?;
                 let tx = self.db.transaction()?;
                 apply_receipt(&tx, id, request, &v["receipt"])?;
+                tx.execute("UPDATE executions SET has_more=1,receipt_revision=receipt_revision+1 WHERE thread_id=?1",[id])?;
                 refresh_activity(&tx, id)?;
                 tx.commit()?;
                 Ok(json!({"execution":binding(&self.db,id)?}))
@@ -345,6 +361,7 @@ impl Store {
                 .db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
             if let Some(current) = binding(&tx, id)?
+                && current["hasMore"] == false
                 && response["cursor"].as_i64().is_some()
                 && ["session", "cursor", "state", "phase", "error"]
                     .iter()
@@ -372,15 +389,16 @@ impl Store {
         if response["session"] != session {
             return Err("Execution response belongs to a different session".into());
         }
-        let (mut cursor, mut assistant, mut final_id, requests): (
+        let (mut cursor, mut assistant, mut final_id, requests,receipt_revision): (
             i64,
             Option<String>,
             Option<String>,
             String,
+            i64,
         ) = tx.query_row(
-            "SELECT cursor,assistant_id,final_id,requests FROM executions WHERE thread_id=?1",
+            "SELECT cursor,assistant_id,final_id,requests,receipt_revision FROM executions WHERE thread_id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?,r.get(4)?)),
         )?;
         let saved_cursor = cursor;
         let mut requests = serde_json::from_str::<Vec<Value>>(&requests)?;
@@ -474,7 +492,17 @@ impl Store {
         {
             requests.retain(|r| pending.contains(&r["id"]));
         }
-        tx.execute("UPDATE executions SET cursor=?2,assistant_id=?3,final_id=?4,requests=?5,state=?6,phase=CASE WHEN ?9 THEN coalesce(?7,phase) ELSE phase END,error=CASE WHEN ?9 THEN ?8 ELSE error END WHERE thread_id=?1",params![id,cursor,assistant,final_id,serde_json::to_string(&requests)?,state.to_string(),response["phase"].as_str(),response["error"].as_str(),fresh])?;
+        // Only an event page fetched after the latest external receipt can acknowledge
+        // its recovery marker. Journal Command events already belong to this page.
+        let receipts_observed = match v.get("receiptRevision") {
+            None => receipt_revision == 0,
+            Some(revision) => revision.as_i64() == Some(receipt_revision),
+        };
+        let has_more = response["cursor"]
+            .as_i64()
+            .and(response["has_more"].as_bool())
+            .filter(|more| *more || receipts_observed);
+        tx.execute("UPDATE executions SET cursor=?2,assistant_id=?3,final_id=?4,requests=?5,state=?6,phase=CASE WHEN ?9 THEN coalesce(?7,phase) ELSE phase END,error=CASE WHEN ?9 THEN ?8 ELSE error END,has_more=CASE WHEN ?9 THEN coalesce(?10,has_more) ELSE has_more END WHERE thread_id=?1",params![id,cursor,assistant,final_id,serde_json::to_string(&requests)?,state.to_string(),response["phase"].as_str(),response["error"].as_str(),fresh,has_more])?;
         refresh_activity(&tx, id)?;
         if let Some(goal) = state.get("goal").filter(|g| g.is_object()) {
             tx.execute(
@@ -496,15 +524,16 @@ fn draft_command(db: &Connection, id: &str, text: Option<&str>) -> Result<Option
     Ok(db.query_row("SELECT c.thread_id,c.request_id,c.action,c.payload,c.status,c.receipt,c.sequence FROM execution_drafts d JOIN drafts draft ON draft.thread_id=d.thread_id JOIN execution_commands c ON c.thread_id=d.thread_id AND c.request_id=d.request_id WHERE d.thread_id=?1 AND (?2 IS NULL OR draft.text=?2)",params![id,text],command).optional()?)
 }
 fn refresh_activity(tx: &Transaction<'_>, id: &str) -> Result<()> {
-    let (state, waiting): (String, bool) = tx.query_row(
-        "SELECT state,json_array_length(requests)>0 FROM executions WHERE thread_id=?1",
+    let (state, waiting, has_more): (String, bool, bool) = tx.query_row(
+        "SELECT state,json_array_length(requests)>0,has_more FROM executions WHERE thread_id=?1",
         [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     let state = parse(state);
     // Preserve the exact partial-index predicate, then exclude uncertain deliveries.
     let queued:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM execution_commands WHERE thread_id=?1 AND status IN ('pending','queued','running','uncertain') AND status!='uncertain')",[id],|r|r.get(0))?;
-    let active = queued
+    let active = has_more
+        || queued
         || (state["outcome_uncertain"] != true
             && state["stopped"] != true
             && (state["turn"].is_string() || waiting || state["goal"]["status"] == "active"));
@@ -726,7 +755,8 @@ mod tests {
     fn project(s: &mut Store, events: Value) -> Value {
         let events = events.as_array().unwrap();
         let cursor = events.last().unwrap()["sequence"].clone();
-        s.call(&json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"owned-chat","events":events,"cursor":cursor}})).unwrap()
+        let revision = binding(&s.db, "t").unwrap().unwrap()["receiptRevision"].clone();
+        s.call(&json!({"op":"applyExecutionEvents","threadId":"t","receiptRevision":revision,"response":{"session":"owned-chat","events":events,"cursor":cursor}})).unwrap()
     }
     fn items(s: &mut Store) -> Vec<Value> {
         s.call(&json!({"op":"messages","threadId":"t"})).unwrap()["items"]
@@ -1314,6 +1344,182 @@ mod tests {
         );
     }
     #[test]
+    fn completed_command_keeps_unread_event_pages_active_without_marking_chat_running() {
+        let mut s = setup();
+        s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"prompt","action":"prompt","payload":{"text":"hello"}})).unwrap();
+        let mut page = json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"owned-chat","cursor":1,"events":[{"sequence":1,"event":{"Command":{"request_id":"prompt","status":"completed"}}}],"has_more":true,"state":{"turn":null,"pending_requests":[],"stopped":true},"phase":"stopped","error":null}});
+        assert_eq!(s.call(&page).unwrap()["execution"]["active"], true);
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "idle"
+        );
+        assert!(
+            s.call(&json!({"op":"executionCommands"})).unwrap()["commands"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            s.call(&json!({"op":"executionActive"})).unwrap()["executions"][0]["threadId"],
+            "t"
+        );
+        let mut stale = page.clone();
+        stale["response"]["events"] = json!([]);
+        stale["response"]["cursor"] = json!(0);
+        stale["response"]["has_more"] = json!(false);
+        assert_eq!(s.call(&stale).unwrap()["execution"]["hasMore"], true);
+        let mut without_cursor = stale.clone();
+        without_cursor["response"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cursor");
+        assert_eq!(
+            s.call(&without_cursor).unwrap()["execution"]["hasMore"],
+            true
+        );
+        // Neither new local commands nor their receipts can discard an unread-page marker.
+        s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"interrupt","action":"interrupt","payload":{}})).unwrap();
+        let receipt=s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"interrupt","receipt":{"status":"completed"}})).unwrap();
+        assert_eq!(receipt["execution"]["hasMore"], true);
+        assert_eq!(receipt["execution"]["active"], true);
+        page["receiptRevision"] = receipt["execution"]["receiptRevision"].clone();
+        page["response"]["cursor"] = json!(2);
+        page["response"]["events"] = json!([{ "sequence":2,"event":{"Message":{"role":"assistant","text":"Previously unread output"}} }]);
+        assert_eq!(s.call(&page).unwrap()["execution"]["active"], true);
+        assert_eq!(items(&mut s)[0]["text"], "Previously unread output");
+        // An invalid page must leave both its saved cursor and backlog flag intact.
+        let mut gap = page.clone();
+        gap["response"]["cursor"] = json!(4);
+        gap["response"]["events"] = json!([{ "sequence":4,"event":{"TextDelta":{"text":"Gap"}} }]);
+        gap["response"]["has_more"] = json!(false);
+        assert!(s.call(&gap).is_err());
+        assert_eq!(
+            s.call(&json!({"op":"threadExecution","threadId":"t"}))
+                .unwrap()["execution"]["cursor"],
+            2
+        );
+        page["response"]["events"] = json!([]);
+        page["response"]["has_more"] = json!(false);
+        let done = s.call(&page).unwrap();
+        assert_eq!(done["applied"], 0);
+        assert_eq!(done["execution"]["hasMore"], false);
+        assert_eq!(done["execution"]["active"], false);
+        assert!(
+            s.call(&json!({"op":"executionActive"})).unwrap()["executions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let writes = s.db.total_changes();
+        assert_eq!(s.call(&page).unwrap(), done);
+        assert_eq!(s.db.total_changes(), writes);
+    }
+    #[test]
+    fn unread_event_pages_survive_reopen_and_older_execution_schema_migrates() {
+        let mut s = setup();
+        let mut page = json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"owned-chat","cursor":1,"events":[{"sequence":1,"event":{"Message":{"role":"assistant","text":"Saved output"}}}],"has_more":true,"state":{"turn":null,"pending_requests":[]},"phase":"ready","error":null}});
+        s.call(&page).unwrap();
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../.build/execution-tests/backlog-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("index.db");
+        s.db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let mut reopened = Store::open(&path).unwrap();
+        let resumed = reopened.call(&json!({"op":"executionActive"})).unwrap();
+        assert_eq!(resumed["executions"][0]["threadId"], "t");
+        assert_eq!(resumed["executions"][0]["hasMore"], true);
+        assert_eq!(resumed["executions"][0]["cursor"], 1);
+        // Model a pre-backlog schema with an ordinary active runtime session.
+        page["response"]["events"] = json!([]);
+        page["response"]["state"]["turn"] = json!("live-turn");
+        reopened.call(&page).unwrap();
+        reopened
+            .db
+            .execute_batch("ALTER TABLE executions DROP COLUMN has_more; ALTER TABLE executions DROP COLUMN receipt_revision")
+            .unwrap();
+        drop(reopened);
+        let mut migrated = Store::open(&path).unwrap();
+        let saved = migrated
+            .call(&json!({"op":"threadExecution","threadId":"t"}))
+            .unwrap()["execution"]
+            .clone();
+        assert_eq!(saved["hasMore"], false);
+        assert_eq!(saved["receiptRevision"], 0);
+        assert_eq!(saved["active"], true);
+        assert_eq!(saved["session"], "owned-chat");
+        assert_eq!(saved["cursor"], 1);
+        assert_eq!(saved["state"]["turn"], "live-turn");
+        assert_eq!(items(&mut migrated)[0]["text"], "Saved output");
+        drop(migrated);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn receipt_fence_survives_reopen_and_requires_a_subsequent_event_page() {
+        let mut s = setup();
+        s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"prompt","action":"prompt","payload":{"text":"hello"}})).unwrap();
+        let mut page = json!({"op":"applyExecutionEvents","threadId":"t","receiptRevision":0,"response":{"session":"owned-chat","cursor":0,"events":[],"has_more":false,"state":{"turn":null,"pending_requests":[]},"phase":"ready","error":null}});
+        let receipt=s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"prompt","receipt":{"status":"completed"}})).unwrap();
+        assert_eq!(receipt["execution"]["receiptRevision"], 1);
+        assert_eq!(receipt["execution"]["hasMore"], true);
+        assert_eq!(receipt["execution"]["active"], true);
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "idle"
+        );
+        assert_eq!(s.call(&page).unwrap()["execution"]["hasMore"], true);
+        for token in [None, Some(json!(null)), Some(json!("1"))] {
+            let mut invalid = page.clone();
+            if let Some(token) = token {
+                invalid["receiptRevision"] = token;
+            } else {
+                invalid.as_object_mut().unwrap().remove("receiptRevision");
+            }
+            assert_eq!(s.call(&invalid).unwrap()["execution"]["hasMore"], true);
+        }
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../.build/execution-tests/receipt-fence-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("index.db");
+        s.db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let mut reopened = Store::open(&path).unwrap();
+        let saved =
+            reopened.call(&json!({"op":"executionActive"})).unwrap()["executions"][0].clone();
+        assert_eq!(saved["receiptRevision"], 1);
+        assert_eq!(saved["hasMore"], true);
+        // A fresh event page settles the marker; its journal receipt must not create another fence.
+        page["receiptRevision"] = json!(1);
+        page["response"]["cursor"] = json!(1);
+        page["response"]["events"] = json!([{ "sequence":1,"event":{"Command":{"request_id":"prompt","status":"completed"}} }]);
+        let drained = reopened.call(&page).unwrap();
+        assert_eq!(drained["execution"]["receiptRevision"], 1);
+        assert_eq!(drained["execution"]["hasMore"], false);
+        assert_eq!(drained["execution"]["active"], false);
+        reopened.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"prompt","receipt":{"status":"completed"}})).unwrap();
+        page["response"]["events"] = json!([]);
+        assert_eq!(reopened.call(&page).unwrap()["execution"]["hasMore"], true);
+        page["receiptRevision"] = json!(2);
+        let done = reopened.call(&page).unwrap();
+        assert_eq!(done["execution"]["receiptRevision"], 2);
+        assert_eq!(done["execution"]["hasMore"], false);
+        assert_eq!(done["execution"]["active"], false);
+        drop(reopened);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
     fn delayed_submit_receipt_cannot_restore_queued_bubble_after_completion() {
         let mut s = setup();
         for local in [true, false] {
@@ -1348,18 +1554,21 @@ mod tests {
             s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
             "queued"
         );
-        s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"one","receipt":{"status":"completed"}})).unwrap();
+        let receipt=s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"one","receipt":{"status":"completed"}})).unwrap();
         assert_eq!(
             s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
             "idle"
         );
+        assert_eq!(receipt["execution"]["active"], true);
+        s.call(&json!({"op":"applyExecutionEvents","threadId":"t","receiptRevision":receipt["execution"]["receiptRevision"],"response":{"session":"owned-chat","cursor":0,"events":[],"has_more":false,"state":{"turn":null,"pending_requests":[]}}})).unwrap();
         assert_eq!(
             s.call(&json!({"op":"threadExecution","threadId":"t"}))
                 .unwrap()["execution"]["active"],
             false
         );
         s.call(&enqueue("two")).unwrap();
-        s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"two","receipt":{"status":"uncertain"}})).unwrap();
+        let receipt=s.call(&json!({"op":"executionReceipt","threadId":"t","requestId":"two","receipt":{"status":"uncertain"}})).unwrap();
+        s.call(&json!({"op":"applyExecutionEvents","threadId":"t","receiptRevision":receipt["execution"]["receiptRevision"],"response":{"session":"owned-chat","cursor":0,"events":[],"has_more":false,"state":{"turn":null,"pending_requests":[]}}})).unwrap();
         assert_eq!(
             s.call(&json!({"op":"threadExecution","threadId":"t"}))
                 .unwrap()["execution"]["active"],
