@@ -218,7 +218,8 @@ struct ModelOptionsPicker: View {
                 model.loadModels()
             }
             .onDisappear { presentation += 1 }
-            .onChange(of: searchFocused) { _, isFocused in if isFocused { focusedProvider = nil; effortFocused = false; searchInteraction += 1 } }
+            // Clearing old SwiftUI focus here would resign a search field AppKit just focused.
+            .onChange(of: searchFocused) { _, isFocused in if isFocused { searchInteraction += 1 } }
             .onChange(of: effortFocused) { _, isFocused in if isFocused { searchFocused = false } }
             .onChange(of: focusedProvider) { _, provider in if provider != nil { searchInteraction += 1 } }
             .onChange(of: disabled || !model.canChooseProvider) { _, unavailable in if unavailable && focusedProvider != nil { focusSearch() } }
