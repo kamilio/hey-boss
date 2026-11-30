@@ -116,6 +116,8 @@ packages/hey-code/.build/release/hey-code --database /absolute/path/history.db
 
 `--host NODE` discovers that owner's provider logs; append an absolute owner-side file path to import one source. The native app discovers local and configured-server history in the background. Discovery pages contain at most 64 sources; remote reads carry at most 1 MiB. Local imports use Rust file reads. Separate background tasks keep slow servers from delaying chat controls.
 
+Large sources receive bounded import slices while discovery continues to later chats. Backfill reuses the owner's filename index and keeps only one extra cursor per machine and provider.
+
 History failures remain visible per machine and provider until a complete scan succeeds, even if recovery finds no new messages. Healthy machines continue importing independently.
 
 The importer groups sessions by working directory and keeps subagent transcripts separate. It reads public messages, tools, and reasoning; encrypted reasoning and binary attachments are not copied. Saved logs do not prove live execution, so imported sessions start idle. Existing host-owned status and goals survive imports.

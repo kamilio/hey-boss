@@ -94,6 +94,29 @@ final class HistorySynchronizationTests: XCTestCase {
         let smallRead = try XCTUnwrap(reads.firstIndex { $0["path"] as? String == "/owner/small.jsonl" })
         XCTAssertTrue(reads.dropFirst(smallRead + 1).contains { $0["path"] as? String == "/owner/shared.jsonl" && ($0["length"] as? Int ?? 0) > 0 }, "Backfill must yield to the next source before completing")
     }
+    func testLargeHistoryDoesNotBlockLaterDiscoveryPages() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let large = try log(directory, name: "large.jsonl", id: "large", messages: (0..<6000).map { "Backlog \($0)" })
+        let empty = directory.appendingPathComponent("empty.jsonl"); try Data().write(to: empty)
+        let last = try log(directory, name: "last.jsonl", id: "last", messages: ["Last page is visible"])
+        let sources = [source(large)] + (1..<64).map { index -> [String: Any] in
+            var item = source(empty, path: "/owner/empty-\(index).jsonl"); item["inode"] = index + 1000; return item
+        } + [source(last, path: "/owner/last.jsonl")]
+        try publish(["local": ["sources": []], "remote-node": ["sources": sources]], to: directory)
+        await execution.updateHistoryOwners([["node_id": "viewer-node", "local": true], ["node_id": "remote-node"]])
+        let start = ContinuousClock.now
+        var visible: Duration?
+        try await pump(execution) {
+            let stats: StoreStats = try await store.call(["op": "stats"])
+            if stats.threads == 2 && visible == nil { visible = start.duration(to: .now) }
+            return stats.messages == 6001
+        }
+        try await settle(execution); await execution.stopHistorySynchronization()
+        let reads = try calls(directory).filter { ($0["args"] as? [String])?.last == "read" }.compactMap { $0["input"] as? [String: Any] }
+        let lastRead = try XCTUnwrap(reads.firstIndex { $0["path"] as? String == "/owner/last.jsonl" })
+        XCTAssertTrue(reads.dropFirst(lastRead + 1).contains { $0["path"] as? String == "/owner/shared.jsonl" && ($0["length"] as? Int ?? 0) > 0 }, "Later discovery pages must become visible before the first large source finishes")
+        print("NATIVE_HISTORY_BACKFILL last_page_visible=\(String(describing: visible)) total=\(start.duration(to: .now))")
+    }
     func testFreshBindingFlushesRemoteAppendAndPreservesExactOwnerPath() async throws {
         let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
         let file = try log(directory, name: "remote.jsonl", id: "bound-source", messages: ["Before append"])

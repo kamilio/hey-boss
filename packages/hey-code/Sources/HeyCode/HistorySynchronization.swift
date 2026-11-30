@@ -12,6 +12,7 @@ struct NativeHistoryState {
     var nextNode = 0
     var nextProvider: [String: Int] = [:]
     var cursors: [HistoryOwner: [String: Any]] = [:]
+    var backfill: [HistoryOwner: [String: Any]] = [:]
     var nextScan: [HistoryOwner: ContinuousClock.Instant] = [:]
     var workers: [HistoryOwner: Task<Void, Never>] = [:]
     var sources: [String: Task<Bool, Error>] = [:]
@@ -30,6 +31,7 @@ extension NativeAgentExecution {
         history.nodes = Array(Set(targets.filter { $0["available"] as? Bool != false && $0["local"] as? Bool != true }.compactMap { $0["node_id"] as? String })).sorted()
         let nodes = Set(history.nodes + ["local"])
         history.cursors = history.cursors.filter { nodes.contains($0.key.node) }
+        history.backfill = history.backfill.filter { nodes.contains($0.key.node) }
         history.nextScan = history.nextScan.filter { nodes.contains($0.key.node) }
         history.nextProvider = history.nextProvider.filter { nodes.contains($0.key) }
         history.errors = history.errors.filter { nodes.contains($0.key.node) }
@@ -102,17 +104,20 @@ extension NativeAgentExecution {
                 }
             }
             try Task.checkCancellation()
-            if unfinished {
-                history.cursors[owner] = ["scan": cursor["scan"]!, "after": (input["cursor"] as? [String: Any])?["after"] ?? 0]
-            } else { history.cursors[owner] = more ? cursor : nil }
-            history.nextScan[owner] = more || unfinished ? .now : .now.advanced(by: .seconds(30))
+            if unfinished && history.backfill[owner] == nil {
+                history.backfill[owner] = ["scan": cursor["scan"]!, "after": (input["cursor"] as? [String: Any])?["after"] ?? 0]
+            }
+            // Reach later chats before revisiting the earliest unfinished page.
+            // Reuse the owner's filename spool; retain no transcript/source queue here.
+            history.cursors[owner] = more ? cursor : history.backfill.removeValue(forKey: owner)
+            history.nextScan[owner] = history.cursors[owner] != nil ? .now : .now.advanced(by: .seconds(30))
             // Only a complete healthy pass verifies recovery, including sources on earlier pages.
-            if !more && !unfinished && !history.failedScans.contains(owner) { history.errors[owner] = nil }
+            if history.cursors[owner] == nil && !history.failedScans.contains(owner) { history.errors[owner] = nil }
         } catch {
             if owner.node == "local" { history.attemptedLocalDiscovery = true }
             historyError(error, owner: owner)
             let expired = history.cursors[owner] != nil && error.localizedDescription.contains("History discovery expired or provider roots changed")
-            if expired { history.cursors[owner] = nil }
+            if expired { history.cursors[owner] = nil; history.backfill[owner] = nil }
             history.nextScan[owner] = expired ? .now : .now.advanced(by: .seconds(30))
         }
     }
