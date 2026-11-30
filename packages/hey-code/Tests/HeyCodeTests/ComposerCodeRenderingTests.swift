@@ -73,7 +73,7 @@ final class ComposerCodeRenderingTests: XCTestCase {
         let line = storage.length - 2
         markdown.typedClosingLine = line
         storage.replaceCharacters(in: NSRange(location: storage.length, length: 0), with: "`"); markdown.finishEditing()
-        let source = editor.string
+        let source = "```swift\nlet value = 1\n```"
         XCTAssertNil(try XCTUnwrap(markdown.codeBlocks.first).closing)
         XCTAssertFalse(layout.propertyForGlyph(at: layout.glyphIndexForCharacter(at: line)).contains(.controlCharacter))
         storage.replaceCharacters(in: NSRange(location: storage.length, length: 0), with: "\n"); markdown.finishEditing()

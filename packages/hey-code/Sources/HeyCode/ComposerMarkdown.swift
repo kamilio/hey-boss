@@ -5,6 +5,8 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     // CSS tab-size uses the block's space advance, including its .01px word spacing.
     static let plainTabInterval = (" " as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14)]).width * 4 + 0.04
     private static let codeTabInterval = (" " as NSString).size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)]).width * 4 + 0.04
+    private static let headingFonts = [CGFloat(20), 18, 16, 14].map { NSFont.systemFont(ofSize: $0, weight: .semibold) }
+    private static let headingTabIntervals = headingFonts.map { (" " as NSString).size(withAttributes: [.font: $0]).width * 4 + 0.04 }
     // AppKit's default interval starts at x=0; code tabs start inside the 13pt padding.
     // These stops cover the composer's fixed 736pt maximum width before text wraps.
     private static let codeTabStops = stride(from: 13 + codeTabInterval, through: 736, by: codeTabInterval)
@@ -22,11 +24,31 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
             selection.length == 0 ? selection.location >= range.location && selection.location <= NSMaxRange(range) : NSIntersectionRange(range, selection).length > 0
         }
     }
+    struct Heading: Hashable {
+        var prefix: NSRange
+        var body: NSRange
+        let level: Int
+        var range: NSRange { NSUnionRange(prefix, body) }
+        var font: NSFont { ComposerMarkdown.headingFonts[min(level - 1, 3)] }
+        var size: CGFloat { font.pointSize }
+        var lineHeight: CGFloat { size * 1.3 }
+        var tabInterval: CGFloat { ComposerMarkdown.headingTabIntervals[min(level - 1, 3)] }
+    }
     private struct Token { var range: NSRange; var character: unichar }
-    private static let tokenPattern = try! NSRegularExpression(pattern: #"\\[\s\S]?|`+|\*+|_+|~+|\n"#)
+    private static let tokenPattern = try! NSRegularExpression(pattern: #"\\[\s\S]?|`+|\*+|_+|~+|#+|\n"#)
     private var tokens: [Token] = []
     private(set) var spans: [Span] = []
     private(set) var codeBlocks: [ComposerCodeBlock.Block] = []
+    private(set) var headings: [Heading] = []
+    var typedHeadingLine: Int?
+    struct HeadingInput: Equatable {
+        var literalLines = Set<Int>()
+        var whitespaceLines = Set<Int>()
+        var prefixes: [Int: Int] = [:]
+    }
+    private(set) var headingInput = HeadingInput()
+    private var headingUndoStart: HeadingInput?
+    private var headingUndoPending: HeadingInput?
     private var markers: [NSRange] = []
     private var revealed = Set<NSRange>()
     private var prefixEnd: [Int] = []
@@ -79,11 +101,135 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
 
     func copy(_ source: NSString, selection: NSRange) -> String {
         var prefix = "", suffix = ""
+        if let heading = headings(intersecting: selection).first,
+           selection.location >= heading.body.location, selection.location <= NSMaxRange(heading.body),
+           NSMaxRange(selection) > NSMaxRange(heading.body) {
+            prefix = source.substring(with: heading.prefix)
+        }
         for span in spans {
             if selection.location >= span.body.location, selection.location < NSMaxRange(span.body) { prefix += source.substring(with: span.opening) }
             if NSMaxRange(selection) > span.body.location, NSMaxRange(selection) <= NSMaxRange(span.body) { suffix = source.substring(with: span.closing) + suffix }
         }
         return prefix + source.substring(with: selection) + suffix
+    }
+
+    func resetHeadingInput() { typedHeadingLine = nil; headingInput = HeadingInput() }
+
+    @objc private func beginHeadingUndo(_ notification: Notification) { headingUndoStart = headingInput }
+    @objc private func finishHeadingUndo(_ notification: Notification) {
+        defer { headingUndoStart = nil; headingUndoPending = nil }
+        if let pending = headingUndoPending { applyHeadingInput(pending) }
+    }
+    func applyHeadingInput(_ input: HeadingInput) {
+        guard input != headingInput, let storage = editor?.textStorage else { return }
+        headingInput = input
+        spans = parse(storage.string as NSString)
+        let range = NSRange(location: 0, length: storage.length)
+        queueStyle(range); pendingFenceGlyphs = range; finishEditing()
+    }
+    func preserveHeadingPrefix(_ prefix: NSRange) {
+        if headings(intersecting: prefix).contains(where: { $0.prefix == prefix }) { return }
+        var input = headingInput; input.prefixes[prefix.location] = prefix.length
+        applyHeadingInput(input)
+    }
+    private func restoreHeadingInput(_ input: HeadingInput) {
+        registerHeadingUndo(headingUndoStart ?? headingInput)
+        headingUndoPending = input
+    }
+    private func registerHeadingUndo(_ input: HeadingInput) {
+        editor?.undoManager?.registerUndo(withTarget: self) { $0.restoreHeadingInput(input) }
+    }
+
+    func prepareHeadingInput(_ source: NSString, selection: NSRange, text: String) -> Int? {
+        guard selection.length == 0, selection.location <= source.length, text.utf16.count == 1,
+              let scalar = text.unicodeScalars.first, CodeLanguage.whitespace.contains(scalar),
+              scalar.value != 10, scalar.value != 13 else { return nil }
+        var start = selection.location
+        while start > 0, selection.location - start < 7, source.character(at: start - 1) == 35 { start -= 1 }
+        guard (1...6).contains(selection.location - start), start == 0 || source.character(at: start - 1) == 10,
+              !blocks(intersecting: NSRange(location: start, length: 0)).contains(where: { NSLocationInRange(start, $0.range) }) else { return nil }
+        headingInput.literalLines.remove(start)
+        if scalar.value != 32 && scalar.value != 9 { headingInput.whitespaceLines.insert(start) }
+        return start
+    }
+
+    func setHeadingLiteral(at line: Int, _ literal: Bool) {
+        guard let storage = editor?.textStorage else { return }
+        if literal { headingInput.literalLines.insert(line) } else { headingInput.literalLines.remove(line) }
+        typedHeadingLine = literal ? nil : line
+        let old = headings(intersecting: NSRange(location: line, length: 0)).first?.range
+        spans = parse(storage.string as NSString)
+        if let range = old ?? headings(intersecting: NSRange(location: line, length: 0)).first?.range {
+            queueStyle(range); pendingFenceGlyphs = pendingFenceGlyphs.map { NSUnionRange($0, range) } ?? range
+            if line > 0 {
+                let previous = NSRange(location: line - 1, length: 0)
+                if let heading = headings(intersecting: previous).first, NSMaxRange(heading.range) == line - 1 { queueStyle(heading.range) }
+                if let closing = blocks(intersecting: previous).first?.closing, NSMaxRange(closing) == line - 1 {
+                    pendingFenceGlyphs = pendingFenceGlyphs.map { NSUnionRange($0, closing) } ?? closing
+                }
+            }
+            finishEditing(); editor?.enclosingScrollView?.invalidateIntrinsicContentSize()
+        }
+    }
+
+    func headingNewline(_ source: NSString, selection: NSRange) -> Edit? {
+        guard let heading = headings(intersecting: selection).first,
+              selection.location >= heading.body.location, NSMaxRange(selection) <= NSMaxRange(heading.body) else { return nil }
+        if NSMaxRange(selection) == NSMaxRange(heading.body) {
+            return Edit(range: selection, text: "\n", selection: NSRange(location: selection.location + 1, length: 0))
+        }
+        let prefix = source.substring(with: heading.prefix)
+        if selection.location == heading.body.location {
+            return Edit(range: NSRange(location: heading.prefix.location, length: heading.prefix.length + selection.length), text: "\n" + prefix,
+                        selection: NSRange(location: heading.body.location + 1, length: 0))
+        }
+        return Edit(range: selection, text: "\n" + prefix,
+                    selection: NSRange(location: selection.location + 1 + heading.prefix.length, length: 0))
+    }
+
+    func headingBoundary(_ source: NSString, selection: NSRange, keyCode: UInt16) -> Edit? {
+        guard selection.length == 0 else { return nil }
+        if keyCode == 51, let heading = headings(intersecting: selection).first, selection.location == heading.body.location {
+            if heading.prefix.location == 0 {
+                return heading.body.length == 0 ? Edit(range: heading.prefix, text: "", selection: NSRange(location: 0, length: 0))
+                    : Edit(range: selection, text: "", selection: selection)
+            }
+            let previousEnd = heading.prefix.location - 1
+            if let block = blocks(intersecting: NSRange(location: previousEnd, length: 0)).first,
+               let closing = block.closing, NSMaxRange(closing) == previousEnd {
+                if block.body.length == 0 {
+                    return Edit(range: NSRange(location: block.opening.location, length: heading.prefix.location - block.opening.location), text: "",
+                                selection: NSRange(location: block.opening.location + heading.prefix.length, length: 0))
+                }
+                let marks = intersecting(heading.body).flatMap { [$0.opening, $0.closing] }.filter { NSIntersectionRange($0, heading.body) == $0 }
+                var text = "", position = heading.body.location
+                for marker in marks.sorted(by: { $0.location < $1.location }) {
+                    if marker.location > position { text += source.substring(with: NSRange(location: position, length: marker.location - position)) }
+                    position = max(position, NSMaxRange(marker))
+                }
+                text += source.substring(with: NSRange(location: position, length: NSMaxRange(heading.body) - position))
+                let end = NSMaxRange(block.body)
+                return Edit(range: NSRange(location: end, length: NSMaxRange(heading.range) - end),
+                            text: text + source.substring(with: NSRange(location: end, length: NSMaxRange(closing) - end)),
+                            selection: NSRange(location: end, length: 0))
+            }
+            if previousEnd == 0 || source.character(at: previousEnd - 1) == 10 {
+                return Edit(range: NSRange(location: previousEnd, length: 1), text: "", selection: NSRange(location: heading.body.location - 1, length: 0))
+            }
+            return Edit(range: NSRange(location: previousEnd, length: 1 + heading.prefix.length), text: "", selection: NSRange(location: previousEnd, length: 0))
+        }
+        if keyCode == 117, headings(intersecting: selection).contains(where: { NSMaxRange($0.body) == selection.location }),
+           blocks(intersecting: NSRange(location: selection.location + 1, length: 0)).contains(where: { $0.opening.location == selection.location + 1 }) {
+            return Edit(range: selection, text: "", selection: selection)
+        }
+        if keyCode == 117, selection.location < source.length, source.character(at: selection.location) == 10,
+           let next = headings(intersecting: NSRange(location: selection.location + 1, length: 0)).first,
+           next.prefix.location == selection.location + 1 {
+            let empty = selection.location == 0 || source.character(at: selection.location - 1) == 10
+            return Edit(range: NSRange(location: selection.location, length: 1 + (empty ? 0 : next.prefix.length)), text: "",
+                        selection: NSRange(location: empty ? next.body.location - 1 : selection.location, length: 0))
+        }
+        return nil
     }
 
     func attach(to editor: NSTextView) {
@@ -95,6 +241,14 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         layout.delegate = self
         editor.textStorage?.delegate = self
         codeHighlighting = ComposerCodeHighlighting(editor: editor)
+        if let undo = editor.undoManager {
+            for name in [Notification.Name.NSUndoManagerWillUndoChange, .NSUndoManagerWillRedoChange] {
+                NotificationCenter.default.addObserver(self, selector: #selector(beginHeadingUndo(_:)), name: name, object: undo)
+            }
+            for name in [Notification.Name.NSUndoManagerDidUndoChange, .NSUndoManagerDidRedoChange] {
+                NotificationCenter.default.addObserver(self, selector: #selector(finishHeadingUndo(_:)), name: name, object: undo)
+            }
+        }
     }
 
     func textStorage(_ storage: NSTextStorage, willProcessEditing editedMask: NSTextStorageEditActions, range editedRange: NSRange, changeInLength delta: Int) {
@@ -102,6 +256,31 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         let source = storage.string as NSString
         let previousLength = storage.length - delta
         let replaced = NSRange(location: editedRange.location, length: editedRange.length - delta)
+        let oldInput = headingInput
+        defer {
+            if oldInput != headingInput, editor?.undoManager?.isUndoing != true, editor?.undoManager?.isRedoing != true { registerHeadingUndo(oldInput) }
+        }
+        let insertsLines = source.range(of: "\n", range: editedRange).location != NSNotFound
+        func shiftedLines(_ lines: Set<Int>) -> Set<Int> {
+            guard !lines.isEmpty else { return lines }
+            return Set(lines.compactMap { line in
+                if line == replaced.location, replaced.length == 0, !insertsLines { return line }
+                if line >= NSMaxRange(replaced) { return line + delta }
+                return line >= replaced.location ? nil : line
+            })
+        }
+        headingInput.literalLines = shiftedLines(headingInput.literalLines); headingInput.whitespaceLines = shiftedLines(headingInput.whitespaceLines)
+        if !headingInput.prefixes.isEmpty {
+            headingInput.prefixes = Dictionary(uniqueKeysWithValues: headingInput.prefixes.compactMap { line, length in
+                if NSMaxRange(replaced) <= line { return (line + delta, length) }
+                return replaced.location < line + length ? nil : (line, length)
+            })
+        }
+        if let heading = headings(intersecting: replaced).first,
+           replaced.location == heading.body.location, !insertsLines,
+           editedRange.location < source.length, [32, 9].contains(source.character(at: editedRange.location)) {
+            headingInput.prefixes[heading.prefix.location] = heading.prefix.length
+        }
         codeHighlighting?.willEdit(replaced: replaced, delta: delta)
         if let line = typedClosingLine {
             let fence = blocks(intersecting: NSRange(location: line, length: 0)).first?.fence
@@ -125,6 +304,7 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         if afterTokens, !lastIsFence,
            Self.tokenPattern.firstMatch(in: storage.string, range: editedRange) == nil {
             rebaseBlocks(replaced: replaced, delta: delta)
+            rebaseHeadings(replaced: replaced, delta: delta)
             queueStyle(editedRange)
             return
         }
@@ -132,6 +312,7 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         // beside a delimiter is also safe when its whitespace/flanking rules remain unchanged.
         if canRebase(source, replaced: replaced, inserted: editedRange) {
             rebaseBlocks(replaced: replaced, delta: delta)
+            rebaseHeadings(replaced: replaced, delta: delta)
             func shifted(_ range: NSRange) -> NSRange {
                 range.location >= NSMaxRange(replaced) ? NSRange(location: range.location + delta, length: range.length) : range
             }
@@ -145,6 +326,7 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
             queueStyle(editedRange)
             return
         }
+        let changesLines = insertsLines || (replaced.length > 0 && tokens.contains { $0.character == 10 && NSIntersectionRange($0.range, replaced).length > 0 })
         // Only tokenize the changed neighborhood. A 100k-character literal line stays cheap to type in.
         var start = max(0, replaced.location - 2), end = min(previousLength, NSMaxRange(replaced) + 2)
         for token in tokens where token.range.location <= end && NSMaxRange(token.range) >= start {
@@ -174,6 +356,11 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
             span.opening = moved(span.opening); span.closing = moved(span.closing)
             return span
         }
+        let oldHeadings = headings.map { heading -> Heading in
+            var heading = heading
+            heading.prefix = moved(heading.prefix); heading.body = moved(heading.body)
+            return heading
+        }
         spans = parse(source)
         markers = spans.flatMap { [$0.opening, $0.closing] }.sorted { $0.location < $1.location }
         var maximum = 0
@@ -182,9 +369,27 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         var dirty = editedRange
         for span in old where !newSet.contains(span) { dirty = NSUnionRange(dirty, span.range) }
         for span in spans where !oldSet.contains(span) { dirty = NSUnionRange(dirty, span.range) }
+        let oldHeadingSet = Set(oldHeadings), newHeadingSet = Set(headings)
+        for heading in oldHeadings where !newHeadingSet.contains(heading) { dirty = NSUnionRange(dirty, heading.range) }
+        for heading in headings where !oldHeadingSet.contains(heading) { dirty = NSUnionRange(dirty, heading.range) }
+        for prefix in Set(oldHeadings.map(\.prefix)).symmetricDifference(Set(headings.map(\.prefix))) {
+            pendingFenceGlyphs = pendingFenceGlyphs.map { NSUnionRange($0, prefix) } ?? prefix
+        }
         let oldBlockSet = Set(oldBlocks), newBlockSet = Set(codeBlocks)
         for block in oldBlocks where !newBlockSet.contains(block) { dirty = NSUnionRange(dirty, block.range) }
         for block in codeBlocks where !oldBlockSet.contains(block) { dirty = NSUnionRange(dirty, block.range) }
+        if changesLines || oldHeadingSet != newHeadingSet || oldBlockSet != newBlockSet {
+            for heading in oldHeadings where !newHeadingSet.contains(heading) {
+                dirty = NSUnionRange(dirty, NSRange(location: heading.prefix.location, length: min(storage.length, NSMaxRange(heading.range) + 1) - heading.prefix.location))
+            }
+            let start = max(0, dirty.location - 1), end = min(storage.length, NSMaxRange(dirty) + 1)
+            for heading in headings(intersecting: NSRange(location: start, length: max(0, end - start))) {
+                dirty = NSUnionRange(dirty, NSRange(location: heading.prefix.location, length: min(storage.length, NSMaxRange(heading.range) + 1) - heading.prefix.location))
+            }
+            if let closing = blocks(intersecting: NSRange(location: start, length: 0)).first?.closing, NSMaxRange(closing) == start {
+                pendingFenceGlyphs = pendingFenceGlyphs.map { NSUnionRange($0, closing) } ?? closing
+            }
+        }
         let oldFences = Set(oldBlocks.flatMap { [$0.opening] + ($0.closing.map { [$0] } ?? []) })
         let newFences = Set(codeBlocks.flatMap { [$0.opening] + ($0.closing.map { [$0] } ?? []) })
         for fence in oldFences.symmetricDifference(newFences) {
@@ -210,6 +415,29 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
                 if codeBlocks[i].closing != nil { codeBlocks[i].closing!.location += delta }
             }
         }
+    }
+
+    private func rebaseHeadings(replaced: NSRange, delta: Int) {
+        guard delta != 0 else { return }
+        let start = headings(intersecting: replaced).startIndex
+        for index in start..<headings.count {
+            if headings[index].prefix.location >= NSMaxRange(replaced) {
+                headings[index].prefix.location += delta; headings[index].body.location += delta
+            } else if replaced.location >= headings[index].body.location && NSMaxRange(replaced) <= NSMaxRange(headings[index].body) {
+                headings[index].body.length += delta
+            }
+        }
+    }
+
+    func headings(intersecting range: NSRange) -> ArraySlice<Heading> {
+        var lower = 0, upper = headings.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if NSMaxRange(headings[middle].range) < range.location { lower = middle + 1 } else { upper = middle }
+        }
+        let start = lower
+        while lower < headings.count, headings[lower].prefix.location <= NSMaxRange(range) { lower += 1 }
+        return headings[start..<lower]
     }
 
     func blocks(intersecting range: NSRange) -> ArraySlice<ComposerCodeBlock.Block> {
@@ -280,6 +508,7 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         var result: [Span] = [], stack: [(mark: Mark, range: NSRange, character: unichar)] = []
         var code: Token?, fence: (opening: NSRange, marker: String)?, lineStart = 0
         codeBlocks.removeAll(keepingCapacity: true)
+        headings.removeAll(keepingCapacity: true)
         func whitespace(_ index: Int) -> Bool {
             guard index >= 0, index < source.length else { return true }
             return UnicodeScalar(source.character(at: index)).map { CharacterSet.whitespacesAndNewlines.contains($0) } ?? false
@@ -312,6 +541,23 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
                 }
             }
             if fence != nil { continue }
+            if ch == 35 {
+                if range.location == lineStart, range.length <= 6, NSMaxRange(range) < source.length, !headingInput.literalLines.contains(lineStart) {
+                    var body = NSMaxRange(range)
+                    while body < source.length {
+                        let unit = source.character(at: body)
+                        if let length = headingInput.prefixes[lineStart], body >= lineStart + length { break }
+                        guard unit == 32 || unit == 9 || (headingInput.whitespaceLines.contains(lineStart) && unit != 10 && unit != 13 && UnicodeScalar(unit).map { CodeLanguage.whitespace.contains($0) } == true) else { break }
+                        body += 1
+                    }
+                    if body > NSMaxRange(range) {
+                        let newline = source.range(of: "\n", range: NSRange(location: body, length: source.length - body))
+                        let end = newline.location == NSNotFound ? source.length : newline.location
+                        headings.append(Heading(prefix: NSRange(location: range.location, length: body - range.location), body: NSRange(location: body, length: end - body), level: range.length))
+                    }
+                }
+                continue
+            }
             if ch == 96 {
                 if let opening = code {
                     if range.length == 1, range.location > NSMaxRange(opening.range) {
@@ -356,25 +602,39 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         for block in blocks(intersecting: range) {
             for offset in [block.opening.location, NSMaxRange(block.range)] where offset > range.location && offset < NSMaxRange(range) { boundaries.insert(offset) }
         }
+        for heading in headings(intersecting: range) {
+            for offset in [heading.prefix.location, min(storage.length, NSMaxRange(heading.range) + 1)] where offset > range.location && offset < NSMaxRange(range) { boundaries.insert(offset) }
+        }
         for span in intersecting(range) {
             for offset in [span.opening.location, NSMaxRange(span.opening), span.closing.location, NSMaxRange(span.closing)] where offset > range.location && offset < NSMaxRange(range) { boundaries.insert(offset) }
         }
         let offsets = boundaries.sorted()
         for (start, end) in zip(offsets, offsets.dropFirst()) {
             let part = NSRange(location: start, length: end - start), active = intersecting(NSRange(location: start, length: 0))
-            var font = NSFont.systemFont(ofSize: 14), strike = false
+            let heading = headings(intersecting: part).first { start >= $0.prefix.location && start <= NSMaxRange($0.body) }
+            let size = heading?.size ?? 14, baseFont = heading?.font ?? NSFont.systemFont(ofSize: 14)
+            let strong = active.contains { $0.mark == .bold && NSLocationInRange(start, $0.body) }
+            let emphasis = active.contains { $0.mark == .italic && NSLocationInRange(start, $0.body) }
+            var font = baseFont, strike = false
             for span in active where NSLocationInRange(start, span.body) {
                 switch span.mark {
-                case .bold: font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
+                case .bold:
+                    font = heading == nil ? NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) : NSFont.systemFont(ofSize: size, weight: .black)
+                    if emphasis { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
                 case .italic: font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
                 case .strike: strike = true
-                case .code: font = .monospacedSystemFont(ofSize: 12.88, weight: .regular)
+                case .code:
+                    font = .monospacedSystemFont(ofSize: size * 0.92, weight: heading == nil ? .regular : strong ? .black : .semibold)
+                    if heading != nil && emphasis { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
                 }
             }
-            var color = CodeColor.text
+            var color = heading?.level == 6 ? CodeColor.mutedText : CodeColor.text
             for span in active where NSLocationInRange(start, span.opening) || NSLocationInRange(start, span.closing) {
-                if span.mark == .code { font = .monospacedSystemFont(ofSize: 12.88, weight: .regular) }
-                else { font = .systemFont(ofSize: 14); color = CodeColor.mutedText.withAlphaComponent(0.75); strike = false }
+                if span.mark == .code {
+                    font = .monospacedSystemFont(ofSize: size * 0.92, weight: heading == nil ? .regular : strong ? .black : .semibold)
+                    if heading != nil && emphasis { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
+                }
+                else { font = baseFont; color = CodeColor.mutedText.withAlphaComponent(0.75); strike = false }
             }
             var desired: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
             let paragraph = NSMutableParagraphStyle()
@@ -386,6 +646,15 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
                 paragraph.tabStops = Self.codeTabStops
                 paragraph.defaultTabInterval = Self.codeTabInterval
                 desired[.baselineOffset] = 0
+            } else if let heading {
+                paragraph.minimumLineHeight = heading.lineHeight; paragraph.maximumLineHeight = heading.lineHeight
+                paragraph.paragraphSpacingBefore = heading.prefix.location == 0 ? 0 : 20
+                let next = NSMaxRange(heading.range) + 1
+                let followedByBlock = headings(intersecting: NSRange(location: next, length: 0)).contains { $0.prefix.location == next }
+                    || blocks(intersecting: NSRange(location: next, length: 0)).contains { $0.opening.location == next }
+                paragraph.paragraphSpacing = NSMaxRange(heading.range) == storage.length || followedByBlock ? 0 : 8
+                paragraph.defaultTabInterval = heading.tabInterval
+                desired[.baselineOffset] = max(0, (heading.lineHeight - (editor?.layoutManager?.defaultLineHeight(for: baseFont) ?? heading.lineHeight)) / 2)
             } else {
                 paragraph.minimumLineHeight = 22.75; paragraph.maximumLineHeight = 22.75
                 paragraph.defaultTabInterval = Self.plainTabInterval
@@ -424,7 +693,11 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     private func revealedMarkers(_ selection: NSRange, composing: Bool) -> Set<NSRange> {
         let marked = editor?.markedRange() ?? NSRange(location: NSNotFound, length: 0)
         let focus = composing && editor?.hasMarkedText() == true && marked.location != NSNotFound ? NSUnionRange(selection, marked) : selection
-        return Set(intersecting(focus).filter { $0.touches(focus) }.flatMap { [$0.opening, $0.closing] })
+        var ranges = intersecting(focus).filter { $0.touches(focus) }.flatMap { [$0.opening, $0.closing] }
+        if composing {
+            ranges += headings(intersecting: focus).filter { NSIntersectionRange($0.prefix, focus).length > 0 || NSLocationInRange(focus.location, $0.prefix) }.map(\.prefix)
+        }
+        return Set(ranges)
     }
 
     private func intersecting(_ range: NSRange) -> ArraySlice<Span> {
@@ -439,12 +712,17 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     }
 
     func layoutManager(_ layoutManager: NSLayoutManager, shouldGenerateGlyphs glyphs: UnsafePointer<CGGlyph>, properties props: UnsafePointer<NSLayoutManager.GlyphProperty>, characterIndexes indexes: UnsafePointer<Int>, font: NSFont, forGlyphRange range: NSRange) -> Int {
-        guard range.length > 0, !markers.isEmpty || !codeBlocks.isEmpty else { return 0 }
-        var properties = Array(UnsafeBufferPointer(start: props, count: range.length))
+        guard range.length > 0, !markers.isEmpty || !codeBlocks.isEmpty || !headings.isEmpty else { return 0 }
         let characterIndexes = UnsafeBufferPointer(start: indexes, count: range.length)
         let first = characterIndexes.min()!, last = characterIndexes.max()!
-        let codeMarkers = Set(intersecting(NSRange(location: first, length: last - first + 1)).filter { $0.mark == .code }.flatMap { [$0.opening.location, $0.closing.location] })
-        let fences = blocks(intersecting: NSRange(location: first, length: last - first + 1)).flatMap { [$0.opening] + ($0.closing.map { [$0] } ?? []) }
+        let characters = NSRange(location: first, length: last - first + 1)
+        let spans = intersecting(characters)
+        let codeMarkers = Set(spans.filter { $0.mark == .code }.flatMap { [$0.opening.location, $0.closing.location] }.filter { NSLocationInRange($0, characters) })
+        let fences = blocks(intersecting: characters).flatMap { [$0.opening] + ($0.closing.map { [$0] } ?? []) }.filter { NSIntersectionRange($0, characters).length > 0 }
+        let prefixes = headings(intersecting: characters).map(\.prefix).filter { NSIntersectionRange($0, characters).length > 0 }
+        guard !codeMarkers.isEmpty || !fences.isEmpty || !prefixes.isEmpty || spans.contains(where: { NSIntersectionRange($0.opening, characters).length > 0 || NSIntersectionRange($0.closing, characters).length > 0 }) else { return 0 }
+        var properties = Array(UnsafeBufferPointer(start: props, count: range.length))
+        var prefix = 0
         var fence = 0
         var marker = 0, upper = markers.count
         while marker < upper {
@@ -452,11 +730,14 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
             if NSMaxRange(markers[middle]) <= first { marker = middle + 1 } else { upper = middle }
         }
         for i in properties.indices {
+            while prefix > 0, NSMaxRange(prefixes[prefix - 1]) > indexes[i] { prefix -= 1 }
+            while prefix < prefixes.count, NSMaxRange(prefixes[prefix]) <= indexes[i] { prefix += 1 }
             while fence > 0, NSMaxRange(fences[fence - 1]) > indexes[i] { fence -= 1 }
             while fence < fences.count, NSMaxRange(fences[fence]) <= indexes[i] { fence += 1 }
             while marker > 0, NSMaxRange(markers[marker - 1]) > indexes[i] { marker -= 1 }
             while marker < markers.count, NSMaxRange(markers[marker]) <= indexes[i] { marker += 1 }
-            if fence < fences.count, NSLocationInRange(indexes[i], fences[fence]) { properties[i] = .controlCharacter }
+            if prefix < prefixes.count, NSLocationInRange(indexes[i], prefixes[prefix]), !revealed.contains(prefixes[prefix]) { properties[i] = .controlCharacter }
+            else if fence < fences.count, NSLocationInRange(indexes[i], fences[fence]) { properties[i] = .controlCharacter }
             else if codeMarkers.contains(indexes[i]) { properties[i] = .controlCharacter }
             else if marker < markers.count, NSLocationInRange(indexes[i], markers[marker]), !revealed.contains(markers[marker]) { properties[i] = .null }
         }
@@ -469,7 +750,8 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     }
 
     func layoutManager(_ layoutManager: NSLayoutManager, shouldUse action: NSLayoutManager.ControlCharacterAction, forControlCharacterAt index: Int) -> NSLayoutManager.ControlCharacterAction {
-        codeSpan(at: index) == nil && hiddenFence(at: index) == nil ? action : .whitespace
+        let headingPrefix = headings(intersecting: NSRange(location: index, length: 0)).contains { NSLocationInRange(index, $0.prefix) && !revealed.contains($0.prefix) }
+        return codeSpan(at: index) == nil && hiddenFence(at: index) == nil && !headingPrefix ? action : .whitespace
     }
 
     func layoutManager(_ layoutManager: NSLayoutManager, boundingBoxForControlGlyphAt glyph: Int, for container: NSTextContainer, proposedLineFragment rect: NSRect, glyphPosition position: NSPoint, characterIndex index: Int) -> NSRect {
@@ -487,7 +769,8 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     private func bottomMargin(_ block: ComposerCodeBlock.Block) -> CGFloat {
         guard let closing = block.closing, let storage = editor?.textStorage, NSMaxRange(closing) < storage.length else { return 0 }
         let next = NSMaxRange(closing) + 1
-        return blocks(intersecting: NSRange(location: next, length: 0)).contains(where: { $0.opening.location == next }) ? 0 : 10.4
+        return blocks(intersecting: NSRange(location: next, length: 0)).contains(where: { $0.opening.location == next })
+            || headings(intersecting: NSRange(location: next, length: 0)).contains(where: { $0.prefix.location == next }) ? 0 : 10.4
     }
 
     func layoutManager(_ manager: NSLayoutManager, shouldSetLineFragmentRect rect: UnsafeMutablePointer<NSRect>, lineFragmentUsedRect used: UnsafeMutablePointer<NSRect>, baselineOffset baseline: UnsafeMutablePointer<CGFloat>, in container: NSTextContainer, forGlyphRange glyphs: NSRange) -> Bool {
@@ -514,6 +797,14 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     }
 
     func layoutManager(_ manager: NSLayoutManager, didCompleteLayoutFor container: NSTextContainer?, atEnd flag: Bool) {
+        if flag, let container, let storage = manager.textStorage, storage.length > 0,
+           (storage.string as NSString).character(at: storage.length - 1) == 10,
+           headings.last.map({ NSMaxRange($0.range) == storage.length - 1 }) == true,
+           manager.extraLineFragmentTextContainer === container {
+            var rect = manager.extraLineFragmentRect, used = manager.extraLineFragmentUsedRect
+            rect.size.height = 22.75; used.size.height = 22.75
+            manager.setExtraLineFragmentRect(rect, usedRect: used, textContainer: container)
+        }
         if flag, let container, let block = codeBlocks.last, block.closing == nil,
            let storage = manager.textStorage, storage.length > 0, (storage.string as NSString).character(at: storage.length - 1) == 10,
            manager.extraLineFragmentTextContainer === container {
@@ -528,7 +819,10 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     var changeCodeLanguage: ((Int, String) -> Void)?
     private var codeHeaders: [CodeLanguageButton] = []
     private var viewportObserver: NSObjectProtocol?
-    deinit { if let viewportObserver { NotificationCenter.default.removeObserver(viewportObserver) } }
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        if let viewportObserver { NotificationCenter.default.removeObserver(viewportObserver) }
+    }
 
     func observeCodeViewport() {
         if let viewportObserver { NotificationCenter.default.removeObserver(viewportObserver); self.viewportObserver = nil }
@@ -582,9 +876,22 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         codeHeaders = active
     }
 
-    func codeCaret(_ range: NSRange, previous: NSRange) -> NSRange {
-        guard range.length == 0, let storage = editor?.textStorage, range.location <= storage.length,
-              let block = blocks(intersecting: range).first else { return range }
+    func caret(_ range: NSRange, previous: NSRange, lineStart: Bool) -> NSRange {
+        guard let storage = editor?.textStorage, NSMaxRange(range) <= storage.length else { return range }
+        if range.length > 0 {
+            var start = range.location, end = NSMaxRange(range)
+            if let heading = headings(intersecting: NSRange(location: start, length: 0)).first, NSLocationInRange(start, heading.prefix),
+               lineStart || (start < previous.location && end == NSMaxRange(previous)) {
+                start = lineStart || heading.prefix.location == 0 ? heading.body.location : heading.prefix.location - 1
+            }
+            if let heading = headings(intersecting: NSRange(location: end, length: 0)).first, NSLocationInRange(end, heading.prefix),
+               end > NSMaxRange(previous), range.location == previous.location { end = heading.body.location }
+            return NSRange(location: start, length: max(0, end - start))
+        }
+        if let heading = headings(intersecting: range).first, NSLocationInRange(range.location, heading.prefix) {
+            return NSRange(location: heading.body.location, length: 0)
+        }
+        guard let block = blocks(intersecting: range).first else { return range }
         if range.location >= block.opening.location && range.location < block.body.location {
             let destination = range.location < previous.location && block.opening.location > 0 ? block.opening.location - 1 : block.body.location
             return NSRange(location: destination, length: 0)

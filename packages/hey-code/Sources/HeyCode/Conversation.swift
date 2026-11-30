@@ -314,13 +314,14 @@ private struct ComposerField: NSViewRepresentable {
         private let inputUndo = UndoManager()
         override var string: String {
             get { super.string }
-            set { markdown.codeHighlighting?.reset(); markdown.typedClosingLine = nil; markdown.resetCodeHeaders(); super.string = newValue; markdown.finishEditing() }
+            set { markdown.codeHighlighting?.reset(); markdown.typedClosingLine = nil; markdown.resetHeadingInput(); markdown.resetCodeHeaders(); super.string = newValue; markdown.finishEditing() }
         }
         override func didChangeText() {
             markdown.finishEditing()
             super.didChangeText()
         }
         private var interpretingTyping = false
+        private var movingToLineStart = false
         private static let selectionDelimiters = ["(": ")", "[": "]", "{": "}", "'": "'", "\"": "\"", "“": "”", "`": "`", "<": ">", "«": "»", "*": "*", "_": "_"]
         override var undoManager: UndoManager? { inputUndo }
         @objc func undo(_ sender: Any?) {
@@ -398,6 +399,17 @@ private struct ComposerField: NSViewRepresentable {
         }
         override func keyDown(with event: NSEvent) {
             let flags = event.modifierFlags
+            movingToLineStart = event.keyCode == 115 || (event.keyCode == 123 && flags.contains(.command))
+            defer { movingToLineStart = false }
+            if event.keyCode == 51, flags.intersection([.command, .control, .option, .shift]).isEmpty,
+               isEditable, !hasMarkedText(), selectedRange().length == 0,
+               let line = markdown.typedHeadingLine,
+               let heading = markdown.headings(intersecting: selectedRange()).first,
+               heading.prefix.location == line, heading.body.length == 0, selectedRange().location == heading.body.location {
+                breakUndoCoalescing(); setHeadingLiteral(at: line, true); breakUndoCoalescing()
+                return
+            }
+            markdown.typedHeadingLine = nil
             if !flags.intersection([.command, .control, .option, .shift]).isEmpty { transcriptScroll?.coordinator?.releasePageKey() }
             if [116, 121].contains(event.keyCode) {
                 if flags.intersection([.command, .control, .option, .shift]).isEmpty,
@@ -439,6 +451,18 @@ private struct ComposerField: NSViewRepresentable {
             }
             if [125, 126].contains(event.keyCode), flags.intersection([.command, .control, .option, .shift]).isEmpty,
                !hasMarkedText(), recall(backward: event.keyCode == 126) { return }
+            if event.keyCode == 123, flags.intersection([.command, .control, .option, .shift]).isEmpty, !hasMarkedText(), selectedRange().length == 0,
+               let heading = markdown.headings(intersecting: selectedRange()).first, selectedRange().location == heading.body.location {
+                if heading.prefix.location > 0 { setSelectedRange(NSRange(location: heading.prefix.location - 1, length: 0)); scrollRangeToVisible(selectedRange()) }
+                return
+            }
+            if [51, 117].contains(event.keyCode), flags.intersection([.command, .control, .option, .shift]).isEmpty,
+               isEditable, !hasMarkedText(), let edit = markdown.headingBoundary(string as NSString, selection: selectedRange(), keyCode: event.keyCode) {
+                if edit.range.length > 0 || !edit.text.isEmpty {
+                    breakUndoCoalescing(); replaceText(in: edit.range, with: edit.text, selection: edit.selection); breakUndoCoalescing()
+                }
+                return
+            }
             let codeTab = event.keyCode == 48 && flags.intersection([.command, .control]).isEmpty
             let codeNewline = [36, 76].contains(event.keyCode) && flags.intersection([.command, .control]).isEmpty
             if (codeTab || codeNewline), isEditable, !hasMarkedText(),
@@ -452,6 +476,17 @@ private struct ComposerField: NSViewRepresentable {
             }
             let tab = event.keyCode == 48 && flags.intersection([.command, .option, .control]).isEmpty
             let newline = [36, 76].contains(event.keyCode) && flags.intersection([.command, .control]).isEmpty && !flags.intersection([.shift, .option]).isEmpty
+            if newline, isEditable, !hasMarkedText(), let edit = markdown.headingNewline(string as NSString, selection: selectedRange()) {
+                let prefixLength = markdown.headings(intersecting: selectedRange()).first?.prefix.length
+                breakUndoCoalescing(); replaceText(in: edit.range, with: edit.text, selection: edit.selection); breakUndoCoalescing()
+                if edit.text == "\n" {
+                    typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: defaultParagraphStyle ?? NSParagraphStyle.default, .foregroundColor: CodeColor.text, .baselineOffset: 3]
+                } else if let prefixLength {
+                    markdown.preserveHeadingPrefix(NSRange(location: edit.selection.location - prefixLength, length: prefixLength))
+                    setSelectedRange(edit.selection)
+                }
+                return
+            }
             if tab || newline, !hasMarkedText() {
                 let edit = isEditable ? (tab ? ComposerList.edit(string as NSString, selection: selectedRange(), outdent: flags.contains(.shift)) : ComposerList.newline(string as NSString, selection: selectedRange())) : nil
                 if let edit {
@@ -474,6 +509,10 @@ private struct ComposerField: NSViewRepresentable {
         override func insertText(_ insertString: Any, replacementRange: NSRange) {
             let selected = selectedRange()
             let replaced = replacementRange.location == NSNotFound ? selected : replacementRange
+            markdown.typedHeadingLine = nil
+            let typedHeading = interpretingTyping && isEditable && !hasMarkedText()
+                ? ((insertString as? String) ?? (insertString as? NSAttributedString)?.string).flatMap { markdown.prepareHeadingInput(string as NSString, selection: replaced, text: $0) }
+                : nil
             if interpretingTyping, isEditable, !hasMarkedText(), replaced.length == 0, replaced.location == (string as NSString).length,
                let text = (insertString as? String) ?? (insertString as? NSAttributedString)?.string,
                text == "`" || text == "~", let block = markdown.blocks(intersecting: replaced).last, block.closing == nil {
@@ -503,11 +542,23 @@ private struct ComposerField: NSViewRepresentable {
                 breakUndoCoalescing()
                 return
             }
+            var previousTypingAttributes: [NSAttributedString.Key: Any]?
+            if !hasMarkedText(), let storage = textStorage, storage.length > 0,
+               let heading = markdown.headings(intersecting: replaced).first,
+               replaced.location >= heading.body.location, NSMaxRange(replaced) <= NSMaxRange(heading.body) {
+                // NSTextView otherwise inserts the plain 14pt paragraph style, then restyles and
+                // lays out the entire heading again. Use its existing native attributes once.
+                previousTypingAttributes = typingAttributes
+                typingAttributes = storage.attributes(at: min(replaced.location, storage.length - 1), effectiveRange: nil)
+            }
             super.insertText(insertString, replacementRange: replacementRange)
+            if let previousTypingAttributes { typingAttributes = previousTypingAttributes }
+            markdown.typedHeadingLine = typedHeading
             markdown.updateSelection(selectedRange(), composing: hasMarkedText())
         }
         private var selectingWithMouse = false
         override func mouseDown(with event: NSEvent) {
+            markdown.typedHeadingLine = nil
             // Keep glyph positions stable while AppKit tracks the pointer, then reveal the
             // selected source. Revealing on mouse-down would move text before mouse-up.
             selectingWithMouse = true
@@ -519,7 +570,7 @@ private struct ComposerField: NSViewRepresentable {
         }
         override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
             let previous = selectedRange()
-            let adjusted = hasMarkedText() ? ranges : ranges.map { NSValue(range: markdown.codeCaret($0.rangeValue, previous: previous)) }
+            let adjusted = hasMarkedText() || inputUndo.isUndoing || inputUndo.isRedoing ? ranges : ranges.map { NSValue(range: markdown.caret($0.rangeValue, previous: previous, lineStart: movingToLineStart)) }
             super.setSelectedRanges(adjusted, affinity: affinity, stillSelecting: stillSelecting)
             if !selectingWithMouse { markdown.updateSelection(selectedRange(), composing: hasMarkedText()) }
         }
@@ -651,17 +702,23 @@ private struct ComposerField: NSViewRepresentable {
             }
             return super.performKeyEquivalent(with: event)
         }
-        private func replaceText(in range: NSRange, with text: String, selection: NSRange) {
+        private func replaceText(in range: NSRange, with text: String, selection: NSRange, headingInput: ComposerMarkdown.HeadingInput? = nil) {
             // NSTextView's range replacement undo selects the prefix instead of restoring the caret.
             let previousSelection = selectedRange(), previousText = (string as NSString).substring(with: range)
+            let previousHeadingInput = markdown.headingInput
             let inserted = NSRange(location: range.location, length: text.utf16.count)
             inputUndo.registerUndo(withTarget: self) { editor in
-                editor.replaceText(in: inserted, with: previousText, selection: previousSelection)
+                editor.replaceText(in: inserted, with: previousText, selection: previousSelection, headingInput: previousHeadingInput)
             }
             inputUndo.disableUndoRegistration()
             insertText(text, replacementRange: range)
             inputUndo.enableUndoRegistration()
+            if let headingInput { markdown.applyHeadingInput(headingInput) }
             setSelectedRange(selection); scrollRangeToVisible(selection)
+        }
+        private func setHeadingLiteral(at line: Int, _ literal: Bool) {
+            inputUndo.registerUndo(withTarget: self) { editor in editor.setHeadingLiteral(at: line, !literal) }
+            markdown.setHeadingLiteral(at: line, literal)
         }
         func changeCodeLanguage(at location: Int, to info: String) {
             guard isEditable, !hasMarkedText(), let block = markdown.blocks(intersecting: NSRange(location: location, length: 0)).first(where: { $0.opening.location == location }) else { return }
