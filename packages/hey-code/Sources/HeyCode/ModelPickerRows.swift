@@ -13,10 +13,9 @@ struct ModelPickerRows: NSViewRepresentable {
     }
     enum Choice: Equatable {
         case model(ChatModel), effort(String?)
-        var id: String? { switch self { case .model(let model): model.id; case .effort(let effort): effort } }
     }
     let choices: Choices
-    let selected: String?
+    let selected: Int?
     let highlighted: Int?
     let enabled: Bool
     let scrollRequest: Int
@@ -115,7 +114,7 @@ struct ModelPickerRows: NSViewRepresentable {
         }
         private func configure(_ cell: Cell, row: Int) {
             guard let choice = owner.choices.choice(at: row) else { return }
-            cell.configure(choice, current: choice.id == owner.selected, enabled: owner.enabled)
+            cell.configure(choice, current: row == owner.selected, enabled: owner.enabled)
             cell.press = { [weak self] in
                 guard let self, self.owner.choices.choice(at: row) == choice else { return false }
                 return self.activate(row)

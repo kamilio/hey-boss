@@ -13,7 +13,8 @@ final class ModelSearchTests: XCTestCase {
             ChatModel(id: "son", provider: "codex", title: "Other", efforts: []),
             ChatModel(id: "exact", provider: "codex", title: "Son", efforts: []),
         ]
-        XCTAssertEqual(ModelPicker.matchingModels(models, query: " SON ").map(\.id), ["exact", "prefix-b", "prefix-a", "boundary", "contains", "provider", "son", "fuzzy"])
+        XCTAssertEqual(ModelPicker.matchingModels(models, query: " SON ").map(\.id), ["exact", "prefix-b", "prefix-a", "boundary", "contains", "provider", "fuzzy"])
+        XCTAssertFalse(ModelPicker.matchingModels(models, query: "son").contains { $0.id == "son" }, "Hidden model identifiers do not override display-name and provider search")
         XCTAssertEqual(ModelPicker.matchingModels(models, query: " \t\n ").map(\.id), models.map(\.id))
     }
 

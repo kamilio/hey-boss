@@ -35,6 +35,11 @@ struct ModelControl: View {
             .background(canChoose && !disabled && (hovering || choosing) ? Color(nsColor: CodeColor.commandSelection) : .clear, in: RoundedRectangle(cornerRadius: 8))
             .onHover { hovering = $0 }
             .onChange(of: model.thread?.id) { _, _ in choosing = false }
+            .onChange(of: model.project) { previous, current in
+                guard choosing, model.usesNativeModelCatalog,
+                      previous?.id != current?.id || previous?.path != current?.path || previous?.iconSource?.nodeId != current?.iconSource?.nodeId || previous?.iconSource?.cwd != current?.iconSource?.cwd else { return }
+                close()
+            }
             .onChange(of: canChoose) { _, available in if !available { choosing = false } }
     }
     private var label: some View {
@@ -169,12 +174,12 @@ struct ModelOptionsPicker: View {
     var body: some View {
         HStack(spacing: 0) {
             HStack(spacing: 0) {
-                if model.usesNativeModelCatalog {
+                if model.usesNativeModelCatalog && !model.searchingModels {
                     providerChoices
                     Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(width: 1)
                 }
                 VStack(spacing: 0) {
-                    ModelPicker(models: model.modelPickerModels, selected: model.modelPickerProvider == model.thread?.provider ? model.thread?.model : nil, enabled: !disabled, searchFocus: $searchFocused, focusEffort: focusEffort, focusProvider: focusProviders, onSearchInteraction: { searchInteraction += 1 }, emptyMessage: model.loadingModels || model.modelCatalogError != nil ? "" : "No models available") { choice in
+                    ModelPicker(models: model.modelSearchModels, selected: model.thread?.model, selectedProvider: model.thread?.provider, providerFilter: model.usesNativeModelCatalog ? model.modelPickerProvider : nil, enabled: !disabled, searchFocus: $searchFocused, focusEffort: focusEffort, focusProvider: focusProviders, onSearchInteraction: { searchInteraction += 1 }, queryChanged: model.searchModels, emptyMessage: model.loadingModels || model.modelCatalogError != nil ? "" : "No models available") { choice in
                         let effort = choice.provider == model.thread?.provider ? model.thread?.effort.flatMap { choice.efforts.contains($0) ? $0 : nil } : nil
                         apply(choice, effort: effort, moveToEffort: true)
                     }
@@ -207,6 +212,7 @@ struct ModelOptionsPicker: View {
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: CodeColor.text).opacity(0.1)))
             .onAppear {
                 presentation += 1
+                model.searchModels("")
                 if let provider = model.thread?.provider { model.browseModels(provider: provider) }
                 if effortFocusRequest > 0 { focusEffort() } else { searchFocused = true }
                 model.loadModels()
@@ -255,7 +261,7 @@ struct ModelOptionsPicker: View {
         }.padding(4).frame(width: 44).background(Color(nsColor: CodeColor.modelPicker).opacity(0.75))
     }
     private func focusProviders() -> Bool {
-        guard model.usesNativeModelCatalog, !disabled, model.canChooseProvider else { return false }
+        guard model.usesNativeModelCatalog, !model.searchingModels, !disabled, model.canChooseProvider else { return false }
         searchInteraction += 1; effortFocused = false; searchFocused = false
         focusedProvider = model.modelPickerProvider
         return true
@@ -305,7 +311,7 @@ private struct EffortPicker: View {
                 Text(modelTitle).font(.system(size: 12)).lineLimit(1)
             }.foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6).offset(y: -1)
             Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(height: 1).padding(.horizontal, 12).offset(y: -1)
-            ModelPickerRows(choices: .efforts(options), selected: selected, highlighted: hovered ?? (focused ? highlighted : nil), enabled: enabled, scrollRequest: scrollRequest, hover: { index, _ in hovered = index }) { index in
+            ModelPickerRows(choices: .efforts(options), selected: options.firstIndex(of: selected), highlighted: hovered ?? (focused ? highlighted : nil), enabled: enabled, scrollRequest: scrollRequest, hover: { index, _ in hovered = index }) { index in
                 highlighted = index; choose(options[index])
             }.padding(.top, 4).overlay(alignment: .topLeading) {
                 if options.isEmpty { Text("No effort levels").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(.horizontal, 16).padding(.top, 16) }
@@ -346,25 +352,33 @@ private struct EffortPicker: View {
 public struct ModelPicker: View {
     let models: [ChatModel]
     let selected: String?
+    let selectedProvider: String?
     let choose: (ChatModel) -> Void
+    private var providerFilter: String?
     private var enabled = true
     private var searchFocus: Binding<Bool>?
     private var focusEffort: (() -> Void)?
     private var focusProvider: (() -> Bool)?
     private var onSearchInteraction: (() -> Void)?
+    private var queryChanged: ((String) -> Void)?
     private var emptyMessage = "No models found"
     @State private var query = ""
-    @State private var highlighted: String?
+    @State private var highlighted: Int?
+    @State private var pendingQueryHighlight = false
     @State private var scrollRequest = 0
     @State private var focused = false
     @State private var keyboardPointerPosition: NSPoint? = NSEvent.mouseLocation
-    private var matches: [ChatModel] { Self.matchingModels(models, query: query) }
-    public init(models: [ChatModel], selected: String?, choose: @escaping (ChatModel) -> Void) {
-        self.models = models; self.selected = selected; self.choose = choose
+    private var hasQuery: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var isSearchFocused: Bool { searchFocus?.wrappedValue ?? focused }
+    private var matches: [ChatModel] {
+        Self.matchingModels(!hasQuery && providerFilter != nil ? models.filter { $0.provider == providerFilter } : models, query: query)
     }
-    init(models: [ChatModel], selected: String?, enabled: Bool, searchFocus: Binding<Bool>, focusEffort: @escaping () -> Void, focusProvider: @escaping () -> Bool, onSearchInteraction: @escaping () -> Void, emptyMessage: String, choose: @escaping (ChatModel) -> Void) {
-        self.init(models: models, selected: selected, choose: choose)
-        self.enabled = enabled; self.searchFocus = searchFocus; self.focusEffort = focusEffort; self.focusProvider = focusProvider; self.onSearchInteraction = onSearchInteraction; self.emptyMessage = emptyMessage
+    public init(models: [ChatModel], selected: String?, selectedProvider: String? = nil, choose: @escaping (ChatModel) -> Void) {
+        self.models = models; self.selected = selected; self.selectedProvider = selectedProvider; self.choose = choose
+    }
+    init(models: [ChatModel], selected: String?, selectedProvider: String?, providerFilter: String?, enabled: Bool, searchFocus: Binding<Bool>, focusEffort: @escaping () -> Void, focusProvider: @escaping () -> Bool, onSearchInteraction: @escaping () -> Void, queryChanged: @escaping (String) -> Void, emptyMessage: String, choose: @escaping (ChatModel) -> Void) {
+        self.init(models: models, selected: selected, selectedProvider: selectedProvider, choose: choose)
+        self.providerFilter = providerFilter; self.enabled = enabled; self.searchFocus = searchFocus; self.focusEffort = focusEffort; self.focusProvider = focusProvider; self.onSearchInteraction = onSearchInteraction; self.queryChanged = queryChanged; self.emptyMessage = emptyMessage
     }
     public var body: some View {
         let matches = self.matches
@@ -375,30 +389,35 @@ public struct ModelPicker: View {
             }.font(.system(size: 14)).frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6).offset(y: -1)
             Rectangle().fill(Color(nsColor: (searchFocus?.wrappedValue ?? focused) ? CodeColor.pickerFocusRing : CodeColor.pickerBorder))
                 .frame(height: 1).padding(.horizontal, 12).offset(y: -1)
-            ModelPickerRows(choices: .models(matches), selected: selected, highlighted: matches.firstIndex { $0.id == highlighted }, enabled: enabled, scrollRequest: scrollRequest, hover: { index, pointer in
+            ModelPickerRows(choices: .models(matches), selected: matches.firstIndex(where: isSelected), highlighted: highlighted, enabled: enabled, scrollRequest: scrollRequest, hover: { index, pointer in
                 guard let index, matches.indices.contains(index), keyboardPointerPosition == nil || keyboardPointerPosition != pointer else { return }
-                keyboardPointerPosition = nil; highlighted = matches[index].id
+                keyboardPointerPosition = nil; highlighted = index; pendingQueryHighlight = false
             }) { index in choose(matches[index]) }
             .overlay(alignment: .top) {
                 if matches.isEmpty && !emptyMessage.isEmpty { Text(query.isEmpty ? emptyMessage : "No models found").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(12) }
             }
         }.foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.modelPicker))
-            .onAppear { if searchFocus == nil { focused = true }; highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id; scrollRequest += 1 }
-            .onChange(of: models) { previous, _ in
-                guard let index = Self.matchingModels(previous, query: query).firstIndex(where: { $0.id == highlighted }) else {
-                    if previous.isEmpty { highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id }
-                    return
+            .onAppear { if searchFocus == nil { focused = true }; highlighted = matches.firstIndex(where: isSelected); scrollRequest += 1 }
+            .onChange(of: models) { _, _ in
+                if pendingQueryHighlight && isSearchFocused && !matches.isEmpty {
+                    highlighted = 0; pendingQueryHighlight = false; scrollRequest += 1
+                } else if let highlighted, !matches.indices.contains(highlighted) {
+                    self.highlighted = nil
                 }
-                highlighted = matches.indices.contains(index) ? matches[index].id : nil
             }
+            .onChange(of: providerFilter) { _, _ in if !hasQuery { highlighted = matches.firstIndex(where: isSelected); scrollRequest += 1 } }
+            .onChange(of: isSearchFocused) { _, focused in if !focused { pendingQueryHighlight = false } }
     }
+    private func isSelected(_ model: ChatModel) -> Bool { model.id == selected && (selectedProvider == nil || model.provider == selectedProvider) }
     private func updateQuery(_ value: String) {
         guard value != query else { return }
         query = value
         keyboardPointerPosition = NSEvent.mouseLocation
         onSearchInteraction?()
-        let current = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? selected : nil
-        highlighted = matches.first { $0.id == current }?.id ?? matches.first?.id
+        queryChanged?(value)
+        let matches = self.matches
+        pendingQueryHighlight = hasQuery && matches.isEmpty
+        highlighted = hasQuery ? (matches.isEmpty ? nil : 0) : matches.firstIndex(where: isSelected)
         scrollRequest += 1
     }
     private func searchCommand(_ command: Selector) -> Bool {
@@ -413,7 +432,8 @@ public struct ModelPicker: View {
         case #selector(NSResponder.scrollToBeginningOfDocument(_:)), #selector(NSResponder.scrollToEndOfDocument(_:)):
             onSearchInteraction?()
             let matches = self.matches
-            highlighted = command == #selector(NSResponder.scrollToBeginningOfDocument(_:)) ? matches.first?.id : matches.last?.id
+            highlighted = command == #selector(NSResponder.scrollToBeginningOfDocument(_:)) ? matches.indices.first : matches.indices.last
+            if highlighted != nil { pendingQueryHighlight = false }
             scrollRequest += 1
             return true
         case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertLineBreak(_:)), #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
@@ -425,7 +445,8 @@ public struct ModelPicker: View {
             if !query.isEmpty {
                 guard let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.selectedRange() == NSRange(location: (query as NSString).length, length: 0) else { return false }
             }
-            if highlighted == nil || highlighted == selected { focusEffort() } else { chooseHighlighted() }
+            let matches = self.matches
+            if let highlighted, matches.indices.contains(highlighted), !isSelected(matches[highlighted]) { choose(matches[highlighted]) } else { focusEffort() }
             return true
         default: return false
         }
@@ -434,11 +455,15 @@ public struct ModelPicker: View {
         onSearchInteraction?()
         let matches = self.matches
         guard !matches.isEmpty else { return }
-        let index = matches.firstIndex { $0.id == highlighted } ?? (direction > 0 ? -1 : matches.count)
-        highlighted = matches[(index + direction + matches.count) % matches.count].id
+        let index = highlighted ?? (direction > 0 ? -1 : matches.count)
+        highlighted = (index + direction + matches.count) % matches.count
+        pendingQueryHighlight = false
         scrollRequest += 1
     }
-    private func chooseHighlighted() { if let choice = matches.first(where: { $0.id == highlighted }) { choose(choice) } }
+    private func chooseHighlighted() {
+        let matches = self.matches
+        if let highlighted, matches.indices.contains(highlighted) { choose(matches[highlighted]) }
+    }
 
     static func matchingModels(_ models: [ChatModel], query: String) -> [ChatModel] {
         let tokens = query.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
@@ -462,8 +487,7 @@ public struct ModelPicker: View {
         return models.enumerated().compactMap { index, model -> (score: Int, index: Int, model: ChatModel)? in
             let title = model.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if title.split(whereSeparator: \.isWhitespace).joined(separator: " ") == phrase { return (-1000, index, model) }
-            // Keep identifier search available after display name and provider matches.
-            var fields = [title, model.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), model.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+            var fields = [title, model.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
             fields.append(fields.joined(separator: " "))
             var total = 0
             for token in tokens {

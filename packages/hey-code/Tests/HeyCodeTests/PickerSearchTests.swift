@@ -4,6 +4,78 @@ import XCTest
 @testable import HeyCode
 
 final class PickerSearchTests: XCTestCase {
+    @MainActor func testCrossProviderResultsUseProviderAndModelForChecksAndKeyboardSelection() async throws {
+        _ = NSApplication.shared
+        let codex = ChatModel(id: "shared", provider: "codex", title: "Shared model", efforts: [])
+        let claude = ChatModel(id: "shared", provider: "claude", title: "Shared model", efforts: [])
+        var chosen: [ChatModel] = []
+        func picker(_ models: [ChatModel]) -> ModelPicker {
+            ModelPicker(models: models, selected: "shared", selectedProvider: "claude") { chosen.append($0) }
+        }
+        let host = NSHostingView(rootView: picker([codex, claude]))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 346), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = host; window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(100)); host.layoutSubtreeIfNeeded() }
+        try await settle()
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        let table = try XCTUnwrap(descendants(host).compactMap { $0 as? NSTableView }.first)
+        XCTAssertEqual(table.selectedRow, 1)
+        XCTAssertFalse(try XCTUnwrap(table.view(atColumn: 0, row: 0, makeIfNecessary: true)).isAccessibilitySelected())
+        XCTAssertTrue(try XCTUnwrap(table.view(atColumn: 0, row: 1, makeIfNecessary: true)).isAccessibilitySelected())
+        editor.insertText("shared", replacementRange: NSRange(location: 0, length: 0)); try await settle()
+        XCTAssertEqual(table.selectedRow, 0)
+        editor.doCommand(by: #selector(NSResponder.moveDown(_:)))
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        XCTAssertEqual(chosen, [claude], "Duplicate model IDs must activate the highlighted provider")
+        editor.setSelectedRange(NSRange(location: 2, length: 1))
+        let inserted = ChatModel(id: "new", provider: "codex", title: "Shared alternate", efforts: [])
+        host.rootView = picker([inserted, codex, claude]); try await settle()
+        XCTAssertEqual(table.selectedRow, 1, "Async arrivals preserve T3's numeric highlighted position")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 2, length: 1)); XCTAssertTrue(window.firstResponder === editor)
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        XCTAssertEqual(chosen, [claude, codex])
+        editor.insertText("", replacementRange: NSRange(location: 0, length: editor.string.utf16.count)); try await settle()
+        XCTAssertEqual(table.selectedRow, 2, "Clearing search restores the committed provider/model pair")
+        editor.insertText("claude", replacementRange: NSRange(location: 0, length: 0))
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        XCTAssertEqual(chosen.last, claude, "Immediate Return uses the new cross-provider query")
+    }
+
+    @MainActor func testPendingSearchHighlightsAsyncArrivalOnlyWhileSearchRemainsFocused() async throws {
+        _ = NSApplication.shared
+        let codex = ChatModel(id: "a", provider: "codex", title: "Alpha", efforts: [])
+        let claude = ChatModel(id: "b", provider: "claude", title: "Beta", efforts: [])
+        var chosen: [ChatModel] = []
+        func picker(_ models: [ChatModel]) -> ModelPicker { ModelPicker(models: models, selected: nil) { chosen.append($0) } }
+        let host = NSHostingView(rootView: picker([]))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 346), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = host; window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(100)); host.layoutSubtreeIfNeeded() }
+        try await settle()
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        let table = try XCTUnwrap(descendants(host).compactMap { $0 as? NSTableView }.first)
+        host.rootView = picker([codex]); try await settle()
+        XCTAssertEqual(table.selectedRow, -1, "Opening without a committed model does not choose the first row")
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:))); XCTAssertTrue(chosen.isEmpty)
+        editor.insertText("claude", replacementRange: NSRange(location: 0, length: 0)); try await settle()
+        XCTAssertEqual(table.numberOfRows, 0)
+        editor.setSelectedRange(NSRange(location: 2, length: 1))
+        host.rootView = picker([codex, claude]); try await settle()
+        XCTAssertEqual(table.selectedRow, 0, "Pending input-change highlights the first async match")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 2, length: 1)); XCTAssertTrue(window.firstResponder === editor)
+        editor.doCommand(by: #selector(NSResponder.insertNewline(_:))); XCTAssertEqual(chosen, [claude])
+        editor.insertText("missing", replacementRange: NSRange(location: 0, length: editor.string.utf16.count)); try await settle()
+        XCTAssertEqual(table.numberOfRows, 0)
+        XCTAssertTrue(window.makeFirstResponder(nil)); try await settle()
+        host.rootView = picker([codex, claude, ChatModel(id: "c", provider: "claude", title: "Missing model", efforts: [])]); try await settle()
+        XCTAssertEqual(table.numberOfRows, 1); XCTAssertEqual(table.selectedRow, -1)
+        XCTAssertTrue(chosen == [claude], "Unfocused async results must not restore an old pending highlight")
+    }
+
     @MainActor func testModelCatalogUpdatesReconcileHighlightWithoutResettingSearch() async throws {
         _ = NSApplication.shared
         func model(_ id: String, _ title: String? = nil) -> ChatModel { ChatModel(id: id, provider: "codex", title: title ?? "Catalog \(id)", efforts: []) }
@@ -180,10 +252,15 @@ final class PickerSearchTests: XCTestCase {
         text = "Pro"; host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(editor.string, "Pro", "A reset before the next render must replace the native edit")
         editor.setMarkedText("候補", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 3, length: 0))
+        XCTAssertEqual(text, "Pro候補", "Search must follow unfinished composition")
+        let previousCandidate = text
+        editor.setMarkedText("入力", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertEqual(text, "Pro入力", "Replacing a candidate must update the query without committing it")
+        XCTAssertEqual(previousCandidate, "Pro候補", "Published candidates must not retain mutable editor storage")
         let selection = editor.selectedRange()
         host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
         XCTAssertTrue(editor.hasMarkedText(), "Unrelated updates must preserve unfinished composition")
-        XCTAssertEqual(editor.string, "Pro候補")
+        XCTAssertEqual(editor.string, "Pro入力")
         XCTAssertEqual(editor.selectedRange(), selection)
         focusRequest += 1; host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
         XCTAssertTrue(editor.hasMarkedText(), "Refocusing the same editor must preserve composition")
@@ -205,7 +282,7 @@ final class PickerSearchTests: XCTestCase {
         _ = NSApplication.shared
         for commands in [false, true] {
             let store = try await HistoryStore(path: ":memory:")
-            try await store.write(["projects": [["id": "a", "title": "Alpha"], ["id": "b", "title": "Beta"]]])
+            try await store.write(["projects": [["id": "a", "title": "候補 Alpha"], ["id": "b", "title": "候補 Beta"]]])
             let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
             let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
             defer { release.signal() }
@@ -227,7 +304,7 @@ final class PickerSearchTests: XCTestCase {
             let selection = editor.selectedRange()
             release.signal(); await held.value
             try await Task.sleep(for: .milliseconds(250)); host.layoutSubtreeIfNeeded()
-            XCTAssertEqual(rows(), 3, "The pending project results must have arrived")
+            XCTAssertEqual(rows(), commands ? 3 : 2, "Results matching the unfinished candidate must have arrived")
             XCTAssertTrue(editor.hasMarkedText(), "Arriving results must preserve composition in \(commands ? "commands" : "projects")")
             XCTAssertEqual(editor.string, "候補")
             XCTAssertEqual(editor.selectedRange(), selection)

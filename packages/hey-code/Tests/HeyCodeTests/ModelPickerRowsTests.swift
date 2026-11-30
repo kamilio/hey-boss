@@ -53,7 +53,7 @@ final class ModelPickerRowsTests: XCTestCase {
         let efforts: [String?] = [nil] + (0..<30).map { Optional("level \($0)") }
         var selected: [Int] = []
         func rows(_ choices: [String?], enabled: Bool, reveal: Int) -> ModelPickerRows {
-            ModelPickerRows(choices: .efforts(choices), selected: "level 29", highlighted: choices.count - 1, enabled: enabled, scrollRequest: reveal, hover: { _, _ in }) { selected.append($0) }
+            ModelPickerRows(choices: .efforts(choices), selected: choices.firstIndex(of: "level 29"), highlighted: choices.count - 1, enabled: enabled, scrollRequest: reveal, hover: { _, _ in }) { selected.append($0) }
         }
         let host = NSHostingView(rootView: rows(efforts, enabled: true, reveal: 0))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 191, height: 298), styleMask: [.titled], backing: .buffered, defer: false)
@@ -82,5 +82,38 @@ final class ModelPickerRowsTests: XCTestCase {
         let first = try XCTUnwrap(table.view(atColumn: 0, row: 0, makeIfNecessary: true))
         XCTAssertEqual(first.accessibilityLabel(), "Default")
         XCTAssertTrue(first.accessibilityPerformPress()); XCTAssertEqual(selected, [30, 0])
+    }
+
+    @MainActor func testDuplicateModelIDsHaveOneCheckedProviderAndActivateTheirOwnRows() async throws {
+        _ = NSApplication.shared
+        let models = [
+            ChatModel(id: "shared", provider: "codex", title: "Codex shared model", efforts: []),
+            ChatModel(id: "shared", provider: "claude", title: "Claude shared model", efforts: [])
+        ]
+        var chosen: [ChatModel] = []
+        func rows(selected: Int?) -> ModelPickerRows {
+            ModelPickerRows(choices: .models(models), selected: selected, highlighted: 0, enabled: true, scrollRequest: 0, hover: { _, _ in }) { chosen.append(models[$0]) }
+        }
+        let host = NSHostingView(rootView: rows(selected: 1))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 150), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false; window.contentView = host
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(100)); host.layoutSubtreeIfNeeded(); window.displayIfNeeded() }
+        try await settle()
+        let table = try XCTUnwrap(descendants(host).compactMap { $0 as? NSTableView }.first)
+        let codex = try XCTUnwrap(table.view(atColumn: 0, row: 0, makeIfNecessary: true))
+        let claude = try XCTUnwrap(table.view(atColumn: 0, row: 1, makeIfNecessary: true))
+        XCTAssertEqual(table.selectedRow, 0, "Keyboard highlighting is separate from the saved selection")
+        XCTAssertFalse(codex.isAccessibilitySelected()); XCTAssertTrue(claude.isAccessibilitySelected())
+        XCTAssertEqual(codex.accessibilityLabel(), "Codex shared model")
+        XCTAssertEqual(claude.accessibilityLabel(), "Claude shared model")
+        XCTAssertTrue(codex.accessibilityPerformPress()); XCTAssertTrue(claude.accessibilityPerformPress())
+        XCTAssertEqual(chosen, models)
+
+        host.rootView = rows(selected: 0); try await settle()
+        XCTAssertTrue(codex.isAccessibilitySelected()); XCTAssertFalse(claude.isAccessibilitySelected())
+        host.rootView = rows(selected: nil); try await settle()
+        XCTAssertFalse(codex.isAccessibilitySelected()); XCTAssertFalse(claude.isAccessibilitySelected())
     }
 }

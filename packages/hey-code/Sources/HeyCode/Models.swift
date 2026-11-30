@@ -400,11 +400,14 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     private(set) var loadingModels = false
     private(set) var modelCatalogError: String?
     private(set) var modelCatalogGeneration = 0
-    private var modelCatalogLoaded: Date?
+    private(set) var searchingModels = false
+    private var modelCatalogLoaded: [String: Date] = [:]
+    private var modelCatalogErrors: [String: String] = [:]
     private var nativeModelCatalogs: [String: NativeModelCatalog] = [:]
     private var browsedModelProvider: String?
     var modelPickerProvider: String { browsedModelProvider ?? thread?.provider ?? "codex" }
     var modelPickerModels: [ChatModel] { thread == nil ? [] : models(for: modelPickerProvider) }
+    var modelSearchModels: [ChatModel] { usesNativeModelCatalog ? ["codex", "claude"].flatMap { models(for: $0) } : availableModels }
     @ObservationIgnored private var modelCatalogTasks: [String: Task<Void, Never>] = [:]
     var usesNativeModelCatalog: Bool { execution != nil }
     var canChooseModel: Bool {
@@ -491,7 +494,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     public private(set) var thread: ThreadSummary? {
         didSet {
             updateStopPhase(previousThreadID: oldValue?.id)
-            if usesNativeModelCatalog && (oldValue?.id != thread?.id || (oldValue?.provider != thread?.provider && browsedModelProvider != thread?.provider) || oldValue?.canConfigureProvider != thread?.canConfigureProvider) { invalidateModelCatalog() }
+            if usesNativeModelCatalog && (oldValue?.id != thread?.id || (oldValue?.provider != thread?.provider && !searchingModels && browsedModelProvider != thread?.provider) || oldValue?.canConfigureProvider != thread?.canConfigureProvider) { invalidateModelCatalog() }
         }
     }
     public private(set) var project: Project? {
@@ -594,48 +597,68 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         modelCatalogGeneration += 1
         for task in modelCatalogTasks.values { task.cancel() }
         modelCatalogTasks = [:]
-        models = []; loadingModels = false; modelCatalogLoaded = nil; modelCatalogError = nil
-        nativeModelCatalogs = [:]; browsedModelProvider = nil
+        models = []; loadingModels = false; modelCatalogLoaded = [:]; modelCatalogErrors = [:]; modelCatalogError = nil
+        nativeModelCatalogs = [:]; browsedModelProvider = nil; searchingModels = false
     }
     func browseModels(provider: String) {
         guard usesNativeModelCatalog, canChooseModel, !opening, !configuringModel,
               !pending.contains("send:\(thread?.id ?? "")"), ["codex", "claude"].contains(provider) else { return }
         if modelPickerProvider != provider {
             modelCatalogGeneration += 1
-            loadingModels = false; modelCatalogLoaded = nil; modelCatalogError = nil
         }
         browsedModelProvider = provider
         loadModels()
     }
+    func searchModels(_ query: String) {
+        guard usesNativeModelCatalog else { return }
+        let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard searching != searchingModels else { return }
+        if searching { browsedModelProvider = modelPickerProvider }
+        searchingModels = searching; modelCatalogGeneration += 1
+        if searching { loadModels() } else { updateModelCatalogState() }
+    }
+    private func updateModelCatalogState() {
+        let providers = searchingModels ? ["codex", "claude"] : [modelPickerProvider]
+        loadingModels = providers.contains { modelCatalogTasks[$0] != nil }
+        let errors = providers.compactMap { provider -> String? in
+            guard let error = modelCatalogErrors[provider] else { return nil }
+            return searchingModels ? "\(provider == "claude" ? "Claude" : "Codex"): \(error)" : error
+        }
+        modelCatalogError = errors.isEmpty ? nil : errors.joined(separator: "\n")
+    }
     func loadModels(refresh: Bool = false) {
         guard let execution, canChooseModel, !opening, let thread, let projectID = thread.projectId else { return }
-        let provider = modelPickerProvider
-        if refresh {
-            modelCatalogGeneration += 1; modelCatalogTasks[provider]?.cancel(); modelCatalogTasks[provider] = nil
-        } else if modelCatalogTasks[provider] != nil {
-            loadingModels = true; return
-        } else if modelCatalogLoaded.map({ Date().timeIntervalSince($0) < (modelCatalogError == nil ? 300 : 15) }) == true { return }
-        loadingModels = true; modelCatalogError = nil
-        modelCatalogTasks[provider] = Task { [weak self, execution] in
-            defer { if !Task.isCancelled { self?.modelCatalogTasks[provider] = nil } }
-            do {
-                let catalog = try await execution.modelCatalog(project: projectID, provider: provider, refresh: refresh)
-                guard !Task.isCancelled, let self, self.execution === execution, self.canChooseModel,
-                      self.thread?.id == thread.id, self.project?.id == projectID else { return }
-                self.nativeModelCatalogs[provider] = catalog
-                self.models.removeAll { $0.provider == provider }; self.models += catalog.models
-                if self.modelPickerProvider == provider {
-                    self.modelCatalogError = catalog.error; self.modelCatalogLoaded = Date()
-                    self.loadingModels = false
+        let providers = searchingModels ? ["codex", "claude"] : [modelPickerProvider]
+        if refresh { modelCatalogGeneration += 1 }
+        for provider in providers {
+            if refresh {
+                modelCatalogTasks[provider]?.cancel(); modelCatalogTasks[provider] = nil
+            } else if modelCatalogTasks[provider] != nil { continue }
+            else if modelCatalogLoaded[provider].map({ Date().timeIntervalSince($0) < (modelCatalogErrors[provider] == nil ? 300 : 15) }) == true { continue }
+            modelCatalogErrors[provider] = nil
+            modelCatalogTasks[provider] = Task { [weak self, execution] in
+                defer {
+                    if !Task.isCancelled {
+                        self?.modelCatalogTasks[provider] = nil
+                        self?.updateModelCatalogState()
+                    }
                 }
-            } catch is CancellationError {
-            } catch {
-                guard !Task.isCancelled, let self, self.execution === execution, self.thread?.id == thread.id,
-                      self.project?.id == projectID, self.modelPickerProvider == provider else { return }
-                self.modelCatalogError = error.localizedDescription; self.modelCatalogLoaded = Date()
-                self.loadingModels = false
+                do {
+                    let catalog = try await execution.modelCatalog(project: projectID, provider: provider, refresh: refresh)
+                    guard !Task.isCancelled, let self, self.execution === execution, self.canChooseModel,
+                          self.thread?.id == thread.id, self.project?.id == projectID else { return }
+                    self.nativeModelCatalogs[provider] = catalog
+                    self.models.removeAll { $0.provider == provider }; self.models += catalog.models
+                    self.modelCatalogErrors[provider] = catalog.error; self.modelCatalogLoaded[provider] = Date()
+                } catch is CancellationError {
+                } catch {
+                    guard !Task.isCancelled, let self, self.execution === execution, self.canChooseModel,
+                          self.thread?.id == thread.id, self.project?.id == projectID else { return }
+                    self.modelCatalogErrors[provider] = error.localizedDescription; self.modelCatalogLoaded[provider] = Date()
+                }
             }
         }
+        updateModelCatalogState()
     }
     public func open(_ id: String) async {
         generation += 1; let current = generation

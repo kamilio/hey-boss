@@ -184,9 +184,9 @@ public actor NativeAgentExecution {
         guard !modelDiscoveryClosed else { throw CancellationError() }
         if let saved = modelCatalogs[owner], Date().timeIntervalSince(saved.loaded) < (saved.catalog.error == nil ? 300 : 15) { return saved.catalog }
         if let task = modelCatalogTasks[owner] { return try await task.value }
-        // Shared discovery outlives canceled UI waiters. Bound provider processes even
-        // when someone switches quickly across many projects and providers.
-        while modelCatalogTasks.count >= 2 {
+        // Shared discovery outlives canceled UI waiters. One slow machine must not
+        // occupy both slots when someone switches projects or searches providers.
+        while modelCatalogTasks.count >= 2 || modelCatalogTasks.keys.contains(where: { $0.node == owner.node }) {
             try await Task.sleep(for: .milliseconds(50))
             guard !modelDiscoveryClosed else { throw CancellationError() }
             if let task = modelCatalogTasks[owner] { return try await task.value }

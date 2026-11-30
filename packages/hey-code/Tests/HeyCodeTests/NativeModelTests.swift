@@ -25,8 +25,8 @@ final class NativeModelTests: XCTestCase {
             return try XCTUnwrap(call["args"] as? [String])
         }
     }
-    private func response(_ value: [String: Any], at directory: URL) throws {
-        try JSONSerialization.data(withJSONObject: value).write(to: directory.appendingPathComponent("models.json"), options: .atomic)
+    private func response(_ value: [String: Any], at directory: URL, provider: String? = nil) throws {
+        try JSONSerialization.data(withJSONObject: value).write(to: directory.appendingPathComponent(provider.map { "models-\($0).json" } ?? "models.json"), options: .atomic)
     }
     @MainActor private func finishLoading(_ model: ConversationModel) async throws {
         for _ in 0..<120 where model.loadingModels { try await Task.sleep(for: .milliseconds(25)) }
@@ -122,18 +122,41 @@ final class NativeModelTests: XCTestCase {
         first.cancel()
         let same = Task { try await execution.modelCatalog(project: "p", provider: "codex") }
         let other = Task { try await execution.modelCatalog(project: "p", provider: "claude") }
-        _ = try await store.json(["op": "executionTargets", "items": [["id": "q", "node_id": "other-node", "host": "devbox", "cwd": "/other/project", "available": true]]])
+        _ = try await store.json(["op": "executionTargets", "items": [
+            ["id": "q", "node_id": "other-node", "host": "devbox", "cwd": "/other/project", "available": true],
+            ["id": "r", "node_id": "third-node", "host": "another-devbox", "cwd": "/third/project", "available": true]
+        ]])
         let third = Task { try await execution.modelCatalog(project: "q", provider: "codex") }
+        for _ in 0..<60 where try calls(directory).count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        let fourth = Task { try await execution.modelCatalog(project: "r", provider: "claude") }
         try await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(try calls(directory).count, 2, "Only two owner discoveries may run at once")
-        try await Task.sleep(for: .milliseconds(350))
-        XCTAssertEqual(try calls(directory).count, 3, "A freed slot must admit another owner without waiting for the slow discovery")
-        let shared = try await same.value, second = try await other.value, last = try await third.value
+        XCTAssertTrue(try calls(directory).allSatisfy { $0.last == "codex" }, "A second provider waits behind its owning machine's lookup")
+        let shared = try await same.value, second = try await other.value, last = try await third.value, another = try await fourth.value
         _ = try? await first.value
         XCTAssertEqual(shared.models.first?.id, "codex-model")
         XCTAssertEqual(second.models.first?.id, "claude-model")
         XCTAssertEqual(last.node, "other-node")
-        XCTAssertEqual(try calls(directory).count, 3, "Canceled UI waiters must reuse the shared discovery")
+        XCTAssertEqual(another.node, "third-node")
+        XCTAssertEqual(try calls(directory).count, 4, "Canceled UI waiters must reuse the shared discovery")
+    }
+    func testSearchingSlowRemoteProvidersDoesNotDelayLocalDiscovery() async throws {
+        let (store, execution, directory) = try await fixture(host: "devbox")
+        try Data("1.5".utf8).write(to: directory.appendingPathComponent("models-delay-codex"))
+        try Data("0.1".utf8).write(to: directory.appendingPathComponent("models-delay-claude"))
+        _ = try await store.json(["op": "executionTargets", "items": [["id": "local-project", "node_id": "local-node", "host": "local", "cwd": directory.path, "available": true]]])
+        let remoteCodex = Task { try await execution.modelCatalog(project: "p", provider: "codex") }
+        for _ in 0..<100 where try calls(directory).isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let remoteClaude = Task { try await execution.modelCatalog(project: "p", provider: "claude") }
+        try await Task.sleep(for: .milliseconds(100))
+        let start = ContinuousClock.now
+        let local = try await execution.modelCatalog(project: "local-project", provider: "claude")
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(700), "A healthy local catalog must not wait for the remote provider")
+        XCTAssertEqual(local.node, "local-node")
+        XCTAssertEqual(try calls(directory).map { $0[3] }, ["owner-node", "local-node"], "The second remote provider must leave capacity for another machine")
+        _ = try await remoteCodex.value; _ = try await remoteClaude.value
+        _ = try await execution.modelCatalog(project: "local-project", provider: "claude")
+        XCTAssertEqual(try calls(directory).count, 3, "The admitted local catalog is cached normally")
     }
     func testCancellingOwnedModelCommandTerminatesItsCLIGracefully() async throws {
         let (_, execution, directory) = try await fixture()
@@ -160,14 +183,14 @@ final class NativeModelTests: XCTestCase {
             try Data("5".utf8).write(to: directory.appendingPathComponent("models-delay"))
             _ = try await store.json(["op": "executionTargets", "items": [["id": "q", "node_id": "other-node", "host": host, "cwd": "/other/project", "available": true]]])
             let first = Task { try await execution.modelCatalog(project: "p", provider: "codex") }
-            let second = Task { try await execution.modelCatalog(project: "p", provider: "claude") }
+            let second = Task { try await execution.modelCatalog(project: "q", provider: "claude") }
             let providers = ["codex", "claude"]
             for _ in 0..<100 where !providers.allSatisfy({ FileManager.default.fileExists(atPath: directory.appendingPathComponent("models-pid-\($0)").path) }) {
                 try await Task.sleep(for: .milliseconds(10))
             }
             let pids = try providers.map { try XCTUnwrap(Int32(String(contentsOf: directory.appendingPathComponent("models-pid-\($0)"), encoding: .utf8))) }
             let shared = Task { try await execution.modelCatalog(project: "p", provider: "codex") }
-            let queued = Task { try await execution.modelCatalog(project: "q", provider: "codex") }
+            let queued = Task { try await execution.modelCatalog(project: "p", provider: "claude") }
             try await Task.sleep(for: .milliseconds(100))
             XCTAssertEqual(try calls(directory).count, 2)
             let start = ContinuousClock.now
@@ -288,7 +311,7 @@ final class NativeModelTests: XCTestCase {
     @MainActor func testProviderRailKeyboardKeepsNavigationSeparateFromActivationAndPreservesEditing() async throws {
         _ = NSApplication.shared
         let (store, execution, directory) = try await fixture()
-        try response(["catalog": ["provider": "codex", "models": [["selection": ["id": "codex-model"], "label": "Codex model", "efforts": ["low", "high"]]]]], at: directory)
+        try response(["catalog": ["provider": "codex", "models": [["selection": ["id": "codex-model"], "label": "Codex model", "efforts": ["low", "high"]]]]], at: directory, provider: "codex")
         try await store.write(["threads": [["id": "a", "projectId": "p", "title": "New conversation", "provider": "codex", "model": "codex-model", "effort": "high"]]])
         let model = ConversationModel(store: store), navigation = NavigationModel(store: store)
         model.connectExecution(execution); defer { model.suspendExecutionPolling() }
@@ -319,11 +342,11 @@ final class NativeModelTests: XCTestCase {
         let search = try XCTUnwrap(panel.firstResponder as? NSTextView)
         try await key(panel, "\u{f702}", code: 123)
         XCTAssertFalse(panel.firstResponder === search, "Empty-query Left enters the selected provider")
-        try response(["catalog": ["provider": "codex", "models": [["selection": ["id": "codex-model"], "label": "Codex model"]]]], at: directory)
+        try response(["catalog": ["provider": "codex", "models": [["selection": ["id": "codex-model"], "label": "Codex model"]]]], at: directory, provider: "codex")
         model.loadModels(refresh: true); try await finishLoading(model); try await settle()
         XCTAssertEqual(panel.frame.width, 362, accuracy: 1)
         XCTAssertFalse(panel.firstResponder === search, "A late catalog removing effort must not take focus from the rail")
-        try response(["catalog": ["provider": "codex", "models": [["selection": ["id": "codex-model"], "label": "Codex model", "efforts": ["low", "high"]]]]], at: directory)
+        try response(["catalog": ["provider": "codex", "models": [["selection": ["id": "codex-model"], "label": "Codex model", "efforts": ["low", "high"]]]]], at: directory, provider: "codex")
         model.loadModels(refresh: true); try await finishLoading(model); try await settle()
         XCTAssertFalse(panel.firstResponder === search, "Adding effort must retain rail focus too")
         try await key(panel, "E", code: 14, modifiers: [.command, .shift])
@@ -331,12 +354,12 @@ final class NativeModelTests: XCTestCase {
         try await key(panel, "l", code: 37); try await key(panel, "\r", code: 36)
         XCTAssertEqual(model.thread?.effort, "low", "The effort shortcut must move focus out of the rail")
         guard model.thread?.effort == "low" else { return }
-        try response(["catalog": ["provider": "codex", "models": [["selection": ["id": "codex-model"], "label": "Codex model"]]]], at: directory)
+        try response(["catalog": ["provider": "codex", "models": [["selection": ["id": "codex-model"], "label": "Codex model"]]]], at: directory, provider: "codex")
         model.loadModels(refresh: true); try await finishLoading(model); try await settle()
         XCTAssertTrue(panel.firstResponder === search, "Removing the focused effort pane returns to search")
         guard panel.firstResponder === search else { return }
         try await key(panel, "\u{f702}", code: 123)
-        try FileManager.default.removeItem(at: directory.appendingPathComponent("models.json"))
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("models-codex.json"))
         try await key(panel, "\u{f701}", code: 125)
         XCTAssertEqual(model.thread?.provider, "codex"); XCTAssertTrue(configured.isEmpty, "Arrows only move focus")
         try await key(panel, "\u{f703}", code: 124)
@@ -355,11 +378,15 @@ final class NativeModelTests: XCTestCase {
         search.insertText("model", replacementRange: NSRange(location: 0, length: 0)); search.setSelectedRange(NSRange(location: 0, length: 0))
         try await key(panel, "\u{f702}", code: 123)
         XCTAssertTrue(panel.firstResponder === search, "Left at the start of a nonempty query edits text")
+        XCTAssertTrue(model.searchingModels, "A nonempty query hides the provider rail")
+        search.insertText("   ", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
+        try await settle()
+        XCTAssertFalse(model.searchingModels, "Whitespace retains the provider rail")
         search.setSelectedRange(NSRange(location: 1, length: 2))
         try await key(panel, "\t", code: 48, modifiers: .shift)
-        XCTAssertFalse(panel.firstResponder === search, "Shift+Tab enters the rail with a nonempty query")
+        XCTAssertFalse(panel.firstResponder === search, "Shift+Tab enters the visible rail with a whitespace query")
         try await key(panel, "\u{f703}", code: 124)
-        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "model")
+        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "   ")
         XCTAssertEqual(search.selectedRange(), NSRange(location: 1, length: 2), "Returning from the rail preserves the search selection")
         try await key(panel, "\t", code: 48, modifiers: .shift)
         for modifiers: NSEvent.ModifierFlags in [.shift, .option, .control, .command] {
@@ -375,7 +402,7 @@ final class NativeModelTests: XCTestCase {
         XCTAssertEqual(model.modelPickerProvider, "codex", "Down wraps from Claude and Space browses Codex")
         XCTAssertTrue(configured.isEmpty)
         XCTAssertEqual(model.thread?.provider, "codex"); XCTAssertEqual(model.thread?.model, "codex-model"); XCTAssertEqual(model.thread?.effort, "low")
-        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "model")
+        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "   ")
         search.selectAll(nil); search.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
         for modifiers: NSEvent.ModifierFlags in [.shift, .option, [.option, .shift], .control, .command] {
             try await key(panel, "\u{f702}", code: 123, modifiers: modifiers)
@@ -399,18 +426,72 @@ final class NativeModelTests: XCTestCase {
         XCTAssertTrue(panel.firstResponder === search, "Empty-query Left cannot enter a disabled rail")
         try await key(panel, "\r", code: 36); try await key(panel, " ", code: 49)
         XCTAssertEqual(configured, ["claude"], "Only the explicit pending change may configure a provider")
+        search.insertText("model", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
+        try await key(panel, "\u{f701}", code: 125); try await key(panel, "\r", code: 36)
+        XCTAssertEqual(model.thread?.provider, "codex", "Search keyboard activation is disabled while configuration is pending")
+        XCTAssertEqual(configured, ["claude"])
         release?.resume(); release = nil; _ = await pendingChange.value
         try await finishLoading(model); try await settle()
         XCTAssertTrue(panel.firstResponder === search, "A configuration reply must not take focus back")
         search.selectAll(nil); search.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
         search.setMarkedText("x", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 0))
+        try await settle()
+        XCTAssertTrue(model.searchingModels, "Marked nonempty text hides the rail without committing composition")
         try await key(panel, "\t", code: 48, modifiers: .shift)
         XCTAssertTrue(panel.firstResponder === search, "IME composition must not enter the provider rail")
+        XCTAssertTrue(search.hasMarkedText())
         XCTAssertEqual(configured, ["claude"])
+        search.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await settle()
+        XCTAssertFalse(model.searchingModels, "Removing the candidate restores the rail")
         search.unmarkText()
         try await key(panel, "\u{1b}", code: 53)
         XCTAssertFalse(panel.isVisible); XCTAssertTrue(window.firstResponder === composer)
         XCTAssertEqual(model.draft, "Keep this draft and caret."); XCTAssertEqual(composer.selectedRange(), NSRange(location: 5, length: 4))
+        try await model.flushDrafts()
+    }
+
+    @MainActor func testChangedCheckoutDismissesSearchAndPreservesComposerDraftAndCaret() async throws {
+        _ = NSApplication.shared
+        let (store, execution, _) = try await fixture(host: "devbox")
+        addTeardownBlock { await execution.shutdownModelDiscovery() }
+        var target: [String: Any] = ["id": "p", "host": "devbox", "node_id": "owner-node", "cwd": "/requested/project", "repository": "owner/project", "title": "Project", "available": true]
+        _ = try await store.json(["op": "executionTargets", "items": [target]])
+        let model = ConversationModel(store: store), navigation = NavigationModel(store: store)
+        model.connectExecution(execution); defer { model.suspendExecutionPolling() }
+        await navigation.refresh(); await model.open("a"); model.suspendExecutionPolling()
+        model.draft = "Keep this draft and caret."
+        let window = HeyCodeWindow(navigation: navigation, conversation: model)
+        window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(120)); window.contentView?.layoutSubtreeIfNeeded() }
+        try await settle()
+        let composer = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        for field in ["node_id", "cwd"] {
+            XCTAssertTrue(window.makeFirstResponder(composer)); composer.setSelectedRange(NSRange(location: 5, length: 4))
+            let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "M", charactersIgnoringModifiers: "m", isARepeat: false, keyCode: 46))
+            XCTAssertTrue(window.performKeyEquivalent(with: key)); try await settle(); try await finishLoading(model)
+            let panel = try XCTUnwrap(window.childWindows?.compactMap { $0 as? ModelPopover.Panel }.first { $0.isVisible })
+            let search = try XCTUnwrap(panel.firstResponder as? NSTextView)
+            XCTAssertEqual(search.string, "", "Reopening starts with an empty query on the current checkout")
+            search.insertText("claude", replacementRange: NSRange(location: 0, length: 0))
+            try await finishLoading(model); try await settle()
+            XCTAssertTrue(model.searchingModels)
+            target["title"] = "Renamed \(field)"; target["icon"] = "\(field).svg"
+            _ = try await store.json(["op": "executionTargets", "items": [target]])
+            await model.refreshLatest(); try await settle()
+            XCTAssertTrue(panel.isVisible, "Cosmetic project metadata must preserve the open search")
+            XCTAssertEqual(search.string, "claude"); XCTAssertTrue(model.searchingModels)
+            target[field] = field == "node_id" ? "replacement-node" : "/replacement/project"
+            _ = try await store.json(["op": "executionTargets", "items": [target]])
+            await model.refreshLatest(); try await settle()
+            XCTAssertFalse(panel.isVisible, "An execution owner or directory change dismisses stale search context")
+            XCTAssertFalse(model.searchingModels)
+            XCTAssertTrue(window.firstResponder === composer)
+            XCTAssertEqual(composer.selectedRange(), NSRange(location: 5, length: 4))
+            XCTAssertEqual(model.thread?.id, "a"); XCTAssertEqual(model.draft, "Keep this draft and caret.")
+        }
         try await model.flushDrafts()
     }
 
@@ -421,7 +502,8 @@ final class NativeModelTests: XCTestCase {
         let (store, execution, directory) = try await fixture()
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let recordedCatalog = try JSONSerialization.jsonObject(with: Data(contentsOf: package.appendingPathComponent("Tests/Fixtures/native-model-catalog.json")))
-        try response(["catalog": recordedCatalog], at: directory)
+        try response(["catalog": recordedCatalog], at: directory, provider: "codex")
+        try response(["catalog": ["provider": "claude", "models": [], "error": "Sign in to Claude on this host."]], at: directory, provider: "claude")
         try Data("0.6".utf8).write(to: directory.appendingPathComponent("models-delay"))
         let model = ConversationModel(store: store), navigation = NavigationModel(store: store)
         model.connectExecution(execution); defer { model.suspendExecutionPolling() }
@@ -476,11 +558,13 @@ final class NativeModelTests: XCTestCase {
         XCTAssertTrue(model.loadingModels)
         let search = try XCTUnwrap(panel.firstResponder as? NSTextView)
         let searchField = try XCTUnwrap(descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "model-picker-search" })
+        let searchWithRailX = searchField.convert(.zero, to: panel.contentView).x
         search.insertText("gpt", replacementRange: NSRange(location: NSNotFound, length: 0))
         try capture(panel, "native-model-loading")
         try await finishLoading(model); try await settle()
         XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "gpt")
         XCTAssertEqual(model.availableModels.count, 14)
+        XCTAssertEqual(searchField.convert(.zero, to: panel.contentView).x, searchWithRailX - 45, accuracy: 1, "Search uses the former rail width")
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             window.appearance = NSAppearance(named: appearance); try await settle()
             try capture(panel, "native-model-\(name)")
@@ -499,7 +583,13 @@ final class NativeModelTests: XCTestCase {
             window.appearance = NSAppearance(named: appearance); try await settle()
             try capture(panel, "native-model-effort-\(name)")
         }
-        try response(["catalog": ["provider": "claude", "models": [], "error": "Sign in to Claude on this host."]], at: directory)
+        try key(panel, "\u{f702}", code: 123); try await settle()
+        search.insertText("", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
+        try await settle()
+        XCTAssertFalse(model.searchingModels)
+        XCTAssertEqual(searchField.convert(.zero, to: panel.contentView).x, searchWithRailX, accuracy: 1)
+        XCTAssertTrue(panel.firstResponder === search)
+        XCTAssertTrue(descendants(try XCTUnwrap(panel.contentView)).contains { $0 === searchField })
         try press("provider-choice-claude", in: panel)
         try await settle(); try await finishLoading(model); try await settle()
         XCTAssertEqual(model.modelPickerProvider, "claude"); XCTAssertTrue(model.modelPickerModels.isEmpty); XCTAssertNotNil(model.modelCatalogError)
@@ -507,8 +597,13 @@ final class NativeModelTests: XCTestCase {
         XCTAssertEqual(model.availableModels.count, 14); XCTAssertEqual(providerConfigurations, 0)
         XCTAssertEqual(panel.frame.size, NSSize(width: 554, height: 348), "The committed model's effort pane remains visible while browsing")
         XCTAssertNil(model.error); XCTAssertTrue(panel.isVisible)
-        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "gpt")
+        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "")
         try capture(panel, "native-model-error")
+        search.insertText("gpt", replacementRange: NSRange(location: 0, length: 0)); try await settle()
+        XCTAssertTrue(model.searchingModels)
+        XCTAssertNotNil(model.modelCatalogError)
+        XCTAssertEqual(model.availableModels.count, 14, "One provider failure retains the other provider’s search results and effort")
+        XCTAssertEqual(panel.frame.size, NSSize(width: 554, height: 348))
         try key(panel, "E", code: 14, modifiers: [.command, .shift]); try await settle()
         try key(panel, "l", code: 37); try key(panel, "\r", code: 36)
         for _ in 0..<60 where model.thread?.effort != "low" { try await Task.sleep(for: .milliseconds(25)) }
@@ -517,20 +612,50 @@ final class NativeModelTests: XCTestCase {
         XCTAssertNotNil(model.modelCatalogError); XCTAssertEqual(providerConfigurations, 0)
         try key(panel, "\u{f702}", code: 123); try await settle()
         XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "gpt")
-        try FileManager.default.removeItem(at: directory.appendingPathComponent("models.json"))
+        search.insertText("", replacementRange: NSRange(location: 0, length: search.string.utf16.count)); try await settle()
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("models-claude.json"))
         try press("model-catalog-retry", in: panel); try await settle(); try await finishLoading(model); try await settle()
         XCTAssertNil(model.modelCatalogError); XCTAssertEqual(model.modelPickerModels.map(\.id), ["claude-model"])
         XCTAssertEqual(model.availableModels.count, 14)
-        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "gpt")
+        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "")
         let claudeCatalog = try JSONSerialization.jsonObject(with: Data(contentsOf: package.appendingPathComponent("Tests/Fixtures/native-claude-model-catalog.json")))
-        try response(["catalog": claudeCatalog], at: directory)
+        try response(["catalog": claudeCatalog], at: directory, provider: "claude")
         model.loadModels(refresh: true); try await finishLoading(model); try await settle()
         search.insertText("", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             window.appearance = NSAppearance(named: appearance); try await settle()
             try capture(panel, "native-provider-browse-\(name)")
         }
+        search.insertText("o", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
+        search.setSelectedRange(NSRange(location: 0, length: 1))
+        try await settle()
+        XCTAssertTrue(model.searchingModels)
+        XCTAssertEqual(Set(model.modelSearchModels.map(\.provider)), ["codex", "claude"])
+        XCTAssertTrue(panel.firstResponder === search)
+        XCTAssertTrue(descendants(try XCTUnwrap(panel.contentView)).contains { $0 === searchField })
+        XCTAssertEqual(search.selectedRange(), NSRange(location: 0, length: 1), "Hiding the rail preserves search selection")
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            window.appearance = NSAppearance(named: appearance); try await settle()
+            try capture(panel, "native-cross-provider-search-\(name)")
+        }
+        search.insertText("", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
+        try await settle()
+        XCTAssertFalse(model.searchingModels)
+        XCTAssertEqual(model.modelPickerProvider, "claude", "Clearing search restores the previously browsed provider")
+        XCTAssertEqual(model.thread?.provider, "codex")
+        XCTAssertTrue(panel.firstResponder === search)
+        XCTAssertEqual(search.selectedRange(), NSRange(location: 0, length: 0))
+        XCTAssertTrue(descendants(try XCTUnwrap(panel.contentView)).contains { $0 === searchField })
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            window.appearance = NSAppearance(named: appearance); try await settle()
+            try capture(panel, "native-empty-filter-restore-\(name)")
+        }
+        try key(panel, "\r", code: 36); try await settle()
+        XCTAssertEqual(model.thread?.provider, "codex", "Clearing to a provider without the committed model leaves no highlighted choice")
+        try press("provider-choice-codex", in: panel); try await settle()
         search.insertText("opus", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
+        try await settle()
+        XCTAssertEqual(model.modelPickerProvider, "codex", "Search does not replace the empty-query provider filter")
         try key(panel, "\r", code: 36)
         for _ in 0..<60 where model.thread?.model != "claude-opus-5-5" { try await Task.sleep(for: .milliseconds(25)) }
         try await settle()
@@ -546,6 +671,9 @@ final class NativeModelTests: XCTestCase {
             try capture(panel, "native-claude-model-effort-\(name)")
         }
         XCTAssertEqual(model.draft, "Keep this draft and caret.")
+        try key(panel, "\u{f702}", code: 123); try await settle()
+        search.insertText("", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
+        try await settle()
         try press("provider-choice-codex", in: panel); try await settle(); try await finishLoading(model); try await settle()
         XCTAssertEqual(model.modelPickerProvider, "codex")
         XCTAssertEqual(model.thread?.provider, "claude"); XCTAssertEqual(model.thread?.model, "claude-opus-5-5"); XCTAssertEqual(model.thread?.effort, "xhigh")

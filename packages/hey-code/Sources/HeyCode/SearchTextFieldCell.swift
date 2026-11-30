@@ -1,6 +1,7 @@
 import AppKit
 
 final class SearchTextFieldCell: NSTextFieldCell {
+    var markedTextChanged: ((String) -> Void)?
     private lazy var editor: Editor = {
         let editor = Editor()
         editor.isFieldEditor = true
@@ -8,6 +9,7 @@ final class SearchTextFieldCell: NSTextFieldCell {
     }()
     override func fieldEditor(for controlView: NSView) -> NSTextView? {
         editor.optionArrowsNavigateResults = controlView is PickerSearchField.Field
+        editor.markedTextChanged = markedTextChanged
         return editor
     }
     override func drawInterior(withFrame cellFrame: NSRect, in controlView: NSView) {
@@ -18,6 +20,21 @@ final class SearchTextFieldCell: NSTextFieldCell {
     }
     private final class Editor: NSTextView {
         var optionArrowsNavigateResults = false
+        var markedTextChanged: ((String) -> Void)?
+        private var unmarkingText = false
+        override func unmarkText() {
+            // AppKit removes and reinserts the candidate while committing it.
+            let wasUnmarking = unmarkingText
+            unmarkingText = true
+            defer { unmarkingText = wasUnmarking }
+            super.unmarkText()
+        }
+        override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+            let previous = NSString(string: self.string)
+            super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+            // AppKit suppresses composition notifications; publish a copy of its mutable text.
+            if !unmarkingText && !previous.isEqual(to: self.string) { markedTextChanged?(NSString(string: self.string) as String) }
+        }
         override func keyDown(with event: NSEvent) {
             // AppKit otherwise commits marked text before traversing to the previous key view.
             if hasMarkedText(), event.keyCode == 48,

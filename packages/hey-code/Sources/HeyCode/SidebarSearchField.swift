@@ -8,7 +8,9 @@ struct SidebarSearchField: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSTextField {
         let field = Field()
-        field.cell = SearchTextFieldCell(textCell: ""); field.isEditable = true; field.isSelectable = true
+        let cell = SearchTextFieldCell(textCell: "")
+        cell.markedTextChanged = { [weak coordinator = context.coordinator] in coordinator?.updateText($0) }
+        field.cell = cell; field.isEditable = true; field.isSelectable = true
         field.didFocus = { [weak coordinator = context.coordinator] in coordinator?.owner.focused = true }
         field.isBordered = false; field.isBezeled = false; field.drawsBackground = false; field.focusRingType = .none
         field.font = .systemFont(ofSize: 14, weight: .medium); field.textColor = CodeColor.sidebarText
@@ -43,10 +45,11 @@ struct SidebarSearchField: NSViewRepresentable {
         var representedText: String?
         init(_ owner: SidebarSearchField) { self.owner = owner }
         func controlTextDidChange(_ notification: Notification) {
-            if let field = notification.object as? NSTextField {
-                representedText = field.stringValue
-                owner.text = field.stringValue
-            }
+            if let field = notification.object as? NSTextField { updateText(field.stringValue) }
+        }
+        func updateText(_ text: String) {
+            representedText = text
+            owner.text = text
         }
         func controlTextDidBeginEditing(_ notification: Notification) { owner.focused = true }
         func controlTextDidEndEditing(_ notification: Notification) { owner.focused = false }

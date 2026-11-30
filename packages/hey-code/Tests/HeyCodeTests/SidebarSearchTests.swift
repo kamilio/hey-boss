@@ -206,6 +206,7 @@ final class SidebarSearchTests: XCTestCase {
         text = "Match"; host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(editor.string, "Match", "A reset before the next view update must replace the native edit")
         editor.setMarkedText("候補", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: 5, length: 0))
+        XCTAssertEqual(text, "Match候補", "Search must follow unfinished composition")
         host.rootView = search(); try await Task.sleep(for: .milliseconds(50))
         XCTAssertTrue(editor.hasMarkedText(), "An unrelated view update must preserve composition")
         XCTAssertEqual(editor.string, "Match候補")
