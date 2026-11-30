@@ -7,7 +7,7 @@ struct ProjectSelectorRows: NSViewRepresentable {
     let projects: [Project]
     let indices: [String: Int]
     let revision: Int
-    let selected: String?
+    let selectedIDs: Set<String>
     let selection: ProjectPickerSelection?
     let showsAll: Bool
     let hasMore: Bool
@@ -15,7 +15,7 @@ struct ProjectSelectorRows: NSViewRepresentable {
     let loading: Bool
     let resultsCurrent: Bool
     let scrollRequest: Int
-    let choose: (ProjectPickerSelection) -> Void
+    let choose: (ProjectPickerSelection, Bool) -> Void
     let hover: (ProjectPickerSelection?, NSPoint) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -73,9 +73,11 @@ struct ProjectSelectorRows: NSViewRepresentable {
             if previous.loading != loading || previous.resultsCurrent != resultsCurrent {
                 table.enumerateAvailableRowViews { _, row in c.refresh(row) }
             }
-            if previous.selected != selected {
-                if let row = c.row(for: previous.selected.map(ProjectPickerSelection.project) ?? .all) { c.refresh(row) }
-                if let row = c.row(for: selected.map(ProjectPickerSelection.project) ?? .all) { c.refresh(row) }
+            if previous.selectedIDs != selectedIDs {
+                for id in previous.selectedIDs.symmetricDifference(selectedIDs) {
+                    if let row = c.row(for: .project(id)) { c.refresh(row) }
+                }
+                if previous.selectedIDs.isEmpty != selectedIDs.isEmpty, let row = c.row(for: .all) { c.refresh(row) }
             }
         }
         if let row = c.row(for: selection) {
@@ -115,7 +117,7 @@ struct ProjectSelectorRows: NSViewRepresentable {
             defer { pressed = nil }
             guard let c = delegate as? Coordinator, let pressed,
                   c.value(for: row(at: convert(event.locationInWindow, from: nil))) == pressed else { return }
-            c.activate(pressed)
+            c.activate(pressed, toggle: event.modifierFlags.contains(.shift))
         }
     }
 
@@ -161,7 +163,13 @@ struct ProjectSelectorRows: NSViewRepresentable {
             let project: Project?
             if case .project(let id) = value, let index = owner.indices[id], owner.projects.indices.contains(index) { project = owner.projects[index] }
             else { project = nil }
-            cell.configure(value, project: project, current: value == (owner.selected.map(ProjectPickerSelection.project) ?? .all), error: owner.error, enabled: enabled(value))
+            let current: Bool
+            switch value {
+            case .project(let id): current = owner.selectedIDs.contains(id)
+            case .all: current = owner.selectedIDs.isEmpty
+            case .more, .retry: current = false
+            }
+            cell.configure(value, project: project, current: current, error: owner.error, enabled: enabled(value))
             cell.press = { [weak self] in self?.activate(value) ?? false }
         }
         private func enabled(_ value: ProjectPickerSelection) -> Bool {
@@ -171,9 +179,9 @@ struct ProjectSelectorRows: NSViewRepresentable {
             case .all, .project: return owner.resultsCurrent
             }
         }
-        @discardableResult func activate(_ value: ProjectPickerSelection) -> Bool {
+        @discardableResult func activate(_ value: ProjectPickerSelection, toggle: Bool = false) -> Bool {
             guard row(for: value) != nil, enabled(value) else { return false }
-            owner.choose(value); return true
+            owner.choose(value, value.isProject && toggle); return true
         }
     }
 

@@ -30,7 +30,9 @@ import Observation
     private(set) var catalogRevision: Int64 = 0
     public var selectedThreadID: String? { didSet { if oldValue != selectedThreadID { navigationContext += 1; clearReveal() } } }
     private(set) var revealRequest = 0
-    public private(set) var selectedProject: Project?
+    public private(set) var selectedProjects: [Project] = []
+    public private(set) var selectedProjectIDs: Set<String> = []
+    public var selectedProject: Project? { selectedProjects.count == 1 ? selectedProjects.first : nil }
     public var error: String?
     public var search = "" {
         didSet {
@@ -51,13 +53,13 @@ import Observation
     private(set) var hasMoreSearchResults = false
     private(set) var searching = false
     private(set) var searchError: String?
-    var searchResultsCurrent: Bool { !searchQuery.isEmpty && loadedSearchQuery == searchQuery && loadedSearchProjectID == selectedProject?.id }
+    var searchResultsCurrent: Bool { !searchQuery.isEmpty && loadedSearchQuery == searchQuery && loadedSearchProjectIDs == selectedProjectIDs }
     public var hasMoreProjects = false
     public var isLoading = false
     public private(set) var creatingThread = false
     private var projectCursor: Project?
     private var loadedSearchQuery: String?
-    private var loadedSearchProjectID: String?
+    private var loadedSearchProjectIDs: Set<String> = []
     private var searchCursor: SearchThread?
     @ObservationIgnored private var searchGeneration = 0
     @ObservationIgnored private var generation = 0
@@ -65,6 +67,12 @@ import Observation
     @ObservationIgnored private var revealTarget: (project: Project, node: ThreadNode)?
     @ObservationIgnored private var extraProject: ProjectGroup?
     public init(store: HistoryStore) { self.store = store }
+    private static func projectPrecedes(_ lhs: Project, _ rhs: Project) -> Bool {
+        // Match SQLite NOCASE: only ASCII letters fold, then IDs break title ties.
+        let left = lhs.title.utf8.lazy.map { (65...90).contains($0) ? $0 + 32 : $0 }
+        let right = rhs.title.utf8.lazy.map { (65...90).contains($0) ? $0 + 32 : $0 }
+        return left.elementsEqual(right) ? lhs.id.utf8.lexicographicallyPrecedes(rhs.id.utf8) : left.lexicographicallyPrecedes(right)
+    }
     private func clearReveal() {
         var changed = false
         if let target = revealTarget, let group = groups.first(where: { $0.project.id == target.project.id }), group.revealedThread != nil {
@@ -76,7 +84,7 @@ import Observation
     }
     private func includeRevealedThread() {
         guard let target = revealTarget, selectedThreadID == target.node.thread.id,
-              selectedProject == nil || selectedProject?.id == target.project.id else { return }
+              selectedProjectIDs.isEmpty || selectedProjectIDs.contains(target.project.id) else { return }
         let group: ProjectGroup
         if let existing = groups.first(where: { $0.project.id == target.project.id }) { group = existing }
         else { group = ProjectGroup(target.project); groups.append(group); extraProject = group }
@@ -108,12 +116,14 @@ import Observation
             if let group = groups.first(where: { $0.project.id == target.project.id }), group.project != target.project {
                 group.project = target.project; group.revision += 1
             }
-            if selectedProject?.id == target.project.id { selectedProject = target.project }
+            if let index = selectedProjects.firstIndex(where: { $0.id == target.project.id }), selectedProjects[index] != target.project {
+                selectedProjects[index] = target.project; selectedProjects.sort(by: Self.projectPrecedes)
+            }
         }
     }
     func reveal(_ thread: ThreadSummary) async {
         guard selectedThreadID == thread.id, thread.parentId == nil, let projectID = thread.projectId,
-              selectedProject == nil || selectedProject?.id == projectID else { return }
+              selectedProjectIDs.isEmpty || selectedProjectIDs.contains(projectID) else { return }
         let context = navigationContext
         do {
             let project: Project
@@ -132,11 +142,17 @@ import Observation
         } catch { if context == navigationContext { self.error = error.localizedDescription } }
     }
     public func refresh(project: Project? = nil, append: Bool = false) async {
-        guard !append || !isLoading else { return }
-        let changedScope = project?.id != selectedProject?.id
+        await refresh(projects: append && project == nil ? selectedProjects : project.map { [$0] } ?? [], append: append)
+    }
+    public func refresh(projects: [Project], append: Bool = false) async {
+        var projectIDs = Set<String>()
+        let projects = projects.filter { projectIDs.insert($0.id).inserted }
+        let changedScope = projectIDs != selectedProjectIDs
+        guard !append || !isLoading || changedScope else { return }
         generation += 1; let current = generation
-        let appending = append && project == nil && !changedScope
-        selectedProject = project
+        let appending = append && !changedScope
+        if selectedProjects != projects { selectedProjects = projects.sorted(by: Self.projectPrecedes) }
+        selectedProjectIDs = projectIDs
         if !appending {
             searchGeneration += 1; searching = false; loadedSearchQuery = nil; searchError = nil
         }
@@ -151,15 +167,16 @@ import Observation
         defer { if current == generation { isLoading = false } }
         do {
             let next: [ProjectGroup], more: Bool, cursor: Project?, catalogRevision: Int64
-            if let project {
+            if projects.count == 1, let project = projects.first {
                 let lookup: ProjectLookup = try await store.call(["op": "project", "id": project.id])
                 guard current == generation, !Task.isCancelled else { return }
                 let refreshed = lookup.project ?? project
-                selectedProject = refreshed
+                selectedProjects = [refreshed]
                 next = [ProjectGroup(refreshed)]; more = false; cursor = nil
                 catalogRevision = lookup.revision
             } else {
                 var request: [String: Any] = ["op": "projects", "limit": 80]
+                if !projects.isEmpty { request["projectIds"] = projects.map(\.id) }
                 if appending, let last = projectCursor { request["afterTitle"] = last.title; request["afterId"] = last.id }
                 let page: ProjectPage = try await store.call(request)
                 next = page.items.map(ProjectGroup.init); more = page.hasMore
@@ -203,6 +220,11 @@ import Observation
                 groups += additions
                 if let extra, !groups.contains(where: { $0 === extra }) { groups.append(extra); extraProject = extra }
             } else { groups = next; extraProject = nil }
+            if !selectedProjects.isEmpty {
+                let refreshedProjects = Dictionary(uniqueKeysWithValues: next.map { ($0.project.id, $0.project) })
+                let refreshedSelection = selectedProjects.map { refreshedProjects[$0.id] ?? $0 }
+                if refreshedSelection != selectedProjects { selectedProjects = refreshedSelection.sorted(by: Self.projectPrecedes) }
+            }
             if let target, context == navigationContext, selectedThreadID == target.node.thread.id, target.node === revealTarget?.node {
                 updateReveal(refreshed)
             }
@@ -270,15 +292,15 @@ import Observation
         guard !searchQuery.isEmpty, !searching else { return }
         if append { guard searchResultsCurrent, hasMoreSearchResults else { return } }
         else if searchResultsCurrent && searchError == nil { return }
-        searchGeneration += 1; let current = searchGeneration, query = searchQuery, projectID = selectedProject?.id
+        searchGeneration += 1; let current = searchGeneration, query = searchQuery, projectIDs = selectedProjectIDs
         searching = true
         defer { if current == searchGeneration { searching = false } }
         do {
             var request: [String: Any] = ["op": "searchThreads", "query": query, "limit": 80]
-            if let projectID { request["projectId"] = projectID }
+            if !projectIDs.isEmpty { request["projectIds"] = selectedProjects.map(\.id) }
             if append, let cursor = searchCursor { request["afterTime"] = cursor.updatedAt; request["afterId"] = cursor.id }
             let page: Page<SearchThread> = try await store.call(request)
-            guard current == searchGeneration, query == searchQuery, projectID == selectedProject?.id, !Task.isCancelled else { return }
+            guard current == searchGeneration, query == searchQuery, projectIDs == selectedProjectIDs, !Task.isCancelled else { return }
             if append {
                 var merged = searchResults
                 for thread in page.items {
@@ -288,11 +310,11 @@ import Observation
                 searchResults = merged
             } else { searchResults = page.items }
             searchCursor = page.items.last ?? (append ? searchCursor : nil)
-            hasMoreSearchResults = page.hasMore; loadedSearchQuery = query; loadedSearchProjectID = projectID; searchError = nil
+            hasMoreSearchResults = page.hasMore; loadedSearchQuery = query; loadedSearchProjectIDs = projectIDs; searchError = nil
             searchResultsRevision += 1
         } catch is CancellationError {
         } catch {
-            if current == searchGeneration, query == searchQuery, projectID == selectedProject?.id { searchError = error.localizedDescription }
+            if current == searchGeneration, query == searchQuery, projectIDs == selectedProjectIDs { searchError = error.localizedDescription }
         }
     }
     public func createThread(projectID requestedProjectID: String? = nil, using create: ((String) async throws -> String)?) async -> String? {
@@ -300,7 +322,7 @@ import Observation
         guard let create else { error = "Connect the orchestrator to create conversations."; return nil }
         creatingThread = true; error = nil
         defer { creatingThread = false }
-        let scope = selectedProject, selection = selectedThreadID
+        let scope = selectedProjects, selection = selectedThreadID
         var context = navigationContext
         do {
             var projectID = requestedProjectID
@@ -322,7 +344,7 @@ import Observation
                 group.request += 1; group.loading = false
                 await load(group)
             }
-            else { await refresh(project: scope) }
+            else { await refresh(projects: scope) }
             guard navigationContext == context else { return nil }
             selectedThreadID = id
             return id

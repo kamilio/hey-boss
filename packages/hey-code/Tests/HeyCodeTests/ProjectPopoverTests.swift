@@ -87,9 +87,10 @@ final class ProjectPopoverTests: XCTestCase {
         let rows = try XCTUnwrap(table.delegate as? ProjectSelectorRows.Coordinator)
         let scroll = try XCTUnwrap(table.enclosingScrollView)
         let editor = try XCTUnwrap(panel.firstResponder as? NSTextView)
-        XCTAssertEqual(rows.owner.projects.first?.id, "p319", "The current scope is pinned beyond the first catalog page")
-        rows.owner.choose(.more); try await settle()
-        XCTAssertEqual(rows.owner.projects.count, 161)
+        XCTAssertEqual(rows.owner.projects.first?.id, "p0", "Selection must not change catalog order")
+        XCTAssertFalse(rows.owner.projects.contains { $0.id == "p319" })
+        rows.owner.choose(.more, false); try await settle()
+        XCTAssertEqual(rows.owner.projects.count, 160)
         let originalOrder = rows.owner.projects.map(\.id)
         rows.owner.hover(.project("p110"), NSPoint(x: NSEvent.mouseLocation.x + 100, y: NSEvent.mouseLocation.y))
         try await settle()
@@ -110,7 +111,7 @@ final class ProjectPopoverTests: XCTestCase {
         XCTAssertEqual(scroll.contentView.bounds.minY, originalOrigin.y, accuracy: 1)
 
         editor.insertText("Workspace", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
-        rows.owner.choose(.more); try await settle()
+        rows.owner.choose(.more, false); try await settle()
         XCTAssertEqual(rows.owner.projects.count, 160)
         let filteredOrder = rows.owner.projects.map(\.id)
         editor.setSelectedRange(NSRange(location: 3, length: 2))
@@ -136,7 +137,7 @@ final class ProjectPopoverTests: XCTestCase {
         let refreshedVisibleRow = try XCTUnwrap(rows.row(for: .project("p100")))
         XCTAssertEqual(table.rect(ofRow: refreshedVisibleRow).minY - scroll.contentView.bounds.minY, visibleOffset, accuracy: 1, "Removing a row above the viewport preserves the visible project and its offset")
         let refreshedOrder = rows.owner.projects.map(\.id)
-        rows.owner.choose(.more); try await settle()
+        rows.owner.choose(.more, false); try await settle()
         let continued = rows.owner.projects.map(\.id)
         XCTAssertEqual(Array(continued.prefix(refreshedOrder.count)), refreshedOrder)
         XCTAssertEqual(continued.count, 240, "The next page resumes after the original cursor")
@@ -151,7 +152,7 @@ final class ProjectPopoverTests: XCTestCase {
         let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
         defer { release.signal() }
         XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
-        rows.owner.choose(.more); try await settle()
+        rows.owner.choose(.more, false); try await settle()
         XCTAssertTrue(rows.owner.loading)
         anchor.show(store: store, selected: "p319", revision: navigation.catalogRevision)
         try await settle()
@@ -168,7 +169,7 @@ final class ProjectPopoverTests: XCTestCase {
         XCTAssertEqual(rows.owner.revision, revision, "Thread metadata changes must not reload the project picker")
     }
 
-    @MainActor func testOpenProjectPopoverFollowsHostScopeWithoutClearingSearch() async throws {
+    @MainActor func testOpenProjectPopoverFollowsMultipleScopesWithoutResettingBrowsing() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<100).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }])
@@ -177,49 +178,149 @@ final class ProjectPopoverTests: XCTestCase {
         let anchor = ProjectPopover.Anchor(frame: NSRect(x: 20, y: 430, width: 28, height: 28))
         window.contentView?.addSubview(anchor)
         var chosen: [String?] = []
-        anchor.choose = { chosen.append($0?.id) }
+        anchor.choose = { project, _ in chosen.append(project?.id) }
         window.makeKeyAndOrderFront(nil)
         defer { anchor.close(keyboard: false); window.close() }
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         func settle() async throws { try await Task.sleep(for: .milliseconds(200)); window.contentView?.layoutSubtreeIfNeeded() }
-        anchor.show(store: store, selected: "p0"); try await settle()
+        anchor.show(store: store, selectedIDs: ["p0"]); try await settle()
         let panel = try XCTUnwrap(window.childWindows?.first as? ProjectPopover.Panel)
-        let content = try XCTUnwrap(panel.contentView)
-        let table = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first)
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSTableView }.first)
         let rows = try XCTUnwrap(table.delegate as? ProjectSelectorRows.Coordinator)
         let editor = try XCTUnwrap(panel.firstResponder as? NSTextView)
         XCTAssertEqual(rows.owner.projects.first?.id, "p0")
+        XCTAssertEqual(rows.value(for: table.selectedRow), .project("p0"))
+        anchor.show(store: store, selectedIDs: ["p99"]); try await settle()
+        XCTAssertEqual(rows.owner.selectedIDs, ["p99"])
+        XCTAssertFalse(rows.owner.projects.contains { $0.id == "p99" }, "Selected projects stay on their catalog page")
+        XCTAssertEqual(rows.value(for: table.selectedRow), .project("p0"))
+        editor.insertText("Project", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        rows.owner.choose(.more, false); try await settle()
+        XCTAssertEqual(rows.owner.projects.count, 100)
+        editor.setSelectedRange(NSRange(location: 3, length: 2))
+        rows.owner.hover(.project("p85"), NSPoint(x: NSEvent.mouseLocation.x + 100, y: NSEvent.mouseLocation.y)); try await settle()
+        let scroll = try XCTUnwrap(table.enclosingScrollView), visibleRow = try XCTUnwrap(rows.row(for: .project("p80")))
+        scroll.contentView.scroll(to: NSPoint(x: scroll.contentView.bounds.minX, y: table.rect(ofRow: visibleRow).minY + 7))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        let origin = scroll.contentView.bounds.origin, order = rows.owner.projects.map(\.id), revision = rows.owner.revision
+        for selected: Set<String> in [["p1", "p99"], [], ["p80", "p81", "p99"]] {
+            anchor.show(store: store, selectedIDs: selected); try await settle()
+            XCTAssertTrue(panel.isVisible); XCTAssertTrue(panel.firstResponder === editor)
+            XCTAssertEqual(rows.owner.selectedIDs, selected)
+            XCTAssertEqual(rows.owner.projects.map(\.id), order)
+            XCTAssertEqual(rows.owner.revision, revision, "Changing scope must not reload the catalog")
+            XCTAssertEqual(editor.string, "Project"); XCTAssertEqual(editor.selectedRange(), NSRange(location: 3, length: 2))
+            XCTAssertEqual(rows.value(for: table.selectedRow), .project("p85"))
+            XCTAssertEqual(scroll.contentView.bounds.origin, origin)
+            for id in ["p80", "p81", "p85"] {
+                let row = try XCTUnwrap(rows.row(for: .project(id))), cell = try XCTUnwrap(table.view(atColumn: 0, row: row, makeIfNecessary: true))
+                XCTAssertEqual(cell.isAccessibilitySelected(), selected.contains(id), "Selection badges are independent of keyboard highlight")
+            }
+        }
+        panel.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)))
+        try await settle()
+        XCTAssertEqual(chosen, ["p85"]); XCTAssertFalse(panel.isVisible)
+    }
 
-        anchor.show(store: store, selected: "p99"); try await settle()
-        XCTAssertTrue(panel.isVisible)
+    @MainActor func testProjectMultiselectPointerKeyboardBadgesAndAppearance() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [
+            ["id": "a", "title": "Project Alpha"], ["id": "b", "title": "Project Beta"],
+            ["id": "c", "title": "Project Gamma"], ["id": "d", "title": "Project Omega"],
+        ]])
+        let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 500, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let anchor = ProjectPopover.Anchor(frame: NSRect(x: 20, y: 430, width: 28, height: 28))
+        window.contentView?.addSubview(anchor); window.makeKeyAndOrderFront(nil)
+        defer { anchor.close(keyboard: false); window.close() }
+        var selected: Set<String> = ["a"], actions: [(String?, Bool)] = []
+        anchor.choose = { project, toggle in
+            actions.append((project?.id, toggle))
+            if let project {
+                if toggle { if !selected.insert(project.id).inserted { selected.remove(project.id) } }
+                else { selected = [project.id] }
+            } else { selected = [] }
+            if toggle { anchor.show(store: store, selectedIDs: selected) }
+        }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(150)); window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded() }
+        func open() async throws -> ProjectPopover.Panel {
+            anchor.show(store: store, selectedIDs: selected); try await settle()
+            return try XCTUnwrap(window.childWindows?.first as? ProjectPopover.Panel)
+        }
+        func key(_ panel: NSWindow, _ characters: String = "\r", code: UInt16 = 36, shift: Bool = false) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: shift ? [.shift] : [], timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            NSApp.postEvent(event, atStart: true)
+            let dispatched = try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: .distantPast, inMode: .default, dequeue: true))
+            XCTAssertEqual(NSApp.currentEvent?.modifierFlags.contains(.shift), shift)
+            NSApp.sendEvent(dispatched)
+        }
+        func click(_ value: ProjectPickerSelection, table: NSTableView, panel: NSWindow, shift: Bool) throws {
+            let rows = try XCTUnwrap(table.delegate as? ProjectSelectorRows.Coordinator)
+            let row = try XCTUnwrap(rows.row(for: value)), rect = table.rect(ofRow: row)
+            let point = table.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                NSApp.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: shift ? [.shift] : [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)))
+            }
+        }
+        let panel = try await open(), editor = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSTableView }.first)
+        let rows = try XCTUnwrap(table.delegate as? ProjectSelectorRows.Coordinator)
+        rows.owner.hover(.all, NSPoint(x: NSEvent.mouseLocation.x + 99, y: NSEvent.mouseLocation.y)); try await settle()
+        try key(panel, shift: true); try await settle()
+        XCTAssertTrue(actions.isEmpty, "Shift Return on All projects is a no-op")
+        XCTAssertTrue(panel.isVisible); XCTAssertEqual(selected, ["a"])
+        try click(.project("b"), table: table, panel: panel, shift: true); try await settle()
+        XCTAssertEqual(selected, ["a", "b"]); XCTAssertTrue(panel.isVisible)
         XCTAssertTrue(panel.firstResponder === editor)
-        XCTAssertEqual(rows.owner.selected, "p99", "An open picker follows the host's current project")
-        XCTAssertEqual(rows.owner.projects.first?.id, "p99", "The new scope is pinned even outside the first catalog page")
-        XCTAssertEqual(rows.value(for: table.selectedRow), .project("p99"))
-
-        editor.insertText("Project 00", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
-        XCTAssertEqual(rows.owner.projects.count, 10)
-        anchor.show(store: store, selected: nil); try await settle()
-        XCTAssertTrue(panel.firstResponder === editor)
-        XCTAssertEqual(editor.string, "Project 00")
-        XCTAssertNil(rows.owner.selected)
-        XCTAssertEqual(rows.owner.projects.count, 10, "All projects preserves the active filtered search")
-        anchor.show(store: store, selected: "p2"); try await settle()
-        XCTAssertTrue(panel.firstResponder === editor)
-        XCTAssertEqual(editor.string, "Project 00", "Host scope changes preserve the user's typed query")
-        XCTAssertEqual(rows.owner.selected, "p2")
-        XCTAssertEqual(rows.owner.projects.count, 10)
-        editor.selectAll(nil); editor.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
-        XCTAssertEqual(rows.owner.projects.first?.id, "p2")
-        anchor.show(store: store, selected: nil); try await settle()
-        XCTAssertNil(rows.owner.selected)
-        XCTAssertEqual(rows.value(for: table.selectedRow), .all, "Cleared host scope selects All projects")
-        anchor.show(store: store, selected: "p2"); try await settle()
-        XCTAssertEqual(rows.value(for: table.selectedRow), .project("p2"))
-        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
-        panel.sendEvent(enter); try await settle()
-        XCTAssertEqual(chosen, ["p2"], "Return must not restore the project from when the picker opened")
-        XCTAssertFalse(panel.isVisible)
+        XCTAssertEqual(rows.value(for: table.selectedRow), .all, "Shift click preserves the current highlight")
+        try key(panel, "\u{f701}", code: 125); try key(panel, shift: true); try await settle()
+        XCTAssertEqual(selected, ["b"]); XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(rows.value(for: table.selectedRow), .project("a"))
+        editor.insertText("Project", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
+        editor.setSelectedRange(NSRange(location: 3, length: 2))
+        rows.owner.hover(.project("c"), NSPoint(x: NSEvent.mouseLocation.x + 100, y: NSEvent.mouseLocation.y)); try await settle()
+        let origin = table.enclosingScrollView?.contentView.bounds.origin
+        try key(panel, shift: true); try await settle()
+        XCTAssertEqual(selected, ["b", "c"]); XCTAssertEqual(rows.owner.selectedIDs, selected)
+        XCTAssertTrue(panel.isVisible); XCTAssertTrue(panel.firstResponder === editor)
+        XCTAssertEqual(editor.string, "Project"); XCTAssertEqual(editor.selectedRange(), NSRange(location: 3, length: 2))
+        XCTAssertEqual(rows.value(for: table.selectedRow), .project("c"))
+        XCTAssertEqual(table.enclosingScrollView?.contentView.bounds.origin, origin)
+        rows.owner.hover(.project("d"), NSPoint(x: NSEvent.mouseLocation.x + 101, y: NSEvent.mouseLocation.y)); try await settle()
+        for id in ["a", "b", "c", "d"] {
+            let cell = try XCTUnwrap(table.view(atColumn: 0, row: try XCTUnwrap(rows.row(for: .project(id))), makeIfNecessary: true))
+            XCTAssertEqual(cell.isAccessibilitySelected(), selected.contains(id))
+        }
+        var directory = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { directory.deleteLastPathComponent() }
+        directory.appendPathComponent("out/hey-code-native/project-multiselect")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for (name, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance); try await settle()
+            let surface = try XCTUnwrap(panel.contentView?.superview)
+            let bitmap = try XCTUnwrap(surface.bitmapImageRepForCachingDisplay(in: surface.bounds))
+            surface.cacheDisplay(in: surface.bounds, to: bitmap)
+            XCTAssertEqual(try XCTUnwrap(bitmap.colorAt(x: 0, y: 0)).alphaComponent, 0, accuracy: 0.01)
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent("native-project-multiselect-\(name).png"))
+        }
+        try click(.project("c"), table: table, panel: panel, shift: false); try await settle()
+        XCTAssertEqual(selected, ["c"]); XCTAssertFalse(panel.isVisible)
+        XCTAssertEqual(actions.last?.1, false)
+        let allPanel = try await open()
+        let allTable = try XCTUnwrap(descendants(try XCTUnwrap(allPanel.contentView)).compactMap { $0 as? NSTableView }.first)
+        try click(.all, table: allTable, panel: allPanel, shift: true); try await settle()
+        XCTAssertTrue(selected.isEmpty); XCTAssertFalse(allPanel.isVisible)
+        XCTAssertNil(actions.last?.0); XCTAssertEqual(actions.last?.1, false, "All projects clears and closes even with Shift")
+        let reopened = try await open()
+        XCTAssertEqual(try XCTUnwrap(reopened.firstResponder as? NSTextView).string, "")
+        let reopenedTable = try XCTUnwrap(descendants(try XCTUnwrap(reopened.contentView)).compactMap { $0 as? NSTableView }.first)
+        let reopenedRows = try XCTUnwrap(reopenedTable.delegate as? ProjectSelectorRows.Coordinator)
+        XCTAssertEqual(reopenedRows.value(for: reopenedTable.selectedRow), .all)
+        XCTAssertTrue(reopenedRows.owner.selectedIDs.isEmpty)
+        try key(reopened, "\u{1b}", code: 53); try await settle()
+        XCTAssertFalse(reopened.isVisible, "A clean reopen retains normal Escape dismissal")
     }
 
     @MainActor func testConstrainedSelectorKeepsLoadErrorsInsideItsViewport() async throws {
@@ -314,14 +415,16 @@ final class ProjectPopoverTests: XCTestCase {
         field.selectAll(nil); field.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(150))
         try await key("\u{f701}", code: 125); try await key("\r", code: 36)
-        XCTAssertEqual(chosen, ["a"])
+        XCTAssertEqual(chosen.count, 1); XCTAssertNil(chosen.last ?? nil, "Down wraps from Beta to All projects")
         field.insertText("   ", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await Task.sleep(for: .milliseconds(150)); try await key("\r", code: 36)
         XCTAssertEqual(chosen.last ?? nil, "b", "Whitespace restores the current project")
         try await key("\u{f700}", code: 126); try await key("\r", code: 36)
-        XCTAssertNil(chosen.last ?? nil, "All projects stays available with whitespace in search")
+        XCTAssertEqual(chosen.last ?? nil, "a", "Arrow navigation follows catalog order")
         try await key("\u{f700}", code: 126); try await key("\r", code: 36)
-        XCTAssertEqual(chosen.last ?? nil, "a", "Up wraps from the first row to the last")
+        XCTAssertNil(chosen.last ?? nil, "All projects stays above the catalog")
+        try await key("\u{f700}", code: 126); try await key("\r", code: 36)
+        XCTAssertEqual(chosen.last ?? nil, "b", "Up wraps from the first row to the last")
         try await key("\u{f701}", code: 125); try await key("\r", code: 36)
         XCTAssertNil(chosen.last ?? nil, "Down wraps from the last row to the first")
         field.selectAll(nil); field.insertText("  Alpha  ", replacementRange: NSRange(location: NSNotFound, length: 0))

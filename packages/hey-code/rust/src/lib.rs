@@ -1,6 +1,7 @@
 //! Indexed, paged conversation storage. A handle belongs to one serial Swift actor.
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -22,6 +23,29 @@ fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 }
 fn limit(v: &Value) -> usize {
     v["limit"].as_u64().unwrap_or(80).clamp(1, 200) as usize
+}
+fn project_ids(v: &Value) -> Result<Vec<&str>> {
+    let Some(value) = v.get("projectIds").filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    if v.get("projectId").is_some_and(|value| !value.is_null()) {
+        return Err("Use either projectId or projectIds, not both".into());
+    }
+    let values = value
+        .as_array()
+        .ok_or("projectIds must be an array of nonempty strings")?;
+    let mut seen = HashSet::new();
+    let mut ids = Vec::with_capacity(values.len());
+    for value in values {
+        let id = value
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("projectIds must contain only nonempty strings")?;
+        if seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
 }
 fn search(value: &Value) -> String {
     value
@@ -299,17 +323,32 @@ impl Store {
         )?)
     }
     fn projects(&self, v: &Value) -> Result<Value> {
+        let ids = project_ids(v)?;
+        let scope = if ids.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&ids)?)
+        };
         // Sample first: a concurrent write may be returned again, but cannot be skipped.
         let revision = self.project_revision()?;
         let mut query = ProjectQuery::new(v["query"].as_str().unwrap_or(""))?;
         let thread_query = search(&v["threadQuery"]);
         let max = limit(v);
         // Collation on the cursor lets SQLite seek both columns of the covering index.
-        let mut stmt=self.db.prepare_cached("SELECT id,title,path,environment,icon_path FROM projects WHERE (?3='' OR id IN(SELECT t.project_id FROM thread_search JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('title: ('||?3||')') AND t.parent_id IS NULL)) AND (title,id)>(?1 COLLATE NOCASE,?2) ORDER BY title COLLATE NOCASE,id")?;
+        let sql = if scope.is_some() {
+            "SELECT p.id,p.title,p.path,p.environment,p.icon_path
+            FROM json_each(?4) AS scope CROSS JOIN projects p ON p.id=scope.value
+            WHERE (?3='' OR EXISTS(SELECT 1 FROM thread_search CROSS JOIN threads t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('project_key: \"'||hex(scope.value)||'\" AND title: ('||?3||')') AND t.parent_id IS NULL))
+            AND (p.title,p.id)>(?1 COLLATE NOCASE,?2) ORDER BY p.title COLLATE NOCASE,p.id"
+        } else {
+            "SELECT id,title,path,environment,icon_path FROM projects WHERE ?4 IS NULL AND (?3='' OR id IN(SELECT t.project_id FROM thread_search JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('title: ('||?3||')') AND t.parent_id IS NULL)) AND (title,id)>(?1 COLLATE NOCASE,?2) ORDER BY title COLLATE NOCASE,id"
+        };
+        let mut stmt = self.db.prepare_cached(sql)?;
         let mut rows = stmt.query(params![
             v["afterTitle"].as_str().unwrap_or(""),
             v["afterId"].as_str().unwrap_or(""),
-            thread_query
+            thread_query,
+            scope
         ])?;
         let mut items = Vec::with_capacity(max + 1);
         while let Some(row) = rows.next()? {
@@ -368,15 +407,42 @@ impl Store {
     fn search_threads(&self, v: &Value) -> Result<Value> {
         let query = search(&v["query"]);
         let max = limit(v);
-        let project = v
+        let mut ids = project_ids(v)?;
+        if let Some(project) = v
             .get("projectId")
             .filter(|id| !id.is_null())
             .map(|_| string(v, "projectId"))
-            .transpose()?;
-        let sql = if query.is_empty() && project.is_some() {
-            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path FROM threads t JOIN projects p ON p.id=t.project_id WHERE t.project_id=?5 AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
+            .transpose()?
+        {
+            ids.push(project);
+        }
+        let scope = if ids.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&ids)?)
+        };
+        let sql = if query.is_empty() && scope.is_some() {
+            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path
+            FROM json_each(?5) AS scope CROSS JOIN threads t INDEXED BY thread_project ON t.project_id=scope.value
+            JOIN projects p ON p.id=t.project_id
+            WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
         } else if query.is_empty() {
             "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path FROM threads t JOIN projects p ON p.id=t.project_id WHERE (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
+        } else if scope.is_some() {
+            "WITH scope(id) AS MATERIALIZED (SELECT value FROM json_each(?5)), matched(rowid) AS (
+                SELECT thread_search.rowid FROM scope CROSS JOIN thread_search
+                WHERE thread_search MATCH ('project_key: \"'||hex(scope.id)||'\" AND title: ('||?1||')')
+                UNION SELECT t.rowid FROM scope CROSS JOIN projects p ON p.id=scope.id
+                CROSS JOIN project_search ON project_search.rowid=p.rowid
+                CROSS JOIN threads t INDEXED BY thread_project ON t.project_id=scope.id WHERE project_search MATCH ?1
+                UNION SELECT t.rowid FROM scope CROSS JOIN message_search
+                CROSS JOIN messages m INDEXED BY message_thread_lookup ON m.seq=message_search.rowid
+                CROSS JOIN threads t ON t.id=m.thread_id
+                WHERE message_search MATCH ('project_key: \"'||hex(scope.id)||'\" AND text: ('||?1||')') AND t.project_id=scope.id
+            ), page AS MATERIALIZED (
+                SELECT t.rowid FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
+                WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4
+            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id"
         } else {
             "WITH matched(rowid) AS (
                 SELECT rowid FROM thread_search WHERE thread_search MATCH (CASE WHEN ?5 IS NULL THEN 'title: ('||?1||')' ELSE 'project_key: \"'||hex(?5)||'\" AND title: ('||?1||')' END)
@@ -390,7 +456,7 @@ impl Store {
             ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id"
         };
         let mut stmt = self.db.prepare_cached(sql)?;
-        let mut items = stmt.query_map(params![query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,project], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"projectTitle":r.get::<_,String>(6)?,"path":r.get::<_,String>(7)?,"environment":r.get::<_,String>(8)?,"iconPath":r.get::<_,Option<String>>(9)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let mut items = stmt.query_map(params![query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,scope], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"projectTitle":r.get::<_,String>(6)?,"path":r.get::<_,String>(7)?,"environment":r.get::<_,String>(8)?,"iconPath":r.get::<_,Option<String>>(9)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         for item in &mut items {
             self.project_local_files(item, "projectId")?;
         }
@@ -724,6 +790,211 @@ mod tests {
                 statement = rusqlite::ffi::sqlite3_next_stmt(s.db.handle(), statement);
             }
             total
+        }
+    }
+    #[test]
+    fn multi_project_scopes_validate_and_preserve_unfiltered_and_singular_queries() {
+        let mut s = store();
+        for op in ["projects", "searchThreads"] {
+            let unfiltered = s.call(&json!({"op":op})).unwrap();
+            for scope in [Value::Null, json!([])] {
+                assert_eq!(
+                    s.call(&json!({"op":op,"projectIds":scope})).unwrap(),
+                    unfiltered
+                );
+            }
+            assert_eq!(
+                s.call(&json!({"op":op,"projectIds":["p","p"]})).unwrap(),
+                unfiltered
+            );
+            assert_eq!(
+                s.call(&json!({"op":op,"projectIds":["missing"]})).unwrap()["items"],
+                json!([])
+            );
+            for scope in [
+                json!("p"),
+                json!(false),
+                json!(1),
+                json!({}),
+                json!([""]),
+                json!([null]),
+                json!(["p", 42]),
+                json!([["p"]]),
+            ] {
+                assert!(
+                    s.call(&json!({"op":op,"projectIds":scope})).is_err(),
+                    "{op}: {scope}"
+                );
+            }
+            for scope in [json!([]), json!(["p"])] {
+                assert!(
+                    s.call(&json!({"op":op,"projectId":"p","projectIds":scope}))
+                        .is_err()
+                );
+            }
+            assert_eq!(
+                s.call(&json!({"op":op,"projectId":null,"projectIds":["p"]}))
+                    .unwrap(),
+                unfiltered
+            );
+        }
+        for query in ["", "Long", "rust"] {
+            let singular = s
+                .call(&json!({"op":"searchThreads","projectId":"p","query":query}))
+                .unwrap();
+            assert_eq!(
+                s.call(
+                    &json!({"op":"searchThreads","projectId":"p","projectIds":null,"query":query})
+                )
+                .unwrap(),
+                singular
+            );
+            assert_eq!(
+                s.call(&json!({"op":"searchThreads","projectIds":["p"],"query":query}))
+                    .unwrap(),
+                singular
+            );
+        }
+    }
+    #[test]
+    fn multi_project_scopes_page_exact_ids_and_preserve_owner_metadata() {
+        let mut s = store();
+        let ids = ["scope/A-b", "scope/A/b", "scope/a-b", "!!!", "日本/🔧"];
+        s.call(&json!({"op":"executionTargets","items":ids.iter().enumerate().map(|(i,id)|json!({"id":id,"host":if i==0 {"local"} else {"remote-alias"},"node_id":format!("node-{i}"),"cwd":"/srv/café","repository":"owner/repo","title":if i%2==0 {"Workspace"} else {"workspace"},"local":i==0,"icon":"assets/brand.svg"})).collect::<Vec<_>>()})).unwrap();
+        s.call(&json!({"op":"write","threads":ids.iter().enumerate().map(|(i,id)|json!({"id":format!("thread-{i}"),"projectId":id,"title":"Needle title","provider":"codex","updatedAt":7,"parentId":if i==4 {Some("t")} else {None}})).collect::<Vec<_>>(),"messages":(0..5).flat_map(|i|(0..2).map(move |j|json!({"threadId":format!("thread-{i}"),"id":format!("m{j}"),"kind":"assistant","text":format!("{}needle messageonly", "padding ".repeat(if i==4 {2048} else {1}))}))).collect::<Vec<_>>() })).unwrap();
+        let selected = [ids[0], ids[3], ids[4], ids[0]];
+        for query in ["", "needle", "messageonly", "workspace", "cafe"] {
+            let mut request =
+                json!({"op":"searchThreads","query":query,"projectIds":selected,"limit":2});
+            let mut found = Vec::new();
+            for count in [2, 1] {
+                let page = s.call(&request).unwrap();
+                let items = page["items"].as_array().unwrap();
+                assert_eq!(items.len(), count, "{query}: {page}");
+                assert_eq!(page["hasMore"], count == 2);
+                for item in items {
+                    let i = ids.iter().position(|id| item["projectId"] == *id).unwrap();
+                    assert_eq!(item["localFilesAvailable"], i == 0);
+                    assert_eq!(
+                        item["iconSource"],
+                        json!({"nodeId":format!("node-{i}"),"repository":"owner/repo","cwd":"/srv/café","icon":"assets/brand.svg"})
+                    );
+                    found.push(item["id"].as_str().unwrap().to_owned());
+                }
+                let last = items.last().unwrap();
+                request["afterTime"] = last["updatedAt"].clone();
+                request["afterId"] = last["id"].clone();
+            }
+            assert_eq!(found, ["thread-0", "thread-3", "thread-4"]);
+        }
+        let mut request = json!({"op":"projects","query":"CAFÉ","projectIds":selected,"limit":1});
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            let page = s.call(&request).unwrap();
+            let item = &page["items"][0];
+            assert!(item["iconSource"].is_object());
+            found.push(item["id"].as_str().unwrap().to_owned());
+            request["afterTitle"] = item["title"].clone();
+            request["afterId"] = item["id"].clone();
+        }
+        assert_eq!(found, ["!!!", "scope/A-b", "日本/🔧"]);
+        let roots = s.call(&json!({"op":"projects","projectIds":selected,"query":"CAFÉ","threadQuery":"Needle"})).unwrap();
+        assert_eq!(
+            roots["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["!!!", "scope/A-b"]
+        );
+        assert_eq!(
+            s.call(&json!({"op":"projects","projectIds":selected,"threadQuery":"messageonly"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        assert_eq!(
+            s.call(&json!({"op":"projects","projectIds":selected,"query":"unmatched"}))
+                .unwrap()["items"],
+            json!([])
+        );
+    }
+    #[test]
+    fn multi_project_scopes_accept_thousands_of_ids_without_sql_expression_limits() {
+        let mut s = store();
+        let ids = (0..1500)
+            .map(|i| format!("scope-{i:04}"))
+            .collect::<Vec<_>>();
+        s.call(&json!({"op":"write","projects":ids.iter().map(|id|json!({"id":id,"title":"Workspace"})).collect::<Vec<_>>(),"threads":ids.iter().map(|id|json!({"id":id,"projectId":id,"title":"Needle","provider":"codex","updatedAt":7})).collect::<Vec<_>>() })).unwrap();
+        for (op, query) in [
+            ("projects", ""),
+            ("searchThreads", ""),
+            ("searchThreads", "needle"),
+            ("searchThreads", "workspace"),
+        ] {
+            let mut request = json!({"op":op,"query":query,"projectIds":ids,"limit":200});
+            let mut found = Vec::new();
+            loop {
+                let page = s.call(&request).unwrap();
+                let items = page["items"].as_array().unwrap();
+                found.extend(
+                    items
+                        .iter()
+                        .map(|item| item["id"].as_str().unwrap().to_owned()),
+                );
+                if page["hasMore"] == false {
+                    break;
+                }
+                let last = items.last().unwrap();
+                request["afterTitle"] = last["title"].clone();
+                request["afterTime"] = last["updatedAt"].clone();
+                request["afterId"] = last["id"].clone();
+            }
+            assert_eq!(found, ids, "{op}: {query}");
+        }
+    }
+    #[test]
+    fn multi_project_scopes_work_is_bounded_by_selected_projects() {
+        let mut s = store();
+        s.call(&json!({"op":"write","projects":[{"id":"selected-a","title":"Workspace"},{"id":"selected-b","title":"Workspace"}],"threads":(0..6).map(|i|json!({"id":format!("inside-{i}"),"projectId":if i%2==0 {"selected-a"} else {"selected-b"},"title":"Needle","provider":"codex"})).collect::<Vec<_>>(),"messages":(0..6).map(|i|json!({"threadId":format!("inside-{i}"),"id":"m","kind":"assistant","text":"messageonly"})).collect::<Vec<_>>() })).unwrap();
+        let mut requests = vec![
+            json!({"op":"projects"}),
+            json!({"op":"projects","threadQuery":"needle"}),
+        ];
+        requests.extend(
+            ["", "needle", "workspace", "messageonly"]
+                .map(|query| json!({"op":"searchThreads","query":query})),
+        );
+        for request in &mut requests {
+            request["projectIds"] = json!(["selected-a", "selected-b"]);
+        }
+        let before = requests
+            .iter()
+            .map(|request| {
+                steps(&s);
+                s.call(request).unwrap();
+                steps(&s)
+            })
+            .collect::<Vec<_>>();
+        for batch in 0..10 {
+            s.call(&json!({"op":"write","projects":(0..1000).map(|i|json!({"id":format!("outside-{}",batch*1000+i),"title":"Workspace"})).collect::<Vec<_>>(),"threads":(0..1000).map(|i|json!({"id":format!("outside-{}",batch*1000+i),"projectId":format!("outside-{}",batch*1000+i),"title":"Needle","provider":"codex"})).collect::<Vec<_>>(),"messages":(0..1000).map(|i|json!({"threadId":format!("outside-{}",batch*1000+i),"id":"m","kind":"assistant","text":"messageonly"})).collect::<Vec<_>>() })).unwrap();
+        }
+        for (request, before) in requests.iter().zip(before) {
+            steps(&s);
+            let result = s.call(request).unwrap();
+            let after = steps(&s);
+            assert_eq!(
+                result["items"].as_array().unwrap().len(),
+                if request["op"] == "projects" { 2 } else { 6 }
+            );
+            println!(
+                "MULTI_PROJECT_WORK {}",
+                json!({"request":request,"beforeSteps":before,"afterSteps":after,"unrelatedProjectsAdded":10000})
+            );
+            assert!(
+                after < before * 3 + 2000,
+                "{request}: work grew from {before} to {after}"
+            );
         }
     }
     #[test]

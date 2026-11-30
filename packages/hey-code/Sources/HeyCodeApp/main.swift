@@ -37,11 +37,11 @@ import HeyCode
                     let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
                     guard let thread = detail.thread else { return }
                     try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "goal": ["objective": objective, "status": status, "tokensUsed": thread.goal?.tokensUsed as Any? ?? NSNull()]]]])
-                    await navigation.refresh(project: navigation.selectedProject)
+                    await navigation.refresh(projects: navigation.selectedProjects)
                 }
                 conversation.actions.stop = { id in
                     let detail: ThreadDetail = try await store.call(["op": "thread", "id": id]); guard let thread = detail.thread else { return }
-                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "status": "interrupted"]]]); await conversation.refreshLatest(); await navigation.refresh(project: navigation.selectedProject)
+                    try await store.write(["threads": [["id": id, "projectId": thread.projectId ?? "core", "title": thread.title, "provider": thread.provider, "status": "interrupted"]]]); await conversation.refreshLatest(); await navigation.refresh(projects: navigation.selectedProjects)
                 }
                 conversation.actions.newThread = { project in
                     let id = UUID().uuidString
@@ -64,12 +64,12 @@ import HeyCode
                     var targetError: String?
                     while !Task.isCancelled {
                         do {
-                            if try await execution.synchronizeTargets() { await navigation.refresh(project: navigation.selectedProject) }
+                            if try await execution.synchronizeTargets() { await navigation.refresh(projects: navigation.selectedProjects) }
                             if navigation.error == targetError { navigation.error = nil }
                             targetError = nil
                         } catch is CancellationError { break }
                         catch {
-                            await navigation.refresh(project: navigation.selectedProject)
+                            await navigation.refresh(projects: navigation.selectedProjects)
                             targetError = error.localizedDescription; navigation.error = targetError
                         }
                         try? await Task.sleep(for: .seconds(30))
@@ -80,7 +80,7 @@ import HeyCode
                     while !Task.isCancelled {
                         let update = await execution.synchronizeHistory()
                         if update.changed {
-                            await navigation.refresh(project: navigation.selectedProject)
+                            await navigation.refresh(projects: navigation.selectedProjects)
                             await conversation.refreshLatest()
                         }
                         if let error = update.error { historyError = error; navigation.error = error }
@@ -200,7 +200,7 @@ import HeyCode
         }
         if let conversation, let navigation, let id = conversation.thread?.id, let goal = conversation.thread?.goal,
            let project = navigation.groups.first(where: { $0.project.id == conversation.thread?.projectId })?.project {
-            let scope = navigation.selectedProject
+            let scope = navigation.selectedProjects
             await navigation.refresh(project: project)
             for (status, name) in [("paused", "paused"), (goal.status, "resumed")] {
                 await conversation.setGoal(objective: goal.objective, status: status)
@@ -213,7 +213,7 @@ import HeyCode
                       descendants(cell).compactMap({ $0 as? NSTextField }).contains(where: { $0.accessibilityIdentifier() == "sidebar-thread-status" && $0.stringValue == (status == "active" ? "Goal" : "Working") }) else { throw CodeError(message: "Goal controls left a stale native sidebar badge") }
                 try await capture(window, path: directory + "/native-goal-\(name).png")
             }
-            await navigation.refresh(project: scope)
+            await navigation.refresh(projects: scope)
         }
         if let content = window.contentView, let conversation,
            let editor = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }) {
@@ -440,14 +440,14 @@ import HeyCode
             window.appearance = NSAppearance(named: .darkAqua)
             try await Task.sleep(for: .seconds(10))
             try await capture(window, path: directory + "/native-composer-stop-retry.png")
-            let scopeBeforeStop = navigation?.selectedProject
+            let scopeBeforeStop = navigation?.selectedProjects ?? []
             guard let scopedNavigation = navigation, let id = conversation.thread?.id,
                   let stopProject = scopedNavigation.groups.first(where: { $0.project.id == conversation.thread?.projectId })?.project else { throw CodeError(message: "The scoped Stop fixture is unavailable") }
             await scopedNavigation.refresh(project: stopProject)
             try await interrupt?(id)
             guard scopedNavigation.selectedProject?.id == stopProject.id,
                   scopedNavigation.groups.first?.threads.first(where: { $0.thread.id == id })?.thread.status == "interrupted" else { throw CodeError(message: "Stopping a conversation lost its project scope or left the sidebar status stale") }
-            await scopedNavigation.refresh(project: scopeBeforeStop)
+            await scopedNavigation.refresh(projects: scopeBeforeStop)
             try await Task.sleep(for: .milliseconds(100))
             try await capture(window, path: directory + "/native-composer-stopped-draft.png")
             conversation.draft = ""
@@ -664,7 +664,7 @@ import HeyCode
             for changed in [false, true] {
                 if changed {
                     try await navigation.store.write(["projects": [["id": project.id, "title": "Poe · Studio", "iconPath": icon]]])
-                    await navigation.refresh(project: navigation.selectedProject)
+                    await navigation.refresh(projects: navigation.selectedProjects)
                 }
                 for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
                     window.appearance = NSAppearance(named: appearance)
@@ -681,7 +681,7 @@ import HeyCode
                 }
             }
             try await navigation.store.write(["projects": [["id": project.id, "title": project.title, "iconPath": project.iconPath as Any? ?? NSNull()]]])
-            await navigation.refresh(project: navigation.selectedProject)
+            await navigation.refresh(projects: navigation.selectedProjects)
             window.appearance = NSAppearance(named: .darkAqua)
             try await Task.sleep(for: .milliseconds(200))
         }
@@ -710,7 +710,7 @@ import HeyCode
         try await Task.sleep(for: .milliseconds(200)); try await capture(children, path: directory + "/native-subagent-selector-light.png"); children.close()
         navigation.selectedThreadID = "child"; await conversation.open("child")
         window.makeKeyAndOrderFront(nil)
-        let breadcrumbFrame = window.frame, breadcrumbScope = navigation.selectedProject
+        let breadcrumbFrame = window.frame, breadcrumbScope = navigation.selectedProjects
         let childTitle = conversation.thread?.title ?? "Check history paging", childDraft = conversation.draft
         guard let breadcrumbContent = window.contentView,
               let alternateScope = navigation.groups.first(where: { $0.project.id == "poe" })?.project else { throw CodeError(message: "Breadcrumb action fixture is unavailable") }
@@ -756,12 +756,12 @@ import HeyCode
         navigation.selectedThreadID = "child"; await conversation.open("child")
         guard conversation.draft == "Keep this subagent draft." else { throw CodeError(message: "Breadcrumb navigation lost the subagent draft") }
         conversation.draft = childDraft
-        await navigation.refresh(project: breadcrumbScope)
+        await navigation.refresh(projects: breadcrumbScope)
         window.setFrame(breadcrumbFrame, display: true); window.appearance = NSAppearance(named: .darkAqua)
         try await Task.sleep(for: .milliseconds(150))
         guard abs(window.frame.width - breadcrumbFrame.width) <= 1, abs(window.frame.height - breadcrumbFrame.height) <= 1,
               conversation.thread?.id == "child", conversation.thread?.title == childTitle, conversation.draft == childDraft,
-              navigation.selectedThreadID == "child", navigation.selectedProject?.id == breadcrumbScope?.id,
+              navigation.selectedThreadID == "child", navigation.selectedProjectIDs == Set(breadcrumbScope.map(\.id)),
               let restoredParent = descendants(breadcrumbContent).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "breadcrumb-parent" }),
               descendants(restoredParent).compactMap({ $0 as? NSTextField }).contains(where: { $0.stringValue == conversation.parentTitle }) else { throw CodeError(message: "Breadcrumb checks did not restore the expanded parent or original fixture state") }
         try await captureHistoryScreenshots(directory, window: window, store: store, navigation: navigation, conversation: conversation)

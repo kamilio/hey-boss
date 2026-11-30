@@ -290,7 +290,7 @@ final class NativeViewTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === editor)
         XCTAssertEqual(conversation.draft, "Keep this draft.")
     }
-    @MainActor func testPickerFinalPageWithPinnedDuplicateAndCommandProjects() async throws {
+    @MainActor func testPickerFinalPageIncludesSelectedProjectInOrderAndCommandProjects() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<81).map { ["id": String(format: "p%03d", $0), "title": String(format: "Project %03d", $0)] }])
@@ -316,13 +316,14 @@ final class NativeViewTests: XCTestCase {
             }
             XCTAssertEqual(table()?.numberOfRows, count)
         }
-        try await waitForRows(83)
+        try await waitForRows(82)
         try key("\u{f701}", code: 125, times: 81)
-        // The last page contains only the project already pinned at the top.
+        // The selected project appears only when its catalog page is loaded.
         try key("\r", code: 36); try await waitForRows(82)
+        try await Task.sleep(for: .milliseconds(150))
         XCTAssertTrue(picked.isEmpty)
         try key("\r", code: 36); try await Task.sleep(for: .milliseconds(25))
-        XCTAssertEqual(picked, ["p079"], "A duplicate-only final page must leave a valid keyboard selection")
+        XCTAssertEqual(picked, ["p080"], "The final page highlights its newly loaded project")
 
         try await store.write(["projects": (0..<9).map { ["id": "w\($0)", "title": "Workspace \($0)"] }])
         picked = []
@@ -1416,7 +1417,7 @@ final class NativeViewTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(80))
         XCTAssertFalse(try disclosure("reason").isAccessibilityExpanded(), "Keyboard focus must survive row replacement")
     }
-    @MainActor func testProjectSelectorKeepsCurrentProjectBeyondFirstPage() async throws {
+    @MainActor func testProjectSelectorKeepsSelectedProjectInCatalogOrderBeyondFirstPage() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": (0..<400).map { ["id": "p\($0)", "title": $0 == 399 ? "Zebra workspace" : String(format: "Project %03d", $0)] }])
@@ -1435,29 +1436,29 @@ final class NativeViewTests: XCTestCase {
             }
             XCTFail("The project selector did not display \(count) rows")
         }
-        try await waitForRows(83)
+        try await waitForRows(82)
         func key(_ characters: String, code: UInt16) async throws {
             let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
             window.sendEvent(event)
             try await Task.sleep(for: .milliseconds(20))
         }
         try await key("\r", code: 36)
-        XCTAssertEqual(chosen, ["p399"], "Return must keep the current project even when its catalog page has not loaded")
-        try await key("\u{f700}", code: 126); try await key("\r", code: 36)
-        XCTAssertNil(chosen.last ?? nil, "All projects stays reachable above the current project")
-        try await key("\u{f701}", code: 125); try await key("\u{f701}", code: 125); try await key("\r", code: 36)
-        XCTAssertEqual(chosen.last ?? nil, "p0", "Catalog paging order must start after the pinned current project")
+        XCTAssertNil(chosen.last ?? nil, "Initial highlight is All projects even when selected scope is beyond the loaded page")
+        try await key("\u{f701}", code: 125); try await key("\r", code: 36)
+        XCTAssertEqual(chosen.last ?? nil, "p0", "Catalog order starts with the first project")
         let field = try XCTUnwrap(window.firstResponder as? NSTextView)
         field.insertText("Project 001", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await waitForRows(1); try await key("\r", code: 36)
         XCTAssertEqual(chosen.last ?? nil, "p1", "The current project must not appear as a nonmatching search result")
         field.selectAll(nil); field.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
-        try await waitForRows(83); try await key("\r", code: 36)
-        XCTAssertEqual(chosen.last ?? nil, "p399", "Clearing search restores the current project selection")
+        try await waitForRows(82); try await key("\r", code: 36)
+        XCTAssertNil(chosen.last ?? nil, "Clearing search restores the All projects highlight")
         let views = descendants(try XCTUnwrap(window.contentView))
         let table = try XCTUnwrap(views.compactMap { $0 as? NSTableView }.first)
-        XCTAssertEqual(table.numberOfRows, 83, "Only the first catalog page and current project should load")
-        for (index, rows) in [163, 243, 323, 402, 402, 401].enumerated() {
+        XCTAssertEqual(table.numberOfRows, 82, "Only the first catalog page should load")
+        let coordinator = try XCTUnwrap(table.delegate as? ProjectSelectorRows.Coordinator)
+        XCTAssertFalse(coordinator.owner.projects.contains { $0.id == "p399" })
+        for (index, rows) in [162, 242, 322, 402, 402, 401].enumerated() {
             table.scrollRowToVisible(table.numberOfRows - 1)
             window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
             let rect = table.rect(ofRow: table.numberOfRows - 1)
@@ -1470,7 +1471,7 @@ final class NativeViewTests: XCTestCase {
             if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { window.sendEvent(up) }
             try await Task.sleep(for: .milliseconds(150))
             window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
-            XCTAssertEqual(table.numberOfRows, rows, "The pinned project must not skip catalog pages or appear twice")
+            XCTAssertEqual(table.numberOfRows, rows, "The selected project must not skip catalog pages or appear twice")
             if index == 0 {
                 try await store.write(["projects": (0..<160).map { ["id": "p\($0)", "title": String(format: "Zzz %03d", $0)] }])
             }

@@ -55,7 +55,15 @@ public struct ProjectSidebar: View {
                 HStack(spacing: 0) {
                     Button { projectKeyboardFocus = NSApp.currentEvent?.type == .keyDown; choosing.toggle() } label: {
                         Group {
-                            if let project = navigation.selectedProject { ProjectIcon(project: project).frame(width: 16, height: 16) }
+                            if navigation.selectedProjects.count > 1 {
+                                HStack(spacing: -4) {
+                                    ProjectIcon(project: navigation.selectedProjects[0]).frame(width: 14, height: 14)
+                                    ProjectIcon(project: navigation.selectedProjects[1]).frame(width: 14, height: 14)
+                                        .background(Color(nsColor: CodeColor.sidebar), in: RoundedRectangle(cornerRadius: 3.5))
+                                        .background(RoundedRectangle(cornerRadius: 5.5).fill(Color(nsColor: CodeColor.sidebar)).padding(-2))
+                                }
+                            }
+                            else if let project = navigation.selectedProject { ProjectIcon(project: project).frame(width: 16, height: 16) }
                             else { Image(nsImage: CodeIcon.folder).resizable().frame(width: 16, height: 16) }
                         }.frame(width: 28, height: 28).contentShape(Rectangle())
                     }
@@ -63,10 +71,14 @@ public struct ProjectSidebar: View {
                         .focusable(interactions: .edit).focusEffectDisabled().focused($projectFocused)
                         .onChange(of: projectFocused) { _, focused in if !focused { projectKeyboardFocus = true } }
                         .onKeyPress(keys: [.space, .return, .upArrow, .downArrow]) { _ in projectKeyboardFocus = true; choosing = true; return .handled }
-                        .accessibilityLabel("Projects").help(navigation.selectedProject?.title ?? "All projects")
+                        .accessibilityLabel(projectScopeLabel).help(projectScopeLabel)
                         .accessibilityIdentifier("project-selector-trigger")
-                        .background(ProjectPopover(presented: $choosing, store: navigation.store, selected: navigation.selectedProject?.id, revision: navigation.catalogRevision, choose: { project in
-                            Task { await navigation.refresh(project: project) }
+                        .background(ProjectPopover(presented: $choosing, store: navigation.store, selectedIDs: navigation.selectedProjectIDs, revision: navigation.catalogRevision, choose: { project, toggle in
+                            let scope: [Project]
+                            if toggle, let project {
+                                scope = navigation.selectedProjectIDs.contains(project.id) ? navigation.selectedProjects.filter { $0.id != project.id } : navigation.selectedProjects + [project]
+                            } else { scope = project.map { [$0] } ?? [] }
+                            Task { await navigation.refresh(projects: scope) }
                         }, restoreFocus: { projectKeyboardFocus = true; projectFocused = true }))
                     Button { newThreadKeyboardFocus = NSApp.currentEvent?.type == .keyDown; activateNewThread() } label: { Image(nsImage: CodeIcon.newThread).resizable().frame(width: 16, height: 16).frame(width: 28, height: 28).contentShape(Rectangle()) }
                         .buttonStyle(SidebarHeaderButtonStyle(focused: newThreadFocused && newThreadKeyboardFocus))
@@ -118,7 +130,10 @@ public struct ProjectSidebar: View {
             .onDisappear { newThreadRequest += 1; preparingNewThread = false }
     }
     private var newThreadDisabled: Bool {
-        preparingNewThread || navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProject == nil && navigation.selectedThreadID == nil)
+        preparingNewThread || navigation.creatingThread || navigation.isLoading || (navigation.groups.isEmpty && navigation.selectedProjects.isEmpty && navigation.selectedThreadID == nil)
+    }
+    private var projectScopeLabel: String {
+        navigation.selectedProjects.isEmpty ? "Projects" : "Projects: " + navigation.selectedProjects.map(\.title).joined(separator: ", ")
     }
     private func activateNewThread() {
         guard !newThreadDisabled else { return }
@@ -128,14 +143,15 @@ public struct ProjectSidebar: View {
     }
     private func beginNewThread() {
         guard !navigation.creatingThread, !navigation.isLoading, !preparingNewThread, palette == nil else { return }
+        if navigation.selectedProjects.count > 1 { palette = .projects; return }
         preparingNewThread = true
         newThreadRequest += 1
-        let request = newThreadRequest, scope = navigation.selectedProject?.id, selection = navigation.selectedThreadID, query = navigation.searchQuery
+        let request = newThreadRequest, scope = navigation.selectedProjectIDs, selection = navigation.selectedThreadID, query = navigation.searchQuery
         Task {
             defer { if request == newThreadRequest { preparingNewThread = false } }
             do {
                 let page: Page<Project> = try await navigation.store.call(["op": "projects", "limit": 2])
-                guard request == newThreadRequest, scope == navigation.selectedProject?.id, selection == navigation.selectedThreadID, query == navigation.searchQuery, !navigation.creatingThread, palette == nil else { return }
+                guard request == newThreadRequest, scope == navigation.selectedProjectIDs, selection == navigation.selectedThreadID, query == navigation.searchQuery, !navigation.creatingThread, palette == nil else { return }
                 if page.items.count == 1, !page.hasMore { newChat(page.items[0].id) }
                 else { palette = .projects }
             } catch { if request == newThreadRequest { navigation.error = error.localizedDescription } }
@@ -196,8 +212,8 @@ private struct SidebarHeaderButtonStyle: ButtonStyle {
 public struct ProjectSelector: View {
     private typealias Selection = ProjectPickerSelection
     let store: HistoryStore
-    let selected: String?
-    let choose: (Project?) -> Void
+    let selectedIDs: Set<String>
+    let choose: (Project?, Bool) -> Void
     var maximumHeight: CGFloat = 368
     var catalogRevision: Int64 = 0
     @State private var query: NSString = ""
@@ -205,13 +221,11 @@ public struct ProjectSelector: View {
     @State private var projects: [Project] = []
     @State private var projectIndices: [String: Int] = [:]
     @State private var projectsRevision = 0
-    @State private var currentProject: Project?
     @State private var cursor: Project?
     @State private var selection: Selection?
     @State private var keyboardPointerPosition: NSPoint? = NSEvent.mouseLocation
     @State private var scrollRequest = 0
     @State private var loadedQuery: NSString?
-    @State private var loadedSelected: String?
     @State private var hasMore = false
     @State private var loading = false
     @State private var requestGeneration = 0
@@ -219,9 +233,19 @@ public struct ProjectSelector: View {
     @State private var requestedRevision: Int64 = 0
     @State private var error: (message: String, append: Bool, refresh: Bool)?
     private var searchQuery: String { (query as String).trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var resultsCurrent: Bool { loadedQuery == (searchQuery as NSString) && loadedSelected == selected }
+    private var resultsCurrent: Bool { loadedQuery == (searchQuery as NSString) }
+    private var initialSelection: Selection? {
+        if !searchQuery.isEmpty { return projects.first.map { .project($0.id) } }
+        if selectedIDs.count == 1, let id = selectedIDs.first, projectIndices[id] != nil { return .project(id) }
+        return .all
+    }
     private var listHeight: CGFloat { min(max(40, maximumHeight - 43), max(40, CGFloat(projects.count + (loadedQuery?.length == 0 ? 1 : 0) + (hasMore || error != nil ? 1 : 0)) * 32 + 8)) }
-    public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) { self.store = store; self.selected = selected; self.choose = choose }
+    public init(store: HistoryStore, selected: String?, choose: @escaping (Project?) -> Void) {
+        self.init(store: store, selectedIDs: Set(selected.map { [$0] } ?? []), choose: { project, _ in choose(project) })
+    }
+    public init(store: HistoryStore, selectedIDs: Set<String>, choose: @escaping (Project?, Bool) -> Void) {
+        self.store = store; self.selectedIDs = selectedIDs; self.choose = choose
+    }
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText).opacity(0.55)).offset(y: 1)
@@ -231,9 +255,12 @@ public struct ProjectSelector: View {
             Rectangle().fill(Color(nsColor: searchFocused ? CodeColor.pickerFocusRing : CodeColor.pickerBorder))
                 .frame(height: 1).padding(.horizontal, 12).offset(y: -1)
             ProjectSelectorRows(projects: projects, indices: projectIndices, revision: projectsRevision,
-                selected: selected, selection: selection, showsAll: loadedQuery?.length == 0,
+                selectedIDs: selectedIDs, selection: selection, showsAll: loadedQuery?.length == 0,
                 hasMore: hasMore, error: error?.message, loading: loading, resultsCurrent: resultsCurrent,
-                scrollRequest: scrollRequest, choose: { value in selection = value; chooseSelection() }, hover: hover)
+                scrollRequest: scrollRequest, choose: { value, toggle in
+                    if !toggle { selection = value }
+                    chooseSelection(value, toggle: toggle)
+                }, hover: hover)
                 .overlay {
                     if error == nil && resultsCurrent && projects.isEmpty && !searchQuery.isEmpty {
                         Text("No matching projects.").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -244,10 +271,10 @@ public struct ProjectSelector: View {
             .onChange(of: query) { _, _ in
                 keyboardPointerPosition = NSEvent.mouseLocation
                 if searchQuery.isEmpty && resultsCurrent {
-                    selection = currentProject.map { .project($0.id) } ?? .all; scrollRequest += 1
+                    selection = initialSelection; scrollRequest += 1
                 }
             }
-            .task(id: [searchQuery as NSString, selected.map { $0 as NSString }]) {
+            .task(id: searchQuery as NSString) {
                 if !searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }; await load()
             }
@@ -266,7 +293,11 @@ public struct ProjectSelector: View {
             guard resultsCurrent || error != nil else { return true }
             selection = nil
             moveSelection(command == #selector(NSResponder.scrollToBeginningOfDocument(_:)) ? 1 : -1)
-        case #selector(NSResponder.insertNewline(_:)): chooseSelection()
+        case #selector(NSResponder.insertNewline(_:)), #selector(NSResponder.insertLineBreak(_:)), #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+            let modifiers = NSApp.currentEvent?.modifierFlags.intersection([.shift, .command, .control, .option]) ?? []
+            guard modifiers.isEmpty || modifiers == .shift else { return false }
+            if modifiers == .shift { guard case .project = selection else { return true } }
+            chooseSelection(selection, toggle: modifiers == .shift)
         default: return false
         }
         return true
@@ -278,12 +309,12 @@ public struct ProjectSelector: View {
         keyboardPointerPosition = nil
         if selection != value { selection = value }
     }
-    private func chooseSelection() {
-        if selection == .retry { retry(); return }
+    private func chooseSelection(_ value: Selection?, toggle: Bool = false) {
+        if value == .retry { retry(); return }
         guard resultsCurrent else { return }
-        switch selection {
-        case .all: if searchQuery.isEmpty { choose(nil) }
-        case .project(let id): if let index = projectIndices[id] { choose(projects[index]) }
+        switch value {
+        case .all: if searchQuery.isEmpty { choose(nil, false) }
+        case .project(let id): if let index = projectIndices[id] { choose(projects[index], toggle) }
         case .more: Task { await load(append: true) }
         case .retry, nil: break
         }
@@ -328,21 +359,6 @@ public struct ProjectSelector: View {
             if appending, let last = cursor { request["afterTitle"] = last.title; request["afterId"] = last.id }
             let page: ProjectPage = try await store.call(request)
             guard generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), !Task.isCancelled else { return }
-            var picked = currentProject
-            if appending, let updated = page.items.first(where: { $0.id == currentProject?.id }) { picked = updated }
-            if !appending {
-                picked = nil
-                if current.isEmpty, let selected {
-                    picked = page.items.first { $0.id == selected }
-                    if picked == nil {
-                        struct Lookup: Decodable { let project: Project? }
-                        let lookup: Lookup = try await store.call(["op": "project", "id": selected])
-                        picked = lookup.project
-                    }
-                }
-            }
-            guard generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), !Task.isCancelled else { return }
-            currentProject = picked
             var firstAdded: String?
             if appending {
                 var existing = projectIndices
@@ -352,22 +368,20 @@ public struct ProjectSelector: View {
                     else {
                         existing[project.id] = merged.count
                         merged.append(project)
-                        if firstAdded == nil, project.id != picked?.id { firstAdded = project.id }
+                        if firstAdded == nil { firstAdded = project.id }
                     }
                 }
                 projects = merged; projectIndices = existing
             } else {
-                if let picked { projects = [picked] + page.items.filter { $0.id != picked.id } }
-                else { projects = page.items }
+                projects = page.items
                 projectIndices = Dictionary(uniqueKeysWithValues: projects.enumerated().map { ($0.element.id, $0.offset) })
             }
             projectsRevision += 1
             cursor = page.items.last ?? (appending ? cursor : nil)
-            hasMore = page.hasMore; error = nil; loadedQuery = current as NSString; loadedSelected = selected
+            hasMore = page.hasMore; error = nil; loadedQuery = current as NSString
             if !appending {
                 loadedRevision = page.revision
-                if current.isEmpty { selection = currentProject.map { .project($0.id) } ?? .all }
-                else { selection = projects.first.map { .project($0.id) } }
+                selection = initialSelection
                 scrollRequest += 1
             } else if selection == .more || selection == .retry {
                 if let firstAdded { selection = .project(firstAdded) }
@@ -389,7 +403,7 @@ public struct ProjectSelector: View {
         guard !loading, resultsCurrent, let baseline = loadedRevision,
               requestedRevision > baseline || error?.refresh == true else { return }
         requestGeneration += 1
-        let generation = requestGeneration, current = searchQuery, scope = selected
+        let generation = requestGeneration, current = searchQuery
         loading = true; error = nil
         defer { if generation == requestGeneration { loading = false } }
         do {
@@ -398,7 +412,7 @@ public struct ProjectSelector: View {
                 var request: [String: Any] = ["op": "projectChanges", "afterRevision": after, "query": current]
                 if let cursor { request["afterTitle"] = cursor.title; request["afterId"] = cursor.id }
                 let page: ProjectChanges = try await store.call(request)
-                guard generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), scope == selected, !Task.isCancelled else { return }
+                guard generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), !Task.isCancelled else { return }
                 changes += page.items
                 if !page.hasMore { after = page.revision; break }
                 guard let last = page.items.last else { throw CodeError(message: "Project changes did not advance") }
@@ -409,7 +423,6 @@ public struct ProjectSelector: View {
             if case .project(let id) = selection { previousIndex = indices[id] } else { previousIndex = nil }
             for change in changes {
                 let project = change.project
-                if currentProject?.id == project.id { currentProject = project }
                 if let index = indices[project.id] {
                     if change.matches {
                         removed.remove(project.id)
@@ -429,11 +442,11 @@ public struct ProjectSelector: View {
                 }
             }
             if selection == .retry {
-                selection = current.isEmpty ? currentProject.map { .project($0.id) } ?? .all : projects.first.map { .project($0.id) }
+                selection = initialSelection
             }
             loadedRevision = after
         } catch {
-            if generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), scope == selected, !Task.isCancelled {
+            if generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), !Task.isCancelled {
                 self.error = (error.localizedDescription, false, true)
             }
         }
@@ -484,7 +497,7 @@ private struct SidebarOutline: NSViewRepresentable {
         let reveal = c.revealRequest != model.revealRequest
         let focusedItem = outline.item(atRow: outline.selectedRow), focusedRow = outline.selectedRow
         let focusedProjectID = (focusedItem as? ThreadNode)?.thread.projectId ?? (focusedItem as? MoreNode)?.group?.project.id
-        let sameContext = c.projectID == model.selectedProject?.id
+        let sameContext = c.projectIDs == model.selectedProjectIDs
         if !sameContext { c.refreshActionFocus = nil }
         var navigationChanged = false
         var offset = scroll.contentView.bounds.origin
@@ -525,7 +538,7 @@ private struct SidebarOutline: NSViewRepresentable {
             }
             c.groups = model.groups
             c.groupRevisions = Dictionary(uniqueKeysWithValues: model.groups.map { ($0.project.id, $0.revision) })
-            c.projectID = model.selectedProject?.id
+            c.projectIDs = model.selectedProjectIDs
             c.revision = model.revision
         }
         guard changed || activeChanged || reveal || creationChanged else { return }
@@ -547,7 +560,7 @@ private struct SidebarOutline: NSViewRepresentable {
         if selectedRow < 0, sameContext {
             if let group = model.groups.first(where: { $0.project.id == focusedProjectID }) { selectedRow = outline.row(forItem: group) }
         }
-        if selectedRow < 0, outline.numberOfRows > 0 { selectedRow = sameContext ? min(max(0, focusedRow), outline.numberOfRows - 1) : 0 }
+        if selectedRow < 0, sameContext, focusedRow >= 0, outline.numberOfRows > 0 { selectedRow = min(focusedRow, outline.numberOfRows - 1) }
         if selectedRow >= 0 {
             if outline.selectedRow != selectedRow { outline.selectRowIndexes(IndexSet(integer: selectedRow), byExtendingSelection: false) }
         } else { outline.deselectAll(nil) }
@@ -566,12 +579,12 @@ private struct SidebarOutline: NSViewRepresentable {
         if canCreate, changed || creationChanged, sameContext, let id = actionProject,
            let window = outline.window,
            window.firstResponder === window || window.firstResponder === focusedAction {
-            let responder = window.firstResponder, scope = c.projectID
+            let responder = window.firstResponder, scope = c.projectIDs
             // Reloading a row removes its focused control. Restore after the hosting update,
             // only if no intervening interaction has moved focus or changed project scope.
             DispatchQueue.main.async { [weak window, weak outline, weak c] in
                 guard let window, let outline, let c, window.firstResponder === responder,
-                      c.canCreate, c.projectID == scope,
+                      c.canCreate, c.projectIDs == scope,
                       let group = c.groups.first(where: { $0.project.id == id }) else { return }
                 let row = outline.row(forItem: group)
                 guard row >= 0 else { return }
@@ -686,7 +699,7 @@ private struct SidebarOutline: NSViewRepresentable {
         var groupRevisions: [String: Int] = [:]
         var selectedID: String?
         var revealRequest = 0
-        var projectID: String?
+        var projectIDs: Set<String> = []
         var collapsed = Set<String>()
         private var threadOrder: [String] = []
         private var threadIndices: [String: Int] = [:]

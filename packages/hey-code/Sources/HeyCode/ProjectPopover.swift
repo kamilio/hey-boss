@@ -4,9 +4,9 @@ import SwiftUI
 struct ProjectPopover: NSViewRepresentable {
     @Binding var presented: Bool
     let store: HistoryStore
-    let selected: String?
+    let selectedIDs: Set<String>
     var revision: Int64 = 0
-    let choose: (Project?) -> Void
+    let choose: (Project?, Bool) -> Void
     let restoreFocus: () -> Void
 
     func makeNSView(context: Context) -> Anchor { Anchor() }
@@ -16,14 +16,14 @@ struct ProjectPopover: NSViewRepresentable {
             if keyboard { restoreFocus() }
         }
         anchor.choose = choose
-        if presented { anchor.show(store: store, selected: selected, revision: revision) }
+        if presented { anchor.show(store: store, selectedIDs: selectedIDs, revision: revision) }
         else { anchor.close(keyboard: false) }
     }
     static func dismantleNSView(_ anchor: Anchor, coordinator: ()) { anchor.dismissed = nil; anchor.close(keyboard: false) }
 
     final class Anchor: NSView {
         var dismissed: ((Bool) -> Void)?
-        var choose: ((Project?) -> Void)?
+        var choose: ((Project?, Bool) -> Void)?
         private var panel: Panel?
         private var monitor: Any?
         private var sizeObservation: NSKeyValueObservation?
@@ -32,9 +32,12 @@ struct ProjectPopover: NSViewRepresentable {
         override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); panel?.appearance = window?.effectiveAppearance }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if window == nil { close(keyboard: false) } }
         func show(store: HistoryStore, selected: String?, revision: Int64 = 0) {
+            show(store: store, selectedIDs: Set(selected.map { [$0] } ?? []), revision: revision)
+        }
+        func show(store: HistoryStore, selectedIDs: Set<String>, revision: Int64 = 0) {
             if let controller = panel?.contentViewController as? NSHostingController<ProjectSelector> {
-                guard controller.rootView.selected != selected || controller.rootView.catalogRevision != revision else { return }
-                var picker = ProjectSelector(store: store, selected: selected, choose: controller.rootView.choose)
+                guard controller.rootView.selectedIDs != selectedIDs || controller.rootView.catalogRevision != revision else { return }
+                var picker = ProjectSelector(store: store, selectedIDs: selectedIDs, choose: controller.rootView.choose)
                 picker.maximumHeight = controller.rootView.maximumHeight
                 picker.catalogRevision = revision
                 controller.rootView = picker
@@ -47,10 +50,11 @@ struct ProjectPopover: NSViewRepresentable {
             panel.hasShadow = true; panel.hidesOnDeactivate = false; panel.animationBehavior = .none
             panel.dismiss = { [weak self] keyboard in self?.close(keyboard: keyboard) }
             panel.appearance = window.effectiveAppearance
-            let controller = NSHostingController(rootView: ProjectSelector(store: store, selected: selected) { [weak self, weak panel] project in
+            let controller = NSHostingController(rootView: ProjectSelector(store: store, selectedIDs: selectedIDs) { [weak self, weak panel] project, toggle in
                 guard let self else { return }
-                let keyboard = panel?.keyboardInteraction ?? false
-                self.close(keyboard: keyboard); self.choose?(project)
+                let toggling = project != nil && toggle
+                if !toggling { self.close(keyboard: panel?.keyboardInteraction ?? false) }
+                self.choose?(project, toggling)
             })
             controller.rootView.catalogRevision = revision
             controller.sizingOptions = [.preferredContentSize]

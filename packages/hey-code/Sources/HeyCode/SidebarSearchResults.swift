@@ -33,14 +33,14 @@ struct SidebarSearchResults: NSViewRepresentable {
         c.applying = true; defer { c.applying = false }
         if c.revision != model.searchResultsRevision {
             let offset = scroll.contentView.bounds.origin
-            let replaced = model.searchResultsCurrent && (c.query != model.searchQuery || c.projectID != model.selectedProject?.id)
+            let replaced = model.searchResultsCurrent && (c.query != model.searchQuery || c.projectIDs != model.selectedProjectIDs)
             let previousCount = c.results.count
             let wasPaging = !replaced && selection == .more
             c.results = model.searchResults; c.more = model.hasMoreSearchResults
             c.rowsByID = model.searchResultIndices
             c.revision = model.searchResultsRevision
             table.reloadData()
-            if model.searchResultsCurrent { c.query = model.searchQuery; c.projectID = model.selectedProject?.id }
+            if model.searchResultsCurrent { c.query = model.searchQuery; c.projectIDs = model.selectedProjectIDs }
             scroll.contentView.scroll(to: replaced ? .zero : offset)
             scroll.reflectScrolledClipView(scroll.contentView)
             if model.searchResultsCurrent {
@@ -118,7 +118,8 @@ struct SidebarSearchResults: NSViewRepresentable {
         var rowsByID: [String: Int] = [:]
         var more = false, applying = false
         var revision = -1, scrollRequest = -1
-        var query: String?, projectID: String?
+        var query: String?
+        var projectIDs: Set<String> = []
         var current: Bool { owner.model.searchResultsCurrent && revision == owner.model.searchResultsRevision }
         init(_ owner: SidebarSearchResults) { self.owner = owner }
         func row(for selection: SidebarSearchSelection?) -> Int? {
@@ -174,9 +175,9 @@ struct SidebarSearchResults: NSViewRepresentable {
         @objc func loadMore() {
             guard current, more, !owner.model.searching else { return }
             owner.selection = .more
-            let query = owner.model.searchQuery, projectID = owner.model.selectedProject?.id
+            let query = owner.model.searchQuery, projectIDs = owner.model.selectedProjectIDs
             Task {
-                guard owner.model.searchQuery == query, owner.model.selectedProject?.id == projectID else { return }
+                guard owner.model.searchQuery == query, owner.model.selectedProjectIDs == projectIDs else { return }
                 await owner.model.searchThreads(append: true)
             }
         }
