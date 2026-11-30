@@ -7,6 +7,9 @@ public struct HeyCodeWorkspace: View {
     public init(navigation: NavigationModel, conversation: ConversationModel) { self.navigation = navigation; self.conversation = conversation }
     public var body: some View {
         NativeWorkspace(navigation: navigation, conversation: conversation).ignoresSafeArea().frame(minWidth: 800, minHeight: 550)
+            .onChange(of: navigation.catalogRevision) { _, _ in
+                Task { await conversation.refreshLatest() }
+            }
     }
 }
 

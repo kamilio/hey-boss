@@ -1,9 +1,57 @@
+import AppKit
 import Observation
 import os
 import XCTest
 @testable import HeyCode
 
 final class ConversationObservationTests: XCTestCase {
+    @MainActor func testCatalogRefreshUpdatesOpenUnboundChatWithoutDisturbingReading() async throws {
+        _ = NSApplication.shared
+        for local in [true, false] {
+            let store = try await HistoryStore(path: ":memory:")
+            var target: [String: Any] = ["id": "p", "host": local ? "local" : "server", "node_id": "owner", "cwd": "/owner/project", "repository": "owner/repo", "title": "Project", "local": local, "icon": "old.png"]
+            _ = try await store.json(["op": "executionTargets", "items": [target]])
+            try await store.write(["threads": [["id": "t", "projectId": "p", "title": "Chat", "provider": "codex", "status": "idle"]], "messages": (0..<200).map { ["threadId": "t", "id": "m\($0)", "kind": "assistant", "text": "Message \($0)\n\nA reply in a long conversation."] }])
+            let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+            // This chat has no provider session to poll; catalog changes must reach it independently.
+            conversation.connectExecution(NativeAgentExecution(store: store, executable: URL(fileURLWithPath: "/usr/bin/false")))
+            await navigation.refresh(); await conversation.open("t")
+            let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+            window.makeKeyAndOrderFront(nil)
+            defer { conversation.suspendExecutionPolling(); window.close() }
+            func settle() async throws {
+                try await Task.sleep(for: .milliseconds(100))
+                window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            }
+            func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+            conversation.draft = "Keep my unsent reply"
+            try await settle()
+            let table = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "conversation-transcript" })
+            let scroll = try XCTUnwrap(table.enclosingScrollView)
+            let event = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 360, wheel2: 0, wheel3: 0))
+            scroll.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: event)))
+            try await settle()
+            XCTAssertFalse(conversation.followsLatest)
+            let offset = scroll.contentView.bounds.minY, items = conversation.items, revision = conversation.revision
+            let catalogRevision = navigation.catalogRevision
+            target["icon"] = "new.png"
+            _ = try await store.json(["op": "executionTargets", "items": [target]])
+            await navigation.refresh()
+            for _ in 0..<20 {
+                try await settle()
+                if conversation.project?.iconSource?.icon == "new.png" { break }
+            }
+            XCTAssertGreaterThan(navigation.catalogRevision, catalogRevision)
+            XCTAssertEqual(conversation.project?.iconSource?.icon, "new.png")
+            XCTAssertEqual(conversation.draft, "Keep my unsent reply")
+            XCTAssertEqual(conversation.items, items)
+            XCTAssertEqual(conversation.revision, revision)
+            XCTAssertEqual(scroll.contentView.bounds.minY, offset, accuracy: 1)
+            XCTAssertFalse(conversation.followsLatest)
+            XCTAssertNil(conversation.error, "Refreshing an unbound chat must not launch a provider process")
+        }
+    }
+
     @MainActor func testMessageRefreshDoesNotInvalidateUnchangedConversationMetadata() async throws {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [
