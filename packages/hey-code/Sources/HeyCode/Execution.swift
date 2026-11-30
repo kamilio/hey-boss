@@ -268,9 +268,14 @@ public actor NativeAgentExecution {
         guard let session = execution["session"] as? String else { throw CodeError(message: "Execution session is missing") }
         return try await run(["agent", "session", "--host", Self.route(execution), "--session", session, action], input: payload)
     }
-    func record(_ id: String, request: String, response: [String: Any]) async throws -> [String: Any]? {
+    func record(_ id: String, execution: [String: Any], request: String, response: [String: Any]) async throws -> [String: Any]? {
+        guard let session = execution["session"] as? String, response["session"] as? String == session else { throw CodeError(message: "The command response belongs to a different execution session.") }
         guard let receipt = response["receipt"] as? [String: Any] else { return nil }
-        _ = try await store.json(["op": "executionReceipt", "threadId": id, "requestId": request, "receipt": receipt])
+        var saved: [String: Any] = ["op": "executionReceipt", "threadId": id, "session": session, "requestId": request, "receipt": receipt]
+        if let state = response["state"] {
+            saved["state"] = state; saved["phase"] = response["phase"] ?? NSNull(); saved["error"] = response["error"] ?? NSNull()
+        }
+        _ = try await store.json(saved)
         return receipt
     }
     func submit(_ id: String, execution: [String: Any], command: [String: Any]) async throws -> [String: Any] {
@@ -282,7 +287,7 @@ public actor NativeAgentExecution {
         }
         payload["request_id"] = request
         let response = try await call(execution, action: action, payload: payload)
-        guard let receipt = try await record(id, request: request, response: response) else { throw CodeError(message: "The host returned no command receipt. Retry to reconcile this same request.") }
+        guard let receipt = try await record(id, execution: execution, request: request, response: response) else { throw CodeError(message: "The host returned no command receipt. Retry to reconcile this same request.") }
         if ["failed", "cancelled", "uncertain"].contains(receipt["status"] as? String ?? "") { throw CodeError(message: receipt["error"] as? String ?? "The agent command did not complete") }
         return receipt
     }
@@ -378,6 +383,9 @@ public actor NativeAgentExecution {
             // Log growth establishes new history, not a running or controllable provider.
             return ExecutionSnapshot(requests: [], active: false, hasMore: more, ownerAlive: false, canSetGoal: false, canResume: false, error: nil)
         }
+        if execution["phase"] as? String == "rejected" {
+            return ExecutionSnapshot(requests: [], active: false, hasMore: false, ownerAlive: false, canSetGoal: false, canResume: false, error: execution["error"] as? String)
+        }
         let response = try await call(execution, action: "events", payload: ["after": execution["cursor"] ?? 0, "limit": 200])
         let result = try await store.json(["op": "applyExecutionEvents", "threadId": id, "response": response, "receiptRevision": execution["receiptRevision"] ?? 0])
         execution = result["execution"] as? [String: Any] ?? execution
@@ -453,7 +461,7 @@ public actor NativeAgentExecution {
                     guard let request = command["requestId"] as? String,
                           command["status"] as? String == "pending" || !snapshot.ownerAlive else { continue }
                     let response = try await call(execution, action: "inspect", payload: ["request_id": request])
-                    if try await record(id, request: request, response: response) == nil { _ = try await submit(id, execution: execution, command: command) }
+                    if try await record(id, execution: execution, request: request, response: response) == nil { _ = try await submit(id, execution: execution, command: command) }
                     inspected = true
                 }
                 // A recovered receipt can describe a turn newer than the first event page.
@@ -461,10 +469,33 @@ public actor NativeAgentExecution {
                 let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
                 if let thread = detail.thread { changed.append(thread) }
             } catch {
-                // A never-acknowledged start can legitimately have no owner yet. Retrying its ID is idempotent.
-                if error.localizedDescription.contains("Session is not started"),
-                   let (_, _, command) = entries.first(where: { $0.2["status"] as? String == "pending" && $0.2["action"] as? String == "start" }) {
-                    _ = try? await submit(id, execution: execution, command: command)
+                // Startup and cancellation can both be rejected before a session exists.
+                // Inspect their durable receipts without requiring a session snapshot first.
+                if error.localizedDescription.contains("Session is not started") {
+                    for (_, _, command) in entries {
+                        guard command["status"] as? String == "pending", let request = command["requestId"] as? String,
+                              ["start", "interrupt", "stop"].contains(command["action"] as? String ?? "") else { continue }
+                        do {
+                            let response = try await call(execution, action: "inspect", payload: ["request_id": request])
+                            if try await record(id, execution: execution, request: request, response: response) != nil { continue }
+                        } catch {
+                            guard error.localizedDescription.contains("Session is not started") else { break }
+                        }
+                        let before = try? await binding(id)
+                        do { _ = try await submit(id, execution: execution, command: command) }
+                        catch {
+                            // A failed receipt throws after persistence; keep recovering the
+                            // next control. A transport failure leaves the revision unchanged.
+                            let after = try? await binding(id)
+                            guard let previous = (before?["receiptRevision"] as? NSNumber)?.int64Value,
+                                  let current = (after?["receiptRevision"] as? NSNumber)?.int64Value, current != previous else { break }
+                        }
+                    }
+                    if let recovered = try? await binding(id),
+                       (recovered["receiptRevision"] as? NSNumber)?.int64Value != (execution["receiptRevision"] as? NSNumber)?.int64Value,
+                       let detail: ThreadDetail = try? await store.call(["op": "thread", "id": id]), let thread = detail.thread {
+                        changed.append(thread)
+                    }
                 }
                 return changed
             }

@@ -574,6 +574,67 @@ fn configured_project_icons_match_local_and_remote_owner_checkouts_without_sessi
 }
 
 #[test]
+fn rejected_start_receipts_survive_local_and_remote_reconnect_without_launching() {
+    let mut f = Fixture::new("codex");
+    let workers = f.worker_rows();
+    let targets = [("local", "main"), ("fixture.invalid", "peer")];
+    let mut rejected = Vec::new();
+    for (host, side) in targets {
+        let cwd = f.fleet.root.join(side).join("missing-checkout");
+        let payload = json!({"request_id":"rejected","launch":{"provider":"codex","cwd":cwd}});
+        let response = f.request("main", host, "never-started", "start", payload.clone());
+        assert_eq!(response["receipt"]["status"], "failed");
+        assert_eq!(
+            response["receipt"]["result"],
+            json!({"rejected":true,"session_created":false})
+        );
+        fs::create_dir(cwd).unwrap();
+        rejected.push((payload, response));
+    }
+    f.disconnect();
+    let offline = f.request(
+        "peer",
+        "local",
+        "never-started",
+        "inspect",
+        json!({"request_id":"rejected"}),
+    );
+    assert_eq!(offline, rejected[1].1);
+    f.fleet.start();
+    for ((host, side), (payload, response)) in targets.into_iter().zip(rejected) {
+        assert_eq!(
+            f.request("main", host, "never-started", "start", payload),
+            response
+        );
+        assert_eq!(
+            f.request(
+                "main",
+                host,
+                "never-started",
+                "inspect",
+                json!({"request_id":"rejected"})
+            ),
+            response
+        );
+        let db =
+            rusqlite::Connection::open(f.fleet.root.join(side).join("agent-sessions/sessions.db"))
+                .unwrap();
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM commands", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(f.audit(side).is_empty());
+    }
+    assert_eq!(f.worker_rows(), workers);
+}
+
+#[test]
 fn configured_remote_sessions_match_local_controls_and_survive_transport_reconnect() {
     for provider in ["codex", "claude"] {
         let mut f = Fixture::new(provider);

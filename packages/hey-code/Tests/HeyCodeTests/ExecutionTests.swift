@@ -190,6 +190,160 @@ final class ExecutionTests: XCTestCase {
     private func state(_ store: HistoryStore, phase: String = "idle", uncertain: Bool = false) async throws {
         _ = try await store.json(["op": "applyExecutionEvents", "threadId": "t", "response": ["session": "owned-session", "events": [], "cursor": 0, "phase": phase, "state": ["provider": "codex", "session": ["provider": "codex", "id": "exact-id", "path": "/owner/session.jsonl", "model": ["id": "exact-model", "route": "private-route"]], "pending_requests": [], "capabilities": ["native_goal": true], "outcome_uncertain": uncertain]]])
     }
+    func testRejectedStartupStopsPollingAndAllowsCorrectionWithoutLosingDraft() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try await store.write(["drafts": [["threadId": "t", "text": "Keep my prompt"]]])
+        let rejection = directory.appendingPathComponent("reject-start.json")
+        try Data("{}".utf8).write(to: rejection)
+        do { try await execution.send("t", text: "Keep my prompt", mode: "send"); XCTFail("Expected a rejected startup") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("checkout is missing")) }
+        let before = try calls(directory).count
+        let snapshot = try await execution.refresh("t")
+        XCTAssertEqual(snapshot?.active, false); XCTAssertEqual(snapshot?.canResume, false)
+        XCTAssertEqual(snapshot?.error, "The checkout is missing")
+        XCTAssertEqual(try calls(directory).count, before, "Confirmed rejection must not poll a nonexistent session")
+        let detail: ThreadDetail = try await store.call(["op": "thread", "id": "t"])
+        XCTAssertEqual(detail.thread?.canConfigureProvider, true)
+        XCTAssertEqual(detail.thread?.status, "failed")
+        try await execution.configureProvider("t", provider: "claude")
+        let configured: ThreadDetail = try await store.call(["op": "thread", "id": "t"])
+        XCTAssertEqual(configured.thread?.status, "idle")
+        let draft = try await store.json(["op": "draft", "threadId": "t"])
+        XCTAssertEqual(draft["text"] as? String, "Keep my prompt")
+        let reset = try await execution.binding("t")
+        XCTAssertNil(reset)
+        try FileManager.default.removeItem(at: rejection)
+        try await execution.send("t", text: "Keep my prompt", mode: "send")
+        let starts = try calls(directory).filter { ($0["args"] as? [String])?.last == "start" }
+        XCTAssertEqual(starts.count, 2)
+        XCTAssertNotEqual((starts[0]["input"] as? [String: Any])?["request_id"] as? String, (starts[1]["input"] as? [String: Any])?["request_id"] as? String)
+        XCTAssertNotEqual((starts[0]["args"] as? [String])?[5], (starts[1]["args"] as? [String])?[5])
+        XCTAssertEqual(((starts[1]["input"] as? [String: Any])?["launch"] as? [String: Any])?["provider"] as? String, "claude")
+    }
+    func testLostStartupRejectionRecoversSameRequestWithoutSendingPrompt() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try Data("{}".utf8).write(to: directory.appendingPathComponent("reject-start.json"))
+        try Data().write(to: directory.appendingPathComponent("lose-response"))
+        do { try await execution.send("t", text: "Preserve this intent", mode: "send"); XCTFail("Expected lost rejection reply") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("Connection lost")) }
+        let pending: ThreadDetail = try await store.call(["op": "thread", "id": "t"])
+        XCTAssertEqual(pending.thread?.canConfigureProvider, false)
+        let reopened = NativeAgentExecution(store: store, executable: directory.appendingPathComponent("hey-boss"))
+        let changed = try await reopened.reconcilePending()
+        XCTAssertEqual(changed.first?.id, "t")
+        XCTAssertEqual(changed.first?.status, "failed", "A closed chat must show its rejected startup")
+        let commands = try await store.json(["op": "executionCommands", "threadId": "t"])
+        XCTAssertEqual((commands["commands"] as? [Any])?.count, 0)
+        let recovered: ThreadDetail = try await store.call(["op": "thread", "id": "t"])
+        XCTAssertEqual(recovered.thread?.canConfigureProvider, true)
+        let log = try calls(directory), starts = log.filter { ($0["args"] as? [String])?.last == "start" }
+        XCTAssertEqual(starts.count, 1)
+        let inspection = try XCTUnwrap(log.first { ($0["args"] as? [String])?.last == "inspect" })
+        XCTAssertEqual((starts[0]["input"] as? [String: Any])?["request_id"] as? String, (inspection["input"] as? [String: Any])?["request_id"] as? String)
+        XCTAssertFalse(log.contains { ($0["args"] as? [String])?.last == "prompt" })
+        let snapshot = try await reopened.refresh("t")
+        XCTAssertEqual(snapshot?.active, false)
+        let repeated = try await reopened.reconcilePending()
+        XCTAssertTrue(repeated.isEmpty, "Settled rejection must not keep publishing the chat")
+        XCTAssertEqual(try calls(directory).count, log.count)
+    }
+    func testLostStartupAndInterruptRejectionsRecoverTogetherWithoutReplay() async throws {
+        for repliesLost in [true, false] {
+            let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+            try Data("{}".utf8).write(to: directory.appendingPathComponent("reject-start.json"))
+            try JSONSerialization.data(withJSONObject: ["receipt": ["error": "Session is not started"]]).write(to: directory.appendingPathComponent("reject-interrupt.json"))
+            if repliesLost {
+                try Data().write(to: directory.appendingPathComponent("lose-response"))
+                do { try await execution.send("t", text: "Keep the unsent prompt", mode: "send"); XCTFail("Expected lost startup rejection") }
+                catch { XCTAssertTrue(error.localizedDescription.contains("Connection lost")) }
+                try Data().write(to: directory.appendingPathComponent("lose-response"))
+                do { try await execution.interrupt("t"); XCTFail("Expected lost interrupt rejection") }
+                catch { XCTAssertTrue(error.localizedDescription.contains("Connection lost")) }
+            } else {
+                // Neither command reached the owner. Same-ID lifecycle controls may
+                // be submitted after inspection, without replaying arbitrary text.
+                _ = try await store.json(["op": "enqueueExecution", "threadId": "t", "requestId": "start", "action": "start", "payload": ["launch": ["provider": "codex", "cwd": "/owner/project"]]])
+                _ = try await store.json(["op": "enqueueExecution", "threadId": "t", "requestId": "interrupt", "action": "interrupt", "payload": [:]])
+                try Data().write(to: directory.appendingPathComponent("session-not-started"))
+            }
+            let pending = try await store.json(["op": "executionCommands", "threadId": "t"])
+            let requests = (pending["commands"] as? [[String: Any]] ?? []).compactMap { $0["requestId"] as? String }
+            XCTAssertEqual(requests.count, 2)
+            let reopened = NativeAgentExecution(store: store, executable: directory.appendingPathComponent("hey-boss"))
+            let changed = try await reopened.reconcilePending()
+            XCTAssertEqual(changed.map(\.id), ["t"])
+            XCTAssertEqual(changed.first?.status, "failed")
+            let snapshot = try await reopened.refresh("t")
+            XCTAssertEqual(snapshot?.active, false); XCTAssertEqual(snapshot?.error, "The checkout is missing")
+            let settled = try await store.json(["op": "executionCommands", "threadId": "t"])
+            XCTAssertEqual((settled["commands"] as? [Any])?.count, 0)
+            let log = try calls(directory), mutations = log.filter { ["start", "interrupt"].contains(($0["args"] as? [String])?.last ?? "") }
+            XCTAssertEqual(mutations.count, 2, "Each lifecycle request must be delivered at most once")
+            XCTAssertEqual(Set(mutations.compactMap { ($0["input"] as? [String: Any])?["request_id"] as? String }), Set(requests))
+            XCTAssertFalse(log.contains { ["prompt", "queue", "steer"].contains(($0["args"] as? [String])?.last ?? "") })
+            let repeated = try await reopened.reconcilePending()
+            XCTAssertTrue(repeated.isEmpty)
+            XCTAssertEqual(try calls(directory).count, log.count)
+        }
+    }
+    func testStartupRejectionWithWrongSessionOrRequestCannotUnlockConfiguration() async throws {
+        let invalid: [[String: Any]] = [["session": "another-session"], ["session": NSNull()], ["receipt": ["request_id": "another-request"]], ["receipt": ["request_id": NSNull()]]]
+        for override in invalid {
+            let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+            try JSONSerialization.data(withJSONObject: override).write(to: directory.appendingPathComponent("reject-start.json"))
+            do { try await execution.send("t", text: "Do not authorize reset", mode: "send"); XCTFail("Expected mismatched rejection identity") }
+            catch {}
+            let detail: ThreadDetail = try await store.call(["op": "thread", "id": "t"])
+            XCTAssertEqual(detail.thread?.canConfigureProvider, false)
+            let commands = try await store.json(["op": "executionCommands", "threadId": "t"])
+            XCTAssertEqual((commands["commands"] as? [[String: Any]])?.first?["status"] as? String, "pending")
+        }
+    }
+    func testHistoricalStartupRejectionPreservesCurrentSessionAndContinuesPolling() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let rejection = directory.appendingPathComponent("reject-start.json")
+        try Data("{}".utf8).write(to: rejection)
+        try Data().write(to: directory.appendingPathComponent("lose-response"))
+        do { try await execution.send("t", text: "Keep the prompt", mode: "send"); XCTFail("Expected lost initial rejection") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("Connection lost")) }
+        // Another client started the same owner session after the rejected request.
+        try FileManager.default.removeItem(at: rejection)
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("session-not-started"))
+        let current: [String: Any] = ["provider": "codex", "session": ["provider": "codex", "id": "provider-b"], "turn": "current-turn", "pending_requests": []]
+        let response: [String: Any] = ["phase": "ready", "state": current, "owner": ["alive": true], "events": [["sequence": 1, "event": ["Message": ["role": "assistant", "text": "Current session output"]]]]]
+        try JSONSerialization.data(withJSONObject: response).write(to: directory.appendingPathComponent("response.json"))
+        do { try await execution.send("t", text: "Keep the prompt", mode: "send"); XCTFail("The old startup receipt remains rejected") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("checkout is missing")) }
+        let bound = try await execution.binding("t")
+        XCTAssertEqual(bound?["phase"] as? String, "ready")
+        XCTAssertEqual(bound?["state"] as? NSDictionary, current as NSDictionary)
+        XCTAssertEqual(bound?["cursor"] as? Int, 0)
+        let detail: ThreadDetail = try await store.call(["op": "thread", "id": "t"])
+        XCTAssertEqual(detail.thread?.canConfigureProvider, false)
+        do { try await execution.configureProvider("t", provider: "claude"); XCTFail("A current session must keep its binding") } catch {}
+        let snapshot = try await execution.refresh("t")
+        XCTAssertEqual(snapshot?.active, true)
+        let messages = try await store.json(["op": "messages", "threadId": "t"])
+        XCTAssertEqual((messages["items"] as? [[String: Any]])?.first?["text"] as? String, "Current session output")
+        let log = try calls(directory)
+        XCTAssertEqual(log.compactMap { ($0["args"] as? [String])?.last }, ["start", "start", "events"])
+        XCTAssertEqual((log[0]["input"] as? [String: Any])?["request_id"] as? String, (log[1]["input"] as? [String: Any])?["request_id"] as? String)
+    }
+    func testMissingSessionControlInspectionErrorsDoNotReplay() async throws {
+        for response: [String: Any] in [["session": "different-session"], ["session": NSNull()], ["inspect_error": "Connection unavailable"]] {
+            let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+            _ = try await store.json(["op": "enqueueExecution", "threadId": "t", "requestId": "start", "action": "start", "payload": ["launch": ["provider": "codex", "cwd": "/owner/project"]]])
+            let receipt: [String: Any] = ["request_id": "start", "status": "failed", "result": ["rejected": true, "session_created": false], "error": "The checkout is missing"]
+            try JSONSerialization.data(withJSONObject: ["receipts": ["start": receipt]]).write(to: directory.appendingPathComponent("state.json"))
+            try JSONSerialization.data(withJSONObject: response).write(to: directory.appendingPathComponent("response.json"))
+            try Data().write(to: directory.appendingPathComponent("session-not-started"))
+            let changed = try await execution.reconcilePending()
+            XCTAssertTrue(changed.isEmpty)
+            let commands = try await store.json(["op": "executionCommands", "threadId": "t"])
+            XCTAssertEqual((commands["commands"] as? [[String: Any]])?.first?["status"] as? String, "pending")
+            XCTAssertEqual(try calls(directory).compactMap { ($0["args"] as? [String])?.last }, ["events", "inspect"])
+        }
+    }
     func testRoutingUsesImmutableNodeAndTransportRetryKeepsRequestAcrossRestart() async throws {
         let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
         try await state(store)
@@ -450,7 +604,7 @@ final class ExecutionTests: XCTestCase {
         _ = try await execution.reconcilePending()
         _ = try await execution.reconcilePending()
         let log = try calls(directory)
-        XCTAssertEqual(log.compactMap { ($0["args"] as? [String])?.last }, ["events", "start", "events", "inspect", "prompt", "events"])
+        XCTAssertEqual(log.compactMap { ($0["args"] as? [String])?.last }, ["events", "inspect", "start", "events", "inspect", "prompt", "events"])
         XCTAssertEqual(log.filter { ($0["args"] as? [String])?.last == "start" }.compactMap { ($0["input"] as? [String: Any])?["request_id"] as? String }, ["startup"])
         XCTAssertEqual(log.filter { ($0["args"] as? [String])?.last == "prompt" }.compactMap { ($0["input"] as? [String: Any])?["request_id"] as? String }, ["message"])
     }

@@ -247,6 +247,50 @@ fn snapshot(db: &Connection, id: &str) -> Result<Value> {
     }
     Ok(json!({"ok":true,"session":id,"state":state,"phase":phase,"owner":owner,"error":error}))
 }
+fn command_response(db: &Connection, id: &str, receipt: Value) -> Result<Value> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    let mut result = if exists {
+        snapshot(db, id)?
+    } else if receipt["status"] == "failed"
+        && receipt["result"]["rejected"] == true
+        && receipt["result"]["session_created"] == false
+    {
+        json!({"ok":true,"session":id})
+    } else {
+        return Err(invalid("Session is not started").into());
+    };
+    result["receipt"] = receipt;
+    Ok(result)
+}
+fn reject_command(
+    tx: Transaction<'_>,
+    id: &str,
+    request: &str,
+    payload: &str,
+    error: impl std::fmt::Display,
+) -> Result<Value> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    let proof = json!({"rejected":true,"session_created":exists});
+    tx.execute(
+        "INSERT INTO commands(session,request_id,payload,status,result,error) VALUES(?1,?2,?3,'failed',?4,?5)",
+        params![id, request, payload, proof.to_string(), error.to_string()],
+    )?;
+    let receipt = receipt(&tx, id, request)?.unwrap();
+    if exists {
+        event(&tx, id, &json!({"Command":receipt}))?;
+    }
+    let result = command_response(&tx, id, receipt)?;
+    tx.commit()?;
+    Ok(result)
+}
 fn spawn(dir: &Path, state: &Path, binary: &Path, db: &Connection, id: &str) -> Result<()> {
     let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
     let log = OpenOptions::new()
@@ -311,6 +355,14 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
     let db = database(&dir)?;
     if matches!(action, "inspect" | "events") {
         let tx = db.unchecked_transaction()?;
+        if action == "inspect"
+            && let Some(request) = request["request_id"].as_str()
+            && let Some(receipt) = receipt(&tx, id, request)?
+        {
+            let result = command_response(&tx, id, receipt)?;
+            tx.commit()?;
+            return Ok(result);
+        }
         let mut result = snapshot(&tx, id)?;
         if let Some(request) = request["request_id"].as_str() {
             result["receipt"] = receipt(&tx, id, request)?.unwrap_or(Value::Null);
@@ -392,9 +444,8 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
                 invalid("Request identity was already used with different session input").into(),
             );
         }
+        let result = command_response(&tx, id, receipt(&tx, id, request_id)?.unwrap())?;
         tx.commit()?;
-        let mut result = snapshot(&db, id)?;
-        result["receipt"] = receipt(&db, id, request_id)?.unwrap();
         return Ok(result);
     }
     let existing: Option<(String, String)> = tx
@@ -402,7 +453,8 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
             Ok((r.get(0)?, r.get(1)?))
         })
         .optional()?;
-    if action == "start" {
+    let live = existing.is_some() && owner(&tx, id)?["alive"] == true;
+    let start = if action == "start" {
         let mut spec = request["launch"].clone();
         if existing.is_some() && spec.get("effort").is_none() {
             let saved: String =
@@ -413,25 +465,44 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
                 spec["effort"] = effort.clone();
             }
         }
-        let selection: Selection = serde_json::from_value(spec.clone())?;
-        let launch = selection.launch()?;
+        let selection: Selection = match serde_json::from_value(spec.clone()) {
+            Ok(selection) => selection,
+            Err(error) => return reject_command(tx, id, request_id, &payload, error),
+        };
+        let launch = match selection.launch() {
+            Ok(launch) => launch,
+            Err(error) => return reject_command(tx, id, request_id, &payload, error),
+        };
         if let Some((_, state)) = &existing {
-            if owner(&tx, id)?["alive"] == true {
-                return Err(invalid("This session already has an owner").into());
+            if live {
+                return reject_command(
+                    tx,
+                    id,
+                    request_id,
+                    &payload,
+                    "This session already has an owner",
+                );
             }
             let saved: Value = serde_json::from_str(state)?;
             if !saved["session"].is_null()
                 && serde_json::to_value(&launch.resume)? != saved["session"]
             {
-                return Err(invalid("Restart requires the exact saved session reference").into());
+                return reject_command(
+                    tx,
+                    id,
+                    request_id,
+                    &payload,
+                    "Restart requires the exact saved session reference",
+                );
             }
         }
         let initial = json!({"provider":launch.provider,"session":launch.resume,"turn":null,"pending_requests":[],"capabilities":launch.provider.capabilities(),"stopped":false,"outcome_uncertain":false});
-        tx.execute("INSERT INTO sessions(id,launch,state) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET launch=excluded.launch,phase='starting',error=NULL",params![id,spec.to_string(),initial.to_string()])?;
+        Some((spec, initial))
     } else if existing.is_none() {
-        return Err(invalid("Session is not started").into());
-    }
-    let live = owner(&tx, id)?["alive"] == true;
+        return reject_command(tx, id, request_id, &payload, "Session is not started");
+    } else {
+        None
+    };
     let phase = existing
         .as_ref()
         .map(|v| v.0.as_str())
@@ -440,10 +511,39 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
         && action != "start"
         && !(phase == "idle" && matches!(action, "prompt" | "queue" | "goal"))
     {
-        return Err(invalid(
+        return reject_command(
+            tx,
+            id,
+            request_id,
+            &payload,
             "Session owner stopped; inspect its state and explicitly resume before sending",
-        )
-        .into());
+        );
+    }
+    let queued: i64 = if live {
+        tx.query_row(
+            "SELECT count(*) FROM commands WHERE session=?1 AND status IN ('queued','running')",
+            [id],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    if queued >= 64 && matches!(action, "prompt" | "queue" | "steer")
+        || queued >= 80 && !matches!(action, "interrupt" | "stop")
+    {
+        return reject_command(
+            tx,
+            id,
+            request_id,
+            &payload,
+            "Session command queue is full",
+        );
+    }
+    if matches!(action,"interrupt"|"stop") && tx.query_row("SELECT EXISTS(SELECT 1 FROM commands WHERE session=?1 AND status IN ('queued','running') AND json_extract(payload,'$.action')=?2)",params![id,action],|r|r.get::<_,bool>(0))? {
+        return reject_command(tx, id, request_id, &payload, "This session control is already queued");
+    }
+    if let Some((spec, initial)) = start {
+        tx.execute("INSERT INTO sessions(id,launch,state) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET launch=excluded.launch,phase='starting',error=NULL",params![id,spec.to_string(),initial.to_string()])?;
     }
     if !live {
         let abandoned:Vec<String>=tx.prepare("SELECT request_id FROM commands WHERE session=?1 AND status IN ('queued','running')")?.query_map([id],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -455,19 +555,6 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
                 &json!({"Command":receipt(&tx,id,&request)?.unwrap()}),
             )?;
         }
-    }
-    let queued: i64 = tx.query_row(
-        "SELECT count(*) FROM commands WHERE session=?1 AND status IN ('queued','running')",
-        [id],
-        |r| r.get(0),
-    )?;
-    if queued >= 64 && matches!(action, "prompt" | "queue" | "steer")
-        || queued >= 80 && !matches!(action, "interrupt" | "stop")
-    {
-        return Err(invalid("Session command queue is full").into());
-    }
-    if matches!(action,"interrupt"|"stop") && tx.query_row("SELECT EXISTS(SELECT 1 FROM commands WHERE session=?1 AND status IN ('queued','running') AND json_extract(payload,'$.action')=?2)",params![id,action],|r|r.get::<_,bool>(0))? {
-        return Err(invalid("This session control is already queued").into());
     }
     tx.execute(
         "INSERT INTO commands(session,request_id,payload,status) VALUES(?1,?2,?3,'queued')",
@@ -978,6 +1065,77 @@ mod tests {
         }
     }
     #[test]
+    fn rejected_start_is_durable_without_a_session_and_cannot_launch_after_reply_loss() {
+        let f = Fixture::new();
+        f.db().execute("DELETE FROM sessions", []).unwrap();
+        let checkout = f.0.join("missing-checkout");
+        let input = json!({"action":"start","request_id":"rejected","launch":{"provider":"codex","cwd":checkout}});
+        let rejected = f.call(input.clone()).unwrap();
+        assert_eq!(rejected["receipt"]["status"], "failed");
+        assert_eq!(
+            rejected["receipt"]["result"],
+            json!({"rejected":true,"session_created":false})
+        );
+        assert!(
+            rejected["receipt"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("existing absolute directory")
+        );
+        fs::create_dir(&checkout).unwrap();
+        // Retrying a lost reply returns the tombstone even after its cause is fixed.
+        assert_eq!(f.call(input.clone()).unwrap(), rejected);
+        assert_eq!(
+            f.call(json!({"action":"inspect","request_id":"rejected"}))
+                .unwrap(),
+            rejected
+        );
+        assert_eq!(
+            f.db()
+                .query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            f.db()
+                .query_row("SELECT count(*) FROM commands", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let mut changed = input.clone();
+        changed["launch"]["provider"] = json!("claude");
+        assert!(
+            f.call(changed).is_err(),
+            "A rejection must still enforce request identity"
+        );
+        // A distinct deliberate attempt reaches spawn, whose failure has no no-session proof.
+        let mut retry = input;
+        retry["request_id"] = json!("retry");
+        assert!(f.call(retry).is_err());
+        let failed_spawn = f
+            .call(json!({"action":"inspect","request_id":"retry"}))
+            .unwrap();
+        assert_eq!(failed_spawn["receipt"]["status"], "failed");
+        assert!(failed_spawn["receipt"]["result"].is_null());
+        assert_eq!(failed_spawn["phase"], "stopped");
+    }
+    #[test]
+    fn rejected_restart_retains_existing_session_and_journals_failure() {
+        let f = Fixture::new();
+        let input = json!({"action":"start","request_id":"duplicate-owner","launch":{"provider":"codex","cwd":f.0}});
+        let rejected = f.call(input.clone()).unwrap();
+        assert_eq!(rejected["receipt"]["status"], "failed");
+        assert_eq!(
+            rejected["receipt"]["result"],
+            json!({"rejected":true,"session_created":true})
+        );
+        assert_eq!(rejected["owner"]["alive"], true);
+        assert_eq!(f.call(input).unwrap(), rejected);
+        let events = f.call(json!({"action":"events"})).unwrap();
+        assert_eq!(events["events"].as_array().unwrap().len(), 1);
+        assert_eq!(events["events"][0]["event"]["Command"], rejected["receipt"]);
+    }
+    #[test]
     fn provider_reference_lock_serializes_starting_aliases_and_releases_after_owner_exit() {
         let f = Fixture::new();
         let db = f.db();
@@ -1092,15 +1250,16 @@ mod tests {
         let result = f.call(input).unwrap();
         assert_eq!(result["receipt"]["status"], "uncertain");
         assert_eq!(result["state"]["outcome_uncertain"], true);
-        assert!(
-            f.call(json!({"action":"prompt","request_id":"new","text":"again"}))
-                .is_err()
-        );
+        let rejected = f
+            .call(json!({"action":"prompt","request_id":"new","text":"again"}))
+            .unwrap();
+        assert_eq!(rejected["receipt"]["status"], "failed");
+        assert_eq!(rejected["receipt"]["result"]["session_created"], true);
         assert_eq!(
             f.db()
                 .query_row("SELECT count(*) FROM commands", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            1
+            2
         );
     }
 }

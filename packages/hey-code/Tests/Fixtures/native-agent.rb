@@ -44,21 +44,26 @@ if File.exist?(failures) && (error = JSON.parse(File.read(failures))[session])
   STDERR.puts(error); exit 7
 end
 missing = File.join(__dir__, 'session-not-started')
-if File.exist?(missing)
-  if action == 'start'
-    File.delete(missing)
-  else
-    STDERR.puts('Session is not started'); exit 7
-  end
-end
+rejection = File.join(__dir__, "reject-#{action}.json")
+rejected_command = File.exist?(rejection)
 File.open(File.join(__dir__, 'state.json'), File::RDWR | File::CREAT, 0600) do |f|
   f.flock(File::LOCK_EX)
   source = f.read
   saved = source.empty? ? {'receipts'=>{}} : JSON.parse(source)
+  if File.exist?(missing)
+    if action == 'start'
+      File.delete(missing) unless rejected_command
+    elsif !rejected_command && !(action == 'inspect' && saved['receipts'][input['request_id']])
+      STDERR.puts('Session is not started'); exit 7
+    end
+  end
   state = {'provider'=>'codex', 'session'=>{'provider'=>'codex', 'id'=>'provider-session', 'path'=>'/owner/exact.jsonl', 'model'=>{'id'=>'model', 'route'=>'route-a'}}, 'turn'=>nil, 'pending_requests'=>[], 'capabilities'=>{'native_goal'=>true}, 'stopped'=>false, 'outcome_uncertain'=>false}
   result = {'ok'=>true, 'session'=>session, 'state'=>state, 'phase'=>'idle', 'owner'=>{'alive'=>true}}
   if File.exist?(File.join(__dir__, 'response.json'))
     result.merge!(JSON.parse(File.read(File.join(__dir__, 'response.json'))))
+  end
+  if File.exist?(missing) && action == 'inspect'
+    result.reject! { |key, _| ['state', 'phase', 'owner', 'error'].include?(key) }
   end
   if action == 'events'
     if result['events_error']
@@ -71,10 +76,21 @@ File.open(File.join(__dir__, 'state.json'), File::RDWR | File::CREAT, 0600) do |
     result['has_more'] = events.length > result['events'].length
     sleep 0.05
   elsif action == 'inspect'
+    if result['inspect_error']
+      STDERR.puts(result['inspect_error']); exit 7
+    end
     result['receipt'] = saved['receipts'][input['request_id']]
   else
-    status = (action == 'prompt' && File.exist?(File.join(__dir__, 'queue')) || action == 'start' && File.exist?(File.join(__dir__, 'starting'))) ? 'queued' : 'completed'
-    saved['receipts'][input['request_id']] ||= {'request_id'=>input['request_id'], 'status'=>status}
+    if rejected_command
+      override = JSON.parse(File.read(rejection))
+      receipt = {'request_id'=>input['request_id'], 'status'=>'failed', 'result'=>{'rejected'=>true, 'session_created'=>false}, 'error'=>'The checkout is missing'}.merge(override.fetch('receipt', {}))
+      saved['receipts'][input['request_id']] ||= receipt
+      result = {'ok'=>true, 'session'=>session}.merge(override.reject { |key, _| key == 'receipt' })
+      File.write(missing, '')
+    else
+      status = (action == 'prompt' && File.exist?(File.join(__dir__, 'queue')) || action == 'start' && File.exist?(File.join(__dir__, 'starting'))) ? 'queued' : 'completed'
+      saved['receipts'][input['request_id']] ||= {'request_id'=>input['request_id'], 'status'=>status}
+    end
     result['receipt'] = saved['receipts'][input['request_id']]
   end
   recovered = File.join(__dir__, 'after-recovery.json')
@@ -83,8 +99,8 @@ File.open(File.join(__dir__, 'state.json'), File::RDWR | File::CREAT, 0600) do |
     File.rename(recovered, File.join(__dir__, 'response.json'))
   end
   f.rewind; f.write(JSON.generate(saved)); f.truncate(f.pos)
-  if action == 'prompt' && File.exist?(File.join(__dir__, 'lose-response'))
-    File.delete(File.join(__dir__, 'lose-response')); STDERR.puts('Connection lost after accepting the prompt'); exit 7
+  if !['events', 'inspect'].include?(action) && File.exist?(File.join(__dir__, 'lose-response'))
+    File.delete(File.join(__dir__, 'lose-response')); STDERR.puts('Connection lost after saving the command receipt'); exit 7
   end
   puts JSON.generate(result)
 end

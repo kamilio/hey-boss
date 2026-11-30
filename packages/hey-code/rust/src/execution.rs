@@ -146,14 +146,57 @@ const CONFIGURABLE_PROVIDER: &str = "SELECT EXISTS(SELECT 1 FROM threads t WHERE
     AND t.parent_id IS NULL AND t.status NOT IN ('starting','running','queued','waiting')
     AND coalesce(json_extract(t.goal,'$.status'),'')!='active'
     AND EXISTS(SELECT 1 FROM execution_targets e WHERE e.project_id=t.project_id)
-    AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.thread_id=t.id)
+    AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.thread_id=t.id AND
+        (e.phase IS NOT 'rejected' OR t.goal IS NOT NULL
+        OR EXISTS(SELECT 1 FROM threads child WHERE child.parent_id=t.id)))
     AND NOT EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id)
     AND NOT EXISTS(SELECT 1 FROM imports i WHERE i.thread_id=t.id)
     AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.thread_id=t.id))";
 pub(super) fn can_configure_provider(db: &Connection, id: &str) -> Result<bool> {
-    Ok(db
+    let configurable = db
         .prepare_cached(CONFIGURABLE_PROVIDER)?
-        .query_row([id], |r| r.get(0))?)
+        .query_row([id], |r| r.get::<_, bool>(0))?;
+    if !configurable {
+        return Ok(false);
+    }
+    let bound: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM executions WHERE thread_id=?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    Ok(!bound || rejected_start(db, id)?)
+}
+fn rejected_start(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM executions e WHERE e.thread_id=?1
+        AND e.state='{}' AND e.cursor=0 AND e.requests='[]' AND e.assistant_id IS NULL AND e.final_id IS NULL
+        AND (e.phase IS NULL OR e.phase='rejected')
+        AND NOT EXISTS(SELECT 1 FROM execution_subagents WHERE thread_id=?1)
+        AND NOT EXISTS(SELECT 1 FROM execution_drafts WHERE thread_id=?1)
+        AND EXISTS(SELECT 1 FROM execution_commands WHERE thread_id=?1 AND action='start')
+        AND NOT EXISTS(SELECT 1 FROM execution_commands c WHERE c.thread_id=?1 AND
+            (c.status!='failed' OR json_extract(c.receipt,'$.request_id') IS NOT c.request_id
+            OR json_extract(c.receipt,'$.result.rejected') IS NOT 1 OR json_extract(c.receipt,'$.result.session_created') IS NOT 0)))", [id], |r| r.get(0))?)
+}
+fn reset_rejected_start(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM executions WHERE thread_id=?1)",
+        [id],
+        |r| r.get(0),
+    )?;
+    if exists {
+        if !rejected_start(tx, id)? {
+            return Err("This conversation may already have an execution session".into());
+        }
+        // Only never-admitted commands are cached here; their authoritative
+        // rejection receipts remain on the owner. Preserve the thread and its draft.
+        tx.execute("DELETE FROM execution_commands WHERE thread_id=?1", [id])?;
+        tx.execute("DELETE FROM executions WHERE thread_id=?1", [id])?;
+        tx.execute(
+            "UPDATE threads SET status='idle' WHERE id=?1 AND status!='idle'",
+            [id],
+        )?;
+    }
+    Ok(())
 }
 impl Store {
     pub(super) fn project_local_files(&self, project: &mut Value, id_key: &str) -> Result<()> {
@@ -269,6 +312,7 @@ impl Store {
                             .into(),
                     );
                 }
+                reset_rejected_start(&tx, id)?;
                 tx.execute("UPDATE threads SET provider=?2,model=?3,effort=?4,model_override=1 WHERE id=?1 AND (provider IS NOT ?2 OR model IS NOT ?3 OR effort IS NOT ?4)",params![id,provider,model,effort])?;
                 tx.commit()?;
                 self.thread(id)
@@ -288,6 +332,7 @@ impl Store {
                             .into(),
                     );
                 }
+                reset_rejected_start(&tx, id)?;
                 tx.execute("UPDATE threads SET provider=?2,model=NULL,effort=NULL,model_override=1 WHERE id=?1 AND provider!=?2",params![id,provider])?;
                 tx.commit()?;
                 self.thread(id)
@@ -407,8 +452,54 @@ impl Store {
                 let id = string(v, "threadId")?;
                 let request = string(v, "requestId")?;
                 let tx = self.db.transaction()?;
+                let known: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM execution_commands WHERE thread_id=?1 AND request_id=?2)", params![id,request], |r| r.get(0))?;
+                if !known {
+                    return Ok(json!({"execution":binding(&tx,id)?}));
+                }
+                let session: String = tx.query_row(
+                    "SELECT session FROM executions WHERE thread_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if let Some(received) = v.get("session") {
+                    if received.as_str() != Some(session.as_str()) {
+                        return Err("Execution receipt belongs to a different session".into());
+                    }
+                }
+                if let Some(state) = v.get("state") {
+                    if !state.is_object()
+                        || v["session"] != session
+                        || !v["phase"]
+                            .as_str()
+                            .is_some_and(|phase| !phase.is_empty() && phase != "rejected")
+                    {
+                        return Err(
+                            "Execution receipt has an invalid current session snapshot".into()
+                        );
+                    }
+                    // A historical rejection cannot erase a session started since then.
+                    // Only seed an empty cache; event pages own subsequent state updates.
+                    tx.execute("UPDATE executions SET state=?2,phase=?3,error=?4 WHERE thread_id=?1 AND state='{}'", params![id,state.to_string(),v["phase"].as_str(),v["error"].as_str()])?;
+                }
+                let rejected = v["receipt"]["result"]["rejected"] == true
+                    && v["receipt"]["result"]["session_created"] == false;
+                if rejected
+                    && (v["session"] != session
+                        || v["receipt"]["request_id"] != request
+                        || v["receipt"]["status"] != "failed")
+                {
+                    return Err(
+                        "Startup rejection must identify its saved request and execution session"
+                            .into(),
+                    );
+                }
                 apply_receipt(&tx, id, request, &v["receipt"])?;
-                tx.execute("UPDATE executions SET has_more=1,receipt_revision=receipt_revision+1 WHERE thread_id=?1",[id])?;
+                if rejected && rejected_start(&tx, id)? {
+                    let error: Option<String> = tx.query_row("SELECT json_extract(receipt,'$.error') FROM execution_commands WHERE thread_id=?1 AND action='start' ORDER BY sequence DESC LIMIT 1", [id], |r| r.get(0))?;
+                    tx.execute("UPDATE executions SET phase='rejected',error=?2,has_more=0,receipt_revision=receipt_revision+1 WHERE thread_id=?1", params![id,error.as_deref().unwrap_or("The execution host rejected startup")])?;
+                } else {
+                    tx.execute("UPDATE executions SET has_more=1,receipt_revision=receipt_revision+1 WHERE thread_id=?1",[id])?;
+                }
                 refresh_activity(&tx, id)?;
                 tx.commit()?;
                 Ok(json!({"execution":binding(&self.db,id)?}))
@@ -587,6 +678,9 @@ impl Store {
             return Ok(json!({"command":saved}));
         }
         tx.execute("INSERT INTO execution_commands(thread_id,request_id,action,payload) VALUES(?1,?2,?3,?4)",params![id,request,action,payload])?;
+        if action == "start" {
+            tx.execute("UPDATE executions SET phase=NULL,error=NULL WHERE thread_id=?1 AND phase='rejected'", [id])?;
+        }
         if user_command && let Some(text) = v["payload"]["text"].as_str() {
             tx.execute("INSERT INTO execution_drafts(thread_id,request_id) SELECT thread_id,?2 FROM drafts WHERE thread_id=?1 AND text=?3 ON CONFLICT(thread_id) DO NOTHING",params![id,request,text])?;
         }
@@ -774,10 +868,10 @@ fn draft_command(db: &Connection, id: &str, text: Option<&str>) -> Result<Option
     Ok(db.query_row("SELECT c.thread_id,c.request_id,c.action,c.payload,c.status,c.receipt,c.sequence FROM execution_drafts d JOIN drafts draft ON draft.thread_id=d.thread_id JOIN execution_commands c ON c.thread_id=d.thread_id AND c.request_id=d.request_id WHERE d.thread_id=?1 AND (?2 IS NULL OR draft.text=?2)",params![id,text],command).optional()?)
 }
 fn refresh_activity(tx: &Transaction<'_>, id: &str) -> Result<()> {
-    let (state, waiting, has_more, turn_failed): (String, bool, bool, bool) = tx.query_row(
-        "SELECT state,json_array_length(requests)>0,has_more,turn_failed FROM executions WHERE thread_id=?1",
+    let (state, waiting, has_more, turn_failed, rejected): (String, bool, bool, bool, bool) = tx.query_row(
+        "SELECT state,json_array_length(requests)>0,has_more,turn_failed,phase IS 'rejected' FROM executions WHERE thread_id=?1",
         [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let state = parse(state);
     // Preserve the exact partial-index predicate, then exclude uncertain deliveries.
@@ -787,7 +881,7 @@ fn refresh_activity(tx: &Transaction<'_>, id: &str) -> Result<()> {
         || (state["outcome_uncertain"] != true
             && state["stopped"] != true
             && (state["turn"].is_string() || waiting || state["goal"]["status"] == "active"));
-    let status = if state["outcome_uncertain"] == true {
+    let status = if rejected || state["outcome_uncertain"] == true {
         "failed"
     } else if waiting {
         "waiting"
@@ -1154,6 +1248,358 @@ mod tests {
         s.call(&json!({"op":"bindExecution","threadId":"t","session":"owned-chat"}))
             .unwrap();
         s
+    }
+    fn startup_rejection() -> Value {
+        json!({"op":"executionReceipt","threadId":"t","session":"owned-chat","requestId":"start","receipt":{"request_id":"start","status":"failed","result":{"rejected":true,"session_created":false},"error":"The checkout is missing"}})
+    }
+    fn enqueue_start(s: &mut Store) {
+        s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"start","action":"start","payload":{"launch":{"provider":"codex","cwd":"/srv/repo"}}})).unwrap();
+    }
+    #[test]
+    fn rejected_start_can_reconfigure_without_losing_draft_or_accepting_old_receipts() {
+        for model in [false, true] {
+            let mut s = setup();
+            s.call(&json!({"op":"write","drafts":[{"threadId":"t","text":"Keep my prompt"}]}))
+                .unwrap();
+            enqueue_start(&mut s);
+            let rejected = s.call(&startup_rejection()).unwrap();
+            assert_eq!(rejected["execution"]["phase"], "rejected");
+            assert_eq!(rejected["execution"]["active"], false);
+            assert_eq!(rejected["execution"]["hasMore"], false);
+            assert_eq!(
+                s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+                "failed"
+            );
+            assert_eq!(
+                s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["canConfigureProvider"],
+                true
+            );
+            assert_eq!(
+                s.call(&json!({"op":"executionCommands","threadId":"t"}))
+                    .unwrap()["commands"],
+                json!([])
+            );
+            assert_eq!(
+                s.db.query_row("SELECT count(*) FROM execution_commands", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            let configure = if model {
+                json!({"op":"configureExecutionModel","threadId":"t","expectedProvider":"codex","provider":"claude","model":"corrected","effort":"high","nodeId":"server-node","cwd":"/srv/repo"})
+            } else {
+                json!({"op":"configureExecutionProvider","threadId":"t","provider":"claude"})
+            };
+            let configured = s.call(&configure).unwrap();
+            assert_eq!(configured["thread"]["status"], "idle");
+            assert!(binding(&s.db, "t").unwrap().is_none());
+            assert_eq!(
+                s.call(&json!({"op":"draft","threadId":"t"})).unwrap()["text"],
+                "Keep my prompt"
+            );
+            s.call(&json!({"op":"bindExecution","threadId":"t","session":"replacement-session"}))
+                .unwrap();
+            let before = binding(&s.db, "t").unwrap();
+            assert_eq!(before.as_ref().unwrap()["launch"]["provider"], "claude");
+            let changes = s.db.total_changes();
+            s.call(&startup_rejection()).unwrap();
+            assert_eq!(
+                s.db.total_changes(),
+                changes,
+                "A delayed receipt must not touch the replacement binding"
+            );
+            assert_eq!(binding(&s.db, "t").unwrap(), before);
+        }
+    }
+    #[test]
+    fn startup_rejection_requires_exact_request_and_bound_session() {
+        for invalid in [
+            "missing-session",
+            "other-session",
+            "missing-request",
+            "other-request",
+            "not-failed",
+        ] {
+            let mut s = setup();
+            enqueue_start(&mut s);
+            let before = binding(&s.db, "t").unwrap();
+            let mut receipt = startup_rejection();
+            match invalid {
+                "missing-session" => {
+                    receipt.as_object_mut().unwrap().remove("session");
+                }
+                "other-session" => receipt["session"] = json!("other-session"),
+                "missing-request" => {
+                    receipt["receipt"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("request_id");
+                }
+                "other-request" => receipt["receipt"]["request_id"] = json!("other-request"),
+                _ => receipt["receipt"]["status"] = json!("queued"),
+            }
+            assert!(s.call(&receipt).is_err(), "{invalid}");
+            assert_eq!(binding(&s.db, "t").unwrap(), before);
+            assert!(!can_configure_provider(&s.db, "t").unwrap());
+        }
+    }
+    #[test]
+    fn rejected_start_does_not_unlock_imported_active_or_previously_admitted_chats() {
+        for protected in [
+            "accepted",
+            "spawn-failed",
+            "uncertain",
+            "state",
+            "cursor",
+            "history",
+            "imported",
+            "child",
+            "goal",
+            "pending",
+        ] {
+            let mut s = setup();
+            enqueue_start(&mut s);
+            let mut receipt = startup_rejection();
+            match protected {
+                "accepted" | "uncertain" | "spawn-failed" => {
+                    receipt["receipt"]["status"] = json!(match protected {
+                        "accepted" => "completed",
+                        "uncertain" => "uncertain",
+                        _ => "failed",
+                    });
+                    receipt["receipt"]["result"] = Value::Null;
+                }
+                "state" => {
+                    s.db.execute(
+                        "UPDATE executions SET state=?1",
+                        [json!({"provider":"codex"}).to_string()],
+                    )
+                    .unwrap();
+                }
+                "cursor" => {
+                    s.db.execute("UPDATE executions SET cursor=1", []).unwrap();
+                }
+                "history" => {
+                    s.call(&json!({"op":"write","messages":[{"threadId":"t","id":"old","kind":"assistant","text":"Keep history"}]})).unwrap();
+                }
+                "imported" => {
+                    s.db.execute("INSERT INTO imported_sessions(thread_id,cwd,reference) VALUES('t','/srv/repo','{}')", []).unwrap();
+                }
+                "child" => {
+                    s.call(&json!({"op":"write","threads":[{"id":"child","projectId":"target","provider":"codex","title":"Child","parentId":"t"}]})).unwrap();
+                }
+                "goal" => {
+                    s.db.execute(
+                        "UPDATE threads SET goal=?1",
+                        [json!({"status":"paused","objective":"Keep goal"}).to_string()],
+                    )
+                    .unwrap();
+                }
+                "pending" => {
+                    s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"another","action":"start","payload":{}})).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            s.call(&receipt).unwrap();
+            let before = binding(&s.db, "t").unwrap();
+            assert!(!can_configure_provider(&s.db, "t").unwrap(), "{protected}");
+            assert!(
+                s.call(
+                    &json!({"op":"configureExecutionProvider","threadId":"t","provider":"claude"})
+                )
+                .is_err(),
+                "{protected}"
+            );
+            assert_eq!(binding(&s.db, "t").unwrap(), before);
+        }
+    }
+    #[test]
+    fn retrying_rejected_start_clears_local_rejection_and_keeps_original_owner() {
+        let mut s = setup();
+        enqueue_start(&mut s);
+        s.call(&startup_rejection()).unwrap();
+        s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"retry","action":"start","payload":{}})).unwrap();
+        let bound = binding(&s.db, "t").unwrap().unwrap();
+        assert!(bound["phase"].is_null());
+        assert!(bound["error"].is_null());
+        assert_eq!(bound["session"], "owned-chat");
+        assert_eq!(bound["nodeId"], "server-node");
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "queued"
+        );
+        assert!(!can_configure_provider(&s.db, "t").unwrap());
+        // A repeated old failure cannot hide a newer start whose outcome is still unknown.
+        s.call(&startup_rejection()).unwrap();
+        assert!(binding(&s.db, "t").unwrap().unwrap()["phase"].is_null());
+    }
+    #[test]
+    fn rejected_start_and_interrupt_settle_in_both_receipt_orders_without_losing_draft() {
+        for order in [["start", "interrupt"], ["interrupt", "start"]] {
+            let mut s = setup();
+            s.call(
+                &json!({"op":"write","drafts":[{"threadId":"t","text":"Keep the unsent prompt"}]}),
+            )
+            .unwrap();
+            enqueue_start(&mut s);
+            s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"interrupt","action":"interrupt","payload":{}})).unwrap();
+            let start = startup_rejection();
+            let mut interrupt = start.clone();
+            interrupt["requestId"] = json!("interrupt");
+            interrupt["receipt"]["request_id"] = json!("interrupt");
+            interrupt["receipt"]["error"] = json!("Session is not started");
+            for (index, request) in order.into_iter().enumerate() {
+                let result = s
+                    .call(if request == "start" {
+                        &start
+                    } else {
+                        &interrupt
+                    })
+                    .unwrap();
+                assert_eq!(result["execution"]["active"], index == 0);
+                assert_eq!(can_configure_provider(&s.db, "t").unwrap(), index == 1);
+            }
+            let rejected = binding(&s.db, "t").unwrap().unwrap();
+            assert_eq!(rejected["phase"], "rejected");
+            assert_eq!(rejected["hasMore"], false);
+            assert_eq!(rejected["error"], "The checkout is missing");
+            assert_eq!(
+                s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+                "failed"
+            );
+            let configured = s
+                .call(
+                    &json!({"op":"configureExecutionProvider","threadId":"t","provider":"claude"}),
+                )
+                .unwrap();
+            assert_eq!(configured["thread"]["status"], "idle");
+            assert_eq!(
+                s.call(&json!({"op":"draft","threadId":"t"})).unwrap()["text"],
+                "Keep the unsent prompt"
+            );
+            s.call(&json!({"op":"bindExecution","threadId":"t","session":"replacement"}))
+                .unwrap();
+            let replacement = binding(&s.db, "t").unwrap();
+            let changes = s.db.total_changes();
+            s.call(&start).unwrap();
+            s.call(&interrupt).unwrap();
+            assert_eq!(binding(&s.db, "t").unwrap(), replacement);
+            assert_eq!(s.db.total_changes(), changes);
+        }
+    }
+    #[test]
+    fn rejected_start_cannot_settle_a_pending_admitted_or_uncertain_interrupt() {
+        for status in ["pending", "completed", "uncertain", "failed"] {
+            let mut s = setup();
+            enqueue_start(&mut s);
+            s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"interrupt","action":"interrupt","payload":{}})).unwrap();
+            s.call(&startup_rejection()).unwrap();
+            if status != "pending" {
+                s.call(&json!({"op":"executionReceipt","threadId":"t","session":"owned-chat","requestId":"interrupt","receipt":{"request_id":"interrupt","status":status}})).unwrap();
+            }
+            assert!(
+                binding(&s.db, "t").unwrap().unwrap()["phase"].is_null(),
+                "{status}"
+            );
+            assert!(!can_configure_provider(&s.db, "t").unwrap(), "{status}");
+            assert!(
+                s.call(
+                    &json!({"op":"configureExecutionProvider","threadId":"t","provider":"claude"})
+                )
+                .is_err(),
+                "{status}"
+            );
+        }
+    }
+    #[test]
+    fn latest_rejected_start_error_survives_later_control_rejection() {
+        let mut s = setup();
+        enqueue_start(&mut s);
+        s.call(&startup_rejection()).unwrap();
+        s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"retry","action":"start","payload":{}})).unwrap();
+        s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"interrupt","action":"interrupt","payload":{}})).unwrap();
+        let mut receipt = startup_rejection();
+        receipt["requestId"] = json!("retry");
+        receipt["receipt"]["request_id"] = json!("retry");
+        receipt["receipt"]["error"] = json!("Choose a supported reasoning effort");
+        s.call(&receipt).unwrap();
+        receipt["requestId"] = json!("interrupt");
+        receipt["receipt"]["request_id"] = json!("interrupt");
+        receipt["receipt"]["error"] = json!("Session is not started");
+        let settled = s.call(&receipt).unwrap();
+        assert_eq!(settled["execution"]["phase"], "rejected");
+        assert_eq!(settled["execution"]["active"], false);
+        assert_eq!(
+            settled["execution"]["error"],
+            "Choose a supported reasoning effort"
+        );
+    }
+    #[test]
+    fn historical_rejection_cannot_reset_a_session_observed_since_that_request() {
+        for old_first in [false, true] {
+            let mut s = setup();
+            enqueue_start(&mut s);
+            let historical = startup_rejection();
+            if old_first {
+                s.call(&historical).unwrap();
+            }
+            let state = json!({"provider":"codex","session":{"provider":"codex","id":"provider-b"},"turn":"current-turn","pending_requests":[]});
+            let mut current = historical.clone();
+            current["state"] = state.clone();
+            current["phase"] = json!("ready");
+            let observed = s.call(&current).unwrap();
+            assert_eq!(observed["execution"]["state"], state);
+            assert_eq!(observed["execution"]["phase"], "ready");
+            assert_eq!(observed["execution"]["hasMore"], true);
+            assert_eq!(observed["execution"]["cursor"], 0);
+            s.call(&historical).unwrap();
+            assert!(!can_configure_provider(&s.db, "t").unwrap());
+            assert!(
+                s.call(
+                    &json!({"op":"configureExecutionProvider","threadId":"t","provider":"claude"})
+                )
+                .is_err()
+            );
+            // A later arriving receipt snapshot must not overwrite the state already observed.
+            current["state"]["turn"] = json!("older-turn");
+            current["phase"] = json!("stopped");
+            s.call(&current).unwrap();
+            let bound = binding(&s.db, "t").unwrap().unwrap();
+            assert_eq!(bound["state"], state);
+            assert_eq!(bound["phase"], "ready");
+            let receipt: String =
+                s.db.query_row(
+                    "SELECT receipt FROM execution_commands WHERE request_id='start'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(parse(receipt), historical["receipt"]);
+            let mut finished = state;
+            finished["turn"] = Value::Null;
+            let page = json!({"op":"applyExecutionEvents","threadId":"t","receiptRevision":bound["receiptRevision"],"response":{"session":"owned-chat","cursor":1,"events":[{"sequence":1,"event":{"Message":{"role":"assistant","text":"Current session output"}}}],"has_more":false,"phase":"ready","state":finished}});
+            let caught_up = s.call(&page).unwrap();
+            assert_eq!(caught_up["execution"]["hasMore"], false);
+            assert_eq!(caught_up["execution"]["active"], false);
+            assert_eq!(items(&mut s)[0]["text"], "Current session output");
+            assert!(!can_configure_provider(&s.db, "t").unwrap());
+        }
+    }
+    #[test]
+    fn observed_owner_phase_vetoes_later_historical_absence_even_with_empty_state() {
+        for phase in ["starting", "future-owner-phase"] {
+            let mut s = setup();
+            enqueue_start(&mut s);
+            let mut current = startup_rejection();
+            current["state"] = json!({});
+            current["phase"] = json!(phase);
+            s.call(&current).unwrap();
+            s.call(&startup_rejection()).unwrap();
+            let bound = binding(&s.db, "t").unwrap().unwrap();
+            assert_eq!(bound["phase"], phase);
+            assert_eq!(bound["hasMore"], true);
+            assert!(!can_configure_provider(&s.db, "t").unwrap());
+        }
     }
     #[test]
     fn target_inventory_removal_preserves_local_imports_and_bound_history() {

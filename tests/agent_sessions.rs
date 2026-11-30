@@ -142,6 +142,34 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn historical_rejection_receipt_preserves_a_session_started_by_another_request() {
+    for provider in ["codex", "claude"] {
+        let f = Fixture::new(provider);
+        let old_start = json!({"action":"start","request_id":"rejected-a","launch":{"provider":provider,"cwd":f.root.join("missing-checkout")}});
+        let rejected = f.call(old_start.clone()).unwrap();
+        assert_eq!(rejected["receipt"]["result"]["session_created"], false);
+        f.start("accepted-b", Value::Null);
+        f.call(json!({"action":"prompt","request_id":"hold-b","text":"hold"}))
+            .unwrap();
+        f.settled("hold-b");
+        let running = f.wait(|value| value["state"]["turn"].is_string());
+        for response in [
+            f.call(json!({"action":"inspect","request_id":"rejected-a"}))
+                .unwrap(),
+            f.call(old_start).unwrap(),
+        ] {
+            assert_eq!(response["receipt"], rejected["receipt"]);
+            assert_eq!(response["state"]["session"], running["state"]["session"]);
+            assert_eq!(response["state"]["turn"], running["state"]["turn"]);
+            assert_eq!(response["owner"]["pid"], running["owner"]["pid"]);
+            assert_eq!(response["owner"]["alive"], true);
+        }
+        assert_eq!(f.audit().len(), 1);
+        f.stop("finish");
+    }
+}
+
+#[test]
 fn different_native_ids_cannot_resume_a_live_provider_and_can_resume_after_stop() {
     for provider in ["codex", "claude"] {
         let f = Fixture::new(provider);
@@ -388,11 +416,12 @@ fn owner_crash_never_replays_a_prompt_and_requires_exact_resume() {
         .unwrap();
     assert_eq!(repeat["receipt"]["status"], "completed");
     assert_eq!(repeat["owner"]["alive"], false);
-    assert!(
+    assert_eq!(
         f.call(json!({"action":"prompt","request_id":"new","text":"must not send"}))
-            .is_err()
+            .unwrap()["receipt"]["status"],
+        "failed"
     );
-    assert!(f.call(json!({"action":"start","request_id":"wrong","launch":{"provider":"codex","cwd":f.root}})).is_err());
+    assert_eq!(f.call(json!({"action":"start","request_id":"wrong","launch":{"provider":"codex","cwd":f.root}})).unwrap()["receipt"]["status"], "failed");
     f.start("resume", reference.clone());
     assert_eq!(f.call(queued).unwrap()["receipt"]["status"], "uncertain");
     assert_eq!(f.inspect()["state"]["session"], reference);
@@ -442,9 +471,10 @@ fn queued_turns_are_durable_ordered_deduped_and_interruptible_at_capacity() {
         f.call(json!({"action":"queue","request_id":format!("queued-{i}"),"text":"must not run"}))
             .unwrap();
     }
-    assert!(
+    assert_eq!(
         f.call(json!({"action":"queue","request_id":"overflow","text":"must not run"}))
-            .is_err()
+            .unwrap()["receipt"]["status"],
+        "failed"
     );
     f.call(json!({"action":"interrupt","request_id":"interrupt"}))
         .unwrap();
