@@ -1,6 +1,8 @@
 //! Publish a validated build with rollback, while the caller owns upgrade.lock.
 use super::*;
 use std::os::unix::fs::DirBuilderExt;
+#[path = "fleet/native/user_bus.rs"]
+mod user_bus;
 
 fn conversation_lock(folder: &Path, binary: &Path) -> io::Result<InstallLock> {
     let file = fs::OpenOptions::new()
@@ -147,7 +149,7 @@ fn refresh_shared_api(binary: &Path, companion: bool, home: &Path) -> io::Result
             .join("systemd/user/hey-gh.service")
     };
     if companion || registration.try_exists()? {
-        output(Command::new(&api).args(["service", "restart"]))?;
+        output(user_bus::command(&api).args(["service", "restart"]))?;
     }
     Ok(())
 }
@@ -167,13 +169,13 @@ fn refresh_proxy(launchctl: &Path, systemctl: &Path, home: &Path) -> io::Result<
         {
             reload_registration(launchctl, &registration, "com.hey-proxy")?;
         }
-    } else if Command::new(systemctl)
+    } else if user_bus::command(systemctl)
         .args(["--user", "is-active", "--quiet", "hey-proxy.service"])
         .status()
         .is_ok_and(|status| status.success())
     {
-        output(Command::new(systemctl).args(["--user", "restart", "hey-proxy.service"]))?;
-        output(Command::new(systemctl).args([
+        output(user_bus::command(systemctl).args(["--user", "restart", "hey-proxy.service"]))?;
+        output(user_bus::command(systemctl).args([
             "--user",
             "is-active",
             "--quiet",
@@ -259,7 +261,7 @@ fn restart_companion() -> io::Result<()> {
             &home()?.join("Library/LaunchAgents/local.hey-boss-broker.plist"),
             "local.hey-boss-broker",
         )?;
-    } else if Command::new("systemctl")
+    } else if user_bus::command("systemctl")
         .args([
             "--user",
             "is-active",
@@ -269,12 +271,12 @@ fn restart_companion() -> io::Result<()> {
         .status()
         .is_ok_and(|s| s.success())
     {
-        output(Command::new("systemctl").args([
+        output(user_bus::command("systemctl").args([
             "--user",
             "restart",
             "hey-boss-companion.service",
         ]))?;
-        output(Command::new("systemctl").args([
+        output(user_bus::command("systemctl").args([
             "--user",
             "is-active",
             "--quiet",

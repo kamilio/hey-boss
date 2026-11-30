@@ -8,12 +8,9 @@ use std::{fs, path::PathBuf, process::Command};
 mod user_bus;
 #[cfg(target_os = "linux")]
 fn systemctl() -> Command {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })));
-    let address = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
-    user_bus::command(&runtime, address.as_deref())
+    let mut command = user_bus::command("systemctl");
+    command.arg("--user");
+    command
 }
 #[cfg(target_os = "linux")]
 fn checked(command: &mut Command) -> Result<()> {
