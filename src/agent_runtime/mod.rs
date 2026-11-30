@@ -256,6 +256,7 @@ pub struct AgentSession {
     refreshing_pi: bool,
     pi_streaming: bool,
     pi_command: Option<PiCommand>,
+    discovery: Option<models::Discovery>,
 }
 impl AgentSession {
     pub fn launch(launch: Launch) -> io::Result<Self> {
@@ -271,17 +272,21 @@ impl AgentSession {
         launch: Launch,
         record: impl FnOnce(u32) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let mut client = Self::connect_recorded(launch, Some(Box::new(record)))?;
+        let mut client = Self::connect_recorded(launch, Some(Box::new(record)), None)?;
         client.start_session(None)?;
         Ok(client)
     }
     fn connect(launch: Launch) -> io::Result<Self> {
-        Self::connect_recorded(launch, None)
+        Self::connect_recorded(launch, None, None)
     }
     fn connect_recorded(
         mut launch: Launch,
         record: Option<Box<dyn FnOnce(u32) -> io::Result<()> + '_>>,
+        discovery: Option<models::Discovery>,
     ) -> io::Result<Self> {
+        if let Some(discovery) = &discovery {
+            discovery.check()?;
+        }
         models::resolve(&mut launch)?;
         if launch.provider == Provider::Codex {
             // The resolved selection includes explicit job overrides and resume pins.
@@ -411,6 +416,7 @@ impl AgentSession {
             refreshing_pi: false,
             pi_streaming: false,
             pi_command: None,
+            discovery,
         };
         match client.provider {
             Provider::Codex => {
@@ -857,7 +863,14 @@ impl AgentSession {
         Ok(())
     }
     fn send(&mut self, value: &Value) -> io::Result<()> {
-        self.process.send(value).inspect_err(|error| {
+        let result = if let Some(discovery) = &self.discovery {
+            discovery.check()?;
+            self.process
+                .send_cancellable(value, discovery.deadline, &discovery.cancelled)
+        } else {
+            self.process.send(value)
+        };
+        result.inspect_err(|error| {
             if error.kind() != io::ErrorKind::InvalidInput {
                 self.uncertain = true;
             }
@@ -867,8 +880,15 @@ impl AgentSession {
         self.sequence += 1;
         let id = format!("hey-boss-{}", self.sequence);
         self.send(&protocol::request(self.provider, &id, method, params))?;
-        let deadline = Instant::now() + Duration::from_secs(45);
+        let deadline = self
+            .discovery
+            .as_ref()
+            .map(|d| d.deadline)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(45));
         loop {
+            if let Some(discovery) = &self.discovery {
+                discovery.check()?;
+            }
             if Instant::now() >= deadline {
                 self.uncertain = true;
                 return Err(io::Error::other(format!(

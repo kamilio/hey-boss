@@ -1,4 +1,27 @@
 use super::*;
+#[cfg(test)]
+#[path = "model_discovery_tests.rs"]
+mod tests;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub(super) struct Discovery {
+    pub(super) deadline: Instant,
+    pub(super) cancelled: Arc<AtomicBool>,
+}
+impl Discovery {
+    pub(super) fn check(&self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            Err(io::Error::other("Model discovery cancelled"))
+        } else if Instant::now() >= self.deadline {
+            Err(io::Error::other("Model discovery exceeded its deadline"))
+        } else {
+            Ok(())
+        }
+    }
+}
 
 /// A logical model, independent of credentials, billing, or proxy backends.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -110,7 +133,28 @@ impl AgentSession {
     /// Query the harness without starting a turn or a Codex thread. Call outside
     /// database transactions; the owned discovery process is stopped on return.
     /// Pass saved/configured selections so custom proxy IDs remain editable.
-    pub fn discover_models(mut launch: Launch, configured: &[ModelSelection]) -> ModelCatalog {
+    pub fn discover_models(launch: Launch, configured: &[ModelSelection]) -> ModelCatalog {
+        Self::discover_models_cancellable(launch, configured, Arc::new(AtomicBool::new(false)))
+    }
+    pub fn discover_models_cancellable(
+        launch: Launch,
+        configured: &[ModelSelection],
+        cancelled: Arc<AtomicBool>,
+    ) -> ModelCatalog {
+        Self::discover_models_until(
+            launch,
+            configured,
+            Discovery {
+                deadline: Instant::now() + Duration::from_secs(45),
+                cancelled,
+            },
+        )
+    }
+    fn discover_models_until(
+        mut launch: Launch,
+        configured: &[ModelSelection],
+        discovery: Discovery,
+    ) -> ModelCatalog {
         let mut catalog = ModelCatalog {
             provider: launch.provider,
             models: Vec::new(),
@@ -130,7 +174,7 @@ impl AgentSession {
         launch.resume = None;
         launch.output_schema = None;
         let discovered = (|| {
-            let mut client = Self::connect(launch)?;
+            let mut client = Self::connect_recorded(launch, None, Some(discovery))?;
             let models = client.read_models();
             let stopped = client.process.stop();
             let models = models?;
@@ -168,6 +212,9 @@ impl AgentSession {
         let mut cursor = Value::Null;
         let mut cursors = BTreeSet::new();
         for _ in 0..100 {
+            if let Some(discovery) = &self.discovery {
+                discovery.check()?;
+            }
             if Instant::now() >= deadline {
                 return Err(io::Error::other("Model discovery exceeded its deadline"));
             }

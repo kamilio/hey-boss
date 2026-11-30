@@ -373,6 +373,9 @@ impl Agent {
     }
 }
 fn main() {
+    if let Some(path) = setting("MODEL_PID") {
+        fs::write(path, std::process::id().to_string()).unwrap();
+    }
     let args: Vec<_> = env::args().skip(1).collect();
     let flag = |k| args.windows(2).find(|a| a[0] == k).map(|a| a[1].clone());
     let mut agent = Agent {

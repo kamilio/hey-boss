@@ -43,6 +43,17 @@ impl Agent {
     pub(super) fn codex(&mut self, r: &Value) {
         let (id, p) = (&r["id"], &r["params"]);
         let method = value(&r["method"]);
+        if let Some(path) = setting("MODEL_AUDIT") {
+            writeln!(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .unwrap(),
+                "{method}"
+            )
+            .unwrap();
+        }
         let text = value(&p["input"][0]["text"]);
         let fail = |msg: &str| send(json!({"id":id,"error":{"code":-32000,"message":msg}}));
         let mut result = json!({});
@@ -124,6 +135,12 @@ impl Agent {
                 }
             }
             "model/list" => {
+                if let Some(path) = setting("MODEL_RELEASE") {
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while !Path::new(&path).exists() && Instant::now() < until {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
                 if enabled("DISCOVERY_FAILURE") {
                     fail("Model discovery unavailable");
                     return;

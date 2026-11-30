@@ -354,6 +354,12 @@ enum AgentAction {
     Chats(conversation_cli::Chats),
     /// Discover logical models using the configured harness (JSON, no inference).
     Models {
+        /// Owning machine; explicit hosts return a pending/catalog envelope.
+        #[arg(long, requires = "cwd")]
+        host: Option<String>,
+        /// Absolute checkout directory on the owning machine.
+        #[arg(long, requires = "host")]
+        cwd: Option<std::path::PathBuf>,
         #[arg(long, value_enum)]
         provider: hey_boss::agent_runtime::Provider,
         /// Retain saved custom model IDs even when discovery fails.
@@ -757,6 +763,8 @@ fn run() -> std::io::Result<()> {
             return health_cli::run(host.as_deref(), args);
         }
         Command::Agent(AgentAction::Models {
+            host,
+            cwd,
             provider,
             configured_model,
             route,
@@ -769,6 +777,26 @@ fn run() -> std::io::Result<()> {
                     route: route.clone(),
                 })
                 .collect();
+            if let Some(host) = host {
+                let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let signal = cancelled.clone();
+                ctrlc::set_handler(move || {
+                    signal.store(true, std::sync::atomic::Ordering::Release)
+                })
+                .map_err(std::io::Error::other)?;
+                let request = serde_json::json!({"kind":"agent_session","action":"models","host":host,"cwd":cwd,"provider":provider,"configured":configured});
+                let node = hey_boss::issues::identity::machine().map_err(std::io::Error::other)?;
+                let result = if host == "local"
+                    || host == &node
+                    || host == &hey_boss::issues::identity::host()
+                {
+                    hey_boss::agent_models::request_cancellable(&node, &request, cancelled)?
+                } else {
+                    hey_boss::fleet::call(&request).map_err(std::io::Error::other)?
+                };
+                println!("{result}");
+                return Ok(());
+            }
             let catalog = AgentSession::discover_models(
                 Launch {
                     codex_execution: Default::default(),

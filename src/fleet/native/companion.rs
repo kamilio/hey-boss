@@ -256,6 +256,8 @@ impl Incoming {
                 while let Ok(message) = incoming.recv() {
                     let result = (if message["node_id"] != ctx.node {
                         Err(std::io::Error::other("Chat owning machine identity does not match this connection; nothing was executed."))
+                    } else if message["action"] == "models" {
+                        crate::agent_models::cached_request(&ctx.node, &message, ctx.stop.clone())
                     } else if matches!(message["action"].as_str(),Some("history_list"|"history_read")) {
                         crate::agent_history::request(&ctx.home,&ctx.state,&ctx.node,&message)
                     } else if message["action"] == "icon" {
@@ -396,6 +398,7 @@ impl Drop for Incoming {
     }
 }
 pub(super) fn stdio(ctx: Context, startup: super::handshake::Progress) -> Result<()> {
+    let _models = crate::agent_models::Shutdown(ctx.stop.clone());
     // Register fleet identity before journaling and exporting the first hello.
     startup.phase("identity");
     ctx.rpc(json!({"action":"whoami"}))?;

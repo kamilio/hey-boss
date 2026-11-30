@@ -3,6 +3,7 @@ pub mod agent_control;
 pub mod agent_conversations;
 pub mod agent_guidance;
 pub mod agent_history;
+pub mod agent_models;
 pub(crate) mod agent_process;
 pub mod agent_runtime;
 pub mod agent_sessions;

@@ -144,6 +144,21 @@ impl Process {
         self.child.as_ref().expect("owned process").id()
     }
     pub(crate) fn send(&mut self, value: &Value) -> io::Result<()> {
+        self.send_checked(value, None)
+    }
+    pub(crate) fn send_cancellable(
+        &mut self,
+        value: &Value,
+        deadline: Instant,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<()> {
+        self.send_checked(value, Some((deadline, cancelled)))
+    }
+    fn send_checked(
+        &mut self,
+        value: &Value,
+        discovery: Option<(Instant, &std::sync::atomic::AtomicBool)>,
+    ) -> io::Result<()> {
         if self.stopped {
             return Err(io::Error::other("Agent is stopped"));
         }
@@ -158,6 +173,14 @@ impl Process {
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut offset = 0;
         while offset < bytes.len() {
+            if let Some((deadline, cancelled)) = discovery {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(io::Error::other("Model discovery cancelled"));
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::other("Model discovery exceeded its deadline"));
+                }
+            }
             match self
                 .input
                 .as_mut()

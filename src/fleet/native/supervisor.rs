@@ -409,6 +409,13 @@ impl Supervisor {
             ["local", &self.ctx.node, &crate::issues::identity::host()].contains(&host)
         };
         if local {
+            if request["action"] == "models" {
+                return Ok(crate::agent_models::cached_request(
+                    &self.ctx.node,
+                    request,
+                    self.ctx.stop.clone(),
+                )?);
+            }
             if matches!(
                 request["action"].as_str(),
                 Some("history_list" | "history_read")
@@ -2183,6 +2190,7 @@ fn wait_for_request(listener: &UnixListener) -> std::io::Result<()> {
     Ok(())
 }
 pub(super) fn run(ctx: Context) -> Result<()> {
+    let _models = crate::agent_models::Shutdown(ctx.stop.clone());
     let Some(_lock) = ctx.lock("fleet-controller.lock", false)? else {
         return Err("Fleet supervisor is already running".into());
     };
@@ -2323,8 +2331,15 @@ mod tests {
             .unwrap()
         };
         let before = worker_counts();
-        for host in ["peer-alias", "peer-node"] {
-            let request = json!({"kind":"agent_session","host":host,"session":"stable-session", "action":"prompt","request_id":"stable-command","text":"hello"});
+        for (host, action) in ["peer-alias", "peer-node"]
+            .into_iter()
+            .flat_map(|host| ["prompt", "models"].map(move |action| (host, action)))
+        {
+            let request = if action == "models" {
+                json!({"kind":"agent_session","host":host,"action":"models","provider":"codex","cwd":"/srv/repo","configured":[{"id":"private-model"}]})
+            } else {
+                json!({"kind":"agent_session","host":host,"session":"stable-session", "action":"prompt","request_id":"stable-command","text":"hello"})
+            };
             let sent = request.clone();
             let client_app = app.clone();
             let client = std::thread::spawn(move || client_app.authoritative(&sent));
@@ -2339,7 +2354,11 @@ mod tests {
                 "peer-node"
             );
             assert_eq!(forwarded, request);
-            let result = json!({"ok":true,"session":"stable-session","receipt":{"request_id":"stable-command","status":"queued"}});
+            let result = if action == "models" {
+                json!({"ok":true,"node_id":"peer-node","provider":"codex","cwd":"/srv/repo","pending":true,"catalog":null})
+            } else {
+                json!({"ok":true,"session":"stable-session","receipt":{"request_id":"stable-command","status":"queued"}})
+            };
             app.remote_reply(
                 "another-peer",
                 &json!({"id":correlation,"result":{"ok":false}}),

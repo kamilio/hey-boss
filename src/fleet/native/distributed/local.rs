@@ -21,6 +21,9 @@ pub(in crate::fleet::native) fn request(ctx: &Context, request: &Value) -> Resul
                 ["local", &ctx.node, &crate::issues::identity::host()].contains(&host)
             };
             if local {
+                if request["action"] == "models" {
+                    return Ok(crate::agent_models::request(&ctx.node, request)?);
+                }
                 if matches!(
                     request["action"].as_str(),
                     Some("history_list" | "history_read")
