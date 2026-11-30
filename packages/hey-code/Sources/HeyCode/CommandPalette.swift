@@ -47,11 +47,13 @@ struct SearchThread: Decodable, Identifiable {
     private(set) var error: String?
     private(set) var loadedQuery: NSString?
     private var loadedProjectsOnly: Bool?
-    private var currentProject: Project?
+    private(set) var currentProject: Project?
     private var projectCursor: Project?
     private var threadCursor: SearchThread?
     private var generation = 0
     private var parentQuery = ""
+    private var projectRevision: Int64?
+    private var requestedRevision: Int64 = 0
     var resultsCurrent: Bool { queryText == loadedQuery && projectsOnly == loadedProjectsOnly }
     init(store: HistoryStore, currentProjectID: String? = nil, startsWithProjects: Bool = false) {
         self.store = store; self.currentProjectID = currentProjectID; projectsOnly = startsWithProjects
@@ -81,21 +83,14 @@ struct SearchThread: Decodable, Identifiable {
         loading = true
         defer { if generation == current { loading = false } }
         do {
-            var projectPage: Page<Project>?, threadPage: Page<SearchThread>?, pinned = currentProject
+            var projectPage: ProjectPage?, threadPage: Page<SearchThread>?, pinned = currentProject
             if more != .threads && (mode || !normalizedSearch.isEmpty) {
                 var request: [String: Any] = ["op": "projects", "query": search.trimmingCharacters(in: .whitespacesAndNewlines), "limit": mode ? 80 : 8]
                 if more == .projects, let cursor = projectCursor { request["afterTitle"] = cursor.title; request["afterId"] = cursor.id }
                 projectPage = try await store.call(request)
             }
             guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return }
-            if mode, normalizedSearch.isEmpty, let currentProjectID {
-                if let refreshed = projectPage?.items.first(where: { $0.id == currentProjectID }) { pinned = refreshed }
-                else if more == nil {
-                    struct Lookup: Decodable { let project: Project? }
-                    let lookup: Lookup = try await store.call(["op": "project", "id": currentProjectID])
-                    pinned = lookup.project
-                }
-            } else { pinned = nil }
+            if more == nil || projectPage != nil { pinned = try await resolvedCurrentProject(in: projectPage?.items ?? []) }
             guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return }
             if !mode && more != .projects {
                 var request: [String: Any] = ["op": "searchThreads", "query": normalizedSearch, "limit": 80]
@@ -105,6 +100,7 @@ struct SearchThread: Decodable, Identifiable {
             guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return }
             if more == nil { projects = []; threads = []; threadIndices = [:]; moreProjects = false; moreThreads = false; projectCursor = nil; threadCursor = nil }
             if let page = projectPage {
+                if more == nil { projectRevision = page.revision }
                 let existing = Dictionary(uniqueKeysWithValues: projects.enumerated().map { ($0.element.id, $0.offset) })
                 var merged = projects
                 for project in page.items {
@@ -129,6 +125,70 @@ struct SearchThread: Decodable, Identifiable {
             resultsRevision += 1
         } catch is CancellationError {
         } catch { if current == generation, queryText.isEqual(to: search), projectsOnly == mode { self.error = error.localizedDescription } }
+        if current == generation, !Task.isCancelled {
+            loading = false
+            if error == nil { await refreshProjects() }
+        }
+    }
+    private func resolvedCurrentProject(in projects: [Project]) async throws -> Project? {
+        guard projectsOnly, let currentProjectID else { return nil }
+        if let project = projects.first(where: { $0.id == currentProjectID }) { return project }
+        struct Lookup: Decodable { let project: Project? }
+        let lookup: Lookup = try await store.call(["op": "project", "id": currentProjectID])
+        guard lookup.project != nil else { return nil }
+        struct Selection: Decodable { let items: [Project] }
+        let resolved: Selection = try await store.call(["op": "resolveProjectSelection", "projectIds": [currentProjectID]])
+        return resolved.items.first { $0.id == currentProjectID } ?? (resolved.items.count == 1 ? resolved.items.first : nil)
+    }
+    func updateCatalog(revision: Int64) async {
+        requestedRevision = max(requestedRevision, revision)
+        await refreshProjects()
+    }
+    private func refreshProjects() async {
+        guard !loading, resultsCurrent, projectsOnly || !searchQuery.isEmpty,
+              let baseline = projectRevision, requestedRevision > baseline else { return }
+        generation += 1; let current = generation, search = query, mode = projectsOnly
+        loading = true
+        defer { if current == generation { loading = false } }
+        do {
+            var after = baseline, changes: [ProjectChange] = []
+            while true {
+                var request: [String: Any] = ["op": "projectChanges", "afterRevision": after, "query": search.trimmingCharacters(in: .whitespacesAndNewlines)]
+                if let projectCursor { request["afterTitle"] = projectCursor.title; request["afterId"] = projectCursor.id }
+                let page: ProjectChanges = try await store.call(request)
+                guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return }
+                changes += page.items
+                if !page.hasMore { after = page.revision; break }
+                guard let last = page.items.last else { throw CodeError(message: "Project changes did not advance") }
+                after = last.revision
+            }
+            var updated = projects, indices = Dictionary(uniqueKeysWithValues: projects.enumerated().map { ($0.element.id, $0.offset) }), removed: Set<String> = []
+            for change in changes {
+                let project = change.project
+                if let index = indices[project.id] {
+                    if change.matches { updated[index] = project; removed.remove(project.id) }
+                    else { removed.insert(project.id) }
+                } else if change.matches && (!moreProjects || change.beforeCursor) {
+                    indices[project.id] = updated.count; updated.append(project)
+                }
+            }
+            if !removed.isEmpty { updated.removeAll { removed.contains($0.id) } }
+            let pinned = try await resolvedCurrentProject(in: updated)
+            guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return }
+            let visible = searchQuery.isEmpty ? pinned.map { pin in [pin] + updated.filter { $0.id != pin.id } } ?? updated : updated
+            projects = updated; currentProject = pinned
+            if visibleProjects != visible {
+                visibleProjects = visible
+                projectIndices = Dictionary(uniqueKeysWithValues: visible.enumerated().map { ($0.element.id, $0.offset) })
+                resultsRevision += 1
+            }
+            projectRevision = after; error = nil
+        } catch is CancellationError {
+        } catch { if current == generation, queryText.isEqual(to: search), projectsOnly == mode { self.error = error.localizedDescription } }
+        if current == generation, error == nil, !Task.isCancelled {
+            loading = false
+            if let projectRevision, requestedRevision > projectRevision { await refreshProjects() }
+        }
     }
 }
 
@@ -143,9 +203,10 @@ public struct CommandPalette: View {
     private let open: (String) -> Void
     private let chooseProject: (Project?) -> Void
     private let newThread: (String?) -> Void
-    public init(store: HistoryStore, currentProjectID: String? = nil, startsWithProjects: Bool = false, open: @escaping (String) -> Void, chooseProject: @escaping (Project?) -> Void, newThread: @escaping (String?) -> Void) {
+    private let catalogRevision: Int64
+    public init(store: HistoryStore, currentProjectID: String? = nil, startsWithProjects: Bool = false, catalogRevision: Int64 = 0, open: @escaping (String) -> Void, chooseProject: @escaping (Project?) -> Void, newThread: @escaping (String?) -> Void) {
         _model = State(initialValue: CommandPaletteModel(store: store, currentProjectID: currentProjectID, startsWithProjects: startsWithProjects))
-        self.open = open; self.chooseProject = chooseProject; self.newThread = newThread
+        self.open = open; self.chooseProject = chooseProject; self.newThread = newThread; self.catalogRevision = catalogRevision
     }
     private var actions: [Selection] {
         guard !model.projectsOnly else { return [] }
@@ -222,6 +283,10 @@ public struct CommandPalette: View {
             .presentationBackground(.clear).presentationCornerRadius(16)
             .background(PaletteWindow { close(); newThread(nil) })
             .onChange(of: model.queryText) { _, _ in keyboardPointerPosition = NSEvent.mouseLocation }
+            .onChange(of: catalogRevision, initial: true) { _, revision in Task { await model.updateCatalog(revision: revision) } }
+            .onChange(of: model.resultsRevision) { _, _ in
+                if case .project(let id) = selection, model.projectIndices[id] == nil { selection = nil }
+            }
             .task(id: ((model.projectsOnly ? "projects:" : "main:") + model.query) as NSString) {
                 if !model.searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }

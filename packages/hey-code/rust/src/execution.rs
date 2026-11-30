@@ -183,6 +183,31 @@ impl Store {
     }
     pub(super) fn execution(&mut self, v: &Value) -> Result<Value> {
         match string(v, "op")? {
+            "createExecutionThread" => {
+                let id = string(v, "threadId")?;
+                let requested = string(v, "projectId")?;
+                let updated = v["updatedAt"]
+                    .as_i64()
+                    .ok_or("Missing or invalid updatedAt")?;
+                let tx = self
+                    .db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let resolved = resolve_project_ids(&tx, &[requested])?;
+                let project = if resolved.iter().any(|project| project == requested) {
+                    requested
+                } else if resolved.len() == 1 {
+                    &resolved[0]
+                } else {
+                    return Err("This project now belongs to multiple checkouts. Choose the project again before creating a conversation.".into());
+                };
+                let available:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM execution_targets WHERE project_id=?1 AND available=1)",[project],|r|r.get(0))?;
+                if !available {
+                    return Err("This project has no available execution host. Configure it with hey-boss first.".into());
+                }
+                tx.execute("INSERT INTO threads(id,project_id,title,provider,status,updated_at) VALUES(?1,?2,'New conversation','codex','idle',?3)",params![id,project,updated])?;
+                tx.commit()?;
+                Ok(json!({"threadId":id}))
+            }
             "configureExecutionModel" => {
                 let id = string(v, "threadId")?;
                 let provider = string(v, "provider")?;
@@ -995,6 +1020,133 @@ fn project_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn creation_store(local: bool) -> (Store, String) {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        let origin = if local {
+            "local:/work/repo".to_owned()
+        } else {
+            format!("remote:project:{}", json!(["owner", "/work/repo"]))
+        };
+        s.call(&json!({"op":"executionTargets","items":[{"id":"canonical","host":if local {"local"} else {"server"},"node_id":"owner","cwd":"/work/repo","local":local}]})).unwrap();
+        s.call(&json!({"op":"write","projects":[{"id":origin,"title":"Saved project","path":"/work/repo"}],"threads":[{"id":"saved","projectId":origin,"title":"Saved history","provider":"claude"}],"drafts":[{"threadId":"saved","text":"Unsent draft"}]})).unwrap();
+        s.db.execute("INSERT INTO execution_targets(project_id,host,node_id,cwd,repository,local_files) VALUES(?1,?2,?3,'/work/repo','',?4)",params![origin,if local {"local"} else {"server"},if local {""} else {"owner"},local]).unwrap();
+        let tx = s.db.transaction().unwrap();
+        assert!(reconcile_import_project(&tx, "saved", "canonical").unwrap());
+        tx.commit().unwrap();
+        (s, origin)
+    }
+    #[test]
+    fn create_execution_thread_resolves_hidden_local_and_remote_origins_without_binding() {
+        for local in [true, false] {
+            let (mut s, origin) = creation_store(local);
+            assert_eq!(s.call(&json!({"op":"createExecutionThread","threadId":"new","projectId":origin,"updatedAt":123})).unwrap(),json!({"threadId":"new"}));
+            let actual:(String,String,String,String,i64,Option<String>)=s.db.query_row("SELECT project_id,title,provider,status,updated_at,origin_project_id FROM threads WHERE id='new'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).unwrap();
+            assert_eq!(
+                actual,
+                (
+                    "canonical".into(),
+                    "New conversation".into(),
+                    "codex".into(),
+                    "idle".into(),
+                    123,
+                    None
+                )
+            );
+            for table in ["executions", "execution_commands", "execution_subagents"] {
+                assert_eq!(
+                    s.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    0
+                );
+            }
+            assert_eq!(
+                s.db.query_row(
+                    "SELECT count(*) FROM threads WHERE project_id=?1",
+                    [origin],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+                0,
+                "Creating a chat cannot resurrect the hidden fallback"
+            );
+        }
+    }
+    #[test]
+    fn create_execution_thread_rejects_offline_canonical_instead_of_using_legacy_local_target() {
+        let (mut s, origin) = creation_store(true);
+        s.db.execute(
+            "UPDATE execution_targets SET available=0 WHERE project_id='canonical'",
+            [],
+        )
+        .unwrap();
+        let error=s.call(&json!({"op":"createExecutionThread","threadId":"new","projectId":origin,"updatedAt":1})).unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "This project has no available execution host. Configure it with hey-boss first."
+        );
+        assert_eq!(
+            s.db.query_row("SELECT count(*) FROM threads WHERE id='new'", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(target(&s.db, &origin).unwrap().unwrap()["available"], true);
+    }
+    #[test]
+    fn create_execution_thread_requires_unambiguous_destination_but_retains_partial_origin() {
+        let (mut s, origin) = creation_store(true);
+        s.call(&json!({"op":"executionTargets","items":[{"id":"other","host":"server","node_id":"other-owner","cwd":"/other/repo"}]})).unwrap();
+        s.call(&json!({"op":"write","threads":[{"id":"second","projectId":origin,"title":"Other owner's history","provider":"codex"}]})).unwrap();
+        let tx = s.db.transaction().unwrap();
+        assert!(reconcile_import_project(&tx, "second", "other").unwrap());
+        tx.commit().unwrap();
+        let request = json!({"op":"createExecutionThread","threadId":"new","projectId":origin,"updatedAt":99});
+        assert!(
+            s.call(&request)
+                .unwrap_err()
+                .to_string()
+                .contains("Choose the project again")
+        );
+        assert_eq!(
+            s.db.query_row("SELECT count(*) FROM threads WHERE id='new'", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        s.call(&json!({"op":"write","threads":[{"id":"remaining","projectId":origin,"title":"Unverified history","provider":"codex"}]})).unwrap();
+        s.call(&request).unwrap();
+        assert_eq!(
+            s.db.query_row("SELECT project_id FROM threads WHERE id='new'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            origin
+        );
+    }
+    #[test]
+    fn create_execution_thread_collision_and_invalid_input_preserve_existing_chat() {
+        let (mut s, origin) = creation_store(true);
+        let before = s.call(&json!({"op":"thread","id":"saved"})).unwrap();
+        let count = s.db.total_changes();
+        assert!(s.call(&json!({"op":"createExecutionThread","threadId":"saved","projectId":origin,"updatedAt":999})).is_err());
+        assert_eq!(s.db.total_changes(), count);
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"saved"})).unwrap(),
+            before
+        );
+        assert_eq!(
+            s.call(&json!({"op":"draft","threadId":"saved"})).unwrap()["text"],
+            "Unsent draft"
+        );
+        assert!(s.call(&json!({"op":"createExecutionThread","threadId":"bad","projectId":origin,"updatedAt":"today"})).is_err());
+        assert!(s.call(&json!({"op":"createExecutionThread","threadId":"missing","projectId":"missing","updatedAt":1})).is_err());
+        assert_eq!(
+            s.db.query_row("SELECT count(*) FROM threads", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
     fn setup() -> Store {
         let mut s = Store::open(Path::new(":memory:")).unwrap();
         s.call(&json!({"op":"executionTargets","items":[{"id":"target","host":"local","node_id":"server-node","cwd":"/srv/repo","repository":"owner/repo","title":"Repo"}]})).unwrap();

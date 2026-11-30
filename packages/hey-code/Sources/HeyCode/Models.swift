@@ -28,7 +28,7 @@ import Observation
     public private(set) var groups: [ProjectGroup] = []
     public private(set) var revision = 0
     private(set) var catalogRevision: Int64 = 0
-    public var selectedThreadID: String? { didSet { if oldValue != selectedThreadID { navigationContext += 1; clearReveal() } } }
+    public var selectedThreadID: String? { didSet { if oldValue != selectedThreadID { navigationContext += 1; navigationIntent += 1; clearReveal() } } }
     private(set) var revealRequest = 0
     public private(set) var selectedProjects: [Project] = []
     public private(set) var selectedProjectIDs: Set<String> = []
@@ -38,7 +38,7 @@ import Observation
     public var search = "" {
         didSet {
             guard oldValue.trimmingCharacters(in: .whitespacesAndNewlines) != searchQuery else { return }
-            navigationContext += 1; searchGeneration += 1; searching = false; searchError = nil
+            navigationContext += 1; navigationIntent += 1; searchGeneration += 1; searching = false; searchError = nil
             if searchQuery.isEmpty {
                 searchResults = []; hasMoreSearchResults = false; searchCursor = nil; loadedSearchQuery = nil
                 searchResultsRevision += 1
@@ -65,6 +65,8 @@ import Observation
     @ObservationIgnored private var searchGeneration = 0
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private(set) var navigationContext = 0
+    // Ownership reconciliation updates navigation without canceling an in-flight creation.
+    @ObservationIgnored private var navigationIntent = 0
     @ObservationIgnored private var revealTarget: (project: Project, node: ThreadNode)?
     @ObservationIgnored private var extraProject: ProjectGroup?
     @ObservationIgnored private var savedProjectSelectionIDs: Set<String> = []
@@ -195,7 +197,7 @@ import Observation
     public func refresh(project: Project? = nil, append: Bool = false) async {
         await refresh(projects: append && project == nil ? selectedProjects : project.map { [$0] } ?? [], append: append)
     }
-    private func updateProjectSelection(_ projects: [Project], ids: Set<String>) {
+    private func updateProjectSelection(_ projects: [Project], ids: Set<String>, reconciling: Bool = false) {
         let changedScope = ids != selectedProjectIDs
         if selectedProjects != projects { selectedProjects = projects.sorted(by: Self.projectPrecedes) }
         selectedProjectIDs = ids
@@ -204,6 +206,7 @@ import Observation
         }
         if changedScope {
             navigationContext += 1
+            if !reconciling { navigationIntent += 1 }
             groups = []; extraProject = nil; hasMoreProjects = false; projectCursor = nil; revision += 1
             searchGeneration += 1; searching = false; loadedSearchQuery = nil; searchError = nil
             searchResults = []; hasMoreSearchResults = false; searchCursor = nil
@@ -235,7 +238,7 @@ import Observation
                 let selection: Selection = try await store.call(["op": "resolveProjectSelection", "projectIds": projects.map(\.id)])
                 guard current == generation, !Task.isCancelled else { return }
                 projects = selection.items; projectIDs = Set(projects.map(\.id))
-                updateProjectSelection(projects, ids: projectIDs)
+                updateProjectSelection(projects, ids: projectIDs, reconciling: true)
                 selectionRevision = selection.revision
             }
             let target = appending ? nil : revealTarget, context = navigationContext
@@ -398,8 +401,8 @@ import Observation
         guard let create else { error = "Connect the orchestrator to create conversations."; return nil }
         creatingThread = true; error = nil
         defer { creatingThread = false }
-        let scope = selectedProjects, selection = selectedThreadID
-        var context = navigationContext
+        let selection = selectedThreadID
+        var intent = navigationIntent
         do {
             var projectID = requestedProjectID
             if projectID == nil, let selection {
@@ -412,20 +415,27 @@ import Observation
                 projectID = page.items.first?.id
             }
             guard let projectID else { throw CodeError(message: "Choose a project before starting a conversation.") }
-            guard navigationContext == context else { return nil }
+            guard navigationIntent == intent else { return nil }
             let id = try await create(projectID)
-            guard navigationContext == context else { return nil }
-            search = ""; context = navigationContext
+            guard navigationIntent == intent else { return nil }
+            search = ""; intent = navigationIntent
             if let group = groups.first(where: { $0.project.id == projectID }) {
                 group.request += 1; group.loading = false
-                await load(group)
             }
-            else { await refresh(projects: scope) }
-            guard navigationContext == context else { return nil }
+            let created: ThreadDetail = try await store.call(["op": "thread", "id": id])
+            guard navigationIntent == intent else { return nil }
+            let createdProjectID = created.thread?.projectId ?? projectID
+            if let group = groups.first(where: { $0.project.id == createdProjectID }) {
+                group.loading = false
+                await load(group)
+            } else {
+                await refresh(projects: selectedProjects)
+            }
+            guard navigationIntent == intent else { return nil }
             selectedThreadID = id
             return id
         } catch {
-            if navigationContext == context { self.error = error.localizedDescription }
+            if navigationIntent == intent { self.error = error.localizedDescription }
             return nil
         }
     }

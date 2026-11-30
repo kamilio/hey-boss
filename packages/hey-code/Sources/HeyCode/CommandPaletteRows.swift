@@ -39,13 +39,23 @@ struct CommandPaletteRows: NSViewRepresentable {
         let reload = c.revision != model.resultsRevision || c.actions != actions || c.projectsOnly != model.projectsOnly || c.moreProjects != model.moreProjects || c.moreThreads != model.moreThreads
         let replaced = c.projectsOnly != model.projectsOnly || c.loadedQuery != model.loadedQuery
         if reload {
-            let offset = replaced ? NSPoint(x: -scroll.contentInsets.left, y: -scroll.contentInsets.top) : scroll.contentView.bounds.origin
+            var anchors: [(CommandPaletteSelection, CGFloat)] = []
+            let visible = table.rows(in: scroll.contentView.bounds)
+            if !replaced, visible.location != NSNotFound {
+                for row in visible.location..<NSMaxRange(visible) {
+                    if let value = c.value(for: row) { anchors.append((value, scroll.contentView.bounds.minY - table.rect(ofRow: row).minY)) }
+                }
+            }
+            var offset = replaced ? NSPoint(x: -scroll.contentInsets.left, y: -scroll.contentInsets.top) : scroll.contentView.bounds.origin
             c.projects = model.visibleProjects; c.threads = model.threads
             c.projectIndices = model.projectIndices; c.threadIndices = model.threadIndices
             c.actions = actions; c.projectsOnly = model.projectsOnly
             c.moreProjects = model.moreProjects; c.moreThreads = model.moreThreads
             c.loadedQuery = model.loadedQuery; c.queryEmpty = model.searchQuery.isEmpty; c.revision = model.resultsRevision
             table.reloadData()
+            if let anchor = anchors.first(where: { c.row(for: $0.0) != nil }), let row = c.row(for: anchor.0) {
+                offset.y = table.rect(ofRow: row).minY + anchor.1
+            }
             scroll.contentView.scroll(to: offset); scroll.reflectScrolledClipView(scroll.contentView)
         } else if c.queryEmpty != model.searchQuery.isEmpty {
             c.queryEmpty = model.searchQuery.isEmpty
@@ -180,7 +190,7 @@ struct CommandPaletteRows: NSViewRepresentable {
                 guard let index = projectIndices[id], projects.indices.contains(index) else { return }
                 let project = projects[index]
                 let detail = projectsOnly
-                    ? [id == owner.model.currentProjectID ? "Current" : "", project.environment.isEmpty ? "Local" : project.environment, project.path]
+                    ? [id == owner.model.currentProject?.id ? "Current" : "", project.environment.isEmpty ? "Local" : project.environment, project.path]
                     : [project.environment, project.path]
                 cell.configure(title: project.title, detail: detail.filter { !$0.isEmpty }.joined(separator: " · "), project: project)
             case .thread(let id):

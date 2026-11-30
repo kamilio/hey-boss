@@ -248,10 +248,8 @@ public actor NativeAgentExecution {
         }
     }
     public func newThread(project: String) async throws -> String {
-        let lookup = try await store.json(["op": "executionTarget", "projectId": project])
-        guard let target = lookup["target"] as? [String: Any], target["available"] as? Bool == true else { throw CodeError(message: "This project has no available execution host. Configure it with hey-boss first.") }
         let id = UUID().uuidString
-        try await store.write(["threads": [["id": id, "projectId": project, "title": "New conversation", "provider": "codex", "status": "idle", "updatedAt": Int(Date().timeIntervalSince1970)]]])
+        _ = try await store.json(["op": "createExecutionThread", "threadId": id, "projectId": project, "updatedAt": Int(Date().timeIntervalSince1970)])
         return id
     }
     func binding(_ id: String, create: Bool = false) async throws -> [String: Any]? {

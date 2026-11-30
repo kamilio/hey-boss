@@ -255,6 +255,7 @@ impl Store {
         match string(request, "op")? {
             "executionTargets"
             | "executionTarget"
+            | "createExecutionThread"
             | "bindExecution"
             | "threadExecution"
             | "enqueueExecution"

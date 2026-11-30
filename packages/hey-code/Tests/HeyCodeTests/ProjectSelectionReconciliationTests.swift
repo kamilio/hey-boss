@@ -1,5 +1,6 @@
 import XCTest
 import SQLite3
+import Observation
 @testable import HeyCode
 
 final class ProjectSelectionReconciliationTests: XCTestCase {
@@ -237,5 +238,180 @@ final class ProjectSelectionReconciliationTests: XCTestCase {
         XCTAssertEqual(navigation.groups.first?.threads.count, 2)
         XCTAssertEqual(try storedIDs(at: path), [configuredID])
         XCTAssertNil(navigation.error); XCTAssertNil(navigation.projectSelectionSaveError)
+    }
+
+    @MainActor func testCreationOpensCanonicalThreadWhenItsOwnRefreshReconcilesTheScope() async throws {
+        for requested in [nil, configuredID] as [String?] {
+            let (store, path, projects) = try await fixture(), navigation = NavigationModel(store: store)
+            await navigation.refresh(project: try XCTUnwrap(projects[legacyID]))
+            try await navigation.flushProjectSelection()
+            navigation.selectedThreadID = "old-0"
+            try move(at: path)
+            var dispatched: String?
+            let created = await navigation.createThread(projectID: requested) { project in
+                dispatched = project
+                try await store.write(["threads": [["id": "created", "projectId": self.configuredID, "title": "New conversation", "provider": "codex", "updatedAt": 1000]]])
+                return "created"
+            }
+            XCTAssertEqual(dispatched, requested ?? configuredID)
+            XCTAssertEqual(created, "created", "Requested project: \(requested ?? "current conversation")")
+            XCTAssertEqual(navigation.selectedThreadID, "created")
+            XCTAssertEqual(navigation.selectedProjectIDs, [configuredID])
+            XCTAssertEqual(navigation.groups.map(\.project.id), [configuredID])
+            XCTAssertEqual(navigation.groups.first?.threads.first?.thread.id, "created")
+            XCTAssertFalse(navigation.creatingThread); XCTAssertNil(navigation.error)
+            try await navigation.flushProjectSelection()
+            XCTAssertEqual(try storedIDs(at: path), [configuredID])
+        }
+    }
+
+    @MainActor func testNativeLegacyCreationStoresAndOpensThreadInConfiguredProject() async throws {
+        let (store, path, projects) = try await fixture(), navigation = NavigationModel(store: store)
+        _ = try await store.json(["op": "executionTargets", "items": [[
+            "id": configuredID, "host": "server", "node_id": "server", "cwd": "/work/repo",
+            "repository": "owner/repo", "title": "Configured repo", "available": true,
+        ]]])
+        await navigation.refresh(project: try XCTUnwrap(projects[legacyID]))
+        try await navigation.flushProjectSelection()
+        navigation.selectedThreadID = "old-0"
+        try move(at: path)
+        let executable = path.deletingLastPathComponent().appendingPathComponent("must-not-run")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: executable.path))
+        let execution = NativeAgentExecution(store: store, executable: executable)
+        let result = await navigation.createThread(projectID: legacyID) { try await execution.newThread(project: $0) }
+        let id = try XCTUnwrap(result, navigation.error ?? "Native creation failed")
+        let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
+        XCTAssertEqual(detail.thread?.projectId, configuredID)
+        XCTAssertEqual(navigation.selectedThreadID, id)
+        XCTAssertEqual(navigation.selectedProjectIDs, [configuredID])
+        XCTAssertEqual(navigation.groups.map(\.project.id), [configuredID])
+        XCTAssertEqual(navigation.groups.first?.threads.first?.thread.id, id)
+        XCTAssertFalse(navigation.creatingThread); XCTAssertNil(navigation.error)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: executable.path), "Creating an idle thread must not launch an agent")
+        try await navigation.flushProjectSelection()
+        XCTAssertEqual(try storedIDs(at: path), [configuredID])
+    }
+
+    @MainActor func testBackgroundReconciliationDuringCreationPreservesActivationIntent() async throws {
+        let (store, path, projects) = try await fixture(), navigation = NavigationModel(store: store)
+        await navigation.refresh(project: try XCTUnwrap(projects[legacyID])); try await navigation.flushProjectSelection()
+        navigation.selectedThreadID = "old-0"
+        var finish: CheckedContinuation<String, Error>?
+        let creating = Task {
+            await navigation.createThread(projectID: configuredID) { _ in
+                try await withCheckedThrowingContinuation { finish = $0 }
+            }
+        }
+        for _ in 0..<100 where finish == nil { try await Task.sleep(for: .milliseconds(2)) }
+        let continuation = try XCTUnwrap(finish)
+        try await store.write(["threads": [["id": "created", "projectId": configuredID, "title": "New conversation", "provider": "codex", "updatedAt": 1000]]])
+        try move(at: path)
+        await navigation.refresh(projects: navigation.selectedProjects)
+        XCTAssertEqual(navigation.selectedProjectIDs, [configuredID])
+        continuation.resume(returning: "created")
+        let result = await creating.value
+        XCTAssertEqual(result, "created"); XCTAssertEqual(navigation.selectedThreadID, "created")
+        XCTAssertEqual(navigation.groups.first?.threads.first?.thread.id, "created")
+        XCTAssertNil(navigation.error)
+        try await navigation.flushProjectSelection()
+    }
+
+    @MainActor func testSameScopeBackgroundRefreshOvertakingCreationRefreshStillOpensCreatedThread() async throws {
+        let (store, path, projects) = try await fixture(), navigation = NavigationModel(store: store)
+        await navigation.refresh(project: try XCTUnwrap(projects[legacyID])); try await navigation.flushProjectSelection()
+        navigation.selectedThreadID = "old-0"
+        try move(at: path)
+        var backgroundFinished = false, overtookRefresh = false
+        // Schedule the background refresh exactly when creation starts its catalog refresh.
+        withObservationTracking { _ = navigation.isLoading } onChange: {
+            Task { @MainActor in
+                overtookRefresh = navigation.isLoading && navigation.creatingThread
+                await navigation.refresh(projects: navigation.selectedProjects)
+                backgroundFinished = true
+            }
+        }
+        let result = await navigation.createThread(projectID: configuredID) { _ in
+            try await store.write(["threads": [["id": "created", "projectId": self.configuredID, "title": "New conversation", "provider": "codex", "updatedAt": 1000]]])
+            return "created"
+        }
+        for _ in 0..<100 where !backgroundFinished { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(overtookRefresh); XCTAssertTrue(backgroundFinished)
+        XCTAssertEqual(result, "created"); XCTAssertEqual(navigation.selectedThreadID, "created")
+        XCTAssertEqual(navigation.selectedProjectIDs, [configuredID])
+        XCTAssertEqual(navigation.groups.first?.threads.first?.thread.id, "created")
+        XCTAssertNil(navigation.error); XCTAssertFalse(navigation.creatingThread)
+        try await navigation.flushProjectSelection()
+    }
+
+    @MainActor func testReturningToOriginalUserIntentStillRejectsLateCreation() async throws {
+        for change in ["scope", "query", "thread"] {
+            let (store, _, projects) = try await fixture(), navigation = NavigationModel(store: store)
+            let legacy = try XCTUnwrap(projects[legacyID]), other = try XCTUnwrap(projects[otherID])
+            await navigation.refresh(project: legacy); try await navigation.flushProjectSelection()
+            navigation.selectedThreadID = "old-0"
+            var finish: CheckedContinuation<String, Error>?
+            let creating = Task {
+                await navigation.createThread(projectID: configuredID) { _ in
+                    try await withCheckedThrowingContinuation { finish = $0 }
+                }
+            }
+            for _ in 0..<100 where finish == nil { try await Task.sleep(for: .milliseconds(2)) }
+            let continuation = try XCTUnwrap(finish)
+            switch change {
+            case "scope": await navigation.refresh(project: other); await navigation.refresh(project: legacy)
+            case "query": navigation.search = "Newer query"; navigation.search = ""
+            default: navigation.selectedThreadID = "old-1"; navigation.selectedThreadID = "old-0"
+            }
+            try await store.write(["threads": [["id": "created", "projectId": configuredID, "title": "New conversation", "provider": "codex"]]])
+            continuation.resume(returning: "created")
+            let result = await creating.value
+            XCTAssertNil(result, "Returning to the original \(change) still supersedes creation")
+            XCTAssertEqual(navigation.selectedThreadID, "old-0")
+            XCTAssertEqual(navigation.selectedProjectIDs, [legacyID]); XCTAssertEqual(navigation.search, "")
+            XCTAssertNil(navigation.error); XCTAssertFalse(navigation.creatingThread)
+            try await navigation.flushProjectSelection()
+        }
+    }
+
+    @MainActor func testCreationResultLookupCannotOverrideNewerScopeQueryOrSelectedThread() async throws {
+        for change in ["scope", "query", "thread"] {
+            let (store, path, projects) = try await fixture(), navigation = NavigationModel(store: store)
+            let legacy = try XCTUnwrap(projects[legacyID]), other = try XCTUnwrap(projects[otherID])
+            await navigation.refresh(project: legacy); try await navigation.flushProjectSelection()
+            navigation.selectedThreadID = "old-0"
+            try move(at: path)
+            let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+            var held: Task<Void, Never>?, returned = false
+            defer { release.signal() }
+            let creating = Task {
+                await navigation.createThread(projectID: configuredID) { _ in
+                    try await store.write(["threads": [["id": "created", "projectId": self.configuredID, "title": "New conversation", "provider": "codex"]]])
+                    held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+                    XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+                    returned = true
+                    return "created"
+                }
+            }
+            for _ in 0..<100 where !returned { try await Task.sleep(for: .milliseconds(2)) }
+            XCTAssertTrue(returned); XCTAssertTrue(navigation.creatingThread)
+            var switching: Task<Void, Never>?
+            switch change {
+            case "scope":
+                switching = Task { await navigation.refresh(project: other) }
+                for _ in 0..<100 where navigation.selectedProjectIDs != [otherID] { try await Task.sleep(for: .milliseconds(2)) }
+                XCTAssertEqual(navigation.selectedProjectIDs, [otherID])
+            case "query": navigation.search = "Newer query"
+            default: navigation.selectedThreadID = "old-1"
+            }
+            release.signal(); await held?.value
+            let result = await creating.value
+            await switching?.value
+            XCTAssertNil(result, "A newer \(change) must prevent late activation")
+            XCTAssertEqual(navigation.selectedThreadID, change == "thread" ? "old-1" : "old-0")
+            XCTAssertEqual(navigation.search, change == "query" ? "Newer query" : "")
+            XCTAssertEqual(navigation.selectedProjectIDs, [change == "scope" ? otherID : legacyID])
+            XCTAssertFalse(navigation.creatingThread); XCTAssertNil(navigation.error)
+            try await navigation.flushProjectSelection()
+        }
     }
 }
