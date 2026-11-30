@@ -18,6 +18,9 @@ pub(super) fn schema(tx: &Transaction<'_>) -> Result<()> {
         turn_failed INTEGER NOT NULL DEFAULT 0,
         UNIQUE(node_id,host,session));
         CREATE INDEX IF NOT EXISTS execution_active ON executions(thread_id) WHERE active=1;
+        CREATE INDEX IF NOT EXISTS execution_provider_reference ON executions(node_id,
+            coalesce(json_extract(state,'$.session.provider'),json_extract(launch,'$.resume.provider')),
+            coalesce(json_extract(state,'$.session.id'),json_extract(launch,'$.resume.id')));
         CREATE TABLE IF NOT EXISTS execution_commands (
         sequence INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL REFERENCES executions(thread_id),
         request_id TEXT NOT NULL, action TEXT NOT NULL, payload TEXT NOT NULL,
@@ -30,6 +33,7 @@ pub(super) fn schema(tx: &Transaction<'_>) -> Result<()> {
         child_id TEXT NOT NULL UNIQUE REFERENCES threads(id), parent_provider_id TEXT, run_id TEXT,
         PRIMARY KEY(thread_id,provider_id));
         CREATE INDEX IF NOT EXISTS execution_subagent_parent ON execution_subagents(thread_id,parent_provider_id);
+        CREATE INDEX IF NOT EXISTS execution_subagent_provider ON execution_subagents(provider_id,thread_id);
         CREATE INDEX IF NOT EXISTS execution_pending ON execution_commands(sequence)
         WHERE status IN ('pending','queued','running','uncertain');
         CREATE INDEX IF NOT EXISTS execution_thread_pending ON execution_commands(thread_id,sequence)

@@ -243,19 +243,24 @@ impl Store {
         }
         let mut messages = 0;
         let mut imported_model = None;
+        let mut stopped = false;
         for (position, line, record) in &records {
             cursor.offset = *position;
-            project_record(
+            stopped = project_record(
                 &tx,
                 source.provider,
                 record,
                 Path::new(source.path),
+                source.node,
                 source.node,
                 source.modified,
                 &mut cursor,
                 &mut messages,
                 &mut imported_model,
             )?;
+            if stopped {
+                break;
+            }
             cursor
                 .anchor
                 .extend_from_slice(&line[line.len().saturating_sub(128)..]);
@@ -289,13 +294,22 @@ impl Store {
         tx.execute("INSERT INTO imports(path,provider,device,inode,offset,length,modified,nanos,anchor,thread_id,title_set,source_length) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(path) DO UPDATE SET offset=excluded.offset,length=excluded.length,modified=excluded.modified,nanos=excluded.nanos,anchor=excluded.anchor,thread_id=excluded.thread_id,title_set=excluded.title_set,source_length=excluded.source_length",params![source.key,source.provider,source.device as i64,source.inode as i64,next as i64,observed as i64,source.modified,source.nanos,cursor.anchor,cursor.thread,cursor.title_set,source.length as i64])?;
         tx.commit()?;
         Ok(
-            json!({"threadId":cursor.thread,"records":records.len(),"messages":messages,"offset":next,"hasMore":observed<source.length,"stopped":false}),
+            json!({"threadId":cursor.thread,"records":records.len(),"messages":messages,"offset":next,"hasMore":!stopped && observed<source.length,"stopped":stopped}),
         )
     }
     pub(super) fn import(&mut self, request: &Value) -> Result<Value> {
         let provider = string(request, "provider")?;
         if !["codex", "claude"].contains(&provider) {
             return Err("Unknown provider".into());
+        }
+        let owner = request["ownerNodeId"].as_str().unwrap_or("");
+        if owner.len() > 256
+            || owner.chars().any(char::is_control)
+            || request
+                .get("ownerNodeId")
+                .is_some_and(|value| !value.is_string())
+        {
+            return Err("Invalid local history owner identity".into());
         }
         let path = std::fs::canonicalize(string(request, "path")?)?;
         let path_string = path.to_str().ok_or("Source path must be UTF-8")?;
@@ -399,6 +413,7 @@ impl Store {
         let mut messages = 0;
         let mut pending = false;
         let mut imported_model = None;
+        let mut stopped = false;
         let mut line = Vec::new();
         while records < BATCH_RECORDS && cursor.offset - start < BATCH_BYTES {
             line.clear();
@@ -423,12 +438,13 @@ impl Store {
                     cursor.offset
                 )
             })?;
-            project_record(
+            stopped = project_record(
                 &tx,
                 provider,
                 &record,
                 &path,
                 "",
+                owner,
                 meta.mtime(),
                 &mut cursor,
                 &mut messages,
@@ -442,9 +458,12 @@ impl Store {
                 cursor.anchor.drain(..cursor.anchor.len() - 128);
             }
             records += 1;
+            if stopped {
+                break;
+            }
         }
         // length represents bytes examined, not bytes present when a bounded batch stopped.
-        let more = !pending && cursor.offset < meta.len();
+        let more = !stopped && !pending && cursor.offset < meta.len();
         let observed = if more { cursor.offset } else { meta.len() };
         if let Some(id) = &cursor.thread
             && records > 0
@@ -468,7 +487,7 @@ impl Store {
         tx.execute("INSERT INTO imports(path,provider,device,inode,offset,length,modified,nanos,anchor,thread_id,title_set) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(path) DO UPDATE SET offset=excluded.offset,length=excluded.length,modified=excluded.modified,nanos=excluded.nanos,anchor=excluded.anchor,thread_id=excluded.thread_id,title_set=excluded.title_set",params![path_string,provider,cursor.device as i64,cursor.inode as i64,cursor.offset as i64,observed as i64,meta.mtime(),meta.mtime_nsec(),cursor.anchor,cursor.thread,cursor.title_set])?;
         tx.commit()?;
         Ok(
-            json!({"threadId":cursor.thread,"records":records,"messages":messages,"bytesRead":bytes_read,"offset":cursor.offset,"hasMore":more}),
+            json!({"threadId":cursor.thread,"records":records,"messages":messages,"bytesRead":bytes_read,"offset":cursor.offset,"hasMore":more,"stopped":stopped}),
         )
     }
 }
@@ -491,20 +510,76 @@ fn owned_identity<'a>(
     })
 }
 
+fn native_thread(
+    db: &Connection,
+    owner: &str,
+    provider: &str,
+    raw: &str,
+    child: Option<&str>,
+    parent: Option<&str>,
+) -> Result<Option<String>> {
+    let mut matches = Vec::new();
+    if child.is_none() {
+        matches = db.prepare_cached("SELECT thread_id FROM executions WHERE node_id=?1 AND coalesce(json_extract(state,'$.session.provider'),json_extract(launch,'$.resume.provider'))=?2 AND coalesce(json_extract(state,'$.session.id'),json_extract(launch,'$.resume.id'))=?3 LIMIT 2")?.query_map(params![owner,provider,raw],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<_>>()?;
+    }
+    if provider == "codex" || child.is_some() {
+        let children=db.prepare_cached("SELECT s.child_id FROM execution_subagents s JOIN executions e ON e.thread_id=s.thread_id JOIN threads t ON t.id=e.thread_id WHERE s.provider_id=?3 AND e.node_id=?1 AND t.provider=?2 AND (?4 IS NULL OR CASE WHEN ?2='claude' THEN coalesce(json_extract(e.state,'$.session.id'),json_extract(e.launch,'$.resume.id')) ELSE s.parent_provider_id END=?4) LIMIT 2")?.query_map(params![owner,provider,child.unwrap_or(raw),if child.is_some() { Some(raw) } else {parent}],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        matches.extend(children);
+    }
+    matches.sort();
+    matches.dedup();
+    if matches.len() > 1 {
+        return Err(
+            "This owner provider session has multiple native bindings; history was not merged"
+                .into(),
+        );
+    }
+    Ok(matches.pop())
+}
+
 fn project_record(
     tx: &rusqlite::Transaction<'_>,
     provider: &str,
     record: &Value,
     path: &Path,
     node: &str,
+    owner: &str,
     modified: i64,
     cursor: &mut Cursor,
     messages: &mut usize,
     imported_model: &mut Option<(String, Option<String>)>,
-) -> Result<()> {
-    if let (Some(existing), Some((found, _, _))) =
-        (&cursor.thread, owned_identity(provider, record, path, node))
-        && existing != &found
+) -> Result<bool> {
+    let mut identity = owned_identity(provider, record, path, node);
+    if let Some((id, _, parent)) = &mut identity {
+        // Preserve an existing import's identity. A late native confirmation
+        // does not authorize moving its history, draft or user metadata.
+        if cursor.thread.as_deref() != Some(id) {
+            let raw = if provider == "codex" {
+                record["payload"]["id"].as_str()
+            } else {
+                record["sessionId"].as_str()
+            }
+            .ok_or("Missing provider session identity")?;
+            let child = (provider == "claude")
+                .then(|| claude_child(record, path))
+                .flatten();
+            let raw_parent = if provider == "codex" {
+                record["payload"]["source"]["subagent"]["thread_spawn"]["parent_thread_id"].as_str()
+            } else {
+                child.map(|_| raw)
+            };
+            if let Some(found) = native_thread(tx, owner, provider, raw, child, raw_parent)? {
+                *id = found;
+            }
+            if let Some(raw_parent) = raw_parent
+                && let Some(found) = native_thread(tx, owner, provider, raw_parent, None, None)?
+            {
+                *parent = Some(found);
+            }
+        }
+    }
+    if let (Some(existing), Some((found, _, _))) = (&cursor.thread, &identity)
+        && existing != found
     {
         return Err(format!(
             "Session identity changed at byte {}; this batch was not committed",
@@ -513,8 +588,16 @@ fn project_record(
         .into());
     }
     if cursor.thread.is_none()
-        && let Some((id, cwd, parent)) = owned_identity(provider, record, path, node)
+        && let Some((id, cwd, parent)) = identity
     {
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM executions WHERE thread_id=?1)",
+            [&id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            cursor.thread = Some(id);
+            return Ok(true);
+        }
         if !node.is_empty() && !Path::new(cwd).is_absolute() {
             return Err("Imported working directory must be absolute on its owning machine".into());
         }
@@ -527,7 +610,15 @@ fn project_record(
         {
             return Err("This owner session already belongs to a different history file; existing history was preserved.".into());
         }
-        let project = if node.is_empty() {
+        let existing_project: Option<String> = tx
+            .query_row("SELECT project_id FROM threads WHERE id=?1", [&id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let project = if let Some(project) = existing_project {
+            cursor.title_set = true;
+            project
+        } else if node.is_empty() {
             format!("local:{cwd}")
         } else {
             tx.query_row("SELECT project_id FROM execution_targets WHERE node_id=?1 AND cwd=?2 ORDER BY available DESC,project_id LIMIT 1", params![node,cwd], |r| r.get::<_,String>(0)).optional()?.unwrap_or_else(|| format!("remote:project:{}", json!([node,cwd])))
@@ -598,7 +689,7 @@ fn project_record(
         )
         .into());
     }
-    Ok(())
+    Ok(false)
 }
 
 fn remember_session(
@@ -645,11 +736,7 @@ fn identity<'a>(
         let id = record["sessionId"].as_str()?;
         let cwd = record["cwd"].as_str()?;
         // Claude subagent files share their parent's sessionId; never mix those messages.
-        let child = record["agentId"].as_str().or_else(|| {
-            (path.parent()?.file_name()? == "subagents")
-                .then(|| path.file_stem()?.to_str()?.strip_prefix("agent-"))
-                .flatten()
-        });
+        let child = claude_child(record, path);
         if let Some(child) = child {
             Some((
                 format!("claude:{id}:agent:{child}"),
@@ -660,6 +747,14 @@ fn identity<'a>(
             Some((format!("claude:{id}"), cwd, None))
         }
     }
+}
+
+fn claude_child<'a>(record: &'a Value, path: &'a Path) -> Option<&'a str> {
+    record["agentId"].as_str().or_else(|| {
+        (path.parent()?.file_name()? == "subagents")
+            .then(|| path.file_stem()?.to_str()?.strip_prefix("agent-"))
+            .flatten()
+    })
 }
 
 fn short_title(text: &str) -> String {
@@ -851,6 +946,201 @@ mod tests {
         request["data"] = json!(STANDARD.encode(data));
         request["observedLength"] = json!(observed);
         store.call(&request)
+    }
+
+    fn native(store: &mut Store, node: &str, provider: &str, id: &str, raw: &str) {
+        store.call(&json!({"op":"executionTargets","items":[{"id":id,"host":"local","node_id":node,"cwd":"/work/native","title":"Native project"}]})).unwrap();
+        store.call(&json!({"op":"write","threads":[{"id":id,"projectId":id,"provider":provider,"title":"Native title"}]})).unwrap();
+        store
+            .call(&json!({"op":"bindExecution","threadId":id,"session":id}))
+            .unwrap();
+        store.call(&json!({"op":"applyExecutionEvents","threadId":id,"response":{"session":id,"cursor":1,"events":[{"sequence":1,"event":{"Message":{"role":"assistant","text":"Native reply"}}}],"state":{"provider":provider,"session":{"provider":provider,"id":raw},"pending_requests":[]},"phase":"ready"}})).unwrap();
+    }
+
+    #[test]
+    fn native_first_history_reuses_exact_owner_reference_without_reimporting_messages() {
+        for provider in ["codex", "claude"] {
+            for local in [false, true] {
+                let f = Fixture::new();
+                let mut store = Store::open(&f.path("index.db")).unwrap();
+                native(&mut store, "owner", provider, "native", "raw");
+                let records = if provider == "codex" {
+                    vec![header("raw"), message("assistant", "Native reply")]
+                } else {
+                    vec![
+                        json!({"type":"assistant","sessionId":"raw","cwd":"/work/native","message":{"content":[{"type":"text","text":"Native reply"}]}}),
+                    ]
+                };
+                let result = if local {
+                    for record in records {
+                        f.record("session.jsonl", record);
+                    }
+                    store.call(&json!({"op":"import","provider":provider,"path":f.path("session.jsonl"),"ownerNodeId":"owner"})).unwrap()
+                } else {
+                    let data = jsonl(&records);
+                    let source = remote("owner", provider, "/logs/session.jsonl", data.len());
+                    let cursor = prepare(&mut store, &source);
+                    apply(&mut store, &source, &cursor, &data, data.len()).unwrap()
+                };
+                assert_eq!(result["threadId"], "native");
+                assert_eq!(result["stopped"], true);
+                assert_eq!(result["messages"], 0);
+                assert_eq!(count(&mut store), 1);
+                assert_eq!(
+                    store
+                        .db
+                        .query_row("SELECT count(*) FROM threads", [], |r| r.get::<_, i64>(0))
+                        .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    store
+                        .db
+                        .query_row("SELECT title FROM threads WHERE id='native'", [], |r| {
+                            r.get::<_, String>(0)
+                        })
+                        .unwrap(),
+                    "Native title"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_first_children_keep_their_native_identity_and_full_history() {
+        for provider in ["codex", "claude"] {
+            for local in [false, true] {
+                let f = Fixture::new();
+                let mut store = Store::open(&f.path("index.db")).unwrap();
+                native(&mut store, "owner", provider, "native", "parent");
+                store.call(&json!({"op":"applyExecutionEvents","threadId":"native","response":{"session":"native","cursor":2,"events":[{"sequence":2,"event":{"Subagent":{"id":"child","parent_id":"parent","title":"Research","status":"running"}}}]}})).unwrap();
+                let child = store
+                    .call(&json!({"op":"subagents","parentId":"native"}))
+                    .unwrap()["items"][0]["id"]
+                    .clone();
+                let records = if provider == "codex" {
+                    vec![
+                        json!({"type":"session_meta","payload":{"id":"child","cwd":"/work/native","source":{"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}}}}),
+                        message("assistant", "Full child history"),
+                    ]
+                } else {
+                    vec![
+                        json!({"type":"assistant","uuid":"reply","sessionId":"parent","cwd":"/work/native","agentId":"child","message":{"content":[{"type":"text","text":"Full child history"}]}}),
+                    ]
+                };
+                let result = if local {
+                    for record in records {
+                        f.record("subagents/agent-child.jsonl", record);
+                    }
+                    store.call(&json!({"op":"import","provider":provider,"path":f.path("subagents/agent-child.jsonl"),"ownerNodeId":"owner"})).unwrap()
+                } else {
+                    let data = jsonl(&records);
+                    let source = remote(
+                        "owner",
+                        provider,
+                        "/logs/subagents/agent-child.jsonl",
+                        data.len(),
+                    );
+                    let cursor = prepare(&mut store, &source);
+                    apply(&mut store, &source, &cursor, &data, data.len()).unwrap()
+                };
+                assert_eq!(result["threadId"], child);
+                assert_eq!(result["messages"], 1);
+                assert_eq!(
+                    store
+                        .db
+                        .query_row("SELECT count(*) FROM threads", [], |r| r.get::<_, i64>(0))
+                        .unwrap(),
+                    2
+                );
+                let children = store
+                    .call(&json!({"op":"subagents","parentId":"native"}))
+                    .unwrap();
+                assert_eq!(children["items"].as_array().unwrap().len(), 1);
+                assert_eq!(children["items"][0]["title"], "Research");
+                if provider == "claude" {
+                    assert!(store.call(&json!({"op":"bindExecution","threadId":child,"session":"unsafe-parent-resume"})).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_history_matching_never_guesses_a_local_owner_or_merges_another_node() {
+        let f = Fixture::new();
+        let mut store = Store::open(&f.path("index.db")).unwrap();
+        native(&mut store, "owner-a", "codex", "native", "same");
+        f.record("local.jsonl", header("same"));
+        assert_ne!(
+            f.import(&mut store, "codex", "local.jsonl").unwrap()["threadId"],
+            "native"
+        );
+        let data = jsonl(&[header("same")]);
+        let source = remote("owner-b", "codex", "/logs/session.jsonl", data.len());
+        let cursor = prepare(&mut store, &source);
+        assert_ne!(
+            apply(&mut store, &source, &cursor, &data, data.len()).unwrap()["threadId"],
+            "native"
+        );
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM threads", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn native_history_identity_lookups_use_provider_reference_indexes() {
+        let f = Fixture::new();
+        let store = Store::open(&f.path("index.db")).unwrap();
+        let plan:String=store.db.query_row("EXPLAIN QUERY PLAN SELECT thread_id FROM executions WHERE node_id=?1 AND coalesce(json_extract(state,'$.session.provider'),json_extract(launch,'$.resume.provider'))=?2 AND coalesce(json_extract(state,'$.session.id'),json_extract(launch,'$.resume.id'))=?3 LIMIT 2",params!["owner","codex","raw"],|r|r.get(3)).unwrap();
+        assert!(plan.contains("execution_provider_reference"), "{plan}");
+        let plans=store.db.prepare("EXPLAIN QUERY PLAN SELECT s.child_id FROM execution_subagents s JOIN executions e ON e.thread_id=s.thread_id JOIN threads t ON t.id=e.thread_id WHERE s.provider_id=?3 AND e.node_id=?1 AND t.provider=?2 AND (?4 IS NULL OR CASE WHEN ?2='claude' THEN coalesce(json_extract(e.state,'$.session.id'),json_extract(e.launch,'$.resume.id')) ELSE s.parent_provider_id END=?4) LIMIT 2").unwrap().query_map(params!["owner","claude","child","parent"],|r|r.get::<_,String>(3)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        assert!(
+            plans
+                .iter()
+                .any(|p| p.contains("execution_subagent_provider")),
+            "{plans:?}"
+        );
+    }
+
+    #[test]
+    fn late_native_confirmation_preserves_an_existing_import_and_its_draft() {
+        let f = Fixture::new();
+        let mut store = Store::open(&f.path("index.db")).unwrap();
+        f.record("session.jsonl", json!({"type":"user","uuid":"first","sessionId":"same","cwd":"/work/native","message":{"content":"Saved history"}}));
+        let request = json!({"op":"import","provider":"claude","path":f.path("session.jsonl"),"ownerNodeId":"owner"});
+        let id = store.call(&request).unwrap()["threadId"].clone();
+        store
+            .call(&json!({"op":"write","drafts":[{"threadId":id,"text":"Keep my draft"}]}))
+            .unwrap();
+        native(&mut store, "owner", "claude", "native", "same");
+        f.record("session.jsonl", json!({"type":"assistant","uuid":"later","sessionId":"same","cwd":"/work/native","message":{"content":[{"type":"text","text":"Later history"}]}}));
+        assert_eq!(store.call(&request).unwrap()["threadId"], id);
+        assert_eq!(
+            store.call(&json!({"op":"draft","threadId":id})).unwrap()["text"],
+            "Keep my draft"
+        );
+        assert_eq!(
+            store
+                .db
+                .query_row(
+                    "SELECT count(*) FROM messages WHERE thread_id=?1",
+                    [id.as_str().unwrap()],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM threads", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
     }
 
     #[test]

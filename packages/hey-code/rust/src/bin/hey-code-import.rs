@@ -16,14 +16,20 @@ struct Counts {
     bytes: u64,
     errors: u64,
 }
-fn import(store: &mut Store, provider: &str, path: &Path, counts: &mut Counts) -> Result<()> {
+fn import(
+    store: &mut Store,
+    provider: &str,
+    path: &Path,
+    counts: &mut Counts,
+    owner: Option<&str>,
+) -> Result<()> {
     if path.is_dir() {
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
             let kind = entry.file_type()?;
             if (kind.is_dir()
                 || (kind.is_file() && entry.path().extension().is_some_and(|s| s == "jsonl")))
-                && let Err(error) = import(store, provider, &entry.path(), counts)
+                && let Err(error) = import(store, provider, &entry.path(), counts, owner)
             {
                 eprintln!("{}: {error}", entry.path().display());
                 counts.errors += 1;
@@ -31,7 +37,11 @@ fn import(store: &mut Store, provider: &str, path: &Path, counts: &mut Counts) -
         }
     } else {
         loop {
-            let result = store.call(&json!({"op":"import","provider":provider,"path":path}))?;
+            let mut request = json!({"op":"import","provider":provider,"path":path});
+            if let Some(owner) = owner {
+                request["ownerNodeId"] = json!(owner);
+            }
+            let result = store.call(&request)?;
             counts.records += result["records"].as_u64().unwrap_or(0);
             counts.messages += result["messages"].as_u64().unwrap_or(0);
             counts.bytes += result["bytesRead"].as_u64().unwrap_or(0);
@@ -196,6 +206,12 @@ fn inventory(store: &mut Store, host: &str, provider: &str, counts: &mut Counts)
                     provider,
                     Path::new(source["path"].as_str().ok_or("Missing source path")?),
                     counts,
+                    Some(
+                        page["node_id"]
+                            .as_str()
+                            .filter(|node| !node.is_empty())
+                            .ok_or("Missing local owner identity")?,
+                    ),
                 )
             } else {
                 remote_source(store, host, &source, counts)
@@ -256,7 +272,7 @@ fn run() -> Result<()> {
                 remote_source(&mut store, host, &source, &mut counts)
             })()
         } else {
-            import(&mut store, &args[1], Path::new(path), &mut counts)
+            import(&mut store, &args[1], Path::new(path), &mut counts, None)
         };
         if let Err(error) = result {
             eprintln!("{path}: {error}");
