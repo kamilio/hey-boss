@@ -535,7 +535,8 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         set { if let id = thread?.id { setDraft(newValue, for: id) } }
     }
     private func setDraft(_ text: String, for id: String) {
-        guard drafts[id]?.text != text else { return }
+        // A normalization-only edit still needs its own saved draft revision.
+        if let previous = drafts[id]?.text, (previous as NSString).isEqual(to: text) { return }
         drafts[id] = (text, (drafts[id]?.revision ?? 0) + 1)
         dirtyDrafts.insert(id); _ = saveDrafts()
     }

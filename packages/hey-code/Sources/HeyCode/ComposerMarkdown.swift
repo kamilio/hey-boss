@@ -2,6 +2,13 @@ import AppKit
 
 /// Markdown remains the text system's source, including its UTF-16 selection and undo offsets.
 final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDelegate {
+    // CSS tab-size uses the block's space advance, including its .01px word spacing.
+    static let plainTabInterval = (" " as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 14)]).width * 4 + 0.04
+    private static let codeTabInterval = (" " as NSString).size(withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)]).width * 4 + 0.04
+    // AppKit's default interval starts at x=0; code tabs start inside the 13pt padding.
+    // These stops cover the composer's fixed 736pt maximum width before text wraps.
+    private static let codeTabStops = stride(from: 13 + codeTabInterval, through: 736, by: codeTabInterval)
+        .map { NSTextTab(textAlignment: .left, location: $0, options: [:]) }
     enum Mark: String { case bold, italic, code, strike
         var delimiter: String { switch self { case .bold: "**"; case .italic: "*"; case .code: "`"; case .strike: "~~" } }
     }
@@ -371,13 +378,17 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
             }
             var desired: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
             let paragraph = NSMutableParagraphStyle()
+            paragraph.tabStops = []
             if blocks(intersecting: part).contains(where: { NSLocationInRange(start, $0.range) }) {
                 desired[.font] = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
                 paragraph.minimumLineHeight = 17.875; paragraph.maximumLineHeight = 17.875
                 paragraph.firstLineHeadIndent = 13; paragraph.headIndent = 13; paragraph.tailIndent = -13
+                paragraph.tabStops = Self.codeTabStops
+                paragraph.defaultTabInterval = Self.codeTabInterval
                 desired[.baselineOffset] = 0
             } else {
                 paragraph.minimumLineHeight = 22.75; paragraph.maximumLineHeight = 22.75
+                paragraph.defaultTabInterval = Self.plainTabInterval
                 desired[.baselineOffset] = 3
             }
             desired[.paragraphStyle] = paragraph

@@ -249,6 +249,7 @@ private struct ComposerField: NSViewRepresentable {
         editor.allowsUndo = true
         editor.isAutomaticQuoteSubstitutionEnabled = false; editor.isAutomaticDashSubstitutionEnabled = false
         let paragraph = NSMutableParagraphStyle(); paragraph.minimumLineHeight = 22.75; paragraph.maximumLineHeight = 22.75
+        paragraph.tabStops = []; paragraph.defaultTabInterval = ComposerMarkdown.plainTabInterval
         editor.defaultParagraphStyle = paragraph
         // Split the extra line leading above/below the glyphs, as in T3's CSS line box.
         editor.typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .foregroundColor: CodeColor.text, .baselineOffset: 3]
@@ -276,7 +277,8 @@ private struct ComposerField: NSViewRepresentable {
             editor.threadID = threadID; editor.pendingFocus = false; editor.undoManager?.removeAllActions()
             scroll.contentView.scroll(to: NSPoint(x: -scroll.contentInsets.left, y: -scroll.contentInsets.top))
         }
-        if changedThread || editor.string != text { editor.endRecall(); editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
+        // Compare exact source without normalizing AppKit's bridged text on every update.
+        if changedThread || !(editor.string as NSString).isEqual(to: text) { editor.endRecall(); editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
         if changedThread {
             let selection = NSRange(location: editor.textStorage?.length ?? 0, length: 0), id = threadID
             editor.setSelectedRange(selection)

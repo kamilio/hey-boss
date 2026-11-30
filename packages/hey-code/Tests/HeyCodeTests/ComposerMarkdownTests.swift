@@ -168,6 +168,7 @@ final class ComposerMarkdownTests: XCTestCase {
             let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
             view.textContainerInset = .zero; view.textContainer?.lineFragmentPadding = 0
             let paragraph = NSMutableParagraphStyle(); paragraph.minimumLineHeight = 22.75; paragraph.maximumLineHeight = 22.75
+            paragraph.tabStops = []; paragraph.defaultTabInterval = ComposerMarkdown.plainTabInterval
             view.typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .baselineOffset: 3]
             return view
         }

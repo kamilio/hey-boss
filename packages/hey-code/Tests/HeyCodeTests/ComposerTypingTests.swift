@@ -4,6 +4,32 @@ import XCTest
 @testable import HeyCode
 
 final class ComposerTypingTests: XCTestCase {
+    @MainActor func testCanonicallyEquivalentEditsKeepExactDraftUndoAndRestoredBytes() async throws {
+        let chat = try await Chat.make(); defer { chat.window.close() }
+        for (original, replacement) in [("Keep caf\u{e9} 🦀", "Keep cafe\u{301} 🦀"),
+                                         ("s\u{0323}\u{0307}", "s\u{0307}\u{0323}")] {
+            XCTAssertEqual(original, replacement, "Swift equality hides this source change")
+            chat.model.draft = original; try await chat.settle()
+            XCTAssertTrue(chat.window.makeFirstResponder(chat.editor))
+            chat.editor.setSelectedRange(NSRange(location: 0, length: original.utf16.count))
+            chat.editor.insertText(replacement, replacementRange: chat.editor.selectedRange())
+            chat.editor.breakUndoCoalescing(); try await chat.settle()
+            XCTAssertEqual(Array(chat.model.draft.utf8), Array(replacement.utf8))
+            XCTAssertEqual(chat.editor.selectedRange(), NSRange(location: replacement.utf16.count, length: 0))
+            try await chat.model.flushDrafts()
+            let restored = ConversationModel(store: chat.store)
+            await restored.open("t")
+            XCTAssertEqual(Array(restored.draft.utf8), Array(replacement.utf8))
+            chat.editor.undoManager?.undo(); try await chat.settle()
+            XCTAssertEqual(Array(chat.model.draft.utf8), Array(original.utf8))
+            chat.editor.undoManager?.redo(); try await chat.settle()
+            XCTAssertEqual(Array(chat.model.draft.utf8), Array(replacement.utf8))
+            chat.model.draft = original; try await chat.settle()
+            XCTAssertEqual(Array(chat.editor.string.utf8), Array(original.utf8), "External draft updates must also preserve exact source")
+        }
+        try await chat.model.flushDrafts()
+    }
+
     @MainActor func testTypedDelimitersWrapSelectedUnicodeAndUndoAsOneEdit() async throws {
         let chat = try await Chat.make()
         defer { chat.window.close() }

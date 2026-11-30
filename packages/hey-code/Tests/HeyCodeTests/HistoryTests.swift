@@ -161,6 +161,26 @@ final class HistoryTests: XCTestCase {
         await recovered.open("b"); await recovered.open("a"); XCTAssertEqual(recovered.draft, "Retry this")
     }
 
+    @MainActor func testSendCompletionPreservesCanonicallyEquivalentDraftEdit() async throws {
+        let store = try await seeded(), model = ConversationModel(store: store)
+        let original = "caf\u{e9}", replacement = "cafe\u{301}"
+        await model.open("a"); model.draft = original
+        var finish: CheckedContinuation<Void, Never>?
+        model.actions.send = { _, text, _ in
+            XCTAssertEqual(Array(text.utf8), Array(original.utf8))
+            await withCheckedContinuation { finish = $0 }
+        }
+        let sending = Task { await model.send() }
+        for _ in 0..<100 { if finish != nil { break }; try await Task.sleep(for: .milliseconds(2)) }
+        let continuation = try XCTUnwrap(finish)
+        model.draft = replacement
+        continuation.resume(); await sending.value; try await model.flushDrafts()
+        XCTAssertEqual(Array(model.draft.utf8), Array(replacement.utf8))
+        let restored = ConversationModel(store: store)
+        await restored.open("a")
+        XCTAssertEqual(Array(restored.draft.utf8), Array(replacement.utf8), "A visually identical newer edit is still an unsent draft")
+    }
+
     @MainActor func testSendFlushesDraftWithoutWaitingForAutosave() async throws {
         let store = try await seeded(), model = ConversationModel(store: store)
         await model.open("a")
