@@ -75,6 +75,8 @@ For an empty new conversation, the composer's agent control (Shift+Cmd+M) choose
 
 `hey-boss agent session --host NODE --session CHAT ACTION` accepts JSON stdin and returns JSON. `start` takes `launch` (provider, absolute cwd, optional model, Codex effort, and exact resume reference). Mutations require a stable `request_id`; reuse it only for the same operation. `events` pages from `after` with a maximum `limit` of 200. Supported controls include `prompt`, `queue`, `steer`, `interrupt`, `decide`, `input`, `goal`, and `stop`. `interrupt` stops generation; `stop` closes the provider. The detached owner survives closing the app or losing the relay. Idle providers exit after 30 seconds and resume from their saved reference on the next prompt. Chat sessions never register workers or reserve worker slots.
 
+A second native owner of the same provider session is rejected until the existing owner stops. External terminal and T3 sessions do not participate in this ownership registry; importing their logs does not attach to their running provider.
+
 The native store commits outgoing commands before transmission, and applies received events together with their cursor. Reconnecting reuses command receipts and indexed event pages. An uncertain delivery is shown for recovery rather than automatically resent as a new command. Polling stays bounded to opened chats, active sessions, unresolved commands, and unfinished event pages; unread pages remain eligible after restart, and the saved catalog remains paged. Approvals and questions stay scoped to the exact provider request. Provider model selection is pinned at launch; the standalone app does not claim support for changing a running model.
 
 A failed provider turn preserves its output and the sidebar's Failed state across polling and restart. The composer remains available for another message; a new turn clears the previous failure state. An interrupted turn is not classified as a failure.
@@ -123,6 +125,8 @@ History failures remain visible per machine and provider until a complete scan s
 The importer groups sessions by working directory and keeps subagent transcripts separate. It reads public messages, tools, and reasoning; encrypted reasoning and binary attachments are not copied. Saved logs do not prove live execution, so imported sessions start idle. Existing host-owned status and goals survive imports.
 
 Remote history retains its owning node and exact provider session ID. Before resuming, the app finishes importing committed records; subsequent updates come from the durable execution journal. Same-filesystem archive moves preserve the cursor and conversation. Identical session IDs on different nodes remain separate.
+
+An open imported chat checks for appended history every five seconds without starting a provider. Unchanged remote checks read metadata only. Confirmed native session references reuse existing chat and subagent IDs; logs discovered before identity confirmation remain separate, preserving existing drafts and history.
 
 Newly read Codex turn-context records and Claude assistant records supply their model and effort. The importer publishes the latest settings once per batch and ignores forwarded child/synthetic model metadata. An explicit host model/effort write takes ownership of both settings, preventing later imports from undoing the user's choice. Existing indexed files gain this metadata when new records arrive; unchanged logs are not rescanned by the schema migration.
 
