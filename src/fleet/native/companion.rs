@@ -247,36 +247,40 @@ impl Incoming {
         mut observe: impl FnMut(bool) -> Result<()> + Send + 'static,
         output: Arc<Mutex<W>>,
     ) -> Self {
-        // Chat reads and durable command receipts must not wait for replica
-        // writes. Bound this queue independently of the bulk-transfer queue.
+        // Session controls must not wait for filesystem discovery or replica
+        // writes. Both queues remain bounded independently of bulk transfers.
         let sessions = sessions.map(|ctx| {
-            let (commands, incoming) = mpsc::sync_channel::<Value>(2);
-            let output = output.clone();
-            std::thread::spawn(move || {
-                while let Ok(message) = incoming.recv() {
-                    let result = (if message["node_id"] != ctx.node {
-                        Err(std::io::Error::other("Chat owning machine identity does not match this connection; nothing was executed."))
-                    } else if message["action"] == "models" {
-                        crate::agent_models::cached_request(&ctx.node, &message, ctx.stop.clone())
-                    } else if matches!(message["action"].as_str(),Some("history_list"|"history_read")) {
-                        crate::agent_history::request(&ctx.home,&ctx.state,&ctx.node,&message)
-                    } else if message["action"] == "icon" {
-                        super::project_icons::request(&ctx, &message).map_err(std::io::Error::other)
-                    } else {
-                        crate::agent_sessions::request(&ctx.state, &ctx.binary, &message)
-                    })
-                        .unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}));
-                    if send(
-                        &mut *output.lock().unwrap(),
-                        json!({"kind":"agent_session","id":message["id"],"result":result}),
-                    )
-                    .is_err()
-                    {
-                        break;
+            let queue = || {
+                let (commands, incoming) = mpsc::sync_channel::<Value>(2);
+                let ctx = ctx.clone();
+                let output = output.clone();
+                std::thread::spawn(move || {
+                    while let Ok(message) = incoming.recv() {
+                        let result = (if message["node_id"] != ctx.node {
+                            Err(std::io::Error::other("Chat owning machine identity does not match this connection; nothing was executed."))
+                        } else if message["action"] == "models" {
+                            crate::agent_models::cached_request(&ctx.node, &message, ctx.stop.clone())
+                        } else if matches!(message["action"].as_str(),Some("history_list"|"history_read")) {
+                            crate::agent_history::request(&ctx.home,&ctx.state,&ctx.node,&message)
+                        } else if message["action"] == "icon" {
+                            super::project_icons::request(&ctx, &message).map_err(std::io::Error::other)
+                        } else {
+                            crate::agent_sessions::request(&ctx.state, &ctx.binary, &message)
+                        })
+                            .unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}));
+                        if send(
+                            &mut *output.lock().unwrap(),
+                            json!({"kind":"agent_session","id":message["id"],"result":result}),
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
                     }
-                }
-            });
-            commands
+                });
+                commands
+            };
+            (queue(), queue())
         });
         let (messages, received) = mpsc::sync_channel(4);
         let ping = Arc::new(AtomicBool::new(false));
@@ -303,9 +307,17 @@ impl Incoming {
                 });
                 if let Ok(Some(message)) = &frame {
                     if message["kind"] == "agent_session" {
-                        let queued = sessions
-                            .as_ref()
-                            .is_some_and(|commands| commands.try_send(message.clone()).is_ok());
+                        let queued = sessions.as_ref().is_some_and(|(controls, discovery)| {
+                            let commands = if matches!(
+                                message["action"].as_str(),
+                                Some("models" | "history_list" | "history_read" | "icon")
+                            ) {
+                                discovery
+                            } else {
+                                controls
+                            };
+                            commands.try_send(message.clone()).is_ok()
+                        });
                         if !queued {
                             let _ = send(
                                 &mut *output.lock().unwrap(),
@@ -897,6 +909,132 @@ mod tests {
         drop(writer);
         assert_eq!(input.next().unwrap().unwrap()["kind"], "pull");
         drop(input);
+    }
+
+    #[test]
+    fn agent_sessions_reply_while_history_discovery_is_blocked() {
+        history_contention(0);
+    }
+
+    #[test]
+    fn agent_sessions_reply_when_history_discovery_queue_is_full() {
+        history_contention(6);
+    }
+
+    fn history_contention(extra_reads: usize) {
+        let root = tempfile::Builder::new()
+            .prefix(".hb-chat-history-contention-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let ctx = Context {
+            home: root.path().to_owned(),
+            state: root.path().to_owned(),
+            desired: root.path().join("fleet.json"),
+            binary: std::env::current_exe().unwrap(),
+            path: root.path().join("issues.db"),
+            node: "peer".into(),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        drop(crate::issues::Store::open(&ctx.path).unwrap());
+        let request = json!({"kind":"agent_session","host":"peer-alias","node_id":"peer","session":"saved","action":"inspect","id":"control"});
+        // Create only a stored idle snapshot. No provider, process, or worker starts.
+        assert!(crate::agent_sessions::request(&ctx.state, &ctx.binary, &request).is_err());
+        let sessions =
+            rusqlite::Connection::open(ctx.state.join("agent-sessions/sessions.db")).unwrap();
+        sessions
+            .execute(
+                "INSERT INTO sessions(id,launch,state,phase) VALUES('saved','{}','{}','idle')",
+                [],
+            )
+            .unwrap();
+        let expected = crate::agent_sessions::request(&ctx.state, &ctx.binary, &request).unwrap();
+        std::fs::create_dir(ctx.state.join("agent-history")).unwrap();
+        let discovery =
+            rusqlite::Connection::open(ctx.state.join("agent-history/discovery.db")).unwrap();
+        discovery
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE held(id INTEGER); BEGIN IMMEDIATE;",
+            )
+            .unwrap();
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (replies, _) = mpsc::sync_channel(2);
+        let (frames, received) = mpsc::channel();
+        let input = Incoming::with_output(
+            reader,
+            replies,
+            None,
+            Some(ctx.clone()),
+            Arc::new(AtomicBool::new(false)),
+            |_| Ok(()),
+            Arc::new(Mutex::new(Recording {
+                bytes: vec![],
+                frames,
+            })),
+        );
+        // A stale fixture cursor reaches the writer lock but never enumerates
+        // environment-configured provider roots when the lock is released.
+        send(&mut writer, json!({"kind":"agent_session","host":"peer-alias","node_id":"peer","action":"history_list","provider":"claude","cursor":{"scan":"fixture","after":0},"id":"history"})).unwrap();
+        for index in 0..extra_reads {
+            send(&mut writer,json!({"kind":"agent_session","host":"peer-alias","node_id":"peer","action":"history_list","provider":"claude","cursor":{"scan":"fixture","after":0},"id":format!("history-{index}")})).unwrap();
+        }
+        let remote_started = Instant::now();
+        send(&mut writer, request.clone()).unwrap();
+        let local_started = Instant::now();
+        assert_eq!(
+            crate::agent_sessions::request(&ctx.state, &ctx.binary, &request).unwrap(),
+            expected
+        );
+        let local_elapsed = local_started.elapsed();
+        let deadline = remote_started + Duration::from_secs(1);
+        let mut responses = vec![];
+        let while_locked = loop {
+            match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(response) if response["id"] == "control" => break Ok(response),
+                Ok(response) => responses.push(response),
+                Err(error) => break Err(error),
+            }
+        };
+        eprintln!(
+            "Held history writer ({extra_reads} queued reads): local inspect {:?}; remote reply before release: {} after {:?}",
+            local_elapsed,
+            while_locked.is_ok(),
+            remote_started.elapsed()
+        );
+        discovery.execute_batch("ROLLBACK").unwrap();
+        // Always release contention and drain the isolated transport before asserting.
+        responses.extend(while_locked.as_ref().ok().cloned().into_iter());
+        while responses.len() < 2 + extra_reads {
+            responses.push(received.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        drop(writer);
+        drop(input);
+        assert_eq!(
+            ctx.db()
+                .unwrap()
+                .query_row("SELECT count(*) FROM issue_workers", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(
+            responses
+                .iter()
+                .any(|response| response["id"] == "control" && response["result"] == expected)
+        );
+        if extra_reads > 0 {
+            assert!(
+                responses.iter().any(|response| response["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("history-"))
+                    && response["result"]["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("queue is unavailable"))),
+                "Discovery pressure must remain bounded without occupying the control queue"
+            );
+        }
+        let response = while_locked.expect("Remote session control waited behind unrelated history discovery; local control bypassed the same lock");
+        assert_eq!(response["id"], "control");
+        assert_eq!(response["result"], expected);
     }
 
     #[test]
