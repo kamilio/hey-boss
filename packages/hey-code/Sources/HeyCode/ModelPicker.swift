@@ -161,13 +161,17 @@ struct ModelOptionsPicker: View {
     @FocusState private var effortFocused: Bool
     @State private var presentation = 0
     @State private var searchInteraction = 0
+    @State private var hoveredProvider: String?
     private var current: ChatModel? { model.availableModels.first { $0.id == model.thread?.model } }
     private var showsEffort: Bool { !model.usesNativeModelCatalog || current?.efforts.isEmpty == false }
     private var disabled: Bool { model.opening || model.configuringModel || model.pending.contains("send:\(model.thread?.id ?? "")") }
     var body: some View {
-        VStack(spacing: 0) {
-            if model.usesNativeModelCatalog { providerChoices.background(Color(nsColor: CodeColor.modelPicker)) }
+        HStack(spacing: 0) {
             HStack(spacing: 0) {
+                if model.usesNativeModelCatalog {
+                    providerChoices
+                    Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(width: 1)
+                }
                 VStack(spacing: 0) {
                     ModelPicker(models: model.availableModels, selected: model.thread?.model, enabled: !disabled, searchFocus: $searchFocused, focusEffort: focusEffort, onSearchInteraction: { searchInteraction += 1 }, emptyMessage: model.loadingModels || model.modelCatalogError != nil ? "" : "No models available") { choice in
                         let effort = model.thread?.effort.flatMap { choice.efforts.contains($0) ? $0 : nil }
@@ -186,15 +190,15 @@ struct ModelOptionsPicker: View {
                                 .accessibilityIdentifier("model-catalog-retry")
                         }.padding(12)
                     }
-                }.frame(width: 360).background(Color(nsColor: CodeColor.modelPicker))
-                if showsEffort {
-                    Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(width: 1).background(Color(nsColor: CodeColor.modelPicker))
-                    EffortPicker(modelTitle: current?.title ?? model.thread?.model ?? "", efforts: current?.efforts ?? [], selected: model.thread?.effort, enabled: !disabled, focused: $effortFocused, focusRequest: effortFocusRequest, focusSearch: { effortFocused = false; searchFocused = true }) { effort in
-                        guard let current else { return }
-                        effortFocused = true
-                        apply(current.id, effort: effort, moveToEffort: false)
-                    }.frame(width: 191)
-                }
+                }.frame(maxWidth: .infinity).background(Color(nsColor: CodeColor.modelPicker))
+            }.frame(width: 360)
+            if showsEffort {
+                Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(width: 1).background(Color(nsColor: CodeColor.modelPicker))
+                EffortPicker(modelTitle: current?.title ?? model.thread?.model ?? "", efforts: current?.efforts ?? [], selected: model.thread?.effort, enabled: !disabled, focused: $effortFocused, focusRequest: effortFocusRequest, focusSearch: { effortFocused = false; searchFocused = true }) { effort in
+                    guard let current else { return }
+                    effortFocused = true
+                    apply(current.id, effort: effort, moveToEffort: false)
+                }.frame(width: 191)
             }
         }
             .foregroundStyle(Color(nsColor: CodeColor.text)).frame(height: 346).padding(1)
@@ -209,26 +213,30 @@ struct ModelOptionsPicker: View {
             .onChange(of: model.modelCatalogGeneration) { _, _ in model.loadModels() }
     }
     private var providerChoices: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                ForEach(["codex", "claude"], id: \.self) { provider in
-                    Button {
-                        let threadID = model.thread?.id
-                        Task { if model.thread?.id == threadID { await model.configureProvider(provider) } }
-                    } label: {
-                        HStack(spacing: 7) {
-                            Image(nsImage: provider == "claude" ? CodeIcon.claude : CodeIcon.openAI).resizable().frame(width: 15, height: 15)
-                                .foregroundStyle(provider == "claude" ? Color(red: 215/255, green: 119/255, blue: 87/255) : Color(nsColor: CodeColor.mutedText))
-                            Text(provider == "claude" ? "Claude" : "Codex")
-                        }.font(.system(size: 13, weight: .medium)).frame(maxWidth: .infinity).frame(height: 28).contentShape(Rectangle())
-                    }.buttonStyle(.plain).disabled(disabled || !model.canChooseProvider)
-                        .background(model.thread?.provider == provider ? Color(nsColor: CodeColor.text).opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 5))
-                        .accessibilityIdentifier("provider-choice-\(provider)")
-                        .accessibilityAddTraits(model.thread?.provider == provider ? .isSelected : [])
-                }
-            }.padding(8)
-            Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(height: 1)
-        }
+        VStack(spacing: 4) {
+            ForEach(["codex", "claude"], id: \.self) { provider in
+                Button {
+                    let threadID = model.thread?.id
+                    Task { if model.thread?.id == threadID { await model.configureProvider(provider) } }
+                } label: {
+                    Image(nsImage: provider == "claude" ? CodeIcon.claude : CodeIcon.openAI).resizable().frame(width: 20, height: 20)
+                        .foregroundStyle(provider == "claude" ? Color(red: 215/255, green: 119/255, blue: 87/255) : Color(nsColor: CodeColor.mutedText))
+                        .frame(width: 36, height: 36).contentShape(Rectangle())
+                }.buttonStyle(.plain).disabled(disabled || !model.canChooseProvider)
+                    .background(!disabled && model.canChooseProvider && hoveredProvider == provider ? Color(nsColor: CodeColor.text).opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(alignment: .trailing) {
+                        if model.thread?.provider == provider {
+                            Capsule().fill(Color(nsColor: CodeColor.pickerFocusRing)).frame(width: 3, height: 20).allowsHitTesting(false)
+                        }
+                    }
+                    .onHover { hovering in hoveredProvider = hovering ? provider : nil }
+                    .accessibilityLabel(provider == "claude" ? "Claude" : "Codex")
+                    .help(provider == "claude" ? "Claude" : "Codex")
+                    .accessibilityIdentifier("provider-choice-\(provider)")
+                    .accessibilityAddTraits(model.thread?.provider == provider ? .isSelected : [])
+            }
+            Spacer(minLength: 0)
+        }.padding(4).frame(width: 44).background(Color(nsColor: CodeColor.modelPicker).opacity(0.75))
     }
     private func focusEffort() {
         if current?.efforts.isEmpty == false { searchFocused = false; effortFocused = true }
