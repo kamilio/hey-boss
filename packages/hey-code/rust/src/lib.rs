@@ -1,7 +1,7 @@
 //! Indexed, paged conversation storage. A handle belongs to one serial Swift actor.
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -550,12 +550,12 @@ impl Store {
             Some(serde_json::to_string(&ids)?)
         };
         let sql = if query.is_empty() && scope.is_some() {
-            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path
+            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path,3,p.rowid
             FROM json_each(?5) AS scope CROSS JOIN threads t INDEXED BY thread_project ON t.project_id=scope.value
             JOIN projects p ON p.id=t.project_id
             WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
         } else if query.is_empty() {
-            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path FROM threads t JOIN projects p ON p.id=t.project_id WHERE (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
+            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path,3,p.rowid FROM threads t JOIN projects p ON p.id=t.project_id WHERE (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
         } else if scope.is_some() {
             // A stable message partition can serve many chats; visit each origin only once.
             // Look up each hit by thread ID before filtering, avoiding a probe per selected project.
@@ -565,40 +565,72 @@ impl Store {
                 FROM origins WHERE key IS NOT NULL
             ), body_scope(key) AS (
                 SELECT id FROM scope UNION SELECT key FROM origins WHERE key IS NOT NULL
-            ), matched(rowid) AS (
-                SELECT thread_search.rowid FROM scope CROSS JOIN thread_search
+            ), matched(rowid,source) AS (
+                SELECT thread_search.rowid,0 FROM scope CROSS JOIN thread_search
                 WHERE thread_search MATCH ('project_key: \"'||hex(scope.id)||'\" AND title: ('||?1||')')
-                UNION SELECT t.rowid FROM scope CROSS JOIN projects p ON p.id=scope.id
+                UNION SELECT t.rowid,1 FROM scope CROSS JOIN projects p ON p.id=scope.id
                 CROSS JOIN project_search ON project_search.rowid=p.rowid
                 CROSS JOIN threads t INDEXED BY thread_project ON t.project_id=scope.id WHERE project_search MATCH ?1
-                UNION SELECT t.rowid FROM body_scope CROSS JOIN message_search
+                UNION SELECT t.rowid,2 FROM body_scope CROSS JOIN message_search
                 CROSS JOIN messages m INDEXED BY message_thread_lookup ON m.seq=message_search.rowid
                 CROSS JOIN threads t INDEXED BY sqlite_autoindex_threads_1 ON t.id=m.thread_id
                 WHERE message_search MATCH ('project_key: \"'||hex(body_scope.key)||'\" AND text: ('||?1||')') AND t.project_id IN (SELECT id FROM scope)
             ), page AS MATERIALIZED (
-                SELECT t.rowid FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
-                WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4
-            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id"
+                SELECT t.rowid,min(matched.source) AS source FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
+                WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) GROUP BY t.rowid ORDER BY t.updated_at DESC,t.id LIMIT ?4
+            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path,page.source,p.rowid FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id"
         } else {
-            "WITH matched(rowid) AS (
-                SELECT rowid FROM thread_search WHERE thread_search MATCH (CASE WHEN ?5 IS NULL THEN 'title: ('||?1||')' ELSE 'project_key: \"'||hex(?5)||'\" AND title: ('||?1||')' END)
-                UNION SELECT t.rowid FROM project_search CROSS JOIN threads t ON t.project_id=project_search.id WHERE project_search MATCH ?1 AND (?5 IS NULL OR project_search.id=?5)
-                UNION SELECT rowid FROM threads WHERE (?5 IS NULL OR project_id=?5) AND id IN (
+            "WITH matched(rowid,source) AS (
+                SELECT rowid,0 FROM thread_search WHERE thread_search MATCH (CASE WHEN ?5 IS NULL THEN 'title: ('||?1||')' ELSE 'project_key: \"'||hex(?5)||'\" AND title: ('||?1||')' END)
+                UNION SELECT t.rowid,1 FROM project_search CROSS JOIN threads t ON t.project_id=project_search.id WHERE project_search MATCH ?1 AND (?5 IS NULL OR project_search.id=?5)
+                UNION SELECT rowid,2 FROM threads WHERE (?5 IS NULL OR project_id=?5) AND id IN (
                     SELECT m.thread_id FROM message_search CROSS JOIN messages m INDEXED BY message_thread_lookup ON m.seq=message_search.rowid WHERE message_search MATCH (CASE WHEN ?5 IS NULL THEN 'text: ('||?1||')' ELSE 'project_key: \"'||hex(?5)||'\" AND text: ('||?1||')' END)
                 )
             ), page AS MATERIALIZED (
-                SELECT t.rowid FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
-                WHERE (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4
-            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id"
+                SELECT t.rowid,min(matched.source) AS source FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
+                WHERE (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) GROUP BY t.rowid ORDER BY t.updated_at DESC,t.id LIMIT ?4
+            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path,page.source,p.rowid FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id"
         };
         let mut stmt = self.db.prepare_cached(sql)?;
-        let mut items = stmt.query_map(params![query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,scope], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"projectTitle":r.get::<_,String>(6)?,"path":r.get::<_,String>(7)?,"environment":r.get::<_,String>(8)?,"iconPath":r.get::<_,Option<String>>(9)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
-        for item in &mut items {
+        let mut items = stmt.query_map(params![query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,scope], |r| {
+            let mut item=json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"projectTitle":r.get::<_,String>(6)?,"path":r.get::<_,String>(7)?,"environment":r.get::<_,String>(8)?,"iconPath":r.get::<_,Option<String>>(9)?});
+            if !query.is_empty() {
+                item["matchSource"]=json!(match r.get::<_,i64>(10)? {0=>"title",1=>"context",_=>"message"});
+            }
+            Ok((item,r.get::<_,i64>(11)?))
+        })?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let mut project_sources = HashMap::new();
+        let fields = [
+            ("title", "project"),
+            ("environment", "environment"),
+            ("path", "path"),
+        ]
+        .map(|(field, source)| (format!("{field}: ({query})"), source));
+        let mut field_match = self.db.prepare_cached("SELECT EXISTS(SELECT 1 FROM project_search WHERE rowid=?1 AND project_search MATCH ?2)")?;
+        for (item, project_rowid) in &mut items {
+            if item["matchSource"] == "context" {
+                let source = if let Some(source) = project_sources.get(project_rowid) {
+                    *source
+                } else {
+                    let mut source = "context";
+                    for (query, matched) in &fields {
+                        if field_match
+                            .query_row(params![*project_rowid, query], |r| r.get::<_, bool>(0))?
+                        {
+                            source = matched;
+                            break;
+                        }
+                    }
+                    project_sources.insert(*project_rowid, source);
+                    source
+                };
+                item["matchSource"] = json!(source);
+            }
             self.project_local_files(item, "projectId")?;
         }
         let more = items.len() > max;
         Ok(
-            json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more,"revision":revision}),
+            json!({"items":items.into_iter().take(max).map(|(item,_)|item).collect::<Vec<_>>(),"hasMore":more,"revision":revision}),
         )
     }
     fn thread(&self, id: &str) -> Result<Value> {
@@ -809,6 +841,187 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+    #[test]
+    fn command_search_sources_use_fts_semantics_and_title_context_message_precedence() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        s.call(&json!({"op":"write","projects":[
+            {"id":"p","title":"Needle Café Orchard","environment":"Needle Remote Ω","path":"/work/needle/kebab-case"},
+            {"id":"body","title":"Unrelated","environment":"Elsewhere","path":"/unrelated"}
+        ],"threads":[
+            {"id":"title","projectId":"p","title":"Needle title","provider":"codex","updatedAt":4},
+            {"id":"project","projectId":"p","title":"Plain conversation","provider":"codex","updatedAt":3},
+            {"id":"mixed-title","projectId":"p","title":"Café Remote","provider":"claude","updatedAt":2},
+            {"id":"message","projectId":"body","title":"Another conversation","provider":"claude","updatedAt":1}
+        ],"messages":[
+            {"threadId":"title","id":"m","kind":"assistant","text":"needle"},
+            {"threadId":"project","id":"m","kind":"assistant","text":"needle"},
+            {"threadId":"message","id":"m1","kind":"tool","text":"Needle Café Orchard Remote Ω work kebab-case"},
+            {"threadId":"message","id":"m2","kind":"assistant","text":format!("Needle {}", "private-body-sentinel ".repeat(30000))}
+        ]})).unwrap();
+        let first = s
+            .call(&json!({"op":"searchThreads","query":"needle"}))
+            .unwrap();
+        assert_eq!(
+            first["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| (
+                    item["id"].as_str().unwrap(),
+                    item["matchSource"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("title", "title"),
+                ("project", "project"),
+                ("mixed-title", "project"),
+                ("message", "message")
+            ]
+        );
+        for (query, source) in [
+            ("cafe", "project"),
+            ("NEEDLE Café", "project"),
+            ("Remote Ω", "environment"),
+            ("Ω", "environment"),
+            ("kebab-case", "path"),
+            ("work kebab-case", "path"),
+            ("Orchard Remote", "context"),
+            ("Café Remote", "context"),
+        ] {
+            let page = s
+                .call(&json!({"op":"searchThreads","query":query}))
+                .unwrap();
+            let items = page["items"].as_array().unwrap();
+            assert_eq!(
+                items.iter().find(|item| item["id"] == "project").unwrap()["matchSource"],
+                source,
+                "{query}"
+            );
+            assert_eq!(
+                items.iter().find(|item| item["id"] == "message").unwrap()["matchSource"],
+                "message",
+                "{query}"
+            );
+            if query == "Café Remote" {
+                assert_eq!(
+                    items
+                        .iter()
+                        .find(|item| item["id"] == "mixed-title")
+                        .unwrap()["matchSource"],
+                    "title"
+                );
+            }
+            assert!(
+                items
+                    .iter()
+                    .all(|item| item.get("text").is_none() && item.get("snippet").is_none())
+            );
+            assert!(page.to_string().len() < 4096);
+            assert!(!page.to_string().contains("private-body-sentinel"));
+        }
+        for request in [
+            json!({"op":"searchThreads","query":" \n\t "}),
+            json!({"op":"searchThreads","projectId":"p"}),
+            json!({"op":"refreshSearchThreads","query":"","retainedCount":80}),
+        ] {
+            let recent = s.call(&request).unwrap();
+            assert!(
+                recent["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|item| item.get("matchSource").is_none())
+            );
+        }
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"---"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        s.call(&json!({"op":"write","projects":[{"id":"p","title":"Renamed","environment":"Elsewhere","path":"/changed"}]})).unwrap();
+        let refreshed = s
+            .call(&json!({"op":"refreshSearchThreads","query":"needle","retainedCount":80}))
+            .unwrap();
+        assert_eq!(
+            refreshed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| (
+                    item["id"].as_str().unwrap(),
+                    item["matchSource"].as_str().unwrap()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("title", "title"),
+                ("project", "message"),
+                ("message", "message")
+            ]
+        );
+    }
+    #[test]
+    fn command_search_sources_survive_scopes_reconciled_origins_and_deep_cursor_pages() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        s.call(&json!({"op":"write","projects":[{"id":"titles","title":"Title owners"},{"id":"projects","title":"Needle project"},{"id":"body","title":"History"},{"id":"body-destination","title":"Configured"}],
+            "threads":(0..230).map(|i|json!({"id":format!("t-{i:03}"),"projectId":(["titles","projects","body"][i%3]),"title":if i%3==0 {"Needle conversation"}else{"Plain conversation"},"provider":"codex","updatedAt":i/3})).collect::<Vec<_>>(),
+            "messages":(0..230).filter(|i|i%3==2).map(|i|json!({"threadId":format!("t-{i:03}"),"id":"m","kind":"assistant","text":"needle"})).collect::<Vec<_>>()
+        })).unwrap();
+        s.db.execute("UPDATE threads SET origin_project_id=project_id,project_id='body-destination' WHERE project_id='body'",[]).unwrap();
+        let retained = s
+            .call(&json!({"op":"refreshSearchThreads","query":"needle","retainedCount":230}))
+            .unwrap();
+        assert_eq!(retained["items"].as_array().unwrap().len(), 230);
+        assert_eq!(retained["hasMore"], false);
+        for scope in [
+            json!(["titles", "projects", "body-destination"]),
+            json!(["titles", "body-destination"]),
+            json!(["body-destination"]),
+        ] {
+            let expected = retained["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| scope.as_array().unwrap().contains(&item["projectId"]))
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut request =
+                json!({"op":"searchThreads","query":"needle","projectIds":scope,"limit":17});
+            let mut items = vec![];
+            loop {
+                let page = s.call(&request).unwrap();
+                let rows = page["items"].as_array().unwrap();
+                assert!(rows.len() <= 17);
+                for row in rows {
+                    let index: usize = row["id"]
+                        .as_str()
+                        .unwrap()
+                        .trim_start_matches("t-")
+                        .parse()
+                        .unwrap();
+                    assert_eq!(
+                        row["matchSource"],
+                        ["title", "project", "message"][index % 3]
+                    );
+                }
+                items.extend(rows.iter().cloned());
+                if page["hasMore"] == false {
+                    break;
+                }
+                let last = rows.last().unwrap();
+                request["afterTime"] = last["updatedAt"].clone();
+                request["afterId"] = last["id"].clone();
+            }
+            assert_eq!(items, expected);
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|row| row["id"].as_str().unwrap())
+                    .collect::<HashSet<_>>()
+                    .len(),
+                items.len()
+            );
+        }
     }
     #[test]
     fn command_search_finds_titles_projects_messages_and_subagents_without_duplicates() {
@@ -1059,6 +1272,15 @@ mod tests {
             assert_eq!(page["items"][9999]["id"], "saved-02000");
             assert_eq!(page["items"][0]["projectTitle"], "Workspace renamed");
             assert_eq!(page["hasMore"], true);
+            if query.is_empty() {
+                assert!(
+                    page["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|item| item.get("matchSource").is_none())
+                );
+            }
             let request = CString::new(request.to_string()).unwrap();
             let mut samples = Vec::new();
             let mut bytes = 0;
@@ -1089,7 +1311,7 @@ mod tests {
                 let source = rusqlite::ffi::sqlite3_sql(statement);
                 if !source.is_null() {
                     let source = CStr::from_ptr(source).to_string_lossy();
-                    if source.starts_with("WITH matched(rowid)") {
+                    if source.starts_with("WITH matched(rowid,source)") {
                         sql = Some(source.into_owned());
                         break;
                     }
@@ -1949,6 +2171,68 @@ mod tests {
                 after < before * 3 + 2000,
                 "{request}: work grew from {before} to {after}"
             );
+        }
+    }
+    #[test]
+    fn command_search_source_classification_is_once_per_returned_project_and_seeks_its_row() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        s.call(&json!({"op":"write","projects":[{"id":"selected","title":"Workspace selected"}],
+            "threads":(0..200).map(|i|json!({"id":format!("t-{i:03}"),"projectId":"selected","title":"Conversation","provider":"codex"})).collect::<Vec<_>>()
+        })).unwrap();
+        let mut before = 0;
+        for populated in [false, true] {
+            if populated {
+                s.call(&json!({"op":"write","projects":(0..10000).map(|i|json!({"id":format!("unrelated-{i}"),"title":"Workspace unrelated"})).collect::<Vec<_>>() })).unwrap();
+            }
+            steps(&s);
+            let page=s.call(&json!({"op":"searchThreads","query":"Workspace","projectId":"selected","limit":200})).unwrap();
+            let work = steps(&s);
+            assert_eq!(page["items"].as_array().unwrap().len(), 200);
+            assert!(
+                page["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|item| item["matchSource"] == "project")
+            );
+            if populated {
+                println!(
+                    "SEARCH_SOURCE_POINT_WORK {}",
+                    json!({"beforeSteps":before,"afterSteps":work,"unrelatedMatchingProjects":10000})
+                );
+                assert!(
+                    work < before * 3 + 2000,
+                    "Project classification scanned unrelated matches: {before} -> {work}"
+                );
+            } else {
+                before = work;
+            }
+            let mut found = false;
+            unsafe {
+                let mut statement =
+                    rusqlite::ffi::sqlite3_next_stmt(s.db.handle(), std::ptr::null_mut());
+                while !statement.is_null() {
+                    let sql = rusqlite::ffi::sqlite3_sql(statement);
+                    if !sql.is_null()
+                        && CStr::from_ptr(sql)
+                            .to_string_lossy()
+                            .starts_with("SELECT EXISTS(SELECT 1 FROM project_search WHERE rowid=")
+                    {
+                        assert_eq!(
+                            rusqlite::ffi::sqlite3_stmt_status(
+                                statement,
+                                rusqlite::ffi::SQLITE_STMTSTATUS_RUN,
+                                1
+                            ),
+                            1,
+                            "Two hundred rows sharing a project need one source classification"
+                        );
+                        found = true;
+                    }
+                    statement = rusqlite::ffi::sqlite3_next_stmt(s.db.handle(), statement);
+                }
+            }
+            assert!(found);
         }
     }
     #[test]

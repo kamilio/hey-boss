@@ -14,6 +14,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
     let iconPath: String?
     var localFilesAvailable: Bool?
     var iconSource: ProjectIconSource?
+    var matchSource: String?
 }
 
 @MainActor @Observable final class CommandPaletteModel {

@@ -196,9 +196,8 @@ struct CommandPaletteRows: NSViewRepresentable {
             case .thread(let id):
                 guard let index = threadIndices[id], threads.indices.contains(index) else { return }
                 let thread = threads[index]
-                let recent = loadedQuery?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
-                let environment = recent && thread.environment.isEmpty ? "Local" : thread.environment
-                cell.configure(title: thread.title, detail: [thread.projectTitle, environment, thread.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.conversation, recentThread: recent ? thread : nil)
+                let environment = thread.environment.isEmpty ? "Local" : thread.environment
+                cell.configure(title: thread.title, detail: [thread.projectTitle, environment, thread.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.conversation, thread: thread, query: loadedQuery.map { $0 as String } ?? "")
             }
             let more = value == .moreProjects || value == .moreThreads
             cell.alphaValue = more && owner.model.loading ? 0.5 : 1
@@ -240,7 +239,7 @@ struct CommandPaletteRows: NSViewRepresentable {
     }
 
     private final class Cell: NSTableCellView {
-        private let title = Label(labelWithString: ""), detail = Label(labelWithString: ""), shortcut = Label(labelWithString: "")
+        private let title = Label(labelWithString: ""), detail = Label(labelWithString: ""), shortcut = Label(labelWithString: ""), suffix = Label(labelWithString: "")
         private let glyph: NSImageView
         private let projectGlyph = ProjectIconView(), providerGlyph = NSImageView()
         private let environment = Label(labelWithString: ""), environmentDot = Label(labelWithString: "·"), providerDot = Label(labelWithString: "·")
@@ -251,7 +250,8 @@ struct CommandPaletteRows: NSViewRepresentable {
             super.init(frame: .zero)
             title.font = .systemFont(ofSize: 14); title.textColor = CodeColor.text
             detail.font = .systemFont(ofSize: 12); detail.textColor = CodeColor.mutedText.withAlphaComponent(0.7)
-            for field in [title, detail, shortcut] {
+            suffix.font = .systemFont(ofSize: 12); suffix.textColor = CodeColor.mutedText.withAlphaComponent(0.7)
+            for field in [title, detail, shortcut, suffix] {
                 field.lineBreakMode = .byTruncatingTail; field.maximumNumberOfLines = 1
                 addSubview(field); field.setAccessibilityElement(false)
             }
@@ -271,27 +271,133 @@ struct CommandPaletteRows: NSViewRepresentable {
             setAccessibilityElement(true); setAccessibilityRole(.button)
         }
         required init?(coder: NSCoder) { fatalError() }
-        func configure(title: String, detail: String? = nil, icon: NSImage? = nil, shortcut: String? = nil, project: Project? = nil, recentThread: SearchThread? = nil) {
-            self.title.stringValue = title; self.detail.stringValue = recentThread?.projectTitle ?? detail ?? ""; self.detail.isHidden = detail == nil && recentThread == nil
+        func configure(title: String, detail: String? = nil, icon: NSImage? = nil, shortcut: String? = nil, project: Project? = nil, thread: SearchThread? = nil, query: String = "") {
+            let inline = thread?.matchSource == "title" || (thread?.matchSource == nil && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            let inlineThread = inline ? thread : nil
+            self.title.attributedStringValue = NSAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: CodeColor.text])
+            self.detail.attributedStringValue = NSAttributedString(string: inlineThread?.projectTitle ?? detail ?? "", attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: CodeColor.mutedText.withAlphaComponent(0.7)])
+            self.detail.isHidden = detail == nil && thread == nil
+            suffix.stringValue = ""; suffix.isHidden = true
             self.shortcut.isHidden = shortcut == nil
             self.shortcut.attributedStringValue = NSAttributedString(string: shortcut ?? "", attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium), .kern: 1.2, .foregroundColor: CodeColor.mutedText])
             if let project { (glyph as? ProjectIconView)?.configure(project) }
             else { glyph.image = icon; glyph.contentTintColor = CodeColor.mutedText }
-            projectGlyph.isHidden = recentThread == nil; providerGlyph.isHidden = recentThread == nil
-            providerDot.isHidden = recentThread == nil
-            environment.stringValue = recentThread.map { $0.environment.isEmpty ? "Local" : $0.environment } ?? ""
-            environment.isHidden = recentThread == nil || environment.stringValue.isEmpty
+            projectGlyph.isHidden = inlineThread == nil; providerGlyph.isHidden = inlineThread == nil
+            providerDot.isHidden = inlineThread == nil
+            environment.stringValue = inlineThread.map { $0.environment.isEmpty ? "Local" : $0.environment } ?? ""
+            environment.isHidden = inlineThread == nil || environment.stringValue.isEmpty
             environmentDot.isHidden = environment.isHidden
-            if let thread = recentThread {
+            if let thread = inlineThread {
                 projectGlyph.configure(Project(id: thread.projectId, title: thread.projectTitle, path: thread.path,
                     environment: thread.environment, iconPath: thread.iconPath, localFilesAvailable: thread.localFilesAvailable, iconSource: thread.iconSource))
                 providerGlyph.image = thread.provider == "claude" ? CodeIcon.claude : CodeIcon.openAI
             } else {
                 projectGlyph.reset(); providerGlyph.image = nil
             }
-            let description = [title, detail ?? ""].filter { !$0.isEmpty }.joined(separator: "\n")
-            toolTip = description; setAccessibilityLabel(title); setAccessibilityHelp(detail ?? shortcut)
+            var accessibilityDetail = detail ?? shortcut
+            if let thread {
+                let hint: (String, String)?
+                switch thread.matchSource {
+                case "project": hint = ("Project", thread.projectTitle)
+                case "environment": hint = ("Environment", thread.environment)
+                case "path": hint = ("Path", thread.path)
+                case "context": hint = ("Project", [thread.projectTitle, thread.environment, thread.path].filter { !$0.isEmpty }.joined(separator: " · "))
+                default: hint = nil
+                }
+                if let (label, value) = hint {
+                    let location = thread.environment.isEmpty ? "Local" : thread.environment
+                    suffix.stringValue = [thread.projectTitle, location].filter { !$0.isEmpty && $0 != value }.joined(separator: " · ")
+                    suffix.isHidden = suffix.stringValue.isEmpty
+                    let caption = NSMutableAttributedString(string: label + ": ", attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: CodeColor.mutedText.withAlphaComponent(0.7)])
+                    let prefixLength = caption.length
+                    caption.append(NSAttributedString(string: value, attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: CodeColor.mutedText.withAlphaComponent(0.85)]))
+                    for range in Self.hintMatches(value, query: query) {
+                        caption.addAttributes([.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: CodeColor.text], range: NSRange(location: prefixLength + range.location, length: range.length))
+                    }
+                    self.detail.attributedStringValue = caption
+                    accessibilityDetail = [detail ?? "", thread.path].filter { !$0.isEmpty }.joined(separator: " · ")
+                }
+            }
+            let description = [title, accessibilityDetail ?? ""].filter { !$0.isEmpty }.joined(separator: "\n")
+            toolTip = description; setAccessibilityLabel(title); setAccessibilityHelp(accessibilityDetail)
             needsLayout = true
+        }
+        private static func hintMatches(_ text: String, query: String) -> [NSRange] {
+            // Fold individual UTF-16 units without expansion so ranges still address the
+            // original caption. Ligatures and sharp-s must not change its offsets.
+            func fold(_ text: String) -> NSString {
+                let units = text.utf16.map { unit -> UInt16 in
+                    if unit == 0x03c2 { return 0x03c3 }
+                    if unit == 0x2018 || unit == 0x2019 { return 0x27 }
+                    guard let scalar = Unicode.Scalar(unit) else { return unit }
+                    let lower = String(scalar).lowercased()
+                    let folded = lower.decomposedStringWithCompatibilityMapping.unicodeScalars.filter {
+                        ![.nonspacingMark, .spacingMark, .enclosingMark].contains($0.properties.generalCategory)
+                    }
+                    let value = String(String.UnicodeScalarView(folded))
+                    return value.utf16.count == 1 ? value.utf16.first! : (lower.utf16.count == 1 ? lower.utf16.first! : unit)
+                }
+                return String(decoding: units, as: UTF16.self) as NSString
+            }
+            let units = Array(text.utf16)
+            guard !units.isEmpty else { return [] }
+            let kinds = units.map { unit in
+                let category = Unicode.Scalar(unit)?.properties.generalCategory
+                let letter = [.uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter].contains(category)
+                let number = [.decimalNumber, .letterNumber, .otherNumber].contains(category)
+                return (word: letter || number || category == .otherSymbol, letter: letter, number: number,
+                    upper: category == .uppercaseLetter, lower: category == .lowercaseLetter,
+                    apostrophe: unit == 0x27 || unit == 0x2018 || unit == 0x2019,
+                    cjk: (0x3040...0x30ff).contains(unit) || (0x3400...0x9fff).contains(unit) || (0xac00...0xd7af).contains(unit) || (0xf900...0xfaff).contains(unit))
+            }
+            let starts = kinds.indices.map { index -> Bool in
+                let current = kinds[index]
+                guard current.word else { return false }
+                guard index > 0 else { return true }
+                let previous = kinds[index - 1]
+                let contraction = previous.apostrophe && index > 1 && kinds[index - 2].letter
+                return current.cjk || (!previous.word && !contraction)
+                    || (previous.lower && current.upper)
+                    || (previous.upper && current.upper && index + 1 < kinds.count && kinds[index + 1].lower)
+                    || (previous.number && current.letter) || (previous.letter && current.number)
+            }
+            func boundary(_ index: Int) -> Bool {
+                guard index < kinds.count else { return true }
+                if starts[index] { return true }
+                let contraction = kinds[index].apostrophe && index > 0 && kinds[index - 1].letter && index + 1 < kinds.count && kinds[index + 1].letter
+                return !kinds[index].word && !contraction
+            }
+            let boundedQuery = String(String.UnicodeScalarView(query.unicodeScalars.prefix(256)))
+            var normalized = boundedQuery.trimmingCharacters(in: CodeLanguage.whitespace).precomposedStringWithCanonicalMapping
+            if let first = normalized.first, ["\"", "'", "`"].contains(first), normalized.count > 1, normalized.last == first {
+                normalized.removeFirst(); normalized.removeLast()
+            }
+            let folded = fold(text)
+            var ranges: [NSRange] = []
+            for term in normalized.components(separatedBy: CodeLanguage.whitespace).filter({ !$0.isEmpty }).prefix(12) {
+                let token = fold(term), category = term.unicodeScalars.first?.properties.generalCategory
+                let wordToken = [.uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter, .decimalNumber, .letterNumber, .otherNumber, .otherSymbol].contains(category)
+                var position = 0, best: NSRange?, score: Double = 0
+                while position < folded.length {
+                    let match = folded.range(of: token as String, options: .literal, range: NSRange(location: position, length: folded.length - position))
+                    guard match.location != NSNotFound else { break }
+                    position = match.location + 1
+                    guard !wordToken || starts[match.location] else { continue }
+                    let end = NSMaxRange(match)
+                    if boundary(end) { best = match; break }
+                    var wordEnd = end
+                    while !boundary(wordEnd) { wordEnd += 1 }
+                    let candidate = 0.7 + 0.2 * Double(match.length) / Double(wordEnd - match.location)
+                    if candidate > score { best = match; score = candidate }
+                }
+                if let best { ranges.append(best) }
+            }
+            var merged: [NSRange] = []
+            for range in ranges.sorted(by: { $0.location < $1.location }) {
+                if let last = merged.last, NSMaxRange(last) >= range.location { merged[merged.count - 1] = NSUnionRange(last, range) }
+                else { merged.append(range) }
+            }
+            return merged
         }
         override func accessibilityPerformPress() -> Bool { press?() ?? false }
         override func layout() {
@@ -299,7 +405,14 @@ struct CommandPaletteRows: NSViewRepresentable {
             glyph.frame = NSRect(x: 16, y: 8, width: 16, height: 16)
             let shortcutWidth = shortcut.isHidden ? 0 : shortcut.intrinsicContentSize.width
             let titleHeight = title.alignmentRect(forFrame: NSRect(origin: .zero, size: title.intrinsicContentSize)).height
-            title.frame = title.frame(forAlignmentRect: NSRect(x: 40, y: 6 + (20 - titleHeight) / 2, width: max(0, bounds.width - 56 - (shortcutWidth > 0 ? shortcutWidth + 8 : 0)), height: titleHeight))
+            let availableTitleWidth = max(0, bounds.width - 56 - (shortcutWidth > 0 ? shortcutWidth + 8 : 0))
+            let suffixWidth = suffix.isHidden ? 0 : min(suffix.intrinsicContentSize.width, availableTitleWidth * 0.45)
+            let titleWidth = suffix.isHidden ? availableTitleWidth : min(title.intrinsicContentSize.width, max(0, availableTitleWidth - suffixWidth - 6))
+            title.frame = title.frame(forAlignmentRect: NSRect(x: 40, y: 6 + (20 - titleHeight) / 2, width: titleWidth, height: titleHeight))
+            if !suffix.isHidden {
+                let height = suffix.alignmentRect(forFrame: NSRect(origin: .zero, size: suffix.intrinsicContentSize)).height
+                suffix.frame = suffix.frame(forAlignmentRect: NSRect(x: 40 + titleWidth + 6, y: 6 + (20 - height) / 2, width: suffixWidth, height: height))
+            }
             if !detail.isHidden {
                 let height = detail.alignmentRect(forFrame: NSRect(origin: .zero, size: detail.intrinsicContentSize)).height
                 if !projectGlyph.isHidden {
