@@ -286,6 +286,7 @@ func audit() {
         return
     }
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_DESKTOP_ACTIONS_ONLY"] == "1" { auditDesktopActions(); return }
+    if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_HEADPHONE_ROUTE"] == "1" { auditHeadphoneRoute(); return }
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_REVIEW_ECHO"] == "1" { auditReviewEcho(); return }
     #if canImport(FoundationModels)
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PILL_ESCAPE"] {
@@ -4942,6 +4943,31 @@ func auditSpeechHelper() {
 }
 
 // Opt-in acoustic check: no permission prompts, transcription, files, or posts.
+func auditHeadphoneRoute() {
+    guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+        print("SKIP headphone route test: microphone permission required"); exit(77)
+    }
+    let audio = ReviewAudio()
+    defer { audio.stop() }
+    audio.conversation = true
+    // Reproduce the discrete VoiceProcessingIO format left by the previous input.
+    let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 9)!
+    let previous = AVAudioFormat(standardFormatWithSampleRate: 48000, channelLayout: layout)
+    audio.engine.connect(audio.engine.mainMixerNode, to: audio.engine.outputNode, format: previous)
+    audio.engine.mainMixerNode.outputVolume = 0
+    var ready = false
+    try! audio.start(cli: ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"]!) { ready = true }
+    guard audio.headphoneOutput else { print("SKIP headphone route test: select headphone output"); return }
+    let deadline = Date().addingTimeInterval(5)
+    while !ready && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    precondition(ready && !audio.engine.inputNode.isVoiceProcessingEnabled)
+    let playback = audio.engine.mainMixerNode.outputFormat(forBus: 0)
+    let hardware = audio.engine.outputNode.outputFormat(forBus: 0)
+    precondition(playback.sampleRate == hardware.sampleRate && playback.channelCount == hardware.channelCount,
+                 "Headphone playback retained the old voice-processing format: \(playback); hardware: \(hardware)")
+    print("PASS headphone recovery replaces the old nine-channel format with \(hardware)")
+}
+
 func auditReviewEcho() {
     guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
         print("SKIP physical echo test: this app does not have microphone permission."); exit(77)

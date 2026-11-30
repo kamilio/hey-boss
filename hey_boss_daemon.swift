@@ -7534,7 +7534,10 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
             throw StorageError(description: "No microphone available. Check Sound settings.")
         }
         // VoiceProcessingIO requires both client buses to agree, including with a USB input and built-in speakers.
-        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: cancelEcho ? source : nil)
+        // After disabling it, nil retains its discrete multichannel format, which can downmix to silence on a headset.
+        let playback = cancelEcho ? source : engine.outputNode.outputFormat(forBus: 0)
+        guard playback.sampleRate > 0, playback.channelCount > 0 else { throw StorageError(description: "No audio output available. Check Sound settings.") }
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: playback)
         let target = format
         let renderFormat = engine.mainMixerNode.outputFormat(forBus: 0)
         guard let renderConverter = microphoneConverter(from: renderFormat) else { throw StorageError(description: "Cannot read playback audio.") }
