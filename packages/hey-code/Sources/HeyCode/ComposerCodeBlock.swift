@@ -9,6 +9,14 @@ enum ComposerCodeBlock {
         var fence: String
         var range: NSRange { NSRange(location: opening.location, length: (closing.map(NSMaxRange) ?? NSMaxRange(body)) - opening.location) }
     }
+    struct Following {
+        let body: NSRange
+        let text: String
+        let contentStart: Int
+        var list: NSRange? = nil
+        var hasChildren = false
+        var hasMarks = false
+    }
     private static let blankTail = try! NSRegularExpression(pattern: #"\n[ \t]*\n[ \t]*$"#)
 
     static func containsSelection(_ text: NSString, selection: NSRange) -> Bool {
@@ -16,7 +24,7 @@ enum ComposerCodeBlock {
         return NSMaxRange(block.opening) < text.length && contains(selection, in: block.body)
     }
 
-    static func boundary(_ text: NSString, block: Block, selection: NSRange, keyCode: UInt16, nextBlock: Block?) -> Edit? {
+    static func boundary(_ text: NSString, block: Block, selection: NSRange, keyCode: UInt16, nextBlock: Block?, following: Following? = nil) -> Edit? {
         guard selection.length == 0, contains(selection, in: block.body) else { return nil }
         let start = block.body.location, end = NSMaxRange(block.body)
         switch keyCode {
@@ -37,25 +45,35 @@ enum ComposerCodeBlock {
             return Edit(range: block.range, text: text.substring(with: block.body),
                         selection: NSRange(location: block.opening.location, length: 0))
         case 117 where selection.location == end:
-            if block.body.length == 0 {
+            let plainList = following?.list != nil && following?.hasMarks == false
+            if block.body.length == 0 && !plainList {
                 var range = block.range
                 if NSMaxRange(range) < text.length { range.length += 1 }
                 else if range.location > 0 { range.location -= 1; range.length += 1 }
-                return Edit(range: range, text: "", selection: NSRange(location: range.location, length: 0))
+                let cursor = following.map { $0.contentStart - range.length } ?? range.location
+                return Edit(range: range, text: "", selection: NSRange(location: cursor, length: 0))
             }
             guard let closing = block.closing, NSMaxRange(closing) < text.length else {
                 return Edit(range: selection, text: "", selection: selection)
             }
-            let following = NSMaxRange(closing) + 1
+            let nextStart = NSMaxRange(closing) + 1
+            if let following, let list = following.list, following.hasMarks {
+                if following.hasChildren { return Edit(range: selection, text: "", selection: list) }
+                return Edit(range: NSRange(location: nextStart, length: following.body.location - nextStart), text: "", selection: selection)
+            }
             let nextBody: NSRange, nextEnd: Int
-            if let nextBlock, nextBlock.opening.location == following {
+            if let following {
+                nextBody = following.body; nextEnd = NSMaxRange(nextBody)
+            } else if let nextBlock, nextBlock.opening.location == nextStart {
                 nextBody = nextBlock.body; nextEnd = NSMaxRange(nextBlock.range)
             } else {
-                let newline = text.range(of: "\n", range: NSRange(location: following, length: text.length - following))
+                let newline = text.range(of: "\n", range: NSRange(location: nextStart, length: text.length - nextStart))
                 nextEnd = newline.location == NSNotFound ? text.length : newline.location
-                nextBody = NSRange(location: following, length: nextEnd - following)
+                nextBody = NSRange(location: nextStart, length: nextEnd - nextStart)
             }
-            let appended = text.substring(with: nextBody)
+            let appended = following?.text ?? text.substring(with: nextBody)
+            let retained = following?.list != nil && following?.hasChildren == true
+                ? "\n" + text.substring(with: NSRange(location: nextStart, length: nextBody.location - nextStart)) : ""
             let merged = text.substring(with: block.body) + appended
             let marker: unichar = block.fence.hasPrefix("`") ? 96 : 126
             var fenceLength = block.fence.utf16.count
@@ -74,15 +92,31 @@ enum ComposerCodeBlock {
                 let fence = String(repeating: block.fence.hasPrefix("`") ? "`" : "~", count: fenceLength)
                 let infoStart = block.opening.location + block.fence.utf16.count
                 let info = text.substring(with: NSRange(location: infoStart, length: NSMaxRange(block.opening) - infoStart))
-                let replacement = fence + info + "\n" + merged + "\n" + fence + close.substring(from: closeRun)
+                let replacement = fence + info + "\n" + merged + "\n" + fence + close.substring(from: closeRun) + retained
                 return Edit(range: NSRange(location: block.opening.location, length: nextEnd - block.opening.location), text: replacement,
                             selection: NSRange(location: selection.location + fenceLength - block.fence.utf16.count, length: 0))
             }
-            let replacement = appended + "\n" + text.substring(with: closing)
+            let replacement = appended + "\n" + text.substring(with: closing) + retained
             return Edit(range: NSRange(location: end, length: nextEnd - end), text: replacement, selection: selection)
         default:
             return nil
         }
+    }
+
+    /// A selected list node owns its serialization separator; an ordinary text selection does not.
+    static func replaceList(selection: NSRange, with replacement: String, previous: Block,
+                            following: (start: Int, contentStart: Int)?) -> Edit {
+        if let following {
+            let range = NSRange(location: selection.location, length: following.start - selection.location)
+            let value = replacement.isEmpty ? "" : replacement + "\n"
+            let cursor = replacement.isEmpty ? following.contentStart - range.length : selection.location + replacement.utf16.count
+            return Edit(range: range, text: value, selection: NSRange(location: cursor, length: 0))
+        }
+        if !replacement.isEmpty {
+            return Edit(range: selection, text: replacement, selection: NSRange(location: selection.location + replacement.utf16.count, length: 0))
+        }
+        return Edit(range: NSRange(location: selection.location - 1, length: selection.length + 1), text: "",
+                    selection: NSRange(location: NSMaxRange(previous.body), length: 0))
     }
 
     static func newline(_ text: NSString, selection: NSRange) -> Edit? {

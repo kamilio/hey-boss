@@ -99,7 +99,7 @@ final class ComposerHeadingTests: XCTestCase {
         markdown.setHeadingLiteral(at: 6, false)
         XCTAssertEqual(try paragraph(2).paragraphSpacing, 0)
         XCTAssertEqual(secondLineTop(), headingTop, accuracy: 0.75)
-        markdown.resetHeadingInput()
+        markdown.resetInputState()
 
         editor.string = "# One"; markdown.finishEditing()
         XCTAssertEqual(try paragraph(2).paragraphSpacingBefore, 0); XCTAssertEqual(try paragraph(2).paragraphSpacing, 0)

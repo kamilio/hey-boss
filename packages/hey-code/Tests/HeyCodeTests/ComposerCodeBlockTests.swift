@@ -29,6 +29,25 @@ final class ComposerCodeBlockTests: XCTestCase {
         XCTAssertEqual(applying(edit, to: text), after, before, file: file, line: line)
     }
 
+    private func assertFollowing(_ before: String, body: String, visible: String, marks: Bool = false, list: Bool = false,
+                                 children: Bool = false, contentOffset: Int = 0, after: String,
+                                 file: StaticString = #filePath, line: UInt = #line) throws {
+        let (text, selection) = source(before)
+        let block = try XCTUnwrap(ComposerCodeBlock.block(text, selection: selection), file: file, line: line)
+        let start = NSMaxRange(block.range) + 1
+        let range = text.range(of: body, options: .literal, range: NSRange(location: start, length: text.length - start))
+        XCTAssertNotEqual(range.location, NSNotFound, file: file, line: line)
+        guard range.location != NSNotFound else { return }
+        let parsed = ComposerList.parse(text, range: NSRange(location: start, length: text.length - start))
+        var listRange: NSRange?
+        if list { listRange = try XCTUnwrap(parsed.groups.first?.range, file: file, line: line) }
+        let target = ComposerCodeBlock.Following(body: range, text: visible, contentStart: range.location + contentOffset,
+                                               list: listRange,
+                                               hasChildren: children, hasMarks: marks)
+        let edit = try XCTUnwrap(ComposerCodeBlock.boundary(text, block: block, selection: selection, keyCode: 117, nextBlock: nil, following: target), file: file, line: line)
+        XCTAssertEqual(applying(edit, to: text), after, before, file: file, line: line)
+    }
+
     func testCodeBoundaryArrowsCreateOrSelectAdjacentParagraphs() throws {
         try assertBoundary("```swift\n|let x\n```", key: 126, after: "|\n```swift\nlet x\n```")
         for (before, after) in [
@@ -59,11 +78,90 @@ final class ComposerCodeBlockTests: XCTestCase {
             ("```\n|", "|"),
             ("```\na|\n```", "```\na|\n```"),
             ("```\na|", "```\na|"),
-            ("~~~js\na|\n~~~~ \t\n🦀 **b**\nafter", "~~~js\na|🦀 **b**\n~~~~ \t\nafter"),
+            ("~~~js\na|\n~~~~ \t\n🦀 b\nafter", "~~~js\na|🦀 b\n~~~~ \t\nafter"),
             ("```swift\na|\n```\n~~~js\nb\nc\n~~~\nafter", "```swift\na|b\nc\n```\nafter"),
             ("```swift\na|\n```\n~~~js\nb", "```swift\na|b\n```"),
             ("```\na|\n```\n\nafter", "```\na|\n```\nafter"),
         ] { try assertBoundary(before, key: 117, after: after) }
+    }
+
+    func testForwardDeleteAppendsVisibleParagraphAndHeadingText() throws {
+        try assertFollowing("~~~js\na|\n~~~~ \t\n🦀 **b**\nafter", body: "🦀 **b**", visible: "🦀 b", marks: true,
+                            after: "~~~js\na|🦀 b\n~~~~ \t\nafter")
+        try assertFollowing("```swift\ncode|\n```\n## **bold** `call`", body: "**bold** `call`", visible: "bold call", marks: true, contentOffset: 2,
+                            after: "```swift\ncode|bold call\n```")
+        try assertFollowing("```swift\ncode|\n```\n## heading\nafter", body: "heading", visible: "heading",
+                            after: "```swift\ncode|heading\n```\nafter")
+        try assertFollowing("```swift\n``|\n```\n## `", body: "`", visible: "`",
+                            after: "````swift\n``|`\n````")
+    }
+
+    func testForwardDeleteJoinsOnlyFirstPlainListParagraph() throws {
+        try assertFollowing("```swift\ncode|\n```\n- first\n- second", body: "first", visible: "first", list: true,
+                            after: "```swift\ncode|first\n```\n- second")
+        try assertFollowing("```swift\ncode|\n```\n- first\n  - child\n  - nextchild\n- second", body: "first", visible: "first", list: true, children: true,
+                            after: "```swift\ncode|first\n```\n- \n  - child\n  - nextchild\n- second")
+        try assertFollowing("```swift\n|```\n- first\n  - child\n- second", body: "first", visible: "first", list: true, children: true,
+                            after: "```swift\n|first\n```\n- \n  - child\n- second")
+        try assertFollowing("~~~js\ncode|\n~~~~ \t\n- [x] first\n- [ ] second", body: "first", visible: "first", list: true,
+                            after: "~~~js\ncode|first\n~~~~ \t\n- [ ] second")
+    }
+
+    func testForwardDeleteLiftsRichListParagraphOrSelectsItsContainer() throws {
+        try assertFollowing("```swift\ncode|\n```\n- **bold** `call`\n- second", body: "**bold** `call`", visible: "bold call", marks: true, list: true, contentOffset: 2,
+                            after: "```swift\ncode|\n```\n**bold** `call`\n- second")
+        try assertFollowing("```swift\ncode|\n```\n- **bold** `call`\n  - child\n- second", body: "**bold** `call`", visible: "bold call", marks: true, list: true, children: true, contentOffset: 2,
+                            after: "```swift\ncode\n```\n‹- **bold** `call`\n  - child\n- second›")
+        try assertFollowing("```swift\n|```\n- **bold** `call`\n- second", body: "**bold** `call`", visible: "bold call", marks: true, list: true, contentOffset: 2,
+                            after: "- **|bold** `call`\n- second")
+    }
+
+    func testEmptyCodeDeletionSelectsFirstVisibleCharacterOfFollowingText() throws {
+        try assertFollowing("```swift\n|```\nplain", body: "plain", visible: "plain", after: "|plain")
+        try assertFollowing("```swift\n|```\n**bold**", body: "**bold**", visible: "bold", marks: true, contentOffset: 2, after: "**|bold**")
+        try assertFollowing("before\n```swift\n|```\n## **bold**", body: "**bold**", visible: "bold", marks: true, contentOffset: 2,
+                            after: "before\n## **|bold**")
+    }
+
+    func testDeletingSelectedListOwnsItsSeparatorAndSelectsAdjacentBody() throws {
+        let prefix = "```\nc\n```\n", list = "- **bold** `call`\n  - child\n- last"
+        let cases: [(suffix: String, start: Int?, contentOffset: Int, after: String)] = [
+            ("", nil, 0, "```\nc|\n```"),
+            ("\n\nafter", 2, 0, "```\nc\n```\n|after"),
+            ("\n\n**bold**", 2, 2, "```\nc\n```\n**|bold**"),
+            ("\n## **bold**", 1, 5, "```\nc\n```\n## **|bold**"),
+            ("\n- [ ] next", 1, 6, "```\nc\n```\n- [ ] |next"),
+            ("\n```\nnext\n```", 1, 4, "```\nc\n```\n```\n|next\n```"),
+            ("\n", 1, 0, "```\nc\n```\n|"),
+        ]
+        for fixture in cases {
+            let text = (prefix + list + fixture.suffix) as NSString
+            let selection = NSRange(location: prefix.utf16.count, length: list.utf16.count)
+            let previous = try XCTUnwrap(ComposerCodeBlock.block(text, selection: NSRange(location: 0, length: 0)))
+            let following = fixture.start.map { offset in (start: NSMaxRange(selection) + offset, contentStart: NSMaxRange(selection) + offset + fixture.contentOffset) }
+            let edit = ComposerCodeBlock.replaceList(selection: selection, with: "", previous: previous, following: following)
+            XCTAssertEqual(applying(edit, to: text), fixture.after, fixture.suffix)
+        }
+    }
+
+    func testReplacingSelectedListKeepsOnlyActualParagraphBreaks() throws {
+        let prefix = "```\nc\n```\n", list = "- **bold** `call`\n  - child\n- last"
+        let cases: [(suffix: String, start: Int?, replacement: String, after: String)] = [
+            ("", nil, "replacement", "```\nc\n```\nreplacement|"),
+            ("\n\nafter", 2, "replacement", "```\nc\n```\nreplacement|\nafter"),
+            ("\n## heading", 1, "replacement", "```\nc\n```\nreplacement|\n## heading"),
+            ("\n", 1, "replacement", "```\nc\n```\nreplacement|\n"),
+            ("\n\nafter", 2, "one\ntwo", "```\nc\n```\none\ntwo|\nafter"),
+            ("\n\nafter", 2, "🦀 café", "```\nc\n```\n🦀 café|\nafter"),
+        ]
+        for fixture in cases {
+            let text = (prefix + list + fixture.suffix) as NSString
+            let selection = NSRange(location: prefix.utf16.count, length: list.utf16.count)
+            let previous = try XCTUnwrap(ComposerCodeBlock.block(text, selection: NSRange(location: 0, length: 0)))
+            let following = fixture.start.map { offset in (start: NSMaxRange(selection) + offset, contentStart: NSMaxRange(selection) + offset) }
+            let edit = ComposerCodeBlock.replaceList(selection: selection, with: fixture.replacement, previous: previous, following: following)
+            XCTAssertEqual(applying(edit, to: text), fixture.after, fixture.suffix)
+        }
     }
 
     func testCodeBoundaryLeavesInteriorCaretsSelectionsAndOtherKeysToEditor() throws {
