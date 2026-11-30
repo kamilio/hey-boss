@@ -64,6 +64,7 @@ fn machine(value: &Value, workers: Option<&Vec<Value>>) -> Value {
         .retain(|_, error| error.is_string());
     result["database_errors"] = errors;
     result["peer_sync"] = value.get("peer_sync").cloned().unwrap_or(Value::Null);
+    result["pressure"] = value.get("pressure").cloned().unwrap_or(Value::Null);
     result["jobs"] = value.get("jobs").cloned().unwrap_or(Value::Null);
     result["worker_count"] = json!(workers.map(Vec::len));
     result["workers_omitted"] = json!(workers.map(|w| w.len().saturating_sub(20)));
@@ -237,7 +238,7 @@ impl Supervisor {
         if matches!(view, "summary" | "machines") {
             // Supervisor changes are already authoritative. Its outbox is a
             // replication journal, not a queue awaiting supervisor acceptance.
-            let local = json!({"sync":local_sync,"last_sync":local_sync["last_exchange"],"host":"local","hostname":crate::issues::identity::host(),"node":self.ctx.node,"role":"supervisor","state":"connected","heartbeat":state.local_updated,"pending":0,"conflicts":conflicts,"build":state.build,"jobs":state.machines.get("local").map(|m| &m["jobs"])});
+            let local = json!({"pressure":state.pressure,"sync":local_sync,"last_sync":local_sync["last_exchange"],"host":"local","hostname":crate::issues::identity::host(),"node":self.ctx.node,"role":"supervisor","state":"connected","heartbeat":state.local_updated,"pending":0,"conflicts":conflicts,"build":state.build,"jobs":state.machines.get("local").map(|m| &m["jobs"])});
             let machines: Vec<_> = std::iter::once((&local, Some(&state.local)))
                 .chain(
                     state

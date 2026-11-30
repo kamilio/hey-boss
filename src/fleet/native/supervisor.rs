@@ -28,6 +28,7 @@ struct State {
     machines: BTreeMap<String, Value>,
     local: Vec<Value>,
     local_updated: f64,
+    pressure: Value,
     chief_ownership: Vec<crate::chief_ownership::Assignment>,
     events: VecDeque<Value>,
     sequence: u64,
@@ -79,6 +80,7 @@ impl Supervisor {
                 machines,
                 local,
                 local_updated: now(),
+                pressure: Value::Null,
                 chief_ownership,
                 events: VecDeque::new(),
                 sequence: 0,
@@ -135,7 +137,8 @@ impl Supervisor {
                 .entry(host.into())
                 .or_insert_with(|| json!({"host":host}));
             let changed = fields.iter().any(|(key, value)| {
-                !matches!(key.as_str(), "heartbeat" | "last_sync") && m.get(key) != Some(value)
+                !matches!(key.as_str(), "heartbeat" | "last_sync" | "pressure")
+                    && m.get(key) != Some(value)
             });
             m.as_object_mut().unwrap().extend(fields.clone());
             state.machines_dirty |= changed;
@@ -145,7 +148,7 @@ impl Supervisor {
         // Pure liveness never waits for SQLite, including after a failed save.
         if fields
             .keys()
-            .any(|key| !matches!(key.as_str(), "heartbeat" | "last_sync"))
+            .any(|key| !matches!(key.as_str(), "heartbeat" | "last_sync" | "pressure"))
         {
             self.save_machines()?;
         }
@@ -221,6 +224,7 @@ impl Supervisor {
         let state = self.state.lock().unwrap();
         let mut local = json!({"host":"local","hostname":crate::issues::identity::host(),"node":self.ctx.node,"role":"supervisor","state":"connected","heartbeat":state.local_updated,"pending":0,"build":state.build});
         local["sync"] = local_sync;
+        local["pressure"] = state.pressure.clone();
         local["last_sync"] = local["sync"]["last_exchange"].clone();
         local["jobs"] = state
             .machines
@@ -1419,6 +1423,11 @@ impl Supervisor {
                     )?;
                 }
                 Some("heartbeat") => {
+                    let mut pressure = message["pressure"].clone();
+                    if pressure.is_object() {
+                        pressure["observed_at"] = json!(now());
+                    }
+                    self.update(host, json!({"pressure":pressure}))?;
                     self.update(host, json!({"utility_error":message["utility_error"]}))?;
                     history.receive(&mut message, incremental_history)?;
                     if hello["capabilities"]["job_execution"] == true {
@@ -1844,6 +1853,9 @@ impl Supervisor {
         }
     }
     fn observe_local(&self) -> Result<()> {
+        // Sampling is independent of worker/database health and never writes SQLite.
+        let pressure = crate::health::pressure::sample();
+        self.state.lock().unwrap().pressure = pressure;
         // Read acknowledgment before worker state: a revoked worker cannot
         // start between the status observation and this acknowledgment.
         let chief_ownership = crate::chief_ownership::read(&self.ctx.db()?)?;
@@ -3069,6 +3081,7 @@ done"#
                 machines: BTreeMap::new(),
                 local: vec![],
                 local_updated: 0.0,
+                pressure: Value::Null,
                 chief_ownership: vec![],
                 events: VecDeque::new(),
                 sequence: 0,
@@ -4543,6 +4556,22 @@ done"#
             .unwrap();
         assert!(app.observe_local().is_err());
         assert_eq!(app.state.lock().unwrap().local_updated, 0.0);
+    }
+
+    #[test]
+    fn pressure_flows_through_status_without_persisting_every_sample() {
+        let (_directory, app) = test_supervisor();
+        app.update("peer", json!({"node":"peer", "state":"connected"}))
+            .unwrap();
+        let pressure = json!({"kinds":["cpu"],"since":100,"observed_at":115});
+        app.update("peer", json!({"pressure":pressure})).unwrap();
+        app.state.lock().unwrap().pressure = pressure.clone();
+        let status = app.status_request(&json!({"view":"summary"})).unwrap();
+        let machines = status["machines"].as_array().unwrap();
+        assert_eq!(machines.len(), 2);
+        assert!(machines.iter().all(|m| m["pressure"] == pressure));
+        let saved = replica::state_get(&app.ctx.db().unwrap(), "machines", json!({})).unwrap();
+        assert!(saved["peer"]["pressure"].is_null());
     }
 
     #[test]

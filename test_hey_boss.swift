@@ -14,6 +14,7 @@ func audit() {
     setbuf(stdout, nil)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_HOST_PRESSURE"] == "1" { auditHostPressure(); return }
     if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_T3_WATCH"] {
         let root = URL(fileURLWithPath: path)
         let target = try! JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("thread.json"))) as! [String: String]
@@ -398,6 +399,7 @@ func audit() {
     auditArtifactLibrary()
     auditIssuesShortcut()
     auditSecretInput()
+    auditHostPressure()
     auditNotificationReplay()
     auditPaging()
     if ProcessInfo.processInfo.environment["HEY_BOSS_PERFORMANCE"] == "1" { auditPerformance(); return }
@@ -1950,6 +1952,86 @@ final class AgentPreviewController: NSObject {
         overview.remote = [:]
         overview.rebuild()
     }
+}
+
+func auditHostPressure() {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".pressure-audit-" + UUID().uuidString)
+    try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try! FileManager.default.removeItem(at: root) }
+    let path = root.appendingPathComponent("history.db").path
+    var store = try! Store(path)
+    store.notificationsMuted = { false }
+    var shown: [Record] = [], removed: [String] = []
+    store.show = { shown.append($0) }; store.removeMany = { removed += $0 }
+    let cpu = HostPressureNotice(host: "node-a", label: "test-machine", kinds: ["cpu"], since: 100)
+    try! store.synchronizePressure([cpu, cpu])
+    let original = shown.last!
+    for _ in 0..<10 { try! store.synchronizePressure([cpu]) }
+    precondition(shown.count == 1 && (try! store.database.pendingCount()) == 1, "Repeated samples must not duplicate or redraw")
+    precondition(original.autoclose == nil, "Live warnings cannot expire on a timer")
+    let ui = Interface(present: false)
+    ui.add(original)
+    precondition(ui.cards.count == 1 && ui.cards[0].timer == nil)
+    if let directory = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SNAPSHOT_DIR"] {
+        for dark in [false, true] {
+            let card = Card(original, open: {}, openURL: { _ in }, complete: { _, _ in })
+            card.configure(grouped: false)
+            let canvas = AuditCanvas(frame: NSRect(x: 0, y: 0, width: card.view.frame.width + 32, height: card.view.frame.height + 32))
+            card.view.frame.origin = NSPoint(x: 16, y: 16); card.view.drawsSurface = false; canvas.addSubview(card.view)
+            let window = NSWindow(contentRect: canvas.bounds, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false; window.contentView = canvas; window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            canvas.layoutSubtreeIfNeeded()
+            let bitmap = canvas.bitmapImageRepForCachingDisplay(in: canvas.bounds)!
+            canvas.cacheDisplay(in: canvas.bounds, to: bitmap)
+            try! bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: directory).appendingPathComponent("pressure-\(dark ? "dark" : "light").png"))
+            window.close()
+        }
+    }
+    store = try! Store(path); store.notificationsMuted = { false }; store.show = { shown.append($0) }; store.removeMany = { removed += $0 }
+    store.restore()
+    precondition(shown.count == 1, "Restart must not flash a stale warning")
+    try! store.synchronizePressure([cpu])
+    precondition(shown.count == 2 && shown.last!.taskID == original.taskID, "Fresh state restores the same card")
+    let memory = HostPressureNotice(host: "node-a", label: "test-machine", kinds: ["memory"], since: 120)
+    try! store.synchronizePressure([memory])
+    precondition(removed.contains(original.taskID) && (try! store.database.get(original.taskID)).status == "ok")
+    precondition((try! store.database.pendingCount()) == 1 && shown.last!.pressureEpisode == memory.episode)
+    try! store.dismissRecords([shown.last!.taskID])
+    let count = shown.count
+    try! store.synchronizePressure([memory])
+    store = try! Store(path); store.notificationsMuted = { false }; store.show = { shown.append($0) }
+    try! store.synchronizePressure([memory])
+    precondition(shown.count == count, "Manual dismissal lasts through restarts for this episode")
+    try! store.synchronizePressure([])
+    let recurrence = HostPressureNotice(host: "node-a", label: "test-machine", kinds: ["memory"], since: 200)
+    let other = HostPressureNotice(host: "node-b", label: "other-machine", kinds: ["disk"], since: 200)
+    try! store.synchronizePressure([recurrence, other])
+    precondition((try! store.database.pendingCount()) == 2)
+    try! store.synchronizePressure([other])
+    precondition((try! store.database.pending()).map(\.pressureHost) == ["node-b"], "Recovery clears only the recovered machine")
+    try! store.synchronizePressure([])
+    precondition((try! store.database.pendingCount()) == 0)
+    try! store.synchronizePressure([other])
+    precondition((try! store.database.pendingCount()) == 1, "Fresh telemetry restores an automatically hidden episode")
+    try! store.synchronizePressure([])
+    let receiver = HostPressureNotifications()
+    var notices: [HostPressureNotice] = []
+    receiver.update = { notices = $0 }
+    func sample(_ kinds: [String], at: Double) -> [String: Any] {
+        ["machines": [["node":"node-a", "hostname":"test-machine", "state":"connected", "pressure":["kinds":kinds, "since":100.0, "observed_at":at]]]]
+    }
+    let start = receiver.started
+    receiver.receive(sample(["cpu"], at: 100), now: start, wallTime: 100)
+    precondition(notices.count == 1)
+    receiver.receive(nil, now: start + 10, wallTime: 110)
+    precondition(notices.count == 1, "Brief disconnection must not flicker")
+    receiver.receive(sample(["cpu"], at: 100), now: start + 20, wallTime: 120)
+    receiver.receive(sample(["cpu"], at: 100), now: start + 31, wallTime: 131)
+    precondition(notices.isEmpty, "Stale samples cannot keep a warning open")
+    receiver.receive(sample(["cpu"], at: 140), now: start + 40, wallTime: 140)
+    receiver.receive(sample([], at: 145), now: start + 45, wallTime: 145)
+    precondition(notices.isEmpty, "Confirmed recovery immediately dismisses")
+    print("PASS host pressure: deduplication, replacement, recovery, recurrence, restart, dismissal, stale samples, and persistent cards")
 }
 
 /// Exercise the native receiver, including its durable state and actual reply sockets.

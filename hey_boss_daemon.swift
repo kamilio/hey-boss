@@ -259,6 +259,9 @@ struct Record: Codable {
     var agentMuted: Bool?
     var page: Bool?
     var issue: IssueReference?
+    var pressureHost: String?
+    var pressureEpisode: String?
+    var pressureResolved: Bool?
 
     var isLocalSource: Bool { sourceHost == "This Mac" }
     var sourceLabel: String {
@@ -557,6 +560,8 @@ final class Store {
         do {
             let muted = notificationsMuted()
             for var row in try database.pending() {
+                // Live warnings are restored only after a fresh host sample.
+                if row.pressureHost != nil { continue }
                 if let expiry = row.expiresAt, expiry <= Date().timeIntervalSince1970 { complete(row.taskID, nil) }
                 else {
                     if row.page != true {
@@ -590,6 +595,51 @@ final class Store {
             refreshPendingCount()
             if row.quietHoursMuted != true { show(row) }
         }
+    }
+    var presentedPressure = Set<String>()
+    func synchronizePressure(_ notices: [HostPressureNotice]) throws {
+        let current = Dictionary(notices.map { ($0.host, $0) }, uniquingKeysWith: { first, _ in first })
+        let pending = try database.pending().filter { $0.pressureHost != nil }
+        presentedPressure.formIntersection(pending.map(\.taskID))
+        if pending.isEmpty && current.isEmpty { return }
+        var removed: [String] = [], shown: [Record] = [], changed = false
+        try database.transaction {
+            for var row in pending where current[row.pressureHost!]?.episode != row.pressureEpisode {
+                row.status = "ok"; row.completedAt = Date().timeIntervalSince1970
+                row.pressureResolved = true
+                try database.save(row); removed.append(row.taskID)
+            }
+            for notice in current.values.sorted(by: { $0.host < $1.host }) {
+                let receipt = (source: "host-pressure", id: notice.episode, fingerprint: notice.episode)
+                let row: Record
+                if var saved = try database.replay(receipt) {
+                    // Lost telemetry may hide a still-active episode. Reuse its card
+                    // on reconnect, while preserving an explicit user dismissal.
+                    if saved.pressureResolved == true {
+                        saved.status = "pending"; saved.completedAt = nil; saved.pressureResolved = false
+                        try database.save(saved)
+                        changed = true
+                    }
+                    row = saved
+                }
+                else {
+                    var created = Record(taskID: UUID().uuidString.lowercased(), kind: "alert", question: notice.message, project: notice.label, title: notice.title, description: "", options: [], autoclose: nil, linkURL: nil, linkLabel: nil, createdAt: Date().timeIntervalSince1970, status: "pending")
+                    created.pressureHost = notice.host; created.pressureEpisode = notice.episode
+                    created.sourceKnown = true; created.sourceHost = notice.label
+                    created.severity = "warning"; created.icon = "desktopcomputer"
+                    created.quietHoursMuted = notificationsMuted()
+                    try database.save(created); try database.saveReceipt(receipt, taskID: created.taskID)
+                    changed = true
+                    row = created
+                }
+                if row.status == "pending", row.quietHoursMuted != true, !presentedPressure.contains(row.taskID) { shown.append(row) }
+            }
+        }
+        presentedPressure.subtract(removed)
+        // Commit the replacement first; remove the obsolete card before showing its successor.
+        if !removed.isEmpty { removeMany(removed) }
+        for row in shown { presentedPressure.insert(row.taskID); show(row) }
+        if changed || !removed.isEmpty { refreshPendingCount() }
     }
     func process(_ request: Request, _ reply: Reply) throws {
         func invalid(_ message: String) -> StorageError { StorageError(description: message) }
@@ -5287,6 +5337,81 @@ final class FleetSyncController {
             onMain { self?.loading = false; self?.update(value) }
         }
     }
+}
+
+struct HostPressureNotice {
+    let host: String
+    let label: String
+    let kinds: [String]
+    let since: Double
+    var episode: String { "\(host):\(since):\(kinds.joined(separator: ","))" }
+    var title: String {
+        if kinds.contains("memory") { return "Memory pressure" }
+        if kinds.contains("disk") { return "Low disk space" }
+        return "Overloaded"
+    }
+    var message: String {
+        kinds.map {
+            switch $0 {
+            case "memory": return "Work is waiting for memory. Closing unused apps or stopping a large job can help."
+            case "disk": return "Disk space is critically low. Remove files or worktrees you no longer need."
+            case "io": return "Work is waiting on disk reads and writes."
+            default: return "Work is waiting for a free CPU, so agents and builds run slowly."
+            }
+        }.joined(separator: " ")
+    }
+}
+
+final class HostPressureNotifications {
+    let queue = DispatchQueue(label: "hey-boss.host-pressure", qos: .utility)
+    var timer: DispatchSourceTimer?
+    var latest: [String: (notice: HostPressureNotice, received: Double)] = [:]
+    let started = ProcessInfo.processInfo.systemUptime
+    var update: ([HostPressureNotice]) -> Void = { _ in }
+
+    func receive(_ value: [String: Any]?, now: Double = ProcessInfo.processInfo.systemUptime, wallTime: Double = Date().timeIntervalSince1970) {
+        for machine in value?["machines"] as? [[String: Any]] ?? [] {
+            guard machine["state"] as? String == "connected",
+                  let host = machine["node"] as? String,
+                  let pressure = machine["pressure"] as? [String: Any],
+                  let observed = pressure["observed_at"] as? Double, observed.isFinite,
+                  abs(wallTime - observed) <= 30,
+                  let since = pressure["since"] as? Double, since.isFinite,
+                  let kinds = pressure["kinds"] as? [String] else { continue }
+            let known = ["memory", "cpu", "io", "disk"].filter { kinds.contains($0) }
+            if known.isEmpty { latest.removeValue(forKey: host); continue }
+            let label = machine["hostname"] as? String ?? machine["host"] as? String ?? host
+            latest[host] = (HostPressureNotice(host: host, label: label, kinds: known, since: since), now - max(0, wallTime - observed))
+        }
+        latest = latest.filter { now - $0.value.received < 30 }
+        // Allow the first connection to recover before retiring saved warnings.
+        if value != nil || now - started >= 30 { update(latest.values.map(\.notice)) }
+    }
+
+    func start(cli: String) {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: 5, leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let value: [String: Any]? = try? {
+                let process = Process(); process.executableURL = URL(fileURLWithPath: cli)
+                process.arguments = ["fleet", "status", "--json", "--limit", "100"]
+                process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+                let pipe = Pipe(); process.standardOutput = pipe; process.standardError = FileHandle.nullDevice
+                defer { try? pipe.fileHandleForReading.close() }
+                try process.run()
+                let timeout = DispatchWorkItem { if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) } }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 4, execute: timeout)
+                defer { timeout.cancel(); if process.isRunning { process.terminate() } }
+                let data = try readScannerOutput(pipe.fileHandleForReading); process.waitUntilExit()
+                guard process.terminationStatus == 0 else { throw StorageError(description: "Host pressure unavailable") }
+                return try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            }()
+            self.receive(value)
+        }
+        self.timer = timer; timer.resume()
+    }
+    deinit { timer?.cancel() }
 }
 
 final class AgentsOverview: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuItemValidation, NSWindowDelegate, NSMenuDelegate {
@@ -12478,6 +12603,13 @@ struct Daemon {
         connectNotificationActions(store, ui)
         store.pendingChanged = { count in onMain { overview.updateInboxCount(count) } }
         store.queue.async { store.restore() }
+        let pressure = HostPressureNotifications()
+        pressure.update = { notices in
+            store.queue.async {
+                do { try store.synchronizePressure(notices) } catch { reportFailure(error) }
+            }
+        }
+        if let cli = ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"] { pressure.start(cli: cli) }
         var sockets: UnsafeMutablePointer<Int32>?
         var count = 0
         guard launchActivateSocket("Listener", &sockets, &count) == 0, count == 1, let activated = sockets else {
@@ -12600,7 +12732,7 @@ struct Daemon {
                 }
             }
         }
-        withExtendedLifetime(quietTimer) { app.run() }
+        withExtendedLifetime((quietTimer, pressure)) { app.run() }
         #endif
     }
 }
