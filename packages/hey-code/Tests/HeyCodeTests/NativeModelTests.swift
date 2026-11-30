@@ -48,6 +48,36 @@ final class NativeModelTests: XCTestCase {
             XCTAssertEqual(try calls(directory), ["codex", "claude"].map { ["agent", "models", "--host", "owner-node", "--cwd", "/requested/project", "--provider", $0] })
         }
     }
+    func testImportedLocalProjectCanChooseModelsWithoutFleetConfiguration() async throws {
+        let (store, execution, directory) = try await fixture()
+        let source = directory.appendingPathComponent("local-session.jsonl")
+        let record: [String: Any] = ["type": "session_meta", "payload": ["id": "local-session", "cwd": directory.path]]
+        var data = try JSONSerialization.data(withJSONObject: record)
+        data.append(10); try data.write(to: source)
+        let imported = try await store.json(["op": "import", "provider": "codex", "path": source.path, "ownerNodeId": "owner-node"])
+        let detail: ThreadDetail = try await store.call(["op": "thread", "id": try XCTUnwrap(imported["threadId"] as? String)])
+        let project = try XCTUnwrap(detail.thread?.projectId)
+        let id = try await execution.newThread(project: project)
+        _ = try await execution.synchronizeTargets()
+        try response(["node_id": "actual-local-node"], at: directory)
+        for provider in ["codex", "claude"] {
+            try await execution.configureProvider(id, provider: provider)
+            let catalog = try await execution.modelCatalog(project: project, provider: provider)
+            XCTAssertEqual(catalog.node, "", "Keep the local target's stored identity for the atomic selection guard")
+            XCTAssertEqual(catalog.cwd, directory.path)
+            XCTAssertEqual(catalog.models.map(\.id), ["\(provider)-model"])
+            try await execution.configureModel(id, provider: provider, model: "\(provider)-model", node: catalog.node, cwd: catalog.cwd)
+            let selected: ThreadDetail = try await store.call(["op": "thread", "id": id])
+            XCTAssertEqual(selected.thread?.model, "\(provider)-model")
+        }
+        XCTAssertEqual(try calls(directory).filter { $0.starts(with: ["agent", "models"]) }, ["codex", "claude"].map {
+            ["agent", "models", "--host", "local", "--cwd", directory.path, "--provider", $0]
+        })
+        XCTAssertFalse(try calls(directory).contains { $0.starts(with: ["agent", "session"]) })
+        try response(["node_id": ""], at: directory)
+        do { _ = try await execution.modelCatalog(project: project, provider: "codex", refresh: true); XCTFail("The local harness must report its machine identity") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("execution owner")) }
+    }
     func testSharedDiscoverySurvivesCancelledWaiterAndBoundsActiveProcesses() async throws {
         let (store, execution, directory) = try await fixture()
         try Data("0.8".utf8).write(to: directory.appendingPathComponent("models-delay-codex"))

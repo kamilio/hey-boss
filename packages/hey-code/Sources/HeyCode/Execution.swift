@@ -162,7 +162,7 @@ public actor NativeAgentExecution {
         let result = try await store.json(["op": "executionTarget", "projectId": project])
         guard ["codex", "claude"].contains(provider),
               let target = result["target"] as? [String: Any], target["available"] as? Bool == true,
-              let node = target["nodeId"] as? String, !node.isEmpty,
+              let node = target["nodeId"] as? String, !node.isEmpty || target["host"] as? String == "local",
               let cwd = target["cwd"] as? String, cwd.hasPrefix("/") else {
             throw CodeError(message: "This project's execution host is unavailable.")
         }
@@ -200,12 +200,13 @@ public actor NativeAgentExecution {
     }
     private func discoverModels(_ owner: ModelCatalogOwner, refresh: Bool) async throws -> NativeModelCatalog {
         let deadline = Date().addingTimeInterval(60)
-        var arguments = ["agent", "models", "--host", owner.node, "--cwd", owner.cwd, "--provider", owner.provider]
+        var arguments = ["agent", "models", "--host", owner.node.isEmpty ? "local" : owner.node, "--cwd", owner.cwd, "--provider", owner.provider]
         if refresh { arguments.append("--refresh") }
         while true {
             let response = try await run(arguments, input: [:])
             if arguments.last == "--refresh" { arguments.removeLast() }
-            guard response["node_id"] as? String == owner.node, response["provider"] as? String == owner.provider,
+            guard let node = response["node_id"] as? String, !node.isEmpty, owner.node.isEmpty || node == owner.node,
+                  response["provider"] as? String == owner.provider,
                   let cwd = response["cwd"] as? String, cwd.hasPrefix("/"),
                   let pending = response["pending"] as? NSNumber, CFGetTypeID(pending) == CFBooleanGetTypeID() else {
                 throw CodeError(message: "The model catalog did not match its execution owner.")

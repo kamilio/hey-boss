@@ -163,7 +163,8 @@ impl Store {
                 let id = string(v, "threadId")?;
                 let provider = string(v, "provider")?;
                 let model = string(v, "model")?;
-                let node = string(v, "nodeId")?;
+                // Imported local projects deliberately have no fleet node identity.
+                let node = v["nodeId"].as_str().ok_or("Missing nodeId")?;
                 let cwd = string(v, "cwd")?;
                 if !["codex", "claude"].contains(&provider)
                     || model.is_empty()
@@ -195,7 +196,7 @@ impl Store {
                         "The chat provider changed; reload its models before selecting".into(),
                     );
                 }
-                let same_target: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN execution_targets e ON e.project_id=t.project_id WHERE t.id=?1 AND e.node_id=?2 AND e.cwd=?3)",params![id,node,cwd],|r|r.get(0))?;
+                let same_target: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN execution_targets e ON e.project_id=t.project_id WHERE t.id=?1 AND e.node_id=?2 AND e.cwd=?3 AND (e.node_id!='' OR e.host='local'))",params![id,node,cwd],|r|r.get(0))?;
                 if !same_target {
                     return Err(
                         "The chat owning checkout changed; reload its models before selecting"
@@ -1168,12 +1169,14 @@ mod tests {
     fn fresh_models_preserve_drafts_and_freeze_when_bound() {
         let mut s = setup();
         s.call(&json!({"op":"executionTargets","items":[{"id":"local-model","host":"local","node_id":"local-node","cwd":"/work/local","repository":"owner/local","title":"Local","local":true}]})).unwrap();
-        for (id, project) in [("local-model", "local-model"), ("remote-model", "target")] {
-            let (node, cwd) = if id == "local-model" {
-                ("local-node", "/work/local")
-            } else {
-                ("server-node", "/srv/repo")
-            };
+        s.call(&json!({"op":"write","projects":[{"id":"import-project","title":"Local history"}]}))
+            .unwrap();
+        s.db.execute("INSERT INTO execution_targets(project_id,host,node_id,cwd,repository,local_files) VALUES('import-project','local','','/local/history','',1)",[]).unwrap();
+        for (id, project, node, cwd) in [
+            ("local-model", "local-model", "local-node", "/work/local"),
+            ("remote-model", "target", "server-node", "/srv/repo"),
+            ("import-model", "import-project", "", "/local/history"),
+        ] {
             s.call(&json!({"op":"write","threads":[{"id":id,"projectId":project,"title":"Unchanged","provider":"codex","model":"old","effort":"high","updatedAt":123}],"drafts":[{"threadId":id,"text":"Exact draft\n"}]})).unwrap();
             for request in [
                 json!({"provider":"claude","model":"other"}),
@@ -1190,6 +1193,23 @@ mod tests {
                 assert!(s.call(&request).is_err());
             }
             let request = json!({"op":"configureExecutionModel","threadId":id,"provider":"codex","model":"exact-new","nodeId":node,"cwd":cwd});
+            if node.is_empty() {
+                s.db.execute(
+                    "UPDATE execution_targets SET host='unidentified-remote' WHERE project_id=?1",
+                    [project],
+                )
+                .unwrap();
+                assert!(s.call(&request).is_err());
+                s.db.execute(
+                    "UPDATE execution_targets SET host='local' WHERE project_id=?1",
+                    [project],
+                )
+                .unwrap();
+            } else {
+                let mut unidentified = request.clone();
+                unidentified["nodeId"] = json!("");
+                assert!(s.call(&unidentified).is_err());
+            }
             for (field, replacement) in [("nodeId", "replaced-node"), ("cwd", "/replaced/cwd")] {
                 let mut stale = request.clone();
                 stale[field] = json!(replacement);
