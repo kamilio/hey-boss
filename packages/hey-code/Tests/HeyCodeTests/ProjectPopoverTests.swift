@@ -316,6 +316,90 @@ final class ProjectPopoverTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === trigger, "Empty-result Return dismissal must restore the project trigger")
     }
 
+    @MainActor func testProjectPopoverModifierArrowsNavigateWithoutEditingSearchOrPaging() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<100).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }])
+        let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 500, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let anchor = ProjectPopover.Anchor(frame: NSRect(x: 20, y: 430, width: 28, height: 28))
+        window.contentView?.addSubview(anchor); window.makeKeyAndOrderFront(nil)
+        defer { anchor.close(keyboard: false); window.close() }
+        var chosen = 0
+        let selectedIDs: Set<String> = ["p1", "p2"]
+        anchor.choose = { _, _ in chosen += 1 }
+        anchor.show(store: store, selectedIDs: selectedIDs)
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(60))
+            for target in [window] + (window.childWindows ?? []) { target.contentView?.layoutSubtreeIfNeeded(); target.displayIfNeeded() }
+        }
+        try await Task.sleep(for: .milliseconds(200)); try await settle()
+        let panel = try XCTUnwrap(window.childWindows?.first as? ProjectPopover.Panel)
+        let editor = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSTableView }.first)
+        let rows = try XCTUnwrap(table.delegate as? ProjectSelectorRows.Coordinator)
+        func key(_ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) async throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            NSApp.postEvent(event, atStart: true)
+            let next = try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: .distantPast, inMode: .default, dequeue: true))
+            if modifiers.contains(.command) {
+                let composing = editor.hasMarkedText(), handled = panel.performKeyEquivalent(with: next)
+                if !composing { XCTAssertTrue(handled, "Command arrows must be handled before parent shortcuts") }
+                if !handled { NSApp.sendEvent(next) }
+            } else { NSApp.sendEvent(next) }
+            try await settle()
+        }
+        XCTAssertNil(rows.value(for: table.selectedRow))
+        try await key("\u{f701}", code: 125)
+        XCTAssertEqual(rows.value(for: table.selectedRow), .all, "Down from no highlight starts at All projects")
+        try await key("\u{f700}", code: 126)
+        XCTAssertEqual(rows.value(for: table.selectedRow), .more, "Up wraps through All projects to More without paging")
+        editor.insertText("Project", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(200)); try await settle()
+        let count = rows.owner.projects.count, caret = NSRange(location: 3, length: 2)
+        XCTAssertEqual(count, 80); XCTAssertEqual(rows.value(for: table.selectedRow), .project("p0"))
+        func waitForVisibleSelection(flags: NSEvent.ModifierFlags, expected: ProjectPickerSelection) async throws {
+            let start = ProcessInfo.processInfo.systemUptime
+            while !table.visibleRect.intersects(table.rect(ofRow: table.selectedRow)), ProcessInfo.processInfo.systemUptime - start < 1 {
+                panel.contentView?.layoutSubtreeIfNeeded(); panel.displayIfNeeded()
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            let context = "modifiers=\(flags.rawValue) expected=\(expected) selectedRow=\(table.selectedRow) rowRect=\(table.rect(ofRow: table.selectedRow)) visibleRect=\(table.visibleRect) clipBounds=\(String(describing: table.enclosingScrollView?.contentView.bounds)) scrollRequest=\(rows.owner.scrollRequest)/\(rows.scrollRequest)"
+            if elapsed > 0.06 { print("PROJECT_ARROW_SCROLL_WAIT additional_ms=\(elapsed * 1_000) \(context)") }
+            XCTAssertTrue(table.visibleRect.intersects(table.rect(ofRow: table.selectedRow)), context)
+        }
+        let modifiers: [NSEvent.ModifierFlags] = [[], .option, .shift, .command, .control, [.option, .shift], [.command, .option], [.control, .option]]
+        for flags in modifiers {
+            for (down, expected): (Bool, ProjectPickerSelection) in [(false, .more), (true, .project("p0")), (true, .project("p1")), (false, .project("p0"))] {
+                editor.setSelectedRange(caret)
+                try await key(down ? "\u{f701}" : "\u{f700}", code: down ? 125 : 126, modifiers: flags)
+                XCTAssertEqual(rows.value(for: table.selectedRow), expected, "Arrow modifiers: \(flags)")
+                XCTAssertEqual(editor.string, "Project"); XCTAssertEqual(editor.selectedRange(), caret)
+                XCTAssertEqual(rows.owner.selectedIDs, selectedIDs); XCTAssertEqual(chosen, 0)
+                XCTAssertEqual(rows.owner.projects.count, count); XCTAssertFalse(rows.owner.loading)
+                try await waitForVisibleSelection(flags: flags, expected: expected)
+                XCTAssertTrue(panel.isVisible); XCTAssertTrue(panel.firstResponder === editor)
+                XCTAssertTrue(panel.keyboardInteraction)
+            }
+        }
+        for flags in modifiers {
+            for down in [false, true] {
+                editor.setMarkedText("Project", selectedRange: NSRange(location: 3, length: 0), replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                XCTAssertTrue(editor.hasMarkedText())
+                let highlighted = rows.value(for: table.selectedRow)
+                try await key(down ? "\u{f701}" : "\u{f700}", code: down ? 125 : 126, modifiers: flags)
+                XCTAssertEqual(rows.value(for: table.selectedRow), highlighted, "Composition retains arrow keys: \(flags)")
+                XCTAssertEqual(rows.owner.projects.count, count); XCTAssertEqual(rows.owner.selectedIDs, selectedIDs)
+                XCTAssertEqual(chosen, 0); XCTAssertTrue(panel.isVisible); XCTAssertTrue(panel.firstResponder === editor)
+                editor.unmarkText()
+            }
+        }
+        try await key("\u{1b}", code: 53)
+        XCTAssertFalse(panel.isVisible)
+    }
+
     @MainActor func testProjectMultiselectPointerKeyboardBadgesAndAppearance() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

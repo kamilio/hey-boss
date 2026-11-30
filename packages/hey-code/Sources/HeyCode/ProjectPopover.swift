@@ -46,7 +46,7 @@ struct ProjectPopover: NSViewRepresentable {
                 return
             }
             guard panel == nil, let window else { return }
-            let panel = Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            let panel = ProjectPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             panel.isReleasedWhenClosed = false; panel.isOpaque = false; panel.backgroundColor = .clear
             panel.hasShadow = true; panel.hidesOnDeactivate = false; panel.animationBehavior = .none
             panel.dismiss = { [weak self] keyboard in self?.close(keyboard: keyboard) }
@@ -117,6 +117,22 @@ struct ProjectPopover: NSViewRepresentable {
             dismissed?(keyboard)
         }
         deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
+    }
+
+    private final class ProjectPanel: Panel {
+        private func navigate(_ event: NSEvent) -> Bool {
+            guard event.type == .keyDown, [125, 126].contains(event.keyCode),
+                  let editor = firstResponder as? NSTextView, !editor.hasMarkedText() else { return false }
+            keyboardInteraction = true
+            editor.doCommand(by: event.keyCode == 125 ? #selector(NSResponder.moveDown(_:)) : #selector(NSResponder.moveUp(_:)))
+            return true
+        }
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            navigate(event) || super.performKeyEquivalent(with: event)
+        }
+        override func sendEvent(_ event: NSEvent) {
+            if !navigate(event) { super.sendEvent(event) }
+        }
     }
 
     class Panel: NSPanel {
