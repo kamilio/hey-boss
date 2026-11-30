@@ -526,7 +526,9 @@ private struct SidebarOutline: NSViewRepresentable {
             let row = visible.location != NSNotFound && visible.length > 0 ? visible.location : -1
             let anchor = sameContext && offset.y > 0 && row >= 0 ? outline.item(atRow: row) : nil
             let inset = row >= 0 ? offset.y - outline.rect(ofRow: row).minY : 0
-            if c.groups.elementsEqual(model.groups, by: { $0 === $1 }) {
+            let expanded = Set((c.roots + c.groups).filter { outline.isItemExpanded($0) }.map { $0.project.id })
+            let regrouped = c.regroup()
+            if !regrouped && c.groups.elementsEqual(model.groups, by: { $0 === $1 }) {
                 for group in model.groups where c.groupRevisions[group.project.id] != group.revision {
                     navigationChanged = true
                     outline.reloadItem(group, reloadChildren: true)
@@ -534,11 +536,10 @@ private struct SidebarOutline: NSViewRepresentable {
                 }
             } else {
                 navigationChanged = true
-                let expanded = Set(c.groups.filter { outline.isItemExpanded($0) }.map { $0.project.id })
                 outline.reloadData()
                 // Restore expansion together; per-project layout creates transient offscreen rows.
                 outline.beginUpdates()
-                for group in model.groups where expanded.contains(group.project.id) || (group.loaded && !c.collapsed.contains(group.project.id)) { outline.expandItem(group) }
+                for group in c.roots + model.groups where expanded.contains(group.project.id) || (!c.collapsed.contains(group.project.id) && (group.loaded || c.repositoryChildren[group.project.id]?.contains(where: { expanded.contains($0.project.id) }) == true)) { outline.expandItem(group) }
                 outline.endUpdates()
             }
             if !sameContext { offset.y = 0 }
@@ -547,7 +548,7 @@ private struct SidebarOutline: NSViewRepresentable {
                 if let thread = anchor as? ThreadNode {
                     item = model.groups.first { $0.project.id == thread.thread.projectId }?.thread(id: thread.thread.id)
                 } else if let group = anchor as? ProjectGroup {
-                    item = model.groups.first { $0.project.id == group.project.id }
+                    item = (c.roots + model.groups).first { $0.project.id == group.project.id }
                 } else { item = nil }
                 if let item {
                     let restored = outline.row(forItem: item)
@@ -567,6 +568,7 @@ private struct SidebarOutline: NSViewRepresentable {
             for group in model.groups {
                 if let thread = group.thread(id: id) {
                     if reveal {
+                        if let parent = c.repositoryParent[group.project.id] { c.collapsed.remove(parent.project.id); outline.expandItem(parent) }
                         if !outline.isItemExpanded(group) { navigationChanged = true }
                         c.collapsed.remove(group.project.id); outline.expandItem(group)
                     }
@@ -603,7 +605,7 @@ private struct SidebarOutline: NSViewRepresentable {
             DispatchQueue.main.async { [weak window, weak outline, weak c] in
                 guard let window, let outline, let c, window.firstResponder === responder,
                       c.canCreate, c.projectIDs == scope,
-                      let group = c.groups.first(where: { $0.project.id == id }) else { return }
+                      let group = (c.roots + c.groups).first(where: { $0.project.id == id }) else { return }
                 let row = outline.row(forItem: group)
                 guard row >= 0 else { return }
                 outline.scrollRowToVisible(row)
@@ -644,12 +646,17 @@ private struct SidebarOutline: NSViewRepresentable {
         private func contentRect(atRow row: Int) -> NSRect {
             var rect = rect(ofRow: row)
             rect.size.height -= intercellSpacing.height
-            if row > 0, item(atRow: row) is ProjectGroup { rect.origin.y += 8; rect.size.height -= 8 }
+            if let group = item(atRow: row) as? ProjectGroup, let c = delegate as? Coordinator {
+                let inset = c.topInset(group); rect.origin.y += inset; rect.size.height -= inset
+            }
             return rect
         }
         override func frameOfCell(atColumn column: Int, row: Int) -> NSRect {
             var rect = contentRect(atRow: row)
-            if item(atRow: row) is ProjectGroup { rect.size.width -= 24 }
+            if let group = item(atRow: row) as? ProjectGroup {
+                rect.size.width -= 24
+                if (delegate as? Coordinator)?.repositoryParent[group.project.id] != nil { rect.origin.x += 20; rect.size.width -= 20 }
+            }
             else if item(atRow: row) is MoreNode { rect.origin.x += 36; rect.size.width -= 36 }
             return rect
         }
@@ -714,6 +721,27 @@ private struct SidebarOutline: NSViewRepresentable {
         var canCreate = true
         var refreshActionFocus: String?
         var groups: [ProjectGroup] = []
+        var roots: [ProjectGroup] = []
+        var repositories: [String: ProjectGroup] = [:]
+        var repositoryChildren: [String: [ProjectGroup]] = [:]
+        var repositoryParent: [String: ProjectGroup] = [:]
+        func regroup() -> Bool {
+            let previous = roots.map(\.project.id), oldParents = repositoryParent.mapValues { $0.project.id }
+            let byRepository = Dictionary(grouping: owner.model.groups.filter { $0.project.iconSource?.repository.isEmpty == false }, by: { $0.project.iconSource!.repository })
+            repositoryChildren = [:]; repositoryParent = [:]; roots = []
+            var added = Set<String>()
+            for group in owner.model.groups {
+                guard let repository = group.project.iconSource?.repository, let checkouts = byRepository[repository], checkouts.count > 1 else { roots.append(group); continue }
+                let id = "repository:" + repository
+                let root = repositories[id] ?? ProjectGroup(group.project)
+                root.project = group.project; root.project.id = id; root.project.environment = ""; root.project.path = ""
+                repositories[id] = root; repositoryChildren[id] = checkouts; repositoryParent[group.project.id] = root
+                if added.insert(id).inserted { roots.append(root) }
+            }
+            repositories = repositories.filter { repositoryChildren[$0.key] != nil }
+            return previous != roots.map(\.project.id) || oldParents != repositoryParent.mapValues { $0.project.id }
+        }
+        func topInset(_ group: ProjectGroup) -> CGFloat { group === roots.first || repositoryParent[group.project.id] != nil ? 0 : 8 }
         var groupRevisions: [String: Int] = [:]
         var selectedID: String?
         var revealRequest = 0
@@ -725,8 +753,8 @@ private struct SidebarOutline: NSViewRepresentable {
         init(_ owner: SidebarOutline) { self.owner = owner }
         func rebuildThreadNavigation() {
             threadOrder.removeAll(keepingCapacity: true); threadIndices.removeAll(keepingCapacity: true); collapsedThreadOffsets.removeAll(keepingCapacity: true)
-            for group in owner.model.groups {
-                let expanded = outline?.isItemExpanded(group) == true, offset = threadOrder.count
+            for group in roots.flatMap({ repositoryChildren[$0.project.id] ?? [$0] }) {
+                let expanded = outline?.isItemExpanded(group) == true && (outline?.row(forItem: group) ?? -1) >= 0, offset = threadOrder.count
                 func include(_ node: ThreadNode) {
                     let id = node.thread.id
                     if expanded { threadIndices[id] = threadOrder.count; threadOrder.append(id) }
@@ -749,7 +777,7 @@ private struct SidebarOutline: NSViewRepresentable {
             owner.open(threadOrder[next]); return true
         }
         func restoredItem(_ item: Any?, projectID: String?) -> Any? {
-            if let group = item as? ProjectGroup { return owner.model.groups.first { $0.project.id == group.project.id } }
+            if let group = item as? ProjectGroup { return (roots + owner.model.groups).first { $0.project.id == group.project.id } }
             if let node = item as? ThreadNode {
                 return owner.model.groups.first { $0.project.id == node.thread.projectId }?.thread(id: node.thread.id)
             }
@@ -757,11 +785,13 @@ private struct SidebarOutline: NSViewRepresentable {
             return nil
         }
         func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
-            guard let group = item as? ProjectGroup else { return owner.model.groups.count }
+            guard let group = item as? ProjectGroup else { return roots.count }
+            if let checkouts = repositoryChildren[group.project.id] { return checkouts.count }
             return group.threads.count + (group.revealedThread == nil ? 0 : 1) + (group.hasMore || !group.loaded ? 1 : 0)
         }
         func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
-            guard let group = item as? ProjectGroup else { return owner.model.groups[index] }
+            guard let group = item as? ProjectGroup else { return roots[index] }
+            if let checkouts = repositoryChildren[group.project.id] { return checkouts[index] }
             if index < group.threads.count { return group.threads[index] }
             if index == group.threads.count, let revealed = group.revealedThread { return revealed }
             return group.more
@@ -769,20 +799,20 @@ private struct SidebarOutline: NSViewRepresentable {
         func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool { item is ProjectGroup }
         func outlineView(_ outlineView: NSOutlineView, heightOfRowByItem item: Any) -> CGFloat {
             guard let group = item as? ProjectGroup else { return 36 }
-            return group === owner.model.groups.first ? 32 : 40
+            return 32 + topInset(group)
         }
         func outlineView(_ outlineView: NSOutlineView, rowViewForItem item: Any) -> NSTableRowView? {
             let row = SidebarRow(); row.selectionIsFocus = true
             row.isCurrent = (item as? ThreadNode)?.thread.id == owner.model.selectedThreadID && owner.model.selectedThreadID != nil
             row.showsKeyboardFocus = (outlineView as? Outline)?.keyboardFocus == true && outlineView.window?.firstResponder === outlineView
-            if let group = item as? ProjectGroup { row.topInset = group === owner.model.groups.first ? 0 : 8; row.cornerRadius = 8 }
+            if let group = item as? ProjectGroup { row.topInset = topInset(group); row.cornerRadius = 8 }
             return row
         }
         func outlineViewItemDidExpand(_ notification: Notification) {
             guard !applying, let group = notification.userInfo?["NSObject"] as? ProjectGroup else { return }
             collapsed.remove(group.project.id)
             rebuildThreadNavigation()
-            if !group.loaded { Task { await owner.model.load(group) } }
+            if repositoryChildren[group.project.id] == nil && !group.loaded { Task { await owner.model.load(group) } }
         }
         func outlineViewItemDidCollapse(_ notification: Notification) {
             if !applying, let group = notification.userInfo?["NSObject"] as? ProjectGroup { collapsed.insert(group.project.id); rebuildThreadNavigation() }
@@ -799,7 +829,21 @@ private struct SidebarOutline: NSViewRepresentable {
         @objc func newThread(_ sender: NSButton) {
             guard !owner.model.creatingThread, !owner.model.isLoading,
                   let outline, let group = outline.item(atRow: outline.row(for: sender)) as? ProjectGroup else { return }
+            if let checkouts = repositoryChildren[group.project.id] {
+                let menu = NSMenu()
+                for checkout in checkouts {
+                    let title = checkout.project.environment.isEmpty ? "This Mac" : checkout.project.environment
+                    let item = NSMenuItem(title: title + " — " + checkout.project.path, action: #selector(newThreadInCheckout(_:)), keyEquivalent: "")
+                    item.target = self; item.representedObject = checkout.project.id; menu.addItem(item)
+                }
+                menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
+                return
+            }
             owner.newChat(group.project.id)
+        }
+        @objc func newThreadInCheckout(_ sender: NSMenuItem) {
+            guard !owner.model.creatingThread, !owner.model.isLoading, let id = sender.representedObject as? String else { return }
+            owner.newChat(id)
         }
         func outlineViewSelectionDidChange(_ notification: Notification) { (outline as? Outline)?.updateFocusAppearance() }
         func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
@@ -818,7 +862,9 @@ private struct SidebarOutline: NSViewRepresentable {
             let cell = (outlineView.makeView(withIdentifier: identifier, owner: self) as? SidebarCell) ?? SidebarCell()
             cell.identifier = identifier
             if let group = item as? ProjectGroup {
-                cell.configure(project: group.project)
+                var project = group.project
+                if repositoryParent[project.id] != nil { project.title = project.environment.isEmpty ? "This Mac" : project.environment }
+                cell.configure(project: project)
                 cell.newThreadButton?.target = self; cell.newThreadButton?.action = #selector(newThread(_:))
                 cell.newThreadButton?.isEnabled = canCreate
                 cell.toolTip = [group.project.title, group.project.environment, group.project.path].joined(separator: "\n")

@@ -241,7 +241,20 @@ fn run() -> Result<()> {
         println!(
             "hey-code-import DATABASE codex|claude FILE_OR_DIRECTORY...\nhey-code-import DATABASE codex|claude --host NODE [FILE...]\nIndexes append-only JSONL logs in bounded batches. Repeat to import only new records.\nWith --host and no files, discovers the owner's provider history. Source files are read-only.\nImporting history does not authorize provider execution."
         );
+        println!(
+            "hey-code-import DATABASE t3 THREAD_ID_OR_LINK\nImports a snapshot from T3 on this Mac; repeat to finish an interrupted import."
+        );
         return Ok(());
+    }
+    if args.len() == 3 && args[1] == "t3" {
+        let mut store = Store::open(Path::new(&args[0]))?;
+        loop {
+            let progress = store.call(&json!({"op":"importT3Thread","threadId":args[2]}))?;
+            if progress["hasMore"] != true {
+                println!("{progress}");
+                return Ok(());
+            }
+        }
     }
     if args.len() < 3 || !["codex", "claude"].contains(&args[1].as_str()) {
         return Err("Use hey-code-import DATABASE codex|claude FILE_OR_DIRECTORY...".into());

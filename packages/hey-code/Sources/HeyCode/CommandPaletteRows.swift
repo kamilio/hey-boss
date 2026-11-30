@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-enum CommandPaletteSelection: Hashable { case newThread, allProjects, project(String), thread(String), moreProjects, moreThreads }
+enum CommandPaletteSelection: Hashable { case newThread, allProjects, importT3, project(String), thread(String), moreProjects, moreThreads }
 
 struct SearchSnippet: Decodable, Equatable, Sendable {
     let threadId: String
@@ -277,7 +277,7 @@ struct CommandPaletteRows: NSViewRepresentable {
         }
         var current: Bool { owner.model.resultsCurrent && revision == owner.model.resultsRevision && projectsOnly == owner.model.projectsOnly }
         private var actionRows: Int { actions.isEmpty ? 0 : actions.count + 1 }
-        private var showsProjects: Bool { projectsOnly || !projects.isEmpty }
+        private var showsProjects: Bool { projectsOnly && actions.isEmpty || !projects.isEmpty }
         var showsThreads: Bool { !projectsOnly && !threads.isEmpty }
         private var extraMessageHeading: Int { showsThreads && (messageStartIndex ?? 0) > 0 ? 1 : 0 }
         private var projectOffset: Int { actionRows + (showsProjects ? 1 : 0) }
@@ -294,7 +294,7 @@ struct CommandPaletteRows: NSViewRepresentable {
         }
         func row(for value: CommandPaletteSelection?) -> Int? {
             switch value {
-            case .newThread, .allProjects: return actions.firstIndex(where: { $0 == value }).map { $0 + 1 }
+            case .newThread, .allProjects, .importT3: return actions.firstIndex(where: { $0 == value }).map { $0 + 1 }
             case .project(let id): return projectIndices[id].map { projectOffset + $0 }
             case .thread(let id): return showsThreads ? threadIndices[id].map { threadRow(for: $0) } : nil
             case .moreProjects: return showsProjects && moreProjects ? projectOffset + projects.count : nil
@@ -317,7 +317,7 @@ struct CommandPaletteRows: NSViewRepresentable {
         private func heading(for row: Int) -> String? {
             if !actions.isEmpty && row == 0 { return "Actions" }
             if showsProjects && row == projectOffset - 1 { return "Projects" }
-            if showsThreads && row == threadOffset - 1 { return messageStartIndex == 0 ? "In messages" : queryEmpty ? "Recent Threads" : "Threads" }
+            if showsThreads && row == threadOffset - 1 { return owner.model.t3Import ? "T3 on this Mac" : messageStartIndex == 0 ? "In messages" : queryEmpty ? "Recent Threads" : "Threads" }
             if extraMessageHeading > 0, let messageStartIndex, row == threadOffset + messageStartIndex { return "In messages" }
             return nil
         }
@@ -326,7 +326,7 @@ struct CommandPaletteRows: NSViewRepresentable {
         func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
             switch value(for: row) {
             case .project, .thread: return 48
-            case .newThread, .allProjects, .moreProjects, .moreThreads: return 32
+            case .newThread, .allProjects, .importT3, .moreProjects, .moreThreads: return 32
             case nil: return row == 0 ? 28 : 34
             }
         }
@@ -351,6 +351,7 @@ struct CommandPaletteRows: NSViewRepresentable {
         private func configure(_ cell: Cell, value: CommandPaletteSelection) {
             switch value {
             case .newThread: cell.configure(title: "New thread in…", icon: CodeIcon.newThread, shortcut: "⌘N")
+            case .importT3: cell.configure(title: "Import T3 threads…", icon: CodeIcon.newThread)
             case .allProjects: cell.configure(title: "All projects", icon: CodeIcon.folder)
             case .moreProjects: cell.configure(title: "More projects…", icon: CodeIcon.folder)
             case .moreThreads: cell.configure(title: "More threads…", icon: CodeIcon.conversation)

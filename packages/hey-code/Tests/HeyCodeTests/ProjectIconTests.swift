@@ -669,7 +669,7 @@ final class ProjectIconTests: XCTestCase {
         func icons(_ view: NSView) -> [ProjectIconView] { (view as? ProjectIconView).map { [$0] } ?? view.subviews.flatMap(icons) }
         let content = try XCTUnwrap(sheet.contentView)
         content.layoutSubtreeIfNeeded(); sheet.displayIfNeeded()
-        XCTAssertEqual(icons(content).count, 2)
+        XCTAssertEqual(icons(content).filter { !$0.isHiddenOrHasHiddenAncestor }.count, 2)
         XCTAssertEqual(icons(content).filter { $0.image != nil }.count, 1, "The first layout must use the cached thumbnail without flashing a monogram")
     }
 

@@ -10,6 +10,8 @@ Hey Code appears in the Dock and Command-Tab. Closing its window leaves the app 
 
 The starting workspace shows configured projects and chats you create or open. Codex/Claude history is indexed in the background and stays available through search and Cmd+K; importing a session neither adds it to the sidebar nor starts an agent. Opening a past session keeps it in the workspace. History sync failures appear behind a compact details button.
 
+The sidebar groups configured checkouts by their normalized Git remote identity. Expand a repository to see its machines; each checkout keeps its own chats, paging, and new-thread destination. Matching titles alone never merge repositories.
+
 Typography follows T3's macOS system-font stack: 14-point primary text, 12-point secondary labels, and 11-point hints. Control and provider icons are cached native PDF templates, including T3's send arrow, with 16-point sidebar controls and aligned project/conversation labels. Upstream notices are in `LUCIDE-LICENSE` and `T3-LICENSE`.
 
 Sidebar conversations use T3's 12-point status icon and label: active phases (`queued`, `starting`, `running`) show blue “Working,” or “Goal” with an active goal; `waiting` shows muted “Waiting,” and `failed` shows red “Failed.” Inactive working and waiting rows use 70% opacity until hovered or focused. Saved `idle` and `completed` chats have no badge. Approval, input-request type, and unread states are not inferred from these phases.
@@ -136,6 +138,8 @@ On existing projects, omitted `path` and `environment` are preserved; on existin
 Rust’s C ABI is four functions (`hc_open`, `hc_call`, `hc_free`, `hc_close`), serialized by the Swift actor. It owns every allocation it returns. Errors cross the boundary as JSON, never as panics. The host still owns provider execution, approvals, and automatic goal continuation.
 
 ## Saved Codex and Claude conversations
+
+Search `t3` in the new-thread starter or Cmd+K, choose **Import T3 threads…**, then search by title, thread ID, or local T3 link. The importer reads this Mac’s T3 database in resumable batches and opens the imported conversation. It retains messages, tools, reasoning, checkout, model, and verified Codex/Claude resume identity; attachment names are retained without copying binary files. This is a one-time import, not live T3 synchronization. Reimporting opens the same chat and preserves subsequent edits. CLI: `hey-code-import DATABASE t3 THREAD_ID_OR_LINK`.
 
 The build also produces a Rust importer. Pass specific files or provider session directories; source files stay read-only. Repeat the command to index newly appended records.
 

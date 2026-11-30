@@ -48,6 +48,11 @@ struct SearchThread: Decodable, Identifiable, Equatable {
     }
     private(set) var searchQuery = ""
     private(set) var projectsOnly: Bool { didSet { if projectsOnly != oldValue { generation += 1; loading = false; threadRefreshPending = false; staleRefreshRevision = nil } } }
+    private(set) var t3Import = false
+    private var t3ParentProjects = false
+    private var t3ParentQuery = ""
+    private(set) var importingThread = false
+    private(set) var importedItems = 0
     private(set) var projects: [Project] = []
     private(set) var threads: [SearchThread] = []
     private(set) var messageStartIndex: Int?
@@ -74,7 +79,31 @@ struct SearchThread: Decodable, Identifiable, Equatable {
     init(store: HistoryStore, currentProjectID: String? = nil, startsWithProjects: Bool = false) {
         self.store = store; self.currentProjectID = currentProjectID; projectsOnly = startsWithProjects
     }
-    func back() { projectsOnly = false; query = parentQuery }
+    func back() {
+        if t3Import { t3Import = false; projectsOnly = t3ParentProjects; query = t3ParentQuery; loadedQuery = nil; generation += 1 }
+        else { projectsOnly = false; query = parentQuery }
+    }
+    func beginT3Import() {
+        guard !importingThread else { return }
+        t3ParentProjects = projectsOnly; t3ParentQuery = query
+        t3Import = true; projectsOnly = false; query = ""; loadedQuery = nil; generation += 1
+    }
+    func importT3Thread(_ id: String) async -> String? {
+        guard t3Import, resultsCurrent, !loading, !importingThread else { return nil }
+        importingThread = true; importedItems = 0; error = nil
+        defer { importingThread = false }
+        do {
+            while true {
+                try Task.checkCancellation()
+                let progress: ImportProgress = try await store.call(["op": "importT3Thread", "threadId": id])
+                importedItems += progress.records
+                if !progress.hasMore { return progress.threadId }
+                await Task.yield()
+            }
+        } catch is CancellationError {
+        } catch { self.error = error.localizedDescription }
+        return nil
+    }
     func cancel() { generation += 1; loading = false; threadRefreshPending = false; staleRefreshRevision = nil }
     func beginNewThread() async -> String? {
         guard resultsCurrent, !loading else { return nil }
@@ -100,7 +129,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
         defer { if generation == current { loading = false } }
         do {
             var projectPage: ProjectPage?, threadPage: ThreadPage?, pinned = currentProject
-            if more != .threads && (mode || !normalizedSearch.isEmpty) {
+            if !t3Import && more != .threads && (mode || !normalizedSearch.isEmpty) {
                 var request: [String: Any] = ["op": "projects", "workspace": true, "query": search.trimmingCharacters(in: .whitespacesAndNewlines), "limit": mode ? 80 : 8]
                 if more == .projects, let cursor = projectCursor { request["afterTitle"] = cursor.title; request["afterId"] = cursor.id }
                 projectPage = try await store.call(request)
@@ -109,7 +138,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
             if more == nil || projectPage != nil { pinned = try await resolvedCurrentProject(in: projectPage?.items ?? []) }
             guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return }
             if !mode && more != .projects {
-                var request: [String: Any] = ["op": "searchThreads", "query": normalizedSearch, "limit": 80]
+                var request: [String: Any] = ["op": t3Import ? "searchT3Threads" : "searchThreads", "query": normalizedSearch, "limit": 80]
                 if more == .threads, let cursor = threadCursor { request["afterTime"] = cursor.updatedAt; request["afterId"] = cursor.id }
                 threadPage = try await store.call(request)
             }
@@ -175,7 +204,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
         await refreshCatalog()
     }
     private func refreshCatalog() async {
-        guard !loading, resultsCurrent,
+        guard !t3Import, !loading, resultsCurrent,
               let baseline = projectRevision, requestedRevision > baseline || threadRefreshPending else { return }
         generation += 1; let current = generation, search = query, mode = projectsOnly
         threadRefreshPending = false
@@ -243,6 +272,7 @@ public struct CommandPalette: View {
     @State private var scrollRequest = 0
     @State private var searchFocusRequest = 0
     @State private var paging: CommandPaletteModel.More?
+    @State private var importTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
     private let open: (String) -> Void
     private let openMessage: ((String, Int64) -> Void)?
@@ -254,9 +284,11 @@ public struct CommandPalette: View {
         self.open = open; self.openMessage = openMessage; self.chooseProject = chooseProject; self.newThread = newThread; self.catalogRevision = catalogRevision
     }
     private var actions: [Selection] {
-        guard !model.projectsOnly else { return [] }
+        guard !model.t3Import else { return [] }
         var result: [Selection] = []
         let terms = model.searchQuery.split(separator: " ")
+        if !terms.isEmpty && terms.allSatisfy({ "Import T3 threads".localizedStandardContains($0) }) { result.append(.importT3) }
+        guard !model.projectsOnly else { return result }
         if terms.allSatisfy({ "New thread in…".localizedStandardContains($0) }) { result.append(.newThread) }
         if terms.allSatisfy({ "All projects".localizedStandardContains($0) }) { result.append(.allProjects) }
         return result
@@ -268,7 +300,7 @@ public struct CommandPalette: View {
         let projectStart = actions.count, projectEnd = projectStart + model.visibleProjects.count
         let threadStart = projectEnd + (model.moreProjects ? 1 : 0)
         switch value {
-        case .newThread, .allProjects: return actions.firstIndex(of: value)
+        case .newThread, .allProjects, .importT3: return actions.firstIndex(of: value)
         case .project(let id): return model.projectIndices[id].map { projectStart + $0 }
         case .moreProjects: return model.moreProjects ? projectEnd : nil
         case .thread(let id): return model.projectsOnly ? nil : model.threadIndices[id].map { threadStart + $0 }
@@ -289,7 +321,7 @@ public struct CommandPalette: View {
     }
     private var height: CGFloat {
         let projectCount = model.visibleProjects.count, threadCount = model.projectsOnly ? 0 : model.threads.count
-        let headings = (actions.isEmpty ? 0 : 1) + (model.projectsOnly || projectCount > 0 ? 1 : 0) + (threadCount > 0 ? 1 : 0) + (!model.projectsOnly && (model.messageStartIndex ?? 0) > 0 ? 1 : 0)
+        let headings = (actions.isEmpty ? 0 : 1) + (model.projectsOnly && actions.isEmpty || projectCount > 0 ? 1 : 0) + (threadCount > 0 ? 1 : 0) + (!model.projectsOnly && (model.messageStartIndex ?? 0) > 0 ? 1 : 0)
         let more = (model.moreProjects ? 1 : 0) + (!model.projectsOnly && model.moreThreads ? 1 : 0)
         let rows = headings * 28 + max(0, headings - 1) * 6 + (actions.count + more) * 32 + (projectCount + threadCount) * 48
         return min(420, 48 + 16 + CGFloat(max(choiceCount == 0 ? 96 : 0, rows)) + 41 + 2 + (model.error == nil ? 0 : 40))
@@ -297,15 +329,15 @@ public struct CommandPalette: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                if model.projectsOnly {
+                if model.projectsOnly || model.t3Import {
                     Button(action: back) { Image(nsImage: CodeIcon.send).resizable().frame(width: 16, height: 16).rotationEffect(.degrees(-90)) }
                         .buttonStyle(.plain).foregroundStyle(Color(nsColor: CodeColor.mutedText)).accessibilityLabel("Back to commands")
                 } else { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText)) }
                 PickerSearchField(text: Binding(get: { model.query }, set: { query in
                     if !model.queryText.isEqual(to: query) { selection = nil; queryClearedSelection = true }
                     model.query = query
-                }), label: "Search", placeholder: model.projectsOnly ? "Search..." : "Search commands, projects, and threads...", identifier: "command-palette-search", focusRequest: searchFocusRequest, command: searchCommand).frame(maxWidth: .infinity)
-            }.padding(.horizontal, 16).frame(height: 48)
+                }), label: "Search", placeholder: model.t3Import ? "Search T3 on this Mac by title or thread ID..." : model.projectsOnly ? "Search..." : "Search commands, projects, and threads...", identifier: "command-palette-search", focusRequest: searchFocusRequest, command: searchCommand).frame(maxWidth: .infinity)
+            }.padding(.horizontal, 16).frame(height: 48).disabled(model.importingThread)
             CommandPaletteRows(model: model, actions: actions, selection: selection, scrollRequest: scrollRequest, activate: activate) { value in
                 guard model.resultsCurrent, keyboardPointerPosition == nil || keyboardPointerPosition != NSEvent.mouseLocation else { return }
                 keyboardPointerPosition = nil
@@ -320,12 +352,13 @@ public struct CommandPalette: View {
             HStack(spacing: 12) {
                 HStack(spacing: 4) { keycap("↑"); keycap("↓"); Text("Navigate") }
                 HStack(spacing: 4) { keycap("Enter"); Text("Select") }
-                if model.projectsOnly {
-                    Button(action: back) { HStack(spacing: 4) { keycap("Backspace"); Text("Back") } }.buttonStyle(.plain)
+                if model.projectsOnly || model.t3Import {
+                    Button(action: back) { HStack(spacing: 4) { keycap("Backspace"); Text("Back") } }.buttonStyle(.plain).disabled(model.importingThread)
                 }
                 Button(action: close) { HStack(spacing: 4) { keycap("Esc"); Text("Close") } }.buttonStyle(.plain).keyboardShortcut(.cancelAction)
                 Spacer()
-                if model.loading { ProgressView().controlSize(.small) }
+                if model.importingThread { Text("Importing \(model.importedItems) items…").font(.system(size: 11)); ProgressView().controlSize(.small) }
+                else if model.loading { ProgressView().controlSize(.small) }
             }.font(.system(size: 14, weight: .medium)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(.horizontal, 16).frame(height: 40).background(Color(nsColor: CodeColor.text).opacity(0.025))
         }.frame(width: 576, height: height).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.popover), in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 1))
@@ -340,7 +373,7 @@ public struct CommandPalette: View {
             .onChange(of: model.moreThreads) { _, more in
                 if !more, selection == .moreThreads, paging != .threads { selection = nil }
             }
-            .task(id: ((model.projectsOnly ? "projects:" : "main:") + model.query) as NSString) {
+            .task(id: ((model.t3Import ? "t3:" : model.projectsOnly ? "projects:" : "main:") + model.query) as NSString) {
                 let selectFirst = !queryClearedSelection
                 if !model.searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }
@@ -350,7 +383,7 @@ public struct CommandPalette: View {
                 scrollRequest += 1
             }
             .onExitCommand(perform: close)
-            .onDisappear { model.cancel() }
+            .onDisappear { importTask?.cancel(); model.cancel() }
             .accessibilityIdentifier("command-palette")
     }
     private func keycap(_ label: String) -> some View {
@@ -383,23 +416,25 @@ public struct CommandPalette: View {
             guard NSApp.currentEvent?.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty != false else { return true }
             activateSelection()
         case #selector(NSResponder.deleteBackward(_:)):
-            guard model.projectsOnly, model.query.isEmpty else { return false }
+            guard model.projectsOnly || model.t3Import, model.query.isEmpty else { return false }
             back()
         default: return false
         }
         return true
     }
-    private func back() { selection = nil; queryClearedSelection = false; model.back(); searchFocusRequest += 1 }
-    private func close() { model.cancel(); dismiss() }
+    private func back() { guard !model.importingThread else { return }; selection = nil; queryClearedSelection = false; model.back(); searchFocusRequest += 1 }
+    private func close() { importTask?.cancel(); model.cancel(); dismiss() }
     private func activateSelection() {
         if let selection { activate(selection) }
         else if queryClearedSelection, let first = choice(at: 0) { activate(first) }
         else if model.projectsOnly, let first = model.visibleProjects.first { activate(.project(first.id)) }
     }
     private func activate(_ selection: Selection) {
-        guard model.resultsCurrent else { return }
+        guard model.resultsCurrent, !model.importingThread else { return }
         queryClearedSelection = false
         switch selection {
+        case .importT3:
+            selectionResetForImport()
         case .newThread:
             Task {
                 if let projectID = await model.beginNewThread() { close(); newThread(projectID) }
@@ -414,12 +449,21 @@ public struct CommandPalette: View {
         case .thread(let id):
             guard let index = model.threadIndices[id] else { return }
             let thread = model.threads[index]
+            if model.t3Import {
+                importTask = Task {
+                    if let imported = await model.importT3Thread(id), !Task.isCancelled { close(); open(imported) }
+                }
+                return
+            }
             close()
             if thread.matchSource == "message", let match = thread.bodyMatch, let openMessage { openMessage(id, match.seq) }
             else { open(id) }
         case .moreProjects: loadMore(.projects)
         case .moreThreads: loadMore(.threads)
         }
+    }
+    private func selectionResetForImport() {
+        selection = nil; queryClearedSelection = false; model.beginT3Import(); searchFocusRequest += 1
     }
     private func loadMore(_ more: CommandPaletteModel.More) {
         Task {

@@ -10,6 +10,7 @@ mod highlight;
 mod import;
 mod project_query;
 mod snippets;
+mod t3;
 use project_query::ProjectQuery;
 
 pub struct Store {
@@ -250,6 +251,7 @@ impl Store {
             tx.execute_batch("INSERT INTO message_search(message_search) VALUES('rebuild')")?;
         }
         execution::schema(&tx)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS t3_imports(source_id TEXT PRIMARY KEY,thread_id TEXT NOT NULL REFERENCES threads(id),position INTEGER NOT NULL DEFAULT -1,through INTEGER NOT NULL)")?;
         let has_workspace: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='workspace')",
             [],
@@ -296,6 +298,8 @@ impl Store {
             | "completeExecutionTitle" => self.execution(request),
             "write" => self.write(request),
             "import" => self.import(request),
+            "searchT3Threads" => self.search_t3_threads(request),
+            "importT3Thread" => self.import_t3_thread(request),
             "prepareImport" => self.prepare_import(request),
             "applyImport" => self.apply_import(request),
             "importSource" => self.import_source(request),
@@ -712,7 +716,7 @@ impl Store {
             Ok((json!({"id":r.get::<_,String>(0)?,"projectId":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"provider":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"updatedAt":r.get::<_,i64>(5)?,"goal":goal.and_then(|g|serde_json::from_str::<Value>(&g).ok()),"parentId":r.get::<_,Option<String>>(7)?,"model":r.get::<_,Option<String>>(8)?,"effort":r.get::<_,Option<String>>(9)?}),project,r.get::<_,Option<String>>(15)?))
         }).optional()?.unwrap_or((Value::Null, Value::Null, None));
         if !value.is_null() {
-            value["canExecute"]=json!(self.db.query_row("SELECT (parent_id IS NULL OR EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id AND i.reference IS NOT NULL)) AND NOT EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id AND i.ready=0) FROM threads t WHERE id=?1",[id],|r|r.get::<_,bool>(0))?);
+            value["canExecute"]=json!(self.db.query_row("SELECT (parent_id IS NULL OR EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id AND i.reference IS NOT NULL)) AND NOT EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id AND (i.ready=0 OR i.reference IS NULL)) FROM threads t WHERE id=?1",[id],|r|r.get::<_,bool>(0))?);
             value["canConfigureProvider"] = json!(execution::can_configure_provider(&self.db, id)?);
         }
         self.project_local_files(&mut project, "id")?;

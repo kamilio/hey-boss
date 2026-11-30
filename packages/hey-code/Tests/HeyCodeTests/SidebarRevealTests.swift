@@ -174,10 +174,10 @@ final class SidebarRevealTests: XCTestCase {
         search.insertText("Acrossscope", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
         let rows = try XCTUnwrap(descendants(try XCTUnwrap(palette.contentView)).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "command-palette-rows" })
         for _ in 0..<80 {
-            if rows.numberOfRows == 2, rows.selectedRow == 1 { break }
+            if rows.numberOfRows == 2, rows.selectedRow == -1 { break }
             try await Task.sleep(for: .milliseconds(25))
         }
-        XCTAssertEqual(rows.numberOfRows, 2); XCTAssertEqual(rows.selectedRow, 1)
+        XCTAssertEqual(rows.numberOfRows, 2); XCTAssertEqual(rows.selectedRow, -1, "Typing clears the highlight; Return still opens the first result")
         XCTAssertEqual((rows.view(atColumn: 0, row: 1, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue, "Acrossscope")
         let request = navigation.revealRequest, focusRequest = conversation.composerFocusRequest
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
