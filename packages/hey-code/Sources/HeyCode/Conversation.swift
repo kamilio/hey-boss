@@ -407,6 +407,17 @@ private struct ComposerField: NSViewRepresentable {
             }
             if [125, 126].contains(event.keyCode), flags.intersection([.command, .control, .option, .shift]).isEmpty,
                !hasMarkedText(), recall(backward: event.keyCode == 126) { return }
+            let codeTab = event.keyCode == 48 && flags.intersection([.command, .control]).isEmpty
+            let codeNewline = [36, 76].contains(event.keyCode) && flags.intersection([.command, .control]).isEmpty
+            if (codeTab || codeNewline), isEditable, !hasMarkedText(),
+               let edit = codeTab ? ComposerCodeBlock.indent(string as NSString, selection: selectedRange(), outdent: flags.contains(.shift)) : ComposerCodeBlock.newline(string as NSString, selection: selectedRange()) {
+                if edit.range.length > 0 || !edit.text.isEmpty {
+                    breakUndoCoalescing()
+                    replaceText(in: edit.range, with: edit.text, selection: edit.selection)
+                    breakUndoCoalescing()
+                } else if selectedRange() != edit.selection { setSelectedRange(edit.selection) }
+                return
+            }
             let tab = event.keyCode == 48 && flags.intersection([.command, .option, .control]).isEmpty
             let newline = [36, 76].contains(event.keyCode) && flags.intersection([.command, .control]).isEmpty && !flags.intersection([.shift, .option]).isEmpty
             if tab || newline, !hasMarkedText() {
@@ -569,7 +580,7 @@ private struct ComposerField: NSViewRepresentable {
                 default: mark = nil
                 }
                 if let mark {
-                    guard isEditable, !hasMarkedText() else { return true }
+                    guard isEditable, !hasMarkedText(), !ComposerCodeBlock.containsSelection(string as NSString, selection: selectedRange()) else { return true }
                     if !event.isARepeat, let edit = markdown.toggle(mark, in: string as NSString, selection: selectedRange()) {
                         breakUndoCoalescing()
                         replaceText(in: edit.range, with: edit.text, selection: edit.selection)
