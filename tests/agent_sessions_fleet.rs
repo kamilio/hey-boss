@@ -22,6 +22,179 @@ struct Fixture {
     fleet: Fleet,
     _source: tempfile::TempDir,
 }
+
+fn history(
+    fleet: &Fleet,
+    side: &str,
+    host: &str,
+    action: &str,
+    payload: Value,
+) -> std::process::Output {
+    let mut child = fleet
+        .command(side, &["agent", "history", "--host", host, action])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
+    child.wait_with_output().unwrap()
+}
+fn history_ok(fleet: &Fleet, side: &str, host: &str, action: &str, payload: Value) -> Value {
+    let output = history(fleet, side, host, action, payload);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn historical_sources_read_on_their_owner_with_bounded_pages_without_worker_capacity() {
+    let source = tempfile::Builder::new()
+        .prefix(".history-fleet-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
+    let wrapper = source.path().join("hey-boss");
+    let binary = env!("CARGO_BIN_EXE_hey-boss").replace('\'', "'\\''");
+    fs::write(&wrapper,format!("#!/bin/sh\nexport HOME=\"$HEY_BOSS_FLEET_STATE\" CODEX_HOME=\"$HEY_BOSS_FLEET_STATE/.codex\" CLAUDE_CONFIG_DIR=\"$HEY_BOSS_FLEET_STATE/.claude\"\nexec '{binary}' \"$@\"\n")).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut fleet = Fleet::with_binary(&wrapper, "History transport", "codex:history-transport");
+    for side in ["main", "peer"] {
+        let home = fleet.root.join(side);
+        for directory in [
+            ".codex/sessions/2026/12/01",
+            ".codex/archived_sessions",
+            ".claude/projects/project/session/subagents",
+        ] {
+            fs::create_dir_all(home.join(directory)).unwrap();
+        }
+        fs::write(
+            home.join(".codex/sessions/2026/12/01/session.jsonl"),
+            vec![if side == "main" { b'L' } else { b'R' }; 1024 * 1024 + 37],
+        )
+        .unwrap();
+        fs::write(
+            home.join(".codex/archived_sessions/archived.jsonl"),
+            b"{}\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".claude/projects/project/session.jsonl"),
+            b"{\"sessionId\":\"same-id\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".claude/projects/project/session/subagents/agent-child.jsonl"),
+            b"{\"sessionId\":\"same-id\",\"agentId\":\"child\"}\n",
+        )
+        .unwrap();
+        fs::write(home.join("credentials.jsonl"), b"must not read").unwrap();
+    }
+    fleet.start();
+    for (host, side, byte) in [("local", "main", b'L'), ("fixture.invalid", "peer", b'R')] {
+        for provider in ["codex", "claude"] {
+            let mut cursor = Value::Null;
+            let mut sources = vec![];
+            let node = loop {
+                let page = history_ok(
+                    &fleet,
+                    "main",
+                    host,
+                    "list",
+                    json!({"provider":provider,"cursor":cursor}),
+                );
+                sources.extend(page["sources"].as_array().unwrap().clone());
+                cursor = page["cursor"].clone();
+                if page["has_more"] == false {
+                    break page["node_id"].clone();
+                }
+            };
+            assert_eq!(sources.len(), 2, "{host}/{provider}: {sources:?}");
+            assert!(sources.iter().all(|s| {
+                s["path"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(fleet.root.join(side).to_str().unwrap())
+            }));
+            let empty = history_ok(
+                &fleet,
+                "main",
+                host,
+                "list",
+                json!({"provider":provider,"cursor":cursor}),
+            );
+            assert_eq!(empty["sources"], json!([]));
+            if provider == "claude" {
+                assert!(
+                    sources
+                        .iter()
+                        .any(|s| s["path"].as_str().unwrap().contains("subagents"))
+                );
+                continue;
+            }
+            let selected = sources
+                .iter()
+                .find(|s| s["length"].as_u64().unwrap() > 1024 * 1024)
+                .unwrap();
+            let mut read = json!({"provider":provider,"path":selected["path"],"device":selected["device"],"inode":selected["inode"],"minimum_length":selected["length"],"offset":0});
+            let first = history_ok(&fleet, "main", host, "read", read.clone());
+            assert_eq!(first["node_id"], node);
+            let bytes = STANDARD.decode(first["data"].as_str().unwrap()).unwrap();
+            assert_eq!(bytes, vec![byte; 1024 * 1024]);
+            assert_eq!(first["has_more"], true);
+            read["offset"] = first["next_offset"].clone();
+            read["anchor"] = json!(STANDARD.encode(&bytes[bytes.len() - 128..]));
+            let final_page = history_ok(&fleet, "main", host, "read", read.clone());
+            assert_eq!(
+                STANDARD
+                    .decode(final_page["data"].as_str().unwrap())
+                    .unwrap(),
+                vec![byte; 37]
+            );
+            assert_eq!(final_page["has_more"], false);
+            let path = std::path::Path::new(selected["path"].as_str().unwrap());
+            fs::rename(path, path.with_extension("old")).unwrap();
+            fs::write(path, b"replacement\n").unwrap();
+            let rejected = history(&fleet, "main", host, "read", read);
+            assert!(!rejected.status.success());
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains("identity changed"));
+        }
+        let outside = history(
+            &fleet,
+            "main",
+            host,
+            "read",
+            json!({"provider":"codex","path":fleet.root.join(side).join("credentials.jsonl")}),
+        );
+        assert!(!outside.status.success());
+    }
+    for side in ["main", "peer"] {
+        assert_eq!(
+            fleet.sql(
+                side,
+                "SELECT (SELECT count(*) FROM issue_workers),(SELECT count(*) FROM worker_runs)"
+            ),
+            json!([[0, 0]])
+        );
+        assert!(!fleet.root.join(side).join("agent-sessions").exists());
+    }
+    let mut supervisor = fleet.services.pop().unwrap();
+    unsafe {
+        libc::kill(supervisor.id() as i32, libc::SIGTERM);
+    }
+    supervisor.wait().unwrap();
+    let local = history_ok(
+        &fleet,
+        "peer",
+        "local",
+        "read",
+        json!({"provider":"claude","path":fleet.root.join("peer/.claude/projects/project/session.jsonl"),"length":0}),
+    );
+    assert_eq!(local["data"], "");
+    assert_eq!(local["next_offset"], 0);
+}
 impl Fixture {
     fn new(provider: &str) -> Self {
         let source = tempfile::Builder::new()

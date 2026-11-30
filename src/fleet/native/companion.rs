@@ -256,6 +256,8 @@ impl Incoming {
                 while let Ok(message) = incoming.recv() {
                     let result = (if message["node_id"] != ctx.node {
                         Err(std::io::Error::other("Chat owning machine identity does not match this connection; nothing was executed."))
+                    } else if matches!(message["action"].as_str(),Some("history_list"|"history_read")) {
+                        crate::agent_history::request(&ctx.home,&ctx.state,&ctx.node,&message)
                     } else if message["action"] == "icon" {
                         super::project_icons::request(&ctx, &message).map_err(std::io::Error::other)
                     } else {

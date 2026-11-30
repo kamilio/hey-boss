@@ -21,6 +21,14 @@ pub(in crate::fleet::native) fn request(ctx: &Context, request: &Value) -> Resul
                 ["local", &ctx.node, &crate::issues::identity::host()].contains(&host)
             };
             if local {
+                if matches!(
+                    request["action"].as_str(),
+                    Some("history_list" | "history_read")
+                ) {
+                    return Ok(crate::agent_history::request(
+                        &ctx.home, &ctx.state, &ctx.node, request,
+                    )?);
+                }
                 if request["action"] == "icon" {
                     return super::super::project_icons::request(ctx, request);
                 }

@@ -409,6 +409,17 @@ impl Supervisor {
             ["local", &self.ctx.node, &crate::issues::identity::host()].contains(&host)
         };
         if local {
+            if matches!(
+                request["action"].as_str(),
+                Some("history_list" | "history_read")
+            ) {
+                return Ok(crate::agent_history::request(
+                    &self.ctx.home,
+                    &self.ctx.state,
+                    &self.ctx.node,
+                    request,
+                )?);
+            }
             if request["action"] == "icon" {
                 return super::project_icons::request(&self.ctx, request);
             }
