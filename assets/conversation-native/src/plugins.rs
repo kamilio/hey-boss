@@ -26,6 +26,7 @@ pub fn schemas() -> Vec<Value> {
         &[],
     );
     [
+        ("yield_to_user",include_str!("../../conversation-tools/yield_to_user.md"),object(json!({}),&[])),
         ("delegate",include_str!("../../conversation-tools/delegate.md"),object(json!({"request":s,"description":s,"provider":{"type":"string","enum":["poe","t3","claude","codex","pi"],"default":"poe"},"fork":{"type":"boolean"}}),&["request"])),
         ("shell",include_str!("../../conversation-tools/shell.md"),cmd.clone()),
         ("batch",include_str!("../../conversation-tools/batch.md"),object(json!({"commands":{"type":"array","items":cmd,"minItems":1,"maxItems":8}}),&["commands"])),

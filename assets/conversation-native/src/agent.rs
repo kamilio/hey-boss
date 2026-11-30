@@ -174,6 +174,7 @@ pub async fn run_with_input(
             emit(json!({"Message":{"text":text}}))?;
         }
         let mut follow_up = input.try_recv().ok();
+        let mut yielded = false;
         for call in &calls {
             let name = field(&call["function"], "name")?;
             let id = field(call, "id")?;
@@ -188,6 +189,14 @@ pub async fn run_with_input(
                 );
                 ensure!(!automatic, "Tools unavailable during automatic updates");
                 let args: Value = serde_json::from_str(field(&call["function"], "arguments")?)?;
+                if name == "yield_to_user" {
+                    ensure!(
+                        args.as_object().is_some_and(|v| v.is_empty()),
+                        "Expected no arguments"
+                    );
+                    yielded = true;
+                    return Ok(json!(""));
+                }
                 if matches!(name, "t3_read" | "t3_send" | "t3_answer") {
                     return crate::t3::call(
                         tools,
@@ -212,7 +221,7 @@ pub async fn run_with_input(
             book.push(record)?;
             follow_up = input.try_recv().ok();
         }
-        if let Some(cut) = compact_at(&book.messages) {
+        if let Some(cut) = compact_at(&book.messages).filter(|_| !yielded) {
             emit(json!({"AgentStatus":{"text":"Remembering the conversation…"}}))?;
             let (msg, reported) = provider::complete(
                 tools.http,
@@ -246,9 +255,11 @@ pub async fn run_with_input(
                 continue;
             }
         }
-        if calls.is_empty() {
+        if calls.is_empty() || yielded {
             if !job || !tools.delegates.is_some_and(|tasks| tasks.pending()) {
-                emit(json!({"TurnCompleted":{"status":"Completed","output":text,"usage":usage}}))?;
+                emit(
+                    json!({"TurnCompleted":{"status":"Completed","output":if yielded { "" } else { &text },"usage":usage}}),
+                )?;
             }
             return Ok(());
         }

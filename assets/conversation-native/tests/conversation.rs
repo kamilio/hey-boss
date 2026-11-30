@@ -78,6 +78,74 @@ async fn respond(s: &mut BufReader<tokio::net::TcpStream>, item: Value) -> Resul
     Ok(())
 }
 #[tokio::test]
+async fn yield_to_user_is_silent_and_the_next_turn_resumes() -> Result<()> {
+    let tmp = scratch();
+    let root = tmp.path();
+    fs::write(root.join("AGENTS.md"), "")?;
+    let (_, mut acks) = mpsc::unbounded_channel();
+    let mut tools = Plugins {
+        delegates: None,
+        focus: None,
+        home: root,
+        cwd: root,
+        login: Path::new("/bin/sh"),
+        resources: root,
+        http: &reqwest::Client::new(),
+        acks: &mut acks,
+    };
+    let state = root.join("session.json");
+    // A long history must not trigger a compaction request before giving the mic back.
+    let history = vec![json!({"role":"user","content":"x".repeat(60000)}); 4];
+    let (url, server) = mock(vec![tool("yield_to_user", json!({}))]).await?;
+    let (events, mut output) = mpsc::unbounded_channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        hey_boss_conversation::EVENTS.scope(
+            events,
+            agent::run(
+                &state,
+                &url,
+                &json!({"turn":"Um, I want to, um.","history":history}),
+                &mut tools,
+            ),
+        ),
+    )
+    .await??;
+    let requests = server.await??;
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "yield_to_user")
+    );
+    let events: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+    assert!(events.iter().all(|e| e.get("TextDelta").is_none()
+        && e.get("Message").is_none()
+        && e.get("ToolStarted").is_none()));
+    assert_eq!(
+        events.last().unwrap()["TurnCompleted"]["status"],
+        "Completed"
+    );
+    assert_eq!(events.last().unwrap()["TurnCompleted"]["output"], "");
+    let (url, server) = mock(vec![msg("Yes, I’m here."), msg("Earlier conversation.")]).await?;
+    agent::run(&state, &url, &json!({"turn":"Are you there?"}), &mut tools).await?;
+    let requests = server.await??;
+    let input = requests[0]["input"].as_array().unwrap();
+    assert!(
+        input
+            .iter()
+            .any(|m| m["type"] == "function_call_output" && m["output"] == "")
+    );
+    assert_eq!(
+        input.last().unwrap()["content"],
+        "Observed pre-focus desktop context: \"unavailable\"\n\nAre you there?"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn attached_updates_cannot_act_and_user_turns_keep_the_fixed_thread() -> Result<()> {
     let tmp = scratch();
     let root = tmp.path();
