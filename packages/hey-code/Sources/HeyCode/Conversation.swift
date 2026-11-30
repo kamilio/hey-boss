@@ -168,9 +168,10 @@ public struct ConversationView: View {
             RoundedRectangle(cornerRadius: 16)
                 .fill(Color(nsColor: CodeColor.composer).shadow(.inner(color: colorScheme == .dark ? .white.opacity(0.03) : .clear, radius: 0.5, x: 0, y: 1)))
                 .shadow(color: colorScheme == .light ? .black.opacity(0.05) : .clear, radius: 1, x: 0, y: 1)
+                .allowsHitTesting(false)
         }
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(colorScheme == .dark ? .white.opacity(0.05) : .black.opacity(0.08)))
-            .background(ComposerModifiers(alternate: $alternateSend))
+            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(colorScheme == .dark ? .white.opacity(0.05) : .black.opacity(0.08)).allowsHitTesting(false))
+            .background(ComposerModifiers(alternate: $alternateSend).allowsHitTesting(false))
             .accessibilityElement(children: .contain).accessibilityIdentifier("message-composer-surface")
     }
 }
@@ -251,6 +252,7 @@ private struct ComposerField: NSViewRepresentable {
         editor.defaultParagraphStyle = paragraph
         // Split the extra line leading above/below the glyphs, as in T3's CSS line box.
         editor.typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .foregroundColor: CodeColor.text, .baselineOffset: 3]
+        editor.markdown.attach(to: editor)
         editor.textContainerInset = .zero; editor.textContainer?.lineFragmentPadding = 0
         // sizeThatFits owns width; clip-view autoresizing can reenter text layout during measurement.
         editor.isHorizontallyResizable = false; editor.isVerticallyResizable = true
@@ -303,7 +305,16 @@ private struct ComposerField: NSViewRepresentable {
         return NSSize(width: width, height: min(200, max(45.5, height)) + scroll.contentInsets.top + scroll.contentInsets.bottom)
     }
     final class Editor: NSTextView {
+        let markdown = ComposerMarkdown()
         private let inputUndo = UndoManager()
+        override var string: String {
+            get { super.string }
+            set { super.string = newValue; markdown.finishEditing() }
+        }
+        override func didChangeText() {
+            markdown.finishEditing()
+            super.didChangeText()
+        }
         private var interpretingTyping = false
         private static let selectionDelimiters = ["(": ")", "[": "]", "{": "}", "'": "'", "\"": "\"", "“": "”", "`": "`", "<": ">", "«": "»", "*": "*", "_": "_"]
         override var undoManager: UndoManager? { inputUndo }
@@ -431,6 +442,37 @@ private struct ComposerField: NSViewRepresentable {
                 return
             }
             super.insertText(insertString, replacementRange: replacementRange)
+            markdown.updateSelection(selectedRange(), composing: hasMarkedText())
+        }
+        private var selectingWithMouse = false
+        override func mouseDown(with event: NSEvent) {
+            // Keep glyph positions stable while AppKit tracks the pointer, then reveal the
+            // selected source. Revealing on mouse-down would move text before mouse-up.
+            selectingWithMouse = true
+            defer {
+                selectingWithMouse = false
+                markdown.updateSelection(selectedRange(), composing: hasMarkedText())
+            }
+            super.mouseDown(with: event)
+        }
+        override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
+            super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+            if !selectingWithMouse { markdown.updateSelection(selectedRange(), composing: hasMarkedText()) }
+        }
+        override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+            markdown.updateSelection(self.selectedRange(), composing: true)
+            super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
+            markdown.updateSelection(self.selectedRange(), composing: true)
+        }
+        override func unmarkText() {
+            super.unmarkText()
+            markdown.updateSelection(selectedRange(), composing: false)
+        }
+        override func writeSelection(to pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+            if type == .string || type.rawValue == "NSStringPboardType", selectedRange().length > 0 {
+                return pasteboard.setString(markdown.copy(string as NSString, selection: selectedRange()), forType: type)
+            }
+            return super.writeSelection(to: pasteboard, type: type)
         }
         override func readSelection(from pasteboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
             // AppKit still dispatches plain-text paste through the legacy type.
@@ -516,8 +558,27 @@ private struct ComposerField: NSViewRepresentable {
             recalled = id.map { ($0, text) }
         }
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
-            if window?.firstResponder === self, event.window === window,
-               event.modifierFlags.contains(.command), submit(event) { return true }
+            if window?.firstResponder === self, event.window === window {
+                let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+                let mark: ComposerMarkdown.Mark?
+                switch (event.charactersIgnoringModifiers?.lowercased(), modifiers) {
+                case ("b", .command): mark = .bold
+                case ("i", .command): mark = .italic
+                case ("e", .command): mark = .code
+                case ("s", [.command, .shift]): mark = .strike
+                default: mark = nil
+                }
+                if let mark {
+                    guard isEditable, !hasMarkedText() else { return true }
+                    if !event.isARepeat, let edit = markdown.toggle(mark, in: string as NSString, selection: selectedRange()) {
+                        breakUndoCoalescing()
+                        replaceText(in: edit.range, with: edit.text, selection: edit.selection)
+                        breakUndoCoalescing()
+                    }
+                    return true
+                }
+                if modifiers.contains(.command), submit(event) { return true }
+            }
             return super.performKeyEquivalent(with: event)
         }
         private func replaceText(in range: NSRange, with text: String, selection: NSRange) {
