@@ -386,7 +386,7 @@ public struct ModelPicker: View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText).opacity(0.55)).offset(y: 1)
-                PickerSearchField(text: Binding(get: { query }, set: updateQuery), label: "Search models", identifier: "model-picker-search", focused: searchFocus ?? $focused, command: searchCommand)
+                PickerSearchField(text: Binding(get: { query }, set: updateQuery), label: "Search models", placeholder: "Search models...", identifier: "model-picker-search", focused: searchFocus ?? $focused, command: searchCommand)
             }.font(.system(size: 14)).frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6).offset(y: -1)
             Rectangle().fill(Color(nsColor: (searchFocus?.wrappedValue ?? focused) ? CodeColor.pickerFocusRing : CodeColor.pickerBorder))
                 .frame(height: 1).padding(.horizontal, 12).offset(y: -1)

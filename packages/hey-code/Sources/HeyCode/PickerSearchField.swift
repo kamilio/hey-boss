@@ -4,6 +4,7 @@ import SwiftUI
 struct PickerSearchField: NSViewRepresentable {
     @Binding var text: String
     let label: String
+    let placeholder: String
     let identifier: String
     var focused: Binding<Bool>?
     var focusRequest = 0
@@ -18,13 +19,15 @@ struct PickerSearchField: NSViewRepresentable {
         field.didFocus = { [weak coordinator = context.coordinator] in coordinator?.owner.focused?.wrappedValue = true }
         field.isBordered = false; field.isBezeled = false; field.drawsBackground = false; field.focusRingType = .none
         field.font = .systemFont(ofSize: 14); field.textColor = CodeColor.text
-        field.placeholderAttributedString = NSAttributedString(string: label + "…", attributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: CodeColor.mutedText])
         field.usesSingleLineMode = true; field.lineBreakMode = .byClipping
         field.delegate = context.coordinator; field.setAccessibilityLabel(label); field.setAccessibilityIdentifier(identifier)
         return field
     }
     func updateNSView(_ field: Field, context: Context) {
         context.coordinator.owner = self
+        if field.placeholderAttributedString?.string != placeholder {
+            field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: CodeColor.mutedText])
+        }
         let focusChanged = field.shouldFocus != (focused?.wrappedValue ?? true)
         field.shouldFocus = focused?.wrappedValue ?? true
         if context.coordinator.representedText != (text as NSString) {

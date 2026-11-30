@@ -136,7 +136,7 @@ final class PickerSearchTests: XCTestCase {
         var query = original
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 80), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: PickerSearchField(text: Binding(get: { query }, set: { query = $0 }), label: "Search", identifier: "picker-search-test", command: { _ in false }))
+        window.contentView = NSHostingView(rootView: PickerSearchField(text: Binding(get: { query }, set: { query = $0 }), label: "Search", placeholder: "Search...", identifier: "picker-search-test", command: { _ in false }))
         window.makeKeyAndOrderFront(nil); defer { window.close() }
         try await Task.sleep(for: .milliseconds(100))
         let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
@@ -157,7 +157,7 @@ final class PickerSearchTests: XCTestCase {
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: VStack {
             SidebarSearchField(text: Binding(get: { sidebar }, set: { sidebar = $0 }), focused: Binding(get: { sidebarFocused }, set: { sidebarFocused = $0 }), command: { _ in false })
-            PickerSearchField(text: Binding(get: { picker }, set: { picker = $0 }), label: "Models", identifier: "picker-search-test", focused: Binding(get: { pickerFocused }, set: { pickerFocused = $0 }), command: { _ in false })
+            PickerSearchField(text: Binding(get: { picker }, set: { picker = $0 }), label: "Models", placeholder: "Search models...", identifier: "picker-search-test", focused: Binding(get: { pickerFocused }, set: { pickerFocused = $0 }), command: { _ in false })
         })
         window.makeKeyAndOrderFront(nil); defer { window.close() }
         try await Task.sleep(for: .milliseconds(100))
@@ -239,7 +239,7 @@ final class PickerSearchTests: XCTestCase {
         _ = NSApplication.shared
         var text = "Pro", focusRequest = 0
         func search() -> PickerSearchField {
-            PickerSearchField(text: Binding(get: { text }, set: { text = $0 }), label: "Projects", identifier: "picker-search-test", focusRequest: focusRequest, command: { _ in false })
+            PickerSearchField(text: Binding(get: { text }, set: { text = $0 }), label: "Projects", placeholder: "Search projects...", identifier: "picker-search-test", focusRequest: focusRequest, command: { _ in false })
         }
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 80), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

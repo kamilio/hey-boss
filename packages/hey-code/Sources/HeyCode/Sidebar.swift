@@ -251,7 +251,7 @@ public struct ProjectSelector: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText).opacity(0.55)).offset(y: 1)
-                PickerSearchField(text: Binding(get: { query as String }, set: { query = $0 as NSString }), label: "Search projects", identifier: "project-selector-search", focused: $searchFocused, command: searchCommand).frame(maxWidth: .infinity)
+                PickerSearchField(text: Binding(get: { query as String }, set: { query = $0 as NSString }), label: "Search projects", placeholder: "Search projects...", identifier: "project-selector-search", focused: $searchFocused, command: searchCommand).frame(maxWidth: .infinity)
             }
                 .frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6).offset(y: -1)
             Rectangle().fill(Color(nsColor: searchFocused ? CodeColor.pickerFocusRing : CodeColor.pickerBorder))

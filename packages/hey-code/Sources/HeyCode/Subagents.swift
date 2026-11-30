@@ -20,7 +20,7 @@ public struct SubagentList: View {
                     .buttonStyle(.plain).help("Refresh subagents").accessibilityLabel("Refresh subagents").accessibilityIdentifier("subagent-refresh").disabled(model.loading)
             }.padding(.horizontal, 16).frame(height: 44)
             HStack(spacing: 8) { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(.secondary)
-                PickerSearchField(text: $model.search, label: "Find a subagent", identifier: "subagent-search", command: command)
+                PickerSearchField(text: $model.search, label: "Find a subagent", placeholder: "Find a subagent…", identifier: "subagent-search", command: command)
             }
                 .padding(.horizontal, 16).frame(height: 40)
             Divider().opacity(0.5).padding(.horizontal, 16)

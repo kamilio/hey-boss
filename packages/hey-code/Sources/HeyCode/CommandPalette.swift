@@ -195,7 +195,7 @@ public struct CommandPalette: View {
                     Button(action: back) { Image(nsImage: CodeIcon.send).resizable().frame(width: 16, height: 16).rotationEffect(.degrees(-90)) }
                         .buttonStyle(.plain).foregroundStyle(Color(nsColor: CodeColor.mutedText)).accessibilityLabel("Back to commands")
                 } else { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText)) }
-                PickerSearchField(text: $model.query, label: "Search", identifier: "command-palette-search", focusRequest: searchFocusRequest, command: searchCommand).frame(maxWidth: .infinity)
+                PickerSearchField(text: $model.query, label: "Search", placeholder: model.projectsOnly ? "Search..." : "Search commands, projects, and threads...", identifier: "command-palette-search", focusRequest: searchFocusRequest, command: searchCommand).frame(maxWidth: .infinity)
             }.padding(.horizontal, 16).frame(height: 48)
             CommandPaletteRows(model: model, actions: actions, selection: selection, scrollRequest: scrollRequest, activate: activate) { value in
                 guard model.resultsCurrent, keyboardPointerPosition == nil || keyboardPointerPosition != NSEvent.mouseLocation else { return }
