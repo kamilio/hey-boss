@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import ImageIO
+import UniformTypeIdentifiers
 import CoreText
 import os
 
@@ -76,7 +77,7 @@ actor ProjectIconCache {
                 do {
                     try Task.checkCancellation()
                     guard let icon = try await execution.projectIcon(source, after: after), icon.next > after else { break }
-                    image = Self.decode(icon.data, extension: icon.fileExtension)
+                    image = Self.decode(icon.data)
                     if image != nil { break }
                     after = icon.next
                 } catch is CancellationError { return nil }
@@ -225,16 +226,22 @@ actor ProjectIconCache {
         var data = Data(count: Int(info.st_size))
         let count = data.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
         guard count == data.count else { return nil }
-        return decode(data, extension: url.pathExtension)
+        return decode(data)
     }
-    private static func decode(_ data: Data, extension fileExtension: String) -> CGImage? {
+    // Match the owner's SVG signature. Atomic comments and possessive whitespace
+    // keep malformed prefixes from causing repeated regex backtracking.
+    private static let svgPattern = try! NSRegularExpression(pattern: #"\A\uFEFF*+\s*+(?:<\?xml[^>]*\?>\s*+)?(?>(?:<!--.*?-->|<!DOCTYPE\s++svg\b[^\[>]*+(?:\[[^\]]*+\])?\s*+>)\s*+)*+<svg(?:\s|/?>)"#, options: [.caseInsensitive, .dotMatchesLineSeparators])
+    private static func decode(_ data: Data) -> CGImage? {
         guard !data.isEmpty, data.count <= 2 * 1024 * 1024 else { return nil }
         let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
         let options: CFDictionary = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 48, kCGImageSourceShouldCacheImmediately: true] as CFDictionary
         // ImageIO returns an empty source for SVG; requesting index zero logs a decode error.
-        if let source, CGImageSourceGetCount(source) > 0, let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options) { return thumbnail }
+        if let source, let type = CGImageSourceGetType(source), UTType(type as String)?.conforms(to: .image) == true,
+           CGImageSourceGetCount(source) > 0, let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options) { return thumbnail }
         // An explicit pixel bitmap avoids NSImage's ambient Retina backing scale.
-        guard fileExtension.lowercased() == "svg", let vector = NSImage(data: data),
+        guard let text = String(data: data, encoding: .utf8),
+              svgPattern.firstMatch(in: text, range: NSRange(location: 0, length: (text as NSString).length)) != nil,
+              let vector = NSImage(data: data),
               vector.size.width.isFinite, vector.size.height.isFinite,
               vector.size.width > 0, vector.size.height > 0 else { return nil }
         let scale = 48 / max(vector.size.width, vector.size.height)

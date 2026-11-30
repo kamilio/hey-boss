@@ -100,6 +100,29 @@ final class ProjectIconTests: XCTestCase {
         XCTAssertGreaterThan(try pixel(XCTUnwrap(image))[0], 240)
         XCTAssertEqual(try ownerCalls(root).count, 1, "An explicit viewer-local override needs no owner process")
     }
+    func testSVGContentsRenderIdenticallyForLocalAndRemoteOwnersRegardlessOfFilename() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let svg = Data(##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 16"><rect width="32" height="16" fill="#00ff00"/></svg>"##.utf8)
+        let names = ["brand.svg", "brand", "brand.png"]
+        let execution = try await owner(root, icons: Dictionary(uniqueKeysWithValues: names.map {
+            ("owner/" + $0, [["data": svg.base64EncodedString(), "extension": "svg", "next": 1]])
+        }))
+        let cache = ProjectIconCache(execution: execution)
+        for name in names {
+            try svg.write(to: root.appendingPathComponent(name))
+            for local in [true, false] {
+                var project = project(root)
+                project.localFilesAvailable = local
+                project.iconSource = ProjectIconSource(nodeId: local ? "local" : "remote", repository: "owner/" + name, cwd: root.path, icon: name)
+                let entry = await cache.entry(for: .init(project))
+                let image = try XCTUnwrap(entry?.image, "SVG contents must render for \(local ? "local" : "remote") \(name)")
+                XCTAssertEqual(image.width, 48); XCTAssertEqual(image.height, 24)
+                XCTAssertGreaterThan(try pixel(image)[1], 240)
+                XCTAssertNotNil(entry?.grayscale)
+            }
+        }
+        XCTAssertEqual(try ownerCalls(root).count, names.count, "Local icons never launch owner processes")
+    }
     func testOwnerLoadsCoalesceSerializeAndInvalidateWithMetadata() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
         try png(root.appendingPathComponent("icon.png"), red: 0, green: 1)
@@ -278,6 +301,40 @@ final class ProjectIconTests: XCTestCase {
             XCTAssertEqual(bitmap.width, 16); XCTAssertEqual(bitmap.height, 8)
             XCTAssertGreaterThan(try pixel(bitmap)[0], 240)
         }
+    }
+    func testExtensionlessSVGDeclarationAndXMLPrefixes() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("public"), withIntermediateDirectories: true)
+        try Data(#"<link rel="icon" href="/brand">"#.utf8).write(to: root.appendingPathComponent("index.html"))
+        let svg = ##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 16"><rect width="32" height="16" fill="#00ff00"/></svg>"##
+        for prefix in ["", "\u{feff}<?xml version=\"1.0\"?>\n<!-- Brand -->\n", "<!DOCTYPE svg>\n", "<!DOCTYPE svg [<!ENTITY label \"Icon\">]>\n"] {
+            try Data((prefix + svg).utf8).write(to: root.appendingPathComponent("public/brand"))
+            let entry = await ProjectIconCache().entry(for: .init(project(root)))
+            let image = try XCTUnwrap(entry?.image, "Declared SVG with prefix \(prefix)")
+            XCTAssertEqual(image.width, 48); XCTAssertEqual(image.height, 24)
+            XCTAssertGreaterThan(try pixel(image)[1], 240)
+        }
+    }
+    func testSVGDetectionRejectsDocumentsAndMalformedPrefixesWithoutBacktracking() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        let pdf = NSMutableData(), consumer = try XCTUnwrap(CGDataConsumer(data: pdf))
+        var bounds = CGRect(x: 0, y: 0, width: 32, height: 16)
+        let context = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &bounds, nil))
+        context.beginPDFPage(nil); context.fill(bounds); context.endPDFPage(); context.closePDF()
+        let provider = try XCTUnwrap(CGDataProvider(data: pdf as CFData))
+        XCTAssertEqual(CGPDFDocument(provider)?.numberOfPages, 1, "The fixture must be a valid document")
+        let payloads = [pdf as Data, Data("%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 32 16\n0 0 32 16 rectfill\nshowpage\n".utf8),
+                        Data((String(repeating: "<!-- brand -->", count: 30_000) + "<html/>").utf8),
+                        Data(("<!DOCTYPE svg " + String(repeating: " ", count: 300_000)).utf8)]
+        let start = ContinuousClock.now
+        for payload in payloads {
+            for name in ["brand", "brand.svg"] {
+                try payload.write(to: root.appendingPathComponent(name))
+                let entry = await ProjectIconCache().entry(for: .init(project(root, icon: name)))
+                XCTAssertNil(entry?.image, "Only SVG contents reach the vector renderer")
+            }
+        }
+        XCTAssertLessThan(start.duration(to: .now), .seconds(3), "Malformed prefixes must not stall icon discovery")
     }
     func testNextAndAssetIconsPrecedeLegacyAndWebFallbacks() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }

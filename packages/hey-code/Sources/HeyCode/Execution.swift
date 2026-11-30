@@ -94,7 +94,6 @@ public actor NativeAgentExecution {
     public func disconnectProjectIcons() async { await ProjectIconCache.shared.disconnect(self) }
     struct ProjectIconPayload: Sendable {
         let data: Data
-        let fileExtension: String
         let next: Int
     }
     func projectIcon(_ source: ProjectIconSource, after: Int) async throws -> ProjectIconPayload? {
@@ -104,9 +103,9 @@ public actor NativeAgentExecution {
         guard let icon = result["icon"] as? [String: Any] else { throw CodeError(message: "The owner returned an invalid project icon") }
         guard let encoded = icon["data"] as? String, encoded.utf8.count <= 2_796_204,
               let data = Data(base64Encoded: encoded), !data.isEmpty, data.count <= 2 * 1024 * 1024,
-              let fileExtension = icon["extension"] as? String,
+              icon["extension"] is String,
               let next = icon["next"] as? Int, next > after else { throw CodeError(message: "The owner returned an invalid project icon") }
-        return ProjectIconPayload(data: data, fileExtension: fileExtension, next: next)
+        return ProjectIconPayload(data: data, next: next)
     }
     @discardableResult public func synchronizeTargets() async throws -> Bool {
         let before: ProjectPage = try await store.call(["op": "projects", "limit": 1])
