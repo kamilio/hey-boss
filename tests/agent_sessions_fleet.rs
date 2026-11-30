@@ -604,6 +604,17 @@ fn configured_remote_sessions_match_local_controls_and_survive_transport_reconne
             f.wait("main", host, session, None, |v| {
                 v["state"]["turn"].is_string()
             });
+            if provider == "codex" {
+                f.request(
+                    "main",
+                    host,
+                    session,
+                    "goal",
+                    json!({"request_id":"goal-active","objective":"Keep the fleet goal","status":"active"}),
+                );
+                let goal = f.settled(host, session, "goal-active");
+                assert_eq!(goal["state"]["goal"]["status"], "active");
+            }
         }
         let remote = f.request(
             "main",
@@ -639,6 +650,7 @@ fn configured_remote_sessions_match_local_controls_and_survive_transport_reconne
         );
         assert_eq!(offline["owner"]["pid"], remote["owner"]["pid"]);
         assert_eq!(offline["state"]["session"], remote["state"]["session"]);
+        assert_eq!(offline["state"]["goal"], remote["state"]["goal"]);
         assert!(offline["state"]["turn"].is_string());
         let retry = f.request(
             "peer",
@@ -658,13 +670,14 @@ fn configured_remote_sessions_match_local_controls_and_survive_transport_reconne
         );
         assert_eq!(retry["receipt"], remote["receipt"]);
         assert_eq!(retry["owner"]["pid"], remote["owner"]["pid"]);
+        assert_eq!(retry["state"]["goal"], remote["state"]["goal"]);
         assert_eq!(
             f.audit("peer").len(),
             1,
             "Reconnect replayed the provider prompt"
         );
 
-        for (host, session, _) in targets {
+        for (host, session, side) in targets {
             f.request(
                 "main",
                 host,
@@ -676,8 +689,130 @@ fn configured_remote_sessions_match_local_controls_and_survive_transport_reconne
             f.wait("main", host, session, None, |v| {
                 v["state"]["turn"].is_null()
             });
+            if provider == "codex" {
+                f.request(
+                    "main",
+                    host,
+                    session,
+                    "goal",
+                    json!({"request_id":"goal-paused","objective":"Keep the fleet goal","status":"paused"}),
+                );
+                f.settled(host, session, "goal-paused");
+                f.request(
+                    "main",
+                    host,
+                    session,
+                    "goal",
+                    json!({"request_id":"goal-read"}),
+                );
+                let goal = f.settled(host, session, "goal-read");
+                assert_eq!(
+                    goal["receipt"]["result"]["goal"],
+                    json!({"objective":"Keep the fleet goal","status":"paused"}),
+                    "Read the owning provider's goal after reconnect, not only its stored snapshot"
+                );
+            }
+            f.request(
+                "main",
+                host,
+                session,
+                "prompt",
+                json!({"request_id":"approval-turn","text":"approval"}),
+            );
+            f.settled(host, session, "approval-turn");
+            let approval = f.wait("main", host, session, None, |v| {
+                v["state"]["pending_requests"]
+                    .as_array()
+                    .is_some_and(|requests| requests.len() == 1)
+            });
+            let approval_id = approval["state"]["pending_requests"][0].as_str().unwrap();
+            let queued =
+                json!({"request_id":"queued-after-approval","text":"queued after approval"});
+            let first_queue = f.request("main", host, session, "queue", queued.clone());
+            let replay = f.request("main", host, session, "queue", queued);
+            assert_eq!(first_queue["receipt"]["status"], "queued");
+            assert_eq!(replay["receipt"], first_queue["receipt"]);
+            f.request(
+                "main",
+                host,
+                session,
+                "steer",
+                json!({"request_id":"steer-approval","expected_turn":approval["state"]["turn"],"text":"steered after approval"}),
+            );
+            let steered = f.settled(host, session, "steer-approval");
+            assert_eq!(
+                steered["receipt"]["result"]["delivery"],
+                if provider == "codex" {
+                    "Direct"
+                } else {
+                    "NextTurn"
+                }
+            );
+            assert_eq!(
+                f.audit(side).len(),
+                2,
+                "Queued input must wait for the approval turn"
+            );
+            f.request(
+                "main",
+                host,
+                session,
+                "decide",
+                json!({"request_id":"decline","approval_id":approval_id,"allow":false}),
+            );
+            f.settled(host, session, "decline");
+            f.settled(host, session, "queued-after-approval");
+            f.wait("main", host, session, None, |v| {
+                v["state"]["turn"].is_null()
+            });
+            let audit = f.audit(side);
+            let mut expected = vec!["hold parity", "approval"];
+            if provider == "claude" {
+                expected.push("steered after approval");
+            }
+            expected.push("queued after approval");
+            assert_eq!(
+                audit
+                    .iter()
+                    .map(|v| v["text"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+
+            f.request(
+                "main",
+                host,
+                session,
+                "prompt",
+                json!({"request_id":"question-turn","text":"question fixture"}),
+            );
+            f.settled(host, session, "question-turn");
+            let input = f.wait("main", host, session, None, |v| {
+                v["state"]["pending_requests"]
+                    .as_array()
+                    .is_some_and(|requests| requests.len() == 1)
+            });
+            let input_id = input["state"]["pending_requests"][0].as_str().unwrap();
+            let answer = if provider == "codex" {
+                json!({"color":"Green","notes":" Keep spacing. "})
+            } else {
+                json!({"Choose a color":"Green"})
+            };
+            f.request(
+                "main",
+                host,
+                session,
+                "input",
+                json!({"request_id":"answer","input_id":input_id,"answer":answer.to_string()}),
+            );
+            f.settled(host, session, "answer");
+            f.wait("main", host, session, None, |v| {
+                v["state"]["turn"].is_null() && v["state"]["pending_requests"] == json!([])
+            });
             let mut cursor = 0;
-            let mut completed = false;
+            let (mut completed, mut streamed, mut approved, mut answered) =
+                (false, false, false, false);
+            let mut queued_messages = 0;
             loop {
                 let page = f.request(
                     "main",
@@ -691,14 +826,27 @@ fn configured_remote_sessions_match_local_controls_and_survive_transport_reconne
                 for entry in events {
                     assert!(entry["sequence"].as_u64().unwrap() > cursor);
                     cursor = entry["sequence"].as_u64().unwrap();
-                    completed |= entry["event"].get("TurnCompleted").is_some();
+                    let event = &entry["event"];
+                    completed |= event["TurnCompleted"]["output"] == "Green";
+                    streamed |= event["TextDelta"]["text"] == "hold parity";
+                    approved |= event["Approval"]["id"] == approval_id;
+                    answered |= event["Input"]["id"] == input_id;
+                    queued_messages +=
+                        usize::from(event["Message"]["request_id"] == "queued-after-approval");
                 }
                 assert_eq!(page["cursor"], cursor);
                 if page["has_more"] == false {
                     break;
                 }
             }
-            assert!(completed, "Missing completed event for {host}");
+            assert!(
+                completed && streamed && approved && answered,
+                "Missing streamed control events for {host}"
+            );
+            assert_eq!(
+                queued_messages, 1,
+                "Queue retries must not duplicate transcript messages"
+            );
             f.request("main", host, session, "stop", json!({"request_id":"stop"}));
             f.settled(host, session, "stop");
             f.wait("main", host, session, None, |v| {
