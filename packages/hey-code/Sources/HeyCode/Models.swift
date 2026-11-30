@@ -424,6 +424,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         executionPoll?.cancel()
         guard let execution, let id = thread?.id else { return }
         executionPoll = Task { [weak self] in
+            var pollingError: String?
             while !Task.isCancelled {
                 do {
                     guard let snapshot = try await execution.refresh(id), !Task.isCancelled, let self, self.thread?.id == id else { return }
@@ -431,13 +432,17 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
                     let requestIDs = Set(snapshot.requests.map(\.id))
                     self.agentAnswers = self.agentAnswers.filter { requestIDs.contains($0.key) }
                     self.nativeGoalAvailable = snapshot.canSetGoal; self.canResumeExecution = snapshot.canResume
-                    if let error = snapshot.error { self.error = error }
+                    if let error = snapshot.error { self.error = error; pollingError = error }
+                    else {
+                        if self.error == pollingError { self.error = nil }
+                        pollingError = nil
+                    }
                     await self.refreshLatest()
                     try await Task.sleep(for: snapshot.hasMore ? .milliseconds(20) : snapshot.active ? .milliseconds(700) : .seconds(5))
                 } catch is CancellationError { return }
                 catch {
                     guard !Task.isCancelled, let self, self.thread?.id == id else { return }
-                    self.error = error.localizedDescription
+                    pollingError = error.localizedDescription; self.error = pollingError
                     try? await Task.sleep(for: .seconds(5))
                 }
             }

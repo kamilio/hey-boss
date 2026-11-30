@@ -252,19 +252,25 @@ public actor NativeAgentExecution {
         else { try await mutate(id, execution: execution, action: "input", payload: ["input_id": request, "answer": answer as Any? ?? NSNull()]) }
     }
     public func refresh(_ id: String) async throws -> ExecutionSnapshot? {
-        if let task = refreshTasks[id] { return try await task.value }
-        let task = Task { try await fetchPage(id) }
+        while let task = refreshTasks[id] {
+            do { return try await task.value }
+            catch is CancellationError { try Task.checkCancellation() }
+        }
+        let task = Task {
+            defer { self.refreshTasks[id] = nil }
+            return try await self.fetchPage(id)
+        }
         refreshTasks[id] = task
-        defer { refreshTasks[id] = nil }
-        return try await task.value
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
     private func fetchPage(_ id: String) async throws -> ExecutionSnapshot? {
         let lookup = try await store.json(["op": "threadExecution", "threadId": id])
         guard var execution = lookup["execution"] as? [String: Any] else {
+            let more = try await refreshImportedHistory(id)
             if let root = lookup["ownerThreadId"] as? String, root != id, let snapshot = try await refresh(root) {
-                return ExecutionSnapshot(requests: [], active: snapshot.active, hasMore: snapshot.hasMore, ownerAlive: snapshot.ownerAlive, canSetGoal: false, canResume: false, error: snapshot.error)
+                return ExecutionSnapshot(requests: [], active: snapshot.active, hasMore: more == true || snapshot.hasMore, ownerAlive: snapshot.ownerAlive, canSetGoal: false, canResume: false, error: snapshot.error)
             }
-            guard let more = try await refreshImportedHistory(id) else { return nil }
+            guard let more else { return nil }
             // Log growth establishes new history, not a running or controllable provider.
             return ExecutionSnapshot(requests: [], active: false, hasMore: more, ownerAlive: false, canSetGoal: false, canResume: false, error: nil)
         }
@@ -363,51 +369,88 @@ public actor NativeAgentExecution {
     }
     func run(_ arguments: [String], input: [String: Any]) async throws -> [String: Any] {
         let data = try JSONSerialization.data(withJSONObject: input), executable = executable
-        return try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                do {
-                    let process = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
-                    process.executableURL = executable; process.arguments = arguments
-                    process.standardInput = stdin; process.standardOutput = stdout; process.standardError = stderr
-                    try process.run()
-                    let timeout = DispatchWorkItem {
-                        guard process.isRunning else { return }
-                        process.terminate()
-                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
-                            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                        }
-                    }
-                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30, execute: timeout)
-                    defer {
-                        timeout.cancel()
-                        try? stdin.fileHandleForWriting.close()
-                        if process.isRunning { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }
-                    }
-                    let group = DispatchGroup(), output = LockedProcessOutput()
-                    for (pipe, isError) in [(stdout, false), (stderr, true)] {
-                        group.enter(); DispatchQueue.global(qos: .utility).async {
-                            var bytes = Data()
-                            while let chunk = try? pipe.fileHandleForReading.read(upToCount: 65536), !chunk.isEmpty {
-                                if bytes.count < 16 * 1024 * 1024 { bytes.append(chunk) }
+        let output = LockedProcessOutput()
+        let readOnly = arguments.starts(with: ["agent", "history"]) && arguments.last == "read"
+            || arguments.starts(with: ["agent", "session"]) && ["events", "inspect"].contains(arguments.last ?? "")
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    do {
+                        defer { output.finished() }
+                        let process = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
+                        process.executableURL = executable; process.arguments = arguments
+                        process.standardInput = stdin; process.standardOutput = stdout; process.standardError = stderr
+                        try output.start(process)
+                        let timeout = DispatchWorkItem {
+                            guard process.isRunning else { return }
+                            process.terminate()
+                            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
                             }
-                            output.set(bytes, error: isError); group.leave()
                         }
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30, execute: timeout)
+                        defer {
+                            timeout.cancel()
+                            try? stdin.fileHandleForWriting.close()
+                            if process.isRunning { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }
+                        }
+                        let group = DispatchGroup()
+                        for (pipe, isError) in [(stdout, false), (stderr, true)] {
+                            group.enter(); DispatchQueue.global(qos: .utility).async {
+                                var bytes = Data()
+                                while let chunk = try? pipe.fileHandleForReading.read(upToCount: 65536), !chunk.isEmpty {
+                                    if bytes.count < 16 * 1024 * 1024 { bytes.append(chunk) }
+                                }
+                                output.set(bytes, error: isError); group.leave()
+                            }
+                        }
+                        try output.write(data, to: stdin.fileHandleForWriting)
+                        process.waitUntilExit(); timeout.cancel(); group.wait()
+                        try output.checkCancellation()
+                        let (out, err) = output.get()
+                        guard process.terminationStatus == 0 else { throw CodeError(message: String(data: err, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).nonempty ?? "Could not contact the execution host; the saved request will be reconciled on reconnect.") }
+                        guard let value = try JSONSerialization.jsonObject(with: out) as? [String: Any] else { throw CodeError(message: "The execution host returned invalid JSON") }
+                        guard value["ok"] as? Bool != false else { throw CodeError(message: value["error"] as? String ?? "The execution host rejected this request") }
+                        continuation.resume(returning: value)
+                    } catch {
+                        do { try output.checkCancellation(); continuation.resume(throwing: error) }
+                        catch { continuation.resume(throwing: error) }
                     }
-                    try stdin.fileHandleForWriting.write(contentsOf: data); try stdin.fileHandleForWriting.close()
-                    process.waitUntilExit(); timeout.cancel(); group.wait()
-                    let (out, err) = output.get()
-                    guard process.terminationStatus == 0 else { throw CodeError(message: String(data: err, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).nonempty ?? "Could not contact the execution host; the saved request will be reconciled on reconnect.") }
-                    guard let value = try JSONSerialization.jsonObject(with: out) as? [String: Any] else { throw CodeError(message: "The execution host returned invalid JSON") }
-                    guard value["ok"] as? Bool != false else { throw CodeError(message: value["error"] as? String ?? "The execution host rejected this request") }
-                    continuation.resume(returning: value)
-                } catch { continuation.resume(throwing: error) }
+                }
             }
+        } onCancel: {
+            // Reading history or status has no provider-side mutation to acknowledge.
+            if readOnly { output.cancel() }
         }
     }
 }
 private final class LockedProcessOutput: @unchecked Sendable {
     private let lock = NSLock()
     private var output = Data(), error = Data()
+    private var process: Process?
+    private var cancelled = false
+    func start(_ process: Process) throws {
+        lock.lock()
+        if cancelled { lock.unlock(); throw CancellationError() }
+        self.process = process
+        lock.unlock()
+        try process.run()
+        // Cancellation must not make the UI wait for Process.run to spawn.
+        lock.lock(); defer { lock.unlock() }
+        if cancelled, process.isRunning { kill(process.processIdentifier, SIGKILL) }
+    }
+    func cancel() {
+        lock.lock(); defer { lock.unlock() }
+        cancelled = true
+        if let process, process.isRunning { kill(process.processIdentifier, SIGKILL) }
+    }
+    func write(_ data: Data, to input: FileHandle) throws {
+        lock.lock(); defer { lock.unlock() }
+        if cancelled { throw CancellationError() }
+        try input.write(contentsOf: data); try input.close()
+    }
+    func checkCancellation() throws { lock.lock(); defer { lock.unlock() }; if cancelled { throw CancellationError() } }
+    func finished() { lock.lock(); defer { lock.unlock() }; process = nil }
     func set(_ data: Data, error: Bool) { lock.lock(); defer { lock.unlock() }; if error { self.error = data } else { output = data } }
     func get() -> (Data, Data) { lock.lock(); defer { lock.unlock() }; return (output, error) }
 }

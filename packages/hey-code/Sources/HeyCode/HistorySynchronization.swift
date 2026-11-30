@@ -132,16 +132,18 @@ extension NativeAgentExecution {
     }
     private func importHistorySource(_ source: [String: Any], finish: Bool, refreshMetadata: Bool = false) async throws -> Bool {
         let key = [source["nodeId"] as? String ?? "", source["provider"] as? String ?? "", source["path"] as? String ?? ""].joined(separator: "\0")
-        if let task = history.sources[key] {
-            let more = try await task.value
-            if !finish { return more }
+        while let task = history.sources[key] {
+            do {
+                let more = try await task.value
+                if !finish { return more }
+            } catch is CancellationError { try Task.checkCancellation() }
         }
         let task = Task {
             defer { self.history.sources[key] = nil }
             return try await self.importHistorySlice(source, finish: finish, refreshMetadata: refreshMetadata)
         }
         history.sources[key] = task
-        return try await task.value
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
     func finishImportedHistory(_ thread: String) async throws {
         let lookup = try await store.json(["op": "importSource", "threadId": thread])
