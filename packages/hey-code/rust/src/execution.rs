@@ -27,7 +27,15 @@ pub(super) fn reconcile_import_project(
 }
 
 pub(super) fn schema(tx: &Transaction<'_>) -> Result<()> {
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS execution_targets (
+    let has_titles: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_titles')",
+        [],
+        |r| r.get(0),
+    )?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS execution_titles (
+        thread_id TEXT PRIMARY KEY REFERENCES threads(id), message TEXT NOT NULL, fallback TEXT NOT NULL, finished INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS execution_titles_pending ON execution_titles(thread_id) WHERE finished=0;
+        CREATE TABLE IF NOT EXISTS execution_targets (
         project_id TEXT PRIMARY KEY REFERENCES projects(id), host TEXT NOT NULL,
         node_id TEXT NOT NULL, cwd TEXT NOT NULL, repository TEXT NOT NULL,
         available INTEGER NOT NULL DEFAULT 1, error TEXT, local_files INTEGER NOT NULL DEFAULT 0, icon TEXT);
@@ -121,6 +129,19 @@ pub(super) fn schema(tx: &Transaction<'_>) -> Result<()> {
         tx.execute_batch(
             "ALTER TABLE executions ADD COLUMN turn_failed INTEGER NOT NULL DEFAULT 0",
         )?;
+    }
+    if !has_titles {
+        let mut stmt = tx.prepare("SELECT t.id,(SELECT substr(text,1,8000) FROM messages WHERE thread_id=t.id AND kind='user' ORDER BY seq LIMIT 1) FROM executions e JOIN threads t ON t.id=e.thread_id WHERE t.title='New conversation' AND t.parent_id IS NULL")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, text) in rows {
+            if let Some(text) = text {
+                first_message_title(tx, &id, &text)?;
+            }
+        }
     }
     Ok(())
 }
@@ -527,6 +548,28 @@ impl Store {
                 tx.commit()?;
                 Ok(json!({"cleared":cleared}))
             }
+            "pendingExecutionTitles" => {
+                let mut stmt = self.db.prepare_cached("SELECT j.thread_id,j.message,p.title,e.host,e.node_id FROM execution_titles j JOIN threads t ON t.id=j.thread_id JOIN projects p ON p.id=t.project_id JOIN executions e ON e.thread_id=t.id WHERE j.finished=0 ORDER BY j.thread_id LIMIT ?1")?;
+                let items = stmt.query_map([limit(v) as i64], |r| Ok(json!({"threadId":r.get::<_,String>(0)?,"text":r.get::<_,String>(1)?,"projectTitle":r.get::<_,String>(2)?,"host":r.get::<_,String>(3)?,"nodeId":r.get::<_,String>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(json!({"items":items}))
+            }
+            "completeExecutionTitle" => {
+                let id = string(v, "threadId")?;
+                let tx = self.db.transaction()?;
+                if let Some(title) = v["title"].as_str() {
+                    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if title.is_empty() || title.chars().count() > 120 {
+                        return Err("Invalid generated title".into());
+                    }
+                    tx.execute("UPDATE threads SET title=?2 WHERE id=?1 AND title=(SELECT fallback FROM execution_titles WHERE thread_id=?1 AND finished=0)", params![id,title])?;
+                }
+                tx.execute(
+                    "UPDATE execution_titles SET finished=1,message='' WHERE thread_id=?1",
+                    [id],
+                )?;
+                tx.commit()?;
+                self.thread(id)
+            }
             "applyExecutionEvents" => self.apply_execution_events(v),
             _ => unreachable!(),
         }
@@ -684,6 +727,9 @@ impl Store {
         if user_command && let Some(text) = v["payload"]["text"].as_str() {
             tx.execute("INSERT INTO execution_drafts(thread_id,request_id) SELECT thread_id,?2 FROM drafts WHERE thread_id=?1 AND text=?3 ON CONFLICT(thread_id) DO NOTHING",params![id,request,text])?;
         }
+        if user_command && let Some(text) = v["payload"]["text"].as_str() {
+            first_message_title(&tx, id, text)?;
+        }
         refresh_activity(&tx, id)?;
         let result=tx.query_row("SELECT thread_id,request_id,action,payload,status,receipt,sequence FROM execution_commands WHERE thread_id=?1 AND request_id=?2",params![id,request],command)?;
         tx.commit()?;
@@ -717,6 +763,14 @@ impl Store {
                 && requests
                     .iter()
                     .all(|request| pending.contains(&request["id"]))
+                && !(session_model(&response["state"]["session"]).is_some()
+                    && tx
+                        .query_row(
+                            "SELECT model IS NULL AND provider=?2 FROM threads WHERE id=?1",
+                            params![id, response["state"]["session"]["provider"].as_str()],
+                            |r| r.get::<_, Option<bool>>(0),
+                        )?
+                        .unwrap_or(false))
             {
                 tx.commit()?;
                 return Ok(json!({"execution":current,"applied":0}));
@@ -847,6 +901,7 @@ impl Store {
             .and(response["has_more"].as_bool())
             .filter(|more| *more || receipts_observed);
         tx.execute("UPDATE executions SET cursor=?2,assistant_id=?3,final_id=?4,requests=?5,state=?6,phase=CASE WHEN ?9 THEN coalesce(?7,phase) ELSE phase END,error=CASE WHEN ?9 THEN ?8 ELSE error END,has_more=CASE WHEN ?9 THEN coalesce(?10,has_more) ELSE has_more END WHERE thread_id=?1",params![id,cursor,assistant,final_id,serde_json::to_string(&requests)?,state.to_string(),response["phase"].as_str(),response["error"].as_str(),fresh,has_more])?;
+        project_session_model(&tx, id, &state["session"])?;
         refresh_activity(&tx, id)?;
         if let Some(goal) = state.get("goal").filter(|g| g.is_object()) {
             tx.execute(
@@ -958,6 +1013,47 @@ fn apply_receipt(tx: &Transaction<'_>, id: &str, request: &str, receipt: &Value)
     tx.execute("UPDATE messages SET status=?3,revision=revision+1 WHERE thread_id=?1 AND item_id=?2 AND status IS NOT ?3 AND status NOT IN ('','failed','cancelled')",params![id,format!("execution:user:{request}"),if status=="completed" {""} else {status}])?;
     Ok(())
 }
+fn first_message_title(tx: &Transaction<'_>, id: &str, text: &str) -> Result<()> {
+    let title: String = text
+        .split_whitespace()
+        .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+        .take(120)
+        .collect::<String>()
+        .trim_end()
+        .to_owned();
+    if title.is_empty() {
+        return Ok(());
+    }
+    let changed = tx.execute("UPDATE threads SET title=?2 WHERE id=?1 AND title='New conversation' AND parent_id IS NULL AND NOT EXISTS(SELECT 1 FROM imported_sessions WHERE thread_id=?1) AND NOT EXISTS(SELECT 1 FROM execution_titles WHERE thread_id=?1)",params![id,title])?;
+    if changed > 0 {
+        tx.execute(
+            "INSERT INTO execution_titles(thread_id,message,fallback) VALUES(?1,?2,?3)",
+            params![id, text.chars().take(8000).collect::<String>(), title],
+        )?;
+    }
+    Ok(())
+}
+
+fn session_model(reference: &Value) -> Option<&str> {
+    if !reference["model"]["route"].is_null() {
+        return None;
+    }
+    reference["model"]["id"].as_str().filter(|id| {
+        !id.is_empty()
+            && id.len() <= 512
+            && !id.starts_with('-')
+            && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+fn project_session_model(tx: &Transaction<'_>, thread: &str, reference: &Value) -> Result<()> {
+    if let Some(model) = session_model(reference) {
+        tx.execute(
+            "UPDATE threads SET model=?2 WHERE id=?1 AND model IS NULL AND provider=?3",
+            params![thread, model, reference["provider"].as_str()],
+        )?;
+    }
+    Ok(())
+}
 fn project_event(
     tx: &Transaction<'_>,
     thread: &str,
@@ -968,6 +1064,7 @@ fn project_event(
     requests: &mut Vec<Value>,
 ) -> Result<()> {
     if let Some(reference) = event.get("Session").filter(|r| r.is_object()) {
+        project_session_model(tx, thread, reference)?;
         tx.execute(
             "UPDATE executions SET state=json_set(state,'$.session',json(?2)) WHERE thread_id=?1",
             params![thread, reference.to_string()],
@@ -1251,6 +1348,105 @@ mod tests {
     }
     fn startup_rejection() -> Value {
         json!({"op":"executionReceipt","threadId":"t","session":"owned-chat","requestId":"start","receipt":{"request_id":"start","status":"failed","result":{"rejected":true,"session_created":false},"error":"The checkout is missing"}})
+    }
+    #[test]
+    fn first_sent_message_titles_once_and_generated_results_preserve_later_renames() {
+        for outcome in ["success", "failure", "renamed"] {
+            let mut s = setup();
+            s.db.execute("UPDATE threads SET title='New conversation'", [])
+                .unwrap();
+            let send = json!({"op":"enqueueExecution","threadId":"t","requestId":"first","action":"prompt","payload":{"text":"  Make long\nchats faster  "}});
+            s.call(&send).unwrap();
+            s.call(&send).unwrap();
+            assert_eq!(
+                s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["title"],
+                "Make long chats faster"
+            );
+            let pending = s.call(&json!({"op":"pendingExecutionTitles"})).unwrap();
+            assert_eq!(pending["items"].as_array().unwrap().len(), 1);
+            assert_eq!(pending["items"][0]["text"], "  Make long\nchats faster  ");
+            s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"second","action":"prompt","payload":{"text":"Different follow-up"}})).unwrap();
+            if outcome == "renamed" {
+                s.db.execute("UPDATE threads SET title='My title'", [])
+                    .unwrap();
+            }
+            let mut complete = json!({"op":"completeExecutionTitle","threadId":"t"});
+            if outcome != "failure" {
+                complete["title"] = json!("Faster Long Conversations");
+            }
+            let result = s.call(&complete).unwrap();
+            assert_eq!(
+                result["thread"]["title"],
+                match outcome {
+                    "success" => "Faster Long Conversations",
+                    "failure" => "Make long chats faster",
+                    _ => "My title",
+                }
+            );
+            assert_eq!(
+                s.call(&json!({"op":"pendingExecutionTitles"})).unwrap()["items"],
+                json!([])
+            );
+            assert_eq!(
+                s.db.query_row("SELECT message FROM execution_titles", [], |r| r
+                    .get::<_, String>(0))
+                    .unwrap(),
+                ""
+            );
+            // A replayed completion cannot rename the finished job again.
+            complete["title"] = json!("A late result");
+            assert_eq!(
+                s.call(&complete).unwrap()["thread"]["title"],
+                result["thread"]["title"]
+            );
+        }
+        let mut s = setup();
+        s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"first","action":"prompt","payload":{"text":"Keep the existing title"}})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["title"],
+            "Chat"
+        );
+        assert_eq!(
+            s.call(&json!({"op":"pendingExecutionTitles"})).unwrap()["items"],
+            json!([])
+        );
+    }
+    #[test]
+    fn resolved_default_model_reaches_threads_from_events_and_quiet_snapshots() {
+        for provider in ["codex", "claude"] {
+            for event in [true, false] {
+                let mut s = setup();
+                s.db.execute("UPDATE threads SET provider=?1", [provider])
+                    .unwrap();
+                let reference = json!({"provider":provider,"id":"provider-session","model":{"id":"actual-default"}});
+                let state = json!({"provider":provider,"session":reference,"pending_requests":[]});
+                if !event {
+                    // Recover a pre-upgrade binding whose unchanged snapshot already has a model.
+                    s.db.execute("UPDATE executions SET state=?1", [state.to_string()])
+                        .unwrap();
+                }
+                let events = if event {
+                    json!([{"sequence":1,"event":{"Session":reference}}])
+                } else {
+                    json!([])
+                };
+                let request = json!({"op":"applyExecutionEvents","threadId":"t","response":{"session":"owned-chat","events":events,"cursor":if event {1} else {0},"has_more":false,"state":state}});
+                s.call(&request).unwrap();
+                let detail = s.call(&json!({"op":"thread","id":"t"})).unwrap();
+                assert_eq!(detail["thread"]["model"], "actual-default");
+                assert_eq!(
+                    binding(&s.db, "t").unwrap().unwrap()["launch"]["model"],
+                    Value::Null
+                );
+                s.db.execute("UPDATE threads SET model='explicit-choice'", [])
+                    .unwrap();
+                s.call(&request).unwrap();
+                assert_eq!(
+                    s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["model"],
+                    "explicit-choice"
+                );
+            }
+        }
     }
     fn enqueue_start(s: &mut Store) {
         s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"start","action":"start","payload":{"launch":{"provider":"codex","cwd":"/srv/repo"}}})).unwrap();

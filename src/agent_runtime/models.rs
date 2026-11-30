@@ -130,6 +130,22 @@ impl AgentSession {
                 expected.id
             )));
         }
+        if let Some(id) = id.as_str().filter(|id| valid(id)) {
+            let route = (self.provider == Provider::Pi)
+                .then(|| {
+                    route
+                        .as_str()
+                        .filter(|route| valid(route))
+                        .map(str::to_owned)
+                })
+                .flatten();
+            if self.provider != Provider::Pi || route.is_some() {
+                self.resolved_model = Some(ModelSelection {
+                    id: id.to_owned(),
+                    route,
+                });
+            }
+        }
         self.model_verified = true;
         Ok(())
     }

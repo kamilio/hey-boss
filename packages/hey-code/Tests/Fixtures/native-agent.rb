@@ -10,6 +10,12 @@ if args == ['agent', 'targets']
   path = File.join(__dir__, 'targets.json')
   puts File.exist?(path) ? File.read(path) : JSON.generate({'ok'=>true, 'targets'=>[]}); exit
 end
+if args[0, 2] == ['agent', 'title']
+  delay = File.join(__dir__, 'title-delay')
+  sleep File.read(delay).to_f if File.exist?(delay)
+  response = File.join(__dir__, 'title.json')
+  puts File.exist?(response) ? File.read(response) : JSON.generate({'ok'=>true, 'node_id'=>args[args.index('--host') + 1], 'pending'=>false, 'title'=>'Faster Long Conversations'}); exit
+end
 if args[0, 2] == ['agent', 'models']
   provider = args[args.index('--provider') + 1]
   if File.exist?(File.join(__dir__, 'models-track-process'))

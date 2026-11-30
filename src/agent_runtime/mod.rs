@@ -234,6 +234,7 @@ pub struct AgentSession {
     provider: Provider,
     codex_execution: crate::issues::worker::ExecutionSettings,
     model: Option<ModelSelection>,
+    resolved_model: Option<ModelSelection>,
     model_catalog: Value,
     model_verified: bool,
     process: Process,
@@ -394,6 +395,7 @@ impl AgentSession {
             provider: launch.provider,
             codex_execution: launch.codex_execution,
             model: launch.model,
+            resolved_model: None,
             model_catalog: Value::Null,
             model_verified: false,
             process,
@@ -837,7 +839,7 @@ impl AgentSession {
         }
         let reference = SessionRef {
             provider: self.provider,
-            model: self.model.clone(),
+            model: self.resolved_model.clone().or_else(|| self.model.clone()),
             id,
             path,
         };

@@ -2,6 +2,7 @@ mod admin_cli;
 mod agent_history_cli;
 mod agent_permissions;
 mod agent_session_cli;
+mod agent_title_cli;
 mod artifact_cli;
 mod attachment_cli;
 mod autoconnect;
@@ -338,6 +339,8 @@ enum AgentAction {
     },
     /// Control an owned local or remote chat, independent of worker capacity.
     Session(agent_session_cli::Options),
+    /// Generate a short conversation title with Codex on its owning machine.
+    Title(agent_title_cli::Options),
     /// Discover and read provider history on its owning machine without launching agents.
     History(agent_history_cli::Options),
     #[command(hide = true)]
@@ -563,6 +566,7 @@ fn run() -> std::io::Result<()> {
             return Ok(());
         }
         Command::Agent(AgentAction::Session(options)) => return options.run(),
+        Command::Agent(AgentAction::Title(options)) => return options.run(),
         Command::Agent(AgentAction::History(options)) => return options.run(),
         Command::Agent(AgentAction::SessionOwner { state, id }) => {
             return hey_boss::agent_sessions::serve(state, id);

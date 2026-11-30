@@ -291,7 +291,9 @@ impl Store {
             | "executionActive"
             | "configureExecutionProvider"
             | "configureExecutionModel"
-            | "applyExecutionEvents" => self.execution(request),
+            | "applyExecutionEvents"
+            | "pendingExecutionTitles"
+            | "completeExecutionTitle" => self.execution(request),
             "write" => self.write(request),
             "import" => self.import(request),
             "prepareImport" => self.prepare_import(request),

@@ -102,6 +102,7 @@ import HeyCode
                 executionRecovery = Task {
                     while !Task.isCancelled {
                         if let changed = try? await execution.reconcilePending() { for thread in changed { navigation.updateExecutionThread(thread) } }
+                        if let changed = try? await execution.reconcileTitles() { for thread in changed { navigation.updateExecutionThread(thread) } }
                         try? await Task.sleep(for: .seconds(5))
                     }
                 }
@@ -140,6 +141,7 @@ import HeyCode
                 await executionDiscovery?.value
                 await historySynchronization?.value
                 await execution?.stopHistorySynchronization()
+                await execution?.shutdownTitles()
                 await execution?.shutdownModelDiscovery()
                 await execution?.disconnectProjectIcons()
                 sender.reply(toApplicationShouldTerminate: true)

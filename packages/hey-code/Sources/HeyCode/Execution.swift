@@ -79,6 +79,9 @@ public actor NativeAgentExecution {
     private var recoveryRound = 0
     private var activeRound = 0
     private var recovering = false
+    var titleTasks: [String: Task<Void, Never>] = [:]
+    var completedTitles: Set<String> = []
+    var titlesClosed = false
     private var readyTasks: [String: Task<[String: Any], Error>] = [:]
     private var refreshTasks: [String: Task<ExecutionSnapshot?, Error>] = [:]
     private var modelCatalogTasks: [ModelCatalogOwner: Task<NativeModelCatalog, Error>] = [:]
@@ -504,7 +507,7 @@ public actor NativeAgentExecution {
     }
     func run(_ arguments: [String], input: [String: Any]) async throws -> [String: Any] {
         let data = try JSONSerialization.data(withJSONObject: input), executable = executable
-        let modelDiscovery = arguments.starts(with: ["agent", "models"])
+        let modelDiscovery = arguments.starts(with: ["agent", "models"]) || arguments.starts(with: ["agent", "title"])
         let output = LockedProcessOutput(graceful: modelDiscovery)
         let readOnly = modelDiscovery || arguments == ["agent", "targets"] || arguments.starts(with: ["agent", "icon"])
             || arguments.starts(with: ["agent", "history"]) && ["list", "read"].contains(arguments.last ?? "")

@@ -171,6 +171,27 @@ fn completed(session: &mut AgentSession) {
     panic!("No completed turn");
 }
 #[test]
+fn harness_defaults_are_reported_without_overriding_the_requested_model() {
+    for provider in [Provider::Codex, Provider::Claude, Provider::Pi] {
+        let mut session = AgentSession::launch(launch(provider, None, None)).unwrap();
+        session.prompt("fixture completed", None).unwrap();
+        completed(&mut session);
+        let saved = session.state().session.unwrap();
+        assert_eq!(
+            saved.model.as_ref().map(|m| m.id.as_str()),
+            Some("default-model")
+        );
+        session.prompt("fixture completed", None).unwrap();
+        completed(&mut session);
+        assert_eq!(session.state().session.as_ref(), Some(&saved));
+        session.stop().unwrap();
+        if let Some(path) = saved.path {
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+}
+
+#[test]
 fn pinned_models_survive_turns_serialization_and_exact_resume() {
     for provider in [Provider::Codex, Provider::Claude, Provider::Pi] {
         let selected = model(provider, "custom-route");

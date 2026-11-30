@@ -8,7 +8,7 @@ struct ModelControl: View {
     @State private var presentedThreadID: String?
     @State private var hovering = false
     private var current: ChatModel? { model.availableModels.first { $0.id == model.thread?.model } }
-    private var title: String { current?.title ?? model.thread?.model ?? (model.thread?.provider == "claude" ? "Claude" : "Codex") }
+    private var title: String { current?.title ?? model.thread?.model ?? (model.thread?.provider == "claude" ? "Claude default" : "Codex default") }
     private var canChooseModel: Bool { model.canChooseModel }
     private var canChooseEffort: Bool { canChooseModel && current?.efforts.isEmpty == false }
     private var canChoose: Bool { canChooseModel || model.canChooseProvider }

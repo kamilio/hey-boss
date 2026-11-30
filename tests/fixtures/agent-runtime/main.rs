@@ -378,6 +378,42 @@ fn main() {
     }
     let args: Vec<_> = env::args().skip(1).collect();
     let flag = |k| args.windows(2).find(|a| a[0] == k).map(|a| a[1].clone());
+    if let Some(mode) = setting("TITLE") {
+        use std::io::Read;
+        assert_eq!(args.first().map(String::as_str), Some("exec"));
+        assert!(args.contains(&"--ephemeral".into()));
+        assert_eq!(flag("--sandbox").as_deref(), Some("read-only"));
+        let mut input = String::new();
+        io::stdin().read_to_string(&mut input).unwrap();
+        let value: Value = serde_json::from_str(&input).unwrap();
+        assert!(
+            value["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("Do not claim completion")
+        );
+        assert_eq!(value["message"], "Make long chats faster");
+        if mode == "slow" {
+            thread::sleep(Duration::from_secs(90));
+        }
+        if mode == "failed" {
+            println!("{}", json!({"type":"turn.failed"}));
+            return;
+        }
+        println!("{}", json!({"type":"turn.completed"}));
+        io::stdout().flush().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        fs::write(
+            flag("--output-last-message").unwrap(),
+            if mode == "invalid" {
+                "not JSON".to_owned()
+            } else {
+                json!({"title":"Faster Long Conversations"}).to_string()
+            },
+        )
+        .unwrap();
+        return;
+    }
     let mut agent = Agent {
         provider: setting("PROVIDER").unwrap(),
         session: if enabled("FRESH_THREADS") {

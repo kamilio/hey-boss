@@ -146,6 +146,9 @@ impl Process {
     pub(crate) fn send(&mut self, value: &Value) -> io::Result<()> {
         self.send_checked(value, None)
     }
+    pub(crate) fn close_input(&mut self) {
+        self.input.take();
+    }
     pub(crate) fn send_cancellable(
         &mut self,
         value: &Value,

@@ -21,6 +21,14 @@ pub(in crate::fleet::native) fn request(ctx: &Context, request: &Value) -> Resul
                 ["local", &ctx.node, &crate::issues::identity::host()].contains(&host)
             };
             if local {
+                if request["action"] == "title" {
+                    return Ok(crate::agent_titles::cached_request(
+                        &ctx.state,
+                        &ctx.node,
+                        request,
+                        ctx.stop.clone(),
+                    )?);
+                }
                 if request["action"] == "models" {
                     return Ok(crate::agent_models::request(&ctx.node, request)?);
                 }
