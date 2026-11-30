@@ -58,6 +58,18 @@ public struct ExecutionSnapshot: Sendable {
     public let error: String?
 }
 
+struct NativeModelCatalog: Sendable {
+    let node: String
+    let cwd: String
+    let models: [ChatModel]
+    let error: String?
+}
+private struct ModelCatalogOwner: Hashable {
+    let node: String
+    let cwd: String
+    let provider: String
+}
+
 /// Detached provider owners live in Hey Boss. This actor only transports bounded pages and durable commands.
 public actor NativeAgentExecution {
     let store: HistoryStore
@@ -69,6 +81,8 @@ public actor NativeAgentExecution {
     private var recovering = false
     private var readyTasks: [String: Task<[String: Any], Error>] = [:]
     private var refreshTasks: [String: Task<ExecutionSnapshot?, Error>] = [:]
+    private var modelCatalogTasks: [ModelCatalogOwner: Task<NativeModelCatalog, Error>] = [:]
+    private var modelCatalogs: [ModelCatalogOwner: (loaded: Date, catalog: NativeModelCatalog)] = [:]
     var history = NativeHistoryState()
     public init(store: HistoryStore, executable: URL? = nil) {
         self.store = store
@@ -140,6 +154,83 @@ public actor NativeAgentExecution {
     }
     public func configureProvider(_ id: String, provider: String) async throws {
         let _: ThreadDetail = try await store.call(["op": "configureExecutionProvider", "threadId": id, "provider": provider])
+    }
+    public func configureModel(_ id: String, provider: String, model: String, node: String, cwd: String) async throws {
+        let _: ThreadDetail = try await store.call(["op": "configureExecutionModel", "threadId": id, "provider": provider, "model": model, "nodeId": node, "cwd": cwd])
+    }
+    private func modelCatalogOwner(project: String, provider: String) async throws -> ModelCatalogOwner {
+        let result = try await store.json(["op": "executionTarget", "projectId": project])
+        guard ["codex", "claude"].contains(provider),
+              let target = result["target"] as? [String: Any], target["available"] as? Bool == true,
+              let node = target["nodeId"] as? String, !node.isEmpty,
+              let cwd = target["cwd"] as? String, cwd.hasPrefix("/") else {
+            throw CodeError(message: "This project's execution host is unavailable.")
+        }
+        return ModelCatalogOwner(node: node, cwd: cwd, provider: provider)
+    }
+    func modelCatalog(project: String, provider: String, refresh: Bool = false) async throws -> NativeModelCatalog {
+        let owner = try await modelCatalogOwner(project: project, provider: provider)
+        if refresh { modelCatalogs.removeValue(forKey: owner) }
+        let catalog = try await modelCatalog(owner, refresh: refresh)
+        guard owner == (try await modelCatalogOwner(project: project, provider: provider)) else {
+            throw CodeError(message: "The project's execution host changed. Reload its models.")
+        }
+        return catalog
+    }
+    private func modelCatalog(_ owner: ModelCatalogOwner, refresh: Bool) async throws -> NativeModelCatalog {
+        try Task.checkCancellation()
+        if let saved = modelCatalogs[owner], Date().timeIntervalSince(saved.loaded) < (saved.catalog.error == nil ? 300 : 15) { return saved.catalog }
+        if let task = modelCatalogTasks[owner] { return try await task.value }
+        // Shared discovery outlives canceled UI waiters. Bound provider processes even
+        // when someone switches quickly across many projects and providers.
+        while modelCatalogTasks.count >= 2 {
+            try await Task.sleep(for: .milliseconds(50))
+            if let task = modelCatalogTasks[owner] { return try await task.value }
+            if let saved = modelCatalogs[owner], Date().timeIntervalSince(saved.loaded) < (saved.catalog.error == nil ? 300 : 15) { return saved.catalog }
+        }
+        let task = Task { () throws -> NativeModelCatalog in
+            defer { modelCatalogTasks.removeValue(forKey: owner) }
+            let catalog = try await discoverModels(owner, refresh: refresh)
+            modelCatalogs[owner] = (Date(), catalog)
+            while modelCatalogs.count > 32, let oldest = modelCatalogs.min(by: { $0.value.loaded < $1.value.loaded })?.key { modelCatalogs.removeValue(forKey: oldest) }
+            return catalog
+        }
+        modelCatalogTasks[owner] = task
+        return try await task.value
+    }
+    private func discoverModels(_ owner: ModelCatalogOwner, refresh: Bool) async throws -> NativeModelCatalog {
+        let deadline = Date().addingTimeInterval(60)
+        var arguments = ["agent", "models", "--host", owner.node, "--cwd", owner.cwd, "--provider", owner.provider]
+        if refresh { arguments.append("--refresh") }
+        while true {
+            let response = try await run(arguments, input: [:])
+            if arguments.last == "--refresh" { arguments.removeLast() }
+            guard response["node_id"] as? String == owner.node, response["provider"] as? String == owner.provider,
+                  let cwd = response["cwd"] as? String, cwd.hasPrefix("/"),
+                  let pending = response["pending"] as? NSNumber, CFGetTypeID(pending) == CFBooleanGetTypeID() else {
+                throw CodeError(message: "The model catalog did not match its execution owner.")
+            }
+            if pending.boolValue {
+                guard Date() < deadline else { throw CodeError(message: "Model discovery is still pending. Try again shortly.") }
+                try await Task.sleep(for: .seconds(1))
+                continue
+            }
+            guard let catalog = response["catalog"] as? [String: Any], catalog["provider"] as? String == owner.provider,
+                  let choices = catalog["models"] as? [[String: Any]], choices.count <= 10000,
+                  catalog["error"] == nil || catalog["error"] is NSNull || catalog["error"] is String else {
+                throw CodeError(message: "The execution host returned an invalid model catalog.")
+            }
+            var seen = Set<String>()
+            let models = try choices.map { choice -> ChatModel in
+                guard let selection = choice["selection"] as? [String: Any], let id = selection["id"] as? String, !id.isEmpty,
+                      selection["route"] == nil || selection["route"] is NSNull,
+                      let title = choice["label"] as? String, seen.insert(id).inserted else {
+                    throw CodeError(message: "The execution host returned an invalid model choice.")
+                }
+                return ChatModel(id: id, provider: owner.provider, title: title.isEmpty ? id : title, efforts: [])
+            }
+            return NativeModelCatalog(node: owner.node, cwd: owner.cwd, models: models, error: catalog["error"] as? String)
+        }
     }
     public func newThread(project: String) async throws -> String {
         let lookup = try await store.json(["op": "executionTarget", "projectId": project])
@@ -388,7 +479,7 @@ public actor NativeAgentExecution {
                                 if process.isRunning { kill(process.processIdentifier, SIGKILL) }
                             }
                         }
-                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30, execute: timeout)
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + (arguments.starts(with: ["agent", "models"]) ? 60 : 30), execute: timeout)
                         defer {
                             timeout.cancel()
                             try? stdin.fileHandleForWriting.close()

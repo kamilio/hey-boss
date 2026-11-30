@@ -28,14 +28,19 @@ struct ModelPopover: NSViewRepresentable {
         override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); panel?.appearance = window?.effectiveAppearance }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if window == nil { close(keyboard: false) } }
         func show(model: ConversationModel, effortFocusRequest: Int) {
-            guard model.canChooseProvider || model.actions.configureModel != nil && !model.availableModels.isEmpty else { close(keyboard: false); return }
-            let providerOnly = model.canChooseProvider && (model.actions.configureModel == nil || model.availableModels.isEmpty)
-            pickerSize = providerOnly ? NSSize(width: 288, height: 128) : NSSize(width: 554, height: 348)
+            guard model.canChooseProvider || model.canChooseModel else { close(keyboard: false); return }
+            let native = model.usesNativeModelCatalog
+            let providerOnly = !native && model.canChooseProvider && !model.canChooseModel
+            pickerSize = native ? NSSize(width: 362, height: 348) : providerOnly ? NSSize(width: 288, height: 128) : NSSize(width: 554, height: 348)
+            if native, let controller = panel?.contentViewController as? NSHostingController<NativeModelOptionsPicker> {
+                controller.rootView = NativeModelOptionsPicker(model: model)
+                position(); return
+            }
             if providerOnly, let controller = panel?.contentViewController as? NSHostingController<ProviderOptionsPicker> {
                 controller.rootView = ProviderOptionsPicker(model: model) { [weak self] in self?.close(keyboard: true) }
                 position(); return
             }
-            if !providerOnly, let controller = panel?.contentViewController as? NSHostingController<ModelOptionsPicker> {
+            if !native && !providerOnly, let controller = panel?.contentViewController as? NSHostingController<ModelOptionsPicker> {
                 controller.rootView = ModelOptionsPicker(model: model, effortFocusRequest: effortFocusRequest)
                 position(); return
             }
@@ -47,7 +52,10 @@ struct ModelPopover: NSViewRepresentable {
             panel.dismiss = { [weak self] keyboard in self?.close(keyboard: keyboard) }
             panel.appearance = window.effectiveAppearance
             let controller: NSViewController
-            if providerOnly {
+            if native {
+                let host = NSHostingController(rootView: NativeModelOptionsPicker(model: model))
+                host.sizingOptions = []; controller = host
+            } else if providerOnly {
                 let host = NSHostingController(rootView: ProviderOptionsPicker(model: model) { [weak self] in self?.close(keyboard: true) })
                 host.sizingOptions = []; controller = host
             } else {

@@ -12,7 +12,8 @@ final class ModelPopoverTests: XCTestCase {
             ["id": "b", "projectId": "p", "title": "Another conversation", "provider": "codex"],
         ]])
         let model = ConversationModel(store: store), navigation = NavigationModel(store: store)
-        model.connectExecution(NativeAgentExecution(store: store))
+        let execution = NativeAgentExecution(store: store)
+        model.actions.configureProvider = { try await execution.configureProvider($0, provider: $1) }
         await navigation.refresh(); await model.open("a"); navigation.selectedThreadID = "a"
         return (store, model, navigation)
     }

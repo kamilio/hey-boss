@@ -9,7 +9,8 @@ struct ModelControl: View {
     @State private var hovering = false
     private var current: ChatModel? { model.availableModels.first { $0.id == model.thread?.model } }
     private var title: String { current?.title ?? model.thread?.model ?? (model.thread?.provider == "claude" ? "Claude" : "Codex") }
-    private var canChooseModel: Bool { model.actions.configureModel != nil && !model.availableModels.isEmpty }
+    private var canChooseModel: Bool { model.canChooseModel }
+    private var canChooseEffort: Bool { canChooseModel && current?.efforts.isEmpty == false }
     private var canChoose: Bool { canChooseModel || model.canChooseProvider }
     private var displaysEffort: Bool { (canChoose && !(current?.efforts.isEmpty ?? true)) || model.thread?.effort != nil }
     private var disabled: Bool { model.opening || model.configuringModel || model.pending.contains("send:\(model.thread?.id ?? "")") }
@@ -22,9 +23,9 @@ struct ModelControl: View {
                     .keyboardShortcut("m", modifiers: [.command, .shift])
                     .accessibilityLabel(canChooseModel ? "Model: \(title)\(displaysEffort ? ", reasoning effort: \(model.thread?.effort ?? "default")" : "")" : "Agent: \(title)")
                     .accessibilityIdentifier("model-picker-trigger")
-                    .help(canChooseModel ? "Choose model (⇧⌘M) · Reasoning effort (⇧⌘E)" : "Choose agent (⇧⌘M)")
+                    .help(canChooseEffort ? "Choose model (⇧⌘M) · Reasoning effort (⇧⌘E)" : canChooseModel ? "Choose model (⇧⌘M)" : "Choose agent (⇧⌘M)")
                     .background(ModelPopover(presented: $choosing, model: model, effortFocusRequest: effortFocusRequest, restoreFocus: restoreFocus))
-                    .background(ModelPickerShortcuts(enabled: !disabled, effortEnabled: canChooseModel, toggle: toggle) {
+                    .background(ModelPickerShortcuts(enabled: !disabled, effortEnabled: canChooseEffort, toggle: toggle) {
                         presentedThreadID = model.thread?.id
                         effortFocusRequest += 1; choosing = true
                     })
@@ -150,6 +151,58 @@ struct ProviderOptionsPicker: View {
             guard model.thread?.id == id else { return }
             if await model.configureProvider(provider), model.thread?.id == id { close() }
         }
+    }
+}
+
+struct NativeModelOptionsPicker: View {
+    @Bindable var model: ConversationModel
+    @State private var searchFocused = false
+    private var disabled: Bool { model.opening || model.configuringModel || model.pending.contains("send:\(model.thread?.id ?? "")") }
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                ForEach(["codex", "claude"], id: \.self) { provider in
+                    Button {
+                        let threadID = model.thread?.id
+                        Task { if model.thread?.id == threadID { await model.configureProvider(provider) } }
+                    } label: {
+                        HStack(spacing: 7) {
+                            Image(nsImage: provider == "claude" ? CodeIcon.claude : CodeIcon.openAI).resizable().frame(width: 15, height: 15)
+                                .foregroundStyle(provider == "claude" ? Color(red: 215/255, green: 119/255, blue: 87/255) : Color(nsColor: CodeColor.mutedText))
+                            Text(provider == "claude" ? "Claude" : "Codex")
+                        }.font(.system(size: 13, weight: .medium)).frame(maxWidth: .infinity).frame(height: 28).contentShape(Rectangle())
+                    }.buttonStyle(.plain).disabled(disabled || !model.canChooseProvider)
+                        .background(model.thread?.provider == provider ? Color(nsColor: CodeColor.text).opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                        .accessibilityIdentifier("provider-choice-\(provider)")
+                        .accessibilityAddTraits(model.thread?.provider == provider ? .isSelected : [])
+                }
+            }.padding(8)
+            Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(height: 1)
+            ModelPicker(models: model.availableModels, selected: model.thread?.model, enabled: !disabled, searchFocus: $searchFocused, emptyMessage: model.loadingModels ? "" : model.modelCatalogError == nil ? "No models available" : "") { choice in
+                let threadID = model.thread?.id, generation = model.modelCatalogGeneration
+                Task {
+                    guard model.thread?.id == threadID, model.modelCatalogGeneration == generation else { return }
+                    await model.configureModel(id: choice.id, effort: nil)
+                }
+            }
+            if model.loadingModels {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading models…").font(.system(size: 12))
+                    Spacer()
+                }.padding(.horizontal, 12).padding(.vertical, 10)
+            } else if let error = model.modelCatalogError {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(error).font(.system(size: 12)).lineLimit(3).help(error).frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Retry") { model.loadModels(refresh: true) }.buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+                        .accessibilityIdentifier("model-catalog-retry")
+                }.padding(12)
+            }
+        }.foregroundStyle(Color(nsColor: CodeColor.text)).frame(width: 360, height: 346).padding(1)
+            .background(Color(nsColor: CodeColor.modelPicker))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: CodeColor.text).opacity(0.1)))
+            .onAppear { searchFocused = true; model.loadModels() }
+            .onChange(of: model.modelCatalogGeneration) { _, _ in model.loadModels() }
     }
 }
 
@@ -282,6 +335,7 @@ public struct ModelPicker: View {
     private var searchFocus: Binding<Bool>?
     private var focusEffort: (() -> Void)?
     private var onSearchInteraction: (() -> Void)?
+    private var emptyMessage = "No models found"
     @State private var query = ""
     @State private var highlighted: String?
     @State private var scrollRequest = 0
@@ -294,6 +348,10 @@ public struct ModelPicker: View {
     init(models: [ChatModel], selected: String?, enabled: Bool, searchFocus: Binding<Bool>, focusEffort: @escaping () -> Void, onSearchInteraction: @escaping () -> Void, choose: @escaping (ChatModel) -> Void) {
         self.init(models: models, selected: selected, choose: choose)
         self.enabled = enabled; self.searchFocus = searchFocus; self.focusEffort = focusEffort; self.onSearchInteraction = onSearchInteraction
+    }
+    init(models: [ChatModel], selected: String?, enabled: Bool, searchFocus: Binding<Bool>, emptyMessage: String, choose: @escaping (ChatModel) -> Void) {
+        self.init(models: models, selected: selected, choose: choose)
+        self.enabled = enabled; self.searchFocus = searchFocus; self.emptyMessage = emptyMessage
     }
     public var body: some View {
         let matches = self.matches
@@ -328,13 +386,15 @@ public struct ModelPicker: View {
                         }
                     }.padding(.horizontal, 8).padding(.vertical, 6)
                 }.overlay(alignment: .top) {
-                    if matches.isEmpty { Text("No models found").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(12) }
+                    if matches.isEmpty && !emptyMessage.isEmpty { Text(query.isEmpty ? emptyMessage : "No models found").font(.system(size: 14)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(12) }
                 }.onChange(of: scrollRequest) { _, _ in if let highlighted { scroll.scrollTo(highlighted) } }
             }
         }.foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.modelPicker))
             .onAppear { if searchFocus == nil { focused = true }; highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id; scrollRequest += 1 }
             .onChange(of: models) { previous, _ in
-                guard let index = Self.matchingModels(previous, query: query).firstIndex(where: { $0.id == highlighted }) else { return }
+                guard let index = Self.matchingModels(previous, query: query).firstIndex(where: { $0.id == highlighted }) else {
+                    highlighted = matches.first { $0.id == selected }?.id ?? matches.first?.id; return
+                }
                 highlighted = matches.indices.contains(index) ? matches[index].id : nil
             }
             .onChange(of: query) { _, _ in

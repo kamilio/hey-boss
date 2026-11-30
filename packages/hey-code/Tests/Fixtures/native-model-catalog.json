@@ -1,0 +1,118 @@
+{
+  "error": null,
+  "models": [
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "GPT-6.2-Sol",
+      "selection": {
+        "id": "gpt-6.2-sol"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "GPT-6.2-Astra",
+      "selection": {
+        "id": "gpt-6.2-astra"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "GPT-6.1 Terra",
+      "selection": {
+        "id": "gpt-6.1-terra"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "GPT-6.1-Sol",
+      "selection": {
+        "id": "gpt-6.1-sol"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "GPT-6-Astra",
+      "selection": {
+        "id": "gpt-6-astra"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "GPT-6-Sol",
+      "selection": {
+        "id": "gpt-6-sol"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "GPT-6-Luna",
+      "selection": {
+        "id": "gpt-6-luna"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "GPT-5.6-Sol",
+      "selection": {
+        "id": "gpt-5.6-sol"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "GPT-5.6-Terra",
+      "selection": {
+        "id": "gpt-5.6-terra"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "GPT-5.6-Luna",
+      "selection": {
+        "id": "gpt-5.6-luna"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "Daybreak Blue",
+      "selection": {
+        "id": "gpt-daybreak-blue-latest"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "Daybreak Red",
+      "selection": {
+        "id": "gpt-daybreak-red-latest"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "GPT-5.5",
+      "selection": {
+        "id": "gpt-5.5"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "label": "Codex Auto Review",
+      "selection": {
+        "id": "codex-auto-review"
+      }
+    }
+  ],
+  "provider": "codex"
+}

@@ -1,0 +1,243 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import HeyCode
+
+final class NativeModelTests: XCTestCase {
+    private func fixture(host: String = "local") async throws -> (HistoryStore, NativeAgentExecution, URL) {
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let directory = package.appendingPathComponent(".build/native-model-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("hey-boss")
+        try FileManager.default.copyItem(at: package.appendingPathComponent("Tests/Fixtures/native-agent.rb"), to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let store = try await HistoryStore(path: ":memory:")
+        _ = try await store.json(["op": "executionTargets", "items": [["id": "p", "host": host, "node_id": "owner-node", "cwd": "/requested/project", "title": "Project", "available": true]]])
+        try await store.write(["threads": [["id": "a", "projectId": "p", "title": "New conversation", "provider": "codex"], ["id": "b", "projectId": "p", "title": "Another conversation", "provider": "claude"]]])
+        return (store, NativeAgentExecution(store: store, executable: executable), directory)
+    }
+    private func calls(_ directory: URL) throws -> [[String]] {
+        let file = directory.appendingPathComponent("calls.jsonl")
+        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+        return try String(contentsOf: file, encoding: .utf8).split(separator: "\n").map {
+            let call = try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+            return try XCTUnwrap(call["args"] as? [String])
+        }
+    }
+    private func response(_ value: [String: Any], at directory: URL) throws {
+        try JSONSerialization.data(withJSONObject: value).write(to: directory.appendingPathComponent("models.json"), options: .atomic)
+    }
+    @MainActor private func finishLoading(_ model: ConversationModel) async throws {
+        for _ in 0..<120 where model.loadingModels { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertFalse(model.loadingModels)
+    }
+    func testLocalAndRemoteCatalogsUseImmutableOwnerAndAcceptCanonicalCwd() async throws {
+        for host in ["local", "devbox"] {
+            let (_, execution, directory) = try await fixture(host: host)
+            try response(["cwd": "/canonical/project"], at: directory)
+            for provider in ["codex", "claude"] {
+                let catalog = try await execution.modelCatalog(project: "p", provider: provider)
+                XCTAssertEqual(catalog.models.map(\.id), ["\(provider)-model"])
+                XCTAssertEqual(catalog.models.first?.efforts, [])
+                XCTAssertEqual(catalog.cwd, "/requested/project")
+                XCTAssertEqual(catalog.node, "owner-node")
+                XCTAssertNil(catalog.error)
+                _ = try await execution.modelCatalog(project: "p", provider: provider)
+            }
+            XCTAssertEqual(try calls(directory), ["codex", "claude"].map { ["agent", "models", "--host", "owner-node", "--cwd", "/requested/project", "--provider", $0] })
+        }
+    }
+    func testSharedDiscoverySurvivesCancelledWaiterAndBoundsActiveProcesses() async throws {
+        let (store, execution, directory) = try await fixture()
+        try Data("0.8".utf8).write(to: directory.appendingPathComponent("models-delay-codex"))
+        try Data("0.2".utf8).write(to: directory.appendingPathComponent("models-delay-claude"))
+        let first = Task { try await execution.modelCatalog(project: "p", provider: "codex") }
+        for _ in 0..<60 where try calls(directory).isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        first.cancel()
+        let same = Task { try await execution.modelCatalog(project: "p", provider: "codex") }
+        let other = Task { try await execution.modelCatalog(project: "p", provider: "claude") }
+        _ = try await store.json(["op": "executionTargets", "items": [["id": "q", "node_id": "other-node", "host": "devbox", "cwd": "/other/project", "available": true]]])
+        let third = Task { try await execution.modelCatalog(project: "q", provider: "codex") }
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(try calls(directory).count, 2, "Only two owner discoveries may run at once")
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(try calls(directory).count, 3, "A freed slot must admit another owner without waiting for the slow discovery")
+        let shared = try await same.value, second = try await other.value, last = try await third.value
+        _ = try? await first.value
+        XCTAssertEqual(shared.models.first?.id, "codex-model")
+        XCTAssertEqual(second.models.first?.id, "claude-model")
+        XCTAssertEqual(last.node, "other-node")
+        XCTAssertEqual(try calls(directory).count, 3, "Canceled UI waiters must reuse the shared discovery")
+    }
+    func testPendingErrorRetryAndInvalidOwner() async throws {
+        let (_, execution, directory) = try await fixture(host: "devbox")
+        try Data().write(to: directory.appendingPathComponent("models-pending"))
+        try response(["catalog": ["provider": "codex", "models": [], "error": "Sign in on the execution host."]], at: directory)
+        let failed = try await execution.modelCatalog(project: "p", provider: "codex")
+        XCTAssertEqual(failed.error, "Sign in on the execution host.")
+        XCTAssertEqual(try calls(directory).count, 2)
+        _ = try await execution.modelCatalog(project: "p", provider: "codex")
+        XCTAssertEqual(try calls(directory).count, 2, "Errors have a short cache to prevent discovery loops")
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("models.json"))
+        try Data().write(to: directory.appendingPathComponent("models-pending"))
+        let recovered = try await execution.modelCatalog(project: "p", provider: "codex", refresh: true)
+        XCTAssertEqual(recovered.models.first?.id, "codex-model")
+        XCTAssertEqual(try calls(directory).filter { $0.contains("--refresh") }.count, 1, "Only the initial retry request invalidates the owner's cache; pending polls must coalesce")
+        for wrong in [["node_id": "another-node"], ["provider": "claude"], ["cwd": "relative"]] {
+            try response(wrong, at: directory)
+            do { _ = try await execution.modelCatalog(project: "p", provider: "codex", refresh: true); XCTFail("Wrong owner accepted") }
+            catch { XCTAssertTrue(error.localizedDescription.contains("execution owner")) }
+        }
+    }
+    func testChangedInventoryRejectsArrivalAndModelMutation() async throws {
+        let (store, execution, directory) = try await fixture()
+        let catalog = try await execution.modelCatalog(project: "p", provider: "codex")
+        try Data("0.3".utf8).write(to: directory.appendingPathComponent("models-delay"))
+        let loading = Task { try await execution.modelCatalog(project: "p", provider: "codex", refresh: true) }
+        for _ in 0..<60 where try calls(directory).count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        _ = try await store.json(["op": "executionTargets", "items": [["id": "p", "host": "devbox", "node_id": "replacement-node", "cwd": "/replacement/project", "available": true]]])
+        do { _ = try await loading.value; XCTFail("A stale owner catalog was displayed") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("host changed")) }
+        do { try await execution.configureModel("a", provider: "codex", model: "codex-model", node: catalog.node, cwd: catalog.cwd); XCTFail("A stale owner model was selected") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("checkout changed")) }
+        let detail: ThreadDetail = try await store.call(["op": "thread", "id": "a"])
+        XCTAssertNil(detail.thread?.model)
+    }
+    @MainActor func testLazyLoadingSelectionChangesAndSavedPin() async throws {
+        let (store, execution, directory) = try await fixture()
+        try await store.write(["threads": [["id": "a", "projectId": "p", "title": "New conversation", "provider": "codex", "model": "saved-exact", "effort": "high"]]])
+        let model = ConversationModel(store: store)
+        model.connectExecution(execution); defer { model.suspendExecutionPolling() }
+        await model.open("a"); model.suspendExecutionPolling(); model.draft = "Keep my draft"
+        XCTAssertTrue(try calls(directory).isEmpty, "Opening a chat must not discover provider models")
+        XCTAssertEqual(model.availableModels.map(\.id), ["saved-exact"])
+        XCTAssertEqual(model.thread?.effort, "high")
+        try Data("0.2".utf8).write(to: directory.appendingPathComponent("models-delay"))
+        model.loadModels()
+        await model.open("b"); model.suspendExecutionPolling(); model.loadModels()
+        try await finishLoading(model)
+        XCTAssertEqual(model.availableModels.map(\.id), ["claude-model"])
+        await model.open("a"); model.suspendExecutionPolling(); model.loadModels()
+        try await finishLoading(model)
+        XCTAssertEqual(model.availableModels.map(\.id), ["saved-exact", "codex-model"])
+        XCTAssertEqual(try calls(directory).count, 2)
+        var changed: [String] = []
+        model.executionDidChange = { changed.append($0.model ?? "") }
+        await model.configureModel(id: "codex-model", effort: nil)
+        XCTAssertEqual(model.thread?.model, "codex-model"); XCTAssertNil(model.thread?.effort)
+        XCTAssertEqual(model.draft, "Keep my draft"); XCTAssertEqual(changed, ["codex-model"])
+        XCTAssertEqual(try calls(directory).count, 2, "Selecting a model must not launch a provider session")
+        _ = try await store.json(["op": "bindExecution", "threadId": "a", "session": "bound"])
+        await model.refreshLatest()
+        XCTAssertFalse(model.canChooseModel); XCTAssertTrue(model.availableModels.isEmpty)
+        model.loadModels()
+        await model.configureModel(id: "saved-exact", effort: nil)
+        XCTAssertEqual(model.thread?.model, "codex-model")
+        XCTAssertEqual(try calls(directory).count, 2)
+        try await model.flushDrafts()
+    }
+    @MainActor func testBoundChatKeepsExactSavedModelAndEffortWithoutDiscovery() async throws {
+        let (store, execution, directory) = try await fixture()
+        try await store.write(["threads": [["id": "a", "projectId": "p", "title": "Existing conversation", "provider": "codex", "model": "saved-exact", "effort": "high"]]])
+        _ = try await store.json(["op": "bindExecution", "threadId": "a", "session": "bound"])
+        let model = ConversationModel(store: store)
+        await model.open("a"); model.connectExecution(execution); model.suspendExecutionPolling()
+        model.loadModels()
+        XCTAssertFalse(model.canChooseModel); XCTAssertFalse(model.canChooseProvider)
+        XCTAssertEqual(model.thread?.model, "saved-exact"); XCTAssertEqual(model.thread?.effort, "high")
+        XCTAssertTrue(model.availableModels.isEmpty); XCTAssertFalse(model.loadingModels)
+        XCTAssertTrue(try calls(directory).isEmpty)
+    }
+    @MainActor func testNativePickerKeepsPanelSearchAndDraftAcrossLoadingAndRetry() async throws {
+        _ = NSApplication.shared
+        NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
+        defer { NSApp.accessibilitySetValue(false, forAttribute: .init(rawValue: "AXEnhancedUserInterface")) }
+        let (store, execution, directory) = try await fixture()
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let recordedCatalog = try JSONSerialization.jsonObject(with: Data(contentsOf: package.appendingPathComponent("Tests/Fixtures/native-model-catalog.json")))
+        try response(["catalog": recordedCatalog], at: directory)
+        try Data("0.6".utf8).write(to: directory.appendingPathComponent("models-delay"))
+        let model = ConversationModel(store: store), navigation = NavigationModel(store: store)
+        model.connectExecution(execution); defer { model.suspendExecutionPolling() }
+        await navigation.refresh(); await model.open("a"); model.suspendExecutionPolling(); model.draft = "Keep this draft and caret."
+        let window = HeyCodeWindow(navigation: navigation, conversation: model)
+        window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(120)); window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded() }
+        func key(_ target: NSWindow, _ text: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: target.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text.lowercased(), isARepeat: false, keyCode: code))
+            if modifiers.contains(.command) { XCTAssertTrue(target.performKeyEquivalent(with: event)) } else { target.sendEvent(event) }
+        }
+        func press(_ identifier: String, in root: NSWindow) throws {
+            func attribute(_ object: NSObject, _ name: String) -> Any? {
+                let selector = NSSelectorFromString(name)
+                return object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil
+            }
+            func find(_ element: NSObject) -> NSObject? {
+                if attribute(element, "accessibilityIdentifier") as? String == identifier { return element }
+                return (attribute(element, "accessibilityChildren") as? [NSObject] ?? []).lazy.compactMap(find).first
+            }
+            let frame = try XCTUnwrap(find(root) as? NSAccessibilityElementProtocol).accessibilityFrame()
+            let point = root.convertPoint(fromScreen: NSPoint(x: frame.midX, y: frame.midY))
+            func event(_ type: NSEvent.EventType) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0, windowNumber: root.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            }
+            NSApp.postEvent(try event(.leftMouseUp), atStart: true)
+            NSApp.sendEvent(try event(.leftMouseDown))
+            if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { NSApp.sendEvent(up) }
+        }
+        let output = package.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("out/hey-code-native/models")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        func capture(_ panel: NSWindow, _ name: String) throws {
+            let view = try XCTUnwrap(panel.contentView?.superview)
+            view.layoutSubtreeIfNeeded(); panel.displayIfNeeded()
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent(name + ".png"))
+        }
+        try await settle()
+        let editor = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.makeFirstResponder(editor)); editor.setSelectedRange(NSRange(location: 5, length: 4))
+        XCTAssertTrue(try calls(directory).isEmpty)
+        try key(window, "M", code: 46, modifiers: [.command, .shift]); try await settle()
+        let panel = try XCTUnwrap(window.childWindows?.compactMap { $0 as? ModelPopover.Panel }.first { $0.isVisible })
+        XCTAssertEqual(panel.frame.size, NSSize(width: 362, height: 348))
+        XCTAssertFalse(panel.isOpaque); XCTAssertEqual(panel.contentView?.layer?.cornerRadius, 8)
+        XCTAssertTrue(model.loadingModels)
+        let search = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        search.insertText("gpt", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try capture(panel, "native-model-loading")
+        try await finishLoading(model); try await settle()
+        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "gpt")
+        XCTAssertEqual(model.availableModels.count, 14)
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            window.appearance = NSAppearance(named: appearance); try await settle()
+            try capture(panel, "native-model-\(name)")
+        }
+        try key(panel, "\r", code: 36)
+        for _ in 0..<60 where model.thread?.model != "gpt-6.2-sol" { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(model.thread?.model, "gpt-6.2-sol"); XCTAssertTrue(panel.firstResponder === search)
+        try response(["catalog": ["provider": "claude", "models": [], "error": "Sign in to Claude on this host."]], at: directory)
+        try press("provider-choice-claude", in: panel)
+        for _ in 0..<60 where model.thread?.provider != "claude" { try await Task.sleep(for: .milliseconds(25)) }
+        try await settle(); try await finishLoading(model); try await settle()
+        XCTAssertEqual(model.thread?.provider, "claude"); XCTAssertNotNil(model.modelCatalogError)
+        XCTAssertNil(model.error); XCTAssertTrue(panel.isVisible)
+        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "gpt")
+        try capture(panel, "native-model-error")
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("models.json"))
+        try press("model-catalog-retry", in: panel); try await settle(); try await finishLoading(model); try await settle()
+        XCTAssertNil(model.modelCatalogError); XCTAssertEqual(model.availableModels.map(\.id), ["claude-model"])
+        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "gpt")
+        XCTAssertEqual(model.draft, "Keep this draft and caret.")
+        try key(panel, "\u{1b}", code: 53); try await settle()
+        XCTAssertFalse(panel.isVisible); XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 4))
+        let count = try calls(directory).count
+        try key(window, "M", code: 46, modifiers: [.command, .shift]); try await settle()
+        XCTAssertEqual(try calls(directory).count, count, "Reopening uses the loaded catalog")
+        try await model.flushDrafts()
+    }
+}
