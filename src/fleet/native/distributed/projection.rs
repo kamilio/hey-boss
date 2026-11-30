@@ -306,14 +306,6 @@ fn changes(fact: &Revision) -> Result<BTreeMap<String, Value>> {
         .into_iter()
         .filter(|(name, value)| before.get(name) != Some(value))
         .collect::<BTreeMap<_, _>>();
-    // Requirement edits do not manufacture a new completion. The snapshot
-    // travels only with an actual lifecycle transition (or initial creation).
-    if fact.table == "issues"
-        && let Some(lifecycle) = changes.get_mut("@lifecycle")
-    {
-        let row = fact.after.as_ref().unwrap();
-        lifecycle["@requirements"] = json!([row["title"], row["body"], row["labels"]]);
-    }
     if fact.table == "issues"
         && let Some(storage) = changes.get_mut("@storage")
     {
@@ -329,7 +321,7 @@ fn changes(fact: &Revision) -> Result<BTreeMap<String, Value>> {
 }
 
 /// Keep every fact that still supplies a winning field, including deletion,
-/// lifecycle requirements and cold-history baselines. The remaining original
+/// lifecycle and cold-history baselines. The remaining original
 /// facts replay with their original clocks; no synthetic edit wins a conflict.
 pub(super) fn superseded(db: &Connection, fact: &Revision) -> Result<bool> {
     // These have additional owners/effects beyond the field projection.
@@ -468,15 +460,8 @@ pub(super) fn row(db: &Connection, table: &str, key: &Value) -> Result<Option<Va
             result["archive_key"] = Value::Null;
             result["archived_comments"] = json!(0);
         }
-        let requirements = result.as_object_mut().unwrap().remove("@requirements");
-        if matches!(result["state"].as_str(), Some("closed" | "ready"))
-            && requirements != Some(json!([result["title"], result["body"], result["labels"]]))
-        {
-            result["state"] = json!("open");
-            result["assignee"] = Value::Null;
-            result["closed_by"] = Value::Null;
-            result["closed_at"] = Value::Null;
-        }
+        // Discard the snapshot emitted by older peers; metadata never reopens a task.
+        result.as_object_mut().unwrap().remove("@requirements");
     }
     Ok(Some(result))
 }

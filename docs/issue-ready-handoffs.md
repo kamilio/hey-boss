@@ -113,7 +113,9 @@ a confirmed handoff; retain them for an uncertain retry with the same request ID
 
 Labels, including `PR ready` and `rework needed`, are metadata: a label-only
 batch preserves lifecycle and ownership. It advances the issue version, so an
-older Ready guard must be refreshed. Dependency reconciliation uses lifecycle,
+older Ready guard must be refreshed. Syncing title, body, or label edits also
+preserves Ready and Closed; reopen explicitly when rework is needed.
+Dependency reconciliation uses lifecycle,
 holds and dependency links, not label names. If a later read differs from a batch
 receipt, inspect issue history for intervening lifecycle writes; a receipt records
 the original result, not current state.

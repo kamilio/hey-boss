@@ -1700,58 +1700,89 @@ fn remote_completion_preserves_history_and_reaches_the_owning_worker() {
 }
 
 #[test]
-fn stale_completion_does_not_close_new_requirements_in_either_delivery_order() {
+fn metadata_edits_preserve_explicit_lifecycle_in_either_delivery_order() {
     use serde_json::json;
     let original = json!({"project_id":"p","number":1,"title":"Task","body":"Old","labels":"[]","state":"open","assignee":null,"closed_by":null,"closed_at":null});
-    let mut closed = original.clone();
-    closed["state"] = json!("closed");
-    closed["closed_by"] = json!("a");
-    closed["closed_at"] = json!(3);
-    let mut edited = original.clone();
-    edited["body"] = json!("New");
-    let create = Revision {
-        protocol: PROTOCOL,
-        origin: "seed".into(),
-        clock: 0,
-        table: "issues".into(),
-        before: None,
-        after: Some(original.clone()),
-        resource: None,
-        archive: None,
-    };
-    let done = Revision {
-        protocol: PROTOCOL,
-        origin: "a".into(),
-        clock: 5,
-        table: "issues".into(),
-        before: Some(original.clone()),
-        after: Some(closed),
-        resource: None,
-        archive: None,
-    };
-    let edit = Revision {
-        protocol: PROTOCOL,
-        origin: "b".into(),
-        clock: 2,
-        table: "issues".into(),
-        before: Some(original),
-        after: Some(edited),
-        resource: None,
-        archive: None,
-    };
-    for order in [[&create, &done, &edit], [&edit, &done, &create]] {
-        let f = Fixture::new();
-        let db = f.db();
-        install(&db, "test").unwrap();
-        for fact in order {
-            projection::reduce(&db, fact).unwrap();
+    for state in ["ready", "closed"] {
+        for (field, value) in [
+            ("title", "Renamed"),
+            ("body", "New"),
+            ("labels", "[\"push-blocked\"]"),
+        ] {
+            let mut completed = original.clone();
+            completed["state"] = json!(state);
+            if state == "ready" {
+                completed["assignee"] = json!("human:boss");
+            } else {
+                completed["closed_by"] = json!("a");
+                completed["closed_at"] = json!(3);
+            }
+            // Cover concurrent edits and edits made after the lifecycle change.
+            for base in [&original, &completed] {
+                let mut edited = base.clone();
+                edited[field] = json!(value);
+                let create = Revision {
+                    protocol: PROTOCOL,
+                    origin: "seed".into(),
+                    clock: 0,
+                    table: "issues".into(),
+                    before: None,
+                    after: Some(original.clone()),
+                    resource: None,
+                    archive: None,
+                };
+                let done = Revision {
+                    origin: "a".into(),
+                    clock: 5,
+                    before: Some(original.clone()),
+                    after: Some(completed.clone()),
+                    ..create.clone()
+                };
+                let edit = Revision {
+                    origin: "b".into(),
+                    clock: 6,
+                    before: Some(base.clone()),
+                    after: Some(edited),
+                    ..create.clone()
+                };
+                for order in [[&create, &done, &edit], [&edit, &done, &create]] {
+                    let f = Fixture::new();
+                    let db = f.db();
+                    install(&db, "test").unwrap();
+                    for fact in order {
+                        projection::reduce(&db, fact).unwrap();
+                    }
+                    let key = json!({"project_id":"p","number":1});
+                    // Older persisted snapshots must not restore the removed rule.
+                    db.execute("UPDATE distributed_fields SET value=json_set(value,'$.@requirements',json(?1)) WHERE table_name='issues' AND field='@lifecycle'", [json!([original["title"], original["body"], original["labels"]]).to_string()]).unwrap();
+                    let row = projection::row(&db, "issues", &key).unwrap().unwrap();
+                    assert_eq!(row[field], value);
+                    for key in ["state", "assignee", "closed_by", "closed_at"] {
+                        assert_eq!(row[key], completed[key]);
+                    }
+                    assert!(row.get("@requirements").is_none());
+
+                    let mut reopened = row.clone();
+                    reopened["state"] = json!("open");
+                    reopened["assignee"] = Value::Null;
+                    reopened["closed_by"] = Value::Null;
+                    reopened["closed_at"] = Value::Null;
+                    projection::reduce(
+                        &db,
+                        &Revision {
+                            clock: 7,
+                            before: Some(row),
+                            after: Some(reopened),
+                            ..done.clone()
+                        },
+                    )
+                    .unwrap();
+                    let row = projection::row(&db, "issues", &key).unwrap().unwrap();
+                    assert_eq!(row["state"], "open");
+                    assert!(row["assignee"].is_null());
+                }
+            }
         }
-        let row = projection::row(&db, "issues", &json!({"project_id":"p","number":1}))
-            .unwrap()
-            .unwrap();
-        assert_eq!(row["body"], "New");
-        assert_eq!(row["state"], "open");
-        assert!(row["closed_by"].is_null());
     }
 }
 
@@ -1976,7 +2007,7 @@ fn storage_transitions_cannot_overwrite_concurrent_requirements() {
             .unwrap()
             .unwrap();
         assert_eq!(row["body"], "New requirements");
-        assert_eq!(row["state"], "open");
+        assert_eq!(row["state"], "closed");
         assert!(row["archive_key"].is_null());
     }
 }
@@ -2043,7 +2074,7 @@ fn archived_headers_replay_without_hydration_and_accept_merged_requirement_chang
     materialize::drain(&tx).unwrap();
     tx.commit().unwrap();
     let merged = replica::current_row(&db, "issues", &key).unwrap();
-    assert_eq!(merged["state"], "open");
+    assert_eq!(merged["state"], "closed");
     assert_eq!(merged["archive_key"], before["archive_key"]);
     crate::issues::archive::restore_issue(&db, "p", 1, 10_000_000_001).unwrap();
     assert_eq!(
