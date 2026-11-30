@@ -16,6 +16,7 @@ enum CodeIcon {
     static let more = load("ellipsis")
     static let goal = load("target")
     static let working = load("circle-dashed")
+    static let waiting = load("circle-dot-dashed")
     static let failed = load("circle-alert")
     static let openAI = load("openai")
     static let claude = load("claude")

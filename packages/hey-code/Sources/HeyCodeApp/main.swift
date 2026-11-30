@@ -948,7 +948,8 @@ import HeyCode
             ("poe-idle", "Saved draft", "idle"),
         ]
         try await store.write(["threads": statusFixtures.enumerated().map { index, fixture in
-            ["id": fixture.0, "projectId": "poe", "title": fixture.1, "provider": "codex", "status": fixture.2, "updatedAt": 2000 - index] as [String: Any]
+            ["id": fixture.0, "projectId": "poe", "title": fixture.1, "provider": "codex", "status": fixture.2, "updatedAt": 2000 - index,
+             "goal": fixture.2 == "waiting" ? ["objective": "Input review", "status": "active"] : NSNull()] as [String: Any]
         }])
         await navigation.refresh()
         navigation.selectedThreadID = "poe-0"; await conversation.open("poe-0")
@@ -971,7 +972,7 @@ import HeyCode
                 let children = descendants(cell)
                 let badge = children.compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-thread-status" }
                 let icon = children.first { $0.accessibilityIdentifier() == "sidebar-thread-status-icon" }
-                let expected = state == "failed" ? "Failed" : ["queued", "starting", "running", "waiting"].contains(state) ? "Working" : nil
+                let expected = state == "waiting" ? "Waiting" : state == "failed" ? "Failed" : ["queued", "starting", "running"].contains(state) ? "Working" : nil
                 let titleRect = title.convert(title.bounds, to: cell), bounds = cell.bounds.insetBy(dx: -tolerance, dy: -tolerance)
                 guard bounds.contains(titleRect), title.bounds.width + tolerance >= title.intrinsicContentSize.width else { throw CodeError(message: "Sidebar status clips the fixture title") }
                 if let expected {

@@ -918,9 +918,10 @@ private final class SidebarCell: NSTableCellView {
         let title = project?.title ?? thread?.title ?? "", status = thread?.status
         bold = project != nil; attention = status == "failed"; label.stringValue = title
         working = ["running", "starting", "queued", "waiting"].contains(status ?? "")
-        statusLabel.stringValue = working ? ((thread?.goal?.status ?? thread?.goalStatus) == "active" ? "Goal" : "Working") : attention ? "Failed" : ""
-        statusLabel.textColor = attention ? CodeColor.failed : CodeColor.working
-        statusIcon.image = working ? CodeIcon.working : attention ? CodeIcon.failed : nil
+        let waiting = status == "waiting"
+        statusLabel.stringValue = waiting ? "Waiting" : working ? ((thread?.goal?.status ?? thread?.goalStatus) == "active" ? "Goal" : "Working") : attention ? "Failed" : ""
+        statusLabel.textColor = waiting ? CodeColor.mutedText : attention ? CodeColor.failed : CodeColor.working
+        statusIcon.image = waiting ? CodeIcon.waiting : working ? CodeIcon.working : attention ? CodeIcon.failed : nil
         statusIcon.contentTintColor = statusLabel.textColor
         statusLabel.isHidden = statusLabel.stringValue.isEmpty; statusIcon.isHidden = statusLabel.isHidden
         statusWidth = statusLabel.isHidden ? 0 : statusLabel.intrinsicContentSize.width + 16

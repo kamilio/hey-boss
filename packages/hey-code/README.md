@@ -6,7 +6,7 @@ The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `Proj
 
 Typography follows T3's macOS system-font stack: 14-point primary text, 12-point secondary labels, and 11-point hints. Control and provider icons are cached native PDF templates, including T3's send arrow, with 16-point sidebar controls and aligned project/conversation labels. Upstream notices are in `LUCIDE-LICENSE` and `T3-LICENSE`.
 
-Sidebar conversations use T3's 12-point status icon and label: active phases (`queued`, `starting`, `running`, `waiting`) show blue “Working,” or “Goal” with an active goal; `failed` shows red “Failed.” Inactive working rows use 70% opacity until hovered or focused. Saved `idle` and `completed` chats have no badge. Approval, blocked-wait, and unread states are not inferred from these phases.
+Sidebar conversations use T3's 12-point status icon and label: active phases (`queued`, `starting`, `running`) show blue “Working,” or “Goal” with an active goal; `waiting` shows muted “Waiting,” and `failed` shows red “Failed.” Inactive working and waiting rows use 70% opacity until hovered or focused. Saved `idle` and `completed` chats have no badge. Approval, input-request type, and unread states are not inferred from these phases.
 
 The 52-point conversation header shows the current project's icon and name, an optional parent conversation, and the current title in 14-point medium text. Clicking the project starts a chat there while preserving the sidebar filter; clicking the parent returns to it. Narrow headers collapse the parent to `...` and keep its full title in the tooltip. Project and parent metadata come from indexed joins in the existing Rust detail query, independently of loaded sidebar pages.
 
