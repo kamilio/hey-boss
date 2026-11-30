@@ -37,6 +37,13 @@ struct IssueReference: Codable, Equatable {
     }
 }
 
+struct ConversationFile: Codable, Equatable {
+    let id: UUID
+    let name, type: String
+    let size: Int
+    var payload: [String:Any] { ["id":id.uuidString,"name":name,"type":type,"size":size] }
+}
+
 struct PhoneRequest: Codable {
     let action: String
     let session, chat, message: UUID?
@@ -44,6 +51,9 @@ struct PhoneRequest: Codable {
     let generation, played, received, revision, before: Int?
     let media: UUID?
     let duplex: Bool?
+    let file: ConversationFile?
+    let data: String?
+    let files: [UUID]?
 }
 
 struct Request: Codable {
@@ -8447,6 +8457,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         var capture: Capture?
         var interruptedAfter: PlaybackInterruption?
         var phoneID: UUID?
+        var files: [ConversationFile]?
         var content: String {
             var playback = ""
             if let cutoff = interruptedAfter {
@@ -8535,6 +8546,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let text: String
         let capture: Capture?
         var phone: Bool?
+        var files: [ConversationFile]?
     }
     private var queuedMessages: [QueuedMessage] = [] { didSet { phoneRevision += 1 } }
     private var cancelledMessages: [QueuedMessage] = []
@@ -8972,7 +8984,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let first = messages.first(where: { $0.speaker == "You" })
         guard first != nil || t3Thread != nil else { return }
         let previous = library.chats.first { $0.id == selected }
-        let chat = Chat(id: selected, title: previous?.title ?? String((first?.text ?? "T3 Catch-up").prefix(120)).split(whereSeparator: \.isWhitespace).joined(separator: " "),
+        let title = first?.text.isEmpty == false ? first!.text : first?.files?.first?.name ?? "T3 Catch-up"
+        let chat = Chat(id: selected, title: previous?.title ?? String(title.prefix(120)).split(whereSeparator: \.isWhitespace).joined(separator: " "),
                         workspace: t3Thread == nil ? directory?.lastPathComponent ?? "GPT-6.1 Sol" : "T3 Catch-up", updated: Date(), generatedTitle: previous?.generatedTitle, archived: previous?.archived)
         library.chats.removeAll { $0.id == chat.id }; library.chats.insert(chat, at: 0); refreshHistory()
     }
@@ -9087,7 +9100,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         case "chat_delete":
             let base = chatURL(id).deletingPathExtension(), root = base.deletingLastPathComponent()
             for path in ["json", "jsonl", "agent.json", "agent.jsonl"].map({ base.appendingPathExtension($0) }) +
-                [root.appending(path: "Media/" + id.uuidString), recordingsURL.appendingPathComponent(id.uuidString)] {
+                [root.appending(path: "Media/" + id.uuidString), root.appending(path:"Attachments/" + id.uuidString), recordingsURL.appendingPathComponent(id.uuidString)] {
                 do { try FileManager.default.removeItem(at: path) }
                 catch let e as CocoaError where e.code == .fileNoSuchFile { continue }
                 catch { throw StorageError(description: "Could not delete " + path.path + ": " + error.localizedDescription) }
@@ -9099,6 +9112,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if action == "chat_delete" { library.chats.insert(before, at: i) } else { library.chats[i] = before }
             throw error
         }
+        if action == "chat_delete" { sessions?.chats.removeValue(forKey:id) }
         refreshHistory()
     }
     func phone(_ p: PhoneRequest) throws -> [String: Any] {
@@ -9106,6 +9120,37 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return try sessions.phone(p)
         }
         let owns = p.session != nil && audio?.phoneSession == p.session
+        if p.action == "upload", p.chat == selected, let file = p.file, let encoded = p.data {
+            guard file.size > 0 && file.size <= 5 * 1024 * 1024, encoded.utf8.count <= 7 * 1024 * 1024,
+                  !file.name.isEmpty, file.name.utf8.count <= 255, file.name != ".", file.name != "..",
+                  (file.name as NSString).lastPathComponent == file.name,
+                  file.name.rangeOfCharacter(from:.controlCharacters) == nil,
+                  file.type.count <= 127, file.type.range(of:#"^[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+$"#,options:.regularExpression) != nil,
+                  let bytes = Data(base64Encoded:encoded), bytes.count == file.size else { throw StorageError(description:"Choose a file up to 5 MB with a valid name.") }
+            let held = sessionLock != nil
+            guard beginSession() else { throw StorageError(description:status.stringValue) }
+            defer { if !held && phase == .idle { sessionLock = nil } }
+            let metadata = attachmentDirectory.appendingPathComponent(file.id.uuidString + ".json")
+            if FileManager.default.fileExists(atPath:metadata.path) {
+                let saved = try JSONDecoder().decode(ConversationFile.self,from:Data(contentsOf:metadata))
+                guard saved == file, try Data(contentsOf:attachmentURL(saved)) == bytes else { throw StorageError(description:"Attachment ID reused with different contents.") }
+            } else {
+                let url = attachmentURL(file)
+                try FileManager.default.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+                try bytes.write(to:url,options:.atomic)
+                try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:url.path)
+                try JSONEncoder().encode(file).write(to:metadata,options:.atomic)
+            }
+            if !library.chats.contains(where: { $0.id == selected }) {
+                library.chats.insert(Chat(id:selected,title:"New chat",workspace:directory?.lastPathComponent ?? "GPT-6.1 Sol",updated:Date()),at:0)
+                guard save() else { throw StorageError(description:status.stringValue) }
+            }
+            return ["file":file.payload]
+        }
+        if p.action == "attachment", p.chat == selected, let id = p.media {
+            guard let file = messages.compactMap(\.files).flatMap({ $0 }).first(where: { $0.id == id }) else { throw StorageError(description:"Attachment not found.") }
+            return ["file":file.payload,"data":try Data(contentsOf:attachmentURL(file)).base64EncodedString()]
+        }
         if p.action == "exchange" {
             guard owns, let audio else { throw StorageError(description: "Voice session ended.") }
             // No input arrives and narration cannot advance without acknowledged
@@ -9118,7 +9163,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 "passage":owns && reading ? playingPassage : "", "spoken":playingThrough,
                 "paused":playbackPaused, "muted":micMuted, "revision":phoneRevision, "start":start, "end":end,
                 "queuedSend":true, "serverQueue":true, "queuePaused":queuePaused, "turn":activeTurn?.uuidString ?? NSNull(),
-                "queue":queuedMessages.map { ["id":$0.id.uuidString,"text":$0.text] },
+                "queue":queuedMessages.map { ["id":$0.id.uuidString,"text":$0.text,"files":($0.files ?? []).map(\.payload)] as [String:Any] },
                 "canCancel":restoreError == nil && pauseID == nil && terminal == nil && (owns || audio == nil) && (answering || approvalSheet != nil), "canSend":restoreError == nil && pauseID == nil && terminal == nil &&
                     (owns || audio == nil) && (acceptsTypedMessage || answering) && input.stringValue.isEmpty && pendingCapture == nil && selections.isEmpty]
             if owns && canListenNext { result["interruptLabel"] = listenNext.title }
@@ -9130,7 +9175,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 result["heading"] = headline.stringValue
                 result["hint"] = hint.stringValue
                 result["placeholder"] = input.placeholderString
-                result["messages"] = messages[start..<end].map { ["speaker":$0.speaker, "text":$0.text] }
+                result["messages"] = messages[start..<end].map { ["speaker":$0.speaker, "text":$0.text, "files":($0.files ?? []).map(\.payload)] as [String:Any] }
                 result["tools"] = activities.filter { $0.afterMessage >= start && $0.afterMessage <= end }.map {
                     ["at":$0.afterMessage,"label":$0.description,"state":$0.state,"detail":tools[$0.id].flatMap { details[$0] } ?? $0.output] as [String:Any]
                 }
@@ -9162,13 +9207,13 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             let stored = target == selected ? nil : try? readChat(target).saved
             let pending = target == selected ? queuedMessages + cancelledMessages : (stored?.queuedMessages ?? []) + (stored?.cancelledMessages ?? [])
             if let accepted = pending.first(where: { $0.id == id }) {
-                guard accepted.text == p.text else { throw StorageError(description: "Message ID reused with different text.") }
+                guard accepted.text == p.text, (accepted.files ?? []).map(\.id) == (p.files ?? []) else { throw StorageError(description: "Message ID reused with different contents.") }
                 if target == selected, !save() { throw StorageError(description: status.stringValue) }
                 return ["accepted":id.uuidString]
             }
             let saved = target == selected ? messages : stored?.messages ?? []
             if let accepted = saved.first(where: { $0.phoneID == id }) {
-                guard accepted.text == p.text else { throw StorageError(description: "Message ID reused with different text.") }
+                guard accepted.text == p.text, (accepted.files ?? []).map(\.id) == (p.files ?? []) else { throw StorageError(description: "Message ID reused with different contents.") }
                 if target == selected, !save() { throw StorageError(description: status.stringValue) }
                 return ["accepted":id.uuidString]
             }
@@ -9182,10 +9227,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if p.action == "resume_queue" { resumeQueued(); return ["chat":selected.uuidString] }
             if p.action == "send", answering && !turnDone || !queuedMessages.isEmpty {
                 guard input.stringValue.isEmpty, pendingCapture == nil, selections.isEmpty,
-                      let id = p.message, let text = p.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                      let id = p.message, let text = p.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || p.files?.isEmpty == false else {
                     throw StorageError(description: "Finish the desktop draft first.")
                 }
-                queuedMessages.append(QueuedMessage(id: id, text: text, capture: nil, phone: true))
+                queuedMessages.append(QueuedMessage(id: id, text: text, capture: nil, phone: true, files:try attachmentFiles(p.files)))
                 guard save() else { queuedMessages.removeLast(); throw StorageError(description: status.stringValue) }
                 updateComposerActions()
                 if !answering || turnDone { resumeQueued() }
@@ -9213,12 +9258,13 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 connect(remote)
                 return ["chat":selected.uuidString, "duplex":remote.phoneDuplex]
             } else if p.action == "send" {
-                guard acceptsTypedMessage, let text = p.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, beginSession() else {
+                let files = try attachmentFiles(p.files)
+                guard acceptsTypedMessage, let text = p.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || p.files?.isEmpty == false, beginSession() else {
                     throw StorageError(description: "Wait for the current turn to finish.")
                 }
                 interruptPlayback()
                 phonePresentation = true
-                guard respond(text, phoneID: p.message) else { throw StorageError(description: status.stringValue) }
+                guard respond(text, phoneID: p.message, files:files) else { throw StorageError(description: status.stringValue) }
                 if let id = p.message { return ["accepted":id.uuidString] }
             } else if p.action == "new" {
                 guard selectDirectory(nil) else { throw StorageError(description: status.stringValue) }
@@ -9257,10 +9303,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 target.stop("Voice off")
                 reply.send(["status":"ok", "chat":id.uuidString]); return
             }
-            if let restoreError { throw StorageError(description: restoreError) }
             if request.command == "chat_phone", let p = request.phone {
                 reply.send(try (sessions?.phone(p) ?? phone(p)).merging(["status":"ok"]) { _, new in new }); return
             }
+            if let restoreError { throw StorageError(description: restoreError) }
             if request.command == "chat_list" {
                 let matching = library.chats.lazy.filter { ($0.archived == true) == (request.archived == true) }
                 var rows: [[String:String]] = [], pastCursor = request.chat_id == nil
@@ -9312,6 +9358,24 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
     }
     private var recordingsURL: URL { saveURL.deletingLastPathComponent().appendingPathComponent("Recordings") }
+    private var attachmentDirectory: URL { saveURL.deletingLastPathComponent().appending(path:"Attachments/" + selected.uuidString) }
+    private func attachmentURL(_ file: ConversationFile) -> URL { attachmentDirectory.appending(path:file.id.uuidString).appendingPathComponent(file.name) }
+    private func attachmentFiles(_ ids: [UUID]?) throws -> [ConversationFile] {
+        let ids = ids ?? []
+        guard ids.count <= 5, Set(ids).count == ids.count else { throw StorageError(description:"Attach up to five files per message.") }
+        return try ids.map { id in
+            let file = try JSONDecoder().decode(ConversationFile.self,from:Data(contentsOf:attachmentDirectory.appendingPathComponent(id.uuidString + ".json")))
+            guard file.id == id, FileManager.default.fileExists(atPath:attachmentURL(file).path) else { throw StorageError(description:"Upload this attachment again.") }
+            return file
+        }
+    }
+    private func messageContent(_ message: Message) -> String {
+        let files = (message.files ?? []).map { $0.name + ": " + attachmentURL($0).path }
+        return message.content + (files.isEmpty ? "" : "\n\nAttachments:\n" + files.joined(separator:"\n"))
+    }
+    @objc private func openAttachment(_ button: NSButton) {
+        if let url = button.cell?.representedObject as? URL { NSWorkspace.shared.open(url) }
+    }
     @objc private func showRecordings() {
         do {
             try FileManager.default.createDirectory(at: recordingsURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -9584,7 +9648,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         queuedMessages.removeFirst(); pendingCapture = next.capture
         phonePresentation = next.phone == true
         // respond saves the receipt and removal in the same chat checkpoint.
-        if !respond(next.text, phoneID: next.id) {
+        if !respond(next.text, phoneID: next.id, files:next.files ?? []) {
             if !messages.contains(where: { $0.phoneID == next.id }) { queuedMessages.insert(next, at: 0) }
             queuePaused = true; save()
         }
@@ -9829,8 +9893,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         func cancel() { input.finish(); result.cancel() }
     }
-    func append(_ text: String, from speaker: String, capture: Capture? = nil) {
-        messages.append(Message(text: text, speaker: speaker, capture: capture))
+    func append(_ text: String, from speaker: String, capture: Capture? = nil, files: [ConversationFile] = []) {
+        messages.append(Message(text: text, speaker: speaker, capture: capture, files:files.isEmpty ? nil : files))
         rows.append(renderMessage(messages.count - 1))
     }
     private func placeTurn(_ view: NSView) {
@@ -9843,6 +9907,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let mine = speaker == "You"
         let follow = insertion == nil && (mine || atEndOfChat)
         let row = NSView(), card = NSBox()
+        row.isHidden = text.isEmpty && message.files?.isEmpty == false
         card.boxType = .custom; card.cornerRadius = 12; card.borderWidth = 0
         card.fillColor = mine ? .controlAccentColor.withAlphaComponent(0.11) : .clear
         let label = ConversationText(wrappingLabelWithString: text); label.isSelectable = true
@@ -9879,6 +9944,18 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 preview.trailingAnchor.constraint(equalTo: label.trailingAnchor), preview.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -9)
             ])
         } else { label.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: mine ? -9 : 0).isActive = true }
+        if let files = message.files, !files.isEmpty {
+            let attachments = NSStackView(); attachments.orientation = .vertical; attachments.alignment = .trailing; attachments.spacing = 4
+            for file in files {
+                let button = NSButton(title:file.name,target:self,action:#selector(openAttachment))
+                button.cell?.representedObject = attachmentURL(file); button.toolTip = file.name
+                button.image = NSImage(systemSymbolName:"paperclip",accessibilityDescription:nil); button.imagePosition = .imageLeading
+                button.isBordered = false; button.lineBreakMode = .byTruncatingMiddle
+                attachments.addArrangedSubview(button); button.widthAnchor.constraint(lessThanOrEqualTo:attachments.widthAnchor).isActive = true
+            }
+            placeTurn(attachments)
+            attachments.widthAnchor.constraint(equalTo:turns.widthAnchor).isActive = true
+        }
         if follow { revealLatest() }
         return label
     }
@@ -9890,7 +9967,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         window.contentView?.layoutSubtreeIfNeeded()
         turns.scrollToVisible(NSRect(x: 0, y: max(0, turns.bounds.maxY - 1), width: 1, height: 1))
     }
-    @discardableResult func respond(_ transcript: String, ends: [(time: TimeInterval, offset: Int)] = [], phoneID: UUID? = nil, automatic: Bool = false) -> Bool {
+    @discardableResult func respond(_ transcript: String, ends: [(time: TimeInterval, offset: Int)] = [], phoneID: UUID? = nil, automatic: Bool = false, files: [ConversationFile] = []) -> Bool {
         guard let instructions, !instructions.isEmpty else { stop("The conversation prompt is missing. Reinstall Hey Boss."); return false }
         if heldReply { interruptPlayback(); heldReply = false }
         if directory == nil, process != nil, !turnDone { discardingReply = true }
@@ -9899,14 +9976,14 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let capture = pendingCapture.flatMap { $0.text == nil ? nil : $0 }; pendingCapture = nil
         let text = Self.referencedTranscript(transcript, ends: ends, selections: selections)
         selections = []
-        append(automatic ? "Thread update" : text, from: automatic ? "T3" : "You", capture: automatic ? Capture(source: "T3", text: text) : capture)
+        append(automatic ? "Thread update" : text, from: automatic ? "T3" : "You", capture: automatic ? Capture(source: "T3", text: text) : capture, files:files)
         messages[messages.count - 1].interruptedAfter = interruptedAfter; interruptedAfter = nil
         activeTurn = phoneID ?? UUID()
         messages[messages.count - 1].phoneID = activeTurn
         rememberTurn()
         guard save() else { state(.idle, status.stringValue); return false }
         state(.thinking, "Thinking…")
-        let question = messages.last!.content
+        let question = messageContent(messages.last!)
         if let directory {
             let payload = process == nil && thread == nil ? instructions + "\n\n" + question : question
             if process == nil, let thread, let closing = closingWorkspaces[thread] {
@@ -9927,6 +10004,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             do {
                 if process == nil { try startSol() }
                 var request: [String: Any] = ["turn": question, "mode": "follow-up"]
+                if !files.isEmpty { request["files"] = files.map { ["name":$0.name,"type":$0.type,"path":self.attachmentURL($0).path] } }
                 request["message"] = activeTurn?.uuidString
                 if let t3Thread {
                     request["t3_thread"] = t3Thread; request["automatic"] = automatic
@@ -9958,7 +10036,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     var conversationHistory: [[String: String]] {
         messages.filter { $0.speaker != "Conversation" }.map {
-            ["role": ["You", "T3", "Delegate"].contains($0.speaker) ? "user" : "assistant", "content": $0.content]
+            ["role": ["You", "T3", "Delegate"].contains($0.speaker) ? "user" : "assistant", "content": messageContent($0)]
         }
     }
     private var agentStateURL: URL { chatURL(selected).deletingPathExtension().appendingPathExtension("agent.json") }

@@ -7,6 +7,67 @@ let listing = false;
 const wide = matchMedia('(min-width: 800px)');
 const draftKey = id => 'conversation-draft:' + (id || 'new');
 const queuePrefix = 'conversation-send:';
+const filesKey = id => 'conversation-files:' + id;
+const draftFiles = id => JSON.parse(localStorage.getItem(filesKey(id)) || '[]');
+let filesDatabase, addingFiles=false;
+async function fileStore(method, ...args) {
+  filesDatabase ??= new Promise((resolve,reject)=>{
+    const request=indexedDB.open('conversation-files',1);
+    request.onupgradeneeded=()=>request.result.createObjectStore('files',{keyPath:'id'});
+    request.onsuccess=()=>resolve(request.result); request.onerror=()=>reject(request.error);
+  }).catch(e=>{filesDatabase=null;throw e;});
+  const db=await filesDatabase;
+  return new Promise((resolve,reject)=>{
+    const transaction=db.transaction('files',method==='get'?'readonly':'readwrite');
+    const request=transaction.objectStore('files')[method](...args);
+    transaction.oncomplete=()=>resolve(request.result);
+    transaction.onabort=transaction.onerror=()=>reject(transaction.error || request.error);
+  });
+}
+function fileURL(bytes, type) {
+  return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(reader.error);reader.readAsDataURL(new Blob([bytes],{type}));});
+}
+async function showFile(file, source) {
+  if(file.type.startsWith('image/')) {
+    const img=new Image();img.alt=file.name;img.src=source;await img.decode();openVisual(img);
+  } else {
+    const link=document.createElement('a');link.href=source;link.download=file.name;document.body.append(link);link.click();link.remove();
+  }
+}
+function renderAttachments() {
+  const list=$('attachments'), target=chat, files=draftFiles(target);
+  list.replaceChildren();list.hidden=!files.length;
+  for(const file of files) {
+    const chip=document.createElement('div'), open=document.createElement('button'), label=document.createElement('span'), remove=document.createElement('button');
+    chip.className='file-chip';open.className='file-open';open.type=remove.type='button';label.textContent=file.name;
+    open.ariaLabel='Open attachment: '+file.name;open.append(label);
+    remove.className='icon-button';remove.ariaLabel='Remove '+file.name;remove.innerHTML='<svg><use href="#i-close"/></svg>';
+    remove.onclick=async()=>{try{
+      localStorage.setItem(filesKey(target),JSON.stringify(draftFiles(target).filter(f=>f.id!==file.id)));
+      if(chat===target)renderAttachments();await fileStore('delete',file.id);
+    }catch(e){notice(e);}};
+    open.onclick=async()=>{try{const stored=await fileStore('get',file.id);if(!stored)throw Error('This file is unavailable. Attach it again.');await showFile(file,await fileURL(stored.data,file.type));}catch(e){notice(e);}};
+    chip.append(open,remove);list.append(chip);
+    if(file.type.startsWith('image/'))void fileStore('get',file.id).then(async stored=>{
+      if(!stored || !chip.isConnected)return;
+      const img=new Image();img.alt='';img.src=await fileURL(stored.data,file.type);if(chip.isConnected)open.prepend(img);
+    }).catch(notice);
+  }
+}
+async function addFiles(files) {
+  if(addingFiles || !chat)return;
+  const target=chat;addingFiles=true;connection();
+  try {
+    if(draftFiles(target).length+files.length>5)throw Error('Attach up to five files per message.');
+    for(const data of files) {
+      if(!data.size || data.size>5*1024*1024)throw Error(data.name+' must be between 1 byte and 5 MB.');
+      const file={id:crypto.randomUUID(),name:data.name,type:data.type || 'application/octet-stream',size:data.size};
+      await fileStore('put',{...file,chat:target,data:await data.arrayBuffer()});
+      try {localStorage.setItem(filesKey(target),JSON.stringify([...draftFiles(target),file]));}
+      catch(e){await fileStore('delete',file.id);throw e;}
+    }
+  }catch(e){notice(e);}finally{addingFiles=false;if(chat===target)renderAttachments();connection();}
+}
 function queued() {
   return Object.keys(localStorage).filter(key=>key.startsWith(queuePrefix))
     .map(key=>JSON.parse(localStorage.getItem(key))).sort((a,b)=>a.created-b.created || a.id.localeCompare(b.id));
@@ -24,7 +85,7 @@ function connection() {
   $('fresh').disabled = !connected; $('history').disabled = !connected;
   $('newChat').disabled = !connected;
   for(const row of $('list').children) row.disabled=!connected;
-  $('composer').querySelector('button').disabled = !chat;
+  $('send').disabled = !chat || addingFiles; $('attach').disabled = !chat || addingFiles;
   const phase=snapshot?.voice.phase;
   const symbol=voice?.disconnected || connected===false ? 'offline' : snapshot?.paused || snapshot?.muted ? 'pause'
     : phase==='speaking' ? 'speaker' : phase==='listening' || phase==='recording' ? 'mic' : phase==='idle' ? 'ready' : 'thinking';
@@ -46,7 +107,7 @@ function outbox() {
       row.lastChild.className='button'; list.append(row);
     }
     if(list.children[index]!==row)list.insertBefore(row,list.children[index] || null);
-    text(row.firstChild,item.text);
+    text(row.firstChild,[item.text,...(item.files || []).map(f=>f.name)].filter(Boolean).join('\n'));
     text(row.children[1],item.remote ? (snapshot.queuePaused ? 'Queued · paused' : 'Queued · waiting for this turn to finish') : item.error || (item.chat!==chat ? 'Queued in another chat' : connected ? (snapshot?.canSend ? 'Queued · ready to send' : 'Queued · waiting for this turn to finish') : 'Queued · waiting for connection'));
     const action=row.children[2];
     action.hidden=item.remote || (!item.error && item.chat===chat);
@@ -67,6 +128,7 @@ function outbox() {
           if(connected && snapshot?.serverQueue) await api('cancel_queued',{chat:item.chat,message:item.id});
         }
         localStorage.removeItem(queuePrefix+item.id);
+        for(const file of item.files || [])await fileStore('delete',file.id);
       });
       outbox(); if(connected)await refresh();
     }catch(e){notice(e);}finally{cancel.disabled=false;}};
@@ -79,14 +141,24 @@ async function flushQueue() {
   try {
     await navigator.locks.request('conversation-send',{ifAvailable:true},async lock=>{
       if(!lock) return;
+      const waiting=new Set();
       for(const item of queued()) {
+      if(waiting.has(item.chat))continue;
+      waiting.add(item.chat);
       if(item.error) continue;
       try {
         const state=await api('state',{chat:item.chat});
         if(state.chat!==item.chat || !state.canSend || !state.queuedSend) continue;
-        const result=await api('send',{chat:item.chat,text:item.text,message:item.id});
+        for(const file of item.files || []) {
+          const stored=await fileStore('get',file.id);
+          if(!stored)throw Error('Attachment unavailable: '+file.name+'. Cancel this message and attach the file again.');
+          const data=await fileURL(stored.data,file.type);
+          await api('upload',{chat:item.chat,file,data:data.slice(data.indexOf(',')+1)});
+        }
+        const result=await api('send',{chat:item.chat,text:item.text,message:item.id,files:(item.files || []).map(f=>f.id)});
         if(result.accepted?.toLowerCase()!==item.id) throw Error('The Mac did not confirm this queued message. Update Hey Boss before retrying.');
         localStorage.removeItem(queuePrefix+item.id);
+        for(const file of item.files || [])await fileStore('delete',file.id);
       } catch(e) {
         if(connected && !$('pair').open) { item.error=e.message; localStorage.setItem(queuePrefix+item.id,JSON.stringify(item)); }
         notice(e,!connected);
@@ -111,7 +183,7 @@ async function api(action, fields = {}) {
   };
   let res;
   try { res = await fetch('/api', {method:'POST', headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({action, chat, session:voice?.id, ...fields}), signal:AbortSignal.timeout(6500)}); }
+    body:JSON.stringify({action, chat, session:voice?.id, ...fields}), signal:AbortSignal.timeout(action==='upload'?30000:6500)}); }
   catch { throw unavailable('The Mac is unavailable. Check the connection and try again.'); }
   if (res.status === 403) {
     connected=false; connection();
@@ -119,6 +191,7 @@ async function api(action, fields = {}) {
     if (!$('pair').open) $('pair').show();
     throw Error('Pair this device to continue.');
   }
+  if(res.status===413)throw Error('This attachment is too large. Choose a file up to 5 MB.');
   if (!res.ok) throw unavailable('The Mac is unavailable. Check the connection and try again.');
   let data;
   try { data=await res.json(); } catch { throw unavailable('The Mac’s reply was interrupted. Reconnecting…'); }
@@ -159,6 +232,7 @@ async function refresh() {
     catch { notice(Error('Could not read the saved draft on this device.')); }
   }
   chat = s.chat; snapshot = s;
+  if(previous?.chat!==chat)renderAttachments();
   try { sessionStorage.setItem('conversation-chat',chat); localStorage.setItem('conversation-chat',chat); } catch { notice(Error('Could not save on this device.')); }
   const v = s.voice, mine = !!voice && s.mine;
   $('empty').hidden = v.phase!=='idle' || s.end>0;
@@ -234,11 +308,26 @@ async function refresh() {
     inserts(s.start);
     for (const [i,msg] of s.messages.entries()) {
       const row = rowFor(s.start+i,'article');
-      if (row.speaker!==msg.speaker || row.content!==(msg.html ?? msg.text)) {
+      const fileKey=JSON.stringify(msg.files || []);
+      if (row.speaker!==msg.speaker || row.content!==(msg.html ?? msg.text) || row.fileKey!==fileKey) {
+        row.fileKey=fileKey;
         row.speaker=msg.speaker; row.content=msg.html ?? msg.text;
         row.className = msg.speaker === 'You' ? 'user' : 'markdown';
         row.setAttribute('aria-label', msg.speaker);
         if(msg.html!=null) row.innerHTML=msg.html; else row.textContent=msg.text;
+        if(msg.files?.length) {
+          const files=document.createElement('div');files.className='message-files';
+          const target=chat;
+          for(const file of msg.files) {
+            const button=document.createElement('button');button.className='button';button.textContent=file.name;button.ariaLabel='Open attachment: '+file.name;
+            button.onclick=async()=>{button.disabled=true;try{
+              const result=await api('attachment',{chat:target,media:file.id});
+              await showFile(result.file,'data:'+result.file.type+';base64,'+result.data);
+            }catch(e){notice(e);}finally{button.disabled=false;}};
+            files.append(button);
+          }
+          row.append(files);
+        }
       }
       inserts(s.start+i+1);
     }
@@ -596,12 +685,19 @@ function saveDraft() {
   if($('draft').value) localStorage.setItem(draftKey(chat),$('draft').value);
   else localStorage.removeItem(draftKey(chat));
 }
+$('attach').onclick=()=>{$('filePicker').value='';$('filePicker').click();};
+$('filePicker').onchange=()=>void addFiles([...$('filePicker').files]);
+$('composer').onpaste=e=>{const files=[...(e.clipboardData?.files || [])];if(files.length){e.preventDefault();void addFiles(files);}};
+$('composer').ondragover=e=>{if(e.dataTransfer.types.includes('Files'))e.preventDefault();};
+$('composer').ondrop=e=>{if(e.dataTransfer.files.length){e.preventDefault();void addFiles([...e.dataTransfer.files]);}};
 $('draft').oninput=()=>{try{saveDraft();}catch{notice(Error('Could not save on this device. Keep this page open or copy your message.'));}};
 $('composer').onsubmit = async e => {
-  e.preventDefault(); const text=$('draft').value.trim(); if(!text || !chat) return;
+  e.preventDefault(); const text=$('draft').value.trim(); if(!chat || addingFiles) return;
   try {
-    const item={id:crypto.randomUUID(),chat,text,created:Math.max(Date.now(),...queued().map(item=>item.created+1))};
+    const files=draftFiles(chat);if(!text && !files.length)return;
+    const item={id:crypto.randomUUID(),chat,text,files,created:Math.max(Date.now(),...queued().map(item=>item.created+1))};
     localStorage.setItem(queuePrefix+item.id,JSON.stringify(item));
+    localStorage.removeItem(filesKey(chat));renderAttachments();
     $('draft').value=''; saveDraft(); $('notice').textContent=''; outbox();
     $('timeline').scrollTop=$('timeline').scrollHeight;
     await flushQueue();
@@ -616,6 +712,7 @@ async function list(reset=false) {
   if(reset) $('list').replaceChildren();
   for (const c of data.chats) {
     const b=document.createElement('button'); b.textContent=c.title; b.title=c.title; b.dataset.chat=c.id;
+    if(c.phase && c.phase!=='idle'){b.dataset.active='';b.title=c.title+' · '+c.phase;}
     if (c.id===chat) b.setAttribute('aria-current','true');
     b.onclick=async()=>{
       if(!wide.matches) $('chats').close();
@@ -650,12 +747,12 @@ function leave() {
 addEventListener('pagehide',leave);
 addEventListener('offline',()=>{connected=false;disconnect(voice);connection();outbox();});
 addEventListener('online',()=>{if(voice)pump(voice);void refresh().catch(e=>notice(e,true));});
-addEventListener('storage',()=>{outbox();void flushQueue();});
+addEventListener('storage',e=>{if(e.key===filesKey(chat))renderAttachments();outbox();void flushQueue();});
 try {
   stopping=sessionStorage.getItem('conversation-voice');
   chat=sessionStorage.getItem('conversation-chat') || localStorage.getItem('conversation-chat');
   $('draft').value=localStorage.getItem(draftKey(chat)) || '';
-  connection(); outbox();
+  renderAttachments();connection(); outbox();
 } catch { notice(Error('Could not read saved messages on this device.')); }
 async function enableOffline() {
   if(!('serviceWorker' in navigator)) return;

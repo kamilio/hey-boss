@@ -40,13 +40,11 @@ async (page, fixture) => {
   await disconnect(false);
   await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
   if(accepted.size!==3 || fixture.attempts!==4) throw Error('Acknowledgement retry duplicated a message');
-  // A changed selection must never send a queued message to the new conversation.
+  // Desktop selection changes cannot redirect this tab or its queued message.
   await disconnect(true);await send('Belongs to first chat.');
   fixture.chat=second;fixture.revision++;await disconnect(false);
-  await page.waitForFunction(id=>snapshot?.chat===id,second);
-  if(messages.get(second).length || accepted.size!==3) throw Error('Queue followed the Mac into another chat');
-  await page.getByRole('button',{name:'Open chat',exact:true}).click();
   await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
+  if(await page.evaluate(()=>snapshot.chat)!==first || messages.get(second).length || accepted.size!==4) throw Error('Desktop selection redirected the phone');
   if(messages.get(first).at(-1).text!=='Belongs to first chat.') throw Error('Original chat did not receive its queued message');
   // Two open tabs share the outbox and must not race its writes or sends.
   fixture.busy=true;await page.waitForFunction(()=>snapshot.canSend===false);

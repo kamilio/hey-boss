@@ -1,0 +1,50 @@
+async (page, fixture) => {
+ const first='10000000-0000-4000-8000-000000000000',second='20000000-0000-4000-8000-000000000000';
+ Object.assign(fixture,{chat:first,revision:1,attempts:0,busy:false,accepted:new Map(),messages:new Map([[first,[]],[second,[]]])});
+ await page.reload();await page.waitForFunction(()=>!!snapshot?.queuedSend && !!navigator.serviceWorker.controller);
+ const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6X8AAAAASUVORK5CYII=','base64');
+ await page.locator('#filePicker').setInputFiles([{name:'photo.png',mimeType:'image/png',buffer:png},{name:'notes.txt',mimeType:'text/plain',buffer:Buffer.from('My notes')}]);
+ await page.waitForFunction(()=>document.querySelectorAll('.file-chip').length===2 && !addingFiles);
+ await page.evaluate(id=>switchConversation('open',{chat:id}),second);
+ if(await page.locator('.file-chip').count())throw Error('Draft files followed chat selection');
+ await page.evaluate(id=>switchConversation('open',{chat:id}),first);
+ await page.reload();await page.waitForFunction(()=>document.querySelectorAll('.file-chip').length===2 && connected);
+ await page.getByRole('button',{name:'Open attachment: photo.png',exact:true}).click();
+ await page.waitForFunction(()=>document.querySelector('#visualViewer').open);
+ await page.keyboard.press('Escape');
+ fixture.offline=true;
+ await page.getByRole('button',{name:'Send message',exact:true}).click();
+ await page.waitForFunction(()=>!connected);
+ await page.reload({waitUntil:'domcontentloaded'});
+ if(await page.locator('#outbox article').count()!==1)throw Error('Offline reload lost file-only message');
+ fixture.loseReply=true;fixture.offline=false;
+ // Wait for the fixture to accept the send and deliberately lose its reply.
+ for(let i=0;i<100 && !fixture.accepted.size;i++)await page.waitForTimeout(100);
+ if(fixture.accepted.size!==1)throw Error('File-only message did not reach server');
+ await page.reload({waitUntil:'domcontentloaded'});fixture.offline=false;
+ await page.waitForFunction(()=>!document.querySelector('#outbox').children.length && connected);
+ if(fixture.accepted.size!==1 || fixture.attempts!==2 || fixture.files.size!==2)throw Error('Upload/send retry was not idempotent');
+ if(fixture.messages.get(first)[0].files.length!==2 || fixture.messages.get(second).length)throw Error('Files reached wrong conversation');
+ await page.getByRole('button',{name:'Open attachment: photo.png',exact:true}).click();
+ await page.waitForFunction(()=>document.querySelector('#visualViewer').open);await page.keyboard.press('Escape');
+ // Independent tab selection and background delivery to an inactive chat.
+ const other=await page.context().newPage();await other.goto(page.url());await other.waitForFunction(()=>!!snapshot);
+ await other.evaluate(id=>switchConversation('open',{chat:id}),second);
+ await page.reload();await page.waitForFunction(id=>snapshot?.chat===id,first);
+ await other.reload();await other.waitForFunction(id=>snapshot?.chat===id,second);
+ fixture.busy=true;await page.waitForFunction(()=>!snapshot.canSend);
+ await page.locator('#filePicker').setInputFiles({name:'background.txt',mimeType:'text/plain',buffer:Buffer.from('Background file')});
+ await page.waitForFunction(()=>document.querySelectorAll('.file-chip').length===1 && !addingFiles);
+ await page.getByRole('button',{name:'Send message',exact:true}).click();
+ await page.evaluate(id=>switchConversation('open',{chat:id}),second);fixture.busy=false;
+ await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
+ if(fixture.messages.get(first).at(-1).files[0].name!=='background.txt' || await page.evaluate(()=>chat)!==second)throw Error('Background attachment changed selection or destination');
+ await other.close();
+ await page.locator('#filePicker').setInputFiles({name:'too-big.txt',mimeType:'text/plain',buffer:Buffer.alloc(5*1024*1024+1)});
+ await page.waitForFunction(()=>document.querySelector('#notice').textContent.includes('5 MB'));
+ if(await page.locator('.file-chip').count())throw Error('Oversized file entered draft');
+ await page.locator('#filePicker').setInputFiles({name:'remove.txt',mimeType:'text/plain',buffer:Buffer.from('remove')});
+ await page.getByRole('button',{name:'Remove remove.txt',exact:true}).click();
+ await page.reload();if(await page.locator('.file-chip').count())throw Error('Removed file returned after reload');
+ return 'Attachment checks passed: draft/reload, file-only sends, offline uploads, lost replies, viewer, independent tabs, background queues and size limits';
+}

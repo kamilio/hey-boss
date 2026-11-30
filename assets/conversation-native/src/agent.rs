@@ -4,6 +4,7 @@ use crate::{
     provider,
 };
 use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -116,9 +117,14 @@ pub async fn run_with_input(
             return Ok(());
         }
     } else {
-        book.push(json!({"role":"user","content":if let Some(link) = attached {
-        json!({"attached_thread":link,"automatic_update":automatic,"initial_catch_up":request["initial_catch_up"] == true,"text":turn}).to_string()
-    } else if job { turn.to_owned() } else { format!("Observed pre-focus desktop context: {observed}\n\n{turn}") }}))?;
+        let text = if let Some(link) = attached {
+            json!({"attached_thread":link,"automatic_update":automatic,"initial_catch_up":request["initial_catch_up"] == true,"text":turn}).to_string()
+        } else if job {
+            turn.to_owned()
+        } else {
+            format!("Observed pre-focus desktop context: {observed}\n\n{turn}")
+        };
+        book.push(json!({"role":"user","content":user_content(&text, &request["files"])?}))?;
     }
     emit(json!({"AgentAccepted":{"root":tools.cwd,"message":request["message"]}}))?;
     let mut usage = Value::Null;
@@ -257,10 +263,44 @@ fn accept_input(
         return accept_follow_up(book, request, tools);
     }
     let text = field(request, "turn")?;
-    book.push(json!({"role":"user","content":text}))?;
+    book.push(json!({"role":"user","content":user_content(text, &request["files"])?}))?;
     emit(json!({"InputAccepted":{"text":text,"message":request["message"]}}))?;
     Ok(true)
 }
+fn user_content(text: &str, files: &Value) -> Result<Value> {
+    let mut parts = vec![json!({"type":"input_text","text":text})];
+    let files = files.as_array().map(Vec::as_slice).unwrap_or_default();
+    ensure!(files.len() <= 5, "Too many attachments");
+    for file in files {
+        let mime = field(file, "type")?;
+        if !matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf"
+        ) {
+            continue;
+        }
+        let path = Path::new(field(file, "path")?);
+        ensure!(
+            std::fs::metadata(path)?.len() <= 5 * 1024 * 1024,
+            "Attachment exceeds 5 MB"
+        );
+        let data = format!(
+            "data:{mime};base64,{}",
+            STANDARD.encode(std::fs::read(path)?)
+        );
+        parts.push(if mime == "application/pdf" {
+            json!({"type":"input_file","filename":field(file,"name")?,"file_data":data})
+        } else {
+            json!({"type":"input_image","image_url":data})
+        });
+    }
+    Ok(if parts.len() == 1 {
+        json!(text)
+    } else {
+        json!(parts)
+    })
+}
+
 fn compact_at(messages: &[Value]) -> Option<usize> {
     let size: usize = messages
         .iter()
@@ -299,4 +339,42 @@ fn accept_follow_up(
         tasks.accept(id)?;
     }
     Ok(fresh)
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+    #[test]
+    fn photos_and_pdfs_reach_the_model_as_content() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"test bytes").unwrap();
+        let files = json!([
+            {"name":"photo.png","type":"image/png","path":path},
+            {"name":"report.pdf","type":"application/pdf","path":path},
+            {"name":"notes.txt","type":"text/plain","path":path}
+        ]);
+        let content = user_content("Look at these files", &files).unwrap();
+        assert_eq!(content.as_array().unwrap().len(), 3);
+        assert_eq!(content[0]["text"], "Look at these files");
+        assert_eq!(
+            content[1]["image_url"],
+            "data:image/png;base64,dGVzdCBieXRlcw=="
+        );
+        assert_eq!(
+            content[2]["file_data"],
+            "data:application/pdf;base64,dGVzdCBieXRlcw=="
+        );
+        assert_eq!(content[2]["filename"], "report.pdf");
+        assert_eq!(
+            user_content("Plain text", &Value::Null).unwrap(),
+            "Plain text"
+        );
+        assert!(user_content("", &json!(vec![files[0].clone(); 6])).is_err());
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(5 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(user_content("", &files).is_err());
+    }
 }

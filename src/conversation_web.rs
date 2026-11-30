@@ -107,11 +107,17 @@ fn handle(mut req: Request, host: &str, key: &str, socket: &Path) -> io::Result<
     {
         return reply(req, 403, "text/plain", vec![], None);
     }
-    if req.body_length().is_none_or(|n| n > 65536) {
+    let limit = if pair { 65536 } else { 8 * 1024 * 1024 - 1024 };
+    if req.body_length().is_none_or(|n| n > limit) {
         return reply(req, 413, "text/plain", vec![], None);
     }
     let mut body = Vec::new();
-    req.as_reader().take(65537).read_to_end(&mut body)?;
+    req.as_reader()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut body)?;
+    if body.len() > limit {
+        return reply(req, 413, "text/plain", vec![], None);
+    }
     if pair {
         let ok = body == key.as_bytes();
         return reply(
@@ -125,6 +131,9 @@ fn handle(mut req: Request, host: &str, key: &str, socket: &Path) -> io::Result<
     let Ok(p) = serde_json::from_slice::<Value>(&body) else {
         return reply(req, 400, "text/plain", vec![], None);
     };
+    if p["action"] != "upload" && body.len() > 65536 {
+        return reply(req, 413, "text/plain", vec![], None);
+    }
     // Never forward a browser-supplied daemon command.
     let payload = match p["action"].as_str() {
         Some("list") => json!({"command":"chat_list","sync":false,"chat_id":p["after"]}),
@@ -242,6 +251,33 @@ pub(super) fn run(install: bool, pairing_code: bool, copy_link: bool) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_authenticated_uploads_may_exceed_the_small_request_limit() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let socket = directory.path().join("absent.sock");
+        for (action, size, cookie, forwarded) in [
+            ("upload", 70000, "secret", true),
+            ("send", 70000, "secret", false),
+            ("upload", 8 * 1024 * 1024, "secret", false),
+            ("upload", 70000, "wrong", false),
+        ] {
+            let body = json!({"action":action,"data":"a".repeat(size)}).to_string();
+            let request = tiny_http::TestRequest::new()
+                .with_method(Method::Post)
+                .with_path("/api")
+                .with_header(header("Host", "mac.local:4785"))
+                .with_header(header("Origin", "https://mac.local:4785"))
+                .with_header(header("Cookie", &format!("__Host-conversations={cookie}")))
+                .with_body(Box::leak(body.into_boxed_str()));
+            let result = handle(request.into(), "mac.local:4785", "secret", &socket);
+            if forwarded {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+    }
 
     #[test]
     fn authentication_is_required_regardless_of_peer_network() {

@@ -62,7 +62,7 @@ async page => {
   await field.fill('Another draft.'); await page.getByRole('button',{name:'Send message'}).click(); await accepted;
   chat=chatB; revision++;
   await page.waitForFunction(id=>snapshot.chat===id,chatB);
-  release(); await page.waitForFunction(()=>!document.querySelector('#composer button').disabled);
+  release(); await page.waitForFunction(()=>!document.querySelector('#send').disabled);
   if(await field.inputValue()!=='Another draft.') throw Error('Send acknowledgment erased the other chat’s draft');
   await open('First chat'); await page.waitForFunction(id=>snapshot.chat===id,chatA);
   if(await field.inputValue()!=='') throw Error('Returning to the original chat restored an already sent draft');

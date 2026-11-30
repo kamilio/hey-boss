@@ -6,6 +6,7 @@ trap 'rm -rf "$root"' EXIT
 HEY_BOSS_AUDIT_T3_VOICE="$root/t3" "$2"
 HEY_BOSS_AUDIT_SESSIONS="$root/sessions" "$2"
 HEY_BOSS_AUDIT_PHONE_PRESENTATION="$root/phone-presentation" "$2"
+HEY_BOSS_AUDIT_ATTACHMENTS="$root/attachments" "$2"
 HEY_BOSS_AUDIT_PARALLEL_CHATS="$root/parallel-chats" "$2"
 HEY_BOSS_AUDIT_PHONE_QUEUE="$root/queue" "$2"
 HEY_BOSS_AUDIT_CHAT_SIDEBAR="$root/sidebar" "$2"

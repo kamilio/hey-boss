@@ -138,6 +138,9 @@ func audit() {
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_PRESENTATION"] {
         app.finishLaunching(); try! auditPhonePresentation(root); return
     }
+    if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_ATTACHMENTS"] {
+        app.finishLaunching(); try! auditAttachments(root); return
+    }
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PARALLEL_CHATS"] {
         app.finishLaunching(); try! auditParallelChats(root); return
     }
@@ -5186,6 +5189,81 @@ func auditConversationSessions(_ path: String) throws {
     precondition(try! listed().isEmpty, "Failed handoff must release both the ended session and the idle target's lock")
     precondition(flock(upgrade.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
     print("PASS all-session inspection, targeted cleanup, draft preservation, independent upgrade locks and failed handoff cleanup")
+}
+
+@available(macOS 26, *)
+func auditAttachments(_ path: String) throws {
+    let root = URL(fileURLWithPath:path), index = root.appendingPathComponent("current.json")
+    var chat = VoiceConversation(cli:"/usr/bin/false",saveURL:index)
+    func call(_ action:String, _ fields:[String:Any] = [:]) throws -> [String:Any] {
+        try chat.phone(JSONDecoder().decode(PhoneRequest.self,from:JSONSerialization.data(withJSONObject:fields.merging(["action":action]) { _,n in n })))
+    }
+    let target = try call("state")["chat"] as! String, id = UUID().uuidString
+    let bytes = Data("attachment contents".utf8)
+    let file:[String:Any] = ["id":id,"name":"notes.txt","type":"text/plain","size":bytes.count]
+    let upload:[String:Any] = ["chat":target,"file":file,"data":bytes.base64EncodedString()]
+    _ = try call("upload",upload); _ = try call("upload",upload)
+    var bad = upload; bad["data"] = Data(repeating:65,count:bytes.count).base64EncodedString()
+    precondition((try? call("upload",bad)) == nil)
+    for name in ["../escape", ".", "..", "bad\nname"] {
+        var invalid = file; invalid["id"] = UUID().uuidString; invalid["name"] = name
+        precondition((try? call("upload",["chat":target,"file":invalid,"data":bytes.base64EncodedString()])) == nil)
+    }
+    var oversized = file; oversized["size"] = 5 * 1024 * 1024 + 1
+    precondition((try? call("upload",["chat":target,"file":oversized,"data":bytes.base64EncodedString()])) == nil)
+    precondition((try? call("send",["chat":target,"text":"","files":[id,id]])) == nil)
+    precondition((try? call("send",["chat":target,"text":"","files":[UUID().uuidString]])) == nil)
+    let sessions = VoiceConversation.Sessions(chat)
+    precondition(sessions.active.isEmpty, "Upload and failed validation must release idle locks")
+    let other = try sessions.phone(JSONDecoder().decode(PhoneRequest.self,from:Data(#"{"action":"new"}"#.utf8)))["chat"] as! String
+    precondition((try? call("send",["chat":other,"text":"","files":[id]])) == nil, "Files cannot cross conversations")
+    let wire = Pipe(); chat.process = Process(); chat.writer = wire.fileHandleForWriting
+    let message = UUID().uuidString, payload:[String:Any] = ["chat":target,"text":"","files":[id],"message":message]
+    _ = try call("send",payload); _ = try call("send",payload)
+    precondition(chat.conversationHistory.count == 1 && chat.conversationHistory[0]["content"]!.contains("notes.txt"))
+    precondition((try? call("send",["chat":target,"text":"","files":[],"message":message])) == nil)
+    let deadline = Date(timeIntervalSinceNow:2)
+    var probe = pollfd(fd:wire.fileHandleForReading.fileDescriptor,events:Int16(POLLIN),revents:0)
+    while poll(&probe,1,0) == 0 && Date() < deadline { RunLoop.main.run(until:Date(timeIntervalSinceNow:0.01)) }
+    precondition(poll(&probe,1,0) > 0)
+    let input = try JSONSerialization.jsonObject(with:wire.fileHandleForReading.availableData) as! [String:Any]
+    let sent = (input["files"] as! [[String:Any]])[0]
+    let url = URL(fileURLWithPath:sent["path"] as! String)
+    precondition(try! Data(contentsOf:url) == bytes)
+    precondition((try! FileManager.default.attributesOfItem(atPath:url.path)[.posixPermissions] as! NSNumber).intValue == 0o600)
+    _ = try call("send",["chat":target,"text":"Again","files":[id],"message":UUID().uuidString])
+    precondition(((try! call("state")["queue"] as! [[String:Any]])[0]["files"] as! [[String:Any]]).count == 1)
+    precondition(try! call("attachment",["chat":target,"media":id])["data"] as? String == bytes.base64EncodedString())
+    chat.stop("Audit finished")
+    chat = VoiceConversation(cli:"/usr/bin/false",saveURL:index,chat:UUID(uuidString:target))
+    precondition(try! call("attachment",["chat":target,"media":id])["data"] as? String == bytes.base64EncodedString())
+    precondition(((try! call("state")["queue"] as! [[String:Any]])[0]["files"] as! [[String:Any]]).count == 1)
+    _ = try call("send",payload)
+    chat.stop("Audit finished")
+    chat.window.orderFront(nil); chat.window.contentView?.layoutSubtreeIfNeeded()
+    var captured = false
+    Task { @MainActor in
+        try! await Task.sleep(for:.milliseconds(200))
+        let windows = try! await SCShareableContent.currentProcess.windows
+        let filter = SCContentFilter(desktopIndependentWindow:windows.first { $0.windowID == UInt32(chat.window.windowNumber) }!)
+        let config = SCStreamConfiguration(); config.showsCursor = false; config.ignoreShadowsSingleWindow = true
+        config.width = Int(chat.window.frame.width); config.height = Int(chat.window.frame.height)
+        let image = try! await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
+        try! NSBitmapImageRep(cgImage:image).representation(using:.png,properties:[:])!.write(to:root.appendingPathComponent("attachments.png"))
+        captured = true
+    }
+    while !captured { RunLoop.main.run(until:Date(timeIntervalSinceNow:0.02)) }
+    chat.window.orderOut(nil)
+    let restored = VoiceConversation.Sessions(chat)
+    let request = try JSONDecoder().decode(Request.self,from:JSONSerialization.data(withJSONObject:["command":"chat_delete","chat_id":target,"sync":false]))
+    var sockets = [Int32](repeating:0,count:2); precondition(socketpair(AF_UNIX,SOCK_STREAM,0,&sockets) == 0)
+    let client = FileHandle(fileDescriptor:sockets[0],closeOnDealloc:true)
+    chat.handleChat(request,Reply(sockets[1]))
+    precondition(String(decoding:client.availableData,as:UTF8.self).contains("ok"))
+    precondition(!FileManager.default.fileExists(atPath:url.path))
+    let missing = try JSONDecoder().decode(PhoneRequest.self,from:JSONSerialization.data(withJSONObject:["action":"open","chat":target]))
+    precondition((try? restored.phone(missing)) == nil, "Deleted controllers cannot be reopened")
+    print("PASS attachments: upload retries, validation, chat isolation, file-only send, model input, receipts, persisted queue and deletion")
 }
 
 @available(macOS 26, *)

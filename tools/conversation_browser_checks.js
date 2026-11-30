@@ -15,7 +15,7 @@ const server=http.createServer((req,res)=>{
  if(req.url==='/api' && fixture.pairing && !fixture.paired){res.writeHead(403);return res.end();}
  if(req.url==='/api' && fixture.messages){
   let body='';req.on('data',b=>body+=b);req.on('end',()=>{
-   const p=JSON.parse(body),r={status:'ok'},chat=fixture.chat;
+   const p=JSON.parse(body),r={status:'ok'},chat=p.chat || fixture.chat;
    if(p.action==='list'){
     if(fixture.failList){res.writeHead(503);res.end();return;}
     const chats=fixture.chats || [...fixture.messages.keys()].map(id=>({id,title:'Saved conversation'}));
@@ -27,21 +27,28 @@ const server=http.createServer((req,res)=>{
    if(p.action==='cancel'){if(p.message!==(fixture.turn || chat))r.stale=true;else{fixture.busy=false;fixture.queuePaused=true;}}
    if(p.action==='cancel_queued')fixture.queue=fixture.queue.filter(item=>item.id!==p.message);
    if(p.action==='resume_queue'){fixture.queuePaused=false;const next=fixture.queue.shift();if(next){fixture.messages.get(chat).push({speaker:'You',text:next.text});fixture.busy=true;fixture.turn=next.id;fixture.revision++;}}
+   if(p.action==='upload') {
+    fixture.files ??= new Map();
+    const key=chat+':'+p.file.id, old=fixture.files.get(key);
+    if(old && JSON.stringify(old)!==JSON.stringify({file:p.file,data:p.data}))throw Error('Conflicting upload retry');
+    fixture.files.set(key,{file:p.file,data:p.data});
+   }
+   if(p.action==='attachment')Object.assign(r,fixture.files.get(chat+':'+p.media));
    if(p.action==='send'){
     fixture.attempts++;
     if(!fixture.accepted.has(p.message)){
      if(p.chat!==chat||(!fixture.serverQueue&&fixture.busy)){res.end(JSON.stringify({status:'error',error:'Wrong chat or busy'}));return;}
      fixture.accepted.set(p.message,p.text);
      if(fixture.serverQueue&&fixture.busy)fixture.queue.push({id:p.message,text:p.text});
-     else fixture.messages.get(chat).push({speaker:'You',text:p.text});fixture.revision++;
+     else fixture.messages.get(chat).push({speaker:'You',text:p.text,files:(p.files || []).map(id=>fixture.files.get(chat+':'+id).file)});fixture.revision++;
     }
     r.accepted=p.message;
     if(fixture.loseReply){fixture.loseReply=false;fixture.offline=true;req.socket.destroy();return;}
    }
-   if(p.action==='open'){fixture.chat=p.chat;fixture.revision++;}
+   if(p.action==='open'){r.chat=p.chat;fixture.revision++;}
    if(p.action==='new'){
-    fixture.chat=require('node:crypto').randomUUID();fixture.messages.set(fixture.chat,[]);fixture.revision++;
-    fixture.chats?.unshift({id:fixture.chat,title:'New chat'});
+    r.chat=require('node:crypto').randomUUID();fixture.messages.set(r.chat,[]);fixture.revision++;
+    fixture.chats?.unshift({id:r.chat,title:'New chat'});
    }
    res.setHeader('Content-Type','application/json');res.end(JSON.stringify(r));
   });return;
@@ -56,12 +63,12 @@ const server=http.createServer((req,res)=>{
  await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port;
  try {
   for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]) {
-   for(const file of ['conversation_safari_checks.js','conversation_recovery_checks.js','conversation_offline_checks.js','conversation_pairing_checks.js','conversation_sidebar_checks.js','conversation_queue_checks.js']) {
+   for(const file of ['conversation_safari_checks.js','conversation_recovery_checks.js','conversation_offline_checks.js','conversation_pairing_checks.js','conversation_sidebar_checks.js','conversation_queue_checks.js','conversation_attachment_checks.js']) {
     const browser=await engine.launch(name==='chrome'?{channel:'chrome',headless:true}:{headless:true});
     try {
      for(const key of Object.keys(fixture))delete fixture[key];fixture.browser=name;
      if(file.includes('pairing')) Object.assign(fixture,{pairing:true,failWorker:true});
-     const context=await browser.newContext({viewport:{width:390,height:844},serviceWorkers:/offline|pairing|queue/.test(file)?'allow':'block'});
+     const context=await browser.newContext({viewport:{width:390,height:844},serviceWorkers:/offline|pairing|queue|attachment/.test(file)?'allow':'block'});
      const page=await context.newPage();await page.goto(origin);
      console.log(name+': '+await vm.runInThisContext(fs.readFileSync(path.join(root,'tools',file),'utf8'))(page,fixture));
     } finally {await browser.close();}
