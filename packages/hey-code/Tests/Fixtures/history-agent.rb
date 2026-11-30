@@ -10,8 +10,9 @@ File.open(File.join(__dir__, 'calls.jsonl'), 'a') { |f| f.flock(File::LOCK_EX); 
 node = ARGV[ARGV.index('--host') + 1]
 config = JSON.parse(File.read(File.join(__dir__, 'history.json')))
 owner = config.fetch(node, {})
-if owner['error']
-  STDERR.puts(owner['error']); exit 7
+error = owner['error'] || owner.fetch('provider_errors', {})[input['provider']]
+if error
+  STDERR.puts(error); exit 7
 end
 sources = owner.fetch('sources', []).select { |s| s['provider'] == input['provider'] }
 def metadata(source)
@@ -39,6 +40,7 @@ if ARGV.last == 'list'
 else
   source = sources.find { |s| s['path'] == input['path'] }
   abort('Source unavailable') unless source
+  abort(source['error']) if source['error']
   sleep owner.fetch('read_delay', 0)
   meta = metadata(source)
   offset = input.fetch('offset', 0)

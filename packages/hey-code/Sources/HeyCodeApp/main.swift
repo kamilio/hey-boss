@@ -83,7 +83,10 @@ import HeyCode
                             await conversation.refreshLatest()
                         }
                         if let error = update.error { historyError = error; navigation.error = error }
-                        else if update.changed, navigation.error == historyError { navigation.error = nil; historyError = nil }
+                        else {
+                            if navigation.error == historyError { navigation.error = nil }
+                            historyError = nil
+                        }
                         try? await Task.sleep(for: .milliseconds(500))
                     }
                 }

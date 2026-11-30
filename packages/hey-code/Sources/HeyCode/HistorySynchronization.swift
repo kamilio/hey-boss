@@ -16,7 +16,8 @@ struct NativeHistoryState {
     var workers: [HistoryOwner: Task<Void, Never>] = [:]
     var sources: [String: Task<Bool, Error>] = [:]
     var changed = false
-    var errors: [String] = []
+    var errors: [HistoryOwner: String] = [:]
+    var failedScans: Set<HistoryOwner> = []
 }
 public struct HistorySynchronizationUpdate: Sendable {
     public let changed: Bool
@@ -31,13 +32,16 @@ extension NativeAgentExecution {
         history.cursors = history.cursors.filter { nodes.contains($0.key.node) }
         history.nextScan = history.nextScan.filter { nodes.contains($0.key.node) }
         history.nextProvider = history.nextProvider.filter { nodes.contains($0.key) }
+        history.errors = history.errors.filter { nodes.contains($0.key.node) }
+        history.failedScans = history.failedScans.filter { nodes.contains($0.node) }
         for (owner, task) in history.workers where !nodes.contains(owner.node) { task.cancel() }
     }
 
     /// Starts at most three independent owners; polling never waits for their network requests.
     public func synchronizeHistory() -> HistorySynchronizationUpdate {
-        let result = HistorySynchronizationUpdate(changed: history.changed, error: history.errors.isEmpty ? nil : history.errors.joined(separator: "\n"))
-        history.changed = false; history.errors.removeAll(keepingCapacity: true)
+        let errors = history.errors.values.sorted().prefix(3)
+        let result = HistorySynchronizationUpdate(changed: history.changed, error: errors.isEmpty ? nil : errors.joined(separator: "\n"))
+        history.changed = false
         scheduleHistoryWorkers()
         return result
     }
@@ -63,10 +67,9 @@ extension NativeAgentExecution {
         for task in history.workers.values { task.cancel() }
         for task in history.sources.values { task.cancel() }
     }
-    private func historyError(_ error: Error, owner: String) {
-        guard !(error is CancellationError), history.errors.count < 3 else { return }
-        let message = "\(owner): \(String(error.localizedDescription.prefix(1000)))"
-        if !history.errors.contains(message) { history.errors.append(message) }
+    private func historyError(_ error: Error, owner: HistoryOwner) {
+        guard !(error is CancellationError), !Task.isCancelled else { return }
+        history.errors[owner] = "\(owner.node) (\(owner.provider)): \(String(error.localizedDescription.prefix(1000)))"
     }
     private func synchronizeHistoryPage(_ owner: HistoryOwner) async {
         defer {
@@ -74,6 +77,7 @@ extension NativeAgentExecution {
             if !Task.isCancelled { scheduleHistoryWorkers() }
         }
         do {
+            if history.cursors[owner] == nil { history.failedScans.remove(owner) }
             var input: [String: Any] = ["provider": owner.provider]
             input["cursor"] = history.cursors[owner]
             let response = try await run(["agent", "history", "--host", owner.node, "list"], input: input)
@@ -91,15 +95,22 @@ extension NativeAgentExecution {
                 var source = sources.removeFirst(); source["nodeId"] = owner.node == "local" ? "" : node
                 do {
                     if try await importHistorySource(source, finish: false) { unfinished = true }
-                } catch { historyError(error, owner: owner.node) }
+                } catch {
+                    try Task.checkCancellation()
+                    history.failedScans.insert(owner)
+                    historyError(error, owner: owner)
+                }
             }
+            try Task.checkCancellation()
             if unfinished {
                 history.cursors[owner] = ["scan": cursor["scan"]!, "after": (input["cursor"] as? [String: Any])?["after"] ?? 0]
             } else { history.cursors[owner] = more ? cursor : nil }
             history.nextScan[owner] = more || unfinished ? .now : .now.advanced(by: .seconds(30))
+            // Only a complete healthy pass verifies recovery, including sources on earlier pages.
+            if !more && !unfinished && !history.failedScans.contains(owner) { history.errors[owner] = nil }
         } catch {
             if owner.node == "local" { history.attemptedLocalDiscovery = true }
-            historyError(error, owner: owner.node)
+            historyError(error, owner: owner)
             let expired = history.cursors[owner] != nil && error.localizedDescription.contains("History discovery expired or provider roots changed")
             if expired { history.cursors[owner] = nil }
             history.nextScan[owner] = expired ? .now : .now.advanced(by: .seconds(30))

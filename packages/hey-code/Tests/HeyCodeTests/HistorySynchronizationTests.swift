@@ -183,6 +183,87 @@ final class HistorySynchronizationTests: XCTestCase {
         XCTAssertNotNil(pages[1]["cursor"])
         XCTAssertNil(pages[2]["cursor"], "Expired discovery must restart without clearing saved transcript cursors")
     }
+    func testErrorsSurvivePollingAndRecoverPerOwnerWithoutNewMessages() async throws {
+        let (_, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let local = HistoryOwner(node: "local", provider: "codex")
+        let remote = HistoryOwner(node: "remote-node", provider: "claude")
+        let remoteFailure: [String: Any] = ["provider_errors": ["claude": "Remote history unavailable"]]
+        try publish(["local": ["provider_errors": ["codex": "Local history unavailable"]], "remote-node": remoteFailure], to: directory)
+        await execution.updateHistoryOwners([["node_id": "viewer-node", "local": true], ["node_id": "remote-node"]])
+        try await pump(execution) {
+            let state = await execution.history
+            return state.errors.count == 2 && state.workers.isEmpty
+        }
+        for _ in 0..<3 {
+            let update = await execution.synchronizeHistory()
+            XCTAssertFalse(update.changed)
+            XCTAssertTrue(update.error?.contains("local (codex)") == true)
+            XCTAssertTrue(update.error?.contains("remote-node (claude)") == true)
+        }
+        try publish(["local": ["sources": []], "remote-node": remoteFailure], to: directory)
+        await execution.retryHistoryForTest()
+        try await pump(execution) {
+            let state = await execution.history
+            return state.errors[local] == nil && state.workers.isEmpty
+        }
+        let partial = await execution.synchronizeHistory()
+        XCTAssertFalse(partial.changed)
+        XCTAssertFalse(partial.error?.contains("local (codex)") == true)
+        XCTAssertTrue(partial.error?.contains("remote-node (claude)") == true, "Healthy local and remote Codex scans must not clear the remote Claude failure")
+        try publish(["local": ["sources": []], "remote-node": ["sources": []]], to: directory)
+        await execution.retryHistoryForTest()
+        try await pump(execution) {
+            let state = await execution.history
+            return state.errors[remote] == nil && state.workers.isEmpty
+        }
+        let recovered = await execution.synchronizeHistory()
+        XCTAssertFalse(recovered.changed)
+        XCTAssertNil(recovered.error, "Recovery must be observable even when no transcript or metadata changed")
+        await execution.stopHistorySynchronization()
+    }
+    func testSourceErrorSurvivesHealthyLaterPagesUntilACompleteRecoveryScan() async throws {
+        let (_, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("empty.jsonl"); try Data().write(to: file)
+        var sources = (0..<65).map { index -> [String: Any] in
+            var item = source(file, path: "/owner/\(index).jsonl"); item["inode"] = index + 1000; return item
+        }
+        sources[0]["error"] = "First page source unavailable"
+        try publish(["local": ["sources": []], "remote-node": ["sources": sources]], to: directory)
+        await execution.updateHistoryOwners([["node_id": "viewer-node", "local": true], ["node_id": "remote-node"]])
+        let owner = HistoryOwner(node: "remote-node", provider: "codex")
+        try await pump(execution) {
+            let state = await execution.history
+            return state.nextScan[owner].map { $0 > .now } == true && state.workers.isEmpty
+        }
+        let failed = await execution.synchronizeHistory()
+        XCTAssertTrue(failed.error?.contains("First page source unavailable") == true, "A healthy last page cannot hide an earlier source failure")
+        sources[0]["error"] = nil
+        try publish(["local": ["sources": []], "remote-node": ["sources": sources]], to: directory)
+        await execution.retryHistoryForTest()
+        try await pump(execution) {
+            let state = await execution.history
+            return state.errors.isEmpty && state.workers.isEmpty
+        }
+        let recovered = await execution.synchronizeHistory()
+        XCTAssertNil(recovered.error)
+        await execution.stopHistorySynchronization()
+    }
+    func testRemovedHistoryOwnersReleaseTheirFailureState() async throws {
+        let (_, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try publish(["local": ["sources": []], "remote-node": ["error": "Unavailable"]], to: directory)
+        await execution.updateHistoryOwners([["node_id": "viewer-node", "local": true], ["node_id": "remote-node"]])
+        try await pump(execution) {
+            let state = await execution.history
+            return state.errors.count == 2 && state.workers.isEmpty
+        }
+        await execution.updateHistoryOwners([["node_id": "viewer-node", "local": true]])
+        let removed = await execution.synchronizeHistory()
+        XCTAssertNil(removed.error)
+        let state = await execution.history
+        XCTAssertTrue(state.errors.isEmpty)
+        XCTAssertTrue(state.failedScans.isEmpty)
+        await execution.stopHistorySynchronization()
+    }
     func testWorkerHandoffContinuesWithoutUIPollsAndSharesPagesBetweenProviders() async throws {
         let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
         let file = directory.appendingPathComponent("unchanged.jsonl"); try Data().write(to: file)
@@ -252,4 +333,8 @@ final class HistorySynchronizationTests: XCTestCase {
         let retained = await execution.history.nextProvider
         XCTAssertTrue(Set(retained.keys).isSubset(of: ["local", nodes[0]]), "Removed nodes must not retain scheduler state")
     }
+}
+
+private extension NativeAgentExecution {
+    func retryHistoryForTest() { history.nextScan.removeAll() }
 }
