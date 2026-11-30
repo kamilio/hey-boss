@@ -87,8 +87,9 @@ struct CodeLanguage: Equatable {
     }
     static func current(_ rawInfo: String) -> CodeLanguage {
         let token = token(in: rawInfo), key = token.lowercased()
-        return catalog.first { $0.id == (aliases[key] ?? key) }
-            ?? CodeLanguage(id: token, label: token, icon: "default", light: 0x84848a, dark: 0xadadb1)
+        let canonical = aliases[key] ?? key
+        return catalog.first { $0.id == canonical }
+            ?? CodeLanguageIcons.unlisted(token)
     }
     static func choices(rawInfo: String, query: String) -> [CodeLanguage] {
         let selected = current(rawInfo)
@@ -111,11 +112,13 @@ struct CodeLanguage: Equatable {
         }
     }
     @MainActor private static var images: [String: NSImage] = [:]
-    @MainActor var image: NSImage {
-        if let image = Self.images[icon] { return image }
-        let image = NSImage(contentsOf: Bundle.module.url(forResource: "code-language-" + icon, withExtension: "pdf")!)!
-        image.size = NSSize(width: 14, height: 14); image.isTemplate = true
-        Self.images[icon] = image
+    @MainActor func image(for appearance: NSAppearance) -> NSImage {
+        let multicolor = icon == "pnpm"
+        let name = icon + (multicolor ? (appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? "-dark" : "-light") : "")
+        if let image = Self.images[name] { return image }
+        let image = NSImage(contentsOf: Bundle.module.url(forResource: "code-language-" + name, withExtension: "pdf")!)!
+        image.size = NSSize(width: 14, height: 14); image.isTemplate = !multicolor
+        Self.images[name] = image
         return image
     }
 }
@@ -154,7 +157,7 @@ final class CodeLanguageButton: NSButton {
     required init?(coder: NSCoder) { fatalError() }
     private func refresh() {
         let language = CodeLanguage.current(rawInfo)
-        glyph.image = language.image; glyph.contentTintColor = language.color
+        glyph.image = language.image(for: effectiveAppearance); glyph.contentTintColor = glyph.image?.isTemplate == true ? language.color : nil
         label.stringValue = language.label
         setAccessibilityLabel("Code language: " + language.label)
         invalidateIntrinsicContentSize(); needsLayout = true; needsDisplay = true
@@ -193,7 +196,7 @@ final class CodeLanguageButton: NSButton {
     }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if window == nil { closePicker() } }
     override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance(); panel?.appearance = effectiveAppearance; needsDisplay = true
+        super.viewDidChangeEffectiveAppearance(); panel?.appearance = effectiveAppearance; refresh()
     }
     @objc private func togglePicker() { if panel == nil { showPicker() } else { closePicker() } }
     private func showPicker() {
@@ -402,6 +405,7 @@ private final class LanguageRow: NSTableRowView {
 private final class LanguageCell: NSTableCellView {
     private let label = LanguageLabel(labelWithString: ""), glyph = NSImageView(), check = NSImageView()
     private var current = false
+    private var language: CodeLanguage?
     var press: (() -> Bool)?
     override var isFlipped: Bool { true }
     override init(frame: NSRect) {
@@ -416,9 +420,14 @@ private final class LanguageCell: NSTableCellView {
     convenience init() { self.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError() }
     func configure(_ language: CodeLanguage, selected: Bool) {
-        label.stringValue = language.label; glyph.image = language.image; glyph.contentTintColor = language.color
+        self.language = language
+        label.stringValue = language.label; glyph.image = language.image(for: effectiveAppearance); glyph.contentTintColor = glyph.image?.isTemplate == true ? language.color : nil
         current = selected; check.isHidden = !selected
         setAccessibilityLabel(language.label); setAccessibilitySelected(selected); needsDisplay = true; needsLayout = true
+    }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if let language { glyph.image = language.image(for: effectiveAppearance) }
     }
     override func draw(_ dirtyRect: NSRect) {
         if current, (superview as? NSTableRowView)?.isSelected != true {

@@ -2,6 +2,20 @@ import XCTest
 @testable import HeyCode
 
 final class CodeLanguagePickerTests: XCTestCase {
+    func testLanguagesOutsideTheMenuResolveIconsWithoutChangingTheirIdentity() {
+        for (token, canonical) in [("luau", "lua"), ("ex", "elixir"), ("xsd", "xml")] {
+            let current = CodeLanguage.current(token + " title=example")
+            let reference = CodeLanguage.current(canonical)
+            XCTAssertEqual(current.id, token)
+            XCTAssertEqual(current.label, token)
+            XCTAssertEqual(current.icon, reference.icon)
+            XCTAssertEqual(current.light, reference.light)
+            XCTAssertEqual(current.dark, reference.dark)
+            XCTAssertEqual(CodeLanguage.choices(rawInfo: token, query: "").first, current)
+            XCTAssertNil(CodeLanguage.replacingInfo(token + " title=example", with: token))
+        }
+    }
+
     func testLanguageMetadataUsesReferenceWhitespaceAndPreservesItsSuffix() {
         XCTAssertEqual(CodeLanguage.current("\u{FEFF}swift title=x").id, "swift")
         XCTAssertEqual(CodeLanguage.current("\u{0085}swift").id, "\u{0085}swift")

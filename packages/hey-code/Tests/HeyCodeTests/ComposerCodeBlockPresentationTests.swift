@@ -162,6 +162,68 @@ final class ComposerCodeBlockPresentationTests: XCTestCase {
         try await model.flushDrafts()
     }
 
+    @MainActor func testAliasAndMulticolorIconsFollowAppearanceWithoutChangingTheDraft() async throws {
+        let source = "```luau title=example\nlocal answer = 42\n```\n```/pnpm-lock.yaml\nlockfileVersion: '9.0'\n```"
+        let (window, model, editor) = try await fixture(source); defer { window.close() }
+        let buttons = descendants(editor).compactMap { $0 as? CodeLanguageButton }
+        let lua = try XCTUnwrap(buttons.first { $0.rawInfo.hasPrefix("luau") })
+        let pnpm = try XCTUnwrap(buttons.first { $0.rawInfo == "/pnpm-lock.yaml" })
+        let luaGlyph = try XCTUnwrap(lua.subviews.compactMap { $0 as? NSImageView }.first)
+        let pnpmGlyph = try XCTUnwrap(pnpm.subviews.compactMap { $0 as? NSImageView }.first)
+        XCTAssertEqual(lua.accessibilityLabel(), "Code language: luau")
+        pnpm.performClick(nil); try await settle(window)
+        let panel = try XCTUnwrap(window.childWindows?.first { $0.isVisible })
+        let content = try XCTUnwrap(panel.contentView)
+        let table = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first)
+        let cell = try XCTUnwrap(table.view(atColumn: 0, row: 0, makeIfNecessary: true))
+        let pickerGlyph = try XCTUnwrap(cell.subviews.compactMap { $0 as? NSImageView }.first)
+        var directory = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { directory.deleteLastPathComponent() }
+        directory.appendPathComponent("out/hey-code-native/language-icons")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func capture(_ view: NSView, rect: NSRect, name: String) throws {
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: rect))
+            view.cacheDisplay(in: rect, to: bitmap)
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent(name + ".png"))
+        }
+        for (name, appearance, gray): (String, NSAppearance.Name, UInt32) in [("dark", .darkAqua, 0xadadb1), ("light", .aqua, 0x84848a)] {
+            window.appearance = NSAppearance(named: appearance); try await settle(window)
+            XCTAssertTrue(panel.isVisible, "Appearance updates must keep the open language picker")
+            XCTAssertTrue(luaGlyph.image === CodeLanguage.current("lua").image(for: lua.effectiveAppearance))
+            XCTAssertTrue(pnpmGlyph.image === CodeLanguage.current("/pnpm-lock.yaml").image(for: pnpm.effectiveAppearance))
+            XCTAssertTrue(pickerGlyph.image === pnpmGlyph.image)
+            XCTAssertFalse(try XCTUnwrap(pnpmGlyph.image).isTemplate)
+            for glyph in [pnpmGlyph, pickerGlyph] {
+                let root = try XCTUnwrap(glyph.window?.contentView)
+                let rect = glyph.convert(glyph.bounds, to: root)
+                let bitmap = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: rect))
+                root.cacheDisplay(in: rect, to: bitmap)
+                // colorAt labels samples Generic RGB even when capture uses the monitor's ICC profile.
+                let srgb = try XCTUnwrap(bitmap.converting(to: .sRGB, renderingIntent: .default))
+                for target: UInt32 in [0xf9ad00, gray] {
+                    var found = false
+                    for y in 0..<srgb.pixelsHigh {
+                        for x in 0..<srgb.pixelsWide {
+                            guard let color = srgb.colorAt(x: x, y: y), color.alphaComponent > 0.9 else { continue }
+                            if abs(color.redComponent - CGFloat((target >> 16) & 255) / 255) < 0.02,
+                               abs(color.greenComponent - CGFloat((target >> 8) & 255) / 255) < 0.02,
+                               abs(color.blueComponent - CGFloat(target & 255) / 255) < 0.02 { found = true }
+                        }
+                    }
+                    XCTAssertTrue(found, "pnpm must retain both its orange and \(name) gray inside native image views")
+                }
+            }
+            let frame = try XCTUnwrap(window.contentView?.superview), scroll = try XCTUnwrap(editor.enclosingScrollView)
+            let input = scroll.convert(scroll.bounds, to: frame)
+            let crop = NSRect(x: input.minX - 18, y: input.minY - (frame.isFlipped ? 18 : 50), width: input.width + 36, height: input.height + 68).intersection(frame.bounds)
+            try capture(frame, rect: crop, name: "native-alias-input-\(name)")
+            try capture(content, rect: content.bounds, name: "native-multicolor-picker-\(name)")
+            XCTAssertEqual(model.draft, source)
+        }
+        pnpm.closePicker()
+        try await model.flushDrafts()
+    }
+
     @MainActor func testLanguagePickerClosesOnThreadChangeAndDisablesForReadOnlyChat() async throws {
         let (window, model, editor) = try await fixture("```swift\nlet value = 1\n```"); defer { window.close() }
         try languageButton(editor).performClick(nil); try await settle(window)
