@@ -361,14 +361,14 @@ final class ProjectPopoverTests: XCTestCase {
         XCTAssertEqual(count, 80); XCTAssertEqual(rows.value(for: table.selectedRow), .project("p0"))
         func waitForVisibleSelection(flags: NSEvent.ModifierFlags, expected: ProjectPickerSelection) async throws {
             let start = ProcessInfo.processInfo.systemUptime
-            while !table.visibleRect.intersects(table.rect(ofRow: table.selectedRow)), ProcessInfo.processInfo.systemUptime - start < 1 {
+            while !table.visibleRect.insetBy(dx: -1, dy: -1).contains(table.rect(ofRow: table.selectedRow)), ProcessInfo.processInfo.systemUptime - start < 1 {
                 panel.contentView?.layoutSubtreeIfNeeded(); panel.displayIfNeeded()
                 try await Task.sleep(for: .milliseconds(5))
             }
             let elapsed = ProcessInfo.processInfo.systemUptime - start
             let context = "modifiers=\(flags.rawValue) expected=\(expected) selectedRow=\(table.selectedRow) rowRect=\(table.rect(ofRow: table.selectedRow)) visibleRect=\(table.visibleRect) clipBounds=\(String(describing: table.enclosingScrollView?.contentView.bounds)) scrollRequest=\(rows.owner.scrollRequest)/\(rows.scrollRequest)"
             if elapsed > 0.06 { print("PROJECT_ARROW_SCROLL_WAIT additional_ms=\(elapsed * 1_000) \(context)") }
-            XCTAssertTrue(table.visibleRect.intersects(table.rect(ofRow: table.selectedRow)), context)
+            XCTAssertTrue(table.visibleRect.insetBy(dx: -1, dy: -1).contains(table.rect(ofRow: table.selectedRow)), context)
         }
         let modifiers: [NSEvent.ModifierFlags] = [[], .option, .shift, .command, .control, [.option, .shift], [.command, .option], [.control, .option]]
         for flags in modifiers {
@@ -398,6 +398,128 @@ final class ProjectPopoverTests: XCTestCase {
         }
         try await key("\u{1b}", code: 53)
         XCTAssertFalse(panel.isVisible)
+    }
+
+    @MainActor func testProjectScrollEdgesKeepNativeThumbAndKeyboardRowsClearWithCaptures() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": (0..<100).map { ["id": "p\($0)", "title": String(format: "Project %03d", $0)] }])
+        let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 500, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let anchor = ProjectPopover.Anchor(frame: NSRect(x: 20, y: 430, width: 28, height: 28))
+        window.contentView?.addSubview(anchor); window.makeKeyAndOrderFront(nil)
+        defer { anchor.close(keyboard: false); window.close() }
+        anchor.choose = { _, _ in XCTFail("Scrolling must not change scope") }
+        anchor.show(store: store, selectedIDs: ["p40", "p41"])
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle(_ panel: NSWindow) async throws {
+            try await Task.sleep(for: .milliseconds(100))
+            panel.contentView?.layoutSubtreeIfNeeded(); panel.displayIfNeeded()
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        let panel = try XCTUnwrap(window.childWindows?.first as? ProjectPopover.Panel)
+        try await settle(panel)
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSTableView }.first)
+        let rows = try XCTUnwrap(table.delegate as? ProjectSelectorRows.Coordinator)
+        let scroll = try XCTUnwrap(table.enclosingScrollView), editor = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        let order = rows.owner.projects.map(\.id)
+        var directory = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { directory.deleteLastPathComponent() }
+        directory.appendPathComponent("out/hey-code-native/project-scroll")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        func capture(_ panel: NSWindow, name: String) throws {
+            let surface = try XCTUnwrap(panel.contentView?.superview)
+            let bitmap = try XCTUnwrap(surface.bitmapImageRepForCachingDisplay(in: surface.bounds))
+            surface.cacheDisplay(in: surface.bounds, to: bitmap)
+            XCTAssertEqual(try XCTUnwrap(bitmap.colorAt(x: 0, y: 0)).alphaComponent, 0, accuracy: 0.01)
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent(name + ".png"))
+        }
+        func geometry(_ scroll: NSScrollView) throws {
+            let bar = try XCTUnwrap(scroll.verticalScroller as? CodeScroller)
+            scroll.tile(); scroll.tile()
+            let slot = bar.convert(bar.rect(for: .knobSlot), to: scroll)
+            XCTAssertEqual(bar.rect(for: .knob).width, 6, accuracy: 0.5)
+            XCTAssertEqual(scroll.bounds.maxX - slot.maxX, 1, accuracy: 0.5)
+            XCTAssertEqual(slot.minY, 4, accuracy: 0.5)
+            XCTAssertEqual(scroll.bounds.maxY - slot.maxY, 4, accuracy: 0.5)
+            XCTAssertEqual(scroll.bounds.width - scroll.contentView.bounds.width, 0, accuracy: 0.5)
+        }
+        func move(_ scroll: NSScrollView, y: CGFloat) {
+            scroll.contentView.scroll(to: NSPoint(x: scroll.contentView.bounds.minX, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            scroll.flashScrollers()
+        }
+        func arrow(_ panel: NSWindow, down: Bool) throws {
+            let text = down ? "\u{f701}" : "\u{f700}"
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: down ? 125 : 126))
+            NSApp.postEvent(event, atStart: true)
+            NSApp.sendEvent(try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: .distantPast, inMode: .default, dequeue: true)))
+        }
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance)
+            for (position, y): (String, CGFloat) in [
+                ("top", -scroll.contentInsets.top),
+                ("middle", table.rect(ofRow: 40).minY + 9),
+                ("bottom", table.bounds.maxY - scroll.contentView.bounds.height + scroll.contentInsets.bottom),
+            ] {
+                move(scroll, y: y); try await settle(panel); try geometry(scroll)
+                switch position {
+                case "top":
+                    XCTAssertLessThanOrEqual(table.visibleRect.minY, 1, "The top capture has only bottom overflow")
+                    XCTAssertLessThan(table.visibleRect.maxY, table.bounds.maxY - 24)
+                case "bottom":
+                    XCTAssertGreaterThanOrEqual(table.visibleRect.maxY, table.bounds.maxY - 1, "The bottom capture has only top overflow")
+                    XCTAssertGreaterThan(table.visibleRect.minY, 24)
+                default:
+                    XCTAssertGreaterThan(table.visibleRect.minY, 24)
+                    XCTAssertLessThan(table.visibleRect.maxY, table.bounds.maxY - 24, "The middle capture has overflow at both edges")
+                }
+                XCTAssertEqual(rows.owner.projects.map(\.id), order)
+                XCTAssertLessThan(descendants(table).filter { $0 is NSTableRowView }.count, 25)
+                XCTAssertTrue(panel.firstResponder === editor)
+                try capture(panel, name: "native-project-scroll-\(position)-\(theme)")
+            }
+        }
+        move(scroll, y: table.rect(ofRow: 40).minY - 9); try await settle(panel)
+        for (id, expected) in [("p38", "p39"), ("p50", "p51")] {
+            rows.owner.hover(.project(id), NSPoint(x: NSEvent.mouseLocation.x + 100, y: NSEvent.mouseLocation.y))
+            try await settle(panel); try arrow(panel, down: true); try await settle(panel)
+            XCTAssertEqual(rows.value(for: table.selectedRow), .project(expected))
+            let rect = table.rect(ofRow: table.selectedRow), viewport = table.visibleRect
+            XCTAssertGreaterThanOrEqual(rect.minY, viewport.minY + 23, "Keyboard rows must clear the top fade")
+            XCTAssertLessThanOrEqual(rect.maxY, viewport.maxY - 23, "Keyboard rows must clear the bottom fade")
+            XCTAssertTrue(panel.firstResponder === editor); XCTAssertEqual(editor.string, "")
+        }
+        anchor.close(keyboard: false)
+
+        // A real native popup with a forty-point list exercises overlapping edge fades.
+        var picker = ProjectSelector(store: store, selectedIDs: ["p40", "p41"]) { _, _ in XCTFail("Scrolling must not choose a project") }
+        picker.maximumHeight = 83
+        let compact = ProjectPopover.Panel(contentRect: NSRect(x: 220, y: 300, width: 288, height: 83), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        compact.isReleasedWhenClosed = false; compact.isOpaque = false; compact.backgroundColor = .clear
+        let controller = NSHostingController(rootView: picker)
+        controller.view.wantsLayer = true; controller.view.layer?.cornerRadius = 8; controller.view.layer?.masksToBounds = true
+        compact.contentViewController = controller
+        window.addChildWindow(compact, ordered: .above); compact.makeKeyAndOrderFront(nil)
+        defer { window.removeChildWindow(compact); compact.close() }
+        try await Task.sleep(for: .milliseconds(200)); try await settle(compact)
+        let compactTable = try XCTUnwrap(descendants(controller.view).compactMap { $0 as? NSTableView }.first)
+        let compactRows = try XCTUnwrap(compactTable.delegate as? ProjectSelectorRows.Coordinator)
+        let compactScroll = try XCTUnwrap(compactTable.enclosingScrollView)
+        XCTAssertEqual(compactScroll.bounds.height, 40, accuracy: 1)
+        for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            compact.appearance = NSAppearance(named: appearance)
+            move(compactScroll, y: compactTable.rect(ofRow: 40).minY + 9)
+            try await settle(compact); try geometry(compactScroll)
+            XCTAssertGreaterThan(compactTable.visibleRect.minY, 24)
+            XCTAssertLessThan(compactTable.visibleRect.maxY, compactTable.bounds.maxY - 24)
+            try capture(compact, name: "native-project-scroll-constrained-\(theme)")
+        }
+        compactRows.owner.hover(.project("p39"), NSPoint(x: NSEvent.mouseLocation.x + 101, y: NSEvent.mouseLocation.y))
+        try await settle(compact); try arrow(compact, down: true); try await settle(compact)
+        XCTAssertEqual(compactRows.value(for: compactTable.selectedRow), .project("p40"))
+        XCTAssertTrue(compactTable.visibleRect.insetBy(dx: -1, dy: -1).contains(compactTable.rect(ofRow: compactTable.selectedRow)), "A constrained viewport must prioritize showing the entire keyboard row")
+        XCTAssertEqual(compactRows.owner.projects.count, 80)
     }
 
     @MainActor func testProjectMultiselectPointerKeyboardBadgesAndAppearance() async throws {

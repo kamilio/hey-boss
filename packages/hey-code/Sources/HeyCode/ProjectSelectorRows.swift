@@ -27,6 +27,7 @@ struct ProjectSelectorRows: NSViewRepresentable {
         scroll.scrollerInsets = NSEdgeInsets(top: 1, left: 0, bottom: 1, right: 1)
         scroll.automaticallyAdjustsContentInsets = false
         scroll.contentInsets = NSEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
+        scroll.contentView.wantsLayer = true
         let table = Table()
         table.headerView = nil; table.style = .plain; table.backgroundColor = .clear
         table.rowHeight = 32; table.usesAutomaticRowHeights = false; table.intercellSpacing = .zero
@@ -40,10 +41,41 @@ struct ProjectSelectorRows: NSViewRepresentable {
         return scroll
     }
     private final class ProjectScrollView: CodeScrollView {
+        private let topFade = CAGradientLayer(), bottomFade = CAGradientLayer()
+        private var fadeBounds = CGRect.zero
+        private var topLength: CGFloat = -1, bottomLength: CGFloat = -1
         // T3's project picker always overlays its scrollbar, independent of device preferences.
         override var scrollerStyle: NSScroller.Style {
             get { super.scrollerStyle }
             set { super.scrollerStyle = .overlay }
+        }
+        override func tile() { super.tile(); updateFades() }
+        override func reflectScrolledClipView(_ clip: NSClipView) { super.reflectScrolledClipView(clip); updateFades() }
+        private func updateFades() {
+            guard let documentView, let layer = contentView.layer, layer.bounds.height > 0 else { return }
+            let minimum = documentView.frame.minY - contentInsets.top
+            let maximum = max(minimum, documentView.frame.maxY + contentInsets.bottom - contentView.bounds.height)
+            let offset = min(max(contentView.bounds.minY, minimum), maximum)
+            let top = offset - minimum <= 1 ? 0 : min(24, offset - minimum)
+            let bottom = maximum - offset <= 1 ? 0 : min(24, maximum - offset)
+            let bounds = layer.bounds
+            guard bounds != fadeBounds || top != topLength || bottom != bottomLength else { return }
+            fadeBounds = bounds; topLength = top; bottomLength = bottom
+            CATransaction.begin(); CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            guard top > 0 || bottom > 0 else { layer.mask = nil; return }
+            if topFade.colors == nil {
+                let clear = NSColor.clear.cgColor, opaque = NSColor.black.cgColor
+                topFade.colors = [clear, opaque, opaque]; bottomFade.colors = [opaque, opaque, clear]
+                topFade.startPoint = CGPoint(x: 0.5, y: 0); topFade.endPoint = CGPoint(x: 0.5, y: 1)
+                bottomFade.startPoint = topFade.startPoint; bottomFade.endPoint = topFade.endPoint
+                topFade.mask = bottomFade
+            }
+            // Separate masks also intersect correctly when both fades overlap in a short viewport.
+            topFade.frame = bounds; bottomFade.frame = topFade.bounds
+            topFade.locations = [0, NSNumber(value: top / bounds.height), 1]
+            bottomFade.locations = [0, NSNumber(value: 1 - bottom / bounds.height), 1]
+            layer.mask = topFade
         }
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
@@ -85,7 +117,15 @@ struct ProjectSelectorRows: NSViewRepresentable {
         } else if table.selectedRow != -1 { table.deselectAll(nil) }
         if c.scrollRequest != scrollRequest {
             c.scrollRequest = scrollRequest
-            if let row = c.row(for: selection) { table.scrollRowToVisible(row) }
+            if let row = c.row(for: selection) {
+                let clip = scroll.contentView, rect = table.rect(ofRow: row)
+                let padding = min(24, max(0, (clip.bounds.height - rect.height) / 2))
+                var offset = clip.bounds.origin
+                if rect.minY - padding < clip.bounds.minY { offset.y = rect.minY - padding }
+                else if rect.maxY + padding > clip.bounds.maxY { offset.y = rect.maxY + padding - clip.bounds.height }
+                // Keyboard jumps are immediate; native wheel scrolling retains its own animation.
+                clip.scroll(to: offset); scroll.reflectScrolledClipView(clip)
+            }
         }
     }
 
