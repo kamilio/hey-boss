@@ -89,9 +89,9 @@ impl Definition {
                 return Err(Error::invalid("Script jobs cannot use agent settings"));
             }
         } else if self.harness == "hey-boss" {
-            if !self.model.is_empty() && self.model != "gpt-6.1-sol" {
+            if !self.model.is_empty() && self.model != "gpt-6.2-sol" {
                 return Err(Error::invalid(
-                    "Hey Boss uses gpt-6.1-sol. Omit --model or select gpt-6.1-sol.",
+                    "Hey Boss uses gpt-6.2-sol. Omit --model or select gpt-6.2-sol.",
                 ));
             }
         } else if !self.model.is_empty() || self.harness != "codex" {

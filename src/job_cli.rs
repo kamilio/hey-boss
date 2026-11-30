@@ -562,7 +562,7 @@ fn print_job(job: &Value) {
             d["harness"].as_str().unwrap_or(""),
             d["model"].as_str().filter(|m| !m.is_empty()).unwrap_or(
                 if d["harness"] == "hey-boss" {
-                    "gpt-6.1-sol"
+                    "gpt-6.2-sol"
                 } else {
                     "project model"
                 }
