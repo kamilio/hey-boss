@@ -144,7 +144,7 @@ final class CommandPaletteLiveResultsTests: XCTestCase {
         let search = try XCTUnwrap(field.delegate as? PickerSearchField.Coordinator)
         XCTAssertTrue(rows.owner.model.moreThreads); XCTAssertEqual(rows.threads.count, 80)
         let loadedThreads = rows.threads
-        XCTAssertEqual(rows.owner.selection, .project("keep"))
+        XCTAssertNil(rows.owner.selection)
         XCTAssertTrue(search.control(field, textView: editor, doCommandBy: #selector(NSResponder.moveUp(_:))))
         try await settle(window)
         XCTAssertEqual(rows.owner.selection, .moreThreads)

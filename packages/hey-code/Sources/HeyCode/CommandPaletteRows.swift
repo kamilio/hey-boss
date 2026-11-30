@@ -31,7 +31,7 @@ struct CommandPaletteRows: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = CodeScrollView()
+        let scroll = Scroll()
         scroll.drawsBackground = false; scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true; scroll.scrollerStyle = .overlay
         scroll.verticalScroller = CodeScroller()
@@ -48,6 +48,7 @@ struct CommandPaletteRows: NSViewRepresentable {
         table.dataSource = context.coordinator; table.delegate = context.coordinator
         table.setAccessibilityIdentifier("command-palette-rows")
         scroll.documentView = table; context.coordinator.table = table
+        scroll.coordinator = context.coordinator
         context.coordinator.observe(scroll)
         return scroll
     }
@@ -75,6 +76,7 @@ struct CommandPaletteRows: NSViewRepresentable {
             c.moreProjects = model.moreProjects; c.moreThreads = model.moreThreads
             c.loadedQuery = model.loadedQuery; c.queryEmpty = model.searchQuery.isEmpty; c.revision = model.resultsRevision
             c.messageStartIndex = model.messageStartIndex
+            if replaced { c.pendingQueryReset = true }
             table.reloadData()
             if let anchor = anchors.first(where: { c.row(for: $0.0) != nil }), let row = c.row(for: anchor.0) {
                 offset.y = table.rect(ofRow: row).minY + anchor.1
@@ -98,9 +100,17 @@ struct CommandPaletteRows: NSViewRepresentable {
         }
         if c.scrollRequest != scrollRequest {
             c.scrollRequest = scrollRequest
-            if let next { table.scrollRowToVisible(next) }
+            if let next { c.pendingQueryReset = false; table.scrollRowToVisible(next) }
         }
         c.updateSnippets()
+    }
+
+    private final class Scroll: CodeScrollView {
+        weak var coordinator: Coordinator?
+        override func scrollWheel(with event: NSEvent) {
+            coordinator?.pendingQueryReset = false
+            super.scrollWheel(with: event)
+        }
     }
 
     private final class Table: NSTableView {
@@ -108,6 +118,7 @@ struct CommandPaletteRows: NSViewRepresentable {
         private var pressed: CommandPaletteSelection?
         override var acceptsFirstResponder: Bool { false }
         override var canBecomeKeyView: Bool { false }
+        override func layout() { super.layout(); (delegate as? Coordinator)?.restoreQueryStart() }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); (delegate as? Coordinator)?.scheduleSnippets() }
         override func viewDidHide() { super.viewDidHide(); (delegate as? Coordinator)?.updateSnippets() }
         override func viewDidUnhide() { super.viewDidUnhide(); (delegate as? Coordinator)?.scheduleSnippets() }
@@ -145,6 +156,7 @@ struct CommandPaletteRows: NSViewRepresentable {
         var loading = false, resultsCurrent = false, queryEmpty = true
         var loadedQuery: NSString?
         var messageStartIndex: Int?
+        var pendingQueryReset = false
         let snippetOwner = UUID().uuidString
         private(set) var snippets: [String: SearchSnippet] = [:]
         private(set) var snippetRequests: [SearchSnippetRequest] = []
@@ -161,11 +173,21 @@ struct CommandPaletteRows: NSViewRepresentable {
             scroll.contentView.postsBoundsChangedNotifications = true
             let center = NotificationCenter.default
             center.addObserver(self, selector: #selector(viewportChanged(_:)), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+            center.addObserver(self, selector: #selector(userWillScroll), name: NSScrollView.willStartLiveScrollNotification, object: scroll)
             for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification, NSWindow.didExposeNotification, NSWindow.willCloseNotification] {
                 center.addObserver(self, selector: #selector(windowChanged(_:)), name: name, object: nil)
             }
         }
         @objc private func viewportChanged(_ notification: Notification) { scheduleSnippets() }
+        @objc private func userWillScroll() { pendingQueryReset = false }
+        func restoreQueryStart() {
+            guard pendingQueryReset, current, let scroll = table?.enclosingScrollView else { return }
+            // reloadData's deferred layout can preserve an obsolete row position.
+            pendingQueryReset = false
+            scroll.contentView.scroll(to: NSPoint(x: -scroll.contentInsets.left, y: -scroll.contentInsets.top))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            scheduleSnippets()
+        }
         @objc private func windowChanged(_ notification: Notification) {
             guard let window = notification.object as? NSWindow, window === table?.window else { return }
             if notification.name == NSWindow.willCloseNotification { closedWindow = window; updateSnippets() }

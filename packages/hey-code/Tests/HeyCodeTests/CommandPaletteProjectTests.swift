@@ -142,6 +142,8 @@ final class CommandPaletteProjectTests: XCTestCase {
         XCTAssertEqual(table.numberOfRows, 92)
         try await key("\r", code: 36)
         XCTAssertEqual(scopes, ["same"]); XCTAssertTrue(opened.isEmpty)
+        try await key("\u{f701}", code: 125)
+        XCTAssertEqual((table.delegate as? CommandPaletteRows.Coordinator)?.owner.selection, .project("same"), "The first Down after typing highlights the first result")
         try await key("\u{f701}", code: 125, times: 8)
         try await key("\r", code: 36); try await key("\r", code: 36)
         XCTAssertEqual(scopes.last ?? nil, "p8", "A project replaces More without changing the native row count")

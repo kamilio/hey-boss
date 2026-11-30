@@ -238,6 +238,7 @@ public struct CommandPalette: View {
     private typealias Selection = CommandPaletteSelection
     @State private var model: CommandPaletteModel
     @State private var selection: Selection?
+    @State private var queryClearedSelection = false
     @State private var keyboardPointerPosition: NSPoint? = NSEvent.mouseLocation
     @State private var scrollRequest = 0
     @State private var searchFocusRequest = 0
@@ -300,11 +301,15 @@ public struct CommandPalette: View {
                     Button(action: back) { Image(nsImage: CodeIcon.send).resizable().frame(width: 16, height: 16).rotationEffect(.degrees(-90)) }
                         .buttonStyle(.plain).foregroundStyle(Color(nsColor: CodeColor.mutedText)).accessibilityLabel("Back to commands")
                 } else { Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText)) }
-                PickerSearchField(text: $model.query, label: "Search", placeholder: model.projectsOnly ? "Search..." : "Search commands, projects, and threads...", identifier: "command-palette-search", focusRequest: searchFocusRequest, command: searchCommand).frame(maxWidth: .infinity)
+                PickerSearchField(text: Binding(get: { model.query }, set: { query in
+                    if !model.queryText.isEqual(to: query) { selection = nil; queryClearedSelection = true }
+                    model.query = query
+                }), label: "Search", placeholder: model.projectsOnly ? "Search..." : "Search commands, projects, and threads...", identifier: "command-palette-search", focusRequest: searchFocusRequest, command: searchCommand).frame(maxWidth: .infinity)
             }.padding(.horizontal, 16).frame(height: 48)
             CommandPaletteRows(model: model, actions: actions, selection: selection, scrollRequest: scrollRequest, activate: activate) { value in
                 guard model.resultsCurrent, keyboardPointerPosition == nil || keyboardPointerPosition != NSEvent.mouseLocation else { return }
                 keyboardPointerPosition = nil
+                queryClearedSelection = false
                 if selection != value { selection = value }
             }
                 .overlay(alignment: .top) {
@@ -336,9 +341,13 @@ public struct CommandPalette: View {
                 if !more, selection == .moreThreads, paging != .threads { selection = nil }
             }
             .task(id: ((model.projectsOnly ? "projects:" : "main:") + model.query) as NSString) {
+                let selectFirst = !queryClearedSelection
                 if !model.searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled else { return }
-                await model.load(); guard model.resultsCurrent, !Task.isCancelled else { return }; selection = model.projectsOnly ? nil : choice(at: 0); scrollRequest += 1
+                await model.load(); guard model.resultsCurrent, !Task.isCancelled else { return }
+                if model.projectsOnly { selection = nil }
+                else if selection == nil, selectFirst, !queryClearedSelection { selection = choice(at: 0) }
+                scrollRequest += 1
             }
             .onExitCommand(perform: close)
             .onDisappear { model.cancel() }
@@ -356,6 +365,7 @@ public struct CommandPalette: View {
         guard model.resultsCurrent else { return }
         let count = choiceCount
         guard count > 0 else { return }
+        queryClearedSelection = false
         let current = selection.flatMap { index(of: $0) } ?? (direction > 0 ? -1 : count)
         selection = choice(at: (current + direction + count) % count); scrollRequest += 1
     }
@@ -367,6 +377,7 @@ public struct CommandPalette: View {
         case #selector(NSResponder.scrollToBeginningOfDocument(_:)), #selector(NSResponder.scrollToEndOfDocument(_:)):
             guard model.resultsCurrent else { return true }
             selection = choice(at: command == #selector(NSResponder.scrollToBeginningOfDocument(_:)) ? 0 : choiceCount - 1)
+            if selection != nil { queryClearedSelection = false }
             scrollRequest += 1
         case #selector(NSResponder.insertNewline(_:)):
             guard NSApp.currentEvent?.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty != false else { return true }
@@ -378,14 +389,16 @@ public struct CommandPalette: View {
         }
         return true
     }
-    private func back() { selection = nil; model.back(); searchFocusRequest += 1 }
+    private func back() { selection = nil; queryClearedSelection = false; model.back(); searchFocusRequest += 1 }
     private func close() { model.cancel(); dismiss() }
     private func activateSelection() {
         if let selection { activate(selection) }
+        else if queryClearedSelection, let first = choice(at: 0) { activate(first) }
         else if model.projectsOnly, let first = model.visibleProjects.first { activate(.project(first.id)) }
     }
     private func activate(_ selection: Selection) {
         guard model.resultsCurrent else { return }
+        queryClearedSelection = false
         switch selection {
         case .newThread:
             Task {

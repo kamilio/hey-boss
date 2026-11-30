@@ -108,6 +108,9 @@ final class CommandPaletteSnippetTests: XCTestCase {
         try execute(database, "BEGIN IMMEDIATE")
         editor.insertText("lighthouse", replacementRange: NSRange(location: NSNotFound, length: 0))
         try await eventually(window) { rows.snippets["thread-0"]?.status == "pending" }
+        let firstRow = try XCTUnwrap(rows.row(for: .thread("thread-0")))
+        XCTAssertTrue(table.visibleRect.intersects(table.rect(ofRow: firstRow)), "A new query must show its first result without selecting it")
+        XCTAssertNil(rows.owner.selection)
 
         // The writer remains held throughout these reads and native editor changes.
         // Completion before releasing it proves the file worker owns its connection.
