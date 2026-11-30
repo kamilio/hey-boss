@@ -14,7 +14,8 @@ for size in [16, 32, 128, 256, 512] {
         let plate = NSBezierPath(roundedRect: NSRect(x: 100, y: 100, width: 824, height: 824), xRadius: 182, yRadius: 182)
         NSGraphicsContext.saveGraphicsState()
         let shadow = NSShadow(); shadow.shadowColor = NSColor.black.withAlphaComponent(0.28)
-        shadow.shadowBlurRadius = 26; shadow.shadowOffset = NSSize(width: 0, height: -12); shadow.set()
+        shadow.shadowBlurRadius = 26 * CGFloat(pixels) / 1024
+        shadow.shadowOffset = NSSize(width: 0, height: -12 * CGFloat(pixels) / 1024); shadow.set()
         NSColor(srgbRed: 0.14, green: 0.15, blue: 0.30, alpha: 1).setFill(); plate.fill()
         NSGraphicsContext.restoreGraphicsState()
         NSGradient(starting: NSColor(srgbRed: 0.12, green: 0.15, blue: 0.29, alpha: 1),
