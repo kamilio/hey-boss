@@ -19,6 +19,7 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     private static let tokenPattern = try! NSRegularExpression(pattern: #"\\[\s\S]?|`+|\*+|_+|~+|\n"#)
     private var tokens: [Token] = []
     private(set) var spans: [Span] = []
+    private(set) var codeBlocks: [ComposerCodeBlock.Block] = []
     private var markers: [NSRange] = []
     private var revealed = Set<NSRange>()
     private var prefixEnd: [Int] = []
@@ -26,6 +27,10 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     private var composing = false
     private var styling = false
     private var pendingStyle: NSRange?
+    private var pendingFenceGlyphs: NSRange?
+    // Keep the typed line's identity across Return/undo. It is deferred only at EOF;
+    // a following LF commits it, and restored source starts without this transient state.
+    var typedClosingLine: Int?
     weak var editor: NSTextView?
 
     struct Edit { let range: NSRange; let text: String; let selection: NSRange }
@@ -87,14 +92,35 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         let source = storage.string as NSString
         let previousLength = storage.length - delta
         let replaced = NSRange(location: editedRange.location, length: editedRange.length - delta)
-        if replaced.location > (tokens.last.map { NSMaxRange($0.range) } ?? -1),
+        if let line = typedClosingLine {
+            let fence = blocks(intersecting: NSRange(location: line, length: 0)).first?.fence
+            if replaced.location < line {
+                typedClosingLine = NSMaxRange(replaced) <= line ? line + delta : nil
+            }
+            if let start = typedClosingLine, let fence, let marker = fence.first, start <= source.length,
+               start == 0 || source.character(at: start - 1) == 10 {
+                let newline = source.range(of: "\n", range: NSRange(location: start, length: source.length - start))
+                let end = newline.location == NSNotFound ? source.length : newline.location
+                let line = NSRange(location: start, length: end - start)
+                let partial = source.substring(with: line).allSatisfy { $0 == marker }
+                if !partial && !ComposerCodeBlock.closes(source, line: line, fence: fence) { typedClosingLine = nil }
+            } else { typedClosingLine = nil }
+        }
+        let afterTokens = replaced.location > (tokens.last.map { NSMaxRange($0.range) } ?? -1)
+        let lastIsFence = afterTokens && (tokens.last.map { token in
+            guard (token.character == 96 || token.character == 126) && token.range.length >= 3 else { return false }
+            return token.range.location == 0 || source.character(at: token.range.location - 1) == 10
+        } ?? false)
+        if afterTokens, !lastIsFence,
            Self.tokenPattern.firstMatch(in: storage.string, range: editedRange) == nil {
+            rebaseBlocks(replaced: replaced, delta: delta)
             queueStyle(editedRange)
             return
         }
         // Ordinary edits away from delimiter boundaries only shift cached offsets. Insertion
         // beside a delimiter is also safe when its whitespace/flanking rules remain unchanged.
         if canRebase(source, replaced: replaced, inserted: editedRange) {
+            rebaseBlocks(replaced: replaced, delta: delta)
             func shifted(_ range: NSRange) -> NSRange {
                 range.location >= NSMaxRange(replaced) ? NSRange(location: range.location + delta, length: range.length) : range
             }
@@ -122,13 +148,18 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         let changed = NSRange(location: start, length: max(0, end + delta - start))
         let added = Self.tokenPattern.matches(in: storage.string, range: changed).map { Token(range: $0.range, character: source.character(at: $0.range.location)) }
         tokens = (remaining + added).sorted { $0.range.location < $1.range.location }
+        func moved(_ range: NSRange) -> NSRange {
+            let begin = range.location >= NSMaxRange(replaced) ? range.location + delta : min(range.location, replaced.location)
+            let finish = NSMaxRange(range) >= NSMaxRange(replaced) ? NSMaxRange(range) + delta : NSMaxRange(range)
+            return NSRange(location: max(0, begin), length: max(0, finish - begin))
+        }
+        let oldBlocks = codeBlocks.map { block -> ComposerCodeBlock.Block in
+            var block = block
+            block.opening = moved(block.opening); block.body = moved(block.body); block.closing = block.closing.map(moved)
+            return block
+        }
         let old = spans.map { span -> Span in
             var span = span
-            func moved(_ range: NSRange) -> NSRange {
-                let begin = range.location >= NSMaxRange(replaced) ? range.location + delta : min(range.location, replaced.location)
-                let finish = NSMaxRange(range) >= NSMaxRange(replaced) ? NSMaxRange(range) + delta : NSMaxRange(range)
-                return NSRange(location: max(0, begin), length: max(0, finish - begin))
-            }
             span.opening = moved(span.opening); span.closing = moved(span.closing)
             return span
         }
@@ -140,6 +171,14 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         var dirty = editedRange
         for span in old where !newSet.contains(span) { dirty = NSUnionRange(dirty, span.range) }
         for span in spans where !oldSet.contains(span) { dirty = NSUnionRange(dirty, span.range) }
+        let oldBlockSet = Set(oldBlocks), newBlockSet = Set(codeBlocks)
+        for block in oldBlocks where !newBlockSet.contains(block) { dirty = NSUnionRange(dirty, block.range) }
+        for block in codeBlocks where !oldBlockSet.contains(block) { dirty = NSUnionRange(dirty, block.range) }
+        let oldFences = Set(oldBlocks.flatMap { [$0.opening] + ($0.closing.map { [$0] } ?? []) })
+        let newFences = Set(codeBlocks.flatMap { [$0.opening] + ($0.closing.map { [$0] } ?? []) })
+        for fence in oldFences.symmetricDifference(newFences) {
+            pendingFenceGlyphs = pendingFenceGlyphs.map { NSUnionRange($0, fence) } ?? fence
+        }
         dirty = NSIntersectionRange(dirty, NSRange(location: 0, length: storage.length))
         queueStyle(dirty)
         // Storage invalidates edited characters and styled ranges after this callback. Do not
@@ -148,6 +187,30 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     }
 
     private func queueStyle(_ range: NSRange) { pendingStyle = pendingStyle.map { NSUnionRange($0, range) } ?? range }
+
+    private func rebaseBlocks(replaced: NSRange, delta: Int) {
+        guard delta != 0 else { return }
+        for i in codeBlocks.indices {
+            if codeBlocks[i].opening.location >= NSMaxRange(replaced) {
+                codeBlocks[i].opening.location += delta; codeBlocks[i].body.location += delta
+                if codeBlocks[i].closing != nil { codeBlocks[i].closing!.location += delta }
+            } else if replaced.location >= codeBlocks[i].body.location && NSMaxRange(replaced) <= NSMaxRange(codeBlocks[i].body) {
+                codeBlocks[i].body.length += delta
+                if codeBlocks[i].closing != nil { codeBlocks[i].closing!.location += delta }
+            }
+        }
+    }
+
+    func blocks(intersecting range: NSRange) -> ArraySlice<ComposerCodeBlock.Block> {
+        var lower = 0, upper = codeBlocks.count
+        while lower < upper {
+            let middle = (lower + upper) / 2
+            if NSMaxRange(codeBlocks[middle].range) < range.location { lower = middle + 1 } else { upper = middle }
+        }
+        let start = lower
+        while lower < codeBlocks.count, codeBlocks[lower].opening.location <= NSMaxRange(range) { lower += 1 }
+        return codeBlocks[start..<lower]
+    }
 
     func finishEditing() {
         guard let storage = editor?.textStorage, let range = pendingStyle else { return }
@@ -159,6 +222,13 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         style(storage, range: NSIntersectionRange(range, NSRange(location: 0, length: storage.length)))
         storage.endEditing()
         styling = false
+        if let range = pendingFenceGlyphs, let layout = editor?.layoutManager {
+            pendingFenceGlyphs = nil
+            let changed = NSIntersectionRange(range, NSRange(location: 0, length: storage.length))
+            layout.invalidateGlyphs(forCharacterRange: changed, changeInLength: 0, actualCharacterRange: nil)
+            layout.invalidateLayout(forCharacterRange: changed, actualCharacterRange: nil)
+        }
+        editor?.needsLayout = true
     }
 
     private func canRebase(_ source: NSString, replaced: NSRange, inserted: NSRange) -> Bool {
@@ -173,9 +243,14 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         }
         for token in tokens {
             if NSIntersectionRange(token.range, replaced).length > 0 || token.range.location < replaced.location && NSMaxRange(token.range) > replaced.location { return false }
-            if (token.character == 96 || token.character == 126), token.range.length >= 3, token.range.location >= NSMaxRange(replaced) {
-                let newLocation = token.range.location + inserted.length - replaced.length
-                if source.lineRange(for: NSRange(location: newLocation, length: 0)).location <= inserted.location { return false }
+            if (token.character == 96 || token.character == 126), token.range.length >= 3 {
+                let newLocation = token.range.location + (token.range.location >= NSMaxRange(replaced) ? inserted.length - replaced.length : 0)
+                let previousNewline = source.range(of: "\n", options: .backwards, range: NSRange(location: 0, length: newLocation))
+                let nextNewline = source.range(of: "\n", range: NSRange(location: newLocation, length: source.length - newLocation))
+                let start = previousNewline.location == NSNotFound ? 0 : NSMaxRange(previousNewline)
+                let end = nextNewline.location == NSNotFound ? source.length : nextNewline.location
+                if inserted.location >= start && inserted.location <= end,
+                   token.range.location >= NSMaxRange(replaced) || newLocation == start { return false }
             }
             if NSMaxRange(token.range) == replaced.location {
                 if replaced.length > 0 || !nonspace(inserted.location) || !nonspace(NSMaxRange(inserted)) { return false }
@@ -191,7 +266,8 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
 
     private func parse(_ source: NSString) -> [Span] {
         var result: [Span] = [], stack: [(mark: Mark, range: NSRange, character: unichar)] = []
-        var code: Token?, fence: unichar?
+        var code: Token?, fence: (opening: NSRange, marker: String)?, lineStart = 0
+        codeBlocks.removeAll(keepingCapacity: true)
         func whitespace(_ index: Int) -> Bool {
             guard index >= 0, index < source.length else { return true }
             return UnicodeScalar(source.character(at: index)).map { CharacterSet.whitespacesAndNewlines.contains($0) } ?? false
@@ -202,14 +278,25 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         }
         for (tokenIndex, token) in tokens.enumerated() {
             let ch = token.character, range = token.range
-            if ch == 10 { code = nil; stack.removeAll(); continue }
-            if ch == 92 { continue }
-            if (ch == 96 || ch == 126), range.length >= 3 {
-                let line = source.lineRange(for: NSRange(location: range.location, length: 0))
-                let prefix = source.substring(with: NSRange(location: line.location, length: range.location - line.location))
-                if prefix.allSatisfy({ $0 == " " || $0 == "\t" }) {
-                    if fence == nil { fence = ch } else if fence == ch { fence = nil }
-                    stack.removeAll(); code = nil; continue
+            if ch == 10 { lineStart = NSMaxRange(range); code = nil; stack.removeAll(); continue }
+            if ch == 92 {
+                if NSMaxRange(range) > range.location + 1 && source.character(at: NSMaxRange(range) - 1) == 10 {
+                    lineStart = NSMaxRange(range); code = nil; stack.removeAll()
+                }
+                continue
+            }
+            if (ch == 96 || ch == 126), range.length >= 3, range.location == lineStart {
+                let newline = source.range(of: "\n", range: NSRange(location: range.location, length: source.length - range.location))
+                let end = newline.location == NSNotFound ? source.length : newline.location
+                let line = NSRange(location: range.location, length: end - range.location)
+                if let current = fence {
+                    if ComposerCodeBlock.closes(source, line: line, fence: current.marker), !(typedClosingLine == line.location && end == source.length) {
+                        let start = NSMaxRange(current.opening) + 1
+                        codeBlocks.append(.init(opening: current.opening, body: NSRange(location: start, length: max(0, line.location - 1 - start)), closing: line, fence: current.marker))
+                        fence = nil; stack.removeAll(); code = nil; continue
+                    }
+                } else if end < source.length, let marker = ComposerCodeBlock.opens(source, line: line) {
+                    fence = (line, marker); stack.removeAll(); code = nil; continue
                 }
             }
             if fence != nil { continue }
@@ -244,12 +331,19 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
                 } else { break }
             }
         }
+        if let fence {
+            let start = NSMaxRange(fence.opening) + 1
+            codeBlocks.append(.init(opening: fence.opening, body: NSRange(location: start, length: source.length - start), closing: nil, fence: fence.marker))
+        }
         return result.sorted { $0.range.location < $1.range.location }
     }
 
     private func style(_ storage: NSTextStorage, range: NSRange) {
         guard range.length > 0 else { return }
         var boundaries = Set([range.location, NSMaxRange(range)])
+        for block in blocks(intersecting: range) {
+            for offset in [block.opening.location, NSMaxRange(block.range)] where offset > range.location && offset < NSMaxRange(range) { boundaries.insert(offset) }
+        }
         for span in intersecting(range) {
             for offset in [span.opening.location, NSMaxRange(span.opening), span.closing.location, NSMaxRange(span.closing)] where offset > range.location && offset < NSMaxRange(range) { boundaries.insert(offset) }
         }
@@ -271,9 +365,20 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
                 else { font = .systemFont(ofSize: 14); color = CodeColor.mutedText.withAlphaComponent(0.75); strike = false }
             }
             var desired: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+            let paragraph = NSMutableParagraphStyle()
+            if blocks(intersecting: part).contains(where: { NSLocationInRange(start, $0.range) }) {
+                desired[.font] = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+                paragraph.minimumLineHeight = 17.875; paragraph.maximumLineHeight = 17.875
+                paragraph.firstLineHeadIndent = 13; paragraph.headIndent = 13; paragraph.tailIndent = -13
+                desired[.baselineOffset] = 0
+            } else {
+                paragraph.minimumLineHeight = 22.75; paragraph.maximumLineHeight = 22.75
+                desired[.baselineOffset] = 3
+            }
+            desired[.paragraphStyle] = paragraph
             if strike { desired[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
             storage.enumerateAttributes(in: part, options: .longestEffectiveRangeNotRequired) { current, run, _ in
-                for key: NSAttributedString.Key in [.font, .foregroundColor, .strikethroughStyle, .backgroundColor] {
+                for key: NSAttributedString.Key in [.font, .foregroundColor, .strikethroughStyle, .backgroundColor, .paragraphStyle, .baselineOffset] {
                     if let value = desired[key] {
                         if (current[key] as? NSObject)?.isEqual(value) != true { storage.addAttribute(key, value: value, range: run) }
                     } else if current[key] != nil { storage.removeAttribute(key, range: run) }
@@ -318,20 +423,25 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     }
 
     func layoutManager(_ layoutManager: NSLayoutManager, shouldGenerateGlyphs glyphs: UnsafePointer<CGGlyph>, properties props: UnsafePointer<NSLayoutManager.GlyphProperty>, characterIndexes indexes: UnsafePointer<Int>, font: NSFont, forGlyphRange range: NSRange) -> Int {
-        guard range.length > 0, !markers.isEmpty else { return 0 }
+        guard range.length > 0, !markers.isEmpty || !codeBlocks.isEmpty else { return 0 }
         var properties = Array(UnsafeBufferPointer(start: props, count: range.length))
         let characterIndexes = UnsafeBufferPointer(start: indexes, count: range.length)
         let first = characterIndexes.min()!, last = characterIndexes.max()!
         let codeMarkers = Set(intersecting(NSRange(location: first, length: last - first + 1)).filter { $0.mark == .code }.flatMap { [$0.opening.location, $0.closing.location] })
+        let fences = blocks(intersecting: NSRange(location: first, length: last - first + 1)).flatMap { [$0.opening] + ($0.closing.map { [$0] } ?? []) }
+        var fence = 0
         var marker = 0, upper = markers.count
         while marker < upper {
             let middle = (marker + upper) / 2
             if NSMaxRange(markers[middle]) <= first { marker = middle + 1 } else { upper = middle }
         }
         for i in properties.indices {
+            while fence > 0, NSMaxRange(fences[fence - 1]) > indexes[i] { fence -= 1 }
+            while fence < fences.count, NSMaxRange(fences[fence]) <= indexes[i] { fence += 1 }
             while marker > 0, NSMaxRange(markers[marker - 1]) > indexes[i] { marker -= 1 }
             while marker < markers.count, NSMaxRange(markers[marker]) <= indexes[i] { marker += 1 }
-            if codeMarkers.contains(indexes[i]) { properties[i] = .controlCharacter }
+            if fence < fences.count, NSLocationInRange(indexes[i], fences[fence]) { properties[i] = .controlCharacter }
+            else if codeMarkers.contains(indexes[i]) { properties[i] = .controlCharacter }
             else if marker < markers.count, NSLocationInRange(indexes[i], markers[marker]), !revealed.contains(markers[marker]) { properties[i] = .null }
         }
         properties.withUnsafeBufferPointer { layoutManager.setGlyphs(glyphs, properties: $0.baseAddress!, characterIndexes: indexes, font: font, forGlyphRange: range) }
@@ -343,7 +453,7 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     }
 
     func layoutManager(_ layoutManager: NSLayoutManager, shouldUse action: NSLayoutManager.ControlCharacterAction, forControlCharacterAt index: Int) -> NSLayoutManager.ControlCharacterAction {
-        codeSpan(at: index) == nil ? action : .whitespace
+        codeSpan(at: index) == nil && hiddenFence(at: index) == nil ? action : .whitespace
     }
 
     func layoutManager(_ layoutManager: NSLayoutManager, boundingBoxForControlGlyphAt glyph: Int, for container: NSTextContainer, proposedLineFragment rect: NSRect, glyphPosition position: NSPoint, characterIndex index: Int) -> NSRect {
@@ -353,11 +463,164 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         return NSRect(x: 0, y: 0, width: font.pointSize * 0.25 + advance, height: 0)
     }
 
+    private func hiddenFence(at index: Int) -> ComposerCodeBlock.Block? {
+        blocks(intersecting: NSRange(location: index, length: 0)).first { NSLocationInRange(index, $0.opening) || $0.closing.map { NSLocationInRange(index, $0) } == true }
+    }
+
+    private func topMargin(_ block: ComposerCodeBlock.Block) -> CGFloat { block.opening.location == 0 ? 0 : 10.4 }
+    private func bottomMargin(_ block: ComposerCodeBlock.Block) -> CGFloat {
+        guard let closing = block.closing, let storage = editor?.textStorage, NSMaxRange(closing) < storage.length else { return 0 }
+        let next = NSMaxRange(closing) + 1
+        return blocks(intersecting: NSRange(location: next, length: 0)).contains(where: { $0.opening.location == next }) ? 0 : 10.4
+    }
+
+    func layoutManager(_ manager: NSLayoutManager, shouldSetLineFragmentRect rect: UnsafeMutablePointer<NSRect>, lineFragmentUsedRect used: UnsafeMutablePointer<NSRect>, baselineOffset baseline: UnsafeMutablePointer<CGFloat>, in container: NSTextContainer, forGlyphRange glyphs: NSRange) -> Bool {
+        guard glyphs.length > 0 else { return false }
+        let characters = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        guard let block = blocks(intersecting: characters).first(where: { NSLocationInRange(characters.location, $0.range) }) else { return false }
+        if NSLocationInRange(characters.location, block.opening) {
+            let margin = topMargin(block)
+            rect.pointee.size.height = 35 + margin; used.pointee.origin.y += margin; used.pointee.size.height = 35
+            return true
+        }
+        if let closing = block.closing, NSLocationInRange(characters.location, closing) {
+            let empty = closing.location == block.body.location
+            rect.pointee.size.height = (empty ? 17.875 : 0) + 9 + bottomMargin(block)
+            used.pointee.size.height = empty ? 17.875 : 9
+            return true
+        }
+        if block.closing == nil, NSMaxRange(characters) == NSMaxRange(block.body),
+           let storage = manager.textStorage, storage.length > 0, (storage.string as NSString).character(at: storage.length - 1) != 10 {
+            rect.pointee.size.height += 9
+            return true
+        }
+        return false
+    }
+
+    func layoutManager(_ manager: NSLayoutManager, didCompleteLayoutFor container: NSTextContainer?, atEnd flag: Bool) {
+        if flag, let container, let block = codeBlocks.last, block.closing == nil,
+           let storage = manager.textStorage, storage.length > 0, (storage.string as NSString).character(at: storage.length - 1) == 10,
+           manager.extraLineFragmentTextContainer === container {
+            var rect = manager.extraLineFragmentRect
+            rect.origin.x = 13; rect.size.width = max(0, container.containerSize.width - 26); rect.size.height = 26.875
+            var used = rect; used.size.width = 0; used.size.height = 17.875
+            manager.setExtraLineFragmentRect(rect, usedRect: used, textContainer: container)
+        }
+        if !codeBlocks.isEmpty { editor?.needsLayout = true }
+    }
+
+    var changeCodeLanguage: ((Int, String) -> Void)?
+    private var codeHeaders: [CodeLanguageButton] = []
+    private var viewportObserver: NSObjectProtocol?
+    deinit { if let viewportObserver { NotificationCenter.default.removeObserver(viewportObserver) } }
+
+    func observeCodeViewport() {
+        if let viewportObserver { NotificationCenter.default.removeObserver(viewportObserver); self.viewportObserver = nil }
+        guard let clip = editor?.enclosingScrollView?.contentView else { return }
+        clip.postsBoundsChangedNotifications = true
+        viewportObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: clip, queue: .main) { [weak self] _ in
+            self?.editor?.needsLayout = true
+        }
+    }
+
+    func resetCodeHeaders() {
+        for header in codeHeaders { header.closePicker(); header.removeFromSuperview() }
+        codeHeaders.removeAll()
+    }
+
+    func updateCodeHeaders() {
+        guard let editor, editor.window != nil, let layout = editor.layoutManager, let container = editor.textContainer, let storage = editor.textStorage, !codeBlocks.isEmpty else {
+            resetCodeHeaders(); return
+        }
+        let visible = editor.visibleRect
+        let rect = visible.offsetBy(dx: -editor.textContainerOrigin.x, dy: -editor.textContainerOrigin.y)
+        let glyphs = layout.glyphRange(forBoundingRect: rect, in: container)
+        let characters = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        var available = codeHeaders, active: [CodeLanguageButton] = []
+        for block in blocks(intersecting: characters) where NSLocationInRange(block.opening.location, characters) {
+            let glyph = layout.glyphIndexForCharacter(at: block.opening.location)
+            let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+            let origin = NSPoint(x: editor.textContainerOrigin.x + 7, y: editor.textContainerOrigin.y + line.minY + topMargin(block) + 7)
+            guard NSRect(origin: origin, size: NSSize(width: max(0, container.containerSize.width - 14), height: 24)).intersects(visible) else { continue }
+            let matching = available.firstIndex { $0.tag == block.opening.location }
+            let header = matching.map { available.remove(at: $0) } ?? (available.isEmpty ? CodeLanguageButton(frame: .zero) : available.removeLast())
+            if header.tag != block.opening.location { header.closePicker() }
+            header.tag = block.opening.location
+            let info = NSRange(location: block.opening.location + block.fence.utf16.count, length: block.opening.length - block.fence.utf16.count)
+            header.rawInfo = (storage.string as NSString).substring(with: info)
+            header.isEnabled = editor.isEditable
+            header.setAccessibilityIdentifier("composer-code-language")
+            header.choose = { [weak self, weak header] info in
+                guard let self, let header, self.editor?.isEditable == true else { return }
+                self.changeCodeLanguage?(header.tag, info)
+            }
+            header.frame = NSRect(origin: origin, size: NSSize(width: min(header.intrinsicContentSize.width, max(0, container.containerSize.width - 14)), height: 24))
+            if header.superview !== editor { editor.addSubview(header) }
+            active.append(header)
+        }
+        for header in available { header.closePicker(); header.removeFromSuperview() }
+        codeHeaders = active
+    }
+
+    func codeCaret(_ range: NSRange, previous: NSRange) -> NSRange {
+        guard range.length == 0, let storage = editor?.textStorage, range.location <= storage.length,
+              let block = blocks(intersecting: range).first else { return range }
+        if range.location >= block.opening.location && range.location < block.body.location {
+            let destination = range.location < previous.location && block.opening.location > 0 ? block.opening.location - 1 : block.body.location
+            return NSRange(location: destination, length: 0)
+        }
+        if let closing = block.closing, range.location > NSMaxRange(block.body), range.location <= NSMaxRange(closing) {
+            let destination = range.location > previous.location && NSMaxRange(closing) < storage.length ? NSMaxRange(closing) + 1 : NSMaxRange(block.body)
+            return NSRange(location: destination, length: 0)
+        }
+        return range
+    }
+
+    func emptyClosedBlock(at range: NSRange) -> Bool {
+        range.length == 0 && blocks(intersecting: range).contains { $0.body.location == range.location && $0.body.length == 0 && $0.closing?.location == range.location }
+    }
+
     /// AppKit otherwise divides the last visible glyph among its following null markers.
     final class Layout: NSLayoutManager {
+        override func usedRect(for container: NSTextContainer) -> NSRect {
+            let used = super.usedRect(for: container)
+            if let markdown = delegate as? ComposerMarkdown, markdown.codeBlocks.last?.closing == nil,
+               !markdown.codeBlocks.isEmpty, extraLineFragmentTextContainer === container {
+                return NSUnionRect(used, extraLineFragmentRect)
+            }
+            return used
+        }
+
+        private func drawCodeSegment(_ rect: NSRect, top: Bool, bottom: Bool) {
+            guard rect.width > 0, rect.height > 0 else { return }
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: rect).addClip()
+            var extended = rect
+            if !top { extended.origin.y -= 8; extended.size.height += 8 }
+            if !bottom { extended.size.height += 8 }
+            CodeColor.composerCode.setFill()
+            NSBezierPath(roundedRect: extended, xRadius: 8, yRadius: 8).fill()
+            let outline = NSBezierPath(roundedRect: extended.insetBy(dx: 0.5, dy: 0.5), xRadius: 7.5, yRadius: 7.5)
+            CodeColor.composerCodeBorder.setStroke(); outline.lineWidth = 1; outline.stroke()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
         override func drawBackground(forGlyphRange range: NSRange, at origin: NSPoint) {
             if range.length > 0, let markdown = delegate as? ComposerMarkdown, let storage = textStorage {
                 let characters = characterRange(forGlyphRange: range, actualGlyphRange: nil)
+                for block in markdown.blocks(intersecting: characters) {
+                    let visible = NSIntersectionRange(block.range, characters)
+                    guard visible.length > 0 else { continue }
+                    enumerateLineFragments(forGlyphRange: glyphRange(forCharacterRange: visible, actualCharacterRange: nil)) { line, _, container, glyphs, _ in
+                        let part = self.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+                        guard NSLocationInRange(part.location, block.range) else { return }
+                        let top = NSLocationInRange(part.location, block.opening)
+                        let closed = block.closing.map { NSLocationInRange(part.location, $0) } ?? false
+                        let openEnd = block.closing == nil && NSMaxRange(part) == NSMaxRange(block.body) && (storage.string as NSString).character(at: storage.length - 1) != 10
+                        let before = top ? markdown.topMargin(block) : 0, after = closed ? markdown.bottomMargin(block) : 0
+                        self.drawCodeSegment(NSRect(x: origin.x, y: origin.y + line.minY + before, width: container.containerSize.width, height: line.height - before - after), top: top, bottom: closed || openEnd)
+                    }
+                }
                 for span in markdown.intersecting(characters) where span.mark == .code {
                     guard let font = storage.attribute(.font, at: span.body.location, effectiveRange: nil) as? NSFont else { continue }
                     let visible = glyphRange(forCharacterRange: NSIntersectionRange(span.range, characters), actualCharacterRange: nil)
@@ -373,6 +636,11 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
                         NSBezierPath(roundedRect: pill, xRadius: font.pointSize * 0.3, yRadius: font.pointSize * 0.3).fill()
                     }
                 }
+            }
+            if let markdown = delegate as? ComposerMarkdown, let block = markdown.codeBlocks.last, block.closing == nil,
+               let storage = textStorage, storage.length > 0, (storage.string as NSString).character(at: storage.length - 1) == 10,
+               let container = extraLineFragmentTextContainer {
+                drawCodeSegment(NSRect(x: origin.x, y: origin.y + extraLineFragmentRect.minY, width: container.containerSize.width, height: extraLineFragmentRect.height), top: false, bottom: true)
             }
             super.drawBackground(forGlyphRange: range, at: origin)
         }
@@ -398,6 +666,17 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         override func characterIndex(for point: NSPoint, in container: NSTextContainer, fractionOfDistanceBetweenInsertionPoints fraction: UnsafeMutablePointer<CGFloat>?) -> Int {
             var distance: CGFloat = 0
             let glyph = glyphIndex(for: point, in: container, fractionOfDistanceThroughGlyph: &distance)
+            if glyph < numberOfGlyphs, let markdown = delegate as? ComposerMarkdown {
+                let index = characterIndexForGlyph(at: glyph)
+                if let block = markdown.blocks(intersecting: NSRange(location: index, length: 0)).first {
+                    if index >= block.opening.location && index < block.body.location {
+                        fraction?.pointee = 0; return block.body.location
+                    }
+                    if let closing = block.closing, index >= closing.location && index <= NSMaxRange(closing) {
+                        fraction?.pointee = 0; return NSMaxRange(block.body)
+                    }
+                }
+            }
             if glyph < numberOfGlyphs, let markdown = delegate as? ComposerMarkdown,
                let span = markdown.codeSpan(at: characterIndexForGlyph(at: glyph)), !markdown.revealed.contains(span.opening) {
                 fraction?.pointee = 0

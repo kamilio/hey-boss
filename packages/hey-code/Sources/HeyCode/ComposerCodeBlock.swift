@@ -2,17 +2,87 @@ import Foundation
 
 enum ComposerCodeBlock {
     struct Edit { let range: NSRange; let text: String; let selection: NSRange }
-    private struct Block {
-        let opening: NSRange
-        let body: NSRange
-        let closing: NSRange?
-        let fence: String
+    struct Block: Hashable {
+        var opening: NSRange
+        var body: NSRange
+        var closing: NSRange?
+        var fence: String
+        var range: NSRange { NSRange(location: opening.location, length: (closing.map(NSMaxRange) ?? NSMaxRange(body)) - opening.location) }
     }
     private static let blankTail = try! NSRegularExpression(pattern: #"\n[ \t]*\n[ \t]*$"#)
 
     static func containsSelection(_ text: NSString, selection: NSRange) -> Bool {
         guard let block = block(text, selection: selection) else { return false }
         return NSMaxRange(block.opening) < text.length && contains(selection, in: block.body)
+    }
+
+    static func boundary(_ text: NSString, block: Block, selection: NSRange, keyCode: UInt16, nextBlock: Block?) -> Edit? {
+        guard selection.length == 0, contains(selection, in: block.body) else { return nil }
+        let start = block.body.location, end = NSMaxRange(block.body)
+        switch keyCode {
+        case 126 where selection.location == start && block.opening.location == 0:
+            return Edit(range: NSRange(location: 0, length: 0), text: "\n", selection: NSRange(location: 0, length: 0))
+        case 125 where selection.location == end:
+            if let closing = block.closing, NSMaxRange(closing) < text.length {
+                let following = NSMaxRange(closing) + 1
+                var target = following
+                if let nextBlock, nextBlock.opening.location == following { target = nextBlock.body.location }
+                return Edit(range: selection, text: "", selection: NSRange(location: target, length: 0))
+            }
+            let insertion = block.closing == nil ? (block.body.length == 0 ? "" : "\n") + block.fence + "\n" : "\n"
+            let at = NSMaxRange(block.range)
+            return Edit(range: NSRange(location: at, length: 0), text: insertion,
+                        selection: NSRange(location: at + insertion.utf16.count, length: 0))
+        case 51 where selection.location == start:
+            return Edit(range: block.range, text: text.substring(with: block.body),
+                        selection: NSRange(location: block.opening.location, length: 0))
+        case 117 where selection.location == end:
+            if block.body.length == 0 {
+                var range = block.range
+                if NSMaxRange(range) < text.length { range.length += 1 }
+                else if range.location > 0 { range.location -= 1; range.length += 1 }
+                return Edit(range: range, text: "", selection: NSRange(location: range.location, length: 0))
+            }
+            guard let closing = block.closing, NSMaxRange(closing) < text.length else {
+                return Edit(range: selection, text: "", selection: selection)
+            }
+            let following = NSMaxRange(closing) + 1
+            let nextBody: NSRange, nextEnd: Int
+            if let nextBlock, nextBlock.opening.location == following {
+                nextBody = nextBlock.body; nextEnd = NSMaxRange(nextBlock.range)
+            } else {
+                let newline = text.range(of: "\n", range: NSRange(location: following, length: text.length - following))
+                nextEnd = newline.location == NSNotFound ? text.length : newline.location
+                nextBody = NSRange(location: following, length: nextEnd - following)
+            }
+            let appended = text.substring(with: nextBody)
+            let merged = text.substring(with: block.body) + appended
+            let marker: unichar = block.fence.hasPrefix("`") ? 96 : 126
+            var fenceLength = block.fence.utf16.count
+            for line in merged.components(separatedBy: "\n") {
+                let line = line as NSString
+                guard closes(line, line: NSRange(location: 0, length: line.length), fence: block.fence) else { continue }
+                var run = 0
+                while run < line.length, line.character(at: run) == marker { run += 1 }
+                fenceLength = max(fenceLength, run + 1)
+            }
+            if fenceLength > block.fence.utf16.count {
+                let close = text.substring(with: closing) as NSString
+                var closeRun = 0
+                while closeRun < close.length, close.character(at: closeRun) == marker { closeRun += 1 }
+                fenceLength = max(fenceLength, closeRun)
+                let fence = String(repeating: block.fence.hasPrefix("`") ? "`" : "~", count: fenceLength)
+                let infoStart = block.opening.location + block.fence.utf16.count
+                let info = text.substring(with: NSRange(location: infoStart, length: NSMaxRange(block.opening) - infoStart))
+                let replacement = fence + info + "\n" + merged + "\n" + fence + close.substring(from: closeRun)
+                return Edit(range: NSRange(location: block.opening.location, length: nextEnd - block.opening.location), text: replacement,
+                            selection: NSRange(location: selection.location + fenceLength - block.fence.utf16.count, length: 0))
+            }
+            let replacement = appended + "\n" + text.substring(with: closing)
+            return Edit(range: NSRange(location: end, length: nextEnd - end), text: replacement, selection: selection)
+        default:
+            return nil
+        }
     }
 
     static func newline(_ text: NSString, selection: NSRange) -> Edit? {
@@ -73,7 +143,7 @@ enum ComposerCodeBlock {
         let newline = text.range(of: "\n", options: .backwards, range: NSRange(location: lowerBound, length: position - lowerBound))
         return newline.location == NSNotFound ? lowerBound : newline.location + 1
     }
-    private static func block(_ text: NSString, selection: NSRange) -> Block? {
+    static func block(_ text: NSString, selection: NSRange) -> Block? {
         guard selection.location >= 0, selection.location <= text.length,
               selection.length >= 0, selection.length <= text.length - selection.location else { return nil }
         var opening: NSRange?, fence = "", start = 0
@@ -100,7 +170,7 @@ enum ComposerCodeBlock {
         let bodyStart = min(text.length, NSMaxRange(opening) + 1)
         return Block(opening: opening, body: NSRange(location: bodyStart, length: text.length - bodyStart), closing: nil, fence: fence)
     }
-    private static func opens(_ text: NSString, line: NSRange) -> String? {
+    static func opens(_ text: NSString, line: NSRange) -> String? {
         guard line.length >= 3 else { return nil }
         let marker = text.character(at: line.location)
         guard marker == 96 || marker == 126 else { return nil }
@@ -110,7 +180,7 @@ enum ComposerCodeBlock {
         if marker == 96, text.range(of: "`", range: NSRange(location: end, length: NSMaxRange(line) - end)).location != NSNotFound { return nil }
         return text.substring(with: NSRange(location: line.location, length: end - line.location))
     }
-    private static func closes(_ text: NSString, line: NSRange, fence: String) -> Bool {
+    static func closes(_ text: NSString, line: NSRange, fence: String) -> Bool {
         let marker: unichar = fence.hasPrefix("`") ? 96 : 126
         var end = line.location
         while end < NSMaxRange(line), text.character(at: end) == marker { end += 1 }

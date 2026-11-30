@@ -253,6 +253,7 @@ private struct ComposerField: NSViewRepresentable {
         // Split the extra line leading above/below the glyphs, as in T3's CSS line box.
         editor.typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .foregroundColor: CodeColor.text, .baselineOffset: 3]
         editor.markdown.attach(to: editor)
+        editor.markdown.changeCodeLanguage = { [weak editor] location, info in editor?.changeCodeLanguage(at: location, to: info) }
         editor.textContainerInset = .zero; editor.textContainer?.lineFragmentPadding = 0
         // sizeThatFits owns width; clip-view autoresizing can reenter text layout during measurement.
         editor.isHorizontallyResizable = false; editor.isVerticallyResizable = true
@@ -269,12 +270,13 @@ private struct ComposerField: NSViewRepresentable {
         guard let editor = scroll.documentView as? Editor else { return }
         let changedThread = editor.threadID != threadID
         if changedThread {
+            editor.markdown.resetCodeHeaders()
             editor.transcriptScroll?.coordinator?.cancelPageScroll()
             editor.endRecall()
             editor.threadID = threadID; editor.pendingFocus = false; editor.undoManager?.removeAllActions()
             scroll.contentView.scroll(to: NSPoint(x: -scroll.contentInsets.left, y: -scroll.contentInsets.top))
         }
-        if editor.string != text { editor.endRecall(); editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
+        if changedThread || editor.string != text { editor.endRecall(); editor.undoManager?.removeAllActions(); editor.string = text; editor.needsDisplay = true }
         if changedThread {
             let selection = NSRange(location: editor.textStorage?.length ?? 0, length: 0), id = threadID
             editor.setSelectedRange(selection)
@@ -287,7 +289,8 @@ private struct ComposerField: NSViewRepresentable {
         }
         editor.history = history; editor.readPrompt = readPrompt
         if !enabled { editor.endRecall() }
-        editor.isEditable = enabled; editor.send = send; editor.transcriptScroll = transcriptScroll
+        if editor.isEditable != enabled { editor.isEditable = enabled; editor.needsLayout = true }
+        editor.send = send; editor.transcriptScroll = transcriptScroll
         editor.placeholder = enabled ? "Ask anything…" : "Read-only conversation"
         if editor.focusRequest != focusRequest {
             editor.focusRequest = focusRequest
@@ -309,7 +312,7 @@ private struct ComposerField: NSViewRepresentable {
         private let inputUndo = UndoManager()
         override var string: String {
             get { super.string }
-            set { super.string = newValue; markdown.finishEditing() }
+            set { markdown.typedClosingLine = nil; markdown.resetCodeHeaders(); super.string = newValue; markdown.finishEditing() }
         }
         override func didChangeText() {
             markdown.finishEditing()
@@ -339,7 +342,14 @@ private struct ComposerField: NSViewRepresentable {
         private var initialFocus = true
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            markdown.observeCodeViewport()
+            if window == nil { markdown.resetCodeHeaders() }
+            else { needsLayout = true }
             focusWhenReady()
+        }
+        override func layout() {
+            super.layout()
+            markdown.updateCodeHeaders()
         }
         func focusWhenReady() {
             guard isEditable, let window, pendingFocus || initialFocus else { return }
@@ -405,6 +415,22 @@ private struct ComposerField: NSViewRepresentable {
                 }
                 return
             }
+            if [51, 117, 125, 126].contains(event.keyCode), flags.intersection([.command, .control, .option, .shift]).isEmpty,
+               isEditable, !hasMarkedText(), selectedRange().length == 0,
+               let block = markdown.blocks(intersecting: selectedRange()).first(where: { selectedRange().location >= $0.body.location && selectedRange().location <= NSMaxRange($0.body) }) {
+                let following = block.closing.map { NSMaxRange($0) + 1 }
+                let next = following.flatMap { location in markdown.blocks(intersecting: NSRange(location: location, length: 0)).first { $0.opening.location == location } }
+                if let edit = ComposerCodeBlock.boundary(string as NSString, block: block, selection: selectedRange(), keyCode: event.keyCode, nextBlock: next) {
+                    if edit.range.length > 0 || !edit.text.isEmpty {
+                        breakUndoCoalescing()
+                        replaceText(in: edit.range, with: edit.text, selection: edit.selection)
+                        breakUndoCoalescing()
+                    } else if selectedRange() != edit.selection {
+                        setSelectedRange(edit.selection); scrollRangeToVisible(edit.selection)
+                    }
+                    return
+                }
+            }
             if [125, 126].contains(event.keyCode), flags.intersection([.command, .control, .option, .shift]).isEmpty,
                !hasMarkedText(), recall(backward: event.keyCode == 126) { return }
             let codeTab = event.keyCode == 48 && flags.intersection([.command, .control]).isEmpty
@@ -441,6 +467,25 @@ private struct ComposerField: NSViewRepresentable {
         }
         override func insertText(_ insertString: Any, replacementRange: NSRange) {
             let selected = selectedRange()
+            let replaced = replacementRange.location == NSNotFound ? selected : replacementRange
+            if interpretingTyping, isEditable, !hasMarkedText(), replaced.length == 0, replaced.location == (string as NSString).length,
+               let text = (insertString as? String) ?? (insertString as? NSAttributedString)?.string,
+               text == "`" || text == "~", let block = markdown.blocks(intersecting: replaced).last, block.closing == nil {
+                let source = string as NSString
+                let newline = source.range(of: "\n", options: .backwards, range: NSRange(location: block.body.location, length: replaced.location - block.body.location))
+                let start = newline.location == NSNotFound ? block.body.location : NSMaxRange(newline)
+                let line = (source.substring(with: NSRange(location: start, length: replaced.location - start)) + text) as NSString
+                if ComposerCodeBlock.closes(line, line: NSRange(location: 0, length: line.length), fence: block.fence) { markdown.typedClosingLine = start }
+            }
+            if isEditable, !hasMarkedText(), markdown.emptyClosedBlock(at: replaced),
+               let text = (insertString as? String) ?? (insertString as? NSAttributedString)?.string, !text.isEmpty {
+                // A closed empty block can have no physical body line. Keep its closing fence
+                // on a separate line while inserting exactly what the user typed into the body.
+                super.insertText(text + "\n", replacementRange: replaced)
+                setSelectedRange(NSRange(location: replaced.location + text.utf16.count, length: 0))
+                markdown.updateSelection(selectedRange(), composing: false)
+                return
+            }
             if interpretingTyping, isEditable, !hasMarkedText(), selected.length > 0,
                replacementRange.location == NSNotFound || replacementRange == selected,
                let text = (insertString as? String) ?? (insertString as? NSAttributedString)?.string,
@@ -467,10 +512,18 @@ private struct ComposerField: NSViewRepresentable {
             super.mouseDown(with: event)
         }
         override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
-            super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+            let previous = selectedRange()
+            let adjusted = hasMarkedText() ? ranges : ranges.map { NSValue(range: markdown.codeCaret($0.rangeValue, previous: previous)) }
+            super.setSelectedRanges(adjusted, affinity: affinity, stillSelecting: stillSelecting)
             if !selectingWithMouse { markdown.updateSelection(selectedRange(), composing: hasMarkedText()) }
         }
         override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+            let replaced = replacementRange.location == NSNotFound ? self.selectedRange() : replacementRange
+            if isEditable, !hasMarkedText(), markdown.emptyClosedBlock(at: replaced),
+               let text = (string as? String) ?? (string as? NSAttributedString)?.string, !text.isEmpty {
+                super.insertText("\n", replacementRange: replaced)
+                setSelectedRange(replaced)
+            }
             markdown.updateSelection(self.selectedRange(), composing: true)
             super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
             markdown.updateSelection(self.selectedRange(), composing: true)
@@ -603,6 +656,16 @@ private struct ComposerField: NSViewRepresentable {
             insertText(text, replacementRange: range)
             inputUndo.enableUndoRegistration()
             setSelectedRange(selection); scrollRangeToVisible(selection)
+        }
+        func changeCodeLanguage(at location: Int, to info: String) {
+            guard isEditable, !hasMarkedText(), let block = markdown.blocks(intersecting: NSRange(location: location, length: 0)).first(where: { $0.opening.location == location }) else { return }
+            let range = NSRange(location: location + block.fence.utf16.count, length: block.opening.length - block.fence.utf16.count)
+            guard (string as NSString).substring(with: range) != info else { return }
+            let caret = NSMaxRange(block.body) + info.utf16.count - range.length
+            breakUndoCoalescing()
+            replaceText(in: range, with: info, selection: NSRange(location: caret, length: 0))
+            breakUndoCoalescing()
+            window?.makeFirstResponder(self)
         }
         private func submit(_ event: NSEvent) -> Bool {
             guard [36, 76].contains(event.keyCode), event.modifierFlags.intersection([.shift, .option]).isEmpty, !hasMarkedText() else { return false }

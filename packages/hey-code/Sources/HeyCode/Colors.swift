@@ -94,6 +94,16 @@ enum CodeColor {
         let value: CGFloat = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 14/255 : 254/255
         return NSColor(srgbRed: value, green: value, blue: value, alpha: 1)
     }
+    static let composerCode = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(white: 1, alpha: 0.0352)
+            : NSColor(srgbRed: 250/255, green: 250/255, blue: 250/255, alpha: 1)
+    }
+    static let composerCodeBorder = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? .clear
+            : NSColor(srgbRed: 228/255, green: 228/255, blue: 231/255, alpha: 0.7)
+    }
     static let text = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             ? NSColor(srgbRed: 245/255, green: 245/255, blue: 245/255, alpha: 1)
