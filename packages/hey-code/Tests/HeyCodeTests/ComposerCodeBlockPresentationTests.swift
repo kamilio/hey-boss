@@ -224,6 +224,57 @@ final class ComposerCodeBlockPresentationTests: XCTestCase {
         try await model.flushDrafts()
     }
 
+    @MainActor func testLongLanguageHeadersKeepNativeTypingAndLayoutResponsive() async throws {
+        let (window, model, editor) = try await fixture(""); defer { window.close() }
+        for count in [16, 100_000] {
+            let language = String(repeating: "x", count: count) + ".swift"
+            let source = "```" + language + "\nlet value = 1\n```"
+            model.draft = source; try await settle(window)
+            let header = try languageButton(editor)
+            XCTAssertEqual(header.rawInfo, language)
+            let measure = ProcessInfo.processInfo.systemUptime
+            for _ in 0..<100 { XCTAssertLessThanOrEqual(header.intrinsicContentSize.width, 204) }
+            let sizing = (ProcessInfo.processInfo.systemUptime - measure) * 1_000
+            let position = (source as NSString).range(of: "let value = 1").location + 13
+            editor.setSelectedRange(NSRange(location: position, length: 0))
+            var times: [Double] = []
+            for _ in 0..<200 {
+                let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "x", charactersIgnoringModifiers: "x", isARepeat: false, keyCode: 7))
+                let start = ProcessInfo.processInfo.systemUptime
+                window.sendEvent(event)
+                try await Task.sleep(for: .milliseconds(1))
+                window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+                times.append((ProcessInfo.processInfo.systemUptime - start) * 1_000)
+            }
+            XCTAssertEqual(model.draft, (source as NSString).replacingCharacters(in: NSRange(location: position, length: 0), with: String(repeating: "x", count: 200)))
+            XCTAssertEqual(editor.selectedRange(), NSRange(location: position + 200, length: 0))
+            XCTAssertEqual(header.rawInfo, language)
+            print("NATIVE_LANGUAGE_HEADER utf16=\(language.utf16.count) sizing_100_ms=\(sizing) typing_p95_ms=\(times.sorted()[189]) includes_gpu=false")
+        }
+        try await model.flushDrafts()
+    }
+
+    @MainActor func testLanguageHeaderMeasurementsRefreshWithInfoAndAppearance() throws {
+        let header = CodeLanguageButton(frame: .zero)
+        header.rawInfo = "ts"
+        let wide = header.intrinsicContentSize
+        header.rawInfo = "r"
+        let narrow = header.intrinsicContentSize
+        XCTAssertLessThan(narrow.width, wide.width)
+        XCTAssertEqual(narrow.height, 24)
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            header.appearance = NSAppearance(named: appearance)
+            XCTAssertEqual(header.intrinsicContentSize, narrow)
+            header.frame.size = narrow; header.layoutSubtreeIfNeeded()
+            let label = try XCTUnwrap(header.subviews.compactMap { $0 as? NSTextField }.first)
+            XCTAssertEqual(label.stringValue, "R")
+            XCTAssertGreaterThan(label.frame.height, 0)
+            XCTAssertTrue(header.bounds.contains(label.frame))
+        }
+        header.rawInfo = "ts"
+        XCTAssertEqual(header.intrinsicContentSize, wide)
+    }
+
     @MainActor func testLanguagePickerClosesOnThreadChangeAndDisablesForReadOnlyChat() async throws {
         let (window, model, editor) = try await fixture("```swift\nlet value = 1\n```"); defer { window.close() }
         try languageButton(editor).performClick(nil); try await settle(window)

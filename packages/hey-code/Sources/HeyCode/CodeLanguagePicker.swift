@@ -125,7 +125,7 @@ struct CodeLanguage: Equatable {
 
 final class CodeLanguageButton: NSButton {
     var rawInfo = "" {
-        didSet { guard oldValue != rawInfo else { return }; closePicker(); refresh() }
+        didSet { guard !(oldValue as NSString).isEqual(to: rawInfo) else { return }; closePicker(); refresh() }
     }
     var choose: ((String) -> Void)?
     override var isEnabled: Bool {
@@ -136,10 +136,11 @@ final class CodeLanguageButton: NSButton {
     private var monitor: Any?
     private var tracking: NSTrackingArea?
     private var hovered = false
+    private var contentWidth: CGFloat = 44
+    private var labelHeight: CGFloat = 0
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize {
-        let width = (label.stringValue as NSString).size(withAttributes: [.font: label.font!]).width
-        return NSSize(width: 44 + min(160, width), height: 24)
+        NSSize(width: contentWidth, height: 24)
     }
 
     override init(frame: NSRect) {
@@ -159,14 +160,15 @@ final class CodeLanguageButton: NSButton {
         let language = CodeLanguage.current(rawInfo)
         glyph.image = language.image(for: effectiveAppearance); glyph.contentTintColor = glyph.image?.isTemplate == true ? language.color : nil
         label.stringValue = language.label
+        contentWidth = 44 + min(160, (language.label as NSString).size(withAttributes: [.font: label.font!]).width)
+        labelHeight = label.alignmentRect(forFrame: NSRect(origin: .zero, size: label.intrinsicContentSize)).height
         setAccessibilityLabel("Code language: " + language.label)
         invalidateIntrinsicContentSize(); needsLayout = true; needsDisplay = true
     }
     override func layout() {
         super.layout()
         glyph.frame = NSRect(x: 6, y: 5, width: 14, height: 14)
-        let height = label.alignmentRect(forFrame: NSRect(origin: .zero, size: label.intrinsicContentSize)).height
-        label.frame = label.frame(forAlignmentRect: NSRect(x: 22, y: (24 - height) / 2, width: max(0, bounds.width - 44), height: height))
+        label.frame = label.frame(forAlignmentRect: NSRect(x: 22, y: (24 - labelHeight) / 2, width: max(0, bounds.width - 44), height: labelHeight))
         positionPicker()
     }
     override func draw(_ dirtyRect: NSRect) {
@@ -189,10 +191,19 @@ final class CodeLanguageButton: NSButton {
     override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
     override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 48, event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+           let panel, let content = panel.contentView as? CodeLanguagePicker {
+            panel.makeKey(); content.focusSearch(); return
+        }
         if [125, 126].contains(event.keyCode), event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
             showPicker(); return
         }
         super.keyDown(with: event)
+    }
+    override func resignFirstResponder() -> Bool {
+        let accepted = super.resignFirstResponder()
+        if accepted, window?.isKeyWindow == true { closePicker() }
+        return accepted
     }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if window == nil { closePicker() } }
     override func viewDidChangeEffectiveAppearance() {
@@ -201,11 +212,23 @@ final class CodeLanguageButton: NSButton {
     @objc private func togglePicker() { if panel == nil { showPicker() } else { closePicker() } }
     private func showPicker() {
         guard isEnabled, panel == nil, let window else { return }
-        let panel = ProjectPopover.Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let panel = LanguagePanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isReleasedWhenClosed = false; panel.isOpaque = false; panel.backgroundColor = .clear
         panel.hasShadow = true; panel.hidesOnDeactivate = false; panel.animationBehavior = .none; panel.appearance = effectiveAppearance
-        panel.dismiss = { [weak self] keyboard in self?.dismissPicker(restoreFocus: keyboard) }
+        panel.dismiss = { [weak self] keyboard in
+            guard let self else { return }
+            // The trigger belongs to the popup's focus region, as in T3's nonmodal combobox.
+            if !keyboard, self.window?.isKeyWindow == true, self.window?.firstResponder === self { return }
+            self.dismissPicker(restoreFocus: keyboard)
+        }
         let content = CodeLanguagePicker(rawInfo: rawInfo)
+        content.traverse = { [weak self] backward in
+            guard let self, let parent = self.window else { return }
+            if !backward { self.closePicker() }
+            parent.makeKey()
+            if backward { parent.makeFirstResponder(self) }
+            else { parent.selectKeyView(following: self) }
+        }
         content.choose = { [weak self] id in
             guard let self else { return }
             let info = CodeLanguage.replacingInfo(self.rawInfo, with: id)
@@ -228,7 +251,14 @@ final class CodeLanguageButton: NSButton {
         NotificationCenter.default.addObserver(self, selector: #selector(positionPicker), name: NSWindow.didMoveNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(positionPicker), name: NSWindow.didResizeNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(closePicker), name: NSWindow.willCloseNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(parentResignedKey), name: NSWindow.didResignKeyNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(closePicker), name: NSApplication.didResignActiveNotification, object: NSApp)
+    }
+    @objc private func parentResignedKey() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let panel = self.panel, !panel.isKeyWindow, self.window?.isKeyWindow != true else { return }
+            self.closePicker()
+        }
     }
     @objc private func positionPicker() {
         guard let window, let panel, let content = panel.contentView as? CodeLanguagePicker else { return }
@@ -255,10 +285,38 @@ final class CodeLanguageButton: NSButton {
     deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
 }
 
+private final class LanguagePanel: ProjectPopover.Panel {
+    private func navigate(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown, [125, 126].contains(event.keyCode),
+              let editor = firstResponder as? NSTextView, !editor.hasMarkedText() else { return false }
+        editor.doCommand(by: event.keyCode == 125 ? #selector(NSResponder.moveDown(_:)) : #selector(NSResponder.moveUp(_:)))
+        return true
+    }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if navigate(event) { return true }
+        if [36, 76].contains(event.keyCode), event.modifierFlags.contains(.command) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+    override func sendEvent(_ event: NSEvent) {
+        if navigate(event) { return }
+        if event.type == .keyDown, let editor = firstResponder as? NSTextView, !editor.hasMarkedText() {
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if [36, 76].contains(event.keyCode), !modifiers.isEmpty { return }
+            if event.keyCode == 48, modifiers.isEmpty || modifiers == .shift {
+                editor.doCommand(by: modifiers == .shift ? #selector(NSResponder.insertBacktab(_:)) : #selector(NSResponder.insertTab(_:)))
+                return
+            }
+        }
+        super.sendEvent(event)
+    }
+}
+
 private final class CodeLanguagePicker: NSView, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
     let search = NSTextField()
     var choose: ((String) -> Void)?
     var resultsChanged: (() -> Void)?
+    var traverse: ((Bool) -> Void)?
+    private var searchSelection = NSRange(location: 0, length: 0)
     private let rawInfo: String, selected: String
     private var choices: [CodeLanguage]
     private let scroll = CodeScrollView(), table = LanguageTable(), searchIcon = NSImageView()
@@ -311,6 +369,10 @@ private final class CodeLanguagePicker: NSView, NSTextFieldDelegate, NSTableView
     }
     func controlTextDidBeginEditing(_ obj: Notification) { needsDisplay = true }
     func controlTextDidEndEditing(_ obj: Notification) { needsDisplay = true }
+    func focusSearch() {
+        window?.makeFirstResponder(search)
+        (search.currentEditor() as? NSTextView)?.setSelectedRange(searchSelection)
+    }
     func controlTextDidChange(_ obj: Notification) { filter(search.stringValue) }
     private func filter(_ query: String) {
         table.pointerNavigation = false
@@ -347,6 +409,9 @@ private final class CodeLanguagePicker: NSView, NSTextFieldDelegate, NSTableView
         case #selector(NSResponder.moveDown(_:)): move(1); return true
         case #selector(NSResponder.moveUp(_:)): move(-1); return true
         case #selector(NSResponder.insertNewline(_:)): activate(table.selectedRow); return true
+        case #selector(NSResponder.insertTab(_:)): traverse?(false); return true
+        case #selector(NSResponder.insertBacktab(_:)):
+            searchSelection = textView.selectedRange(); traverse?(true); return true
         case #selector(NSResponder.cancelOperation(_:)): (window as? ProjectPopover.Panel)?.dismiss?(true); return true
         case #selector(NSResponder.scrollToBeginningOfDocument(_:)), #selector(NSResponder.scrollToEndOfDocument(_:)):
             highlight(command == #selector(NSResponder.scrollToBeginningOfDocument(_:)) ? 0 : choices.count - 1)

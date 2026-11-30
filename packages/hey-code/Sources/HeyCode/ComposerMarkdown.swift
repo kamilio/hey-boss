@@ -655,9 +655,24 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         }
 
         override func drawGlyphs(forGlyphRange range: NSRange, at origin: NSPoint) {
-            super.drawGlyphs(forGlyphRange: range, at: origin)
-            guard range.length > 0, let markdown = delegate as? ComposerMarkdown, let storage = textStorage else { return }
+            guard range.length > 0, let markdown = delegate as? ComposerMarkdown, let storage = textStorage else {
+                super.drawGlyphs(forGlyphRange: range, at: origin); return
+            }
             let characters = characterRange(forGlyphRange: range, actualGlyphRange: nil)
+            // Fence text reserves layout space but is represented by the native header.
+            // AppKit otherwise walks every hidden character again on each repaint.
+            var start = range.location
+            for block in markdown.blocks(intersecting: characters) {
+                for fence in [block.opening] + (block.closing.map { [$0] } ?? []) {
+                    let visibleFence = NSIntersectionRange(fence, characters)
+                    guard visibleFence.length > 0 else { continue }
+                    let hidden = NSIntersectionRange(glyphRange(forCharacterRange: visibleFence, actualCharacterRange: nil), range)
+                    guard hidden.length > 0 else { continue }
+                    if hidden.location > start { super.drawGlyphs(forGlyphRange: NSRange(location: start, length: hidden.location - start), at: origin) }
+                    start = NSMaxRange(hidden)
+                }
+            }
+            if start < NSMaxRange(range) { super.drawGlyphs(forGlyphRange: NSRange(location: start, length: NSMaxRange(range) - start), at: origin) }
             for span in markdown.intersecting(characters) where span.mark == .code && markdown.revealed.contains(span.opening) {
                 for marker in [span.opening, span.closing] where NSLocationInRange(marker.location, characters) {
                     let glyph = glyphIndexForCharacter(at: marker.location)

@@ -113,7 +113,7 @@ struct ProjectPopover: NSViewRepresentable {
         deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
     }
 
-    final class Panel: NSPanel {
+    class Panel: NSPanel {
         var dismiss: ((Bool) -> Void)?
         var keyboardInteraction = false
         private var cancellingComposition = false
