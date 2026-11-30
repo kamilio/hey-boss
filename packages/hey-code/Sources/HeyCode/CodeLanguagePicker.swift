@@ -73,8 +73,17 @@ struct CodeLanguage: Equatable {
         "yml": "yaml",
     ]
 
+    // ECMAScript whitespace, shared with the reference lexer request path.
+    static let whitespace = CharacterSet(charactersIn: "\u{0009}\u{000A}\u{000B}\u{000C}\u{000D}\u{0020}\u{00A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}")
+    private static func tokenRange(in source: NSString) -> NSRange {
+        let start = source.rangeOfCharacter(from: whitespace.inverted).location
+        guard start != NSNotFound else { return NSRange(location: source.length, length: 0) }
+        let separator = source.rangeOfCharacter(from: whitespace, options: [], range: NSRange(location: start, length: source.length - start)).location
+        return NSRange(location: start, length: (separator == NSNotFound ? source.length : separator) - start)
+    }
     static func token(in rawInfo: String) -> String {
-        rawInfo.split(whereSeparator: \.isWhitespace).first.map(String.init) ?? ""
+        let source = rawInfo as NSString
+        return source.substring(with: tokenRange(in: source))
     }
     static func current(_ rawInfo: String) -> CodeLanguage {
         let token = token(in: rawInfo), key = token.lowercased()
@@ -84,15 +93,15 @@ struct CodeLanguage: Equatable {
     static func choices(rawInfo: String, query: String) -> [CodeLanguage] {
         let selected = current(rawInfo)
         let entries = catalog.contains(where: { $0.id == selected.id }) ? catalog : [selected] + catalog
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let query = query.trimmingCharacters(in: whitespace).lowercased()
         return query.isEmpty ? entries : entries.filter { $0.label.lowercased().contains(query) || $0.id.contains(query) }
     }
     static func replacingInfo(_ rawInfo: String, with id: String) -> String? {
         guard current(rawInfo).id != id else { return nil }
-        let leading = String(rawInfo.prefix(while: \.isWhitespace))
-        let suffix = String(rawInfo.dropFirst(leading.count + token(in: rawInfo).count))
-        if !id.isEmpty { return leading + id + suffix }
-        return suffix.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : leading + "text" + suffix
+        let source = rawInfo as NSString, token = tokenRange(in: source)
+        if !id.isEmpty { return source.replacingCharacters(in: token, with: id) }
+        let suffix = source.substring(from: NSMaxRange(token))
+        return suffix.trimmingCharacters(in: whitespace).isEmpty ? "" : source.replacingCharacters(in: token, with: "text")
     }
     var color: NSColor {
         NSColor(name: nil) { appearance in
@@ -301,9 +310,10 @@ private final class CodeLanguagePicker: NSView, NSTextFieldDelegate, NSTableView
     func controlTextDidEndEditing(_ obj: Notification) { needsDisplay = true }
     func controlTextDidChange(_ obj: Notification) { filter(search.stringValue) }
     private func filter(_ query: String) {
+        table.pointerNavigation = false
         choices = CodeLanguage.choices(rawInfo: rawInfo, query: query)
         table.reloadData(); empty.isHidden = !choices.isEmpty
-        highlight(query.isEmpty ? choices.firstIndex { $0.id == selected } ?? 0 : 0)
+        highlight(query.trimmingCharacters(in: CodeLanguage.whitespace).isEmpty ? choices.firstIndex { $0.id == selected } ?? 0 : 0)
         resultsChanged?()
     }
     private func highlight(_ row: Int) {
@@ -315,20 +325,29 @@ private final class CodeLanguagePicker: NSView, NSTextFieldDelegate, NSTableView
         if table.selectedRow >= 0 { table.scrollRowToVisible(table.selectedRow) }
     }
     private func activate(_ row: Int) {
-        guard (search.currentEditor() as? NSTextView)?.hasMarkedText() != true, choices.indices.contains(row) else { return }
+        guard (search.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+        guard choices.indices.contains(row) else { (window as? ProjectPopover.Panel)?.dismiss?(true); return }
         choose?(choices[row].id)
     }
+    private func move(_ direction: Int) {
+        guard !choices.isEmpty else { return }
+        let row = table.selectedRow < 0 ? (direction > 0 ? 0 : choices.count - 1) : (table.selectedRow + direction + choices.count) % choices.count
+        highlight(row); scrollSelectionIntoView()
+    }
     func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+        table.pointerNavigation = false
         if textView.hasMarkedText() {
             if command == #selector(NSResponder.cancelOperation(_:)) { textView.inputContext?.discardMarkedText(); textView.unmarkText(); return true }
             return false
         }
         switch command {
-        case #selector(NSResponder.moveDown(_:)): highlight(min(choices.count - 1, table.selectedRow + 1)); scrollSelectionIntoView(); return true
-        case #selector(NSResponder.moveUp(_:)): highlight(max(0, table.selectedRow - 1)); scrollSelectionIntoView(); return true
+        case #selector(NSResponder.moveDown(_:)): move(1); return true
+        case #selector(NSResponder.moveUp(_:)): move(-1); return true
         case #selector(NSResponder.insertNewline(_:)): activate(table.selectedRow); return true
         case #selector(NSResponder.cancelOperation(_:)): (window as? ProjectPopover.Panel)?.dismiss?(true); return true
-        case #selector(NSResponder.scrollToBeginningOfDocument(_:)), #selector(NSResponder.scrollToEndOfDocument(_:)): return true
+        case #selector(NSResponder.scrollToBeginningOfDocument(_:)), #selector(NSResponder.scrollToEndOfDocument(_:)):
+            highlight(command == #selector(NSResponder.scrollToBeginningOfDocument(_:)) ? 0 : choices.count - 1)
+            scrollSelectionIntoView(); return true
         default: return false
         }
     }
@@ -348,6 +367,7 @@ private final class CodeLanguagePicker: NSView, NSTextFieldDelegate, NSTableView
 
 private final class LanguageTable: NSTableView {
     var activate: ((Int) -> Void)?
+    var pointerNavigation = true
     private var tracking: NSTrackingArea?
     private var pressed = -1
     override var acceptsFirstResponder: Bool { false }
@@ -360,10 +380,14 @@ private final class LanguageTable: NSTableView {
         addTrackingArea(tracking); self.tracking = tracking
     }
     override func mouseMoved(with event: NSEvent) {
+        pointerNavigation = true
         let row = row(at: convert(event.locationInWindow, from: nil))
         if row >= 0 { selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+        else { deselectAll(nil) }
     }
-    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseExited(with event: NSEvent) {
+        if pointerNavigation { deselectAll(nil) }
+    }
     override func mouseDown(with event: NSEvent) { pressed = row(at: convert(event.locationInWindow, from: nil)) }
     override func mouseUp(with event: NSEvent) {
         let row = row(at: convert(event.locationInWindow, from: nil))

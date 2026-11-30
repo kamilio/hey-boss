@@ -2,6 +2,16 @@ import XCTest
 @testable import HeyCode
 
 final class CodeLanguagePickerTests: XCTestCase {
+    func testLanguageMetadataUsesReferenceWhitespaceAndPreservesItsSuffix() {
+        XCTAssertEqual(CodeLanguage.current("\u{FEFF}swift title=x").id, "swift")
+        XCTAssertEqual(CodeLanguage.current("\u{0085}swift").id, "\u{0085}swift")
+        XCTAssertEqual(CodeLanguage.current("swift\u{0085}metadata").id, "swift\u{0085}metadata")
+        XCTAssertEqual(CodeLanguage.token(in: " \u{0301}swift title=x"), "\u{0301}swift")
+        XCTAssertEqual(CodeLanguage.replacingInfo("\u{FEFF}swift\u{00A0}title=x", with: "rust"), "\u{FEFF}rust\u{00A0}title=x")
+        XCTAssertEqual(CodeLanguage.replacingInfo("swift\u{0085}metadata title=x", with: "rust"), "rust title=x")
+        XCTAssertEqual(CodeLanguage.replacingInfo("\u{FEFF}swift\u{FEFF}", with: ""), "")
+    }
+
     func testAliasesAndUnchangedSelectionPreserveSource() {
         XCTAssertEqual(CodeLanguage.catalog.count, 43)
         XCTAssertEqual(Set(CodeLanguage.catalog.map(\.id)).count, 43)

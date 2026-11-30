@@ -61,6 +61,107 @@ final class ComposerCodeBlockPresentationTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === editor)
         try await model.flushDrafts()
     }
+    @MainActor func testLanguagePickerWrapsResultsKeepsCaretAndDismissesEmptySearch() async throws {
+        let source = "```swift\nlet value = 1\n```"
+        let (window, model, editor) = try await fixture(source); defer { window.close() }
+        let button = try languageButton(editor)
+        button.performClick(nil); try await settle(window)
+        let panel = try XCTUnwrap(window.childWindows?.first { $0.isVisible })
+        let search = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        let table = try XCTUnwrap(descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSTableView }.first)
+        func key(_ text: String, code: UInt16) throws {
+            panel.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)))
+        }
+        func query(_ text: String) async throws {
+            search.insertText(text, replacementRange: NSRange(location: 0, length: search.string.utf16.count))
+            try await settle(window)
+        }
+        let selected = try XCTUnwrap(CodeLanguage.catalog.firstIndex { $0.id == "swift" })
+        XCTAssertEqual(table.selectedRow, selected)
+        for _ in selected..<CodeLanguage.catalog.count { try key("\u{f701}", code: 125) }
+        XCTAssertEqual(table.selectedRow, 0, "Down wraps directly from the last language to the first")
+        try key("\u{f700}", code: 126)
+        XCTAssertEqual(table.selectedRow, table.numberOfRows - 1, "Up wraps to the last language")
+        try await query(" \u{FEFF} ")
+        XCTAssertEqual(table.selectedRow, selected, "Whitespace-only search restores the chosen language")
+        try await query("script")
+        XCTAssertEqual(table.numberOfRows, 2)
+        for (text, code, caret) in [("\u{f729}", UInt16(115), 0), ("\u{f72b}", UInt16(119), 6)] {
+            search.setSelectedRange(NSRange(location: 2, length: 2))
+            try key(text, code: code)
+            XCTAssertEqual(search.selectedRange(), NSRange(location: caret, length: 0))
+            XCTAssertEqual(table.selectedRow, code == 115 ? 0 : table.numberOfRows - 1, "Home/End move the caret and highlight the first/last result")
+            XCTAssertEqual(search.string, "script")
+            XCTAssertTrue(panel.firstResponder === search)
+        }
+        let highlighted = table.selectedRow
+        search.setMarkedText("script", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: 0, length: search.string.utf16.count))
+        XCTAssertTrue(search.hasMarkedText())
+        try key("\u{f701}", code: 125)
+        XCTAssertEqual(table.selectedRow, highlighted, "Arrows belong to the input method during composition")
+        XCTAssertTrue(panel.isVisible)
+        search.unmarkText()
+        try await query("no-such-language")
+        XCTAssertEqual(table.numberOfRows, 0)
+        try key("\r", code: 36); try await settle(window)
+        XCTAssertFalse(panel.isVisible, "Return closes an empty-result popup without changing the language")
+        XCTAssertTrue(window.firstResponder === button)
+        XCTAssertEqual(model.draft, source)
+        try await model.flushDrafts()
+    }
+
+    @MainActor func testLanguagePickerPointerModePreservesSearchFocusAndSelectedLanguage() async throws {
+        let source = "```\u{FEFF}swift title=example\nlet value = 1\n```"
+        let (window, model, editor) = try await fixture(source); defer { window.close() }
+        let button = try languageButton(editor)
+        XCTAssertEqual(button.accessibilityLabel(), "Code language: Swift")
+        button.performClick(nil); try await settle(window)
+        let panel = try XCTUnwrap(window.childWindows?.first { $0.isVisible })
+        let search = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        let content = try XCTUnwrap(panel.contentView)
+        let table = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTableView }.first)
+        let selected = table.selectedRow
+        let row = selected - 1, rect = table.rect(ofRow: row)
+        let point = table.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
+        let moved = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0))
+        table.mouseExited(with: moved)
+        XCTAssertEqual(table.selectedRow, -1, "The initial highlight follows pointer mode until keyboard input")
+        table.mouseMoved(with: moved)
+        XCTAssertEqual(table.selectedRow, row)
+        XCTAssertTrue(panel.firstResponder === search, "Hover must leave typing focus in search")
+        let current = try XCTUnwrap(table.view(atColumn: 0, row: selected, makeIfNecessary: true))
+        XCTAssertTrue(current.isAccessibilitySelected(), "Hover never changes the chosen language's check")
+        var directory = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { directory.deleteLastPathComponent() }
+        directory.appendPathComponent("out/hey-code-native/code-language-interaction")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for (name, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
+            window.appearance = NSAppearance(named: appearance); try await settle(window)
+            XCTAssertEqual(table.selectedRow, row)
+            let bitmap = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: content.bounds))
+            content.cacheDisplay(in: content.bounds, to: bitmap)
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent("native-language-hover-\(name).png"))
+        }
+        panel.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "\u{f701}", charactersIgnoringModifiers: "\u{f701}", isARepeat: false, keyCode: 125)))
+        XCTAssertEqual(table.selectedRow, selected)
+        table.mouseEntered(with: moved)
+        XCTAssertEqual(table.selectedRow, selected, "Entering under a stationary pointer cannot override keyboard navigation")
+        table.mouseExited(with: moved)
+        XCTAssertEqual(table.selectedRow, selected, "Leaving in keyboard mode keeps the keyboard highlight")
+        table.mouseMoved(with: moved)
+        XCTAssertEqual(table.selectedRow, row, "Actual movement restores pointer navigation")
+        table.mouseExited(with: moved)
+        XCTAssertEqual(table.selectedRow, -1, "Leaving in pointer mode clears only the hover highlight")
+        XCTAssertTrue(current.isAccessibilitySelected())
+        XCTAssertTrue(panel.firstResponder === search)
+        panel.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)))
+        try await settle(window)
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertTrue(window.firstResponder === button)
+        XCTAssertEqual(model.draft, source)
+        try await model.flushDrafts()
+    }
+
     @MainActor func testLanguagePickerClosesOnThreadChangeAndDisablesForReadOnlyChat() async throws {
         let (window, model, editor) = try await fixture("```swift\nlet value = 1\n```"); defer { window.close() }
         try languageButton(editor).performClick(nil); try await settle(window)
