@@ -618,6 +618,8 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     public private(set) var hasNewer = false
     public private(set) var revision = 0
     public private(set) var scrollToLatest = true
+    struct MessageReveal { let token: UUID; let itemID: String }
+    private(set) var messageReveal: MessageReveal?
     public private(set) var loading = false
     private(set) var opening = false
     public var error: String?
@@ -629,7 +631,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     private(set) var stopPhase: StopPhase?
     @ObservationIgnored private var stopTimer: Task<Void, Never>?
     @ObservationIgnored private var stopRequests: [String: UUID] = [:]
-    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private(set) var generation = 0
     private var drafts: [String: (text: String, revision: Int)] = [:]
     @ObservationIgnored private var dirtyDrafts = Set<String>()
     @ObservationIgnored private var draftSaveTask: Task<Void, Error>?
@@ -769,17 +771,23 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         }
         updateModelCatalogState()
     }
-    public func open(_ id: String) async {
+    public func open(_ id: String, messageSequence: Int64? = nil) async {
         generation += 1; let current = generation
-        loading = true; opening = true; error = nil
+        loading = true; opening = true; error = nil; messageReveal = nil
         if usesNativeModelCatalog && thread?.id != id { invalidateModelCatalog() }
         if !dirtyDrafts.isEmpty { _ = saveDrafts() }
         defer { finishLoading(current) }
         do {
             let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
-            let page: TranscriptPage = try await store.call(["op": "messages", "threadId": id, "limit": 80])
+            var request: [String: Any] = ["op": "messages", "threadId": id, "limit": 80]
+            if let messageSequence {
+                guard messageSequence > 0 else { throw CodeError(message: "This message is no longer available") }
+                request["after"] = messageSequence - 1
+            }
+            let page: TranscriptPage = try await store.call(request)
+            if let messageSequence, page.items.first?.sequence != messageSequence { throw CodeError(message: "This message is no longer available") }
             let saved: DraftText? = drafts[id] == nil ? try await store.call(["op": "draft", "threadId": id]) : nil
-            guard current == generation else { return }
+            guard current == generation, !Task.isCancelled else { return }
             guard let thread = detail.thread else { throw CodeError(message: "This conversation is no longer available") }
             let previousID = self.thread?.id
             self.thread = thread; project = detail.project; parentTitle = detail.parentTitle
@@ -788,14 +796,17 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
             subagents = detail.subagents; hasMoreSubagents = detail.hasMoreSubagents; items = page.items
             if drafts[id] == nil { drafts[id] = (saved?.text ?? "", 0) }
             if let previousID { discardSavedDraft(previousID) }
-            hasOlder = page.hasOlder; hasNewer = page.hasNewer; followsLatest = true; scrollToLatest = true; revision += 1
+            hasOlder = page.hasOlder; hasNewer = page.hasNewer
+            followsLatest = messageSequence == nil; scrollToLatest = messageSequence == nil
+            if messageSequence != nil, let target = page.items.first { messageReveal = MessageReveal(token: UUID(), itemID: target.id) }
+            revision += 1
         } catch is CancellationError {
         } catch { if current == generation { self.error = error.localizedDescription } }
     }
     /// Keep a maximum of 160 transcript rows in Swift, regardless of history size.
     public func page(older: Bool) async {
         guard let id = thread?.id, !loading else { return }
-        generation += 1; let current = generation; loading = true
+        generation += 1; let current = generation; loading = true; messageReveal = nil
         defer { finishLoading(current) }
         do {
             var request: [String: Any] = ["op": "messages", "threadId": id, "limit": 80]

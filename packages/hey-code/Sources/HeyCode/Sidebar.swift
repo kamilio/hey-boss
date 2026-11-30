@@ -6,6 +6,7 @@ public struct ProjectSidebar: View {
     @Bindable var navigation: NavigationModel
     let currentProjectID: String?
     private let open: (String) -> Void
+    private let openMessage: ((String, Int64) -> Void)?
     let activate: (String) -> Void
     let newChat: (String?) -> Void
     @State private var searchSelection: SidebarSearchSelection?
@@ -22,9 +23,9 @@ public struct ProjectSidebar: View {
     @State private var preparingNewThread = false
     @State private var newThreadRequest = 0
     @State private var searchAction: (() -> Void)?
-    public init(navigation: NavigationModel, currentProjectID: String? = nil, open: @escaping (String) -> Void, activate: ((String) -> Void)? = nil, newChat: @escaping (String?) -> Void) {
+    public init(navigation: NavigationModel, currentProjectID: String? = nil, open: @escaping (String) -> Void, openMessage: ((String, Int64) -> Void)? = nil, activate: ((String) -> Void)? = nil, newChat: @escaping (String?) -> Void) {
         self.currentProjectID = currentProjectID
-        self.navigation = navigation; self.open = open; self.activate = activate ?? open; self.newChat = newChat
+        self.navigation = navigation; self.open = open; self.openMessage = openMessage; self.activate = activate ?? open; self.newChat = newChat
     }
     public var body: some View {
         VStack(spacing: 0) {
@@ -122,7 +123,7 @@ public struct ProjectSidebar: View {
             .sheet(item: $palette, onDismiss: {
                 let action = searchAction; searchAction = nil; action?()
             }) { mode in
-                CommandPalette(store: navigation.store, currentProjectID: currentProjectID, startsWithProjects: mode == .projects, catalogRevision: navigation.catalogRevision, open: { id in searchAction = { activate(id) } }, chooseProject: { project in Task { await navigation.refresh(project: project) } }, newThread: { projectID in searchAction = { newChat(projectID) } })
+                CommandPalette(store: navigation.store, currentProjectID: currentProjectID, startsWithProjects: mode == .projects, catalogRevision: navigation.catalogRevision, open: { id in searchAction = { activate(id) } }, openMessage: openMessage.map { action in { id, sequence in searchAction = { action(id, sequence) } } }, chooseProject: { project in Task { await navigation.refresh(project: project) } }, newThread: { projectID in searchAction = { newChat(projectID) } })
             }
             .task(id: navigation.searchQuery) {
                 if !navigation.searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }; guard !Task.isCancelled else { return }; await navigation.searchThreads()

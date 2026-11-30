@@ -778,11 +778,14 @@ private struct TranscriptTable: NSViewRepresentable {
     static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) { coordinator.cancelPageScroll() }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator; c.owner = self
+        if model.opening { c.cancelPageScroll() }
         guard c.revision != model.revision, let table = c.table else { return }
         let applying = c.applying; c.applying = true; defer { c.applying = applying }
         let oldItems = c.items
-        var position = c.position()
-        position.bottom = model.scrollToLatest || (model.followsLatest && position.bottom)
+        let reveal = model.messageReveal.flatMap { $0.token == c.consumedMessageReveal ? nil : $0 }
+        if reveal != nil { c.cancelPageScroll() }
+        var position = reveal.map { Coordinator.Position(id: $0.itemID, offset: 0, bottom: false) } ?? c.position()
+        if reveal == nil { position.bottom = model.scrollToLatest || (model.followsLatest && position.bottom) }
         c.pendingPosition = position; c.restoringViewport = true
         let switchedThread = c.threadID != model.thread?.id
         if switchedThread { c.cancelPageScroll() }
@@ -804,6 +807,7 @@ private struct TranscriptTable: NSViewRepresentable {
             }
         } else { table.reloadData() }
         c.restore(position)
+        if let reveal { c.consumedMessageReveal = reveal.token }
         if !c.heightUpdateScheduled { c.pendingPosition = nil; c.restoringViewport = false }
     }
     @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
@@ -811,6 +815,7 @@ private struct TranscriptTable: NSViewRepresentable {
         weak var table: NSTableView?; weak var scroll: NSScrollView?
         var items: [TranscriptItem] = [], revision = -1, expanded = Set<String>()
         var threadID: String?
+        var consumedMessageReveal: UUID?
         var cache: [String: (source: String, kind: String, attributed: NSAttributedString, naturalWidth: CGFloat?)] = [:]
         var heights: [String: (width: CGFloat, height: CGFloat, truncated: Bool)] = [:]
         var pendingHeights = Set<String>(), heightUpdateScheduled = false

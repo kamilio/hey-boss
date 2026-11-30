@@ -244,12 +244,13 @@ public struct CommandPalette: View {
     @State private var paging: CommandPaletteModel.More?
     @Environment(\.dismiss) private var dismiss
     private let open: (String) -> Void
+    private let openMessage: ((String, Int64) -> Void)?
     private let chooseProject: (Project?) -> Void
     private let newThread: (String?) -> Void
     private let catalogRevision: Int64
-    public init(store: HistoryStore, currentProjectID: String? = nil, startsWithProjects: Bool = false, catalogRevision: Int64 = 0, open: @escaping (String) -> Void, chooseProject: @escaping (Project?) -> Void, newThread: @escaping (String?) -> Void) {
+    public init(store: HistoryStore, currentProjectID: String? = nil, startsWithProjects: Bool = false, catalogRevision: Int64 = 0, open: @escaping (String) -> Void, openMessage: ((String, Int64) -> Void)? = nil, chooseProject: @escaping (Project?) -> Void, newThread: @escaping (String?) -> Void) {
         _model = State(initialValue: CommandPaletteModel(store: store, currentProjectID: currentProjectID, startsWithProjects: startsWithProjects))
-        self.open = open; self.chooseProject = chooseProject; self.newThread = newThread; self.catalogRevision = catalogRevision
+        self.open = open; self.openMessage = openMessage; self.chooseProject = chooseProject; self.newThread = newThread; self.catalogRevision = catalogRevision
     }
     private var actions: [Selection] {
         guard !model.projectsOnly else { return [] }
@@ -397,7 +398,12 @@ public struct CommandPalette: View {
                 close()
                 if model.projectsOnly { newThread(project.id) } else { chooseProject(project) }
             }
-        case .thread(let id): if model.threadIndices[id] != nil { close(); open(id) }
+        case .thread(let id):
+            guard let index = model.threadIndices[id] else { return }
+            let thread = model.threads[index]
+            close()
+            if thread.matchSource == "message", let match = thread.bodyMatch, let openMessage { openMessage(id, match.seq) }
+            else { open(id) }
         case .moreProjects: loadMore(.projects)
         case .moreThreads: loadMore(.threads)
         }
