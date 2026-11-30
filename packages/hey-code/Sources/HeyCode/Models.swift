@@ -33,6 +33,7 @@ import Observation
     public private(set) var selectedProjects: [Project] = []
     public private(set) var selectedProjectIDs: Set<String> = []
     public var selectedProject: Project? { selectedProjects.count == 1 ? selectedProjects.first : nil }
+    public private(set) var projectSelectionSaveError: String?
     public var error: String?
     public var search = "" {
         didSet {
@@ -66,7 +67,57 @@ import Observation
     @ObservationIgnored private(set) var navigationContext = 0
     @ObservationIgnored private var revealTarget: (project: Project, node: ThreadNode)?
     @ObservationIgnored private var extraProject: ProjectGroup?
+    @ObservationIgnored private var savedProjectSelectionIDs: Set<String> = []
+    @ObservationIgnored private var projectSelectionDirty = false
+    @ObservationIgnored private var projectSelectionTask: Task<Void, Error>?
+    @ObservationIgnored private var projectSelectionRestoreGeneration: Int?
     public init(store: HistoryStore) { self.store = store }
+    public func restoreProjectSelection() async {
+        guard !projectSelectionDirty, projectSelectionTask == nil, projectSelectionRestoreGeneration == nil else { return }
+        let current = generation, context = navigationContext
+        projectSelectionRestoreGeneration = current
+        defer { if projectSelectionRestoreGeneration == current { projectSelectionRestoreGeneration = nil } }
+        var projects: [Project]?, failure: String?
+        do {
+            struct Selection: Decodable { let items: [Project] }
+            let selection: Selection = try await store.call(["op": "projectSelection"])
+            projects = selection.items
+        } catch is CancellationError { return }
+        catch { failure = "Could not restore project selection: \(error.localizedDescription)" }
+        guard projectSelectionRestoreGeneration == current, generation == current,
+              !projectSelectionDirty, !Task.isCancelled else { return }
+        projectSelectionRestoreGeneration = nil
+        if navigationContext == context, let projects {
+            savedProjectSelectionIDs = Set(projects.map(\.id))
+            await refresh(projects: projects)
+        } else { await refresh(projects: selectedProjects) }
+        if let failure, generation == current + 1, navigationContext == context { error = failure }
+    }
+    private func saveProjectSelection() -> Task<Void, Error> {
+        if let projectSelectionTask { return projectSelectionTask }
+        let task = Task<Void, Error> {
+            defer { projectSelectionTask = nil }
+            do {
+                while projectSelectionDirty {
+                    let ids = selectedProjects.map(\.id), selected = selectedProjectIDs
+                    try await store.write(["projectSelection": ids])
+                    savedProjectSelectionIDs = selected
+                    if selectedProjectIDs == selected { projectSelectionDirty = false }
+                }
+                projectSelectionSaveError = nil
+            } catch {
+                projectSelectionSaveError = "Could not save project selection: \(error.localizedDescription)"
+                throw error
+            }
+        }
+        projectSelectionTask = task; return task
+    }
+    /// Hosts await this before closing their store or terminating the application.
+    public func flushProjectSelection() async throws {
+        while projectSelectionDirty || projectSelectionTask != nil {
+            try await saveProjectSelection().value
+        }
+    }
     private static func projectPrecedes(_ lhs: Project, _ rhs: Project) -> Bool {
         // Match SQLite NOCASE: only ASCII letters fold, then IDs break title ties.
         let left = lhs.title.utf8.lazy.map { (65...90).contains($0) ? $0 + 32 : $0 }
@@ -149,10 +200,15 @@ import Observation
         let projects = projects.filter { projectIDs.insert($0.id).inserted }
         let changedScope = projectIDs != selectedProjectIDs
         guard !append || !isLoading || changedScope else { return }
+        let interruptedRestore = projectSelectionRestoreGeneration != nil
+        projectSelectionRestoreGeneration = nil
         generation += 1; let current = generation
         let appending = append && !changedScope
         if selectedProjects != projects { selectedProjects = projects.sorted(by: Self.projectPrecedes) }
         selectedProjectIDs = projectIDs
+        if interruptedRestore || changedScope && (projectIDs != savedProjectSelectionIDs || projectSelectionDirty) {
+            projectSelectionDirty = true; _ = saveProjectSelection()
+        }
         if !appending {
             searchGeneration += 1; searching = false; loadedSearchQuery = nil; searchError = nil
         }

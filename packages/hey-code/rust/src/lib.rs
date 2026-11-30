@@ -81,6 +81,7 @@ impl Store {
         tx.execute_batch("
           CREATE TABLE IF NOT EXISTS imports(path TEXT PRIMARY KEY,provider TEXT NOT NULL,device INTEGER NOT NULL,inode INTEGER NOT NULL,offset INTEGER NOT NULL,length INTEGER NOT NULL,modified INTEGER NOT NULL,nanos INTEGER NOT NULL,anchor BLOB NOT NULL,thread_id TEXT UNIQUE,title_set INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,title TEXT NOT NULL,path TEXT NOT NULL DEFAULT '',environment TEXT NOT NULL DEFAULT '',icon_path TEXT);
+          CREATE TABLE IF NOT EXISTS project_selection(project_id TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id),title TEXT NOT NULL,provider TEXT NOT NULL,status TEXT NOT NULL,updated_at INTEGER NOT NULL,goal TEXT,parent_id TEXT,model TEXT,effort TEXT,model_override INTEGER NOT NULL DEFAULT 0);
           CREATE TABLE IF NOT EXISTS drafts(thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,text TEXT NOT NULL);
           CREATE INDEX IF NOT EXISTS thread_root_order ON threads(project_id,updated_at DESC,id) WHERE parent_id IS NULL;
@@ -212,6 +213,7 @@ impl Store {
             "applyImport" => self.apply_import(request),
             "importSource" => self.import_source(request),
             "projects" => self.projects(request),
+            "projectSelection" => self.project_selection(),
             "projectChanges" => self.project_changes(request),
             "project" => {
                 let revision = self.project_revision()?;
@@ -249,6 +251,21 @@ impl Store {
     }
     fn write(&mut self, v: &Value) -> Result<Value> {
         let tx = self.db.transaction()?;
+        if let Some(selection) = v.get("projectSelection") {
+            let ids = selection
+                .as_array()
+                .ok_or("projectSelection must be an array of nonempty strings")?;
+            tx.execute("DELETE FROM project_selection", [])?;
+            let mut insert = tx
+                .prepare_cached("INSERT OR IGNORE INTO project_selection(project_id) VALUES(?1)")?;
+            for value in ids {
+                let id = value
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or("projectSelection must contain only nonempty strings")?;
+                insert.execute([id])?;
+            }
+        }
         for p in v["projects"].as_array().into_iter().flatten() {
             if let Some(value) = p.get("iconPath")
                 && !value.is_null()
@@ -321,6 +338,18 @@ impl Store {
             [],
             |r| r.get(0),
         )?)
+    }
+    fn project_selection(&self) -> Result<Value> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT s.project_id,COALESCE(p.title,s.project_id) AS title,COALESCE(p.path,''),COALESCE(p.environment,''),p.icon_path
+            FROM project_selection s LEFT JOIN projects p ON p.id=s.project_id
+            ORDER BY title COLLATE NOCASE,s.project_id",
+        )?;
+        let mut items = stmt.query_map([], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        for item in &mut items {
+            self.project_local_files(item, "id")?;
+        }
+        Ok(json!({"items":items}))
     }
     fn projects(&self, v: &Value) -> Result<Value> {
         let ids = project_ids(v)?;
@@ -791,6 +820,168 @@ mod tests {
             }
             total
         }
+    }
+    #[test]
+    fn project_selection_persists_all_ids_and_all_clears_after_reopen() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.build");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!(
+            "selection-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ids = (0..250)
+            .map(|i| format!("offline-{i:03}"))
+            .collect::<Vec<_>>();
+        {
+            let mut s = Store::open(&path).unwrap();
+            assert_eq!(
+                s.call(&json!({"op":"projectSelection"})).unwrap(),
+                json!({"items":[]})
+            );
+            s.call(&json!({"op":"write","projectSelection":ids}))
+                .unwrap();
+        }
+        {
+            let mut s = Store::open(&path).unwrap();
+            let selected = s.call(&json!({"op":"projectSelection"})).unwrap();
+            assert_eq!(
+                selected["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| item["id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ids
+            );
+            s.call(&json!({"op":"write","projectSelection":[]}))
+                .unwrap();
+        }
+        {
+            let mut s = Store::open(&path).unwrap();
+            assert_eq!(
+                s.call(&json!({"op":"projectSelection"})).unwrap(),
+                json!({"items":[]})
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn project_selection_is_atomic_and_never_changes_catalog_or_history() {
+        let mut s = store();
+        let catalog = s.call(&json!({"op":"projects"})).unwrap();
+        let thread = s.call(&json!({"op":"thread","id":"t"})).unwrap();
+        let stats = s.call(&json!({"op":"stats"})).unwrap();
+        s.call(&json!({"op":"write","projectSelection":["p","offline"]}))
+            .unwrap();
+        let selection = s.call(&json!({"op":"projectSelection"})).unwrap();
+        s.call(&json!({"op":"write"})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"projectSelection"})).unwrap(),
+            selection
+        );
+        for invalid in [
+            Value::Null,
+            json!("p"),
+            json!({}),
+            json!(false),
+            json!([""]),
+            json!(["partial", false]),
+            json!(["partial", null]),
+            json!(["partial", 42]),
+        ] {
+            assert!(s.call(&json!({"op":"write","projectSelection":invalid,"projects":[{"id":"bad","title":"Bad"}]})).is_err());
+            assert_eq!(
+                s.call(&json!({"op":"projectSelection"})).unwrap(),
+                selection
+            );
+        }
+        assert!(s.call(&json!({"op":"write","projectSelection":["replacement"],"projects":[{"id":"bad","title":"Bad"}],"threads":[{"id":"bad","projectId":"bad","title":"Bad","provider":"unsupported"}]})).is_err());
+        assert_eq!(
+            s.call(&json!({"op":"projectSelection"})).unwrap(),
+            selection
+        );
+        assert_eq!(s.call(&json!({"op":"projects"})).unwrap(), catalog);
+        assert_eq!(s.call(&json!({"op":"thread","id":"t"})).unwrap(), thread);
+        assert_eq!(s.call(&json!({"op":"stats"})).unwrap(), stats);
+        s.call(&json!({"op":"write","projectSelection":[]}))
+            .unwrap();
+        assert_eq!(s.call(&json!({"op":"projects"})).unwrap(), catalog);
+        assert_eq!(s.call(&json!({"op":"thread","id":"t"})).unwrap(), thread);
+    }
+    #[test]
+    fn project_selection_retains_exact_missing_owners_and_reads_fresh_metadata() {
+        let mut s = store();
+        let ids = ["scope/A-b", "scope/A/b", "scope/a-b", "日本/🔧", "!!!"];
+        let mut selected = ids.to_vec();
+        selected.extend(ids);
+        s.call(&json!({"op":"write","projectSelection":selected}))
+            .unwrap();
+        let missing = s.call(&json!({"op":"projectSelection"})).unwrap();
+        assert_eq!(missing["items"].as_array().unwrap().len(), ids.len());
+        for id in ids {
+            assert!(
+                missing["items"].as_array().unwrap().contains(
+                    &json!({"id":id,"title":id,"path":"","environment":"","iconPath":null})
+                )
+            );
+        }
+        for local in [false, true] {
+            s.call(&json!({"op":"executionTargets","items":[{"id":ids[0],"host":if local {"local"} else {"remote-alias"},"node_id":"owner-node","cwd":"/srv/repo","repository":"owner/repo","title":if local {"ALPHA"} else {"Alpha"},"local":local,"icon":"assets/brand.svg"}]})).unwrap();
+            s.call(&json!({"op":"write","projects":[{"id":ids[0],"title":if local {"ALPHA"} else {"Alpha"},"environment":"Studio","iconPath":"/Users/viewer/brand.png"},{"id":ids[1],"title":"alpha"}]})).unwrap();
+            let selection = s.call(&json!({"op":"projectSelection"})).unwrap();
+            assert_eq!(selection["items"].as_array().unwrap().len(), ids.len());
+            assert_eq!(
+                selection["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| item["id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ["!!!", ids[0], ids[1], ids[2], ids[3]]
+            );
+            let owner = &selection["items"][1];
+            assert_eq!(owner["title"], if local { "ALPHA" } else { "Alpha" });
+            assert_eq!(owner["path"], "/srv/repo");
+            assert_eq!(owner["environment"], "Studio");
+            assert_eq!(owner["iconPath"], "/Users/viewer/brand.png");
+            assert_eq!(owner["localFilesAvailable"], local);
+            assert_eq!(
+                owner["iconSource"],
+                json!({"nodeId":"owner-node","repository":"owner/repo","cwd":"/srv/repo","icon":"assets/brand.svg"})
+            );
+        }
+        // An absent cached project must not erase the user's selection.
+        s.db.execute("DELETE FROM projects WHERE id=?1", [ids[1]])
+            .unwrap();
+        let selection = s.call(&json!({"op":"projectSelection"})).unwrap();
+        assert!(selection["items"].as_array().unwrap().contains(
+            &json!({"id":ids[1],"title":ids[1],"path":"","environment":"","iconPath":null})
+        ));
+    }
+    #[test]
+    fn project_selection_reads_only_selected_projects() {
+        let mut s = store();
+        s.call(&json!({"op":"write","projectSelection":["p","offline"]}))
+            .unwrap();
+        steps(&s);
+        let expected = s.call(&json!({"op":"projectSelection"})).unwrap();
+        let before = steps(&s);
+        s.call(&json!({"op":"write","projects":(0..10000).map(|i|json!({"id":format!("unrelated-{i}"),"title":"Unrelated"})).collect::<Vec<_>>()})).unwrap();
+        steps(&s);
+        assert_eq!(s.call(&json!({"op":"projectSelection"})).unwrap(), expected);
+        let after = steps(&s);
+        println!(
+            "PROJECT_SELECTION_WORK {}",
+            json!({"beforeSteps":before,"afterSteps":after,"unrelatedProjectsAdded":10000})
+        );
+        assert!(
+            after < before + 100,
+            "Selection work grew from {before} to {after}"
+        );
     }
     #[test]
     fn multi_project_scopes_validate_and_preserve_unfiltered_and_singular_queries() {

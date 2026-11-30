@@ -96,7 +96,7 @@ public struct ProjectSidebar: View {
             ZStack {
                 VStack(spacing: 0) {
                     SidebarOutline(model: navigation, open: open, activate: activate, newChat: newChat).padding(.horizontal, 8)
-                    if let error = navigation.error { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
+                    if let error = navigation.error ?? navigation.projectSelectionSaveError { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
                     if navigation.hasMoreProjects { Button("More projects") { Task { await navigation.refresh(append: true) } }.buttonStyle(.plain).font(.caption).padding(8).disabled(navigation.isLoading) }
                 }.opacity(navigation.searchQuery.isEmpty ? 1 : 0).allowsHitTesting(navigation.searchQuery.isEmpty).accessibilityHidden(!navigation.searchQuery.isEmpty)
                 if !navigation.searchQuery.isEmpty {
@@ -108,7 +108,7 @@ public struct ProjectSidebar: View {
                                         .font(.system(size: 13)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(.top, 18)
                                 }
                             }
-                        if let error = navigation.searchError { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
+                        if let error = navigation.searchError ?? navigation.projectSelectionSaveError { Text(error).font(.caption).foregroundStyle(.red).padding(12) }
                     }.padding(.horizontal, 8)
                 }
             }

@@ -60,7 +60,7 @@ The sidebar uses 32-point project headers with trailing native disclosures, 36-p
 
 The project picker follows T3's compact 288-point dropdown: search first, 32-point rows, 16-point icons, and a selected-icon badge. It shrinks for short results; large lists scroll. Paths and environments remain searchable and appear in native tooltips and accessibility hints. Command and subagent pickers retain their 12-point detail lines.
 
-The project picker pins the current project above the unfiltered catalog, even when it is beyond the first page. Rust fetches that one project by its indexed ID; catalog paging keeps its original cursor and excludes the pinned duplicate. Search results still contain only matches.
+The project picker keeps selected projects in catalog order. Changing selection updates badges without reloading browsed pages; search results contain only matches.
 
 Project search matches contiguous text inside names, paths, and environment labels, including case and accent variants. It follows T3's query-length Unicode comparison windows: `roj` finds `Project`, `ha be` finds `Alpha Beta`, and `al be` does not. Pending searches preserve displayed rows until results arrive. Each completed query resets the native list's row-height cache; paging reuses the list and its visible rows. The search field keeps focus throughout.
 
@@ -97,7 +97,7 @@ A failed provider turn preserves its output and the sidebar's Failed state acros
 
 A local debug-build check with 50,000 saved sessions and 100,000 events measured 16.1 ms p95 for inspection and 22.0 ms p95 for a 100-event page after event 90,000, including CLI startup (30 samples each, warm filesystem cache). These measure registry reads, not network latency or provider response time.
 
-Open the store with `try await HistoryStore(path: path)`, create `NavigationModel` and `ConversationModel`, then pass the models to `HeyCodeWindow`. Set `conversation.actions` to the orchestrator’s send, stop, goal, and new-thread handlers. Each action receives the exact conversation/project ID. Send delivery is `send`, `steer`, or `queue`; Claude active replies queue. Controls do not start providers themselves.
+Open the store with `try await HistoryStore(path: path)`, create `NavigationModel` and `ConversationModel`, then pass the models to `HeyCodeWindow`. Call `navigation.restoreProjectSelection()` for the initial catalog and await `navigation.flushProjectSelection()` before shutdown. Selection is stored by exact project ID in that database; cached metadata and missing IDs survive offline owners. Later scope changes save asynchronously, while metadata refreshes and paging do not rewrite the selection. The fixture app starts with all projects. Set `conversation.actions` to the orchestrator’s send, stop, goal, and new-thread handlers. Each action receives the exact conversation/project ID. Send delivery is `send`, `steer`, or `queue`; Claude active replies queue. Controls do not start providers themselves.
 
 Stop callbacks request interruption; returning from the callback is only acknowledgement. Publish an inactive thread status and call `conversation.refreshLatest()` to confirm completion. Retries can overlap a delayed callback, so hosts should make interruption idempotent; older callbacks cannot clear a newer request or overwrite its error. The current thread metadata does not carry a run ID, so hosts must publish the inactive transition before starting a replacement run in the same conversation.
 

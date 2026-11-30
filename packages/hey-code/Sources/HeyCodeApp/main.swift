@@ -56,9 +56,13 @@ import HeyCode
             }
             let window = HeyCodeWindow(navigation: navigation, conversation: conversation); self.window = window
             window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
-            await navigation.refresh()
-            if value("--fixture") != nil { navigation.selectedThreadID = "core-0"; await conversation.open("core-0") }
-            else if let first = navigation.groups.first?.threads.first?.thread { navigation.selectedThreadID = first.id; await conversation.open(first.id) }
+            if value("--fixture") != nil {
+                await navigation.refresh()
+                navigation.selectedThreadID = "core-0"; await conversation.open("core-0")
+            } else {
+                await navigation.restoreProjectSelection()
+                if navigation.selectedThreadID == nil, let first = navigation.groups.first?.threads.first?.thread { navigation.selectedThreadID = first.id; await conversation.open(first.id) }
+            }
             if let execution {
                 executionDiscovery = Task {
                     var targetError: String?
@@ -102,6 +106,7 @@ import HeyCode
             if let output = value("--screenshots") {
                 try await screenshots(output, store: store)
                 try await conversation.flushDrafts()
+                try await navigation.flushProjectSelection()
                 exit(EXIT_SUCCESS)
             }
         } catch { fputs("hey-code: \(error.localizedDescription)\n", stderr); exit(EXIT_FAILURE) } }
@@ -112,6 +117,7 @@ import HeyCode
         Task {
             do {
                 try await conversation.flushDrafts()
+                try await navigation?.flushProjectSelection()
                 executionRecovery?.cancel(); executionDiscovery?.cancel(); historySynchronization?.cancel()
                 conversation.suspendExecutionPolling()
                 await executionDiscovery?.value
