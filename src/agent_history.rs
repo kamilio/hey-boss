@@ -82,7 +82,9 @@ fn spool(state: &Path) -> Result<Connection> {
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS scans(id TEXT PRIMARY KEY,provider TEXT NOT NULL,roots TEXT NOT NULL,touched INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS entries(sequence INTEGER PRIMARY KEY AUTOINCREMENT,scan TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,path TEXT NOT NULL,directory INTEGER NOT NULL,expanded INTEGER NOT NULL DEFAULT 0);
-        CREATE INDEX IF NOT EXISTS history_entries ON entries(scan,sequence);")?;
+        CREATE INDEX IF NOT EXISTS history_entries ON entries(scan,sequence);
+        CREATE INDEX IF NOT EXISTS history_files ON entries(scan,sequence) WHERE directory=0;
+        CREATE INDEX IF NOT EXISTS history_directories ON entries(scan,sequence) WHERE directory=1 AND expanded=0;")?;
     Ok(db)
 }
 fn source(provider: &str, path: &Path, meta: &fs::Metadata) -> Value {
@@ -109,7 +111,7 @@ fn list(
             "INSERT INTO scans(id,provider,roots,touched) VALUES(?1,?2,?3,?4)",
             params![scan, provider, roots_json, now],
         )?;
-        for root in roots {
+        for root in roots.iter().rev() {
             tx.execute(
                 "INSERT INTO entries(scan,path,directory) VALUES(?1,?2,1)",
                 params![
@@ -146,68 +148,69 @@ fn list(
         (scan.to_owned(), after)
     };
     let mut sources = vec![];
-    let mut expanded = false;
+    let mut progress = None;
     for _ in 0..128 {
-        let next: Option<(i64,String,bool,bool)> = tx.query_row("SELECT sequence,path,directory,expanded FROM entries WHERE scan=?1 AND sequence>?2 ORDER BY sequence LIMIT 1",params![scan,after],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-        let Some((sequence, path, directory, was_expanded)) = next else {
-            break;
-        };
-        let path = Path::new(&path);
-        if directory {
-            if expanded {
-                break;
-            }
-            if !was_expanded {
-                // No sort or repeated full directory read on subsequent pages. A wide
-                // directory is streamed into SQLite once; later requests page its index.
-                match safe_open(roots, path, true) {
-                    Ok(_) => {
-                        let mut insert = tx.prepare_cached(
-                            "INSERT INTO entries(scan,path,directory) VALUES(?1,?2,?3)",
-                        )?;
-                        for entry in fs::read_dir(path)? {
-                            let entry = entry?;
-                            let kind = entry.file_type()?;
-                            if kind.is_dir()
-                                || kind.is_file()
-                                    && entry.path().extension().is_some_and(|s| s == "jsonl")
-                            {
-                                let path = entry.path();
-                                if let Some(path) = path.to_str() {
-                                    insert.execute(params![scan, path, kind.is_dir()])?;
-                                }
-                            }
-                        }
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
-                tx.execute(
-                    "UPDATE entries SET expanded=1 WHERE sequence=?1",
-                    [sequence],
-                )?;
-            }
-            expanded = true;
-        } else if !directory {
+        let next: Option<(i64,String)> = tx.query_row("SELECT sequence,path FROM entries WHERE scan=?1 AND directory=0 AND sequence>?2 ORDER BY sequence LIMIT 1",params![scan,after],|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if let Some((sequence, path)) = next {
+            let path = Path::new(&path);
             match safe_open(roots, path, false) {
                 Ok(file) => sources.push(source(provider, path, &file.metadata()?)),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
+            after = sequence;
+            if sources.len() == 64 {
+                break;
+            }
+            continue;
         }
-        after = sequence;
-        if sources.len() == 64 {
+        if progress.is_some() || !sources.is_empty() {
             break;
         }
+        // Descend into the newest child before its siblings. Files append after
+        // the saved numeric cursor even when their directory precedes it.
+        let directory: Option<(i64,String)> = tx.query_row("SELECT sequence,path FROM entries WHERE scan=?1 AND directory=1 AND expanded=0 ORDER BY sequence DESC LIMIT 1",[&scan],|r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let Some((sequence, path)) = directory else {
+            break;
+        };
+        let path = Path::new(&path);
+        // Each directory is streamed into SQLite once; later requests page its index.
+        match safe_open(roots, path, true) {
+            Ok(_) => {
+                let mut insert =
+                    tx.prepare_cached("INSERT INTO entries(scan,path,directory) VALUES(?1,?2,?3)")?;
+                for entry in fs::read_dir(path)? {
+                    let entry = entry?;
+                    let kind = entry.file_type()?;
+                    if kind.is_dir()
+                        || kind.is_file() && entry.path().extension().is_some_and(|s| s == "jsonl")
+                    {
+                        let path = entry.path();
+                        if let Some(path) = path.to_str() {
+                            insert.execute(params![scan, path, kind.is_dir()])?;
+                        }
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        tx.execute(
+            "UPDATE entries SET expanded=1 WHERE sequence=?1",
+            [sequence],
+        )?;
+        // Empty descents still advance the opaque cursor. This field is not
+        // required on input: retries can explore further without skipping files.
+        progress = Some(sequence);
     }
     let more: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM entries WHERE scan=?1 AND sequence>?2)",
+        "SELECT EXISTS(SELECT 1 FROM entries WHERE scan=?1 AND directory=0 AND sequence>?2) OR EXISTS(SELECT 1 FROM entries WHERE scan=?1 AND directory=1 AND expanded=0)",
         params![scan, after],
         |r| r.get(0),
     )?;
     tx.commit()?;
     Ok(
-        json!({"ok":true,"node_id":node,"sources":sources,"cursor":{"scan":scan,"after":after},"has_more":more}),
+        json!({"ok":true,"node_id":node,"sources":sources,"cursor":{"scan":scan,"after":after,"progress":progress},"has_more":more}),
     )
 }
 
@@ -465,12 +468,6 @@ mod tests {
         let mut paths = vec![];
         loop {
             let page = f.list(cursor.clone());
-            let replay = f.list(if cursor.is_null() {
-                json!({"scan":page["cursor"]["scan"],"after":0})
-            } else {
-                cursor
-            });
-            assert_eq!(page, replay);
             paths.extend(
                 page["sources"]
                     .as_array()
@@ -538,8 +535,10 @@ mod tests {
             .unwrap(),
             4097
         );
-        let plan:String=db.query_row("EXPLAIN QUERY PLAN SELECT sequence,path,directory,expanded FROM entries WHERE scan=?1 AND sequence>?2 ORDER BY sequence LIMIT 1",params![cursor["scan"].as_str().unwrap(),0],|r|r.get(3)).unwrap();
-        assert!(plan.contains("history_entries"), "{plan}");
+        let plan:String=db.query_row("EXPLAIN QUERY PLAN SELECT sequence,path FROM entries WHERE scan=?1 AND directory=0 AND sequence>?2 ORDER BY sequence LIMIT 1",params![cursor["scan"].as_str().unwrap(),0],|r|r.get(3)).unwrap();
+        assert!(plan.contains("history_files"), "{plan}");
+        let plan:String=db.query_row("EXPLAIN QUERY PLAN SELECT sequence,path FROM entries WHERE scan=?1 AND directory=1 AND expanded=0 ORDER BY sequence DESC LIMIT 1",[cursor["scan"].as_str().unwrap()],|r|r.get(3)).unwrap();
+        assert!(plan.contains("history_directories"), "{plan}");
         durations.sort();
         eprintln!(
             "HISTORY_DISCOVERY files=4096 first_ms={:.2} page_p95_ms={:.2} pages={}",
@@ -550,6 +549,91 @@ mod tests {
         let terminal = f.list(cursor);
         assert_eq!(terminal["sources"], json!([]));
         assert_eq!(terminal["has_more"], false);
+    }
+    #[test]
+    fn history_nested_sibling_directories_reach_sources_in_three_pages_and_preserve_retries() {
+        let f = Fixture::new();
+        for n in 0..1024 {
+            let directory = f.roots[0].join(format!("project-{n}/session"));
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("session.jsonl"), b"{}\n").unwrap();
+        }
+        for retry_empty_pages in [false, true] {
+            let mut cursor = Value::Null;
+            let mut previous_response_cursor = Value::Null;
+            let mut paths = std::collections::HashSet::new();
+            let mut pages = 0;
+            let mut first_source = None;
+            loop {
+                let page = f.list(cursor.clone());
+                pages += 1;
+                let sources = page["sources"].as_array().unwrap();
+                assert!(sources.len() <= 64);
+                if !sources.is_empty() {
+                    first_source.get_or_insert(pages);
+                }
+                for source in sources {
+                    assert!(paths.insert(source["path"].as_str().unwrap().to_owned()));
+                }
+                if retry_empty_pages {
+                    // A legacy cursor omits progress. Ignore the retry reply to
+                    // simulate a lost response: its files must still be reachable.
+                    let retry_cursor = if cursor.is_null() {
+                        json!({"scan":page["cursor"]["scan"],"after":0})
+                    } else {
+                        cursor.clone()
+                    };
+                    let retry = f.list(retry_cursor);
+                    if !sources.is_empty() {
+                        assert_eq!(retry["sources"], page["sources"]);
+                        assert_eq!(retry["cursor"]["after"], page["cursor"]["after"]);
+                    }
+                }
+                assert_ne!(page["cursor"], previous_response_cursor);
+                previous_response_cursor = page["cursor"].clone();
+                if page["has_more"] == false {
+                    break;
+                }
+                // The client may reconstruct only the original two fields.
+                cursor = json!({"scan":page["cursor"]["scan"],"after":page["cursor"]["after"]});
+            }
+            assert_eq!(paths.len(), 1024);
+            assert!(first_source.unwrap() <= 3, "{first_source:?}");
+            let db = spool(&f.state).unwrap();
+            let counts: (i64, i64) = db
+                .query_row(
+                    "SELECT count(*),sum(directory=1 AND expanded=1) FROM entries WHERE scan=?1",
+                    [cursor["scan"].as_str().unwrap()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(counts, (3073, 2049));
+        }
+    }
+    #[test]
+    fn history_discovery_visits_preferred_root_before_archives() {
+        let mut f = Fixture::new();
+        let archive = f.temp.path().join("archives");
+        fs::create_dir(&archive).unwrap();
+        fs::write(f.roots[0].join("active.jsonl"), b"{}\n").unwrap();
+        fs::write(archive.join("archived.jsonl"), b"{}\n").unwrap();
+        f.roots.push(archive);
+        let first = f.list(Value::Null);
+        assert!(
+            first["sources"][0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("active.jsonl")
+        );
+        assert_eq!(first["has_more"], true);
+        let next = f.list(json!({"scan":first["cursor"]["scan"],"after":first["cursor"]["after"]}));
+        assert!(
+            next["sources"][0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("archived.jsonl")
+        );
+        assert_eq!(next["has_more"], false);
     }
     #[test]
     fn history_spool_keeps_retry_cursors_and_removes_idle_passes() {
