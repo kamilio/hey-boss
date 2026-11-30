@@ -76,23 +76,26 @@ import HeyCode
                             await navigation.refresh(projects: navigation.selectedProjects)
                             targetError = error.localizedDescription; navigation.error = targetError
                         }
+                        // Resolve configured project ownership before importing the first history page.
+                        if historySynchronization == nil, !Task.isCancelled {
+                            historySynchronization = Task {
+                                var historyError: String?
+                                while !Task.isCancelled {
+                                    let update = await execution.synchronizeHistory()
+                                    if update.changed {
+                                        await navigation.refresh(projects: navigation.selectedProjects)
+                                        await conversation.refreshLatest()
+                                    }
+                                    if let error = update.error { historyError = error; navigation.error = error }
+                                    else {
+                                        if navigation.error == historyError { navigation.error = nil }
+                                        historyError = nil
+                                    }
+                                    try? await Task.sleep(for: .milliseconds(500))
+                                }
+                            }
+                        }
                         try? await Task.sleep(for: .seconds(30))
-                    }
-                }
-                historySynchronization = Task {
-                    var historyError: String?
-                    while !Task.isCancelled {
-                        let update = await execution.synchronizeHistory()
-                        if update.changed {
-                            await navigation.refresh(projects: navigation.selectedProjects)
-                            await conversation.refreshLatest()
-                        }
-                        if let error = update.error { historyError = error; navigation.error = error }
-                        else {
-                            if navigation.error == historyError { navigation.error = nil }
-                            historyError = nil
-                        }
-                        try? await Task.sleep(for: .milliseconds(500))
                     }
                 }
                 executionRecovery = Task {

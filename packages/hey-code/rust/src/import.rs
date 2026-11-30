@@ -619,7 +619,12 @@ fn project_record(
             cursor.title_set = true;
             project
         } else if node.is_empty() {
-            format!("local:{cwd}")
+            let configured = if owner.is_empty() {
+                None
+            } else {
+                tx.query_row("SELECT project_id FROM execution_targets WHERE node_id=?1 AND cwd=?2 AND local_files=1 ORDER BY available DESC,project_id LIMIT 1", params![owner,cwd], |r| r.get::<_,String>(0)).optional()?
+            };
+            configured.unwrap_or_else(|| format!("local:{cwd}"))
         } else {
             tx.query_row("SELECT project_id FROM execution_targets WHERE node_id=?1 AND cwd=?2 ORDER BY available DESC,project_id LIMIT 1", params![node,cwd], |r| r.get::<_,String>(0)).optional()?.unwrap_or_else(|| format!("remote:project:{}", json!([node,cwd])))
         };
@@ -957,6 +962,137 @@ mod tests {
         store.call(&json!({"op":"applyExecutionEvents","threadId":id,"response":{"session":id,"cursor":1,"events":[{"sequence":1,"event":{"Message":{"role":"assistant","text":"Native reply"}}}],"state":{"provider":provider,"session":{"provider":provider,"id":raw},"pending_requests":[]},"phase":"ready"}})).unwrap();
     }
 
+    #[test]
+    fn local_and_remote_imports_reuse_their_configured_owner_project() {
+        for provider in ["codex", "claude"] {
+            let f = Fixture::new();
+            let mut store = Store::open(&f.path("index.db")).unwrap();
+            store.call(&json!({"op":"executionTargets","items":[
+                {"id":"configured-local","host":"local","node_id":"local-owner","cwd":"/work/native","repository":"owner/repo","title":"Local checkout","local":true,"icon":"brand.svg"},
+                {"id":"configured-remote","host":"server","node_id":"remote-owner","cwd":"/work/native","repository":"owner/repo","title":"Remote checkout","local":false,"icon":"brand.svg"}
+            ]})).unwrap();
+            let records = if provider == "codex" {
+                vec![header("same"), message("user", "Saved history")]
+            } else {
+                vec![
+                    json!({"type":"user","uuid":"first","sessionId":"same","cwd":"/work/native","message":{"content":"Saved history"}}),
+                ]
+            };
+            for record in &records {
+                f.record("session.jsonl", record.clone());
+            }
+            let local = store.call(&json!({"op":"import","provider":provider,"path":f.path("session.jsonl"),"ownerNodeId":"local-owner"})).unwrap();
+            let data = jsonl(&records);
+            let source = remote("remote-owner", provider, "/logs/session.jsonl", data.len());
+            let cursor = prepare(&mut store, &source);
+            let remote = apply(&mut store, &source, &cursor, &data, data.len()).unwrap();
+            assert_ne!(local["threadId"], remote["threadId"]);
+            for (result, project, local) in [
+                (&local, "configured-local", true),
+                (&remote, "configured-remote", false),
+            ] {
+                let page = store
+                    .call(&json!({"op":"threads","projectId":project}))
+                    .unwrap();
+                assert_eq!(
+                    page["items"].as_array().unwrap().len(),
+                    1,
+                    "{provider}: {project}"
+                );
+                assert_eq!(page["items"][0]["id"], result["threadId"]);
+                let detail = store
+                    .call(&json!({"op":"thread","id":result["threadId"]}))
+                    .unwrap();
+                assert_eq!(detail["project"]["id"], project);
+                assert_eq!(detail["project"]["localFilesAvailable"], local);
+                assert_eq!(detail["project"]["iconSource"]["icon"], "brand.svg");
+                let execution = store.call(&json!({"op":"bindExecution","threadId":result["threadId"],"session":format!("resume-{project}")})).unwrap();
+                assert_eq!(
+                    execution["execution"]["host"],
+                    if local { "local" } else { "remote-owner" }
+                );
+                assert_eq!(execution["execution"]["launch"]["resume"]["id"], "same");
+                assert_eq!(execution["execution"]["launch"]["cwd"], "/work/native");
+            }
+            assert_eq!(store.call(&json!({"op":"stats"})).unwrap()["projects"], 2);
+        }
+    }
+    #[test]
+    fn local_import_requires_exact_verified_owner_cwd_and_local_files() {
+        for (owner, target_node, cwd, local, matched) in [
+            (None, "owner", "/work/native", true, false),
+            (Some(""), "owner", "/work/native", true, false),
+            (Some("other"), "owner", "/work/native", true, false),
+            (Some("owner"), "owner", "/work/other", true, false),
+            (Some("owner"), "owner", "/work/native", false, false),
+            (Some("owner"), "owner", "/work/native", true, true),
+        ] {
+            let f = Fixture::new();
+            let mut store = Store::open(&f.path("index.db")).unwrap();
+            store.call(&json!({"op":"executionTargets","items":[{"id":"configured","host":"local","node_id":target_node,"cwd":cwd,"title":"Configured","local":local}]})).unwrap();
+            f.record("session.jsonl", header("saved"));
+            let mut request =
+                json!({"op":"import","provider":"codex","path":f.path("session.jsonl")});
+            if let Some(owner) = owner {
+                request["ownerNodeId"] = json!(owner);
+            }
+            let result = store.call(&request).unwrap();
+            let detail = store
+                .call(&json!({"op":"thread","id":result["threadId"]}))
+                .unwrap();
+            assert_eq!(
+                detail["project"]["id"],
+                if matched {
+                    "configured"
+                } else {
+                    "local:/work/native"
+                },
+                "{owner:?}/{target_node}/{cwd}/{local}"
+            );
+            assert_eq!(detail["project"]["localFilesAvailable"], true);
+        }
+    }
+    #[test]
+    fn late_local_inventory_preserves_saved_project_draft_and_binding() {
+        let f = Fixture::new();
+        let mut store = Store::open(&f.path("index.db")).unwrap();
+        f.record("old.jsonl", header("old"));
+        f.record("old.jsonl", message("user", "Old saved history"));
+        let request = json!({"op":"import","provider":"codex","path":f.path("old.jsonl"),"ownerNodeId":"owner"});
+        let old = store.call(&request).unwrap()["threadId"].clone();
+        store
+            .call(&json!({"op":"write","drafts":[{"threadId":old,"text":"Unsent reply"}]}))
+            .unwrap();
+        store.call(&json!({"op":"executionTargets","items":[{"id":"configured","host":"local","node_id":"owner","cwd":"/work/native","title":"Configured","local":true}]})).unwrap();
+        f.record("old.jsonl", message("assistant", "Later history"));
+        assert_eq!(store.call(&request).unwrap()["threadId"], old);
+        assert_eq!(
+            store.call(&json!({"op":"thread","id":old})).unwrap()["project"]["id"],
+            "local:/work/native"
+        );
+        assert_eq!(
+            store.call(&json!({"op":"draft","threadId":old})).unwrap()["text"],
+            "Unsent reply"
+        );
+        let bound = store
+            .call(&json!({"op":"bindExecution","threadId":old,"session":"saved-binding"}))
+            .unwrap();
+        assert_eq!(store.call(&request).unwrap()["stopped"], true);
+        assert_eq!(
+            store
+                .call(&json!({"op":"threadExecution","threadId":old}))
+                .unwrap()["execution"],
+            bound["execution"]
+        );
+        f.record("new.jsonl", header("new"));
+        let new = store.call(&json!({"op":"import","provider":"codex","path":f.path("new.jsonl"),"ownerNodeId":"owner"})).unwrap();
+        assert_eq!(
+            store
+                .call(&json!({"op":"thread","id":new["threadId"]}))
+                .unwrap()["project"]["id"],
+            "configured"
+        );
+    }
     #[test]
     fn native_first_history_reuses_exact_owner_reference_without_reimporting_messages() {
         for provider in ["codex", "claude"] {
