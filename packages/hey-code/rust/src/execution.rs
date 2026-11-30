@@ -48,6 +48,24 @@ pub(super) fn schema(tx: &Transaction<'_>) -> Result<()> {
     if !has_icon {
         tx.execute_batch("ALTER TABLE execution_targets ADD COLUMN icon TEXT")?;
     }
+    for (column, definition) in [
+        ("node_id", "TEXT NOT NULL DEFAULT ''"),
+        ("ready", "INTEGER NOT NULL DEFAULT 1"),
+    ] {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('imported_sessions') WHERE name=?1)",
+            [column],
+            |r| r.get(0),
+        )?;
+        if !present {
+            tx.execute_batch(&format!(
+                "ALTER TABLE imported_sessions ADD COLUMN {column} {definition}"
+            ))?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS execution_target_owner_cwd ON execution_targets(node_id,cwd)",
+    )?;
     tx.execute_batch("CREATE TRIGGER IF NOT EXISTS execution_target_icon_update AFTER UPDATE OF icon,node_id,repository,cwd ON execution_targets
         WHEN old.icon IS NOT new.icon OR old.node_id IS NOT new.node_id OR old.repository IS NOT new.repository OR old.cwd IS NOT new.cwd BEGIN
             INSERT INTO project_revisions(id,revision) VALUES(new.project_id,(SELECT COALESCE(MAX(revision),0)+1 FROM project_revisions)) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision;
@@ -331,20 +349,32 @@ impl Store {
         if effort.is_some() && overridden && provider != "codex" {
             return Err("This provider does not support a reasoning effort selection".into());
         }
-        let imported: Option<(String, Option<String>)> = tx
+        let imported: Option<(String, Option<String>, String, bool)> = tx
             .query_row(
-                "SELECT cwd,reference FROM imported_sessions WHERE thread_id=?1",
+                "SELECT cwd,reference,node_id,ready FROM imported_sessions WHERE thread_id=?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
         if parent.is_some() && imported.is_none() {
             return Err("This subagent has no independently verified resume identity".into());
         }
-        let (host, node, cwd, resume) = if let Some((cwd, reference)) = imported {
+        let (host, node, cwd, resume) = if let Some((cwd, reference, node, ready)) = imported {
+            if !ready {
+                return Err("This conversation is still importing its history. Finish the import before resuming it.".into());
+            }
             let reference = reference
                 .ok_or("This imported subagent cannot be resumed as its parent session")?;
-            ("local".to_owned(), String::new(), cwd, parse(reference))
+            (
+                if node.is_empty() {
+                    "local".to_owned()
+                } else {
+                    node.clone()
+                },
+                node,
+                cwd,
+                parse(reference),
+            )
         } else {
             let t = target(&tx, &project)?
                 .ok_or("Select a configured execution project before starting this chat")?;

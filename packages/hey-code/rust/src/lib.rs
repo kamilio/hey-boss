@@ -68,6 +68,19 @@ impl Store {
           CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(id UNINDEXED,title,project_key,parent_key);
           CREATE TRIGGER IF NOT EXISTS project_insert AFTER INSERT ON projects BEGIN INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;
           CREATE TRIGGER IF NOT EXISTS project_update AFTER UPDATE ON projects BEGIN DELETE FROM project_search WHERE rowid=old.rowid; INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;")?;
+        let has_source_length: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('imports') WHERE name='source_length')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_source_length {
+            tx.execute_batch(
+                "ALTER TABLE imports ADD COLUMN source_length INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS import_file_identity ON imports(provider,device,inode)",
+        )?;
         let has_icon: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='icon_path')",
             [],
@@ -169,6 +182,9 @@ impl Store {
             | "applyExecutionEvents" => self.execution(request),
             "write" => self.write(request),
             "import" => self.import(request),
+            "prepareImport" => self.prepare_import(request),
+            "applyImport" => self.apply_import(request),
+            "importSource" => self.import_source(request),
             "projects" => self.projects(request),
             "projectChanges" => self.project_changes(request),
             "project" => {
@@ -388,7 +404,7 @@ impl Store {
             Ok((json!({"id":r.get::<_,String>(0)?,"projectId":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"provider":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"updatedAt":r.get::<_,i64>(5)?,"goal":goal.and_then(|g|serde_json::from_str::<Value>(&g).ok()),"parentId":r.get::<_,Option<String>>(7)?,"model":r.get::<_,Option<String>>(8)?,"effort":r.get::<_,Option<String>>(9)?}),project,r.get::<_,Option<String>>(15)?))
         }).optional()?.unwrap_or((Value::Null, Value::Null, None));
         if !value.is_null() {
-            value["canExecute"]=json!(self.db.query_row("SELECT parent_id IS NULL OR EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id AND i.reference IS NOT NULL) FROM threads t WHERE id=?1",[id],|r|r.get::<_,bool>(0))?);
+            value["canExecute"]=json!(self.db.query_row("SELECT (parent_id IS NULL OR EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id AND i.reference IS NOT NULL)) AND NOT EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id AND i.ready=0) FROM threads t WHERE id=?1",[id],|r|r.get::<_,bool>(0))?);
             value["canConfigureProvider"] = json!(execution::can_configure_provider(&self.db, id)?);
         }
         self.project_local_files(&mut project, "id")?;
@@ -489,13 +505,18 @@ pub unsafe extern "C" fn hc_call(store: *mut Store, request: *const c_char) -> *
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let input = unsafe { CStr::from_ptr(request) }.to_bytes();
-        if input.len() > 16 * 1024 * 1024 {
-            return response(Err("Request exceeds 16 MiB".into()));
+        if input.len() > 24 * 1024 * 1024 {
+            return response(Err("Request exceeds 24 MiB".into()));
         }
         response(
-            serde_json::from_slice(input)
+            serde_json::from_slice::<Value>(input)
                 .map_err(Into::into)
-                .and_then(|v| unsafe { &mut *store }.call(&v)),
+                .and_then(|v| {
+                    if input.len() > 16 * 1024 * 1024 && v["op"] != "applyImport" {
+                        return Err("Request exceeds 16 MiB".into());
+                    }
+                    unsafe { &mut *store }.call(&v)
+                }),
         )
     }))
     .unwrap_or_else(|_| response(Err("Core operation failed".into())))

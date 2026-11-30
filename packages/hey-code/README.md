@@ -110,10 +110,15 @@ The build also produces a Rust importer. Pass specific files or provider session
 ```sh
 packages/hey-code/.build/rust/release/hey-code-import /absolute/path/history.db codex "$HOME/.codex/sessions"
 packages/hey-code/.build/rust/release/hey-code-import /absolute/path/history.db claude "$HOME/.claude/projects"
+packages/hey-code/.build/rust/release/hey-code-import /absolute/path/history.db codex --host NODE
 packages/hey-code/.build/release/hey-code --database /absolute/path/history.db
 ```
 
+`--host NODE` discovers that owner's provider logs; append an absolute owner-side file path to import one source. The native app discovers local and configured-server history in the background. Discovery pages contain at most 64 sources; remote reads carry at most 1 MiB. Local imports use Rust file reads. Separate background tasks keep slow servers from delaying chat controls.
+
 The importer groups sessions by working directory and keeps subagent transcripts separate. It reads public messages, tools, and reasoning; encrypted reasoning and binary attachments are not copied. Saved logs do not prove live execution, so imported sessions start idle. Existing host-owned status and goals survive imports.
+
+Remote history retains its owning node and exact provider session ID. Before resuming, the app finishes importing committed records; subsequent updates come from the durable execution journal. Same-filesystem archive moves preserve the cursor and conversation. Identical session IDs on different nodes remain separate.
 
 Newly read Codex turn-context records and Claude assistant records supply their model and effort. The importer publishes the latest settings once per batch and ignores forwarded child/synthetic model metadata. An explicit host model/effort write takes ownership of both settings, preventing later imports from undoing the user's choice. Existing indexed files gain this metadata when new records arrive; unchanged logs are not rescanned by the schema migration.
 
