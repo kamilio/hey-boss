@@ -55,7 +55,7 @@ function outbox() {
       if(item.chat!==chat) { await switchConversation('open',{chat:item.chat}); }
       else { text($('notice'),''); delete item.error; localStorage.setItem(queuePrefix+item.id,JSON.stringify(item)); outbox(); await flushQueue(); }
     }catch(e){notice(e);}};
-    const cancel=row.lastChild; text(cancel,'Cancel'); cancel.disabled=item.chat!==chat;
+    const cancel=row.lastChild; text(cancel,'Cancel'); cancel.disabled=false;
     cancel.setAttribute('aria-label','Cancel queued message');
     cancel.onclick=async()=>{cancel.disabled=true;try{
       await navigator.locks.request('conversation-send',async()=>{
@@ -74,16 +74,16 @@ function outbox() {
   for(const row of old.values())row.remove();
 }
 async function flushQueue() {
-  if(sending || !connected || !snapshot?.queuedSend || !snapshot.canSend || $('pair').open) return;
+  if(sending || !connected || !snapshot?.queuedSend || $('pair').open) return;
   sending=true;
   try {
     await navigator.locks.request('conversation-send',{ifAvailable:true},async lock=>{
       if(!lock) return;
-      const item=queued().find(item=>item.chat===chat);
-      if(!item || item.error) return;
+      for(const item of queued()) {
+      if(item.error) continue;
       try {
-        const state=await api('state');
-        if(state.chat!==item.chat || !state.canSend || !state.queuedSend) return;
+        const state=await api('state',{chat:item.chat});
+        if(state.chat!==item.chat || !state.canSend || !state.queuedSend) continue;
         const result=await api('send',{chat:item.chat,text:item.text,message:item.id});
         if(result.accepted?.toLowerCase()!==item.id) throw Error('The Mac did not confirm this queued message. Update Hey Boss before retrying.');
         localStorage.removeItem(queuePrefix+item.id);
@@ -93,6 +93,8 @@ async function flushQueue() {
       }
       await refresh().catch(e=>notice(e,true));
       outbox();
+      break;
+      }
     });
   } catch(e) { notice(e); }
   finally { sending=false; }
@@ -157,7 +159,7 @@ async function refresh() {
     catch { notice(Error('Could not read the saved draft on this device.')); }
   }
   chat = s.chat; snapshot = s;
-  try { localStorage.setItem('conversation-chat',chat); } catch { notice(Error('Could not save on this device.')); }
+  try { sessionStorage.setItem('conversation-chat',chat); localStorage.setItem('conversation-chat',chat); } catch { notice(Error('Could not save on this device.')); }
   const v = s.voice, mine = !!voice && s.mine;
   $('empty').hidden = v.phase!=='idle' || s.end>0;
   text($('status'), v.approval ? (mine ? 'Approval needed' : 'Approve on your Mac') : v.phase === 'idle' ? (v.detail || 'Ready') : v.message);
@@ -187,7 +189,7 @@ async function refresh() {
       $('caption').append(heard,s.passage.slice(s.spoken));
     }
   }
-  $('approval').hidden = !mine || !s.approval;
+  $('approval').hidden = !s.approval;
   if (s.approval) text($('approval').querySelector('pre'),s.approval.text);
   if (s.messages) {
     $('empty').querySelector('h1').textContent = s.heading || 'Start a conversation';
@@ -324,7 +326,15 @@ async function switchConversation(action, fields={}) {
     for(const node of v.nodes) { try { node.stop(); } catch {} }
     v.nodes.clear();v.segments=[];v.received=v.played;v.end=v.ctx.currentTime;
   }
-  try { await api(action,fields); before=null; rendered=null; }
+  try {
+    saveDraft();
+    const result=await api(action,fields);
+    if(result.chat && result.chat!==chat) {
+      chat=result.chat; $('draft').value=localStorage.getItem(draftKey(chat)) || '';
+      if(v)resetVoiceChat(v);
+    }
+    before=null; rendered=null;
+  }
   finally {
     if(v) v.switching=false;
     await refresh();
@@ -643,7 +653,7 @@ addEventListener('online',()=>{if(voice)pump(voice);void refresh().catch(e=>noti
 addEventListener('storage',()=>{outbox();void flushQueue();});
 try {
   stopping=sessionStorage.getItem('conversation-voice');
-  chat=localStorage.getItem('conversation-chat');
+  chat=sessionStorage.getItem('conversation-chat') || localStorage.getItem('conversation-chat');
   $('draft').value=localStorage.getItem(draftKey(chat)) || '';
   connection(); outbox();
 } catch { notice(Error('Could not read saved messages on this device.')); }

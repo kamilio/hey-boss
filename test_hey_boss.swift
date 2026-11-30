@@ -138,6 +138,9 @@ func audit() {
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_PRESENTATION"] {
         app.finishLaunching(); try! auditPhonePresentation(root); return
     }
+    if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PARALLEL_CHATS"] {
+        app.finishLaunching(); try! auditParallelChats(root); return
+    }
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_CHAT_MANAGEMENT"] {
         app.finishLaunching(); auditChatManagement(root); return
     }
@@ -5160,6 +5163,50 @@ func auditConversationSessions(_ path: String) throws {
 }
 
 @available(macOS 26, *)
+func auditParallelChats(_ path: String) throws {
+    let desktop = VoiceConversation(cli:"/usr/bin/false",saveURL:URL(fileURLWithPath:path).appendingPathComponent("current.json"))
+    let sessions = VoiceConversation.Sessions(desktop)
+    defer { for chat in sessions.active { chat.stop("Audit finished") } }
+    func request(_ action: String, _ fields:[String:Any] = [:]) throws -> PhoneRequest {
+        try JSONDecoder().decode(PhoneRequest.self,from:JSONSerialization.data(withJSONObject:fields.merging(["action":action]) { _,n in n }))
+    }
+    func call(_ action:String, _ fields:[String:Any] = [:]) throws -> [String:Any] { try sessions.phone(request(action,fields)) }
+    func active(_ id:String) throws -> VoiceConversation {
+        try sessions.active.first { try $0.phone(request("state"))["chat"] as? String == id }!
+    }
+    desktop.input.stringValue = "Keep the Mac draft"
+    precondition(desktop.beginSession()); desktop.state(.thinking,"Desktop reply")
+    let a = try call("new")["chat"] as! String, b = try call("new")["chat"] as! String
+    precondition(a != b && sessions.current === desktop && desktop.input.stringValue == "Keep the Mac draft")
+    _ = try call("send",["chat":a,"message":UUID().uuidString,"text":"First phone conversation"])
+    _ = try call("send",["chat":b,"message":UUID().uuidString,"text":"Second phone conversation"])
+    let first = try active(a), second = try active(b)
+    let wireA = Pipe(), wireB = Pipe()
+    first.process = Process(); first.writer = wireA.fileHandleForWriting
+    second.process = Process(); second.writer = wireB.fileHandleForWriting
+    precondition(first.phase == .thinking && second.phase == .thinking && desktop.phase == .thinking)
+    precondition(try! call("state",["chat":a])["chat"] as? String == a)
+    _ = try call("open",["chat":b])
+    precondition(sessions.current === desktop && desktop.input.stringValue == "Keep the Mac draft")
+    first.event(["Approval":["id":"phone-approval","payload":["params":["command":"pwd"]]]])
+    precondition(try! call("state",["chat":a])["approval"] != nil && first.window.attachedSheet == nil)
+    _ = try call("allow",["chat":a,"text":"phone-approval"])
+    precondition(try! call("state",["chat":a])["approval"] == nil)
+    let voiceA = ReviewAudio(), voiceB = ReviewAudio()
+    voiceA.phoneSession = UUID(); voiceB.phoneSession = UUID()
+    first.connect(voiceA); second.connect(voiceB)
+    precondition((try? call("open",["chat":b,"session":voiceA.phoneSession!.uuidString])) == nil)
+    _ = try sessions.select(UUID(uuidString:a))
+    _ = try sessions.select(nil)
+    precondition(first.audio === voiceA && second.audio === voiceB, "Desktop navigation cannot move either phone's microphone")
+    _ = try call("stop",["chat":b,"session":voiceA.phoneSession!.uuidString])
+    precondition(first.audio == nil && second.audio === voiceB, "Stop routes to the owning session even after its tab switches")
+    _ = try call("stop",["chat":b,"session":voiceB.phoneSession!.uuidString])
+    precondition(try! call("state",["chat":a])["chat"] as? String == a)
+    print("PASS independent phone chats, simultaneous replies/voice, isolated approvals and desktop selection")
+}
+
+@available(macOS 26, *)
 func auditPhonePresentation(_ path: String) throws {
     let root = URL(fileURLWithPath: path)
     let desktop = VoiceConversation(cli: "/usr/bin/false", saveURL: root.appendingPathComponent("desktop/current.json"))
@@ -5246,7 +5293,7 @@ func auditPhone(_ path: String) throws {
         var p: [String:Any] = ["action":action, "session":session, "generation":generation,"received":received,"played":played]
         if !id.isEmpty { p["chat"] = id }
         p.merge(fields) { _,n in n }
-        return try sessions.current.phone(JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject:p)))
+        return try sessions.phone(JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject:p)))
     }
     id = try call("state")["chat"] as! String
     let started = try call("start", ["duplex":true])
@@ -5309,7 +5356,8 @@ func auditPhone(_ path: String) throws {
     chat.receive(.began)
     chat.receive(.pcm(try Data(contentsOf: root.appendingPathComponent("first.pcm"))))
     precondition(chat.phase == .recording)
-    let next = try sessions.select(nil)
+    id = try call("new")["chat"] as! String
+    let next = sessions.active.first { $0 !== chat }!
     precondition(next.audio === microphone && chat.audio == nil && chat.phase == .decoding,
                  "Switch immediately while transcription continues in its original chat")
     id = try call("state")["chat"] as! String
@@ -5323,7 +5371,8 @@ func auditPhone(_ path: String) throws {
     chat.event(["InputAccepted":["message":oldState["turn"] as! String]])
     chat.event(["TurnCompleted":["status":"Completed","output":"Still an apple."]])
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.2))
-    let restored = try sessions.select(firstID)
+    _ = try call("open",["chat":firstID.uuidString])
+    let restored = chat
     precondition(restored.audio === microphone && restored.conversationHistory.last?["content"] == "Still an apple.",
                  "Returning to the old chat must restore its background reply without reopening the mic")
     id = firstID.uuidString

@@ -8287,6 +8287,47 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             chat.chatID = chat.selected; chat.sessions = self; chats[chat.selected] = chat
         }
         var active: [VoiceConversation] { chats.values.filter { $0.sessionLock != nil }.sorted { $0.selected.uuidString < $1.selected.uuidString } }
+        func phone(_ request: PhoneRequest) throws -> [String:Any] {
+            let source = request.session.flatMap { id in chats.values.first { $0.audio?.phoneSession == id } }
+            if ["exchange", "stop"].contains(request.action), let source { return try source.phone(request) }
+            let fresh = request.action == "new"
+            let id = fresh ? UUID() : request.chat ?? current.selected
+            let target: VoiceConversation
+            if let existing = chats[id] { target = existing }
+            else {
+                guard fresh || current.library.chats.contains(where: { $0.id == id && $0.archived != true }) else { throw StorageError(description:"Chat not found.") }
+                target = VoiceConversation(cli:current.cli, saveURL:current.saveURL, chat:id)
+                if fresh {
+                    target.restoreError = nil; target.clearTurns(); target.input.stringValue = ""
+                    target.directory = nil; target.selections = []; target.pendingCapture = nil; target.refreshScope()
+                }
+                guard target.restoreError == nil else { throw StorageError(description:target.restoreError!) }
+                target.library = current.library; target.sessions = self; chats[id] = target
+                if fresh {
+                    target.library.chats.insert(Chat(id:id,title:"New chat",workspace:"GPT-6.1 Sol",updated:Date()), at:0)
+                    guard target.save() else { chats.removeValue(forKey:id); throw StorageError(description:target.status.stringValue) }
+                }
+            }
+            if fresh || request.action == "open" {
+                if let source, source !== target, let audio = source.audio {
+                    guard target.audio == nil, target.pauseID == nil, target.terminal == nil else { throw StorageError(description:"Voice is already active in this conversation.") }
+                    guard target.beginSession() else { throw StorageError(description:target.status.stringValue) }
+                    do { try audio.resetInput(cli:source.cli) }
+                    catch { if target.phase == .idle { target.sessionLock = nil }; throw error }
+                    if source.recording != nil { source.endRecording("conversation switch") }
+                    source.audio = nil; source.heldReply = false; source.reading = false; source.playbackPaused = false; source.speech.removeAll()
+                    if let (label, _) = source.lit { source.highlight(label,nil) }
+                    audio.stopPlayback()
+                    let phase = target.phase
+                    target.connect(audio)
+                    if phase == .thinking || phase == .decoding { target.state(phase, phase == .thinking ? "Thinking…" : "Transcribing…") }
+                    if source.phase == .listening || (source.phase == .speaking && source.turnDone) { source.state(.idle,"Voice off") }
+                    retire(source)
+                }
+                return ["chat":id.uuidString]
+            }
+            return try target.phone(request)
+        }
         @discardableResult func select(_ id: UUID?, folder: URL? = nil, capture: Capture? = nil) throws -> VoiceConversation {
             let old = current, targetID = id ?? UUID()
             if targetID == old.selected { return old }
@@ -8300,18 +8341,20 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 target.clearTurns(); target.input.stringValue = ""; target.directory = folder
                 target.selections = []; target.pendingCapture = capture; target.refreshScope()
             }
-            if old.audio != nil, !target.beginSession() { throw StorageError(description: target.status.stringValue) }
+            let movingAudio = old.audio?.phoneSession == nil ? old.audio : nil
+            if movingAudio != nil, target.audio != nil { throw StorageError(description:"Voice is already active in this conversation.") }
+            if movingAudio != nil, !target.beginSession() { throw StorageError(description: target.status.stringValue) }
             // A failed handoff must not leave an idle, retained chat blocking upgrades.
             defer { if current !== target && target.phase == .idle { target.sessionLock = nil } }
             let visible = old.window.isVisible, key = old.window.isKeyWindow, frame = old.window.frame
-            if let audio = old.audio {
+            if let audio = movingAudio {
                 do { try audio.resetInput(cli: old.cli) }
                 catch { old.voiceFailed(error.localizedDescription); throw error }
             }
             current = target; chats[targetID] = target; target.library.selected = targetID
-            if old.recording != nil { old.endRecording("conversation switch") }
-            let audio = old.audio; old.audio = nil
-            old.heldReply = false; old.reading = false; old.playbackPaused = false; old.speech.removeAll()
+            if movingAudio != nil, old.recording != nil { old.endRecording("conversation switch") }
+            let audio = movingAudio
+            if audio != nil { old.audio = nil; old.heldReply = false; old.reading = false; old.playbackPaused = false; old.speech.removeAll() }
             if let (label, _) = old.lit { old.highlight(label, nil) }
             old.caption.orderOut(nil); old.caption.imagePanel.orderOut(nil); old.releaseStandby(); old.backgroundEscape = nil
             if let audio {
@@ -8324,7 +8367,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             target.window.setFrame(frame, display: false); target.refreshHistory()
             if visible { target.window.orderFront(nil); if key { target.window.makeKey() }; target.scheduleVisibleMedia() }
             guard target.save() else { throw StorageError(description: target.status.stringValue) }
-            if old.phase == .listening || (old.phase == .speaking && old.turnDone) { old.state(.idle, "Voice off") }
+            if old.audio == nil, old.phase == .listening || (old.phase == .speaking && old.turnDone) { old.state(.idle, "Voice off") }
             retire(old)
             if !target.approvals.isEmpty { target.presentApproval() }
             return target
@@ -9056,6 +9099,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         refreshHistory()
     }
     func phone(_ p: PhoneRequest) throws -> [String: Any] {
+        if let sessions, p.action == "new" || p.action == "open" || (p.chat != nil && p.chat != selected && p.action != "exchange" && p.action != "stop") {
+            return try sessions.phone(p)
+        }
         let owns = p.session != nil && audio?.phoneSession == p.session
         if p.action == "exchange" {
             guard owns, let audio else { throw StorageError(description: "Voice session ended.") }
@@ -9100,9 +9146,11 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return result
         }
         if owns, p.action == "stop" { stop("Voice off"); return [:] }
-        if owns, p.chat == selected, let alert = approvalSheet, p.text == approvals.first?.0,
+        if owns || (phonePresentation && audio == nil), p.chat == selected, approvalSheet != nil, let id = approvals.first?.0, p.text == id,
            p.action == "allow" || p.action == "decline" {
-            window.endSheet(alert.window, returnCode:p.action == "allow" ? .alertSecondButtonReturn : .alertFirstButtonReturn)
+            if let alert = approvalSheet, alert.window.sheetParent != nil {
+                window.endSheet(alert.window, returnCode:p.action == "allow" ? .alertSecondButtonReturn : .alertFirstButtonReturn)
+            } else { resolveApproval(id, allow:p.action == "allow") }
             return [:]
         }
         // A retry may arrive after the answer started, another chat opened, or a relaunch.
@@ -9185,7 +9233,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             default: throw StorageError(description: "Action unavailable.")
             }
         }
-        return ["chat":(sessions?.current.selected ?? selected).uuidString]
+        return ["chat":selected.uuidString]
     }
     private func failTerminal(_ message: String) {
         terminal?.event(["type":"turn.failed","error":["message":message]], final: true); terminal = nil
@@ -9208,7 +9256,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
             if let restoreError { throw StorageError(description: restoreError) }
             if request.command == "chat_phone", let p = request.phone {
-                reply.send(try phone(p).merging(["status":"ok"]) { _, new in new }); return
+                reply.send(try (sessions?.phone(p) ?? phone(p)).merging(["status":"ok"]) { _, new in new }); return
             }
             if request.command == "chat_list" {
                 let matching = library.chats.lazy.filter { ($0.archived == true) == (request.archived == true) }
@@ -9217,7 +9265,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 for chat in matching {
                     if !pastCursor { pastCursor = chat.id == request.chat_id; continue }
                     if rows.count == Self.pageSize { more = true; break }
-                    rows.append(["id":chat.id.uuidString,"title":chat.title,"workspace":chat.workspace])
+                    rows.append(["id":chat.id.uuidString,"title":chat.title,"workspace":chat.workspace,
+                                 "phase":sessions?.chats[chat.id]?.phase.rawValue ?? "idle"])
                 }
                 guard pastCursor else { throw StorageError(description: "Page cursor no longer exists. List chats again.") }
                 reply.send(["status":"ok", "chats":rows, "next":more ? rows.last!["id"]! as Any : NSNull()])
@@ -10474,7 +10523,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         alert.addButton(withTitle: "Done"); alert.beginSheetModal(for: window)
     }
     func presentApproval() {
-        guard foreground else { state(.thinking, "Approval needed"); return }
+        guard foreground || phonePresentation else { state(.thinking, "Approval needed"); return }
         guard approvalSheet == nil else { return }
         guard let (id,kind,params) = approvals.first else { state(phase, voiceStatus["message"] as! String); return }
         let alert = NSAlert(); approvalSheet = alert; alert.messageText = "Allow this Codex action?"
@@ -10494,12 +10543,18 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             alert.accessoryView = detailView(parts.joined(separator: "\n\n"))
         }
         alert.addButton(withTitle: "Decline"); alert.addButton(withTitle: "Allow once")
-        alert.beginSheetModal(for: window) { [weak self] result in
-            guard let self, self.approvalSheet === alert, self.approvals.first?.0 == id else { return }
-            self.approvalSheet = nil; self.approvals.removeFirst()
-            do { try self.write(["decision":id,"allow":result == .alertSecondButtonReturn]); self.presentApproval() } catch { self.workspaceFailed(error.localizedDescription) }
+        if !phonePresentation {
+            alert.beginSheetModal(for: window) { [weak self] result in
+                guard let self, self.approvalSheet === alert else { return }
+                self.resolveApproval(id, allow:result == .alertSecondButtonReturn)
+            }
         }
         state(phase, "Waiting for approval")
+    }
+    private func resolveApproval(_ id: String, allow: Bool) {
+        guard approvals.first?.0 == id else { return }
+        approvalSheet = nil; approvals.removeFirst()
+        do { try write(["decision":id,"allow":allow]); presentApproval() } catch { workspaceFailed(error.localizedDescription) }
     }
     private func closeWorkspace() {
         discardingReply = false
@@ -10625,7 +10680,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         guard restoreError == nil else { return false }
         do {
             try FileManager.default.createDirectory(at: saveURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            if !messages.isEmpty {
+            if !messages.isEmpty || library.chats.contains(where: { $0.id == selected }) {
                 // Only a relaunch before the next checkpoint sees this notice.
                 let rows = unfinishedWorkspace ? messages + [Message(text: "No final workspace reply was saved.", speaker: "Conversation")] : messages
                 let saved = Saved(messages: rows, selections: selections.isEmpty ? nil : selections, pendingCapture: pendingCapture, draftText: input.stringValue.isEmpty ? nil : input.stringValue, directory: directory, thread: thread, visuals: visuals.isEmpty ? nil : visuals, activities: activities, interruptedAfter: interruptedAfter, t3Thread: t3Thread, t3LastUpdate: t3LastUpdate, queuedMessages: queuedMessages.isEmpty ? nil : queuedMessages, queuePaused: queuePaused, cancelledMessages: cancelledMessages.isEmpty ? nil : cancelledMessages)
