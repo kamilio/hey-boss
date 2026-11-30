@@ -291,7 +291,20 @@ impl Store {
                 Ok(json!({"project":project,"revision":revision}))
             }
             "threads" => self.threads(request),
-            "searchThreads" => self.search_threads(request),
+            "searchThreads" => self.search_threads(request, limit(request)),
+            "refreshSearchThreads" => {
+                let retained = request["retainedCount"]
+                    .as_u64()
+                    .and_then(|count| usize::try_from(count).ok())
+                    .filter(|count| {
+                        *count > 0
+                            && count
+                                .checked_add(1)
+                                .is_some_and(|page| i64::try_from(page).is_ok())
+                    })
+                    .ok_or("retainedCount must be a positive supported integer")?;
+                self.search_threads(&json!({"query":request["query"]}), retained)
+            }
             "subagents" => self.subagents(request),
             "messages" => self.messages(request),
             "draft" => {
@@ -519,9 +532,9 @@ impl Store {
         let more = items.len() > max;
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
     }
-    fn search_threads(&self, v: &Value) -> Result<Value> {
+    fn search_threads(&self, v: &Value, max: usize) -> Result<Value> {
+        let revision = self.project_revision()?;
         let query = search(&v["query"]);
-        let max = limit(v);
         let mut ids = project_ids(v)?;
         if let Some(project) = v
             .get("projectId")
@@ -584,7 +597,9 @@ impl Store {
             self.project_local_files(item, "projectId")?;
         }
         let more = items.len() > max;
-        Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))
+        Ok(
+            json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more,"revision":revision}),
+        )
     }
     fn thread(&self, id: &str) -> Result<Value> {
         let (mut value, mut project, parent_title)=self.db.query_row("SELECT t.id,t.project_id,t.title,t.provider,t.status,t.updated_at,t.goal,t.parent_id,t.model,t.effort,p.id,p.title,p.path,p.environment,p.icon_path,parent.title FROM threads AS t LEFT JOIN projects AS p ON p.id=t.project_id LEFT JOIN threads AS parent ON parent.id=t.parent_id WHERE t.id=?1",[id],|r|{
@@ -914,6 +929,196 @@ mod tests {
             }
             total
         }
+    }
+    #[test]
+    fn retained_search_refresh_recomputes_project_membership_and_owner_metadata() {
+        let mut s = store();
+        s.call(&json!({"op":"executionTargets","items":[{"id":"configured","host":"server","node_id":"owner-node","cwd":"/srv/repo","repository":"owner/repo","title":"Cedar","local":false,"icon":"assets/brand.svg"}]})).unwrap();
+        s.call(&json!({"op":"write","projects":[{"id":"local:/legacy","title":"Orchard","iconPath":"legacy.svg"}],"threads":[{"id":"saved","projectId":"local:/legacy","title":"Saved conversation","provider":"codex","updatedAt":7}],"messages":[{"threadId":"saved","id":"m","kind":"assistant","text":"bodyneedle"}]})).unwrap();
+        let before = s
+            .call(&json!({"op":"refreshSearchThreads","query":"Orchard","retainedCount":80}))
+            .unwrap();
+        assert_eq!(before["items"][0]["projectId"], "local:/legacy");
+        let tx = s.db.transaction().unwrap();
+        execution::reconcile_import_project(&tx, "saved", "configured").unwrap();
+        tx.commit().unwrap();
+        let gone = s
+            .call(&json!({"op":"refreshSearchThreads","query":"Orchard","retainedCount":80}))
+            .unwrap();
+        assert_eq!(gone["items"], json!([]));
+        assert!(gone["revision"].as_i64().unwrap() > before["revision"].as_i64().unwrap());
+        for query in ["Saved", "bodyneedle"] {
+            let page = s
+                .call(&json!({"op":"refreshSearchThreads","query":query,"retainedCount":80}))
+                .unwrap();
+            assert_eq!(page["items"].as_array().unwrap().len(), 1);
+            assert_eq!(page["items"][0]["id"], "saved");
+            assert_eq!(page["items"][0]["projectId"], "configured");
+            assert_eq!(page["items"][0]["path"], "/srv/repo");
+            assert_eq!(page["items"][0]["localFilesAvailable"], false);
+            assert_eq!(page["items"][0]["iconSource"]["nodeId"], "owner-node");
+        }
+        s.call(&json!({"op":"write","projects":[{"id":"configured","title":"Orchard renamed","environment":"Server","iconPath":"new.svg"}]})).unwrap();
+        let renamed = s
+            .call(&json!({"op":"refreshSearchThreads","query":"Orchard","retainedCount":80}))
+            .unwrap();
+        assert_eq!(renamed["items"][0]["projectTitle"], "Orchard renamed");
+        assert_eq!(renamed["items"][0]["environment"], "Server");
+        assert_eq!(renamed["items"][0]["iconPath"], "new.svg");
+        s.call(&json!({"op":"write","threads":[{"id":"newer","projectId":"p","title":"Orchard newly matching","provider":"claude","updatedAt":9}]})).unwrap();
+        let prefix = s
+            .call(&json!({"op":"refreshSearchThreads","query":"Orchard","retainedCount":1}))
+            .unwrap();
+        assert_eq!(prefix["items"][0]["id"], "newer");
+        assert_eq!(prefix["hasMore"], true);
+    }
+    #[test]
+    fn retained_search_refresh_preserves_current_prefix_and_normal_page_limit() {
+        let mut s = store();
+        s.call(&json!({"op":"write","threads":(0..450).map(|i|json!({"id":format!("saved-{i:03}"),"projectId":"p","title":"Saved","provider":"codex","updatedAt":10+i/3})).collect::<Vec<_>>() })).unwrap();
+        for query in ["", "Saved"] {
+            let first = s
+                .call(&json!({"op":"searchThreads","query":query,"limit":10000}))
+                .unwrap();
+            assert_eq!(first["items"].as_array().unwrap().len(), 200);
+            assert_eq!(first["revision"], s.project_revision().unwrap());
+            let last = first["items"].as_array().unwrap().last().unwrap();
+            let second = s.call(&json!({"op":"searchThreads","query":query,"limit":101,"afterTime":last["updatedAt"],"afterId":last["id"]})).unwrap();
+            let expected = first["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .chain(second["items"].as_array().unwrap())
+                .cloned()
+                .collect::<Vec<_>>();
+            let refreshed = s.call(&json!({"op":"refreshSearchThreads","query":query,"retainedCount":301,"afterTime":0,"afterId":"ignored","projectId":"ignored"})).unwrap();
+            assert_eq!(refreshed["items"], json!(expected));
+            assert_eq!(refreshed["hasMore"], true);
+            let all = s
+                .call(&json!({"op":"refreshSearchThreads","query":query,"retainedCount":10000}))
+                .unwrap();
+            let items = all["items"].as_array().unwrap();
+            assert_eq!(items.len(), if query.is_empty() { 451 } else { 450 });
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|item| item["id"].as_str().unwrap())
+                    .collect::<HashSet<_>>()
+                    .len(),
+                items.len()
+            );
+            assert_eq!(all["hasMore"], false);
+        }
+    }
+    #[test]
+    fn retained_search_refresh_validates_count_without_truncating_valid_prefixes() {
+        let mut s = store();
+        for count in [
+            Value::Null,
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!("80"),
+            json!([]),
+            json!({}),
+            json!(u64::MAX),
+            json!(i64::MAX),
+        ] {
+            assert!(
+                s.call(&json!({"op":"refreshSearchThreads","retainedCount":count}))
+                    .is_err(),
+                "{count}"
+            );
+        }
+        assert!(s.call(&json!({"op":"refreshSearchThreads"})).is_err());
+        let result = s
+            .call(&json!({"op":"refreshSearchThreads","retainedCount":i64::MAX-1}))
+            .unwrap();
+        assert_eq!(result["items"].as_array().unwrap().len(), 1);
+        assert_eq!(result["hasMore"], false);
+    }
+    #[test]
+    fn retained_search_refresh_measures_ten_thousand_rows_through_ffi() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        s.call(
+            &json!({"op":"write","projects":[{"id":"p","title":"Workspace","path":"/work/repo"}]}),
+        )
+        .unwrap();
+        for batch in 0..12 {
+            s.call(&json!({"op":"write","threads":(0..1000).map(|i|json!({"id":format!("saved-{:05}",batch*1000+i),"projectId":"p","title":"Saved conversation","provider":"codex","updatedAt":batch*1000+i})).collect::<Vec<_>>(),"messages":(0..1000).map(|i|json!({"threadId":format!("saved-{:05}",batch*1000+i),"id":"m","kind":"assistant","text":if batch==0 && i==0 {format!("{}bodyneedle","padding ".repeat(128*1024))} else {"bodyneedle".to_owned()}})).collect::<Vec<_>>() })).unwrap();
+        }
+        s.call(&json!({"op":"write","projects":[{"id":"p","title":"Workspace renamed","environment":"Studio"}]})).unwrap();
+        for query in ["", "Saved", "Workspace", "bodyneedle"] {
+            let request = json!({"op":"refreshSearchThreads","query":query,"retainedCount":10000});
+            let start = std::time::Instant::now();
+            let page = s.call(&request).unwrap();
+            let core_micros = start.elapsed().as_micros();
+            assert_eq!(page["items"].as_array().unwrap().len(), 10000);
+            assert_eq!(page["items"][0]["id"], "saved-11999");
+            assert_eq!(page["items"][9999]["id"], "saved-02000");
+            assert_eq!(page["items"][0]["projectTitle"], "Workspace renamed");
+            assert_eq!(page["hasMore"], true);
+            let request = CString::new(request.to_string()).unwrap();
+            let mut samples = Vec::new();
+            let mut bytes = 0;
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                let raw = unsafe { hc_call(&mut s, request.as_ptr()) };
+                samples.push(start.elapsed().as_micros());
+                let output = unsafe { CStr::from_ptr(raw) };
+                bytes = output.to_bytes().len();
+                let response: Value = serde_json::from_slice(output.to_bytes()).unwrap();
+                unsafe {
+                    hc_free(raw);
+                }
+                assert_eq!(response["ok"], true);
+                assert_eq!(response["result"]["items"].as_array().unwrap().len(), 10000);
+            }
+            samples.sort_unstable();
+            println!(
+                "RETAINED_SEARCH_REFRESH {}",
+                json!({"profile":if cfg!(debug_assertions) {"debug"} else {"release"},"query":query,"storedThreads":12000,"retainedThreads":10000,"coreMicros":core_micros,"ffiMedianMicros":samples[2],"ffiMaxMicros":samples[4],"samples":samples.len(),"responseBytes":bytes})
+            );
+        }
+        let mut sql = None;
+        unsafe {
+            let mut statement =
+                rusqlite::ffi::sqlite3_next_stmt(s.db.handle(), std::ptr::null_mut());
+            while !statement.is_null() {
+                let source = rusqlite::ffi::sqlite3_sql(statement);
+                if !source.is_null() {
+                    let source = CStr::from_ptr(source).to_string_lossy();
+                    if source.starts_with("WITH matched(rowid)") {
+                        sql = Some(source.into_owned());
+                        break;
+                    }
+                }
+                statement = rusqlite::ffi::sqlite3_next_stmt(s.db.handle(), statement);
+            }
+        }
+        let plans =
+            s.db.prepare(&format!("EXPLAIN QUERY PLAN {}", sql.unwrap()))
+                .unwrap()
+                .query_map(
+                    params![
+                        search(&json!("bodyneedle")),
+                        i64::MAX,
+                        "",
+                        10001,
+                        Option::<String>::None
+                    ],
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+        assert!(
+            plans
+                .iter()
+                .any(|plan| plan.contains("SEARCH m USING COVERING INDEX message_thread_lookup")),
+            "{plans:?}"
+        );
     }
     #[test]
     fn reconciled_history_origin_visibility_changes_are_revisioned_only_at_boundaries() {

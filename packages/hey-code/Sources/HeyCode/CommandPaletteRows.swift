@@ -196,7 +196,9 @@ struct CommandPaletteRows: NSViewRepresentable {
             case .thread(let id):
                 guard let index = threadIndices[id], threads.indices.contains(index) else { return }
                 let thread = threads[index]
-                cell.configure(title: thread.title, detail: [thread.projectTitle, thread.environment, thread.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.conversation)
+                let recent = loadedQuery?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
+                let environment = recent && thread.environment.isEmpty ? "Local" : thread.environment
+                cell.configure(title: thread.title, detail: [thread.projectTitle, environment, thread.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.conversation, recentThread: recent ? thread : nil)
             }
             let more = value == .moreProjects || value == .moreThreads
             cell.alphaValue = more && owner.model.loading ? 0.5 : 1
@@ -240,6 +242,8 @@ struct CommandPaletteRows: NSViewRepresentable {
     private final class Cell: NSTableCellView {
         private let title = Label(labelWithString: ""), detail = Label(labelWithString: ""), shortcut = Label(labelWithString: "")
         private let glyph: NSImageView
+        private let projectGlyph = ProjectIconView(), providerGlyph = NSImageView()
+        private let environment = Label(labelWithString: ""), environmentDot = Label(labelWithString: "·"), providerDot = Label(labelWithString: "·")
         var press: (() -> Bool)?
         override var isFlipped: Bool { true }
         init(project: Bool) {
@@ -252,16 +256,39 @@ struct CommandPaletteRows: NSViewRepresentable {
                 addSubview(field); field.setAccessibilityElement(false)
             }
             glyph.imageScaling = .scaleProportionallyUpOrDown; addSubview(glyph); glyph.setAccessibilityElement(false)
+            for field in [environment, environmentDot, providerDot] {
+                field.font = .systemFont(ofSize: 12)
+                field.textColor = CodeColor.mutedText.withAlphaComponent(field === environment ? 0.7 : 0.5)
+                field.lineBreakMode = .byTruncatingTail; field.maximumNumberOfLines = 1
+                addSubview(field); field.setAccessibilityElement(false); field.isHidden = true
+            }
+            for image in [projectGlyph, providerGlyph] {
+                image.imageScaling = .scaleProportionallyUpOrDown; image.isHidden = true
+                addSubview(image); image.setAccessibilityElement(false)
+            }
+            providerGlyph.contentTintColor = CodeColor.mutedText; providerGlyph.alphaValue = 0.7
             textField = title; imageView = glyph
             setAccessibilityElement(true); setAccessibilityRole(.button)
         }
         required init?(coder: NSCoder) { fatalError() }
-        func configure(title: String, detail: String? = nil, icon: NSImage? = nil, shortcut: String? = nil, project: Project? = nil) {
-            self.title.stringValue = title; self.detail.stringValue = detail ?? ""; self.detail.isHidden = detail == nil
+        func configure(title: String, detail: String? = nil, icon: NSImage? = nil, shortcut: String? = nil, project: Project? = nil, recentThread: SearchThread? = nil) {
+            self.title.stringValue = title; self.detail.stringValue = recentThread?.projectTitle ?? detail ?? ""; self.detail.isHidden = detail == nil && recentThread == nil
             self.shortcut.isHidden = shortcut == nil
             self.shortcut.attributedStringValue = NSAttributedString(string: shortcut ?? "", attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium), .kern: 1.2, .foregroundColor: CodeColor.mutedText])
             if let project { (glyph as? ProjectIconView)?.configure(project) }
             else { glyph.image = icon; glyph.contentTintColor = CodeColor.mutedText }
+            projectGlyph.isHidden = recentThread == nil; providerGlyph.isHidden = recentThread == nil
+            providerDot.isHidden = recentThread == nil
+            environment.stringValue = recentThread.map { $0.environment.isEmpty ? "Local" : $0.environment } ?? ""
+            environment.isHidden = recentThread == nil || environment.stringValue.isEmpty
+            environmentDot.isHidden = environment.isHidden
+            if let thread = recentThread {
+                projectGlyph.configure(Project(id: thread.projectId, title: thread.projectTitle, path: thread.path,
+                    environment: thread.environment, iconPath: thread.iconPath, localFilesAvailable: thread.localFilesAvailable, iconSource: thread.iconSource))
+                providerGlyph.image = thread.provider == "claude" ? CodeIcon.claude : CodeIcon.openAI
+            } else {
+                projectGlyph.reset(); providerGlyph.image = nil
+            }
             let description = [title, detail ?? ""].filter { !$0.isEmpty }.joined(separator: "\n")
             toolTip = description; setAccessibilityLabel(title); setAccessibilityHelp(detail ?? shortcut)
             needsLayout = true
@@ -275,7 +302,30 @@ struct CommandPaletteRows: NSViewRepresentable {
             title.frame = title.frame(forAlignmentRect: NSRect(x: 40, y: 6 + (20 - titleHeight) / 2, width: max(0, bounds.width - 56 - (shortcutWidth > 0 ? shortcutWidth + 8 : 0)), height: titleHeight))
             if !detail.isHidden {
                 let height = detail.alignmentRect(forFrame: NSRect(origin: .zero, size: detail.intrinsicContentSize)).height
-                detail.frame = detail.frame(forAlignmentRect: NSRect(x: 40, y: 26 + (16 - height) / 2, width: max(0, bounds.width - 56), height: height))
+                if !projectGlyph.isHidden {
+                    projectGlyph.frame = NSRect(x: 40, y: 28, width: 12, height: 12)
+                    let providerDotWidth = providerDot.intrinsicContentSize.width
+                    let environmentDotWidth = environment.isHidden ? 0 : environmentDot.intrinsicContentSize.width
+                    let fixedWidth = 24 + providerDotWidth + (environment.isHidden ? 12 : 20 + environmentDotWidth)
+                    let available = max(0, bounds.width - 56 - fixedWidth)
+                    let environmentWidth = environment.isHidden ? 0 : min(environment.intrinsicContentSize.width, available)
+                    let titleWidth = min(detail.intrinsicContentSize.width, max(0, available - environmentWidth))
+                    detail.frame = detail.frame(forAlignmentRect: NSRect(x: 56, y: 26 + (16 - height) / 2, width: titleWidth, height: height))
+                    var x = 56 + titleWidth + 4
+                    if !environment.isHidden {
+                        let dotHeight = environmentDot.alignmentRect(forFrame: NSRect(origin: .zero, size: environmentDot.intrinsicContentSize)).height
+                        environmentDot.frame = environmentDot.frame(forAlignmentRect: NSRect(x: x, y: 26 + (16 - dotHeight) / 2, width: environmentDotWidth, height: dotHeight))
+                        x += environmentDotWidth + 4
+                        let environmentHeight = environment.alignmentRect(forFrame: NSRect(origin: .zero, size: environment.intrinsicContentSize)).height
+                        environment.frame = environment.frame(forAlignmentRect: NSRect(x: x, y: 26 + (16 - environmentHeight) / 2, width: environmentWidth, height: environmentHeight))
+                        x += environmentWidth + 4
+                    }
+                    let dotHeight = providerDot.alignmentRect(forFrame: NSRect(origin: .zero, size: providerDot.intrinsicContentSize)).height
+                    providerDot.frame = providerDot.frame(forAlignmentRect: NSRect(x: x, y: 26 + (16 - dotHeight) / 2, width: providerDotWidth, height: dotHeight))
+                    providerGlyph.frame = NSRect(x: x + providerDotWidth + 4, y: 28, width: 12, height: 12)
+                } else {
+                    detail.frame = detail.frame(forAlignmentRect: NSRect(x: 40, y: 26 + (16 - height) / 2, width: max(0, bounds.width - 56), height: height))
+                }
             }
             if !shortcut.isHidden {
                 let height = shortcut.alignmentRect(forFrame: NSRect(origin: .zero, size: shortcut.intrinsicContentSize)).height

@@ -1,7 +1,7 @@
 import SwiftUI
 import Observation
 
-struct SearchThread: Decodable, Identifiable {
+struct SearchThread: Decodable, Identifiable, Equatable {
     let id: String
     let title: String
     let provider: String
@@ -18,6 +18,11 @@ struct SearchThread: Decodable, Identifiable {
 
 @MainActor @Observable final class CommandPaletteModel {
     enum More { case projects, threads }
+    private struct ThreadPage: Decodable {
+        let items: [SearchThread]
+        let hasMore: Bool
+        let revision: Int64
+    }
     let store: HistoryStore
     let currentProjectID: String?
     // Search windows use UTF-16 length, so canonically equivalent edits differ.
@@ -83,7 +88,7 @@ struct SearchThread: Decodable, Identifiable {
         loading = true
         defer { if generation == current { loading = false } }
         do {
-            var projectPage: ProjectPage?, threadPage: Page<SearchThread>?, pinned = currentProject
+            var projectPage: ProjectPage?, threadPage: ThreadPage?, pinned = currentProject
             if more != .threads && (mode || !normalizedSearch.isEmpty) {
                 var request: [String: Any] = ["op": "projects", "query": search.trimmingCharacters(in: .whitespacesAndNewlines), "limit": mode ? 80 : 8]
                 if more == .projects, let cursor = projectCursor { request["afterTitle"] = cursor.title; request["afterId"] = cursor.id }
@@ -100,7 +105,6 @@ struct SearchThread: Decodable, Identifiable {
             guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return }
             if more == nil { projects = []; threads = []; threadIndices = [:]; moreProjects = false; moreThreads = false; projectCursor = nil; threadCursor = nil }
             if let page = projectPage {
-                if more == nil { projectRevision = page.revision }
                 let existing = Dictionary(uniqueKeysWithValues: projects.enumerated().map { ($0.element.id, $0.offset) })
                 var merged = projects
                 for project in page.items {
@@ -122,12 +126,13 @@ struct SearchThread: Decodable, Identifiable {
                 projectIndices = Dictionary(uniqueKeysWithValues: visibleProjects.enumerated().map { ($0.element.id, $0.offset) })
             }
             currentProject = pinned; loadedQuery = search as NSString; loadedProjectsOnly = mode; error = nil
+            if more == nil { projectRevision = projectPage?.revision ?? threadPage?.revision }
             resultsRevision += 1
         } catch is CancellationError {
         } catch { if current == generation, queryText.isEqual(to: search), projectsOnly == mode { self.error = error.localizedDescription } }
         if current == generation, !Task.isCancelled {
             loading = false
-            if error == nil { await refreshProjects() }
+            if error == nil { await refreshCatalog() }
         }
     }
     private func resolvedCurrentProject(in projects: [Project]) async throws -> Project? {
@@ -142,17 +147,17 @@ struct SearchThread: Decodable, Identifiable {
     }
     func updateCatalog(revision: Int64) async {
         requestedRevision = max(requestedRevision, revision)
-        await refreshProjects()
+        await refreshCatalog()
     }
-    private func refreshProjects() async {
-        guard !loading, resultsCurrent, projectsOnly || !searchQuery.isEmpty,
+    private func refreshCatalog() async {
+        guard !loading, resultsCurrent,
               let baseline = projectRevision, requestedRevision > baseline else { return }
         generation += 1; let current = generation, search = query, mode = projectsOnly
         loading = true
         defer { if current == generation { loading = false } }
         do {
             var after = baseline, changes: [ProjectChange] = []
-            while true {
+            while mode || !searchQuery.isEmpty {
                 var request: [String: Any] = ["op": "projectChanges", "afterRevision": after, "query": search.trimmingCharacters(in: .whitespacesAndNewlines)]
                 if let projectCursor { request["afterTitle"] = projectCursor.title; request["afterId"] = projectCursor.id }
                 let page: ProjectChanges = try await store.call(request)
@@ -162,6 +167,13 @@ struct SearchThread: Decodable, Identifiable {
                 guard let last = page.items.last else { throw CodeError(message: "Project changes did not advance") }
                 after = last.revision
             }
+            let refreshedThreads: ThreadPage?
+            if !mode {
+                let page: ThreadPage = try await store.call(["op": "refreshSearchThreads", "query": searchQuery, "retainedCount": max(80, threads.count)])
+                refreshedThreads = page
+                guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return }
+                if searchQuery.isEmpty { after = page.revision }
+            } else { refreshedThreads = nil }
             var updated = projects, indices = Dictionary(uniqueKeysWithValues: projects.enumerated().map { ($0.element.id, $0.offset) }), removed: Set<String> = []
             for change in changes {
                 let project = change.project
@@ -182,12 +194,20 @@ struct SearchThread: Decodable, Identifiable {
                 projectIndices = Dictionary(uniqueKeysWithValues: visible.enumerated().map { ($0.element.id, $0.offset) })
                 resultsRevision += 1
             }
+            if let page = refreshedThreads {
+                if threads != page.items {
+                    threads = page.items
+                    threadIndices = Dictionary(uniqueKeysWithValues: threads.enumerated().map { ($0.element.id, $0.offset) })
+                    resultsRevision += 1
+                }
+                threadCursor = page.items.last; moreThreads = page.hasMore
+            }
             projectRevision = after; error = nil
         } catch is CancellationError {
         } catch { if current == generation, queryText.isEqual(to: search), projectsOnly == mode { self.error = error.localizedDescription } }
         if current == generation, error == nil, !Task.isCancelled {
             loading = false
-            if let projectRevision, requestedRevision > projectRevision { await refreshProjects() }
+            if let projectRevision, requestedRevision > projectRevision { await refreshCatalog() }
         }
     }
 }
@@ -199,6 +219,7 @@ public struct CommandPalette: View {
     @State private var keyboardPointerPosition: NSPoint? = NSEvent.mouseLocation
     @State private var scrollRequest = 0
     @State private var searchFocusRequest = 0
+    @State private var paging: CommandPaletteModel.More?
     @Environment(\.dismiss) private var dismiss
     private let open: (String) -> Void
     private let chooseProject: (Project?) -> Void
@@ -286,6 +307,10 @@ public struct CommandPalette: View {
             .onChange(of: catalogRevision, initial: true) { _, revision in Task { await model.updateCatalog(revision: revision) } }
             .onChange(of: model.resultsRevision) { _, _ in
                 if case .project(let id) = selection, model.projectIndices[id] == nil { selection = nil }
+                if case .thread(let id) = selection, model.threadIndices[id] == nil { selection = nil }
+            }
+            .onChange(of: model.moreThreads) { _, more in
+                if !more, selection == .moreThreads, paging != .threads { selection = nil }
             }
             .task(id: ((model.projectsOnly ? "projects:" : "main:") + model.query) as NSString) {
                 if !model.searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
@@ -358,6 +383,8 @@ public struct CommandPalette: View {
     private func loadMore(_ more: CommandPaletteModel.More) {
         Task {
             guard model.resultsCurrent, !model.loading else { return }
+            paging = more
+            defer { paging = nil }
             let query = model.query, mode = model.projectsOnly, count = more == .projects ? model.visibleProjects.count : model.threads.count
             let loadingRow: Selection = more == .projects ? .moreProjects : .moreThreads
             let previousIndex = index(of: loadingRow) ?? 0

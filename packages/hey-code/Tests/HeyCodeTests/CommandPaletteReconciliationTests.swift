@@ -55,6 +55,123 @@ final class CommandPaletteReconciliationTests: XCTestCase {
         XCTAssertNil(model.error)
     }
 
+    @MainActor func testCatalogRefreshUpdatesLoadedConversationProjectDetails() async throws {
+        let (store, path) = try await fixture()
+        let model = CommandPaletteModel(store: store)
+        model.query = "Saved"; await model.load()
+        let ids = model.threads.map(\.id)
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertTrue(model.threads.allSatisfy { $0.projectId == legacy })
+        try reconcile(at: path)
+        try await store.write(["projects": [["id": configured, "title": "Renamed checkout", "environment": "Server", "iconPath": "brand.svg"]]])
+        await model.updateCatalog(revision: try await revision(store))
+        XCTAssertEqual(model.query, "Saved"); XCTAssertTrue(model.resultsCurrent)
+        XCTAssertEqual(model.threads.map(\.id), ids)
+        XCTAssertTrue(model.threads.allSatisfy { $0.projectId == configured })
+        XCTAssertTrue(model.threads.allSatisfy { $0.projectTitle == "Renamed checkout" && $0.environment == "Server" && $0.iconPath == "brand.svg" })
+        XCTAssertNil(model.error)
+    }
+
+    @MainActor func testRecentThreadsRefreshProjectMetadataWithoutReturningConversationBodies() async throws {
+        let (store, _) = try await fixture()
+        let body = String(repeating: "full-body-sentinel ", count: 30_000)
+        try await store.write(["messages": [["threadId": "legacy-chat", "id": "large", "kind": "assistant", "text": body]]])
+        let model = CommandPaletteModel(store: store)
+        await model.load()
+        let ids = model.threads.map(\.id)
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertTrue(model.query.isEmpty); XCTAssertTrue(model.visibleProjects.isEmpty)
+        try await store.write(["projects": [[
+            "id": legacy, "title": "Renamed recent project", "path": "/work/renamed", "environment": "Remote server", "iconPath": "recent.svg",
+        ]]])
+        await model.updateCatalog(revision: try await revision(store))
+        XCTAssertEqual(model.threads.map(\.id), ids)
+        XCTAssertTrue(model.threads.allSatisfy {
+            $0.projectTitle == "Renamed recent project" && $0.path == "/work/renamed"
+                && $0.environment == "Remote server" && $0.iconPath == "recent.svg"
+        })
+        XCTAssertTrue(model.resultsCurrent); XCTAssertTrue(model.query.isEmpty)
+        XCTAssertFalse(model.moreThreads); XCTAssertNil(model.error)
+        let response = try await store.json(["op": "refreshSearchThreads", "query": "", "retainedCount": 80])
+        let data = try JSONSerialization.data(withJSONObject: response)
+        XCTAssertLessThan(data.count, 8_192, "Refreshing recent rows transfers metadata, independent of transcript size")
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("full-body-sentinel"))
+    }
+
+    @MainActor func testProjectRenameRefillsBrowsedThreadPrefixAndAdvancesCursorWithoutDuplicates() async throws {
+        let (store, _) = try await fixture()
+        try await store.write(["projects": [
+            ["id": "removed", "title": "Needle outgoing"],
+            ["id": "stable", "title": "Needle stable"],
+            ["id": "incoming", "title": "Unrelated newcomer"],
+        ]])
+        var threads: [[String: Any]] = []
+        for (project, count, time) in [("removed", 120, 5000), ("stable", 200, 3000), ("incoming", 20, 6000)] {
+            threads += (0..<count).map {
+                ["id": "\(project)-\($0)", "projectId": project, "title": "Conversation \($0)", "provider": "codex", "updatedAt": time - $0]
+            }
+        }
+        try await store.write(["threads": threads])
+        let model = CommandPaletteModel(store: store)
+        model.query = "Needle"; await model.load(); await model.load(more: .threads)
+        XCTAssertEqual(model.threads.map(\.id), (0..<120).map { "removed-\($0)" } + (0..<40).map { "stable-\($0)" })
+        XCTAssertTrue(model.moreThreads)
+
+        try await store.write(["projects": [
+            ["id": "removed", "title": "Archived project"],
+            ["id": "incoming", "title": "Needle newcomer"],
+            ["id": "stable", "title": "Needle stable renamed", "environment": "Server", "iconPath": "stable.svg"],
+        ]])
+        await model.updateCatalog(revision: try await revision(store))
+        let refreshed = (0..<20).map { "incoming-\($0)" } + (0..<140).map { "stable-\($0)" }
+        XCTAssertEqual(model.threads.map(\.id), refreshed)
+        XCTAssertEqual(model.threads.count, 160, "Catalog changes retain the browsed prefix size when enough matches remain")
+        XCTAssertEqual(Set(model.threads.map(\.id)).count, 160)
+        XCTAssertTrue(model.threads.filter { $0.projectId == "stable" }.allSatisfy {
+            $0.projectTitle == "Needle stable renamed" && $0.environment == "Server" && $0.iconPath == "stable.svg"
+        })
+        XCTAssertTrue(model.moreThreads); XCTAssertTrue(model.resultsCurrent); XCTAssertEqual(model.query, "Needle")
+
+        await model.load(more: .threads)
+        let complete = (0..<20).map { "incoming-\($0)" } + (0..<200).map { "stable-\($0)" }
+        XCTAssertEqual(model.threads.map(\.id), complete, "More continues after the refreshed last row, not the old cursor")
+        XCTAssertEqual(Set(model.threads.map(\.id)).count, 220)
+        XCTAssertFalse(model.moreThreads); XCTAssertNil(model.error)
+    }
+
+    @MainActor func testHeldCatalogRefreshCannotRestoreThreadsFromSupersededQueryOrMode() async throws {
+        for leaveSubmenu in [false, true] {
+            let (store, _) = try await fixture()
+            try await store.write(["threads": [["id": "needle-chat", "projectId": configured, "title": "Needle conversation", "provider": "claude", "updatedAt": 100]]])
+            let model = CommandPaletteModel(store: store)
+            model.query = leaveSubmenu ? "Needle" : "Saved"; await model.load()
+            if leaveSubmenu {
+                _ = await model.beginNewThread(); await model.load()
+                XCTAssertTrue(model.projectsOnly); XCTAssertTrue(model.threads.isEmpty)
+            } else { XCTAssertEqual(model.threads.count, 2) }
+            try await store.write(["projects": [["id": configured, "title": "Refreshed configured project", "environment": "Server"]]])
+            let changedRevision = try await revision(store)
+            let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+            let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+            defer { release.signal() }
+            XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+            let obsolete = Task { await model.updateCatalog(revision: changedRevision) }
+            for _ in 0..<100 where !model.loading { try await Task.sleep(for: .milliseconds(2)) }
+            XCTAssertTrue(model.loading)
+            if leaveSubmenu { model.back() } else { model.query = "Needle" }
+            let current = Task { await model.load() }
+            for _ in 0..<100 where !model.loading { try await Task.sleep(for: .milliseconds(2)) }
+            XCTAssertTrue(model.loading)
+            release.signal(); await held.value; await obsolete.value; await current.value
+            XCTAssertEqual(model.query, "Needle"); XCTAssertFalse(model.projectsOnly)
+            XCTAssertTrue(model.resultsCurrent)
+            XCTAssertEqual(model.threads.map(\.id), ["needle-chat"])
+            XCTAssertEqual(model.threads.first?.projectTitle, "Refreshed configured project")
+            XCTAssertEqual(model.threads.first?.environment, "Server")
+            XCTAssertFalse(model.loading); XCTAssertNil(model.error)
+        }
+    }
+
     @MainActor func testCatalogDeltaReconcilesPinWithoutDiscardingPagesOrderOrQuery() async throws {
         let (store, path) = try await fixture()
         let model = CommandPaletteModel(store: store, currentProjectID: legacy, startsWithProjects: true)

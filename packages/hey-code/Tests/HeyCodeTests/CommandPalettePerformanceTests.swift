@@ -82,6 +82,37 @@ final class CommandPalettePerformanceTests: XCTestCase {
             metrics.append(["loadedThreads": loaded, "commandP95Ms": p95(dispatch), "commandToLayoutP95Ms": p95(paint), "liveRows": liveRows])
             command(#selector(NSResponder.moveDown(_:)))
         }
+        let rows = try XCTUnwrap(table.delegate as? CommandPaletteRows.Coordinator)
+        try await paintUntil { rows.value(for: table.selectedRow) == .moreThreads && visible(loaded + 4) }
+        let model = rows.owner.model, retainedIDs = model.threads.map(\.id)
+        let highlighted = rows.value(for: table.selectedRow), origin = table.enclosingScrollView?.contentView.bounds.origin
+        var finished = false, gaps: [Double] = [], refreshes: [Double] = []
+        let responsiveness = Task { @MainActor in
+            var previous = ContinuousClock.now
+            while !finished {
+                try? await Task.sleep(for: .milliseconds(2))
+                let now = ContinuousClock.now
+                gaps.append(milliseconds(previous.duration(to: now))); previous = now
+            }
+        }
+        for sample in 0..<10 {
+            let title = "Project renamed \(sample)"
+            try await store.write(["projects": [["id": "p", "title": title]]])
+            let catalog: ProjectPage = try await store.call(["op": "projects", "limit": 1])
+            let start = ContinuousClock.now
+            await model.updateCatalog(revision: catalog.revision)
+            try await paintUntil { rows.revision == model.resultsRevision && !model.loading }
+            refreshes.append(milliseconds(start.duration(to: .now)))
+            XCTAssertEqual(model.threads.map(\.id), retainedIDs)
+            XCTAssertTrue(model.threads.allSatisfy { $0.projectTitle == title })
+            XCTAssertEqual(rows.value(for: table.selectedRow), highlighted)
+            XCTAssertEqual(table.enclosingScrollView?.contentView.bounds.origin, origin)
+            XCTAssertTrue(window.firstResponder === editor)
+            XCTAssertLessThan(descendants(table).filter { $0 is NSTableRowView }.count, 40)
+        }
+        finished = true; await responsiveness.value
+        XCTAssertLessThan(gaps.max() ?? 0, 50, "Refreshing retained results must keep the UI executor responsive")
+        print("NATIVE_COMMAND_REFRESH_PERFORMANCE retained=\(loaded) samples=\(refreshes.count) refresh_max_ms=\(refreshes.max() ?? 0) main_gap_max_ms=\(gaps.max() ?? 0) main_gap_p95_ms=\(p95(gaps)) live_rows=\(descendants(table).filter { $0 is NSTableRowView }.count)")
         XCTAssertTrue(try XCTUnwrap(table.view(atColumn: 0, row: loaded + 3, makeIfNecessary: true)).accessibilityPerformPress())
         XCTAssertEqual(chosen.last, "t\(12000 - loaded)")
         XCTAssertTrue(window.firstResponder === editor)
