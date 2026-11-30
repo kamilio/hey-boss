@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import Darwin
 
 public struct AgentQuestion: Identifiable, Equatable, Sendable {
@@ -91,9 +92,44 @@ public actor NativeAgentExecution {
     @discardableResult public func synchronizeTargets() async throws -> Bool {
         let before: ProjectPage = try await store.call(["op": "projects", "limit": 1])
         let result = try await run(["agent", "targets"], input: [:])
-        let targets = result["targets"] as? [[String: Any]] ?? []
-        for offset in stride(from: 0, to: targets.count, by: 1000) {
-            _ = try await store.json(["op": "executionTargets", "items": Array(targets[offset..<min(offset + 1000, targets.count)])])
+        guard let ok = result["ok"] as? NSNumber, CFGetTypeID(ok) == CFBooleanGetTypeID(), ok.boolValue,
+              let targets = result["targets"] as? [[String: Any]] else { throw CodeError(message: "The host returned an invalid execution target inventory.") }
+        var ids: [String] = [], seen = Set<String>(), failures: [String] = []
+        // Validate the full response before any batch writes; malformed data is never an empty inventory.
+        for target in targets {
+            guard let id = target["id"] as? String, !id.isEmpty, seen.insert(id).inserted,
+                  let host = target["host"] as? String, !host.isEmpty,
+                  let node = target["node_id"] as? String, !node.isEmpty,
+                  let cwd = target["cwd"] as? String, cwd.hasPrefix("/") else { throw CodeError(message: "The host returned an invalid execution target.") }
+            for key in ["available", "local"] {
+                if let value = target[key] {
+                    guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { throw CodeError(message: "The host returned an invalid execution target \(key).") }
+                }
+            }
+            for key in ["title", "repository"] where target[key] != nil {
+                guard target[key] is String else { throw CodeError(message: "The host returned an invalid execution target \(key).") }
+            }
+            for key in ["icon", "error"] where target[key] != nil {
+                guard target[key] is String || target[key] is NSNull else { throw CodeError(message: "The host returned an invalid execution target \(key).") }
+            }
+            ids.append(id)
+        }
+        if let raw = result["errors"] {
+            guard let errors = raw as? [[String: Any]] else { throw CodeError(message: "The host returned invalid execution inventory errors.") }
+            for error in errors {
+                guard let message = error["error"] as? String, !message.isEmpty else { throw CodeError(message: "The host returned an invalid execution inventory error.") }
+                failures.append(((error["host"] as? String).map { "\($0): " } ?? "") + message)
+            }
+        }
+        for offset in stride(from: 0, to: max(1, targets.count), by: 1000) {
+            let end = min(offset + 1000, targets.count)
+            var batch: [String: Any] = ["op": "executionTargets", "items": Array(targets[offset..<end])]
+            if end == targets.count { batch["currentIds"] = ids }
+            _ = try await store.json(batch)
+        }
+        if !failures.isEmpty {
+            let details = failures.prefix(5).map { String($0.prefix(1000)) }.joined(separator: "\n")
+            throw CodeError(message: details + (failures.count > 5 ? "\n\(failures.count - 5) more execution targets are unavailable." : ""))
         }
         let after: ProjectPage = try await store.call(["op": "projects", "limit": 1])
         return after.revision != before.revision

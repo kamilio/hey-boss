@@ -164,6 +164,30 @@ impl Store {
                 if items.len() > 1000 {
                     return Err("Write at most 1000 targets per batch".into());
                 }
+                let current_ids = if let Some(value) = v.get("currentIds") {
+                    let values = value
+                        .as_array()
+                        .ok_or("Current target identities must be an array")?;
+                    let mut ids = std::collections::HashSet::with_capacity(values.len());
+                    for value in values {
+                        let id = value
+                            .as_str()
+                            .filter(|id| !id.is_empty())
+                            .ok_or("Invalid current target identity")?;
+                        if !ids.insert(id) {
+                            return Err("Duplicate current target identity".into());
+                        }
+                    }
+                    if items
+                        .iter()
+                        .any(|item| item["id"].as_str().is_none_or(|id| !ids.contains(id)))
+                    {
+                        return Err("Current target identities must include this batch".into());
+                    }
+                    Some(value.to_string())
+                } else {
+                    None
+                };
                 let tx = self.db.transaction()?;
                 let mut ids = Vec::with_capacity(items.len());
                 for t in items {
@@ -184,6 +208,11 @@ impl Store {
                     tx.execute("INSERT INTO projects(id,title,path,environment) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET title=excluded.title,path=excluded.path,environment=excluded.environment WHERE title IS NOT excluded.title OR path IS NOT excluded.path OR environment IS NOT excluded.environment",params![id,title,cwd,if host=="local" {""} else {host}])?;
                     tx.execute("INSERT INTO execution_targets(project_id,host,node_id,cwd,repository,available,error,local_files,icon) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(project_id) DO UPDATE SET host=excluded.host,node_id=excluded.node_id,cwd=excluded.cwd,repository=excluded.repository,available=excluded.available,error=excluded.error,local_files=excluded.local_files,icon=excluded.icon WHERE host IS NOT excluded.host OR node_id IS NOT excluded.node_id OR cwd IS NOT excluded.cwd OR repository IS NOT excluded.repository OR available IS NOT excluded.available OR error IS NOT excluded.error OR local_files IS NOT excluded.local_files OR icon IS NOT excluded.icon",params![id,host,node,cwd,t["repository"].as_str().unwrap_or(""),t["available"].as_bool().unwrap_or(true),t["error"].as_str(),t["local"].as_bool().unwrap_or(false),t["icon"].as_str()])?;
                     ids.push(id);
+                }
+                if let Some(current_ids) = current_ids {
+                    // Imported local chats have no fleet node and are independent of this inventory.
+                    // Keep cached projects and immutable session bindings; only new launches are disabled.
+                    tx.execute("UPDATE execution_targets SET available=0,error=?2 WHERE node_id!='' AND project_id NOT IN (SELECT value FROM json_each(?1)) AND (available!=0 OR error IS NOT ?2)",params![current_ids,"This checkout is absent from the current execution inventory."])?;
                 }
                 tx.commit()?;
                 Ok(json!({"ids":ids}))
@@ -850,6 +879,107 @@ mod tests {
         s.call(&json!({"op":"bindExecution","threadId":"t","session":"owned-chat"}))
             .unwrap();
         s
+    }
+    #[test]
+    fn target_inventory_removal_preserves_local_imports_and_bound_history() {
+        let mut s = setup();
+        s.call(&json!({"op":"write","projects":[{"id":"imported","title":"Imported local chat"}],"messages":[{"threadId":"t","id":"saved","kind":"assistant","text":"Keep this history"}]})).unwrap();
+        s.db.execute("INSERT INTO execution_targets(project_id,host,node_id,cwd,repository,local_files) VALUES('imported','local','','/local/imported','',1)",[]).unwrap();
+        let binding = binding(&s.db, "t").unwrap();
+        s.call(&json!({"op":"executionTargets","items":[{"id":"remote","host":"remote","node_id":"remote-node","cwd":"/remote/project","available":true}]})).unwrap();
+        s.call(&json!({"op":"executionTargets","items":[{"id":"remote","host":"remote","node_id":"remote-node","cwd":"/remote/project","available":true}],"currentIds":["remote"]})).unwrap();
+        assert_eq!(
+            target(&s.db, "target").unwrap().unwrap()["available"],
+            false
+        );
+        assert_eq!(target(&s.db, "remote").unwrap().unwrap()["available"], true);
+        assert_eq!(
+            target(&s.db, "imported").unwrap().unwrap()["available"],
+            true
+        );
+        s.call(&json!({"op":"executionTargets","items":[],"currentIds":[]}))
+            .unwrap();
+        assert_eq!(
+            target(&s.db, "remote").unwrap().unwrap()["available"],
+            false
+        );
+        assert_eq!(
+            target(&s.db, "imported").unwrap().unwrap()["available"],
+            true
+        );
+        assert_eq!(super::binding(&s.db, "t").unwrap(), binding);
+        assert_eq!(items(&mut s)[0]["text"], "Keep this history");
+        assert_eq!(
+            s.call(&json!({"op":"projects"})).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        s.call(&json!({"op":"write","threads":[{"id":"fresh","projectId":"target","provider":"codex","title":"Fresh"}]})).unwrap();
+        assert!(
+            s.call(&json!({"op":"bindExecution","threadId":"fresh","session":"must-not-start"}))
+                .is_err()
+        );
+        let changes = s.db.total_changes();
+        s.call(&json!({"op":"executionTargets","items":[],"currentIds":[]}))
+            .unwrap();
+        assert_eq!(
+            s.db.total_changes(),
+            changes,
+            "Unchanged absent targets must not cause repeated writes"
+        );
+    }
+    #[test]
+    fn target_inventory_batches_reconcile_only_after_the_complete_inventory() {
+        let mut s = setup();
+        let current:Vec<_>=(0..2001).map(|i|json!({"id":format!("target-{i}"),"host":"remote","node_id":"remote-node","cwd":format!("/remote/{i}")})).collect();
+        let ids: Vec<_> = current.iter().map(|target| target["id"].clone()).collect();
+        for (index, batch) in current.chunks(1000).enumerate() {
+            let mut request = json!({"op":"executionTargets","items":batch});
+            if index == 2 {
+                request["currentIds"] = json!(ids);
+            }
+            s.call(&request).unwrap();
+            assert_eq!(
+                target(&s.db, "target").unwrap().unwrap()["available"],
+                index < 2
+            );
+        }
+        for id in &ids {
+            assert_eq!(
+                target(&s.db, id.as_str().unwrap()).unwrap().unwrap()["available"],
+                true
+            );
+        }
+    }
+    #[test]
+    fn target_inventory_malformed_final_batch_never_disables_cached_targets() {
+        let mut s = setup();
+        for current in [
+            Value::Null,
+            json!({}),
+            json!([null]),
+            json!([""]),
+            json!(["target", "target"]),
+        ] {
+            assert!(
+                s.call(&json!({"op":"executionTargets","items":[],"currentIds":current}))
+                    .is_err()
+            );
+            assert_eq!(target(&s.db, "target").unwrap().unwrap()["available"], true);
+        }
+        for items in [
+            json!([{"id":"new","host":"remote","node_id":"remote-node","cwd":"/remote/new"}]),
+            json!([{"id":"target","host":"local","node_id":"server-node","cwd":"relative"}]),
+        ] {
+            assert!(
+                s.call(&json!({"op":"executionTargets","items":items,"currentIds":["target"]}))
+                    .is_err()
+            );
+            assert_eq!(target(&s.db, "target").unwrap().unwrap()["available"], true);
+        }
+        assert!(target(&s.db, "new").unwrap().is_none());
     }
     fn project(s: &mut Store, events: Value) -> Value {
         let events = events.as_array().unwrap();

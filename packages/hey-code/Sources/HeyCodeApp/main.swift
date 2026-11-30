@@ -69,6 +69,7 @@ import HeyCode
                                 if navigation.error == targetError { navigation.error = nil }
                                 targetError = nil
                             } catch {
+                                await navigation.refresh(project: navigation.selectedProject)
                                 targetError = error.localizedDescription; navigation.error = targetError
                             }
                         }

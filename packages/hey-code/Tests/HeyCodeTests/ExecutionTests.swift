@@ -53,6 +53,72 @@ final class ExecutionTests: XCTestCase {
         let data = try String(contentsOf: directory.appendingPathComponent("calls.jsonl"), encoding: .utf8)
         return try data.split(separator: "\n").map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
     }
+    func testTargetInventoryRemovalAndEmptyInventoryPreserveBoundHistory() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try await state(store)
+        try await store.write(["messages": [["threadId": "t", "id": "history", "kind": "assistant", "text": "Keep this conversation"]]])
+        let original = try await store.json(["op": "threadExecution", "threadId": "t"])
+        let remote: [String: Any] = ["id": "remote", "host": "devbox", "node_id": "remote-node", "cwd": "/remote/project", "title": "Remote", "available": true]
+        try JSONSerialization.data(withJSONObject: ["ok": true, "targets": [remote]]).write(to: directory.appendingPathComponent("targets.json"))
+        _ = try await execution.synchronizeTargets()
+        let removed = try await store.json(["op": "executionTarget", "projectId": "p"])
+        XCTAssertEqual((removed["target"] as? [String: Any])?["available"] as? Bool, false)
+        do { _ = try await execution.newThread(project: "p"); XCTFail("Removed local checkout remained available") } catch {}
+        _ = try await execution.newThread(project: "remote")
+        try JSONSerialization.data(withJSONObject: ["ok": true, "targets": []]).write(to: directory.appendingPathComponent("targets.json"))
+        _ = try await execution.synchronizeTargets()
+        do { _ = try await execution.newThread(project: "remote"); XCTFail("Removed remote checkout remained available") } catch {}
+        let preserved = try await store.json(["op": "threadExecution", "threadId": "t"])
+        XCTAssertEqual(original as NSDictionary, preserved as NSDictionary)
+        let history: TranscriptPage = try await store.call(["op": "messages", "threadId": "t"])
+        XCTAssertEqual(history.items.first?.text, "Keep this conversation")
+        let projects: Page<Project> = try await store.call(["op": "projects"])
+        XCTAssertEqual(Set(projects.items.map(\.id)), ["p", "remote"])
+        try await execution.send("t", text: "Continue the bound chat", mode: "send")
+        let prompt = try XCTUnwrap(try calls(directory).first { ($0["args"] as? [String])?.last == "prompt" })
+        XCTAssertEqual(prompt["args"] as? [String], ["agent", "session", "--host", "owner-node", "--session", "owned-session", "prompt"])
+    }
+    func testMalformedTargetInventoryDoesNotRemoveOrPartiallyWriteTargets() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let valid: [String: Any] = ["id": "new", "host": "devbox", "node_id": "remote-node", "cwd": "/remote/project", "available": true]
+        var lateInvalid = (0..<1001).map { index -> [String: Any] in var row = valid; row["id"] = "new-\(index)"; return row }
+        lateInvalid[1000]["cwd"] = "relative"
+        let malformed: [[String: Any]] = [["ok": true], ["ok": true, "targets": NSNull()], ["ok": true, "targets": ["bad"]], ["ok": true, "targets": [], "errors": "bad"], ["ok": true, "targets": [valid, valid]], ["ok": true, "targets": lateInvalid]]
+        for inventory in malformed {
+            try JSONSerialization.data(withJSONObject: inventory).write(to: directory.appendingPathComponent("targets.json"))
+            do { _ = try await execution.synchronizeTargets(); XCTFail("Malformed inventory was accepted") }
+            catch { XCTAssertTrue(error.localizedDescription.contains("invalid")) }
+            let target = try await store.json(["op": "executionTarget", "projectId": "p"])
+            XCTAssertEqual((target["target"] as? [String: Any])?["available"] as? Bool, true)
+            let stats: StoreStats = try await store.call(["op": "stats"])
+            XCTAssertEqual(stats.projects, 1)
+        }
+    }
+    @MainActor func testPartialTargetInventorySurfacesErrorsAndKeepsHealthyTargetsUsable() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let navigation = NavigationModel(store: store); await navigation.refresh()
+        let healthy: [String: Any] = ["id": "healthy", "host": "devbox", "node_id": "healthy-node", "cwd": "/remote/healthy", "title": "Healthy", "available": true]
+        try JSONSerialization.data(withJSONObject: ["ok": true, "targets": [healthy], "errors": [["host": "other", "error": "Checkout could not be resolved"]]]).write(to: directory.appendingPathComponent("targets.json"))
+        do { _ = try await execution.synchronizeTargets(); XCTFail("Partial inventory omitted its error") }
+        catch {
+            await navigation.refresh(project: navigation.selectedProject)
+            navigation.error = error.localizedDescription
+        }
+        XCTAssertEqual(navigation.error, "other: Checkout could not be resolved")
+        XCTAssertTrue(navigation.groups.contains { $0.project.id == "healthy" })
+        _ = try await execution.newThread(project: "healthy")
+        do { _ = try await execution.newThread(project: "p"); XCTFail("Missing checkout remained available") } catch {}
+    }
+    func testTargetInventoryAcrossMultipleBatchesKeepsEveryCurrentTarget() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let targets = (0..<2001).map { index in ["id": "current-\(index)", "host": "devbox", "node_id": "remote-node", "cwd": "/remote/\(index)", "title": "Project \(index)", "available": true] as [String: Any] }
+        try JSONSerialization.data(withJSONObject: ["ok": true, "targets": targets]).write(to: directory.appendingPathComponent("targets.json"))
+        _ = try await execution.synchronizeTargets()
+        for index in [0, 999, 1000, 1999, 2000] { _ = try await execution.newThread(project: "current-\(index)") }
+        do { _ = try await execution.newThread(project: "p"); XCTFail("Final batch did not reconcile absent targets") } catch {}
+        let stats: StoreStats = try await store.call(["op": "stats"])
+        XCTAssertEqual(stats.projects, 2002)
+    }
     func testProviderChoicePersistsAndLaunchesOnOwningNode() async throws {
         for host in ["local", "devbox"] {
             for provider in ["codex", "claude"] {
