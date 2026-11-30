@@ -401,8 +401,11 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     private(set) var modelCatalogError: String?
     private(set) var modelCatalogGeneration = 0
     private var modelCatalogLoaded: Date?
-    private var nativeModelCatalog: NativeModelCatalog?
-    @ObservationIgnored private var modelCatalogTask: Task<Void, Never>?
+    private var nativeModelCatalogs: [String: NativeModelCatalog] = [:]
+    private var browsedModelProvider: String?
+    var modelPickerProvider: String { browsedModelProvider ?? thread?.provider ?? "codex" }
+    var modelPickerModels: [ChatModel] { thread == nil ? [] : models(for: modelPickerProvider) }
+    @ObservationIgnored private var modelCatalogTasks: [String: Task<Void, Never>] = [:]
     var usesNativeModelCatalog: Bool { execution != nil }
     var canChooseModel: Bool {
         guard actions.configureModel != nil else { return false }
@@ -423,7 +426,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         invalidateModelCatalog()
         actions.configureProvider = { try await execution.configureProvider($0, provider: $1) }
         actions.configureModel = { [weak self] id, model, effort in
-            guard let thread = self?.thread, thread.id == id, let catalog = self?.nativeModelCatalog else { throw CodeError(message: "This model choice no longer belongs to the current conversation.") }
+            guard let thread = self?.thread, thread.id == id, let catalog = self?.nativeModelCatalogs[thread.provider] else { throw CodeError(message: "This model choice no longer belongs to the current conversation.") }
             try await execution.configureModel(id, provider: thread.provider, model: model, effort: effort, node: catalog.node, cwd: catalog.cwd)
         }
         actions.newThread = { try await execution.newThread(project: $0) }
@@ -488,7 +491,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     public private(set) var thread: ThreadSummary? {
         didSet {
             updateStopPhase(previousThreadID: oldValue?.id)
-            if usesNativeModelCatalog && (oldValue?.id != thread?.id || oldValue?.provider != thread?.provider || oldValue?.canConfigureProvider != thread?.canConfigureProvider) { invalidateModelCatalog() }
+            if usesNativeModelCatalog && (oldValue?.id != thread?.id || (oldValue?.provider != thread?.provider && browsedModelProvider != thread?.provider) || oldValue?.canConfigureProvider != thread?.canConfigureProvider) { invalidateModelCatalog() }
         }
     }
     public private(set) var project: Project? {
@@ -572,39 +575,65 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         }
     }
     public init(store: HistoryStore) { self.store = store }
-    deinit { stopTimer?.cancel(); executionPoll?.cancel(); modelCatalogTask?.cancel() }
+    deinit { stopTimer?.cancel(); executionPoll?.cancel(); for task in modelCatalogTasks.values { task.cancel() } }
     public var active: Bool { ["running", "starting", "queued", "waiting"].contains(thread?.status ?? "") }
     public var availableModels: [ChatModel] {
+        guard let provider = thread?.provider else { return [] }
+        return models(for: provider)
+    }
+    private func models(for provider: String) -> [ChatModel] {
         if usesNativeModelCatalog && thread?.canConfigureProvider != true { return [] }
-        var choices = models.filter { $0.provider == thread?.provider }
-        if usesNativeModelCatalog, let thread, let id = thread.model, !choices.contains(where: { $0.id == id }) {
+        var choices = models.filter { $0.provider == provider }
+        if usesNativeModelCatalog, let thread, thread.provider == provider, let id = thread.model, !choices.contains(where: { $0.id == id }) {
             choices.insert(ChatModel(id: id, provider: thread.provider, title: id, efforts: []), at: 0)
         }
         return choices
     }
     public var configuringModel: Bool { pending.contains("model:\(thread?.id ?? "")") }
     private func invalidateModelCatalog() {
-        modelCatalogGeneration += 1; modelCatalogTask?.cancel(); modelCatalogTask = nil
+        modelCatalogGeneration += 1
+        for task in modelCatalogTasks.values { task.cancel() }
+        modelCatalogTasks = [:]
         models = []; loadingModels = false; modelCatalogLoaded = nil; modelCatalogError = nil
-        nativeModelCatalog = nil
+        nativeModelCatalogs = [:]; browsedModelProvider = nil
+    }
+    func browseModels(provider: String) {
+        guard usesNativeModelCatalog, canChooseModel, !opening, !configuringModel,
+              !pending.contains("send:\(thread?.id ?? "")"), ["codex", "claude"].contains(provider) else { return }
+        if modelPickerProvider != provider {
+            modelCatalogGeneration += 1
+            loadingModels = false; modelCatalogLoaded = nil; modelCatalogError = nil
+        }
+        browsedModelProvider = provider
+        loadModels()
     }
     func loadModels(refresh: Bool = false) {
         guard let execution, canChooseModel, !opening, let thread, let projectID = thread.projectId else { return }
-        guard refresh || modelCatalogTask == nil && (modelCatalogLoaded.map { Date().timeIntervalSince($0) >= (modelCatalogError == nil ? 300 : 15) } ?? true) else { return }
-        if refresh { modelCatalogGeneration += 1; modelCatalogTask?.cancel() }
-        let current = modelCatalogGeneration
+        let provider = modelPickerProvider
+        if refresh {
+            modelCatalogGeneration += 1; modelCatalogTasks[provider]?.cancel(); modelCatalogTasks[provider] = nil
+        } else if modelCatalogTasks[provider] != nil {
+            loadingModels = true; return
+        } else if modelCatalogLoaded.map({ Date().timeIntervalSince($0) < (modelCatalogError == nil ? 300 : 15) }) == true { return }
         loadingModels = true; modelCatalogError = nil
-        modelCatalogTask = Task { [weak self, execution] in
+        modelCatalogTasks[provider] = Task { [weak self, execution] in
+            defer { if !Task.isCancelled { self?.modelCatalogTasks[provider] = nil } }
             do {
-                let catalog = try await execution.modelCatalog(project: projectID, provider: thread.provider, refresh: refresh)
-                guard !Task.isCancelled, let self, self.modelCatalogGeneration == current, self.thread?.id == thread.id, self.thread?.provider == thread.provider else { return }
-                self.nativeModelCatalog = catalog; self.models = catalog.models; self.modelCatalogError = catalog.error; self.modelCatalogLoaded = Date()
-                self.loadingModels = false; self.modelCatalogTask = nil
+                let catalog = try await execution.modelCatalog(project: projectID, provider: provider, refresh: refresh)
+                guard !Task.isCancelled, let self, self.execution === execution, self.canChooseModel,
+                      self.thread?.id == thread.id, self.project?.id == projectID else { return }
+                self.nativeModelCatalogs[provider] = catalog
+                self.models.removeAll { $0.provider == provider }; self.models += catalog.models
+                if self.modelPickerProvider == provider {
+                    self.modelCatalogError = catalog.error; self.modelCatalogLoaded = Date()
+                    self.loadingModels = false
+                }
             } catch is CancellationError {
             } catch {
-                guard !Task.isCancelled, let self, self.modelCatalogGeneration == current, self.thread?.id == thread.id, self.thread?.provider == thread.provider else { return }
+                guard !Task.isCancelled, let self, self.execution === execution, self.thread?.id == thread.id,
+                      self.project?.id == projectID, self.modelPickerProvider == provider else { return }
                 self.modelCatalogError = error.localizedDescription; self.modelCatalogLoaded = Date()
-                self.loadingModels = false; self.modelCatalogTask = nil
+                self.loadingModels = false
             }
         }
     }
@@ -774,15 +803,21 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
             return false
         }
     }
-    public func configureModel(id: String, effort: String?) async {
+    public func configureModel(id: String, effort: String?, provider: String? = nil) async {
         guard (!usesNativeModelCatalog || canChooseModel), !opening, !configuringModel, let thread, !pending.contains("send:\(thread.id)"),
               let configure = actions.configureModel,
-              let choice = availableModels.first(where: { $0.id == id }),
+              let choice = models(for: provider ?? thread.provider).first(where: { $0.id == id }),
+              usesNativeModelCatalog || choice.provider == thread.provider,
               effort.map(choice.efforts.contains) ?? true else { return }
-        guard thread.model != id || thread.effort != effort else { return }
+        guard thread.provider != choice.provider || thread.model != id || thread.effort != effort else { return }
         let lock = "model:\(thread.id)"; pending.insert(lock); error = nil; defer { pending.remove(lock) }
         do {
-            try await configure(thread.id, id, effort)
+            if choice.provider != thread.provider, let execution {
+                guard let catalog = nativeModelCatalogs[choice.provider] else { throw CodeError(message: "Reload this provider's models before selecting.") }
+                try await execution.configureModel(thread.id, provider: choice.provider, model: id, effort: effort, node: catalog.node, cwd: catalog.cwd, expectedProvider: thread.provider)
+            } else {
+                try await configure(thread.id, id, effort)
+            }
             let detail: ThreadDetail = try await store.call(["op": "thread", "id": thread.id])
             guard let updated = detail.thread else { throw CodeError(message: "This conversation is no longer available") }
             executionDidChange?(updated)

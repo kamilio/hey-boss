@@ -157,8 +157,8 @@ public actor NativeAgentExecution {
     public func configureProvider(_ id: String, provider: String) async throws {
         let _: ThreadDetail = try await store.call(["op": "configureExecutionProvider", "threadId": id, "provider": provider])
     }
-    public func configureModel(_ id: String, provider: String, model: String, effort: String? = nil, node: String, cwd: String) async throws {
-        let _: ThreadDetail = try await store.call(["op": "configureExecutionModel", "threadId": id, "provider": provider, "model": model, "effort": effort as Any? ?? NSNull(), "nodeId": node, "cwd": cwd])
+    public func configureModel(_ id: String, provider: String, model: String, effort: String? = nil, node: String, cwd: String, expectedProvider: String? = nil) async throws {
+        let _: ThreadDetail = try await store.call(["op": "configureExecutionModel", "threadId": id, "provider": provider, "expectedProvider": expectedProvider ?? provider, "model": model, "effort": effort as Any? ?? NSNull(), "nodeId": node, "cwd": cwd])
     }
     private func modelCatalogOwner(project: String, provider: String) async throws -> ModelCatalogOwner {
         let result = try await store.json(["op": "executionTarget", "projectId": project])

@@ -174,9 +174,9 @@ struct ModelOptionsPicker: View {
                     Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(width: 1)
                 }
                 VStack(spacing: 0) {
-                    ModelPicker(models: model.availableModels, selected: model.thread?.model, enabled: !disabled, searchFocus: $searchFocused, focusEffort: focusEffort, focusProvider: focusProviders, onSearchInteraction: { searchInteraction += 1 }, emptyMessage: model.loadingModels || model.modelCatalogError != nil ? "" : "No models available") { choice in
-                        let effort = model.thread?.effort.flatMap { choice.efforts.contains($0) ? $0 : nil }
-                        apply(choice.id, effort: effort, moveToEffort: true)
+                    ModelPicker(models: model.modelPickerModels, selected: model.modelPickerProvider == model.thread?.provider ? model.thread?.model : nil, enabled: !disabled, searchFocus: $searchFocused, focusEffort: focusEffort, focusProvider: focusProviders, onSearchInteraction: { searchInteraction += 1 }, emptyMessage: model.loadingModels || model.modelCatalogError != nil ? "" : "No models available") { choice in
+                        let effort = choice.provider == model.thread?.provider ? model.thread?.effort.flatMap { choice.efforts.contains($0) ? $0 : nil } : nil
+                        apply(choice, effort: effort, moveToEffort: true)
                     }
                     if model.loadingModels {
                         HStack(spacing: 8) {
@@ -198,14 +198,19 @@ struct ModelOptionsPicker: View {
                 EffortPicker(modelTitle: current?.title ?? model.thread?.model ?? "", efforts: current?.efforts ?? [], selected: model.thread?.effort, enabled: !disabled, focused: $effortFocused, focusRequest: effortFocusRequest, focusSearch: focusSearch) { effort in
                     guard let current else { return }
                     effortFocused = true
-                    apply(current.id, effort: effort, moveToEffort: false)
+                    apply(current, effort: effort, moveToEffort: false)
                 }.frame(width: 191)
             }
         }
             .foregroundStyle(Color(nsColor: CodeColor.text)).frame(height: 346).padding(1)
             .background(Color(nsColor: CodeColor.popover))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: CodeColor.text).opacity(0.1)))
-            .onAppear { presentation += 1; if effortFocusRequest > 0 { focusEffort() } else { searchFocused = true }; model.loadModels() }
+            .onAppear {
+                presentation += 1
+                if let provider = model.thread?.provider { model.browseModels(provider: provider) }
+                if effortFocusRequest > 0 { focusEffort() } else { searchFocused = true }
+                model.loadModels()
+            }
             .onDisappear { presentation += 1 }
             .onChange(of: searchFocused) { _, isFocused in if isFocused { focusedProvider = nil; effortFocused = false; searchInteraction += 1 } }
             .onChange(of: effortFocused) { _, isFocused in if isFocused { searchFocused = false } }
@@ -236,7 +241,7 @@ struct ModelOptionsPicker: View {
                         return .handled
                     }
                     .overlay(alignment: .trailing) {
-                        if model.thread?.provider == provider {
+                        if model.modelPickerProvider == provider {
                             Capsule().fill(Color(nsColor: CodeColor.pickerFocusRing)).frame(width: 3, height: 20).allowsHitTesting(false)
                         }
                     }
@@ -244,7 +249,7 @@ struct ModelOptionsPicker: View {
                     .accessibilityLabel(provider == "claude" ? "Claude" : "Codex")
                     .help(provider == "claude" ? "Claude" : "Codex")
                     .accessibilityIdentifier("provider-choice-\(provider)")
-                    .accessibilityAddTraits(model.thread?.provider == provider ? .isSelected : [])
+                    .accessibilityAddTraits(model.modelPickerProvider == provider ? .isSelected : [])
             }
             Spacer(minLength: 0)
         }.padding(4).frame(width: 44).background(Color(nsColor: CodeColor.modelPicker).opacity(0.75))
@@ -252,7 +257,7 @@ struct ModelOptionsPicker: View {
     private func focusProviders() -> Bool {
         guard model.usesNativeModelCatalog, !disabled, model.canChooseProvider else { return false }
         searchInteraction += 1; effortFocused = false; searchFocused = false
-        focusedProvider = model.thread?.provider == "claude" ? "claude" : "codex"
+        focusedProvider = model.modelPickerProvider
         return true
     }
     private func focusSearch() {
@@ -260,21 +265,20 @@ struct ModelOptionsPicker: View {
     }
     private func chooseProvider(_ provider: String) {
         guard !disabled, model.canChooseProvider else { return }
-        let threadID = model.thread?.id
         focusSearch()
-        Task { if model.thread?.id == threadID { await model.configureProvider(provider) } }
+        model.browseModels(provider: provider)
     }
     private func focusEffort() {
         if current?.efforts.isEmpty == false { searchFocused = false; effortFocused = true }
         else { searchFocused = true }
     }
-    private func apply(_ id: String, effort: String?, moveToEffort: Bool) {
+    private func apply(_ choice: ChatModel, effort: String?, moveToEffort: Bool) {
         guard !disabled else { return }
         let threadID = model.thread?.id, requestPresentation = presentation, requestInteraction = searchInteraction, catalogGeneration = model.modelCatalogGeneration
         Task {
             guard model.thread?.id == threadID, model.modelCatalogGeneration == catalogGeneration else { return }
-            await model.configureModel(id: id, effort: effort)
-            guard presentation == requestPresentation, model.thread?.id == threadID, model.thread?.model == id, model.thread?.effort == effort else { return }
+            await model.configureModel(id: choice.id, effort: effort, provider: choice.provider)
+            guard presentation == requestPresentation, model.thread?.id == threadID, model.thread?.provider == choice.provider, model.thread?.model == choice.id, model.thread?.effort == effort else { return }
             if moveToEffort && searchInteraction == requestInteraction { focusEffort() }
         }
     }

@@ -162,6 +162,13 @@ impl Store {
             "configureExecutionModel" => {
                 let id = string(v, "threadId")?;
                 let provider = string(v, "provider")?;
+                let expected_provider = match v.get("expectedProvider") {
+                    None => provider,
+                    Some(value) => value
+                        .as_str()
+                        .filter(|value| ["codex", "claude"].contains(value))
+                        .ok_or("Invalid expected provider")?,
+                };
                 let model = string(v, "model")?;
                 let effort = v["effort"].as_str();
                 let supported: &[&str] = if provider == "codex" {
@@ -201,7 +208,7 @@ impl Store {
                     tx.query_row("SELECT provider FROM threads WHERE id=?1", [id], |r| {
                         r.get(0)
                     })?;
-                if current != provider {
+                if current != expected_provider {
                     return Err(
                         "The chat provider changed; reload its models before selecting".into(),
                     );
@@ -213,7 +220,7 @@ impl Store {
                             .into(),
                     );
                 }
-                tx.execute("UPDATE threads SET model=?2,effort=?3,model_override=1 WHERE id=?1 AND (model IS NOT ?2 OR effort IS NOT ?3)",params![id,model,effort])?;
+                tx.execute("UPDATE threads SET provider=?2,model=?3,effort=?4,model_override=1 WHERE id=?1 AND (provider IS NOT ?2 OR model IS NOT ?3 OR effort IS NOT ?4)",params![id,provider,model,effort])?;
                 tx.commit()?;
                 self.thread(id)
             }
@@ -1253,6 +1260,98 @@ mod tests {
         }
     }
     #[test]
+    fn provider_and_model_selection_is_atomic_and_guards_the_previous_provider() {
+        let mut s = setup();
+        s.call(&json!({"op":"executionTargets","items":[{"id":"local-model","host":"local","node_id":"local-node","cwd":"/work/local","local":true}]})).unwrap();
+        s.call(&json!({"op":"write","projects":[{"id":"import-project","title":"Local history"}]}))
+            .unwrap();
+        s.db.execute("INSERT INTO execution_targets(project_id,host,node_id,cwd,repository,local_files) VALUES('import-project','local','','/local/history','',1)",[]).unwrap();
+        for (project, node, cwd) in [
+            ("local-model", "local-node", "/work/local"),
+            ("target", "server-node", "/srv/repo"),
+            ("import-project", "", "/local/history"),
+        ] {
+            for (previous, provider) in [("codex", "claude"), ("claude", "codex")] {
+                let id = format!("{project}-{provider}");
+                s.call(&json!({"op":"write","threads":[{"id":id,"projectId":project,"title":"Keep this title","provider":previous,"model":"exact-model","effort":"high","updatedAt":123}],"drafts":[{"threadId":id,"text":"Keep my draft\nExactly"}]})).unwrap();
+                let before = s.call(&json!({"op":"thread","id":id})).unwrap();
+                let request = json!({"op":"configureExecutionModel","threadId":id,"expectedProvider":previous,"provider":provider,"model":"exact-model","effort":"high","nodeId":node,"cwd":cwd});
+                let writes = s.db.total_changes();
+                for (field, value) in [
+                    ("expectedProvider", Value::Null),
+                    ("expectedProvider", json!(false)),
+                    ("expectedProvider", json!(1)),
+                    ("expectedProvider", json!([])),
+                    ("expectedProvider", json!({})),
+                    ("expectedProvider", json!("")),
+                    ("expectedProvider", json!("pi")),
+                    ("expectedProvider", json!(provider)),
+                    ("provider", json!("unknown")),
+                    ("model", json!("bad model")),
+                    ("effort", json!("unsupported")),
+                    ("nodeId", json!("changed-node")),
+                    ("cwd", json!("/changed/checkout")),
+                ] {
+                    let mut rejected = request.clone();
+                    rejected[field] = value;
+                    assert!(s.call(&rejected).is_err(), "{rejected}");
+                    assert_eq!(s.call(&json!({"op":"thread","id":id})).unwrap(), before);
+                    assert_eq!(s.db.total_changes(), writes);
+                }
+                let mut legacy = request.clone();
+                legacy.as_object_mut().unwrap().remove("expectedProvider");
+                assert!(
+                    s.call(&legacy)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("provider changed")
+                );
+                assert_eq!(s.db.total_changes(), writes);
+
+                let selected = s.call(&request).unwrap();
+                assert_eq!(selected["thread"]["provider"], provider);
+                assert_eq!(selected["thread"]["model"], "exact-model");
+                assert_eq!(selected["thread"]["effort"], "high");
+                assert_eq!(selected["thread"]["title"], "Keep this title");
+                assert_eq!(selected["thread"]["updatedAt"], 123);
+                assert!(
+                    s.db.query_row(
+                        "SELECT model_override FROM threads WHERE id=?1",
+                        [&id],
+                        |r| r.get::<_, bool>(0)
+                    )
+                    .unwrap()
+                );
+                assert_eq!(
+                    s.call(&json!({"op":"draft","threadId":id})).unwrap()["text"],
+                    "Keep my draft\nExactly"
+                );
+                let writes = s.db.total_changes();
+                assert!(
+                    s.call(&request)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("provider changed"),
+                    "A delayed click from the old provider must not overwrite the new choice"
+                );
+                assert_eq!(s.call(&legacy).unwrap(), selected);
+                let mut repeated = request.clone();
+                repeated["expectedProvider"] = json!(provider);
+                assert_eq!(s.call(&repeated).unwrap(), selected);
+                assert_eq!(s.db.total_changes(), writes);
+                let bound = s
+                    .call(&json!({"op":"bindExecution","threadId":id,"session":id}))
+                    .unwrap();
+                assert_eq!(bound["execution"]["nodeId"], node);
+                assert_eq!(
+                    bound["execution"]["launch"],
+                    json!({"provider":provider,"cwd":cwd,"model":{"id":"exact-model"},"effort":"high"})
+                );
+                assert!(s.call(&repeated).is_err());
+            }
+        }
+    }
+    #[test]
     fn provider_capability_and_operation_reject_history_imports_children_and_activity() {
         let mut s = setup();
         s.call(&json!({"op":"write","projects":[{"id":"not-configured","title":"Plain project"}],"threads":[
@@ -1284,6 +1383,7 @@ mod tests {
             let before = s.call(&json!({"op":"thread","id":id})).unwrap();
             assert_eq!(before["thread"]["canConfigureProvider"], false, "{id}");
             assert!(s.call(&json!({"op":"configureExecutionModel","threadId":id,"provider":"codex","model":"new","nodeId":"server-node","cwd":"/srv/repo"})).is_err(), "{id}");
+            assert!(s.call(&json!({"op":"configureExecutionModel","threadId":id,"expectedProvider":"codex","provider":"claude","model":"new","nodeId":"server-node","cwd":"/srv/repo"})).is_err(), "{id}");
             assert!(
                 s.call(
                     &json!({"op":"configureExecutionProvider","threadId":id,"provider":"claude"})

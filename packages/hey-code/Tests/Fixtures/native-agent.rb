@@ -31,6 +31,8 @@ if args[0, 2] == ['agent', 'models']
     result['pending'] = true; result['catalog'] = nil
   else
     response = File.join(__dir__, 'models.json')
+    provider_response = File.join(__dir__, "models-#{provider}.json")
+    response = provider_response if File.exist?(provider_response)
     result.merge!(JSON.parse(File.read(response))) if File.exist?(response)
   end
   puts JSON.generate(result); exit
