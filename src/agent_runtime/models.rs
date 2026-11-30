@@ -207,6 +207,7 @@ impl AgentSession {
     }
     fn read_models(&mut self) -> io::Result<Vec<ModelChoice>> {
         let mut choices = Vec::new();
+        let mut catalog_bytes = 0;
         let mut selections = BTreeSet::new();
         let deadline = Instant::now() + Duration::from_secs(45);
         let mut cursor = Value::Null;
@@ -253,12 +254,19 @@ impl AgentSession {
                 };
                 let selection = ModelSelection { id, route };
                 if selections.insert(selection.clone()) {
-                    choices.push(ModelChoice {
+                    let choice = ModelChoice {
                         label: label.unwrap_or(&selection.id).into(),
                         selection,
                         configured: false,
                         advertised: true,
-                    });
+                    };
+                    catalog_bytes += serde_json::to_vec(&choice)?.len() + 1;
+                    if choices.len() >= 10_000 || catalog_bytes > 2 * 1024 * 1024 {
+                        return Err(io::Error::other(
+                            "Model catalog exceeded 10000 choices or 2 MiB",
+                        ));
+                    }
+                    choices.push(choice);
                 }
             }
             if self.provider != Provider::Codex || response["nextCursor"].is_null() {

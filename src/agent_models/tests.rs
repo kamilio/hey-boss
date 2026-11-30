@@ -65,7 +65,8 @@ fn discovery_coalesces_without_blocking_control_or_starting_sessions() {
             key.clone(),
             launch,
             &[],
-            Arc::new(AtomicBool::new(false))
+            Arc::new(AtomicBool::new(false)),
+            false
         )
         .unwrap()["pending"],
         true
@@ -79,7 +80,7 @@ fn discovery_coalesces_without_blocking_control_or_starting_sessions() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(10));
     }
-    for _ in 0..10 {
+    for refresh in [false, true].into_iter().cycle().take(10) {
         let (_, mut unused, _) =
             parse("owner", &json!({"provider":"codex","cwd":root.path()})).unwrap();
         unused.binary = Some(root.path().join("must-not-spawn"));
@@ -89,7 +90,8 @@ fn discovery_coalesces_without_blocking_control_or_starting_sessions() {
                 key.clone(),
                 unused,
                 &[],
-                Arc::new(AtomicBool::new(false))
+                Arc::new(AtomicBool::new(false)),
+                refresh
             )
             .unwrap()["pending"],
             true
@@ -128,6 +130,7 @@ fn cached_and_direct_catalogs_match_for_each_native_provider() {
             launch,
             &[],
             Arc::new(AtomicBool::new(false)),
+            false,
         )
         .unwrap();
         let remote = finish(&cache, &key);
@@ -153,6 +156,83 @@ fn cached_and_direct_catalogs_match_for_each_native_provider() {
 }
 
 #[test]
+fn refresh_replaces_only_its_completed_success_or_failure() {
+    let (root, key, _) = setup(Provider::Codex);
+    let other = Key {
+        node: "other-owner".into(),
+        ..key.clone()
+    };
+    for error in [None, Some("old failure".to_owned())] {
+        let catalog = ModelCatalog {
+            provider: Provider::Codex,
+            models: vec![],
+            error,
+        };
+        let cache = Arc::new(Mutex::new(
+            [key.clone(), other.clone()]
+                .into_iter()
+                .map(|key| Entry {
+                    key,
+                    catalog: Some(catalog.clone()),
+                    touched: Instant::now(),
+                    completed: Some(Instant::now()),
+                    task: None,
+                })
+                .collect(),
+        ));
+        let launch = || {
+            let (_, mut launch, _) =
+                parse("owner", &json!({"provider":"codex","cwd":root.path()})).unwrap();
+            launch.binary = Some(root.path().join("new-missing-harness"));
+            launch
+        };
+        assert_eq!(
+            cached(
+                &cache,
+                key.clone(),
+                launch(),
+                &[],
+                Arc::new(AtomicBool::new(false)),
+                false
+            )
+            .unwrap()["pending"],
+            false
+        );
+        assert_eq!(
+            cached(
+                &cache,
+                key.clone(),
+                launch(),
+                &[],
+                Arc::new(AtomicBool::new(false)),
+                true
+            )
+            .unwrap()["pending"],
+            true
+        );
+        assert!(
+            finish(&cache, &key)
+                .error
+                .unwrap()
+                .contains("executable absolute")
+        );
+        let entries = cache.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries
+                .iter()
+                .find(|e| e.key == other)
+                .unwrap()
+                .catalog
+                .as_ref()
+                .unwrap()
+                .error,
+            catalog.error
+        );
+    }
+}
+
+#[test]
 fn identity_cwd_provider_and_configured_choices_are_isolated() {
     let (root, key, launch) = setup(Provider::Codex);
     let cache = Arc::new(Mutex::new(Vec::new()));
@@ -162,6 +242,7 @@ fn identity_cwd_provider_and_configured_choices_are_isolated() {
         launch,
         &[],
         Arc::new(AtomicBool::new(false)),
+        false,
     )
     .unwrap();
     finish(&cache, &key);
@@ -179,7 +260,8 @@ fn identity_cwd_provider_and_configured_choices_are_isolated() {
                 other.clone(),
                 launch,
                 &[],
-                Arc::new(AtomicBool::new(false))
+                Arc::new(AtomicBool::new(false)),
+                false
             )
             .unwrap()["pending"],
             true
@@ -249,7 +331,8 @@ fn pending_and_completed_cache_sizes_are_bounded() {
             key.clone(),
             launch,
             &[],
-            Arc::new(AtomicBool::new(false))
+            Arc::new(AtomicBool::new(false)),
+            false
         )
         .unwrap_err()
         .to_string()
@@ -281,6 +364,7 @@ fn pending_and_completed_cache_sizes_are_bounded() {
         launch,
         &[],
         Arc::new(AtomicBool::new(false)),
+        false,
     )
     .unwrap();
     finish(&cache, &key);
@@ -307,7 +391,7 @@ fn service_shutdown_cancels_and_joins_its_discovery_process() {
         .insert("HEY_BOSS_FIXTURE_JOB_HOLD_INIT".into(), "1".into());
     let stop = Arc::new(AtomicBool::new(false));
     let shutdown = Shutdown(stop.clone());
-    cached(&CACHE, key, launch, &[], stop.clone()).unwrap();
+    cached(&CACHE, key, launch, &[], stop.clone(), false).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !pid_file.is_file() {
         assert!(Instant::now() < deadline);

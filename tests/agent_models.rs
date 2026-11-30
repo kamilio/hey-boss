@@ -81,58 +81,58 @@ fn terminating_local_model_cli_reaps_its_owned_harness() {
         .prefix(".model-cli-cancel-")
         .tempdir_in(env!("CARGO_MANIFEST_DIR"))
         .unwrap();
-    let pid_file = root.path().join("pid");
-    let mut cli = std::process::Command::new(env!("CARGO_BIN_EXE_hey-boss"))
-        .args([
-            "agent",
-            "models",
-            "--host",
-            "local",
-            "--cwd",
-            root.path().to_str().unwrap(),
-            "--provider",
-            "codex",
-        ])
-        .env("HEY_BOSS_CODEX", worker_fixtures::binary("agent-runtime"))
-        .env("HEY_BOSS_FIXTURE_PROVIDER", "codex")
-        .env("HEY_BOSS_FIXTURE_MODEL_PID", &pid_file)
-        .env("HEY_BOSS_FIXTURE_JOB_HOLD_INIT", "1")
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !pid_file.is_file() {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let pid: i32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
-    assert_eq!(unsafe { libc::kill(cli.id() as i32, libc::SIGTERM) }, 0);
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while cli.try_wait().unwrap().is_none() {
-        if std::time::Instant::now() >= deadline {
-            let _ = cli.kill();
-            let _ = cli.wait();
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-            panic!("Model CLI did not cancel promptly");
+    for explicit in [false, true] {
+        let pid_file = root.path().join(format!("pid-{explicit}"));
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_hey-boss"));
+        command.args(["agent", "models", "--provider", "codex"]);
+        if explicit {
+            command.args(["--host", "local", "--cwd", root.path().to_str().unwrap()]);
         }
-        std::thread::sleep(Duration::from_millis(5));
+        let mut cli = command
+            .current_dir(root.path())
+            .env("HEY_BOSS_CODEX", worker_fixtures::binary("agent-runtime"))
+            .env("HEY_BOSS_FIXTURE_PROVIDER", "codex")
+            .env("HEY_BOSS_FIXTURE_MODEL_PID", &pid_file)
+            .env("HEY_BOSS_FIXTURE_JOB_HOLD_INIT", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !pid_file.is_file() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let pid: i32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        assert_eq!(unsafe { libc::kill(cli.id() as i32, libc::SIGTERM) }, 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while cli.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = cli.kill();
+                let _ = cli.wait();
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                panic!("Model CLI did not cancel promptly");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let output = cli.wait_with_output().unwrap();
+        assert_eq!(output.status.success(), explicit);
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let catalog = if explicit {
+            &result["catalog"]
+        } else {
+            assert!(result.get("ok").is_none());
+            &result
+        };
+        assert!(catalog["error"].as_str().unwrap().contains("cancelled"));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
-    let output = cli.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(
-        result["catalog"]["error"]
-            .as_str()
-            .unwrap()
-            .contains("cancelled")
-    );
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
-    assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ESRCH)
-    );
 }
 
 fn model(provider: Provider, id: &str) -> ModelSelection {
@@ -390,6 +390,23 @@ fn codex_catalog_paginates_and_exposes_cursor_failures() {
         } else {
             assert!(catalog.error.unwrap().contains("repeated"));
         }
+    }
+}
+
+#[test]
+fn oversized_provider_catalog_retains_only_configured_fallbacks() {
+    for size in ["count", "bytes"] {
+        let mut config = launch(Provider::Codex, None, None);
+        config
+            .env
+            .insert("HEY_BOSS_FIXTURE_CATALOG_OVERSIZED".into(), size.into());
+        let catalog =
+            AgentSession::discover_models(config, &[model(Provider::Codex, "private-model")]);
+        assert!(catalog.error.unwrap().contains("10000 choices or 2 MiB"));
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].selection.id, "private-model");
+        assert!(catalog.models[0].configured);
+        assert!(!catalog.models[0].advertised);
     }
 }
 

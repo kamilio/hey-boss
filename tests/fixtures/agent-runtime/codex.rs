@@ -145,6 +145,19 @@ impl Agent {
                     fail("Model discovery unavailable");
                     return;
                 }
+                if let Some(size) = setting("CATALOG_OVERSIZED") {
+                    let data = if size == "count" {
+                        (0..10001)
+                            .map(|i| json!({"model":format!("model-{i}")}))
+                            .collect::<Vec<_>>()
+                    } else {
+                        vec![
+                            json!({"model":"huge-label","displayName":"x".repeat(2 * 1024 * 1024)}),
+                        ]
+                    };
+                    send(json!({"id":id,"result":{"data":data,"nextCursor":null}}));
+                    return;
+                }
                 let next = enabled("CATALOG_PAGES")
                     && (p["cursor"].is_null()
                         || setting("CATALOG_PAGES").as_deref() == Some("loop"));

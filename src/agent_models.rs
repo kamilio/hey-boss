@@ -168,7 +168,14 @@ pub fn request_cancellable(
 /// Only persistent supervisor/companion handlers use the bounded cache.
 pub fn cached_request(node: &str, value: &Value, stopped: Arc<AtomicBool>) -> io::Result<Value> {
     let (key, launch, configured) = parse(node, value)?;
-    cached(&CACHE, key, launch, &configured, stopped)
+    cached(
+        &CACHE,
+        key,
+        launch,
+        &configured,
+        stopped,
+        value["refresh"] == true,
+    )
 }
 
 fn cached(
@@ -177,6 +184,7 @@ fn cached(
     launch: Launch,
     configured: &[ModelSelection],
     cancelled: Arc<AtomicBool>,
+    refresh: bool,
 ) -> io::Result<Value> {
     let mut entries = cache.lock().unwrap();
     if cancelled.load(Ordering::Acquire) {
@@ -184,16 +192,17 @@ fn cached(
     }
     let now = Instant::now();
     entries.retain(|entry| {
-        entry.completed.is_none_or(|completed| {
-            completed.elapsed()
-                < Duration::from_secs(
-                    if entry.catalog.as_ref().is_some_and(|c| c.error.is_some()) {
-                        15
-                    } else {
-                        300
-                    },
-                )
-        })
+        !(refresh && entry.key == key && entry.completed.is_some())
+            && entry.completed.is_none_or(|completed| {
+                completed.elapsed()
+                    < Duration::from_secs(
+                        if entry.catalog.as_ref().is_some_and(|c| c.error.is_some()) {
+                            15
+                        } else {
+                            300
+                        },
+                    )
+            })
     });
     if let Some(entry) = entries.iter_mut().find(|e| e.key == key) {
         entry.touched = now;
