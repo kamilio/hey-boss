@@ -17,6 +17,34 @@ final class ExecutionTests: XCTestCase {
         _ = try await store.json(["op": "bindExecution", "threadId": "t", "session": "owned-session"])
         return (store, NativeAgentExecution(store: store, executable: executable), directory)
     }
+    func testCancelledMetadataReadsReapLocalAndRemoteCLIsPromptly() async throws {
+        let (_, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let script = #"""
+        #!/usr/bin/ruby
+        STDIN.read
+        File.write(File.join(__dir__, 'pid'), Process.pid.to_s)
+        sleep 1.5
+        puts '{"ok":true}'
+        """#
+        try Data(script.utf8).write(to: directory.appendingPathComponent("hey-boss"))
+        let commands = [["agent", "targets"]] + ["local", "remote-node"].flatMap { host in
+            [["agent", "history", "--host", host, "list"], ["agent", "icon", "--host", host]]
+        }
+        let pidFile = directory.appendingPathComponent("pid")
+        for arguments in commands {
+            let read = Task { try await execution.run(arguments, input: [:]) }
+            for _ in 0..<100 where !FileManager.default.fileExists(atPath: pidFile.path) { try await Task.sleep(for: .milliseconds(10)) }
+            let pid = try XCTUnwrap(Int32(String(contentsOf: pidFile, encoding: .utf8)))
+            let start = ContinuousClock.now
+            read.cancel()
+            do { _ = try await read.value; XCTFail("Canceled metadata read returned a stale result: \(arguments)") }
+            catch is CancellationError {}
+            XCTAssertLessThan(start.duration(to: .now), .milliseconds(500))
+            let alive = kill(pid, 0), failure = errno
+            XCTAssertEqual(alive, -1); XCTAssertEqual(failure, ESRCH)
+            try FileManager.default.removeItem(at: pidFile)
+        }
+    }
     @MainActor func testTargetRefreshRecoversWithoutReloadingUnchangedSidebar() async throws {
         let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
         let navigation = NavigationModel(store: store); await navigation.refresh()

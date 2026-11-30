@@ -38,7 +38,7 @@ final class ProjectIconTests: XCTestCase {
         #!/usr/bin/ruby
         require 'json'
         input = JSON.parse(STDIN.read)
-        File.open(File.join(__dir__, 'calls.jsonl'), 'a') { |f| f.puts(JSON.generate({'args'=>ARGV, 'input'=>input})) }
+        File.open(File.join(__dir__, 'calls.jsonl'), 'a') { |f| f.puts(JSON.generate({'args'=>ARGV, 'input'=>input, 'pid'=>Process.pid})) }
         active = File.join(__dir__, 'active')
         begin
           Dir.mkdir(active)
@@ -170,10 +170,12 @@ final class ProjectIconTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: hold) }
         let firstKey = ProjectIconCache.Key(remote)
         let first = Task { await cache.entry(for: firstKey) }
-        for _ in 0..<100 {
+        for _ in 0..<500 {
             if FileManager.default.fileExists(atPath: root.appendingPathComponent("calls.jsonl").path) { break }
             try await Task.sleep(for: .milliseconds(10))
         }
+        _ = try XCTUnwrap(try ownerCalls(root).first, "Wait for the shared CLI to start before recycling its row")
+        first.cancel()
         remote.iconSource?.repository = "owner/cancelled"
         let secondKey = ProjectIconCache.Key(remote)
         let cancelled = Task { await cache.entry(for: secondKey) }
@@ -183,8 +185,43 @@ final class ProjectIconTests: XCTestCase {
         XCTAssertEqual(try ownerCalls(root).count, 1)
         try FileManager.default.removeItem(at: hold)
         let loaded = await first.value, skipped = await cancelled.value
-        XCTAssertNotNil(loaded?.image); XCTAssertNil(skipped)
+        XCTAssertNotNil(loaded?.image, "Recycling the initiating row must preserve the shared owner load"); XCTAssertNil(skipped)
         XCTAssertEqual(try ownerCalls(root).count, 1, "A cancelled recycled row must not launch a queued owner request")
+    }
+    func testDisconnectReapsSharedIconReadAndSkipsQueuedRowsWithoutPoisoningReconnect() async throws {
+        let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }
+        try png(root.appendingPathComponent("favicon.png"), red: 0, green: 1)
+        let icon: [String: Any] = ["data": try Data(contentsOf: root.appendingPathComponent("favicon.png")).base64EncodedString(), "extension": "png", "next": 1]
+        let execution = try await owner(root, icons: ["owner/first": [icon], "owner/queued": [icon]])
+        let cache = ProjectIconCache(execution: execution)
+        var remote = project(root); remote.localFilesAvailable = false
+        remote.iconSource = ProjectIconSource(nodeId: "remote-node", repository: "owner/first", cwd: root.path, icon: nil)
+        let firstKey = ProjectIconCache.Key(remote)
+        try Data().write(to: root.appendingPathComponent("hold"))
+        let first = Task { await cache.entry(for: firstKey) }
+        for _ in 0..<500 where !FileManager.default.fileExists(atPath: root.appendingPathComponent("calls.jsonl").path) { try await Task.sleep(for: .milliseconds(10)) }
+        let pid = try XCTUnwrap(try ownerCalls(root).first?["pid"] as? Int32)
+        remote.iconSource?.repository = "owner/queued"
+        let queuedKey = ProjectIconCache.Key(remote)
+        let queued = Task { await cache.entry(for: queuedKey) }
+        try await Task.sleep(for: .milliseconds(50))
+        let start = ContinuousClock.now
+        await cache.disconnect(execution)
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(500))
+        let firstResult = await first.value, queuedResult = await queued.value
+        XCTAssertNil(firstResult); XCTAssertNil(queuedResult)
+        let alive = kill(pid, 0), failure = errno
+        XCTAssertEqual(alive, -1); XCTAssertEqual(failure, ESRCH)
+        let disconnected = await cache.entry(for: queuedKey)
+        XCTAssertNil(disconnected); XCTAssertEqual(try ownerCalls(root).count, 1)
+        let local = await cache.entry(for: .init(project(root)))
+        XCTAssertNotNil(local?.image)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("hold"))
+        try? FileManager.default.removeItem(at: root.appendingPathComponent("active"))
+        await cache.connect(execution)
+        let reconnected = await cache.entry(for: firstKey)
+        XCTAssertNotNil(reconnected?.image, "Shutdown must not cache a transport failure for a healthy owner")
+        XCTAssertEqual(try ownerCalls(root).count, 2)
     }
     func testExplicitIconPrecedesFaviconAndMissingOverrideFallsBack() async throws {
         let root = try directory(); defer { try? FileManager.default.removeItem(at: root) }

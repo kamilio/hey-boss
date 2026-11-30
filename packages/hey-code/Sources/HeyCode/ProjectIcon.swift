@@ -9,10 +9,17 @@ import os
 actor ProjectIconCache {
     static let shared = ProjectIconCache()
     private var execution: NativeAgentExecution?
-    private var ownerLoad: Task<Entry, Never>?
+    private var ownerLoad: Task<Entry?, Never>?
     private var failedOwners: [String: TimeInterval] = [:]
     init(execution: NativeAgentExecution? = nil) { self.execution = execution }
     func connect(_ execution: NativeAgentExecution) { self.execution = execution }
+    func disconnect(_ execution: NativeAgentExecution) async {
+        guard self.execution === execution else { return }
+        self.execution = nil
+        let task = ownerLoad
+        task?.cancel()
+        _ = await task?.value
+    }
     struct Key: Hashable {
         let path: String
         let iconPath: String?
@@ -46,7 +53,7 @@ actor ProjectIconCache {
             guard !Task.isCancelled else { return nil }
             if let entry = cached(for: key) { return entry }
         }
-        guard !Task.isCancelled else { return nil }
+        guard !Task.isCancelled, execution != nil else { return nil }
         let task = Task {
             let entry = await loadOwner(key)
             ownerLoad = nil
@@ -55,7 +62,7 @@ actor ProjectIconCache {
         ownerLoad = task
         return await task.value
     }
-    private func loadOwner(_ key: Key) async -> Entry {
+    private func loadOwner(_ key: Key) async -> Entry? {
         var image: CGImage?
         var unavailable = false
         if let source = key.source, let execution {
@@ -67,11 +74,13 @@ actor ProjectIconCache {
             // ever interpreting the returned extension or owner path as a local URL.
             for _ in 0..<64 {
                 do {
+                    try Task.checkCancellation()
                     guard let icon = try await execution.projectIcon(source, after: after), icon.next > after else { break }
                     image = Self.decode(icon.data, extension: icon.fileExtension)
                     if image != nil { break }
                     after = icon.next
-                } catch {
+                } catch is CancellationError { return nil }
+                catch {
                     let now = ProcessInfo.processInfo.systemUptime
                     failedOwners = failedOwners.filter { $0.value > now }
                     failedOwners[source.nodeId] = now + 10

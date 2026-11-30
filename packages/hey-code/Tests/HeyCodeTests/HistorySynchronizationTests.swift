@@ -53,6 +53,30 @@ final class HistorySynchronizationTests: XCTestCase {
         let result = try await store.json(request)
         return try XCTUnwrap(result["threadId"] as? String)
     }
+    func testStoppingDiscoveryDrainsLocalAndRemoteListProcesses() async throws {
+        let (_, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let delayed: [String: Any] = ["empty_pages": 2, "list_delay": 1.5]
+        try publish(["local": delayed, "remote-node": delayed], to: directory)
+        await execution.updateHistoryOwners([["node_id": "viewer-node", "local": true], ["node_id": "remote-node"]])
+        _ = await execution.synchronizeHistory()
+        for _ in 0..<100 where try calls(directory).count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        let requests = try calls(directory)
+        XCTAssertEqual(requests.count, 2)
+        let pids = try requests.map { try XCTUnwrap($0["pid"] as? Int32) }
+        let workers = await execution.history.workers
+        let start = ContinuousClock.now
+        await execution.stopHistorySynchronization()
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(500))
+        let stopped = await execution.history
+        XCTAssertTrue(stopped.workers.isEmpty)
+        XCTAssertTrue(stopped.sources.isEmpty)
+        for pid in pids {
+            let alive = kill(pid, 0), failure = errno
+            XCTAssertEqual(alive, -1); XCTAssertEqual(failure, ESRCH)
+        }
+        for task in workers.values { await task.value }
+        XCTAssertEqual(try calls(directory).count, 2, "Stopping must not schedule the next provider or discovery page")
+    }
     func testOwnerHistoryKeepsRemoteIdentityDistinctAndUsesLocalRustImporter() async throws {
         let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
         let local = try log(directory, name: "local.jsonl", id: "same-provider-session", messages: ["Local history"])

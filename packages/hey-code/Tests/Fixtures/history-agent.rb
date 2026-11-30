@@ -6,7 +6,7 @@ end
 require 'json'
 require 'base64'
 input = JSON.parse(STDIN.read)
-File.open(File.join(__dir__, 'calls.jsonl'), 'a') { |f| f.flock(File::LOCK_EX); f.puts(JSON.generate({'args'=>ARGV, 'input'=>input})) }
+File.open(File.join(__dir__, 'calls.jsonl'), 'a') { |f| f.flock(File::LOCK_EX); f.puts(JSON.generate({'args'=>ARGV, 'input'=>input, 'pid'=>Process.pid})) }
 node = ARGV[ARGV.index('--host') + 1]
 config = JSON.parse(File.read(File.join(__dir__, 'history.json')))
 owner = config.fetch(node, {})

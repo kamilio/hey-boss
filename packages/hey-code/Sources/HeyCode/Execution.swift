@@ -91,6 +91,7 @@ public actor NativeAgentExecution {
         self.executable = executable ?? paths.map { URL(fileURLWithPath: $0).appendingPathComponent("hey-boss") }.first { FileManager.default.isExecutableFile(atPath: $0.path) } ?? URL(fileURLWithPath: "/opt/homebrew/bin/hey-boss")
     }
     public func connectProjectIcons() async { await ProjectIconCache.shared.connect(self) }
+    public func disconnectProjectIcons() async { await ProjectIconCache.shared.disconnect(self) }
     struct ProjectIconPayload: Sendable {
         let data: Data
         let fileExtension: String
@@ -473,7 +474,8 @@ public actor NativeAgentExecution {
         let data = try JSONSerialization.data(withJSONObject: input), executable = executable
         let modelDiscovery = arguments.starts(with: ["agent", "models"])
         let output = LockedProcessOutput(graceful: modelDiscovery)
-        let readOnly = modelDiscovery || arguments.starts(with: ["agent", "history"]) && arguments.last == "read"
+        let readOnly = modelDiscovery || arguments == ["agent", "targets"] || arguments.starts(with: ["agent", "icon"])
+            || arguments.starts(with: ["agent", "history"]) && ["list", "read"].contains(arguments.last ?? "")
             || arguments.starts(with: ["agent", "session"]) && ["events", "inspect"].contains(arguments.last ?? "")
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in

@@ -67,7 +67,8 @@ import HeyCode
                             if try await execution.synchronizeTargets() { await navigation.refresh(project: navigation.selectedProject) }
                             if navigation.error == targetError { navigation.error = nil }
                             targetError = nil
-                        } catch {
+                        } catch is CancellationError { break }
+                        catch {
                             await navigation.refresh(project: navigation.selectedProject)
                             targetError = error.localizedDescription; navigation.error = targetError
                         }
@@ -113,8 +114,11 @@ import HeyCode
                 try await conversation.flushDrafts()
                 executionRecovery?.cancel(); executionDiscovery?.cancel(); historySynchronization?.cancel()
                 conversation.suspendExecutionPolling()
+                await executionDiscovery?.value
+                await historySynchronization?.value
                 await execution?.stopHistorySynchronization()
                 await execution?.shutdownModelDiscovery()
+                await execution?.disconnectProjectIcons()
                 sender.reply(toApplicationShouldTerminate: true)
             }
             catch { window?.makeKeyAndOrderFront(nil); sender.reply(toApplicationShouldTerminate: false) }

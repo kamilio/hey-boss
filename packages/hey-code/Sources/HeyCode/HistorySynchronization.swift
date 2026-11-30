@@ -65,9 +65,12 @@ extension NativeAgentExecution {
             }
         }
     }
-    public func stopHistorySynchronization() {
-        for task in history.workers.values { task.cancel() }
-        for task in history.sources.values { task.cancel() }
+    public func stopHistorySynchronization() async {
+        let workers = Array(history.workers.values), sources = Array(history.sources.values)
+        for task in workers { task.cancel() }
+        for task in sources { task.cancel() }
+        for task in workers { await task.value }
+        for task in sources { _ = try? await task.value }
     }
     private func historyError(_ error: Error, owner: HistoryOwner) {
         guard !(error is CancellationError), !Task.isCancelled else { return }
