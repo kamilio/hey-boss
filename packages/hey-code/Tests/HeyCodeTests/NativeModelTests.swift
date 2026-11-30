@@ -100,6 +100,77 @@ final class NativeModelTests: XCTestCase {
         XCTAssertEqual(last.node, "other-node")
         XCTAssertEqual(try calls(directory).count, 3, "Canceled UI waiters must reuse the shared discovery")
     }
+    func testCancellingOwnedModelCommandTerminatesItsCLIGracefully() async throws {
+        let (_, execution, directory) = try await fixture()
+        try Data().write(to: directory.appendingPathComponent("models-track-process"))
+        try Data("1.5".utf8).write(to: directory.appendingPathComponent("models-delay"))
+        let command = Task { try await execution.run(["agent", "models", "--host", "owner-node", "--cwd", "/requested/project", "--provider", "codex"], input: [:]) }
+        let pidFile = directory.appendingPathComponent("models-pid-codex")
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: pidFile.path) { try await Task.sleep(for: .milliseconds(10)) }
+        let pid = try XCTUnwrap(Int32(String(contentsOf: pidFile, encoding: .utf8)))
+        let start = ContinuousClock.now
+        command.cancel()
+        do { _ = try await command.value; XCTFail("The canceled lookup must not publish a catalog") }
+        catch is CancellationError {}
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(500))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("models-terminated-codex").path), "SIGTERM lets the CLI reap its owned provider process")
+        let alive = kill(pid, 0), failure = errno
+        XCTAssertEqual(alive, -1)
+        XCTAssertEqual(failure, ESRCH)
+    }
+    func testShutdownDrainsSharedDiscoveriesAndRejectsQueuedAndNewLookups() async throws {
+        for host in ["local", "devbox"] {
+            let (store, execution, directory) = try await fixture(host: host)
+            try Data().write(to: directory.appendingPathComponent("models-track-process"))
+            try Data("5".utf8).write(to: directory.appendingPathComponent("models-delay"))
+            _ = try await store.json(["op": "executionTargets", "items": [["id": "q", "node_id": "other-node", "host": host, "cwd": "/other/project", "available": true]]])
+            let first = Task { try await execution.modelCatalog(project: "p", provider: "codex") }
+            let second = Task { try await execution.modelCatalog(project: "p", provider: "claude") }
+            let providers = ["codex", "claude"]
+            for _ in 0..<100 where !providers.allSatisfy({ FileManager.default.fileExists(atPath: directory.appendingPathComponent("models-pid-\($0)").path) }) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let pids = try providers.map { try XCTUnwrap(Int32(String(contentsOf: directory.appendingPathComponent("models-pid-\($0)"), encoding: .utf8))) }
+            let shared = Task { try await execution.modelCatalog(project: "p", provider: "codex") }
+            let queued = Task { try await execution.modelCatalog(project: "q", provider: "codex") }
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertEqual(try calls(directory).count, 2)
+            let start = ContinuousClock.now
+            await execution.shutdownModelDiscovery()
+            for task in [first, second, shared, queued] {
+                do { _ = try await task.value; XCTFail("Shutdown must reject active and waiting lookups") }
+                catch is CancellationError {}
+            }
+            XCTAssertLessThan(start.duration(to: .now), .milliseconds(500))
+            for (provider, pid) in zip(providers, pids) {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("models-terminated-\(provider)").path))
+                let alive = kill(pid, 0), failure = errno
+                XCTAssertEqual(alive, -1); XCTAssertEqual(failure, ESRCH)
+            }
+            do { _ = try await execution.modelCatalog(project: "p", provider: "codex"); XCTFail("A closed execution client must not restart discovery") }
+            catch is CancellationError {}
+            await execution.shutdownModelDiscovery()
+            XCTAssertEqual(try calls(directory).count, 2)
+        }
+    }
+    func testShutdownKillsModelCLIThatIgnoresGracefulTermination() async throws {
+        let (_, execution, directory) = try await fixture()
+        for name in ["models-track-process", "models-ignore-term"] { try Data().write(to: directory.appendingPathComponent(name)) }
+        try Data("10".utf8).write(to: directory.appendingPathComponent("models-delay"))
+        let lookup = Task { try await execution.modelCatalog(project: "p", provider: "codex") }
+        let pidFile = directory.appendingPathComponent("models-pid-codex")
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: pidFile.path) { try await Task.sleep(for: .milliseconds(10)) }
+        let pid = try XCTUnwrap(Int32(String(contentsOf: pidFile, encoding: .utf8)))
+        let start = ContinuousClock.now
+        await execution.shutdownModelDiscovery()
+        do { _ = try await lookup.value; XCTFail("The canceled lookup must not publish a catalog") }
+        catch is CancellationError {}
+        XCTAssertGreaterThanOrEqual(start.duration(to: .now), .seconds(2))
+        XCTAssertLessThan(start.duration(to: .now), .seconds(4))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.appendingPathComponent("models-terminated-codex").path))
+        let alive = kill(pid, 0), failure = errno
+        XCTAssertEqual(alive, -1); XCTAssertEqual(failure, ESRCH)
+    }
     func testPendingErrorRetryAndInvalidOwner() async throws {
         let (_, execution, directory) = try await fixture(host: "devbox")
         try Data().write(to: directory.appendingPathComponent("models-pending"))

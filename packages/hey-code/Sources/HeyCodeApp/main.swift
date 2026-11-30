@@ -112,8 +112,10 @@ import HeyCode
             do {
                 try await conversation.flushDrafts()
                 executionRecovery?.cancel(); executionDiscovery?.cancel(); historySynchronization?.cancel()
+                conversation.suspendExecutionPolling()
                 await execution?.stopHistorySynchronization()
-                conversation.suspendExecutionPolling(); sender.reply(toApplicationShouldTerminate: true)
+                await execution?.shutdownModelDiscovery()
+                sender.reply(toApplicationShouldTerminate: true)
             }
             catch { window?.makeKeyAndOrderFront(nil); sender.reply(toApplicationShouldTerminate: false) }
         }

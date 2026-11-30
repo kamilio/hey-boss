@@ -82,6 +82,7 @@ public actor NativeAgentExecution {
     private var readyTasks: [String: Task<[String: Any], Error>] = [:]
     private var refreshTasks: [String: Task<ExecutionSnapshot?, Error>] = [:]
     private var modelCatalogTasks: [ModelCatalogOwner: Task<NativeModelCatalog, Error>] = [:]
+    private var modelDiscoveryClosed = false
     private var modelCatalogs: [ModelCatalogOwner: (loaded: Date, catalog: NativeModelCatalog)] = [:]
     var history = NativeHistoryState()
     public init(store: HistoryStore, executable: URL? = nil) {
@@ -179,12 +180,14 @@ public actor NativeAgentExecution {
     }
     private func modelCatalog(_ owner: ModelCatalogOwner, refresh: Bool) async throws -> NativeModelCatalog {
         try Task.checkCancellation()
+        guard !modelDiscoveryClosed else { throw CancellationError() }
         if let saved = modelCatalogs[owner], Date().timeIntervalSince(saved.loaded) < (saved.catalog.error == nil ? 300 : 15) { return saved.catalog }
         if let task = modelCatalogTasks[owner] { return try await task.value }
         // Shared discovery outlives canceled UI waiters. Bound provider processes even
         // when someone switches quickly across many projects and providers.
         while modelCatalogTasks.count >= 2 {
             try await Task.sleep(for: .milliseconds(50))
+            guard !modelDiscoveryClosed else { throw CancellationError() }
             if let task = modelCatalogTasks[owner] { return try await task.value }
             if let saved = modelCatalogs[owner], Date().timeIntervalSince(saved.loaded) < (saved.catalog.error == nil ? 300 : 15) { return saved.catalog }
         }
@@ -197,6 +200,13 @@ public actor NativeAgentExecution {
         }
         modelCatalogTasks[owner] = task
         return try await task.value
+    }
+    public func shutdownModelDiscovery() async {
+        modelDiscoveryClosed = true
+        let tasks = Array(modelCatalogTasks.values)
+        for task in tasks { task.cancel() }
+        for task in tasks { _ = try? await task.value }
+        modelCatalogs.removeAll()
     }
     private func discoverModels(_ owner: ModelCatalogOwner, refresh: Bool) async throws -> NativeModelCatalog {
         let deadline = Date().addingTimeInterval(60)
@@ -461,8 +471,9 @@ public actor NativeAgentExecution {
     }
     func run(_ arguments: [String], input: [String: Any]) async throws -> [String: Any] {
         let data = try JSONSerialization.data(withJSONObject: input), executable = executable
-        let output = LockedProcessOutput()
-        let readOnly = arguments.starts(with: ["agent", "history"]) && arguments.last == "read"
+        let modelDiscovery = arguments.starts(with: ["agent", "models"])
+        let output = LockedProcessOutput(graceful: modelDiscovery)
+        let readOnly = modelDiscovery || arguments.starts(with: ["agent", "history"]) && arguments.last == "read"
             || arguments.starts(with: ["agent", "session"]) && ["events", "inspect"].contains(arguments.last ?? "")
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -480,11 +491,10 @@ public actor NativeAgentExecution {
                                 if process.isRunning { kill(process.processIdentifier, SIGKILL) }
                             }
                         }
-                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + (arguments.starts(with: ["agent", "models"]) ? 60 : 30), execute: timeout)
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + (modelDiscovery ? 60 : 30), execute: timeout)
                         defer {
                             timeout.cancel()
                             try? stdin.fileHandleForWriting.close()
-                            if process.isRunning { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }
                         }
                         let group = DispatchGroup()
                         for (pipe, isError) in [(stdout, false), (stderr, true)] {
@@ -511,7 +521,7 @@ public actor NativeAgentExecution {
                 }
             }
         } onCancel: {
-            // Reading history or status has no provider-side mutation to acknowledge.
+            // Discovery and history/status reads have no durable mutation to acknowledge.
             if readOnly { output.cancel() }
         }
     }
@@ -521,6 +531,17 @@ private final class LockedProcessOutput: @unchecked Sendable {
     private var output = Data(), error = Data()
     private var process: Process?
     private var cancelled = false
+    private let graceful: Bool
+    init(graceful: Bool) { self.graceful = graceful }
+    private func stop(_ process: Process) {
+        guard process.isRunning else { return }
+        kill(process.processIdentifier, graceful ? SIGTERM : SIGKILL)
+        if graceful {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            }
+        }
+    }
     func start(_ process: Process) throws {
         lock.lock()
         if cancelled { lock.unlock(); throw CancellationError() }
@@ -528,13 +549,15 @@ private final class LockedProcessOutput: @unchecked Sendable {
         lock.unlock()
         try process.run()
         // Cancellation must not make the UI wait for Process.run to spawn.
-        lock.lock(); defer { lock.unlock() }
-        if cancelled, process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        lock.lock(); let cancelled = cancelled; lock.unlock()
+        if cancelled { stop(process) }
     }
     func cancel() {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
         cancelled = true
-        if let process, process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        let process = process
+        lock.unlock()
+        if let process { stop(process) }
     }
     func write(_ data: Data, to input: FileHandle) throws {
         lock.lock(); defer { lock.unlock() }
@@ -542,7 +565,10 @@ private final class LockedProcessOutput: @unchecked Sendable {
         try input.write(contentsOf: data); try input.close()
     }
     func checkCancellation() throws { lock.lock(); defer { lock.unlock() }; if cancelled { throw CancellationError() } }
-    func finished() { lock.lock(); defer { lock.unlock() }; process = nil }
+    func finished() {
+        lock.lock(); let process = process; self.process = nil; lock.unlock()
+        if let process, process.isRunning { stop(process); process.waitUntilExit() }
+    }
     func set(_ data: Data, error: Bool) { lock.lock(); defer { lock.unlock() }; if error { self.error = data } else { output = data } }
     func get() -> (Data, Data) { lock.lock(); defer { lock.unlock() }; return (output, error) }
 }

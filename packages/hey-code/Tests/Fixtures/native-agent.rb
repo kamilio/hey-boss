@@ -12,6 +12,13 @@ if args == ['agent', 'targets']
 end
 if args[0, 2] == ['agent', 'models']
   provider = args[args.index('--provider') + 1]
+  if File.exist?(File.join(__dir__, 'models-track-process'))
+    Signal.trap('TERM') do
+      File.write(File.join(__dir__, "models-terminated-#{provider}"), 'yes')
+      exit 0 unless File.exist?(File.join(__dir__, 'models-ignore-term'))
+    end
+    File.write(File.join(__dir__, "models-pid-#{provider}"), Process.pid.to_s)
+  end
   delay = File.join(__dir__, 'models-delay')
   provider_delay = File.join(__dir__, "models-delay-#{provider}")
   delay = provider_delay if File.exist?(provider_delay)
