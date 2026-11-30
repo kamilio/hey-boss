@@ -1,1 +1,1 @@
-Return to listening without saying anything. Use when the user is still forming a thought (“um, I want to…”, “and then…”) or no reply is needed. Call with no accompanying speech; skip fillers like “Go ahead”, “Take your time”, or “Mm-hmm”. This ends your turn without another model response.
+Return silently to listening when the user is still forming a thought or no reply is needed. Send no accompanying text.
