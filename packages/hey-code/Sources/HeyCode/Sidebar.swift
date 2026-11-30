@@ -18,6 +18,7 @@ public struct ProjectSidebar: View {
     @FocusState private var newThreadFocused: Bool
     @State private var projectKeyboardFocus = true
     @State private var newThreadKeyboardFocus = true
+    @State private var showingHistoryError = false
     @State private var choosing = false
     @State private var palette: PaletteMode?
     @State private var preparingNewThread = false
@@ -113,6 +114,19 @@ public struct ProjectSidebar: View {
                     }.padding(.horizontal, 8)
                 }
             }
+            if let error = navigation.historyError {
+                Button { showingHistoryError.toggle() } label: {
+                    Label("Some history couldn’t sync", systemImage: "exclamationmark.circle")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }.buttonStyle(.plain).padding(12)
+                    .popover(isPresented: $showingHistoryError) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("History sync").font(.headline)
+                            Text("Your saved chats are safe. Some external sessions could not be imported.")
+                            ScrollView { Text(error).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 220)
+                        }.font(.system(size: 12)).padding(16).frame(width: 360)
+                    }
+            }
         }.frame(minWidth: 230, idealWidth: 264, maxWidth: 330).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.sidebar))
             .background(SidebarShortcuts(open: {
                 newThreadRequest += 1; preparingNewThread = false; palette = .commands
@@ -151,7 +165,7 @@ public struct ProjectSidebar: View {
         Task {
             defer { if request == newThreadRequest { preparingNewThread = false } }
             do {
-                let page: Page<Project> = try await navigation.store.call(["op": "projects", "limit": 2])
+                let page: Page<Project> = try await navigation.store.call(["op": "projects", "workspace": true, "limit": 2])
                 guard request == newThreadRequest, scope == navigation.selectedProjectIDs, selection == navigation.selectedThreadID, query == navigation.searchQuery, !navigation.creatingThread, palette == nil else { return }
                 if page.items.count == 1, !page.hasMore { newChat(page.items[0].id) }
                 else { palette = .projects }
@@ -359,7 +373,7 @@ public struct ProjectSelector: View {
         loading = true; error = nil
         defer { if generation == requestGeneration { loading = false } }
         do {
-            var request: [String: Any] = ["op": "projects", "query": current, "limit": 80]
+            var request: [String: Any] = ["op": "projects", "workspace": true, "query": current, "limit": 80]
             if appending, let last = cursor { request["afterTitle"] = last.title; request["afterId"] = last.id }
             let page: ProjectPage = try await store.call(request)
             guard generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), !Task.isCancelled else { return }
@@ -413,7 +427,7 @@ public struct ProjectSelector: View {
         do {
             var after = baseline, changes: [ProjectChange] = []
             while true {
-                var request: [String: Any] = ["op": "projectChanges", "afterRevision": after, "query": current]
+                var request: [String: Any] = ["op": "projectChanges", "workspace": true, "afterRevision": after, "query": current]
                 if let cursor { request["afterTitle"] = cursor.title; request["afterId"] = cursor.id }
                 let page: ProjectChanges = try await store.call(request)
                 guard generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), !Task.isCancelled else { return }

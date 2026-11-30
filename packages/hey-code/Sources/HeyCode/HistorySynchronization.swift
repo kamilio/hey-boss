@@ -103,7 +103,7 @@ extension NativeAgentExecution {
                 } catch {
                     try Task.checkCancellation()
                     history.failedScans.insert(owner)
-                    historyError(error, owner: owner)
+                    historyError(CodeError(message: "\(source["path"] as? String ?? "History file"): \(error.localizedDescription)"), owner: owner)
                 }
             }
             try Task.checkCancellation()

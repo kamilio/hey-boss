@@ -250,6 +250,24 @@ impl Store {
             tx.execute_batch("INSERT INTO message_search(message_search) VALUES('rebuild')")?;
         }
         execution::schema(&tx)?;
+        let has_workspace: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='workspace')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_workspace {
+            tx.execute_batch("ALTER TABLE threads ADD COLUMN workspace INTEGER NOT NULL DEFAULT 1;
+                ALTER TABLE projects ADD COLUMN workspace INTEGER NOT NULL DEFAULT 1;
+                UPDATE threads SET workspace=0 WHERE id IN (SELECT thread_id FROM imported_sessions)
+                    AND id NOT IN (SELECT thread_id FROM executions) AND id NOT IN (SELECT thread_id FROM drafts WHERE text!='');
+                UPDATE projects SET workspace=0 WHERE (id LIKE 'local:%' OR id LIKE 'remote:project:%')
+                    AND EXISTS(SELECT 1 FROM threads WHERE project_id=projects.id AND workspace=0)
+                    AND NOT EXISTS(SELECT 1 FROM threads WHERE project_id=projects.id AND workspace=1)
+                    AND id NOT IN (SELECT project_id FROM project_selection);")?;
+            import::repair_context_titles(&tx)?;
+        }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS workspace_thread_order ON threads(project_id,updated_at DESC,id) WHERE parent_id IS NULL AND workspace=1;
+            CREATE INDEX IF NOT EXISTS workspace_project_catalog ON projects(title COLLATE NOCASE,id) WHERE workspace=1;")?;
         snippets::schema(&tx)?;
         tx.commit()?;
         snippets::register(&db)?;
@@ -325,6 +343,17 @@ impl Store {
                     )
                     .optional()?;
                 Ok(json!({"text":text.unwrap_or_default()}))
+            }
+            "openThread" => {
+                let id = string(request, "id")?;
+                let tx = self.db.transaction()?;
+                tx.execute(
+                    "UPDATE threads SET workspace=1 WHERE id=?1 AND workspace=0",
+                    [id],
+                )?;
+                tx.execute("UPDATE projects SET workspace=1 WHERE id=(SELECT project_id FROM threads WHERE id=?1) AND workspace=0", [id])?;
+                tx.commit()?;
+                self.thread(id)
             }
             "thread" => self.thread(string(request, "id")?),
             "item" => {
@@ -478,7 +507,21 @@ impl Store {
         } else {
             "SELECT id,title,path,environment,icon_path FROM projects WHERE ?4 IS NULL AND (?3='' OR id IN(SELECT t.project_id FROM thread_search JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('title: ('||?3||')') AND t.parent_id IS NULL)) AND (NOT EXISTS(SELECT 1 FROM threads WHERE origin_project_id=projects.id AND origin_project_id IS NOT NULL) OR EXISTS(SELECT 1 FROM threads WHERE project_id=projects.id)) AND (title,id)>(?1 COLLATE NOCASE,?2) ORDER BY title COLLATE NOCASE,id"
         };
-        let mut stmt = self.db.prepare_cached(sql)?;
+        // A literal predicate lets SQLite seek the workspace-only partial index.
+        let sql = if v["workspace"].as_bool().unwrap_or(false) {
+            sql.replacen(
+                "WHERE ",
+                if scope.is_some() {
+                    "WHERE p.workspace=1 AND "
+                } else {
+                    "WHERE workspace=1 AND "
+                },
+                1,
+            )
+        } else {
+            sql.to_owned()
+        };
+        let mut stmt = self.db.prepare_cached(&sql)?;
         let mut rows = stmt.query(params![
             v["afterTitle"].as_str().unwrap_or(""),
             v["afterId"].as_str().unwrap_or(""),
@@ -511,11 +554,11 @@ impl Store {
         let mut stmt = self.db.prepare_cached(
             "SELECT p.id,p.title,p.path,p.environment,p.icon_path,c.revision,
             (p.title COLLATE NOCASE<?3 OR (p.title COLLATE NOCASE=?3 AND p.id<=?4)),
-            (NOT EXISTS(SELECT 1 FROM threads WHERE origin_project_id=p.id AND origin_project_id IS NOT NULL) OR EXISTS(SELECT 1 FROM threads WHERE project_id=p.id))
+            ((?6=0 OR p.workspace=1) AND (NOT EXISTS(SELECT 1 FROM threads WHERE origin_project_id=p.id AND origin_project_id IS NOT NULL) OR EXISTS(SELECT 1 FROM threads WHERE project_id=p.id)))
             FROM project_revisions AS c CROSS JOIN projects AS p ON p.id=c.id
             WHERE c.revision>?1 AND c.revision<=?2 ORDER BY c.revision LIMIT ?5",
         )?;
-        let mut items = stmt.query_map(params![v["afterRevision"].as_i64().unwrap_or(0),revision,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64], |r| Ok(json!({
+        let mut items = stmt.query_map(params![v["afterRevision"].as_i64().unwrap_or(0),revision,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,v["workspace"].as_bool().unwrap_or(false)], |r| Ok(json!({
             "project":{"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?},
             "revision":r.get::<_,i64>(5)?,"matches":r.get::<_,bool>(7)? && (query.contains(r.get_ref(1)?.as_str()?) || query.contains(r.get_ref(2)?.as_str()?) || query.contains(r.get_ref(3)?.as_str()?)),"beforeCursor":r.get::<_,bool>(6)?
         })))?.collect::<std::result::Result<Vec<_>,_>>()?;
@@ -535,7 +578,16 @@ impl Store {
         } else {
             "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,CASE WHEN json_type(t.goal,'$.status')='text' THEN json_extract(t.goal,'$.status') END FROM thread_search CROSS JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('project_key: \"'||hex(?1)||'\" AND title: ('||?2||')') AND t.project_id=?1 AND t.parent_id IS NULL AND (t.updated_at<?3 OR (t.updated_at=?3 AND t.id>?4)) ORDER BY t.updated_at DESC,t.id LIMIT ?5"
         };
-        let mut stmt = self.db.prepare_cached(sql)?;
+        let sql = if v["workspace"].as_bool().unwrap_or(false) {
+            sql.replace("WHERE project_id=?1", "WHERE workspace=1 AND project_id=?1")
+                .replace(
+                    "AND t.project_id=?1",
+                    "AND t.workspace=1 AND t.project_id=?1",
+                )
+        } else {
+            sql.to_owned()
+        };
+        let mut stmt = self.db.prepare_cached(&sql)?;
         let items=stmt.query_map(params![string(v,"projectId")?,query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64],|r|Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"goalStatus":r.get::<_,Option<String>>(6)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         let more = items.len() > max;
         Ok(json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more}))

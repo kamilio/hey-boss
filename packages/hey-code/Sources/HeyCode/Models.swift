@@ -35,6 +35,7 @@ import Observation
     public var selectedProject: Project? { selectedProjects.count == 1 ? selectedProjects.first : nil }
     public private(set) var projectSelectionSaveError: String?
     public var error: String?
+    public var historyError: String?
     public var search = "" {
         didSet {
             guard oldValue.trimmingCharacters(in: .whitespacesAndNewlines) != searchQuery else { return }
@@ -254,7 +255,7 @@ import Observation
                 next = [ProjectGroup(refreshed)]; more = false; cursor = nil
                 catalogRevision = lookup.revision
             } else {
-                var request: [String: Any] = ["op": "projects", "limit": 80]
+                var request: [String: Any] = ["op": "projects", "workspace": true, "limit": 80]
                 if !projects.isEmpty { request["projectIds"] = projects.map(\.id) }
                 if appending, let last = projectCursor { request["afterTitle"] = last.title; request["afterId"] = last.id }
                 let page: ProjectPage = try await store.call(request)
@@ -273,7 +274,7 @@ import Observation
                     guard current == generation, !Task.isCancelled else { return }
                     if let group = next.first(where: { !$0.loaded && (initial.contains($0.project.id)
                         || previous[$0.project.id]?.loaded == true || previous[$0.project.id]?.loading == true) }) {
-                        let page: Page<ThreadSummary> = try await store.call(["op": "threads", "projectId": group.project.id, "limit": 80])
+                        let page: Page<ThreadSummary> = try await store.call(["op": "threads", "workspace": true, "projectId": group.project.id, "limit": 80])
                         group.threads = page.items.map(ThreadNode.init)
                         group.cursor = page.items.last
                         group.loaded = true; group.hasMore = page.hasMore
@@ -340,7 +341,7 @@ import Observation
         group.loading = true
         defer { if group.request == current { group.loading = false } }
         do {
-            var request: [String: Any] = ["op": "threads", "projectId": group.project.id, "limit": 80]
+            var request: [String: Any] = ["op": "threads", "workspace": true, "projectId": group.project.id, "limit": 80]
             if appending, let last = group.cursor { request["afterTime"] = last.updatedAt ?? 0; request["afterId"] = last.id }
             let page: Page<ThreadSummary> = try await store.call(request)
             guard current == group.request, !Task.isCancelled, groups.contains(where: { $0 === group }) else { return }
@@ -411,7 +412,7 @@ import Observation
                 projectID = id
             }
             if projectID == nil {
-                let page: Page<Project> = try await store.call(["op": "projects", "limit": 1])
+                let page: Page<Project> = try await store.call(["op": "projects", "workspace": true, "limit": 1])
                 projectID = page.items.first?.id
             }
             guard let projectID else { throw CodeError(message: "Choose a project before starting a conversation.") }
@@ -778,7 +779,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         if !dirtyDrafts.isEmpty { _ = saveDrafts() }
         defer { finishLoading(current) }
         do {
-            let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
+            let detail: ThreadDetail = try await store.call(["op": "openThread", "id": id])
             var request: [String: Any] = ["op": "messages", "threadId": id, "limit": 80]
             if let messageSequence {
                 guard messageSequence > 0 else { throw CodeError(message: "This message is no longer available") }

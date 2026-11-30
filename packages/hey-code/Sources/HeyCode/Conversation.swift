@@ -26,7 +26,8 @@ public struct ConversationView: View {
                                title: model.thread?.title ?? "Choose a conversation", loading: model.loading,
                                openParent: openSubagent, newThread: newThreadInProject).frame(height: 52)
             if model.thread == nil && !model.loading {
-                ContentUnavailableView("Your conversations", systemImage: "bubble.left.and.bubble.right", description: Text("Choose a conversation from a project in the sidebar."))
+                ContentUnavailableView("Your conversations", systemImage: "bubble.left.and.bubble.right", description: Text("Start a new conversation from a project, or press ⌘K to find past chats."))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HStack {
                     if model.hasOlder { Button("Earlier messages") { Task { await model.page(older: true) } }.disabled(model.loading) }
@@ -88,7 +89,7 @@ public struct ConversationView: View {
                     composer
                 }.frame(maxWidth: 736).padding(.horizontal, 48).padding(.bottom, 16).frame(maxWidth: .infinity)
             }
-        }.foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.canvas)).sheet(isPresented: $editingGoal) {
+        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.canvas)).sheet(isPresented: $editingGoal) {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Conversation goal").font(.headline)
                 TextField("What should the agent accomplish?", text: $objective, axis: .vertical).lineLimit(3...6).textFieldStyle(.roundedBorder)

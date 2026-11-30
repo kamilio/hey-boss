@@ -26,6 +26,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let import_ms = start.elapsed().as_secs_f64() * 1000.;
     let requests = [
+        (
+            "workspace_projects",
+            json!({"op":"projects","workspace":true}),
+        ),
+        (
+            "workspace_threads",
+            json!({"op":"threads","workspace":true,"projectId":"p0"}),
+        ),
         ("command_palette_recent", json!({"op":"searchThreads"})),
         (
             "command_palette_titles",

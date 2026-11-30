@@ -68,7 +68,6 @@ import HeyCode
                 navigation.selectedThreadID = "core-0"; await conversation.open("core-0")
             } else {
                 await navigation.restoreProjectSelection()
-                if navigation.selectedThreadID == nil, let first = navigation.groups.first?.threads.first?.thread { navigation.selectedThreadID = first.id; await conversation.open(first.id) }
             }
             if let execution {
                 executionDiscovery = Task {
@@ -86,18 +85,13 @@ import HeyCode
                         // Resolve configured project ownership before importing the first history page.
                         if historySynchronization == nil, !Task.isCancelled {
                             historySynchronization = Task {
-                                var historyError: String?
                                 while !Task.isCancelled {
                                     let update = await execution.synchronizeHistory()
                                     if update.changed {
                                         await navigation.refresh(projects: navigation.selectedProjects)
                                         await conversation.refreshLatest()
                                     }
-                                    if let error = update.error { historyError = error; navigation.error = error }
-                                    else {
-                                        if navigation.error == historyError { navigation.error = nil }
-                                        historyError = nil
-                                    }
+                                    navigation.historyError = update.error
                                     try? await Task.sleep(for: .milliseconds(500))
                                 }
                             }

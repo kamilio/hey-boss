@@ -822,8 +822,8 @@ fn project_record(
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(cwd);
-        tx.execute("INSERT INTO projects(id,title,path,environment) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING", params![project,title,cwd,node])?;
-        tx.execute("INSERT INTO threads(id,project_id,title,provider,status,updated_at,parent_id) VALUES(?1,?2,?3,?4,'idle',?5,?6) ON CONFLICT(id) DO NOTHING", params![id,project,format!("{} conversation",if provider=="codex" {"Codex"} else {"Claude"}),provider,modified,parent])?;
+        tx.execute("INSERT INTO projects(id,title,path,environment,workspace) VALUES(?1,?2,?3,?4,0) ON CONFLICT(id) DO NOTHING", params![project,title,cwd,node])?;
+        tx.execute("INSERT INTO threads(id,project_id,title,provider,status,updated_at,parent_id,workspace) VALUES(?1,?2,?3,?4,'idle',?5,?6,0) ON CONFLICT(id) DO NOTHING", params![id,project,format!("{} conversation",if provider=="codex" {"Codex"} else {"Claude"}),provider,modified,parent])?;
         remember_session(tx, provider, &id, cwd, parent.as_deref(), record, node)?;
         cursor.thread = Some(id);
     }
@@ -859,7 +859,7 @@ fn project_record(
             if text.is_empty() {
                 continue;
             }
-            if !cursor.title_set && kind == "user" {
+            if !cursor.title_set && kind == "user" && !context_message(&text) {
                 tx.execute(
                     "UPDATE threads SET title=?2 WHERE id=?1",
                     params![id, short_title(&text)],
@@ -950,6 +950,77 @@ fn claude_child<'a>(record: &'a Value, path: &'a Path) -> Option<&'a str> {
             .then(|| path.file_stem()?.to_str()?.strip_prefix("agent-"))
             .flatten()
     })
+}
+
+fn context_message(text: &str) -> bool {
+    let text = text.trim_start();
+    [
+        "# AGENTS.md instructions",
+        "<environment_context>",
+        "<INSTRUCTIONS>",
+        "<permissions instructions>",
+        "<turn_aborted>",
+        "<system-reminder>",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+}
+
+// Repair only importer-generated context titles. Read a bounded prefix of the
+// first user records; leave message bodies, custom titles, and execution IDs alone.
+pub(super) fn repair_context_titles(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let mut stmt = tx.prepare("SELECT t.id,t.title,t.provider FROM threads t JOIN imports i ON i.thread_id=t.id WHERE NOT EXISTS(SELECT 1 FROM executions e WHERE e.thread_id=t.id)")?;
+    let candidates = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut messages = tx.prepare("SELECT substr(text,1,16384) FROM messages WHERE thread_id=?1 AND kind='user' ORDER BY seq LIMIT 64")?;
+    for (id, title, provider) in candidates {
+        if !context_message(&title) {
+            continue;
+        }
+        let mut rows = messages.query([&id])?;
+        let mut replacement = None;
+        let mut original = None;
+        while let Some(row) = rows.next()? {
+            let text: String = row.get(0)?;
+            if original.is_none() {
+                original = Some(short_title(&text));
+            }
+            if !text.trim().is_empty() && !context_message(&text) {
+                replacement = Some(short_title(&text));
+                break;
+            }
+        }
+        if original.as_deref() != Some(title.as_str()) {
+            continue;
+        }
+        let title_set = replacement.is_some();
+        let title = replacement.unwrap_or_else(|| {
+            format!(
+                "{} conversation",
+                if provider == "codex" {
+                    "Codex"
+                } else {
+                    "Claude"
+                }
+            )
+        });
+        tx.execute(
+            "UPDATE threads SET title=?2 WHERE id=?1",
+            params![id, title],
+        )?;
+        tx.execute(
+            "UPDATE imports SET title_set=?2 WHERE thread_id=?1",
+            params![id, title_set],
+        )?;
+    }
+    Ok(())
 }
 
 fn short_title(text: &str) -> String {
@@ -1108,6 +1179,175 @@ mod tests {
     }
     fn count(store: &mut Store) -> Value {
         store.call(&json!({"op":"stats"})).unwrap()["messages"].clone()
+    }
+
+    #[test]
+    fn imported_history_stays_searchable_without_populating_workspace() {
+        let fixture = Fixture::new();
+        fixture.record("chat.jsonl", header("past"));
+        fixture.record("chat.jsonl", message("user", "# AGENTS.md instructions for /work/native\n<INSTRUCTIONS>Be careful</INSTRUCTIONS>"));
+        fixture.record(
+            "chat.jsonl",
+            message(
+                "user",
+                "<environment_context>cwd=/work/native</environment_context>",
+            ),
+        );
+        fixture.record("chat.jsonl", message("user", "Fix the native window"));
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        fixture.import(&mut store, "codex", "chat.jsonl").unwrap();
+        assert_eq!(
+            store
+                .call(&json!({"op":"projects","workspace":true}))
+                .unwrap()["items"],
+            json!([])
+        );
+        let hits = store
+            .call(&json!({"op":"searchThreads","query":"native window"}))
+            .unwrap();
+        let id = hits["items"][0]["id"].as_str().unwrap();
+        assert_eq!(hits["items"][0]["title"], "Fix the native window");
+        let project = hits["items"][0]["projectId"].as_str().unwrap();
+        assert_eq!(
+            store
+                .call(&json!({"op":"threads","projectId":project,"workspace":true}))
+                .unwrap()["items"],
+            json!([])
+        );
+        let before = count(&mut store);
+        let revision = store
+            .call(&json!({"op":"projects","workspace":true}))
+            .unwrap()["revision"]
+            .clone();
+        store.call(&json!({"op":"executionTargets","items":[{"id":project,"host":"local","node_id":"local-node","cwd":"/work/native","title":"Configured project","local":true}]})).unwrap();
+        let changes = store
+            .call(&json!({"op":"projectChanges","workspace":true,"afterRevision":revision}))
+            .unwrap();
+        assert!(
+            changes["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["project"]["id"] == project && item["matches"] == true)
+        );
+        assert_eq!(
+            store
+                .call(&json!({"op":"threads","projectId":project,"workspace":true}))
+                .unwrap()["items"],
+            json!([])
+        );
+        store.call(&json!({"op":"openThread","id":id})).unwrap();
+        assert_eq!(
+            store
+                .call(&json!({"op":"projects","workspace":true}))
+                .unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .call(&json!({"op":"threads","projectId":project,"workspace":true}))
+                .unwrap()["items"][0]["id"],
+            id
+        );
+        assert_eq!(count(&mut store), before);
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM executions", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        fixture.record(
+            "chat.jsonl",
+            message("assistant", "Preserve opened history through live import"),
+        );
+        fixture.import(&mut store, "codex", "chat.jsonl").unwrap();
+        assert_eq!(
+            store
+                .call(&json!({"op":"threads","projectId":project,"workspace":true}))
+                .unwrap()["items"][0]["id"],
+            id
+        );
+    }
+
+    #[test]
+    fn migration_preserves_history_and_drafts_and_repairs_context_titles() {
+        let fixture = Fixture::new();
+        let path = fixture.path("history.db");
+        let context =
+            "# AGENTS.md instructions for /work/native\n<INSTRUCTIONS>Be careful</INSTRUCTIONS>";
+        let mut store = Store::open(&path).unwrap();
+        for id in ["past", "draft"] {
+            fixture.record(&format!("{id}.jsonl"), header(id));
+            fixture.record(&format!("{id}.jsonl"), message("user", context));
+            fixture.record(&format!("{id}.jsonl"), message("user", "Repair the layout"));
+            fixture
+                .import(&mut store, "codex", &format!("{id}.jsonl"))
+                .unwrap();
+        }
+        store
+            .db
+            .execute("UPDATE threads SET title=?1", [short_title(context)])
+            .unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO drafts SELECT id,'Unsent text' FROM threads WHERE id LIKE '%draft'",
+                [],
+            )
+            .unwrap();
+        store.db.execute_batch("DROP INDEX workspace_thread_order; DROP INDEX workspace_project_catalog; ALTER TABLE threads DROP COLUMN workspace; ALTER TABLE projects DROP COLUMN workspace;").unwrap();
+        let before = count(&mut store);
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(count(&mut store), before);
+        assert_eq!(
+            store
+                .db
+                .query_row(
+                    "SELECT count(*) FROM threads WHERE title='Repair the layout'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM threads WHERE workspace=1", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT text FROM drafts", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "Unsent text"
+        );
+        let id: String = store
+            .db
+            .query_row("SELECT id FROM threads WHERE workspace=0", [], |r| r.get(0))
+            .unwrap();
+        store.call(&json!({"op":"openThread","id":id})).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM threads WHERE workspace=1", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap(),
+            2
+        );
     }
 
     fn remote(node: &str, provider: &str, path: &str, length: usize) -> Value {
