@@ -456,11 +456,11 @@ For SSH deployment, add hosts to `ssh_hosts` and run `hey-proxy rollout`. This i
 Every proxy change includes deployment:
 
 1. Build and install from the current workspace with `cargo install --path packages/hey-proxy --locked`.
-2. Restart the local proxy through its service manager. If an unmanaged process owns the port, let it drain with SIGTERM before starting the managed service.
+2. Restart the local proxy through its existing service manager (on macOS, check both `system/local.hey-proxy` and `gui/<uid>/com.hey-proxy`). Do not create a competing service. Let live requests drain with SIGTERM.
 3. Run the newly installed `hey-proxy rollout` for every configured SSH host. Keep `TMPDIR` in the working directory and remove that staging directory afterward.
 4. On each machine, run `hey-proxy verify` and check that the listening process uses the installed executable: compare its executable inode on macOS with `lsof`/`stat`, or `/proc/<pid>/exe` on Linux. An updated file on disk does not update an existing process.
 
-Report unreachable hosts and failed checks as unfinished; do not declare the fleet updated until every target passes. A healthy proxy does not prove inference works: test the affected provider separately and retain its actual error status.
+Report unreachable hosts and failed checks as unfinished; do not declare the fleet updated until every target passes. Verify Claude inference through the user's Claude Code launcher and profile; a bare Messages API request is not a representative check.
 
 ## Troubleshooting
 

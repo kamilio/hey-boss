@@ -155,6 +155,43 @@ fn refresh_shared_api(binary: &Path, companion: bool, home: &Path) -> io::Result
 }
 fn refresh_proxy(launchctl: &Path, systemctl: &Path, home: &Path) -> io::Result<()> {
     if cfg!(target_os = "macos") {
+        // The always-on installation uses a system daemon running as this user.
+        // Signal its process so launchd can replace it after live requests drain.
+        let system_pid = || -> io::Result<Option<i32>> {
+            let state = Command::new(launchctl)
+                .args(["print", "system/local.hey-proxy"])
+                .output()?;
+            let text = String::from_utf8_lossy(&state.stdout);
+            let binary = home.join(".cargo/bin/hey-proxy");
+            if !state.status.success()
+                || !text
+                    .lines()
+                    .any(|line| line.trim() == binary.to_string_lossy())
+            {
+                return Ok(None);
+            }
+            Ok(text.lines().find_map(|line| {
+                line.trim()
+                    .strip_prefix("pid = ")?
+                    .parse()
+                    .ok()
+                    .filter(|pid| *pid > 1)
+            }))
+        };
+        if let Some(pid) = system_pid()? {
+            if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for _ in 0..60 {
+                if system_pid()?.is_some_and(|next| next != pid) {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            return Err(error(
+                "Proxy system daemon did not restart after draining requests",
+            ));
+        }
         let registration = home.join("Library/LaunchAgents/com.hey-proxy.plist");
         // Match systemd: preserve a stopped or disabled proxy service.
         if registration.try_exists()?
@@ -743,7 +780,7 @@ mod tests {
         script(
             &launchctl,
             &format!(
-                "echo \"launchctl $*\" >> '{}'; if [ \"$1\" = print ] && [ ! -f '{}/active' ]; then exit 113; fi",
+                "echo \"launchctl $*\" >> '{}'; if [ \"$2\" = system/local.hey-proxy ]; then exit 113; fi; if [ \"$1\" = print ] && [ ! -f '{}/active' ]; then exit 113; fi",
                 calls.display(),
                 temp.0.display()
             ),
@@ -757,7 +794,11 @@ mod tests {
             ),
         );
         refresh_proxy(&launchctl, &systemctl, &temp.0).unwrap();
-        assert!(!calls.exists());
+        assert!(
+            !fs::read_to_string(&calls)
+                .unwrap_or_default()
+                .contains("restart")
+        );
         #[cfg(target_os = "macos")]
         {
             let registration = temp.0.join("Library/LaunchAgents/com.hey-proxy.plist");
@@ -774,6 +815,32 @@ mod tests {
             let logged = fs::read_to_string(&calls).unwrap();
             assert!(logged.contains("bootout") && logged.contains("bootstrap"));
         }
+    }
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn proxy_upgrade_restarts_user_owned_system_daemon() {
+        let temp = Temp::new().unwrap();
+        let launchctl = temp.0.join("launchctl");
+        let mut daemon = Command::new("sleep")
+            .arg("60")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        script(
+            &launchctl,
+            &format!(
+                "test \"$*\" = 'print system/local.hey-proxy' || exit 12\necho '{}/.cargo/bin/hey-proxy'\nif kill -0 {} 2>/dev/null; then echo 'pid = {}'; else echo \"pid = $$\"; fi",
+                temp.0.display(),
+                daemon.id(),
+                daemon.id()
+            ),
+        );
+        // Reap the old process so the fake service manager observes its exit.
+        let reaper = std::thread::spawn(move || daemon.wait().unwrap());
+        let result = refresh_proxy(&launchctl, Path::new("unused-systemctl"), &temp.0);
+        assert!(!reaper.join().unwrap().success());
+        result.unwrap();
     }
     #[test]
     fn shared_api_upgrade_only_restarts_managed_owners() {
