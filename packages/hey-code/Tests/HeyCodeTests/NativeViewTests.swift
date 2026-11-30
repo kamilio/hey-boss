@@ -681,6 +681,9 @@ final class NativeViewTests: XCTestCase {
         XCTAssertTrue(created.isEmpty)
         let matches: Page<SearchThread> = try await store.call(["op": "searchThreads", "query": "hiddenneedle"])
         XCTAssertEqual(matches.items.map(\.id), ["child", "t"])
+        // Edited queries start without a highlight; visit both rows and return to the first.
+        try key(palette, "\u{f701}", code: 125)
+        try await Task.sleep(for: .milliseconds(20))
         try key(palette, "\u{f701}", code: 125)
         try await Task.sleep(for: .milliseconds(20))
         try key(palette, "\u{f700}", code: 126)
