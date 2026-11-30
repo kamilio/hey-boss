@@ -4,6 +4,145 @@ import XCTest
 @testable import HeyCode
 
 final class ModelPopoverTests: XCTestCase {
+    @MainActor private func providerFixture() async throws -> (HistoryStore, ConversationModel, NavigationModel) {
+        let store = try await HistoryStore(path: ":memory:")
+        _ = try await store.json(["op": "executionTargets", "items": [["id": "p", "host": "local", "node_id": "native-node", "cwd": "/configured/project", "title": "Orchestrator", "available": true, "local": true]]])
+        try await store.write(["threads": [
+            ["id": "a", "projectId": "p", "title": "New conversation", "provider": "codex"],
+            ["id": "b", "projectId": "p", "title": "Another conversation", "provider": "codex"],
+        ]])
+        let model = ConversationModel(store: store), navigation = NavigationModel(store: store)
+        model.connectExecution(NativeAgentExecution(store: store))
+        await navigation.refresh(); await model.open("a"); navigation.selectedThreadID = "a"
+        return (store, model, navigation)
+    }
+
+    @MainActor func testFreshProviderPopupKeyboardFocusFailureAndScreenshots() async throws {
+        _ = NSApplication.shared
+        let (store, model, navigation) = try await providerFixture()
+        defer { model.suspendExecutionPolling() }
+        model.draft = "Keep this unsent draft."
+        let window = HeyCodeWindow(navigation: navigation, conversation: model)
+        window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(180)); window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        }
+        func key(_ target: NSWindow, _ character: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: target.windowNumber, context: nil, characters: character, charactersIgnoringModifiers: character.lowercased(), isARepeat: false, keyCode: code))
+            if modifiers.contains(.command) { XCTAssertTrue(target.performKeyEquivalent(with: event)) }
+            else { target.sendEvent(event) }
+        }
+        func open() async throws -> ModelPopover.Panel {
+            try key(window, "M", code: 46, modifiers: [.command, .shift]); try await settle()
+            return try XCTUnwrap(window.childWindows?.compactMap { $0 as? ModelPopover.Panel }.first { $0.isVisible })
+        }
+        try await settle()
+        XCTAssertTrue(model.canChooseProvider); XCTAssertTrue(model.availableModels.isEmpty)
+        let editor = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        let first = try await open()
+        XCTAssertEqual(first.frame.width, 288, accuracy: 1); XCTAssertEqual(first.frame.height, 128, accuracy: 1)
+        let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let output = package.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("out/hey-code-native/provider")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            window.appearance = NSAppearance(named: appearance); try await settle()
+            XCTAssertEqual(first.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]), appearance)
+            try captureProviderWindows([window, first], at: output.appendingPathComponent("native-provider-\(name).png"))
+            try captureProviderWindows([first], at: output.appendingPathComponent("native-provider-popup-\(name).png"))
+        }
+        try key(first, "\u{1b}", code: 53); try await settle()
+        XCTAssertFalse(first.isVisible); XCTAssertTrue(window.firstResponder === editor)
+        let effort = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "E", charactersIgnoringModifiers: "e", isARepeat: false, keyCode: 14))
+        XCTAssertFalse(window.performKeyEquivalent(with: effort), "Provider-only controls must not advertise or consume the effort shortcut")
+        let choosing = try await open()
+        try key(choosing, "\u{f701}", code: 125); try key(choosing, "\r", code: 36)
+        for _ in 0..<60 { if model.thread?.provider == "claude" && !choosing.isVisible { break }; try await Task.sleep(for: .milliseconds(25)) }
+        try await settle()
+        XCTAssertEqual(model.thread?.provider, "claude"); XCTAssertFalse(choosing.isVisible); XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertEqual(model.draft, "Keep this unsent draft.")
+        let detail: ThreadDetail = try await store.call(["op": "thread", "id": "a"])
+        XCTAssertEqual(detail.thread?.provider, "claude"); XCTAssertNil(detail.thread?.model); XCTAssertNil(detail.thread?.effort)
+        let wrapping = try await open()
+        try key(wrapping, "\u{f701}", code: 125); try key(wrapping, "\r", code: 36)
+        for _ in 0..<60 { if model.thread?.provider == "codex" { break }; try await Task.sleep(for: .milliseconds(25)) }
+        try await settle(); XCTAssertEqual(model.thread?.provider, "codex", "Down wraps from Claude to Codex")
+        model.actions.configureProvider = { _, _ in throw CodeError(message: "Could not save agent choice") }
+        let failed = try await open()
+        try key(failed, "\u{f700}", code: 126); try key(failed, "\r", code: 36)
+        for _ in 0..<60 { if model.error != nil { break }; try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(model.error, "Could not save agent choice"); XCTAssertEqual(model.thread?.provider, "codex"); XCTAssertTrue(failed.isVisible)
+        model.models = [ChatModel(id: "host-model", provider: "codex", title: "Host model", efforts: [])]
+        model.actions.configureModel = { _, _, _ in }
+        try await settle()
+        XCTAssertEqual(window.childWindows?.filter { $0 is ModelPopover.Panel && $0.isVisible }.count, 1)
+        XCTAssertEqual(failed.frame.width, 554, accuracy: 1, "Changing picker content must reuse its panel")
+        model.actions.configureModel = nil; model.models = []; try await settle()
+        XCTAssertEqual(failed.frame.width, 288, accuracy: 1)
+        try key(failed, "\u{1b}", code: 53); try await settle()
+        try await model.flushDrafts()
+    }
+
+    @MainActor func testPendingProviderChoiceBlocksSendAndCannotFollowAnotherChat() async throws {
+        _ = NSApplication.shared
+        let (store, model, navigation) = try await providerFixture()
+        defer { model.suspendExecutionPolling() }
+        model.draft = "Keep the first draft"
+        let window = HeyCodeWindow(navigation: navigation, conversation: model)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        var release: CheckedContinuation<Void, Never>?, sends = 0
+        var updatedIDs: [String] = []
+        let rowOrder = navigation.groups.first?.threads.map { $0.thread.id }
+        model.executionDidChange = { updatedIDs.append($0.id); navigation.updateExecutionThread($0) }
+        defer { release?.resume() }
+        model.actions.configureProvider = { id, provider in
+            await withCheckedContinuation { release = $0 }
+            let _: ThreadDetail = try await store.call(["op": "configureExecutionProvider", "threadId": id, "provider": provider])
+        }
+        model.actions.send = { _, _, _ in sends += 1 }
+        let changing = Task { await model.configureProvider("claude") }
+        for _ in 0..<60 { if release != nil { break }; try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(model.configuringModel)
+        await model.send(); XCTAssertEqual(sends, 0); XCTAssertEqual(model.draft, "Keep the first draft")
+        await model.open("b"); navigation.selectedThreadID = "b"; model.draft = "Keep the second draft"
+        try await Task.sleep(for: .milliseconds(180))
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let search = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
+        XCTAssertTrue(window.makeFirstResponder(search)); let focused = window.firstResponder
+        let callback = try XCTUnwrap(release); release = nil; callback.resume()
+        let appliedToCurrentChat = await changing.value
+        XCTAssertFalse(appliedToCurrentChat)
+        XCTAssertEqual(model.thread?.id, "b"); XCTAssertEqual(model.thread?.provider, "codex"); XCTAssertEqual(model.draft, "Keep the second draft")
+        XCTAssertTrue(window.firstResponder === focused)
+        let first: ThreadDetail = try await store.call(["op": "thread", "id": "a"])
+        XCTAssertEqual(first.thread?.provider, "claude")
+        XCTAssertEqual(updatedIDs, ["a"])
+        XCTAssertEqual(navigation.groups.first?.threads.map { $0.thread.id }, rowOrder)
+        XCTAssertEqual(navigation.groups.first?.thread(id: "a")?.thread.provider, "claude")
+        try await model.flushDrafts()
+    }
+
+    @MainActor private func captureProviderWindows(_ windows: [NSWindow], at path: URL) throws {
+        let captures = try windows.map { window -> (NSRect, NSBitmapImageRep) in
+            let frame = try XCTUnwrap(window.contentView?.superview)
+            frame.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            let bitmap = try XCTUnwrap(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
+            frame.cacheDisplay(in: frame.bounds, to: bitmap)
+            return (window.frame, bitmap)
+        }
+        let first = try XCTUnwrap(captures.first), bounds = captures.dropFirst().reduce(first.0) { $0.union($1.0) }
+        let scale = CGFloat(first.1.pixelsWide) / first.0.width
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(ceil(bounds.width * scale)), pixelsHigh: Int(ceil(bounds.height * scale)), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+        NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = context
+        context.cgContext.scaleBy(x: scale, y: scale); context.cgContext.clear(NSRect(origin: .zero, size: bounds.size))
+        for (frame, image) in captures { image.draw(in: frame.offsetBy(dx: -bounds.minX, dy: -bounds.minY), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil) }
+        NSGraphicsContext.restoreGraphicsState()
+        try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: path)
+    }
+
     @MainActor func testEffortFocusRevealsAnUnchangedOffscreenSelection() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")

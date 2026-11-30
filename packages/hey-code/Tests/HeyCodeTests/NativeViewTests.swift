@@ -302,7 +302,9 @@ final class NativeViewTests: XCTestCase {
         func key(_ characters: String, code: UInt16, times: Int = 1) throws {
             for _ in 0..<times {
                 let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
-                window.sendEvent(event)
+                NSApp.postEvent(event, atStart: true)
+                let dispatched = try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: .distantPast, inMode: .default, dequeue: true))
+                NSApp.sendEvent(dispatched)
             }
         }
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
@@ -363,12 +365,17 @@ final class NativeViewTests: XCTestCase {
             func key(_ characters: String, code: UInt16, times: Int = 1) throws {
                 for _ in 0..<times {
                     let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
-                    window.sendEvent(event)
+                    NSApp.postEvent(event, atStart: true)
+                    let dispatched = try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: .distantPast, inMode: .default, dequeue: true))
+                    NSApp.sendEvent(dispatched)
                 }
             }
             try await waitForRows(initialRows)
             try key("\u{f701}", code: 125, times: down)
-            try await Task.sleep(for: .milliseconds(75))
+            for _ in 0..<60 {
+                if table.visibleRect.intersects(table.rect(ofRow: table.numberOfRows - 1)) { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
             XCTAssertTrue(table.visibleRect.intersects(table.rect(ofRow: table.numberOfRows - 1)), "Keyboard navigation must bring the paging action into view")
             try key("\r", code: 36); try await waitForRows(initialRows + 80)
             XCTAssertTrue(picked.isEmpty, "Loading another page must not open a result")
@@ -685,9 +692,13 @@ final class NativeViewTests: XCTestCase {
         XCTAssertEqual(conversation.thread?.id, "child")
         XCTAssertNil(window.attachedSheet)
         try await Task.sleep(for: .milliseconds(100))
-        XCTAssertTrue(window.firstResponder === composer, "Opening a search result must focus its input, even when search began in the sidebar")
+        XCTAssertFalse(conversation.canSend, "This child has no independently verified resume identity")
+        XCTAssertFalse(composer.isEditable)
+        XCTAssertFalse(window.firstResponder === composer)
         await conversation.open("t")
         XCTAssertEqual(conversation.draft, "Keep my unfinished reply")
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(window.makeFirstResponder(composer))
         try key(window, "k", code: 40, modifiers: .command)
         try await Task.sleep(for: .milliseconds(200))
         let reopened = try XCTUnwrap(window.attachedSheet)
@@ -917,7 +928,9 @@ final class NativeViewTests: XCTestCase {
         XCTAssertEqual(conversation.thread?.id, "child")
         XCTAssertEqual(navigation.search, "", "Opening a result clears search and restores the catalog")
         let composer = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
-        XCTAssertTrue(window.firstResponder === composer)
+        XCTAssertFalse(conversation.canSend, "Unverified subagents remain read-only when opened from search")
+        XCTAssertFalse(composer.isEditable)
+        XCTAssertFalse(window.firstResponder === composer)
         await conversation.open("root"); XCTAssertEqual(conversation.draft, "Unfinished reply")
         XCTAssertTrue(window.makeFirstResponder(field))
         editor.insertText("archivedneedle", replacementRange: NSRange(location: NSNotFound, length: 0)); try await settle()
@@ -934,7 +947,9 @@ final class NativeViewTests: XCTestCase {
         try await settle()
         XCTAssertEqual(navigation.search, "", "Pressing a result uses the same search dismissal as Return")
         XCTAssertEqual(conversation.thread?.id, "child")
-        XCTAssertTrue(window.firstResponder === composer)
+        XCTAssertFalse(conversation.canSend)
+        XCTAssertFalse(composer.isEditable)
+        XCTAssertFalse(window.firstResponder === composer)
     }
     @MainActor func testSidebarSearchPagesWithoutOpeningAThreadOrLosingTypingFocus() async throws {
         _ = NSApplication.shared

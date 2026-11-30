@@ -22,27 +22,41 @@ struct ModelPopover: NSViewRepresentable {
         var dismissed: ((Bool) -> Void)?
         private var panel: Panel?
         private var monitor: Any?
+        private var pickerSize = NSSize(width: 554, height: 348)
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func layout() { super.layout(); position() }
         override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); panel?.appearance = window?.effectiveAppearance }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if window == nil { close(keyboard: false) } }
         func show(model: ConversationModel, effortFocusRequest: Int) {
-            let picker = ModelOptionsPicker(model: model, effortFocusRequest: effortFocusRequest)
-            if let controller = panel?.contentViewController as? NSHostingController<ModelOptionsPicker> {
-                controller.rootView = picker
-                position()
-                return
+            guard model.canChooseProvider || model.actions.configureModel != nil && !model.availableModels.isEmpty else { close(keyboard: false); return }
+            let providerOnly = model.canChooseProvider && (model.actions.configureModel == nil || model.availableModels.isEmpty)
+            pickerSize = providerOnly ? NSSize(width: 288, height: 128) : NSSize(width: 554, height: 348)
+            if providerOnly, let controller = panel?.contentViewController as? NSHostingController<ProviderOptionsPicker> {
+                controller.rootView = ProviderOptionsPicker(model: model) { [weak self] in self?.close(keyboard: true) }
+                position(); return
+            }
+            if !providerOnly, let controller = panel?.contentViewController as? NSHostingController<ModelOptionsPicker> {
+                controller.rootView = ModelOptionsPicker(model: model, effortFocusRequest: effortFocusRequest)
+                position(); return
             }
             guard let window else { return }
-            let panel = Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            let existing = self.panel
+            let panel = existing ?? Panel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             panel.isReleasedWhenClosed = false; panel.isOpaque = false; panel.backgroundColor = .clear
             panel.hasShadow = true; panel.hidesOnDeactivate = false; panel.animationBehavior = .none
             panel.dismiss = { [weak self] keyboard in self?.close(keyboard: keyboard) }
             panel.appearance = window.effectiveAppearance
-            let controller = NSHostingController(rootView: picker)
-            controller.sizingOptions = []
+            let controller: NSViewController
+            if providerOnly {
+                let host = NSHostingController(rootView: ProviderOptionsPicker(model: model) { [weak self] in self?.close(keyboard: true) })
+                host.sizingOptions = []; controller = host
+            } else {
+                let host = NSHostingController(rootView: ModelOptionsPicker(model: model, effortFocusRequest: effortFocusRequest))
+                host.sizingOptions = []; controller = host
+            }
             controller.view.wantsLayer = true; controller.view.layer?.cornerRadius = 8; controller.view.layer?.masksToBounds = true
             panel.contentViewController = controller; self.panel = panel
+            if existing != nil { position(); return }
             window.addChildWindow(panel, ordered: .above)
             position()
             // Key-window changes revisit SwiftUI tooltip responders; finish this view update first.
@@ -75,7 +89,7 @@ struct ModelPopover: NSViewRepresentable {
             let anchor = window.convertToScreen(convert(bounds, to: nil))
             guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: anchor.midX, y: anchor.midY)) }) ?? window.screen ?? NSScreen.main else { return }
             let limit = screen.visibleFrame.insetBy(dx: 8, dy: 8)
-            let size = NSSize(width: min(554, limit.width), height: min(348, limit.height))
+            let size = NSSize(width: min(pickerSize.width, limit.width), height: min(pickerSize.height, limit.height))
             let x = min(max(anchor.maxX - size.width, limit.minX), limit.maxX - size.width)
             let y = min(max(anchor.maxY + 4, limit.minY), limit.maxY - size.height)
             let frame = NSRect(origin: NSPoint(x: x, y: y), size: size)

@@ -28,6 +28,7 @@ public struct ThreadSummary: Codable, Identifiable, Sendable, Equatable {
     public var model: String?
     public var effort: String?
     public var canExecute: Bool?
+    public var canConfigureProvider: Bool?
 }
 public struct TranscriptItem: Codable, Identifiable, Sendable, Equatable {
     public var id: String

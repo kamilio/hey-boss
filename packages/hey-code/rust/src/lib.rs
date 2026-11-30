@@ -165,6 +165,7 @@ impl Store {
             | "executionDraftCommand"
             | "acknowledgeExecution"
             | "executionActive"
+            | "configureExecutionProvider"
             | "applyExecutionEvents" => self.execution(request),
             "write" => self.write(request),
             "import" => self.import(request),
@@ -225,6 +226,10 @@ impl Store {
                 return Err(
                     "An execution thread keeps its original project, provider, and model".into(),
                 );
+            }
+            let imported_change:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM threads t WHERE t.id=?1 AND t.provider!=?2 AND (EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id) OR EXISTS(SELECT 1 FROM imports i WHERE i.thread_id=t.id)))",params![string(t,"id")?,provider],|r|r.get(0))?;
+            if imported_change {
+                return Err("An imported conversation keeps its original provider".into());
             }
             for key in ["model", "effort"] {
                 if let Some(value) = t.get(key)
@@ -384,6 +389,7 @@ impl Store {
         }).optional()?.unwrap_or((Value::Null, Value::Null, None));
         if !value.is_null() {
             value["canExecute"]=json!(self.db.query_row("SELECT parent_id IS NULL OR EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id AND i.reference IS NOT NULL) FROM threads t WHERE id=?1",[id],|r|r.get::<_,bool>(0))?);
+            value["canConfigureProvider"] = json!(execution::can_configure_provider(&self.db, id)?);
         }
         self.project_local_files(&mut project, "id")?;
         let children = self.subagents(&json!({"parentId":id,"limit":2}))?;

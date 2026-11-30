@@ -9,7 +9,8 @@ struct ModelControl: View {
     @State private var hovering = false
     private var current: ChatModel? { model.availableModels.first { $0.id == model.thread?.model } }
     private var title: String { current?.title ?? model.thread?.model ?? (model.thread?.provider == "claude" ? "Claude" : "Codex") }
-    private var canChoose: Bool { model.actions.configureModel != nil && !model.availableModels.isEmpty }
+    private var canChooseModel: Bool { model.actions.configureModel != nil && !model.availableModels.isEmpty }
+    private var canChoose: Bool { canChooseModel || model.canChooseProvider }
     private var displaysEffort: Bool { (canChoose && !(current?.efforts.isEmpty ?? true)) || model.thread?.effort != nil }
     private var disabled: Bool { model.opening || model.configuringModel || model.pending.contains("send:\(model.thread?.id ?? "")") }
     var body: some View {
@@ -19,11 +20,11 @@ struct ModelControl: View {
                     .buttonStyle(.plain).focusable(interactions: .edit).disabled(disabled)
                     .onKeyPress(keys: [.space, .return]) { _ in guard !disabled else { return .ignored }; toggle(); return .handled }
                     .keyboardShortcut("m", modifiers: [.command, .shift])
-                    .accessibilityLabel("Model: \(title)\(displaysEffort ? ", reasoning effort: \(model.thread?.effort ?? "default")" : "")")
+                    .accessibilityLabel(canChooseModel ? "Model: \(title)\(displaysEffort ? ", reasoning effort: \(model.thread?.effort ?? "default")" : "")" : "Agent: \(title)")
                     .accessibilityIdentifier("model-picker-trigger")
-                    .help("Choose model (⇧⌘M) · Reasoning effort (⇧⌘E)")
+                    .help(canChooseModel ? "Choose model (⇧⌘M) · Reasoning effort (⇧⌘E)" : "Choose agent (⇧⌘M)")
                     .background(ModelPopover(presented: $choosing, model: model, effortFocusRequest: effortFocusRequest, restoreFocus: restoreFocus))
-                    .background(ModelPickerShortcuts(enabled: !disabled, toggle: toggle) {
+                    .background(ModelPickerShortcuts(enabled: !disabled, effortEnabled: canChooseModel, toggle: toggle) {
                         presentedThreadID = model.thread?.id
                         effortFocusRequest += 1; choosing = true
                     })
@@ -33,6 +34,7 @@ struct ModelControl: View {
             .background(canChoose && !disabled && (hovering || choosing) ? Color(nsColor: CodeColor.commandSelection) : .clear, in: RoundedRectangle(cornerRadius: 8))
             .onHover { hovering = $0 }
             .onChange(of: model.thread?.id) { _, _ in choosing = false }
+            .onChange(of: canChoose) { _, available in if !available { choosing = false } }
     }
     private var label: some View {
         HStack(spacing: 6) {
@@ -78,10 +80,11 @@ private struct ModelLabelWidth: Layout {
 
 private struct ModelPickerShortcuts: NSViewRepresentable {
     let enabled: Bool
+    let effortEnabled: Bool
     let toggle: () -> Void
     let open: () -> Void
     func makeNSView(context: Context) -> KeyView { KeyView() }
-    func updateNSView(_ view: KeyView, context: Context) { view.open = enabled ? open : nil; view.toggle = enabled ? toggle : nil }
+    func updateNSView(_ view: KeyView, context: Context) { view.open = enabled && effortEnabled ? open : nil; view.toggle = enabled ? toggle : nil }
     final class KeyView: NSView {
         var open: (() -> Void)?
         var toggle: (() -> Void)?
@@ -91,6 +94,61 @@ private struct ModelPickerShortcuts: NSViewRepresentable {
             if event.charactersIgnoringModifiers?.lowercased() == "e", let open { if !event.isARepeat { open() }; return true }
             if event.charactersIgnoringModifiers?.lowercased() == "m", let toggle { if !event.isARepeat { toggle() }; return true }
             return false
+        }
+    }
+}
+
+struct ProviderOptionsPicker: View {
+    @Bindable var model: ConversationModel
+    let close: () -> Void
+    @State private var highlighted = 0
+    @State private var keyboardPointerPosition: NSPoint? = NSEvent.mouseLocation
+    @FocusState private var focused: Bool
+    private let providers = ["codex", "claude"]
+    private var disabled: Bool { !model.canChooseProvider || model.opening || model.configuringModel || model.pending.contains("send:\(model.thread?.id ?? "")") }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Agent").font(.system(size: 12)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(.horizontal, 8).frame(height: 22)
+            ForEach(providers.indices, id: \.self) { index in
+                let provider = providers[index]
+                Button { choose(provider) } label: {
+                    HStack(spacing: 8) {
+                        Image(nsImage: provider == "claude" ? CodeIcon.claude : CodeIcon.openAI).resizable().frame(width: 16, height: 16)
+                            .foregroundStyle(provider == "claude" ? Color(red: 215/255, green: 119/255, blue: 87/255) : Color(nsColor: CodeColor.mutedText))
+                        Text(provider == "claude" ? "Claude" : "Codex")
+                        if model.thread?.provider == provider { Image(nsImage: CodeIcon.check).resizable().frame(width: 14, height: 14).foregroundStyle(Color(nsColor: CodeColor.mutedText)) }
+                        Spacer(minLength: 8)
+                    }.font(.system(size: 14)).padding(.horizontal, 8).frame(height: 32).contentShape(Rectangle())
+                }.buttonStyle(.plain).focusable(false).disabled(disabled)
+                    .accessibilityIdentifier("provider-choice-\(provider)")
+                    .accessibilityAddTraits(model.thread?.provider == provider ? .isSelected : [])
+                    .background(highlighted == index ? Color(nsColor: CodeColor.text).opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 4))
+                    .onContinuousHover { phase in
+                        guard !disabled, case .active = phase, keyboardPointerPosition == nil || keyboardPointerPosition != NSEvent.mouseLocation else { return }
+                        keyboardPointerPosition = nil; highlighted = index
+                    }
+            }
+            Text("Uses the configured model.").font(.system(size: 11)).foregroundStyle(Color(nsColor: CodeColor.mutedText)).padding(.horizontal, 8).frame(height: 22)
+        }.padding(7).frame(width: 288).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.modelPicker))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: CodeColor.text).opacity(0.1)))
+            .focusable().focusEffectDisabled().focused($focused)
+            .onAppear { highlighted = model.thread?.provider == "claude" ? 1 : 0; focused = true }
+            .onKeyPress(.escape) { close(); return .handled }
+            .onKeyPress(.downArrow) { move(1) }
+            .onKeyPress(.upArrow) { move(-1) }
+            .onKeyPress(keys: [.return, .space]) { _ in guard !disabled else { return .handled }; choose(providers[highlighted]); return .handled }
+            .accessibilityIdentifier("provider-picker")
+    }
+    private func move(_ offset: Int) -> KeyPress.Result {
+        guard !disabled else { return .handled }
+        keyboardPointerPosition = NSEvent.mouseLocation
+        highlighted = (highlighted + offset + providers.count) % providers.count; return .handled
+    }
+    private func choose(_ provider: String) {
+        guard !disabled, let id = model.thread?.id else { return }
+        Task {
+            guard model.thread?.id == id else { return }
+            if await model.configureProvider(provider), model.thread?.id == id { close() }
         }
     }
 }

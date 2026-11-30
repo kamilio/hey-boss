@@ -84,6 +84,19 @@ fn command(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 fn target(db: &Connection, id: &str) -> Result<Option<Value>> {
     Ok(db.query_row("SELECT host,node_id,cwd,repository,available,error,local_files FROM execution_targets WHERE project_id=?1",[id],|r| Ok(json!({"host":r.get::<_,String>(0)?,"nodeId":r.get::<_,String>(1)?,"cwd":r.get::<_,String>(2)?,"repository":r.get::<_,String>(3)?,"available":r.get::<_,bool>(4)?,"error":r.get::<_,Option<String>>(5)?,"localFilesAvailable":r.get::<_,bool>(6)?}))).optional()?)
 }
+const CONFIGURABLE_PROVIDER: &str = "SELECT EXISTS(SELECT 1 FROM threads t WHERE t.id=?1
+    AND t.parent_id IS NULL AND t.status NOT IN ('starting','running','queued','waiting')
+    AND coalesce(json_extract(t.goal,'$.status'),'')!='active'
+    AND EXISTS(SELECT 1 FROM execution_targets e WHERE e.project_id=t.project_id)
+    AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.thread_id=t.id)
+    AND NOT EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id)
+    AND NOT EXISTS(SELECT 1 FROM imports i WHERE i.thread_id=t.id)
+    AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.thread_id=t.id))";
+pub(super) fn can_configure_provider(db: &Connection, id: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached(CONFIGURABLE_PROVIDER)?
+        .query_row([id], |r| r.get(0))?)
+}
 impl Store {
     pub(super) fn project_local_files(&self, project: &mut Value, id_key: &str) -> Result<()> {
         if let Some(id) = project[id_key].as_str() {
@@ -100,6 +113,25 @@ impl Store {
     }
     pub(super) fn execution(&mut self, v: &Value) -> Result<Value> {
         match string(v, "op")? {
+            "configureExecutionProvider" => {
+                let id = string(v, "threadId")?;
+                let provider = string(v, "provider")?;
+                if !["codex", "claude"].contains(&provider) {
+                    return Err("Unknown provider".into());
+                }
+                let tx = self
+                    .db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if !can_configure_provider(&tx, id)? {
+                    return Err(
+                        "Only a fresh, inactive chat in an execution project can change provider"
+                            .into(),
+                    );
+                }
+                tx.execute("UPDATE threads SET provider=?2,model=NULL,effort=NULL,model_override=1 WHERE id=?1 AND provider!=?2",params![id,provider])?;
+                tx.commit()?;
+                self.thread(id)
+            }
             "executionTargets" => {
                 let items = v["items"]
                     .as_array()
@@ -822,6 +854,158 @@ mod tests {
         assert!(
             s.call(&json!({"op":"bindExecution","threadId":"other","session":"other"}))
                 .is_err()
+        );
+    }
+    #[test]
+    fn fresh_local_and_remote_chats_select_provider_without_losing_drafts() {
+        let mut s = setup();
+        s.call(&json!({"op":"executionTargets","items":[{"id":"local-project","host":"local","node_id":"local-node","cwd":"/work/local","repository":"owner/local","title":"Local","local":true}]})).unwrap();
+        for (id, project) in [("local-fresh", "local-project"), ("remote-fresh", "target")] {
+            s.call(&json!({"op":"write","threads":[{"id":id,"projectId":project,"title":"Keep this title","provider":"codex","model":"selected-model","effort":"high","updatedAt":123}],"drafts":[{"threadId":id,"text":"Keep my draft\nExactly"}]})).unwrap();
+            let before = s.call(&json!({"op":"thread","id":id})).unwrap();
+            assert_eq!(before["thread"]["canConfigureProvider"], true);
+            let writes = s.db.total_changes();
+            assert_eq!(
+                s.call(
+                    &json!({"op":"configureExecutionProvider","threadId":id,"provider":"codex"})
+                )
+                .unwrap(),
+                before
+            );
+            assert_eq!(s.db.total_changes(), writes);
+            let changed = s
+                .call(&json!({"op":"configureExecutionProvider","threadId":id,"provider":"claude"}))
+                .unwrap();
+            assert_eq!(changed["thread"]["provider"], "claude");
+            assert_eq!(changed["thread"]["title"], "Keep this title");
+            assert_eq!(changed["thread"]["updatedAt"], 123);
+            assert_eq!(changed["thread"]["canConfigureProvider"], true);
+            assert!(changed["thread"]["model"].is_null());
+            assert!(changed["thread"]["effort"].is_null());
+            assert_eq!(
+                s.call(&json!({"op":"draft","threadId":id})).unwrap()["text"],
+                "Keep my draft\nExactly"
+            );
+            assert!(
+                s.call(&json!({"op":"messages","threadId":id})).unwrap()["items"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            s.call(&json!({"op":"configureExecutionProvider","threadId":id,"provider":"codex"}))
+                .unwrap();
+            s.call(&json!({"op":"configureExecutionProvider","threadId":id,"provider":"claude"}))
+                .unwrap();
+            let launch = s
+                .call(&json!({"op":"bindExecution","threadId":id,"session":id}))
+                .unwrap()["execution"]
+                .clone();
+            assert_eq!(launch["launch"]["provider"], "claude");
+            assert!(launch["launch"]["model"].is_null());
+            assert!(launch["launch"]["effort"].is_null());
+            assert_eq!(
+                launch["host"],
+                if id == "local-fresh" {
+                    "local-node"
+                } else {
+                    "server-node"
+                }
+            );
+            assert_eq!(
+                s.call(&json!({"op":"thread","id":id})).unwrap()["thread"]["canConfigureProvider"],
+                false
+            );
+            assert!(
+                s.call(
+                    &json!({"op":"configureExecutionProvider","threadId":id,"provider":"codex"})
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn provider_capability_and_operation_reject_history_imports_children_and_activity() {
+        let mut s = setup();
+        s.call(&json!({"op":"write","projects":[{"id":"not-configured","title":"Plain project"}],"threads":[
+            {"id":"plain","projectId":"not-configured","provider":"codex","title":"Plain"},
+            {"id":"imported","projectId":"target","provider":"codex","title":"Imported"},
+            {"id":"legacy-import","projectId":"target","provider":"codex","title":"Legacy import"},
+            {"id":"child","projectId":"target","provider":"codex","title":"Child","parentId":"t"},
+            {"id":"history","projectId":"target","provider":"codex","title":"History"},
+            {"id":"goal","projectId":"target","provider":"codex","title":"Goal","goal":{"objective":"Existing goal","status":"active"}}
+        ],"messages":[{"threadId":"history","id":"m","kind":"assistant","text":"Preserve history"}]})).unwrap();
+        s.db.execute("INSERT INTO imported_sessions(thread_id,cwd,reference) VALUES('imported','/srv/repo',?1)",[json!({"provider":"codex","id":"raw-provider-id","path":null}).to_string()]).unwrap();
+        s.db.execute("INSERT INTO imports(path,provider,device,inode,offset,length,modified,nanos,anchor,thread_id) VALUES('legacy-source','codex',0,0,0,0,0,0,X'','legacy-import')",[]).unwrap();
+        for status in ["starting", "running", "queued", "waiting"] {
+            s.call(&json!({"op":"write","threads":[{"id":status,"projectId":"target","provider":"codex","title":"Active chat","status":status}]})).unwrap();
+        }
+        for id in [
+            "t",
+            "plain",
+            "imported",
+            "legacy-import",
+            "child",
+            "history",
+            "goal",
+            "starting",
+            "running",
+            "queued",
+            "waiting",
+        ] {
+            let before = s.call(&json!({"op":"thread","id":id})).unwrap();
+            assert_eq!(before["thread"]["canConfigureProvider"], false, "{id}");
+            assert!(
+                s.call(
+                    &json!({"op":"configureExecutionProvider","threadId":id,"provider":"claude"})
+                )
+                .is_err(),
+                "{id}"
+            );
+            assert_eq!(
+                s.call(&json!({"op":"thread","id":id})).unwrap(),
+                before,
+                "{id}"
+            );
+        }
+        for id in ["imported", "legacy-import"] {
+            assert!(s.call(&json!({"op":"write","threads":[{"id":id,"projectId":"target","provider":"claude","title":"Incorrect relabel"}]})).is_err());
+            s.call(&json!({"op":"write","threads":[{"id":id,"projectId":"target","provider":"codex","title":"Allowed rename"}]})).unwrap();
+        }
+        assert_eq!(
+            s.call(&json!({"op":"messages","threadId":"history"}))
+                .unwrap()["items"][0]["text"],
+            "Preserve history"
+        );
+        s.call(&json!({"op":"write","threads":[{"id":"goal","projectId":"target","provider":"codex","title":"Paused goal","goal":{"objective":"Existing goal","status":"paused"}}]})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"goal"})).unwrap()["thread"]["canConfigureProvider"],
+            true
+        );
+        for provider in ["pi", "invalid", ""] {
+            assert!(s.call(&json!({"op":"configureExecutionProvider","threadId":"goal","provider":provider})).is_err());
+        }
+        assert!(
+            s.call(
+                &json!({"op":"configureExecutionProvider","threadId":"missing","provider":"claude"})
+            )
+            .is_err()
+        );
+        let plan =
+            s.db.prepare(&format!("EXPLAIN QUERY PLAN {CONFIGURABLE_PROVIDER}"))
+                .unwrap()
+                .query_map(["goal"], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+        assert!(
+            plan.iter()
+                .all(|line| !line.starts_with("SCAN ") || line == "SCAN CONSTANT ROW"),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH m") && line.contains("thread_id=?")),
+            "{plan:?}"
         );
     }
     #[test]

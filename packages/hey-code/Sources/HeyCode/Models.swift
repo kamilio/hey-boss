@@ -219,10 +219,12 @@ import Observation
         guard let group = groups.first(where: { $0.project.id == thread.projectId }), thread.parentId == nil else { return }
         if let index = group.threads.firstIndex(where: { $0.thread.id == thread.id }) {
             let previous = group.threads[index].thread
-            guard previous.status != thread.status || previous.title != thread.title || previous.goal != thread.goal else { return }
+            guard previous.status != thread.status || previous.provider != thread.provider || previous.title != thread.title || previous.goal != thread.goal else { return }
             group.threads[index] = ThreadNode(thread)
-            group.threads.sort { ($0.thread.updatedAt ?? 0) != ($1.thread.updatedAt ?? 0) ? ($0.thread.updatedAt ?? 0) > ($1.thread.updatedAt ?? 0) : $0.thread.id < $1.thread.id }
-            group.cursor = group.threads.last?.thread
+            if previous.updatedAt != thread.updatedAt {
+                group.threads.sort { ($0.thread.updatedAt ?? 0) != ($1.thread.updatedAt ?? 0) ? ($0.thread.updatedAt ?? 0) > ($1.thread.updatedAt ?? 0) : $0.thread.id < $1.thread.id }
+                group.cursor = group.threads.last?.thread
+            }
         } else if group.revealedThread?.thread.id == thread.id {
             let node = ThreadNode(thread); group.revealedThread = node
             if revealTarget?.node.thread.id == thread.id { revealTarget = (group.project, node) }
@@ -339,6 +341,7 @@ import Observation
     public var newThread: ((String) async throws -> String)?
     public var resume: ((String) async throws -> Void)?
     public var respond: ((String, String, Bool?, String?) async throws -> Void)?
+    public var configureProvider: ((String, String) async throws -> Void)?
     public var configureModel: ((String, String, String?) async throws -> Void)?
     public init() {}
 }
@@ -398,6 +401,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     var agentAnswers: [String: [String: String]] = [:]
     public private(set) var nativeGoalAvailable = false
     public private(set) var canResumeExecution = false
+    public var canChooseProvider: Bool { thread?.canConfigureProvider == true && actions.configureProvider != nil }
     public var canSend: Bool { thread?.canExecute != false && actions.send != nil }
     public var canStop: Bool { thread?.canExecute != false && actions.stop != nil }
     public var canSetGoal: Bool { thread?.canExecute != false && actions.goal != nil && (execution == nil || nativeGoalAvailable || thread?.provider == "codex") }
@@ -405,6 +409,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     @ObservationIgnored private var executionPoll: Task<Void, Never>?
     public func connectExecution(_ execution: NativeAgentExecution) {
         self.execution = execution
+        actions.configureProvider = { try await execution.configureProvider($0, provider: $1) }
         actions.newThread = { try await execution.newThread(project: $0) }
         actions.send = { try await execution.send($0, text: $1, mode: $2) }
         actions.acknowledgeSend = { try await execution.acknowledgeSend($0, text: $1, clearDraft: $2) }
@@ -617,7 +622,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
             guard current == generation, version == revision else { refreshAgain = refreshAgain || (thread?.id == id); return }
             let previous = thread
             thread = detail.thread; project = detail.project; parentTitle = detail.parentTitle
-            if let thread, previous?.status != thread.status || previous?.title != thread.title || previous?.goal != thread.goal {
+            if let thread, previous?.status != thread.status || previous?.provider != thread.provider || previous?.title != thread.title || previous?.goal != thread.goal {
                 executionDidChange?(thread)
             }
             subagents = detail.subagents; hasMoreSubagents = detail.hasMoreSubagents
@@ -685,6 +690,25 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
             catch { return }
             guard !Task.isCancelled else { return }
             self?.setStopPhase(phase == .pending ? .timedOut : nil)
+        }
+    }
+    @discardableResult public func configureProvider(_ provider: String) async -> Bool {
+        guard canChooseProvider, !opening, !configuringModel, let thread,
+              !pending.contains("send:\(thread.id)"), ["codex", "claude"].contains(provider),
+              let configure = actions.configureProvider else { return false }
+        if thread.provider == provider { return true }
+        let lock = "model:\(thread.id)"; pending.insert(lock); error = nil; defer { pending.remove(lock) }
+        do {
+            try await configure(thread.id, provider)
+            let detail: ThreadDetail = try await store.call(["op": "thread", "id": thread.id])
+            guard let updated = detail.thread else { throw CodeError(message: "This conversation is no longer available") }
+            executionDidChange?(updated)
+            guard self.thread?.id == thread.id else { return false }
+            self.thread = updated
+            return updated.provider == provider
+        } catch {
+            if self.thread?.id == thread.id { self.error = error.localizedDescription }
+            return false
         }
     }
     public func configureModel(id: String, effort: String?) async {

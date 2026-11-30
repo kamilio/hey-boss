@@ -53,6 +53,46 @@ final class ExecutionTests: XCTestCase {
         let data = try String(contentsOf: directory.appendingPathComponent("calls.jsonl"), encoding: .utf8)
         return try data.split(separator: "\n").map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
     }
+    func testProviderChoicePersistsAndLaunchesOnOwningNode() async throws {
+        for host in ["local", "devbox"] {
+            for provider in ["codex", "claude"] {
+                let (store, execution, directory) = try await fixture()
+                defer { try? FileManager.default.removeItem(at: directory) }
+                let node = "\(host)-node", cwd = host == "local" ? "/Users/owner/project" : "/home/owner/project"
+                _ = try await store.json(["op": "executionTargets", "items": [["id": "p", "host": host, "node_id": node, "cwd": cwd, "repository": "owner/repo", "title": "Orchestrator", "available": true]]])
+                let id = try await execution.newThread(project: "p")
+                try await store.write(["drafts": [["threadId": id, "text": "Keep this draft"]]])
+                try await execution.configureProvider(id, provider: provider == "codex" ? "claude" : "codex")
+                try await execution.configureProvider(id, provider: provider)
+                let reopened = try await HistoryStore(path: directory.appendingPathComponent("history.sqlite").path)
+                let selected: ThreadDetail = try await reopened.call(["op": "thread", "id": id])
+                XCTAssertEqual(selected.thread?.provider, provider)
+                XCTAssertEqual(selected.thread?.canConfigureProvider, true)
+                let draft: DraftText = try await reopened.call(["op": "draft", "threadId": id])
+                XCTAssertEqual(draft.text, "Keep this draft")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("calls.jsonl").path), "Choosing a provider must not launch a process or contact its host")
+                let response: [String: Any] = ["state": ["provider": provider, "session": ["provider": provider, "id": "exact-\(provider)"], "turn": NSNull(), "pending_requests": [], "capabilities": ["native_goal": provider == "codex"]]]
+                try JSONSerialization.data(withJSONObject: response).write(to: directory.appendingPathComponent("response.json"))
+                try await execution.send(id, text: draft.text, mode: "send")
+                let starts = try calls(directory).filter { ($0["args"] as? [String])?.last == "start" }
+                XCTAssertEqual(starts.count, 1)
+                let start = try XCTUnwrap(starts.first), args = try XCTUnwrap(start["args"] as? [String])
+                XCTAssertEqual(Array(args.prefix(4)), ["agent", "session", "--host", node])
+                let launch = try XCTUnwrap((start["input"] as? [String: Any])?["launch"] as? [String: Any])
+                XCTAssertEqual(launch["provider"] as? String, provider)
+                XCTAssertEqual(launch["cwd"] as? String, cwd)
+                XCTAssertNil(launch["model"]); XCTAssertNil(launch["effort"])
+                let bound: ThreadDetail = try await store.call(["op": "thread", "id": id])
+                XCTAssertEqual(bound.thread?.canConfigureProvider, false)
+                do {
+                    try await execution.configureProvider(id, provider: provider == "codex" ? "claude" : "codex")
+                    XCTFail("Sending must pin the selected provider")
+                } catch {}
+                let unchanged: ThreadDetail = try await store.call(["op": "thread", "id": id])
+                XCTAssertEqual(unchanged.thread?.provider, provider)
+            }
+        }
+    }
     private func state(_ store: HistoryStore, phase: String = "idle", uncertain: Bool = false) async throws {
         _ = try await store.json(["op": "applyExecutionEvents", "threadId": "t", "response": ["session": "owned-session", "events": [], "cursor": 0, "phase": phase, "state": ["provider": "codex", "session": ["provider": "codex", "id": "exact-id", "path": "/owner/session.jsonl", "model": ["id": "exact-model", "route": "private-route"]], "pending_requests": [], "capabilities": ["native_goal": true], "outcome_uncertain": uncertain]]])
     }

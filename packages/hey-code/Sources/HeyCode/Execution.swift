@@ -81,6 +81,9 @@ public actor NativeAgentExecution {
         let after: ProjectPage = try await store.call(["op": "projects", "limit": 1])
         return after.revision != before.revision
     }
+    public func configureProvider(_ id: String, provider: String) async throws {
+        let _: ThreadDetail = try await store.call(["op": "configureExecutionProvider", "threadId": id, "provider": provider])
+    }
     public func newThread(project: String) async throws -> String {
         let lookup = try await store.json(["op": "executionTarget", "projectId": project])
         guard let target = lookup["target"] as? [String: Any], target["available"] as? Bool == true else { throw CodeError(message: "This project has no available execution host. Configure it with hey-boss first.") }
