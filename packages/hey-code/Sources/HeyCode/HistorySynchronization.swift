@@ -130,7 +130,7 @@ extension NativeAgentExecution {
               }),
               (source["length"] as? NSNumber)?.int64Value ?? -1 >= 0 else { throw CodeError(message: "The owner returned invalid history source metadata") }
     }
-    private func importHistorySource(_ source: [String: Any], finish: Bool) async throws -> Bool {
+    private func importHistorySource(_ source: [String: Any], finish: Bool, refreshMetadata: Bool = false) async throws -> Bool {
         let key = [source["nodeId"] as? String ?? "", source["provider"] as? String ?? "", source["path"] as? String ?? ""].joined(separator: "\0")
         if let task = history.sources[key] {
             let more = try await task.value
@@ -138,7 +138,7 @@ extension NativeAgentExecution {
         }
         let task = Task {
             defer { self.history.sources[key] = nil }
-            return try await self.importHistorySlice(source, finish: finish)
+            return try await self.importHistorySlice(source, finish: finish, refreshMetadata: refreshMetadata)
         }
         history.sources[key] = task
         return try await task.value
@@ -148,20 +148,27 @@ extension NativeAgentExecution {
         guard let source = lookup["source"] as? [String: Any] else { return }
         _ = try await importHistorySource(source, finish: true)
     }
-    private func importHistorySlice(_ original: [String: Any], finish: Bool) async throws -> Bool {
+    func refreshImportedHistory(_ thread: String) async throws -> Bool? {
+        let lookup = try await store.json(["op": "importSource", "threadId": thread])
+        guard let source = lookup["source"] as? [String: Any] else { return nil }
+        return try await importHistorySource(source, finish: false, refreshMetadata: true)
+    }
+    private func importHistorySlice(_ original: [String: Any], finish: Bool, refreshMetadata: Bool) async throws -> Bool {
         guard let provider = original["provider"] as? String, let path = original["path"] as? String else { throw CodeError(message: "Saved history source is incomplete") }
         let node = original["nodeId"] as? String ?? ""
         if node.isEmpty {
             repeat {
                 try Task.checkCancellation()
-                let result = try await store.json(["op": "import", "provider": provider, "path": path])
+                var request: [String: Any] = ["op": "import", "provider": provider, "path": path]
+                request["ownerNodeId"] = history.localNode
+                let result = try await store.json(request)
                 if (result["records"] as? Int ?? 0) > 0 || (result["bytesRead"] as? Int ?? 0) > 0 { history.changed = true }
                 let more = result["hasMore"] as? Bool == true
                 if !finish || !more { return more }
             } while true
         }
         var source = original
-        if finish {
+        if finish || refreshMetadata {
             let response = try await run(["agent", "history", "--host", node, "read"], input: ["provider": provider, "path": path, "offset": 0, "length": 0])
             guard response["node_id"] as? String == node, let metadata = response["source"] as? [String: Any], metadata["path"] as? String == path else { throw CodeError(message: "The owner returned an invalid history source") }
             try validateHistorySource(metadata, provider: provider)

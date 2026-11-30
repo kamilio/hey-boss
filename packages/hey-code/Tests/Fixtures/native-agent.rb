@@ -12,6 +12,10 @@ if args == ['agent', 'targets']
 end
 session = args[args.index('--session') + 1]
 action = args.last
+failures = File.join(__dir__, 'session-errors.json')
+if File.exist?(failures) && (error = JSON.parse(File.read(failures))[session])
+  STDERR.puts(error); exit 7
+end
 missing = File.join(__dir__, 'session-not-started')
 if File.exist?(missing)
   if action == 'start'

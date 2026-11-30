@@ -74,6 +74,30 @@ final class HistorySynchronizationTests: XCTestCase {
         XCTAssertFalse(invocations.contains { $0.contains("offline-node") })
         XCTAssertFalse(invocations.contains { $0.contains("local") && $0.last == "read" }, "Local history should use the bounded Rust file importer")
     }
+    func testLocalDiscoveryRecognizesNativeOwnerWithoutMergingAnotherMachine() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try await store.json(["op": "executionTargets", "items": [["id": "native", "host": "local", "node_id": "viewer-node", "cwd": "/project", "local": true]]])
+        try await store.write(["threads": [["id": "native-chat", "projectId": "native", "provider": "codex", "title": "Native chat"]], "messages": [["threadId": "native-chat", "id": "journal-message", "kind": "assistant", "text": "Native journal reply"]]])
+        _ = try await store.json(["op": "bindExecution", "threadId": "native-chat", "session": "native-owner"])
+        _ = try await store.json(["op": "applyExecutionEvents", "threadId": "native-chat", "response": ["session": "native-owner", "events": [], "cursor": 0, "phase": "ready", "state": ["provider": "codex", "session": ["provider": "codex", "id": "same-provider-session"], "pending_requests": []]]])
+        let local = try log(directory, name: "local.jsonl", id: "same-provider-session", messages: ["Local provider duplicate"])
+        let remote = try log(directory, name: "remote.jsonl", id: "same-provider-session", messages: ["Remote distinct reply"])
+        try publish(["local": ["sources": [source(local, path: local.path)]], "remote-node": ["sources": [source(remote)]]], to: directory)
+        await execution.updateHistoryOwners([["node_id": "viewer-node", "local": true], ["node_id": "remote-node"]])
+        try await pump(execution) {
+            let state = await execution.history
+            return state.nextScan.count == 4 && state.workers.isEmpty
+        }
+        await execution.stopHistorySynchronization()
+        let stats: StoreStats = try await store.call(["op": "stats"])
+        XCTAssertEqual(stats.threads, 2)
+        XCTAssertEqual(stats.messages, 2)
+        let native: TranscriptPage = try await store.call(["op": "messages", "threadId": "native-chat"])
+        XCTAssertEqual(native.items.map(\.text), ["Native journal reply"])
+        let remoteID = try await imported(store, execution: execution, node: "remote-node")
+        let other: TranscriptPage = try await store.call(["op": "messages", "threadId": remoteID])
+        XCTAssertEqual(other.items.map(\.text), ["Remote distinct reply"])
+    }
     func testLargeSplitRecordAndBacklogYieldToOtherSourcesWithoutLosingBytes() async throws {
         let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
         let large = try log(directory, name: "large.jsonl", id: "large", messages: [String(repeating: "z", count: 2_300_000)] + (0..<2200).map { "Backlog \($0)" })

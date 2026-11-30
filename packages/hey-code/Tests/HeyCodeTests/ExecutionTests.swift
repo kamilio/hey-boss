@@ -292,6 +292,78 @@ final class ExecutionTests: XCTestCase {
         XCTAssertTrue(log.contains { ($0["input"] as? [String: Any])?["request_id"] as? String == "later-pending" })
         XCTAssertFalse(log.contains { (($0["input"] as? [String: Any])?["request_id"] as? String ?? "").hasPrefix("uncertain-") })
     }
+    func testSameHostRecoveryRotatesPastMissingSessionWithinTwoPasses() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        for id in ["z-bad", "z-healthy"] {
+            try await store.write(["threads": [["id": id, "projectId": "p", "title": id, "provider": "codex"]]])
+            _ = try await store.json(["op": "bindExecution", "threadId": id, "session": id])
+            _ = try await store.json(["op": "enqueueExecution", "threadId": id, "requestId": id, "action": "prompt", "payload": ["text": id]])
+        }
+        try JSONSerialization.data(withJSONObject: ["z-bad": "Session is not started"]).write(to: directory.appendingPathComponent("session-errors.json"))
+        try JSONSerialization.data(withJSONObject: ["receipts": ["z-healthy": ["request_id": "z-healthy", "status": "completed"]]]).write(to: directory.appendingPathComponent("state.json"))
+        let first = try await execution.reconcilePending()
+        XCTAssertTrue(first.isEmpty)
+        XCTAssertEqual(try calls(directory).count, 1)
+        let second = try await execution.reconcilePending()
+        XCTAssertEqual(second.map(\.id), ["z-healthy"])
+        let pending = try await store.json(["op": "executionCommands", "threadId": "z-healthy"])
+        XCTAssertEqual((pending["commands"] as? [Any])?.count, 0)
+        let log = try calls(directory)
+        XCTAssertEqual(log.filter { ($0["args"] as? [String])?.contains("z-bad") == true }.count, 2)
+        XCTAssertEqual(log.filter { ($0["args"] as? [String])?.last == "inspect" }.count, 1)
+    }
+    func testSameHostRecoveryKeepsOneFailedRequestPerOfflinePass() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        var failures: [String: String] = [:]
+        for index in 0..<80 {
+            let id = String(format: "offline-%02d", index)
+            try await store.write(["threads": [["id": id, "projectId": "p", "title": id, "provider": "codex"]]])
+            _ = try await store.json(["op": "bindExecution", "threadId": id, "session": id])
+            _ = try await store.json(["op": "enqueueExecution", "threadId": id, "requestId": id, "action": "prompt", "payload": ["text": id]])
+            failures[id] = "Connection unavailable"
+        }
+        try JSONSerialization.data(withJSONObject: failures).write(to: directory.appendingPathComponent("session-errors.json"))
+        _ = try await execution.reconcilePending()
+        XCTAssertEqual(try calls(directory).count, 1)
+        _ = try await execution.reconcilePending()
+        let log = try calls(directory)
+        XCTAssertEqual(log.count, 2)
+        XCTAssertTrue(log.allSatisfy { ($0["args"] as? [String])?.last == "events" })
+        XCTAssertNotEqual(log[0]["args"] as? [String], log[1]["args"] as? [String])
+    }
+    func testSameHostRecoveryRotationAdvancesAcrossRepeatedCommandPages() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        for id in ["z-bad", "z-healthy"] {
+            try await store.write(["threads": [["id": id, "projectId": "p", "title": id, "provider": "codex"]]])
+            _ = try await store.json(["op": "bindExecution", "threadId": id, "session": id])
+            _ = try await store.json(["op": "enqueueExecution", "threadId": id, "requestId": id, "action": "prompt", "payload": ["text": id]])
+        }
+        // The target batch recurs every two command pages. Advancing rotation
+        // on every call would always begin at the same bad member of this pair.
+        for index in 0..<79 {
+            let request = "uncertain-\(index)"
+            _ = try await store.json(["op": "enqueueExecution", "threadId": "z-bad", "requestId": request, "action": "prompt", "payload": ["text": request]])
+            _ = try await store.json(["op": "executionReceipt", "threadId": "z-bad", "requestId": request, "receipt": ["request_id": request, "status": "uncertain"]])
+        }
+        _ = try await store.json(["op": "executionTargets", "items": [["id": "other", "host": "other", "node_id": "other-node", "cwd": "/other/project"]]])
+        var failures = ["z-bad": "Session is not started"]
+        // Keep the active cursor on other chats during those first two pages.
+        for index in 0..<40 {
+            let id = String(format: "a-other-%02d", index)
+            try await store.write(["threads": [["id": id, "projectId": "other", "title": id, "provider": "codex"]]])
+            _ = try await store.json(["op": "bindExecution", "threadId": id, "session": id])
+            _ = try await store.json(["op": "applyExecutionEvents", "threadId": id, "response": ["session": id, "cursor": 0, "events": [], "phase": "ready", "state": ["provider": "codex", "turn": "active"]]])
+            failures[id] = "Connection unavailable"
+        }
+        try JSONSerialization.data(withJSONObject: failures).write(to: directory.appendingPathComponent("session-errors.json"))
+        try JSONSerialization.data(withJSONObject: ["receipts": ["z-healthy": ["request_id": "z-healthy", "status": "completed"]]]).write(to: directory.appendingPathComponent("state.json"))
+        _ = try await execution.reconcilePending(); _ = try await execution.reconcilePending()
+        XCTAssertEqual(try calls(directory).filter { ($0["args"] as? [String])?.contains("owner-node") == true }.count, 1)
+        let recovered = try await execution.reconcilePending()
+        XCTAssertTrue(recovered.contains { $0.id == "z-healthy" })
+        let pending = try await store.json(["op": "executionCommands", "threadId": "z-healthy"])
+        XCTAssertEqual((pending["commands"] as? [Any])?.count, 0)
+    }
     func testQueuedRecoveryUsesOneEventPageInsteadOfInspectingEveryCommand() async throws {
         let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
         try await state(store)

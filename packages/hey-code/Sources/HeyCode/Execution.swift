@@ -64,6 +64,8 @@ public actor NativeAgentExecution {
     let executable: URL
     private var activeCursor: String?
     private var recoveryCursor: Int64 = 0
+    private var recoveryRound = 0
+    private var activeRound = 0
     private var recovering = false
     private var readyTasks: [String: Task<[String: Any], Error>] = [:]
     private var refreshTasks: [String: Task<ExecutionSnapshot?, Error>] = [:]
@@ -259,8 +261,12 @@ public actor NativeAgentExecution {
     private func fetchPage(_ id: String) async throws -> ExecutionSnapshot? {
         let lookup = try await store.json(["op": "threadExecution", "threadId": id])
         guard var execution = lookup["execution"] as? [String: Any] else {
-            guard let root = lookup["ownerThreadId"] as? String, root != id, let snapshot = try await refresh(root) else { return nil }
-            return ExecutionSnapshot(requests: [], active: snapshot.active, hasMore: snapshot.hasMore, ownerAlive: snapshot.ownerAlive, canSetGoal: false, canResume: false, error: snapshot.error)
+            if let root = lookup["ownerThreadId"] as? String, root != id, let snapshot = try await refresh(root) {
+                return ExecutionSnapshot(requests: [], active: snapshot.active, hasMore: snapshot.hasMore, ownerAlive: snapshot.ownerAlive, canSetGoal: false, canResume: false, error: snapshot.error)
+            }
+            guard let more = try await refreshImportedHistory(id) else { return nil }
+            // Log growth establishes new history, not a running or controllable provider.
+            return ExecutionSnapshot(requests: [], active: false, hasMore: more, ownerAlive: false, canSetGoal: false, canResume: false, error: nil)
         }
         let response = try await call(execution, action: "events", payload: ["after": execution["cursor"] ?? 0, "limit": 200])
         let result = try await store.json(["op": "applyExecutionEvents", "threadId": id, "response": response, "receiptRevision": execution["receiptRevision"] ?? 0])
@@ -275,9 +281,11 @@ public actor NativeAgentExecution {
     @discardableResult public func reconcilePending() async throws -> [ThreadSummary] {
         guard !recovering else { return [] }
         recovering = true; defer { recovering = false }
+        let commandRound = recoveryRound, activityRound = activeRound
         let result = try await store.json(["op": "executionCommands", "after": recoveryCursor, "limit": 80])
         let commands = result["commands"] as? [[String: Any]] ?? []
         recoveryCursor = result["hasMore"] as? Bool == true ? (commands.last?["sequence"] as? NSNumber)?.int64Value ?? 0 : 0
+        if recoveryCursor == 0 { recoveryRound = recoveryRound == Int.max ? 0 : recoveryRound + 1 }
         var routes: [String: [(String, [String: Any], [String: Any])]] = [:]
         for command in commands {
             guard command["status"] as? String != "uncertain", let id = command["threadId"] as? String,
@@ -289,32 +297,40 @@ public actor NativeAgentExecution {
         let activePage = try await store.json(activeQuery)
         let active = activePage["executions"] as? [[String: Any]] ?? []
         activeCursor = activePage["hasMore"] as? Bool == true ? active.last?["threadId"] as? String : nil
+        if activeCursor == nil { activeRound = activeRound == Int.max ? 0 : activeRound + 1 }
         for execution in active {
             guard let id = execution["threadId"] as? String, let route = try? Self.route(execution) else { continue }
             if routes[route]?.contains(where: { $0.0 == id }) != true { routes[route, default: []].append((id, execution, [:])) }
         }
-        let groups = Array(routes.values)
+        // Rotate after a complete cursor sweep, so recurring pages cannot keep
+        // the same failed chat first through a matching page/rotation period.
+        let groups = routes.values.map { batch in
+            (batch, batch.contains { $0.2["requestId"] != nil } ? commandRound : activityRound)
+        }
         // One unreachable host cannot occupy every recovery worker.
         return await withTaskGroup(of: [ThreadSummary].self) { group in
             var changed: [ThreadSummary] = []
             var index = 0
             for _ in 0..<min(4, groups.count) {
-                let batch = groups[index]; index += 1
-                group.addTask { await self.reconcileHost(batch) }
+                let (batch, round) = groups[index]; index += 1
+                group.addTask { await self.reconcileHost(batch, round: round) }
             }
             while let threads = await group.next() {
                 changed.append(contentsOf: threads)
                 if index < groups.count {
-                    let batch = groups[index]; index += 1
-                    group.addTask { await self.reconcileHost(batch) }
+                    let (batch, round) = groups[index]; index += 1
+                    group.addTask { await self.reconcileHost(batch, round: round) }
                 }
             }
             return changed
         }
     }
-    private func reconcileHost(_ batch: [(String, [String: Any], [String: Any])]) async -> [ThreadSummary] {
+    private func reconcileHost(_ batch: [(String, [String: Any], [String: Any])], round: Int) async -> [ThreadSummary] {
         var changed: [ThreadSummary] = []
-        for (id, entries) in Dictionary(grouping: batch, by: { $0.0 }) {
+        let grouped = Dictionary(grouping: batch, by: { $0.0 }), ids = grouped.keys.sorted()
+        let start = round % ids.count
+        for offset in ids.indices {
+            let id = ids[(start + offset) % ids.count], entries = grouped[id]!
             guard !Task.isCancelled else { return changed }
             let execution = entries[0].1
             do {
