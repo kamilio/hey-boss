@@ -14,7 +14,13 @@ import HeyCode
     func value(_ flag: String) -> String? { guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }; return args[i+1] }
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task { do {
-            guard let path = value("--database") ?? value("--fixture") else { throw CodeError(message: "Use hey-code --database PATH or --fixture PATH [--screenshots DIRECTORY]") }
+            let path: String
+            if let supplied = value("--database") ?? value("--fixture") { path = supplied }
+            else {
+                let directory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true).appendingPathComponent("Hey Code", isDirectory: true)
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                path = directory.appendingPathComponent("history.db").path
+            }
             let store = try await HistoryStore(path: path)
             if value("--fixture") != nil { try await seed(store) }
             let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
@@ -55,7 +61,8 @@ import HeyCode
                 conversation.executionDidChange = { [weak navigation] in navigation?.updateExecutionThread($0) }
             }
             let window = HeyCodeWindow(navigation: navigation, conversation: conversation); self.window = window
-            window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+            if value("--fixture") == nil { window.setFrameAutosaveName("HeyCodeWindow") }
+            showWindow(nil)
             if value("--fixture") != nil {
                 await navigation.refresh()
                 navigation.selectedThreadID = "core-0"; await conversation.open("core-0")
@@ -112,9 +119,22 @@ import HeyCode
                 try await navigation.flushProjectSelection()
                 exit(EXIT_SUCCESS)
             }
-        } catch { fputs("hey-code: \(error.localizedDescription)\n", stderr); exit(EXIT_FAILURE) } }
+        } catch {
+            fputs("hey-code: \(error.localizedDescription)\n", stderr)
+            if value("--screenshots") == nil { NSAlert(error: error).runModal() }
+            exit(EXIT_FAILURE)
+        } }
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    @objc func showWindow(_ sender: Any?) {
+        guard let window else { return }
+        if window.isMiniaturized { window.deminiaturize(sender) }
+        window.makeKeyAndOrderFront(sender)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow(nil); return false
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let conversation else { return .terminateNow }
         Task {
@@ -1438,9 +1458,22 @@ import HeyCode
 MainActor.assumeIsolated {
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
+NSWindow.allowsAutomaticWindowTabbing = false
 let delegate = AppDelegate(); app.delegate = delegate
 let menu = NSMenu(), appItem = NSMenuItem(), appMenu = NSMenu()
-appMenu.addItem(withTitle: "Quit hey-code", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"); appItem.submenu = appMenu; menu.addItem(appItem)
+appMenu.addItem(withTitle: "About Hey Code", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+appMenu.addItem(.separator())
+appMenu.addItem(withTitle: "Hide Hey Code", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+hideOthers.keyEquivalentModifierMask = [.command, .option]
+appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+appMenu.addItem(.separator())
+appMenu.addItem(withTitle: "Quit Hey Code", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"); appItem.submenu = appMenu; menu.addItem(appItem)
+let fileItem = NSMenuItem(), fileMenu = NSMenu(title: "File")
+let openWindow = fileMenu.addItem(withTitle: "Open Window", action: #selector(AppDelegate.showWindow(_:)), keyEquivalent: "0")
+openWindow.target = delegate
+fileMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+fileItem.submenu = fileMenu; menu.addItem(fileItem)
 let editItem = NSMenuItem(), editMenu = NSMenu(title: "Edit")
 editMenu.addItem(withTitle: "Undo", action: Selector("undo:"), keyEquivalent: "z")
 let redo = editMenu.addItem(withTitle: "Redo", action: Selector("redo:"), keyEquivalent: "Z")
@@ -1449,7 +1482,14 @@ let alternateRedo = editMenu.addItem(withTitle: "Redo", action: Selector("redo:"
 alternateRedo.isHidden = true; alternateRedo.allowsKeyEquivalentWhenHidden = true
 editMenu.addItem(.separator())
 for (title, action, key) in [("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] { editMenu.addItem(withTitle: title, action: Selector(action), keyEquivalent: key) }
-editItem.submenu = editMenu; menu.addItem(editItem); app.mainMenu = menu
-if CommandLine.arguments.contains("--help") { print("hey-code --database PATH\nhey-code --fixture PATH [--screenshots DIRECTORY]") } else { app.run() }
+editItem.submenu = editMenu; menu.addItem(editItem)
+let windowItem = NSMenuItem(), windowMenu = NSMenu(title: "Window")
+windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+windowMenu.addItem(.separator())
+windowMenu.addItem(withTitle: "Bring All to Front", action: #selector(NSApplication.arrangeInFront(_:)), keyEquivalent: "")
+windowItem.submenu = windowMenu; menu.addItem(windowItem)
+app.windowsMenu = windowMenu; app.mainMenu = menu
+if CommandLine.arguments.contains("--help") { print("hey-code [--database PATH]\nDefault: ~/Library/Application Support/Hey Code/history.db\nhey-code --fixture PATH [--screenshots DIRECTORY]") } else { app.run() }
 
 }

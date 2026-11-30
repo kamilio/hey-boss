@@ -5623,6 +5623,10 @@ final class AgentsOverview: NSObject, NSTableViewDataSource, NSTableViewDelegate
         issuesMenuItem.target = self
         issuesMenuItem.keyEquivalentModifierMask = [.command, .control, .option, .shift]
         menu.addItem(issuesMenuItem)
+        let codeItem = NSMenuItem(title: "Hey Code…", action: #selector(showHeyCode), keyEquivalent: "")
+        codeItem.target = self
+        codeItem.image = NSImage(systemSymbolName: "chevron.left.forwardslash.chevron.right", accessibilityDescription: "Hey Code")
+        menu.addItem(codeItem)
         let talkItem = NSMenuItem(title: "Hey Talk…", action: #selector(showHeyTalk), keyEquivalent: "")
         talkItem.target = self
         talkItem.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "Hey Talk")
@@ -5713,6 +5717,18 @@ final class AgentsOverview: NSObject, NSTableViewDataSource, NSTableViewDelegate
         conversationWindow = sessions; return conversation
     }
     #endif
+    @objc func showHeyCode() {
+        let candidates = [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Hey Code.app"),
+                          URL(fileURLWithPath: "/Applications/Hey Code.app")]
+        guard let app = candidates.first(where: { FileManager.default.fileExists(atPath: $0.appendingPathComponent("Contents/Info.plist").path) }) else {
+            let alert = NSAlert(); alert.messageText = "Hey Code is not installed"
+            alert.informativeText = "Install Hey Code on this Mac to open your coding conversations."
+            alert.runModal(); return
+        }
+        NSWorkspace.shared.openApplication(at: app, configuration: .init()) { _, error in
+            if let error { DispatchQueue.main.async { NSAlert(error: error).runModal() } }
+        }
+    }
     @objc func showHeyTalk() {
         let candidates = [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/Hey Talk.app"),
                           URL(fileURLWithPath: "/Applications/Hey Talk.app")]

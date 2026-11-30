@@ -2,6 +2,7 @@ import AppKit
 
 // T3's controls and provider marks, bundled as native vector images.
 enum CodeIcon {
+    static let resources = Bundle.main.url(forResource: "hey-code_HeyCode", withExtension: "bundle").flatMap(Bundle.init(url:)) ?? .module
     static let search = load("search")
     static let close = load("x")
     static let folder = load("folder")
@@ -21,7 +22,7 @@ enum CodeIcon {
     static let openAI = load("openai")
     static let claude = load("claude")
     private static func load(_ name: String) -> NSImage {
-        let image = NSImage(contentsOf: Bundle.module.url(forResource: name, withExtension: "pdf")!)!
+        let image = NSImage(contentsOf: resources.url(forResource: name, withExtension: "pdf")!)!
         image.size = NSSize(width: 24, height: 24)
         image.isTemplate = true
         return image

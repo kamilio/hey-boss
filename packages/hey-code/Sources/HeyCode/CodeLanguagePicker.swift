@@ -116,7 +116,7 @@ struct CodeLanguage: Equatable {
         let multicolor = icon == "pnpm"
         let name = icon + (multicolor ? (appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? "-dark" : "-light") : "")
         if let image = Self.images[name] { return image }
-        let image = NSImage(contentsOf: Bundle.module.url(forResource: "code-language-" + name, withExtension: "pdf")!)!
+        let image = NSImage(contentsOf: CodeIcon.resources.url(forResource: "code-language-" + name, withExtension: "pdf")!)!
         image.size = NSSize(width: 14, height: 14); image.isTemplate = !multicolor
         Self.images[name] = image
         return image

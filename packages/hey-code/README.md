@@ -4,6 +4,10 @@ Native macOS conversation components. SwiftUI composes the window; AppKit owns t
 
 The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `ProjectSelector`, `CommandPalette`, `ModelPicker`, `ConversationView`, and `SubagentList`. The `hey-code` executable opens an indexed database; `--fixture` explicitly supplies a synthetic host for local checks.
 
+Install the signed macOS app on this Mac with `PATH="$HOME/.cargo/bin:$PATH" packages/hey-code/install.sh`. It lives in `~/Applications/Hey Code.app`; open it from Finder, Spotlight, or **Hey Code…** in the Hey Boss status-bar menu. The build uses the shared local signing identity configured for Hey Talk.
+
+Hey Code appears in the Dock and Command-Tab. Closing its window leaves the app running; clicking the Dock icon or choosing File → Open Window reopens it. Cmd+Q saves drafts and quits. The app remembers its window position and uses `~/Library/Application Support/Hey Code/history.db` by default; `--database PATH` still opens an explicit store. Reinstalling the app leaves history and drafts intact.
+
 Typography follows T3's macOS system-font stack: 14-point primary text, 12-point secondary labels, and 11-point hints. Control and provider icons are cached native PDF templates, including T3's send arrow, with 16-point sidebar controls and aligned project/conversation labels. Upstream notices are in `LUCIDE-LICENSE` and `T3-LICENSE`.
 
 Sidebar conversations use T3's 12-point status icon and label: active phases (`queued`, `starting`, `running`) show blue “Working,” or “Goal” with an active goal; `waiting` shows muted “Waiting,” and `failed` shows red “Failed.” Inactive working and waiting rows use 70% opacity until hovered or focused. Saved `idle` and `completed` chats have no badge. Approval, input-request type, and unread states are not inferred from these phases.
