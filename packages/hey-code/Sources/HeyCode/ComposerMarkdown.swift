@@ -32,6 +32,7 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     // a following LF commits it, and restored source starts without this transient state.
     var typedClosingLine: Int?
     weak var editor: NSTextView?
+    private(set) var codeHighlighting: ComposerCodeHighlighting?
 
     struct Edit { let range: NSRange; let text: String; let selection: NSRange }
     func toggle(_ mark: Mark, in source: NSString, selection: NSRange) -> Edit? {
@@ -79,12 +80,14 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     }
 
     func attach(to editor: NSTextView) {
+        codeHighlighting?.reset()
         self.editor = editor
         let layout = Layout()
         editor.textContainer?.replaceLayoutManager(layout)
         layout.allowsNonContiguousLayout = true
         layout.delegate = self
         editor.textStorage?.delegate = self
+        codeHighlighting = ComposerCodeHighlighting(editor: editor)
     }
 
     func textStorage(_ storage: NSTextStorage, willProcessEditing editedMask: NSTextStorageEditActions, range editedRange: NSRange, changeInLength delta: Int) {
@@ -92,6 +95,7 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         let source = storage.string as NSString
         let previousLength = storage.length - delta
         let replaced = NSRange(location: editedRange.location, length: editedRange.length - delta)
+        codeHighlighting?.willEdit(replaced: replaced, delta: delta)
         if let line = typedClosingLine {
             let fence = blocks(intersecting: NSRange(location: line, length: 0)).first?.fence
             if replaced.location < line {
@@ -228,6 +232,7 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
             layout.invalidateGlyphs(forCharacterRange: changed, changeInLength: 0, actualCharacterRange: nil)
             layout.invalidateLayout(forCharacterRange: changed, actualCharacterRange: nil)
         }
+        if let highlighting = codeHighlighting { highlighting.finishEditing(blocks: blocks(intersecting: highlighting.visible)) }
         editor?.needsLayout = true
     }
 
@@ -529,13 +534,17 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     }
 
     func updateCodeHeaders() {
-        guard let editor, editor.window != nil, let layout = editor.layoutManager, let container = editor.textContainer, let storage = editor.textStorage, !codeBlocks.isEmpty else {
-            resetCodeHeaders(); return
+        guard let editor, editor.window != nil, let layout = editor.layoutManager, let container = editor.textContainer, let storage = editor.textStorage else {
+            resetCodeHeaders(); codeHighlighting?.reset(); return
+        }
+        if codeBlocks.isEmpty {
+            resetCodeHeaders(); codeHighlighting?.update(blocks: codeBlocks[...], visible: NSRange(location: 0, length: 0)); return
         }
         let visible = editor.visibleRect
         let rect = visible.offsetBy(dx: -editor.textContainerOrigin.x, dy: -editor.textContainerOrigin.y)
         let glyphs = layout.glyphRange(forBoundingRect: rect, in: container)
         let characters = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        codeHighlighting?.update(blocks: blocks(intersecting: characters), visible: characters)
         var available = codeHeaders, active: [CodeLanguageButton] = []
         for block in blocks(intersecting: characters) where NSLocationInRange(block.opening.location, characters) {
             let glyph = layout.glyphIndexForCharacter(at: block.opening.location)

@@ -196,4 +196,107 @@ final class ComposerCodeBlockPresentationTests: XCTestCase {
         }
         try await model.flushDrafts()
     }
+
+    @MainActor func testNativeSyntaxColorsPreserveSourceUndoAndAppearance() async throws {
+        let source = "Keep the code readable while I write.\n```swift\nlet greeting = \"Hello, native UI\"\nlet count = 42\n// Render only what is visible.\nprint(greeting, count)\n```"
+        let (window, model, editor) = try await fixture(source); defer { window.close() }
+        let layout = try XCTUnwrap(editor.layoutManager)
+        let keyword = (source as NSString).range(of: "let greeting").location
+        func highlighted(_ offset: Int) -> NSColor? {
+            layout.temporaryAttribute(.foregroundColor, atCharacterIndex: offset, effectiveRange: nil) as? NSColor
+        }
+        func waitForColor(_ offset: Int) async throws {
+            for _ in 0..<100 {
+                if highlighted(offset) != nil { return }
+                try await Task.sleep(for: .milliseconds(20))
+                window.contentView?.layoutSubtreeIfNeeded()
+            }
+            XCTFail("Native syntax color was not applied")
+        }
+        func rgb(_ color: NSColor) throws -> UInt32 {
+            var resolved: NSColor?
+            editor.effectiveAppearance.performAsCurrentDrawingAppearance { resolved = color.usingColorSpace(.sRGB) }
+            let value = try XCTUnwrap(resolved)
+            return UInt32((value.redComponent * 255).rounded()) << 16 | UInt32((value.greenComponent * 255).rounded()) << 8 | UInt32((value.blueComponent * 255).rounded())
+        }
+        try await waitForColor(keyword)
+        editor.setSelectedRange(NSRange(location: (source as NSString).range(of: "count)\n").location + 6, length: 0))
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        let directory = root.appendingPathComponent("out/hey-code-native/code-highlighting")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for (name, appearance, keywordColor, stringColor): (String, NSAppearance.Name, UInt32, UInt32) in [
+            ("dark", .darkAqua, 0xff678d, 0x5ecc71), ("light", .aqua, 0xb12251, 0x106a2b),
+        ] {
+            window.appearance = NSAppearance(named: appearance); try await settle(window)
+            XCTAssertEqual(try rgb(try XCTUnwrap(highlighted(keyword))), keywordColor)
+            XCTAssertEqual(try rgb(try XCTUnwrap(highlighted((source as NSString).range(of: "Hello").location))), stringColor)
+            XCTAssertNil(highlighted(0), "Colors must stay inside code bodies")
+            XCTAssertNotEqual(try rgb(try XCTUnwrap(editor.textStorage?.attribute(.foregroundColor, at: keyword, effectiveRange: nil) as? NSColor)), keywordColor, "Syntax colors must not modify text storage")
+            XCTAssertEqual(model.draft, source); XCTAssertFalse(editor.undoManager?.canUndo ?? true)
+            let view = try XCTUnwrap(window.contentView?.superview)
+            func capture(_ rect: NSRect, name: String) throws {
+                let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: rect))
+                view.cacheDisplay(in: rect, to: bitmap)
+                try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent(name + ".png"))
+            }
+            try capture(view.bounds, name: "native-syntax-\(name)")
+            let scroll = try XCTUnwrap(editor.enclosingScrollView)
+            let input = scroll.convert(scroll.bounds, to: view)
+            let crop = NSRect(x: input.minX - 18, y: input.minY - (view.isFlipped ? 18 : 50), width: input.width + 36, height: input.height + 68).intersection(view.bounds)
+            try capture(crop, name: "native-syntax-input-\(name)")
+        }
+        let hello = (source as NSString).range(of: "Hello")
+        editor.setSelectedRange(hello)
+        editor.insertText("Bonjour 🦀", replacementRange: hello); try await settle(window)
+        try await waitForColor((editor.string as NSString).range(of: "Bonjour").location)
+        XCTAssertEqual(model.draft, (source as NSString).replacingCharacters(in: hello, with: "Bonjour 🦀"))
+        editor.undoManager?.undo(); try await settle(window)
+        XCTAssertEqual(model.draft, source)
+        XCTAssertFalse(editor.undoManager?.canUndo ?? true, "Color updates must add no undo actions")
+        try await choose("plain", button: try languageButton(editor), window: window)
+        try await settle(window)
+        let plain = (editor.string as NSString).range(of: "let greeting").location
+        for _ in 0..<100 {
+            if let color = highlighted(plain), try rgb(color) == 0x0a0a0a { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(try rgb(try XCTUnwrap(highlighted(plain))), 0x0a0a0a, "Plain text uses the reference theme foreground instead of retaining syntax colors")
+        try await model.flushDrafts()
+    }
+
+    @MainActor func testLongCodeTypingRetainsColorsWhileDebouncing() async throws {
+        let line = "const value = \"hello\"; print(value); // note\n"
+        let body = String(String(repeating: line, count: 500).prefix(18_999)) + "v"
+        let prefix = "```javascript\n", source = prefix + body + "\n```"
+        let (window, model, editor) = try await fixture(source); defer { window.close() }
+        let end = prefix.utf16.count + body.utf16.count
+        editor.setSelectedRange(NSRange(location: end, length: 0)); editor.scrollRangeToVisible(editor.selectedRange())
+        try await settle(window)
+        let layout = try XCTUnwrap(editor.layoutManager)
+        func hasColor(_ position: Int) -> Bool {
+            layout.temporaryAttribute(.foregroundColor, atCharacterIndex: position, effectiveRange: nil) != nil
+        }
+        for _ in 0..<100 {
+            if hasColor(end - 1) { break }
+            try await Task.sleep(for: .milliseconds(20)); window.contentView?.layoutSubtreeIfNeeded()
+        }
+        XCTAssertTrue(hasColor(end - 1))
+        var times: [Double] = []
+        for _ in 0..<200 {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: "x", charactersIgnoringModifiers: "x", isARepeat: false, keyCode: 7))
+            let start = ProcessInfo.processInfo.systemUptime
+            window.sendEvent(event)
+            try await Task.sleep(for: .milliseconds(1))
+            window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+            times.append((ProcessInfo.processInfo.systemUptime - start) * 1_000)
+            XCTAssertTrue(hasColor(end - 1), "An unchanged visible token must retain its color while typing")
+        }
+        XCTAssertEqual(model.draft, prefix + body + String(repeating: "x", count: 200) + "\n```")
+        XCTAssertEqual(editor.selectedRange(), NSRange(location: end + 200, length: 0))
+        try await Task.sleep(for: .milliseconds(400)); window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(hasColor(end + 199), "The replacement result must color newly typed code after debounce")
+        print("NATIVE_CODE_TYPING utf16=19000 samples=200 key_to_layout_p95_ms=\(times.sorted()[189]) includes_gpu=false")
+        try await model.flushDrafts()
+    }
 }

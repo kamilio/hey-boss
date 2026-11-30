@@ -312,7 +312,7 @@ private struct ComposerField: NSViewRepresentable {
         private let inputUndo = UndoManager()
         override var string: String {
             get { super.string }
-            set { markdown.typedClosingLine = nil; markdown.resetCodeHeaders(); super.string = newValue; markdown.finishEditing() }
+            set { markdown.codeHighlighting?.reset(); markdown.typedClosingLine = nil; markdown.resetCodeHeaders(); super.string = newValue; markdown.finishEditing() }
         }
         override func didChangeText() {
             markdown.finishEditing()
@@ -343,13 +343,17 @@ private struct ComposerField: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             markdown.observeCodeViewport()
-            if window == nil { markdown.resetCodeHeaders() }
+            if window == nil { markdown.resetCodeHeaders(); markdown.codeHighlighting?.reset() }
             else { needsLayout = true }
             focusWhenReady()
         }
         override func layout() {
             super.layout()
             markdown.updateCodeHeaders()
+        }
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            markdown.codeHighlighting?.appearanceChanged()
         }
         func focusWhenReady() {
             guard isEditable, let window, pendingFocus || initialFocus else { return }

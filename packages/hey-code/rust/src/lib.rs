@@ -5,6 +5,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 mod execution;
+mod highlight;
 mod import;
 mod project_query;
 use project_query::ProjectQuery;
@@ -531,12 +532,33 @@ pub unsafe extern "C" fn hc_close(store: *mut Store) {
     }
 }
 /// # Safety
-/// Free exactly once, only responses from hc_call.
+/// Free exactly once, only responses from hc_call or hc_highlight.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_free(value: *mut c_char) {
     if !value.is_null() {
         drop(unsafe { CString::from_raw(value) });
     }
+}
+
+/// # Safety
+/// `request` is a valid null-terminated UTF-8 JSON string. Free the response with hc_free.
+/// Calls serialize independently of every history store and must run off the UI thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_highlight(request: *const c_char) -> *mut c_char {
+    if request.is_null() {
+        return response(Err("Missing highlight request".into()));
+    }
+    std::panic::catch_unwind(|| {
+        // Bound the C-string scan too; an oversized request need not be read in full.
+        for length in 0..=highlight::MAX_REQUEST_BYTES {
+            if unsafe { *request.add(length) } == 0 {
+                let input = unsafe { std::slice::from_raw_parts(request.cast::<u8>(), length) };
+                return response(highlight::call(input));
+            }
+        }
+        response(Err("Highlight request exceeds 128 KiB".into()))
+    })
+    .unwrap_or_else(|_| response(Err("Highlight operation failed".into())))
 }
 
 #[cfg(test)]
