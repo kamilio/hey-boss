@@ -9,6 +9,7 @@
 - CLI-first, not UI-first: configure and link through config and CLI; keep UI actions simple.
 - No useless params and config, it's easier to change code. 
 - Install changed components only on machines that use them. For Hey Talk–only changes, use `packages/hey-talk/install.sh` on Macs with Hey Talk; skip `hey-boss upgrade`.
+- Proxy changes must reach the local service and every configured SSH host; follow the [proxy update process](packages/hey-proxy/README.md#updating-running-proxies). Verify running executables, not just installed binaries; report unreachable hosts as unfinished.
 - Use Rust if possible, NO PYTHON
 - Write concise, simple prompts. Do not ask for wording unless essential information is missing.
 - Store all prompt text in Markdown (`.md`) files. Code must load prompts from those files, never embed them.

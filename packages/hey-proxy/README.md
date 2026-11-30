@@ -451,6 +451,17 @@ Spend uses reported tokens and published model rates, including Claude cache wri
 
 For SSH deployment, add hosts to `ssh_hosts` and run `hey-proxy rollout`. This installs the proxy service and syncs its proxy configuration. **Codex setup remains a separate command on each machine.** See [remote setup](docs/configuration.md#remote-setup) for host/client modes and credential requirements.
 
+## Updating running proxies
+
+Every proxy change includes deployment:
+
+1. Build and install from the current workspace with `cargo install --path packages/hey-proxy --locked`.
+2. Restart the local proxy through its service manager. If an unmanaged process owns the port, let it drain with SIGTERM before starting the managed service.
+3. Run the newly installed `hey-proxy rollout` for every configured SSH host. Keep `TMPDIR` in the working directory and remove that staging directory afterward.
+4. On each machine, run `hey-proxy verify` and check that the listening process uses the installed executable: compare its executable inode on macOS with `lsof`/`stat`, or `/proc/<pid>/exe` on Linux. An updated file on disk does not update an existing process.
+
+Report unreachable hosts and failed checks as unfinished; do not declare the fleet updated until every target passes. A healthy proxy does not prove inference works: test the affected provider separately and retain its actual error status.
+
 ## Troubleshooting
 
 - **No OpenAI credential configured:** add a `default` entry under `providers.openai.api_keys`, or configure Gemini and request a `gemini/` model.
