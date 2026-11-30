@@ -15,6 +15,7 @@ pub(super) fn schema(tx: &Transaction<'_>) -> Result<()> {
         cursor INTEGER NOT NULL DEFAULT 0, assistant_id TEXT, final_id TEXT,
         requests TEXT NOT NULL DEFAULT '[]', phase TEXT, error TEXT, active INTEGER NOT NULL DEFAULT 0,
         has_more INTEGER NOT NULL DEFAULT 0, receipt_revision INTEGER NOT NULL DEFAULT 0,
+        turn_failed INTEGER NOT NULL DEFAULT 0,
         UNIQUE(node_id,host,session));
         CREATE INDEX IF NOT EXISTS execution_active ON executions(thread_id) WHERE active=1;
         CREATE TABLE IF NOT EXISTS execution_commands (
@@ -51,6 +52,16 @@ pub(super) fn schema(tx: &Transaction<'_>) -> Result<()> {
     if !receipt_revision {
         tx.execute_batch(
             "ALTER TABLE executions ADD COLUMN receipt_revision INTEGER NOT NULL DEFAULT 0",
+        )?;
+    }
+    let turn_failed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('executions') WHERE name='turn_failed')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !turn_failed {
+        tx.execute_batch(
+            "ALTER TABLE executions ADD COLUMN turn_failed INTEGER NOT NULL DEFAULT 0",
         )?;
     }
     Ok(())
@@ -524,10 +535,10 @@ fn draft_command(db: &Connection, id: &str, text: Option<&str>) -> Result<Option
     Ok(db.query_row("SELECT c.thread_id,c.request_id,c.action,c.payload,c.status,c.receipt,c.sequence FROM execution_drafts d JOIN drafts draft ON draft.thread_id=d.thread_id JOIN execution_commands c ON c.thread_id=d.thread_id AND c.request_id=d.request_id WHERE d.thread_id=?1 AND (?2 IS NULL OR draft.text=?2)",params![id,text],command).optional()?)
 }
 fn refresh_activity(tx: &Transaction<'_>, id: &str) -> Result<()> {
-    let (state, waiting, has_more): (String, bool, bool) = tx.query_row(
-        "SELECT state,json_array_length(requests)>0,has_more FROM executions WHERE thread_id=?1",
+    let (state, waiting, has_more, turn_failed): (String, bool, bool, bool) = tx.query_row(
+        "SELECT state,json_array_length(requests)>0,has_more,turn_failed FROM executions WHERE thread_id=?1",
         [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let state = parse(state);
     // Preserve the exact partial-index predicate, then exclude uncertain deliveries.
@@ -545,6 +556,8 @@ fn refresh_activity(tx: &Transaction<'_>, id: &str) -> Result<()> {
         "running"
     } else if queued {
         "queued"
+    } else if turn_failed {
+        "failed"
     } else {
         "idle"
     };
@@ -633,6 +646,10 @@ fn project_event(
     if event.get("TurnStarted").is_some() {
         *assistant = None;
         *final_id = None;
+        tx.execute(
+            "UPDATE executions SET turn_failed=0 WHERE thread_id=?1 AND turn_failed!=0",
+            [thread],
+        )?;
     }
     if let Some(delta) = event.get("TextDelta") {
         let id = assistant.get_or_insert_with(|| format!("execution:assistant:{sequence}"));
@@ -704,13 +721,33 @@ fn project_event(
         requests.retain(|r| r["id"] != cancelled["id"]);
     }
     if let Some(turn) = event.get("TurnCompleted") {
-        let output = turn["output"].as_str().unwrap_or("");
+        let failed = turn["status"] == "Failed";
+        let status = if failed { "failed" } else { "" };
+        let mut output = turn["output"].as_str().unwrap_or("");
         let block = assistant.take().or_else(|| final_id.clone());
+        if failed && output.is_empty() {
+            let has_text = if let Some(block) = &block {
+                tx.query_row(
+                    "SELECT text_chars>0 FROM messages WHERE thread_id=?1 AND item_id=?2",
+                    params![thread, block],
+                    |r| r.get::<_, bool>(0),
+                )?
+            } else {
+                false
+            };
+            if !has_text {
+                output = "Agent turn failed.";
+            }
+        }
+        tx.execute(
+            "UPDATE executions SET turn_failed=?2 WHERE thread_id=?1 AND turn_failed IS NOT ?2",
+            params![thread, failed],
+        )?;
         if let Some(block) = block {
             if !output.is_empty() {
-                put(tx, thread, &block, "assistant", output, "")?;
+                put(tx, thread, &block, "assistant", output, status)?;
             } else {
-                tx.execute("UPDATE messages SET status='',revision=revision+1 WHERE thread_id=?1 AND item_id=?2 AND status!=''",params![thread,block])?;
+                tx.execute("UPDATE messages SET status=?3,revision=revision+1 WHERE thread_id=?1 AND item_id=?2 AND status IS NOT ?3",params![thread,block,status])?;
             }
         } else if !output.is_empty() {
             put(
@@ -719,7 +756,7 @@ fn project_event(
                 &format!("execution:assistant:{sequence}"),
                 "assistant",
                 output,
-                "",
+                status,
             )?;
         }
         *final_id = None;
@@ -856,6 +893,129 @@ mod tests {
         assert_eq!(result[1]["text"], "First reply");
         assert_eq!(result[2]["text"], "contents");
         assert_eq!(result[3]["text"], "Final answer");
+    }
+    #[test]
+    fn failed_turn_survives_quiet_poll_and_reopen_but_does_not_block_next_turn() {
+        let mut s = setup();
+        let error = "API Error: 529 — provider overloaded";
+        let mut page = json!({"op":"applyExecutionEvents","threadId":"t","receiptRevision":0,"response":{"session":"owned-chat","cursor":3,"events":[
+            {"sequence":1,"event":{"TurnStarted":{"id":"failed-turn"}}},
+            {"sequence":2,"event":{"Message":{"role":"assistant","text":error}}},
+            {"sequence":3,"event":{"TurnCompleted":{"id":"failed-turn","status":"Failed","output":error}}}
+        ],"has_more":false,"state":{"turn":null,"pending_requests":[],"stopped":false,"outcome_uncertain":false},"phase":"ready","error":null}});
+        let result = s.call(&page).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "failed"
+        );
+        assert_eq!(result["execution"]["state"]["stopped"], false);
+        assert_eq!(result["execution"]["state"]["outcome_uncertain"], false);
+        let messages = items(&mut s);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["id"], "execution:assistant:2");
+        assert_eq!(messages[0]["text"], error);
+        assert_eq!(messages[0]["status"], "failed");
+        page["response"]["events"] = json!([]);
+        let writes = s.db.total_changes();
+        s.call(&page).unwrap();
+        assert_eq!(s.db.total_changes(), writes);
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "failed"
+        );
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../.build/execution-tests/failed-turn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("index.db");
+        s.db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        s = Store::open(&path).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "failed"
+        );
+        s.call(&json!({"op":"enqueueExecution","threadId":"t","requestId":"next","action":"prompt","payload":{"text":"Try again"}})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "queued"
+        );
+        page["response"]["cursor"] = json!(5);
+        page["response"]["events"] = json!([
+            {"sequence":4,"event":{"TurnStarted":{"id":"next"}}},
+            {"sequence":5,"event":{"Command":{"request_id":"next","status":"completed"}}}
+        ]);
+        page["response"]["state"]["turn"] = json!("next");
+        s.call(&page).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "running"
+        );
+        page["response"]["cursor"] = json!(6);
+        page["response"]["events"] = json!([{ "sequence":6,"event":{"TurnCompleted":{"id":"next","status":"Interrupted","output":"Partial recovery"}} }]);
+        page["response"]["state"]["turn"] = Value::Null;
+        s.call(&page).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "idle"
+        );
+        page["response"]["cursor"] = json!(9);
+        page["response"]["events"] = json!([
+            {"sequence":7,"event":{"TurnStarted":{"id":"partial"}}},
+            {"sequence":8,"event":{"TextDelta":{"text":"Keep partial output"}}},
+            {"sequence":9,"event":{"TurnCompleted":{"id":"partial","status":"Failed","output":""}}}
+        ]);
+        s.call(&page).unwrap();
+        assert_eq!(items(&mut s)[2]["text"], "Keep partial output");
+        assert_eq!(items(&mut s)[2]["status"], "failed");
+        page["response"]["cursor"] = json!(12);
+        page["response"]["events"] = json!([
+            {"sequence":10,"event":{"TurnStarted":{"id":"recovered"}}},
+            {"sequence":11,"event":{"Message":{"role":"assistant","text":"Recovered"}}},
+            {"sequence":12,"event":{"TurnCompleted":{"id":"recovered","status":"Completed","output":"Recovered"}}}
+        ]);
+        s.call(&page).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"t"})).unwrap()["thread"]["status"],
+            "idle"
+        );
+        let messages = items(&mut s);
+        assert_eq!(messages[0]["text"], error);
+        assert_eq!(messages[0]["status"], "failed");
+        assert_eq!(messages[3]["text"], "Recovered");
+        assert_eq!(messages[3]["status"], "");
+        drop(s);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn empty_failed_turn_has_a_visible_failure_message() {
+        let mut s = setup();
+        project(
+            &mut s,
+            json!([{ "sequence":1,"event":{"TurnCompleted":{"id":"failed","status":"Failed","output":""}} }]),
+        );
+        let messages = items(&mut s);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["text"], "Agent turn failed.");
+        assert_eq!(messages[0]["status"], "failed");
+        project(
+            &mut s,
+            json!([
+                {"sequence":2,"event":{"TurnStarted":{"id":"empty"}}},
+                {"sequence":3,"event":{"Message":{"role":"assistant","text":""}}},
+                {"sequence":4,"event":{"TurnCompleted":{"id":"empty","status":"Failed","output":""}}}
+            ]),
+        );
+        let messages = items(&mut s);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1]["id"], "execution:assistant:3");
+        assert_eq!(messages[1]["text"], "Agent turn failed.");
+        assert_eq!(messages[1]["status"], "failed");
     }
     #[test]
     fn authoritative_message_indexes_once_and_preserves_stream_ids_and_boundaries() {
@@ -1442,7 +1602,7 @@ mod tests {
         reopened.call(&page).unwrap();
         reopened
             .db
-            .execute_batch("ALTER TABLE executions DROP COLUMN has_more; ALTER TABLE executions DROP COLUMN receipt_revision")
+            .execute_batch("ALTER TABLE executions DROP COLUMN has_more; ALTER TABLE executions DROP COLUMN receipt_revision; ALTER TABLE executions DROP COLUMN turn_failed")
             .unwrap();
         drop(reopened);
         let mut migrated = Store::open(&path).unwrap();
@@ -1452,6 +1612,17 @@ mod tests {
             .clone();
         assert_eq!(saved["hasMore"], false);
         assert_eq!(saved["receiptRevision"], 0);
+        assert_eq!(
+            migrated
+                .db
+                .query_row(
+                    "SELECT turn_failed FROM executions WHERE thread_id='t'",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )
+                .unwrap(),
+            false
+        );
         assert_eq!(saved["active"], true);
         assert_eq!(saved["session"], "owned-chat");
         assert_eq!(saved["cursor"], 1);

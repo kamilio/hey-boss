@@ -75,6 +75,8 @@ The standalone app uses `hey-boss agent targets` to add configured fleet checkou
 
 The native store commits outgoing commands before transmission, and applies received events together with their cursor. Reconnecting reuses command receipts and indexed event pages. An uncertain delivery is shown for recovery rather than automatically resent as a new command. Polling stays bounded to opened chats, active sessions, unresolved commands, and unfinished event pages; unread pages remain eligible after restart, and the saved catalog remains paged. Approvals and questions stay scoped to the exact provider request. Provider model selection is pinned at launch; the standalone app does not claim support for changing a running model.
 
+A failed provider turn preserves its output and the sidebar's Failed state across polling and restart. The composer remains available for another message; a new turn clears the previous failure state. An interrupted turn is not classified as a failure.
+
 A local debug-build check with 50,000 saved sessions and 100,000 events measured 16.1 ms p95 for inspection and 22.0 ms p95 for a 100-event page after event 90,000, including CLI startup (30 samples each, warm filesystem cache). These measure registry reads, not network latency or provider response time.
 
 Open the store with `try await HistoryStore(path: path)`, create `NavigationModel` and `ConversationModel`, then pass the models to `HeyCodeWindow`. Set `conversation.actions` to the orchestrator’s send, stop, goal, and new-thread handlers. Each action receives the exact conversation/project ID. Send delivery is `send`, `steer`, or `queue`; Claude active replies queue. Controls do not start providers themselves.

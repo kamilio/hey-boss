@@ -373,11 +373,12 @@ final class ExecutionTests: XCTestCase {
             ("questions", [["sequence": 1, "event": ["Input": input]], ["sequence": 2, "event": ["Approval": approval]]] as [[String: Any]], ["questions", "approval"], false),
             ("permissions", [["sequence": 1, "event": ["Approval": permission]]] as [[String: Any]], ["permission"], false),
             ("recovery", [] as [[String: Any]], [] as [String], true),
+            ("failed", [["sequence": 1, "event": ["TurnCompleted": ["id": "turn-1", "status": "Failed", "output": "API Error: Repeated 529 Overloaded errors. The API is at capacity — this is usually temporary. Try again in a moment."]]]] as [[String: Any]], [] as [String], false),
         ] {
             let (store, execution, directory) = try await fixture()
             defer { try? FileManager.default.removeItem(at: directory) }
             let response: [String: Any] = ["phase": uncertain ? "uncertain" : "ready", "events": events,
-                                          "state": ["provider": "codex", "session": ["provider": "codex", "id": "exact-session"], "turn": uncertain ? NSNull() : "turn-1", "pending_requests": pending, "capabilities": ["native_goal": true], "outcome_uncertain": uncertain]]
+                                          "state": ["provider": "codex", "session": ["provider": "codex", "id": "exact-session"], "turn": uncertain || name == "failed" ? NSNull() : "turn-1", "pending_requests": pending, "capabilities": ["native_goal": true], "outcome_uncertain": uncertain]]
             try JSONSerialization.data(withJSONObject: response).write(to: directory.appendingPathComponent("response.json"))
             try await store.write(["messages": [["threadId": "t", "id": "user", "kind": "user", "text": "Continue building the native orchestrator. Keep the project navigation responsive."], ["threadId": "t", "id": "assistant", "kind": "assistant", "text": "The native project index is ready. I need your input before continuing."]]])
             let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
@@ -387,11 +388,17 @@ final class ExecutionTests: XCTestCase {
             window.setContentSize(NSSize(width: 1100, height: 760)); window.center(); window.makeKeyAndOrderFront(nil)
             defer { conversation.suspendExecutionPolling(); window.close() }
             for _ in 0..<60 {
-                if uncertain ? conversation.canResumeExecution : !conversation.agentRequests.isEmpty { break }
+                if name == "failed" ? conversation.thread?.status == "failed" : uncertain ? conversation.canResumeExecution : !conversation.agentRequests.isEmpty { break }
                 try await Task.sleep(for: .milliseconds(50))
             }
             XCTAssertEqual(conversation.agentRequests.count, pending.count)
             XCTAssertEqual(conversation.canResumeExecution, uncertain)
+            if name == "failed" {
+                XCTAssertEqual(conversation.thread?.status, "failed")
+                XCTAssertTrue(conversation.canSend)
+                XCTAssertTrue(conversation.items.contains { $0.text.contains("529 Overloaded") })
+                navigation.updateExecutionThread(try XCTUnwrap(conversation.thread))
+            }
             for (theme, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
                 window.appearance = NSAppearance(named: appearance)
                 try await Task.sleep(for: .milliseconds(250))
