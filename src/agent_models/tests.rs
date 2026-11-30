@@ -122,7 +122,16 @@ fn discovery_coalesces_without_blocking_control_or_starting_sessions() {
 #[test]
 fn cached_and_direct_catalogs_match_for_each_native_provider() {
     for provider in [Provider::Codex, Provider::Claude] {
-        let (root, key, launch) = setup(provider);
+        let (root, key, mut launch) = setup(provider);
+        let levels = if provider == Provider::Codex {
+            json!([{"reasoningEffort":"low"},{"reasoningEffort":"high"}])
+        } else {
+            json!(["low", "high"])
+        };
+        launch.env.insert(
+            "HEY_BOSS_FIXTURE_CATALOG_EFFORTS".into(),
+            levels.to_string().into(),
+        );
         let cache = Arc::new(Mutex::new(Vec::new()));
         cached(
             &cache,
@@ -140,12 +149,28 @@ fn cached_and_direct_catalogs_match_for_each_native_provider() {
         local
             .env
             .insert("HEY_BOSS_FIXTURE_PROVIDER".into(), provider.name().into());
-        let configured = vec![ModelSelection {
-            id: "private-model".into(),
-            route: None,
-        }];
+        local.env.insert(
+            "HEY_BOSS_FIXTURE_CATALOG_EFFORTS".into(),
+            levels.to_string().into(),
+        );
+        let configured = vec![
+            ModelSelection {
+                id: "private-model".into(),
+                route: None,
+            },
+            ModelSelection {
+                id: "catalog-model".into(),
+                route: None,
+            },
+        ];
+        let remote = response(&key, Some(remote), &configured);
         assert_eq!(
-            response(&key, Some(remote), &configured),
+            remote["catalog"]["models"][1]["efforts"],
+            json!(["low", "high"])
+        );
+        assert!(remote["catalog"]["models"][0].get("efforts").is_none());
+        assert_eq!(
+            remote,
             response(
                 &key,
                 Some(AgentSession::discover_models(local, &[])),

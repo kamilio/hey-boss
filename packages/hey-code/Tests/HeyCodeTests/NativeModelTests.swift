@@ -78,6 +78,41 @@ final class NativeModelTests: XCTestCase {
         do { _ = try await execution.modelCatalog(project: project, provider: "codex", refresh: true); XCTFail("The local harness must report its machine identity") }
         catch { XCTAssertTrue(error.localizedDescription.contains("execution owner")) }
     }
+    @MainActor func testAdvertisedEffortChoicesPersistAndReachLocalAndRemoteLaunches() async throws {
+        for host in ["local", "devbox"] {
+            let (store, execution, directory) = try await fixture(host: host)
+            for (provider, id) in [("codex", "a"), ("claude", "b")] {
+                try response(["catalog": ["provider": provider, "models": [["selection": ["id": "exact-model"], "label": "Exact model", "efforts": ["low", "high"]]]]], at: directory)
+                let model = ConversationModel(store: store)
+                await model.open(id); model.connectExecution(execution); model.suspendExecutionPolling()
+                model.draft = "Keep my draft"
+                model.loadModels(); try await finishLoading(model)
+                XCTAssertEqual(model.availableModels.first?.efforts, ["low", "high"])
+                await model.configureModel(id: "exact-model", effort: "high")
+                XCTAssertEqual(model.thread?.effort, "high"); XCTAssertNil(model.error)
+                await model.configureModel(id: "exact-model", effort: "ultra")
+                XCTAssertEqual(model.thread?.effort, "high", "A valid provider level must still be advertised by this model")
+                await model.configureModel(id: "exact-model", effort: nil)
+                XCTAssertNil(model.thread?.effort, "Default clears an explicit effort without changing models")
+                await model.configureModel(id: "exact-model", effort: "low")
+                XCTAssertEqual(model.draft, "Keep my draft")
+                let found = try await execution.binding(id, create: true)
+                let binding = try XCTUnwrap(found)
+                XCTAssertEqual((binding["launch"] as? [String: Any])?["effort"] as? String, "low")
+                XCTAssertEqual(binding["nodeId"] as? String, "owner-node")
+                XCTAssertEqual(try calls(directory).filter { $0.starts(with: ["agent", "session"]) }.count, 0, "Choosing effort must not start inference")
+                try await model.flushDrafts()
+            }
+        }
+    }
+    func testMalformedEffortCapabilitiesRejectTheCatalog() async throws {
+        let (_, execution, directory) = try await fixture()
+        for efforts in ["high", ["high", "high"], [""], ["future-level"], [1]] as [Any] {
+            try response(["catalog": ["provider": "codex", "models": [["selection": ["id": "model"], "label": "Model", "efforts": efforts]]]], at: directory)
+            do { _ = try await execution.modelCatalog(project: "p", provider: "codex", refresh: true); XCTFail("Malformed effort metadata was accepted") }
+            catch { XCTAssertTrue(error.localizedDescription.contains("model choice")) }
+        }
+    }
     func testSharedDiscoverySurvivesCancelledWaiterAndBoundsActiveProcesses() async throws {
         let (store, execution, directory) = try await fixture()
         try Data("0.8".utf8).write(to: directory.appendingPathComponent("models-delay-codex"))
@@ -308,6 +343,7 @@ final class NativeModelTests: XCTestCase {
         XCTAssertFalse(panel.isOpaque); XCTAssertEqual(panel.contentView?.layer?.cornerRadius, 8)
         XCTAssertTrue(model.loadingModels)
         let search = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        let searchField = try XCTUnwrap(descendants(try XCTUnwrap(panel.contentView)).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "model-picker-search" })
         search.insertText("gpt", replacementRange: NSRange(location: NSNotFound, length: 0))
         try capture(panel, "native-model-loading")
         try await finishLoading(model); try await settle()
@@ -319,12 +355,24 @@ final class NativeModelTests: XCTestCase {
         }
         try key(panel, "\r", code: 36)
         for _ in 0..<60 where model.thread?.model != "gpt-6.2-sol" { try await Task.sleep(for: .milliseconds(25)) }
-        XCTAssertEqual(model.thread?.model, "gpt-6.2-sol"); XCTAssertTrue(panel.firstResponder === search)
+        XCTAssertEqual(model.thread?.model, "gpt-6.2-sol"); try await settle()
+        XCTAssertEqual(panel.frame.size, NSSize(width: 554, height: 348))
+        XCTAssertEqual(searchField.stringValue, "gpt", "Adding the effort pane must preserve the existing search field")
+        XCTAssertTrue(descendants(try XCTUnwrap(panel.contentView)).contains { $0 === searchField })
+        try key(panel, "h", code: 4); try key(panel, "\r", code: 36)
+        for _ in 0..<60 where model.thread?.effort != "high" { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(model.thread?.effort, "high"); XCTAssertNil(model.error)
+        XCTAssertEqual(model.draft, "Keep this draft and caret.")
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            window.appearance = NSAppearance(named: appearance); try await settle()
+            try capture(panel, "native-model-effort-\(name)")
+        }
         try response(["catalog": ["provider": "claude", "models": [], "error": "Sign in to Claude on this host."]], at: directory)
         try press("provider-choice-claude", in: panel)
         for _ in 0..<60 where model.thread?.provider != "claude" { try await Task.sleep(for: .milliseconds(25)) }
         try await settle(); try await finishLoading(model); try await settle()
         XCTAssertEqual(model.thread?.provider, "claude"); XCTAssertNotNil(model.modelCatalogError)
+        XCTAssertEqual(panel.frame.size, NSSize(width: 362, height: 348))
         XCTAssertNil(model.error); XCTAssertTrue(panel.isVisible)
         XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "gpt")
         try capture(panel, "native-model-error")
@@ -332,12 +380,31 @@ final class NativeModelTests: XCTestCase {
         try press("model-catalog-retry", in: panel); try await settle(); try await finishLoading(model); try await settle()
         XCTAssertNil(model.modelCatalogError); XCTAssertEqual(model.availableModels.map(\.id), ["claude-model"])
         XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "gpt")
+        let claudeCatalog = try JSONSerialization.jsonObject(with: Data(contentsOf: package.appendingPathComponent("Tests/Fixtures/native-claude-model-catalog.json")))
+        try response(["catalog": claudeCatalog], at: directory)
+        model.loadModels(refresh: true); try await finishLoading(model); try await settle()
+        search.insertText("opus", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
+        try key(panel, "\r", code: 36)
+        for _ in 0..<60 where model.thread?.model != "claude-opus-5-5" { try await Task.sleep(for: .milliseconds(25)) }
+        try await settle()
+        XCTAssertEqual(panel.frame.size, NSSize(width: 554, height: 348))
+        try key(panel, "x", code: 7); try key(panel, "\r", code: 36)
+        for _ in 0..<60 where model.thread?.effort != "xhigh" { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(model.thread?.effort, "xhigh"); XCTAssertNil(model.error)
+        for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
+            window.appearance = NSAppearance(named: appearance); try await settle()
+            try capture(panel, "native-claude-model-effort-\(name)")
+        }
         XCTAssertEqual(model.draft, "Keep this draft and caret.")
         try key(panel, "\u{1b}", code: 53); try await settle()
         XCTAssertFalse(panel.isVisible); XCTAssertTrue(window.firstResponder === editor)
         XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 4))
         let count = try calls(directory).count
-        try key(window, "M", code: 46, modifiers: [.command, .shift]); try await settle()
+        try key(window, "E", code: 14, modifiers: [.command, .shift]); try await settle()
+        let reopened = try XCTUnwrap(window.childWindows?.compactMap { $0 as? ModelPopover.Panel }.first { $0.isVisible })
+        try key(reopened, "l", code: 37); try key(reopened, "\r", code: 36)
+        for _ in 0..<60 where model.thread?.effort != "low" { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(model.thread?.effort, "low", "Shift+Cmd+E must enter the native catalog's effort controls")
         XCTAssertEqual(try calls(directory).count, count, "Reopening uses the loaded catalog")
         try await model.flushDrafts()
     }

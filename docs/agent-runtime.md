@@ -199,6 +199,10 @@ Failures return an explicit `error` alongside retained configured choices.
 Discovery starts no model turn and runs outside database transactions. The CLI
 exposes the same contract with `hey-boss agent models --provider codex`; use
 `--configured-model ID` to retain custom IDs, plus `--route NAME` for Pi.
+Choices include `efforts` only when the harness advertises levels supported by
+the runtime. Native sessions persist explicit Codex/Claude effort across resume;
+Claude uses its native effort environment setting. Omitted effort inherits the
+owning harness's default. Catalogs without this field remain valid.
 
 A Pi route names its existing configured provider entry point, not an account or
 proxy backend. Codex and Claude inherit their configured entry points and launch

@@ -42,14 +42,27 @@ impl Selection {
             ));
         }
         let mut execution = crate::issues::worker::ExecutionSettings::default();
+        let mut env = Default::default();
         if let Some(effort) = self.effort.filter(|v| !v.is_empty()) {
-            if self.provider != Provider::Codex {
-                return Err(invalid(
-                    "Reasoning effort is supported only for Codex sessions",
-                ));
+            match self.provider {
+                Provider::Codex => {
+                    execution.reasoning = effort;
+                    execution.validate().map_err(io::Error::other)?;
+                }
+                Provider::Claude
+                    if ["low", "medium", "high", "xhigh", "max"].contains(&effort.as_str()) =>
+                {
+                    env = std::collections::BTreeMap::from([(
+                        "CLAUDE_CODE_EFFORT_LEVEL".into(),
+                        effort.into(),
+                    )]);
+                }
+                _ => {
+                    return Err(invalid(
+                        "Choose a reasoning effort supported by this provider",
+                    ));
+                }
             }
-            execution.reasoning = effort;
-            execution.validate().map_err(io::Error::other)?;
         }
         Ok(Launch {
             provider: self.provider,
@@ -57,7 +70,7 @@ impl Selection {
             model: self.model,
             resume: self.resume,
             binary: None,
-            env: Default::default(),
+            env,
             output_schema: None,
             codex_execution: execution,
         })
@@ -913,6 +926,33 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn claude_effort_uses_its_native_environment_and_default_adds_no_override() {
+        let selection = |effort: Option<&str>| Selection {
+            provider: Provider::Claude,
+            cwd: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            model: None,
+            effort: effort.map(str::to_owned),
+            resume: None,
+        };
+        for effort in ["low", "medium", "high", "xhigh", "max"] {
+            let launch = selection(Some(effort)).launch().unwrap();
+            assert_eq!(
+                launch
+                    .env
+                    .get(std::ffi::OsStr::new("CLAUDE_CODE_EFFORT_LEVEL"))
+                    .unwrap(),
+                effort
+            );
+            assert!(launch.codex_execution.reasoning.is_empty());
+        }
+        for effort in [None, Some("")] {
+            assert!(selection(effort).launch().unwrap().env.is_empty());
+        }
+        for effort in ["none", "minimal", "ultra", "future", " high", "--max"] {
+            assert!(selection(Some(effort)).launch().is_err());
+        }
+    }
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {

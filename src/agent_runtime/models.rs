@@ -38,6 +38,9 @@ pub struct ModelChoice {
     pub configured: bool,
     /// Listed by the harness; this is not proof of inference entitlement.
     pub advertised: bool,
+    /// Exact harness-advertised levels that this runtime can apply at launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelCatalog {
@@ -167,6 +170,7 @@ impl AgentSession {
                     label: selection.id.clone(),
                     configured: true,
                     advertised: false,
+                    efforts: Vec::new(),
                 });
             }
         }
@@ -191,6 +195,7 @@ impl AgentSession {
                     {
                         existing.advertised = true;
                         existing.label = model.label;
+                        existing.efforts = model.efforts;
                     } else {
                         catalog.models.push(model);
                     }
@@ -206,9 +211,9 @@ impl AgentSession {
         catalog
     }
     fn read_models(&mut self) -> io::Result<Vec<ModelChoice>> {
-        let mut choices = Vec::new();
+        let mut choices: Vec<ModelChoice> = Vec::new();
         let mut catalog_bytes = 0;
-        let mut selections = BTreeSet::new();
+        let mut selections: BTreeMap<ModelSelection, (usize, bool)> = BTreeMap::new();
         let deadline = Instant::now() + Duration::from_secs(45);
         let mut cursor = Value::Null;
         let mut cursors = BTreeSet::new();
@@ -253,20 +258,69 @@ impl AgentSession {
                     ),
                 };
                 let selection = ModelSelection { id, route };
-                if selections.insert(selection.clone()) {
+                let default_alias =
+                    self.provider == Provider::Claude && entry["value"] == "default";
+                if let Some((index, was_default)) = selections.get_mut(&selection) {
+                    if *was_default && !default_alias {
+                        let choice = &mut choices[*index];
+                        catalog_bytes -= serde_json::to_vec(choice)?.len() + 1;
+                        choice.label = label.unwrap_or(&selection.id).into();
+                        catalog_bytes += serde_json::to_vec(choice)?.len() + 1;
+                        *was_default = false;
+                    }
+                } else {
+                    selections.insert(selection.clone(), (choices.len(), default_alias));
+                    let levels = match self.provider {
+                        Provider::Codex => entry["supportedReasoningEfforts"].as_array(),
+                        Provider::Claude if entry["supportsEffort"] == true => {
+                            entry["supportedEffortLevels"].as_array()
+                        }
+                        _ => None,
+                    };
+                    let mut efforts = Vec::new();
+                    for level in levels.into_iter().flatten() {
+                        let value = if self.provider == Provider::Codex {
+                            level["reasoningEffort"].as_str()
+                        } else {
+                            level.as_str()
+                        };
+                        if let Some(value) = value {
+                            let accepted = match self.provider {
+                                Provider::Codex => [
+                                    "none", "minimal", "low", "medium", "high", "xhigh", "max",
+                                    "ultra",
+                                ]
+                                .contains(&value),
+                                Provider::Claude => {
+                                    ["low", "medium", "high", "xhigh", "max"].contains(&value)
+                                }
+                                Provider::Pi => false,
+                            };
+                            if accepted && !efforts.iter().any(|effort| effort == value) {
+                                efforts.push(value.to_owned());
+                            }
+                        }
+                    }
                     let choice = ModelChoice {
-                        label: label.unwrap_or(&selection.id).into(),
+                        // A resolved default is an exact pin, not a moving default.
+                        label: if default_alias {
+                            &selection.id
+                        } else {
+                            label.unwrap_or(&selection.id)
+                        }
+                        .into(),
                         selection,
                         configured: false,
                         advertised: true,
+                        efforts,
                     };
                     catalog_bytes += serde_json::to_vec(&choice)?.len() + 1;
-                    if choices.len() >= 10_000 || catalog_bytes > 2 * 1024 * 1024 {
-                        return Err(io::Error::other(
-                            "Model catalog exceeded 10000 choices or 2 MiB",
-                        ));
-                    }
                     choices.push(choice);
+                }
+                if choices.len() > 10_000 || catalog_bytes > 2 * 1024 * 1024 {
+                    return Err(io::Error::other(
+                        "Model catalog exceeded 10000 choices or 2 MiB",
+                    ));
                 }
             }
             if self.provider != Provider::Codex || response["nextCursor"].is_null() {

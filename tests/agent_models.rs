@@ -3,6 +3,7 @@ mod worker_fixtures;
 use hey_boss::agent_runtime::{
     AgentSession, Event, Launch, ModelSelection, Provider, SessionRef, TurnStatus,
 };
+use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 #[test]
@@ -317,6 +318,134 @@ fn legacy_session_references_deserialize_without_a_model() {
     let saved: SessionRef =
         serde_json::from_str(r#"{"provider":"codex","id":"existing","path":null}"#).unwrap();
     assert_eq!(saved.model, None);
+}
+
+#[test]
+fn model_efforts_are_advertised_launchable_ordered_and_preserved_for_configured_models() {
+    for provider in [Provider::Codex, Provider::Claude] {
+        let mut config = launch(provider, None, None);
+        let levels = if provider == Provider::Codex {
+            json!([{"reasoningEffort":"high"},{"reasoningEffort":"future"},{"reasoningEffort":"low"},{"reasoningEffort":"high"},{"reasoningEffort":4},{"reasoningEffort":"ultra"}])
+        } else {
+            json!(["high", "future", "low", "high", 4, "ultra"])
+        };
+        config.env.insert(
+            "HEY_BOSS_FIXTURE_CATALOG_EFFORTS".into(),
+            levels.to_string().into(),
+        );
+        let catalog = AgentSession::discover_models(
+            config,
+            &[
+                model(provider, "catalog-model"),
+                model(provider, "private-model"),
+            ],
+        );
+        assert!(catalog.error.is_none(), "{:?}", catalog.error);
+        let choice = &catalog.models[0];
+        assert!(choice.configured && choice.advertised);
+        assert_eq!(
+            choice.efforts,
+            if provider == Provider::Codex {
+                vec!["high", "low", "ultra"]
+            } else {
+                vec!["high", "low"]
+            }
+        );
+        assert!(
+            catalog.models[1].efforts.is_empty(),
+            "A configured name is not evidence of effort support"
+        );
+        let legacy = AgentSession::discover_models(launch(provider, None, None), &[]);
+        assert!(
+            legacy.models.iter().all(|m| m.efforts.is_empty()),
+            "Missing metadata must not invent a model-family capability"
+        );
+        let encoded = serde_json::to_value(&legacy.models[0]).unwrap();
+        assert!(encoded.get("efforts").is_none());
+        let decoded: hey_boss::agent_runtime::ModelChoice =
+            serde_json::from_value(encoded).unwrap();
+        assert!(decoded.efforts.is_empty());
+    }
+    for levels in [json!(["low", "high"]), Value::Null] {
+        let mut config = launch(Provider::Claude, None, None);
+        config.env.insert(
+            "HEY_BOSS_FIXTURE_CATALOG_EFFORTS".into(),
+            levels.to_string().into(),
+        );
+        if !levels.is_null() {
+            config
+                .env
+                .insert("HEY_BOSS_FIXTURE_EFFORT_UNSUPPORTED".into(), "1".into());
+        }
+        let catalog = AgentSession::discover_models(config, &[]);
+        assert!(catalog.error.is_none());
+        assert!(
+            catalog.models[0].efforts.is_empty(),
+            "Claude must advertise both support and concrete levels"
+        );
+    }
+}
+
+#[test]
+fn claude_resolved_default_prefers_an_explicit_alias_label_without_reordering_or_changing_efforts()
+{
+    let default = json!({"value":"default","displayName":"Default (recommended)","resolvedModel":"claude-opus-exact","supportsEffort":true,"supportedEffortLevels":["high","low"]});
+    let opus = json!({"value":"opus","displayName":"Opus","resolvedModel":"claude-opus-exact","supportsEffort":true,"supportedEffortLevels":["low"]});
+    let sonnet =
+        json!({"value":"sonnet","displayName":"Sonnet","resolvedModel":"claude-sonnet-exact"});
+    let mut duplicate = opus.clone();
+    duplicate["displayName"] = json!("Later label");
+    for (models, efforts) in [
+        (
+            json!([default, sonnet, opus, duplicate]),
+            vec!["high", "low"],
+        ),
+        (json!([opus, sonnet, default, duplicate]), vec!["low"]),
+    ] {
+        let mut config = launch(Provider::Claude, None, None);
+        config.env.insert(
+            "HEY_BOSS_FIXTURE_CATALOG_MODELS".into(),
+            models.to_string().into(),
+        );
+        let catalog = AgentSession::discover_models(config, &[]);
+        assert!(catalog.error.is_none(), "{:?}", catalog.error);
+        assert_eq!(
+            catalog
+                .models
+                .iter()
+                .map(|m| m.selection.id.as_str())
+                .collect::<Vec<_>>(),
+            ["claude-opus-exact", "claude-sonnet-exact"]
+        );
+        assert_eq!(catalog.models[0].label, "Opus");
+        assert_eq!(catalog.models[0].efforts, efforts);
+    }
+    let mut config = launch(Provider::Claude, None, None);
+    config.env.insert(
+        "HEY_BOSS_FIXTURE_CATALOG_MODELS".into(),
+        json!([default]).to_string().into(),
+    );
+    let catalog = AgentSession::discover_models(config, &[]);
+    assert!(catalog.error.is_none());
+    assert_eq!(
+        catalog.models[0].label, "claude-opus-exact",
+        "A sole resolved default must show what selecting it pins"
+    );
+    assert_eq!(catalog.models[0].efforts, ["high", "low"]);
+
+    let mut config = launch(Provider::Claude, None, None);
+    config.env.insert(
+        "HEY_BOSS_FIXTURE_CATALOG_MODELS".into(),
+        json!([default, opus]).to_string().into(),
+    );
+    config
+        .env
+        .insert("HEY_BOSS_FIXTURE_CATALOG_OVERSIZED".into(), "bytes".into());
+    let catalog = AgentSession::discover_models(config, &[]);
+    assert!(
+        catalog.error.unwrap().contains("10000 choices or 2 MiB"),
+        "A duplicate label replacement must still count toward the catalog limit"
+    );
 }
 
 #[test]

@@ -423,8 +423,8 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         invalidateModelCatalog()
         actions.configureProvider = { try await execution.configureProvider($0, provider: $1) }
         actions.configureModel = { [weak self] id, model, effort in
-            guard let thread = self?.thread, thread.id == id, effort == nil, let catalog = self?.nativeModelCatalog else { throw CodeError(message: "This model choice no longer belongs to the current conversation.") }
-            try await execution.configureModel(id, provider: thread.provider, model: model, node: catalog.node, cwd: catalog.cwd)
+            guard let thread = self?.thread, thread.id == id, let catalog = self?.nativeModelCatalog else { throw CodeError(message: "This model choice no longer belongs to the current conversation.") }
+            try await execution.configureModel(id, provider: thread.provider, model: model, effort: effort, node: catalog.node, cwd: catalog.cwd)
         }
         actions.newThread = { try await execution.newThread(project: $0) }
         actions.send = { try await execution.send($0, text: $1, mode: $2) }

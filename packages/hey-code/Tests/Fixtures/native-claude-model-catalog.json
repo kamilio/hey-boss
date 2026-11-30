@@ -1,0 +1,66 @@
+{
+  "error": null,
+  "models": [
+    {
+      "advertised": true,
+      "configured": false,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "label": "Opus",
+      "selection": {
+        "id": "claude-opus-5-5"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "label": "Fable",
+      "selection": {
+        "id": "claude-fable-5-1"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "label": "Sonnet",
+      "selection": {
+        "id": "claude-sonnet-5-5"
+      }
+    },
+    {
+      "advertised": true,
+      "configured": false,
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "label": "Haiku",
+      "selection": {
+        "id": "claude-haiku-5-5"
+      }
+    }
+  ],
+  "provider": "claude"
+}

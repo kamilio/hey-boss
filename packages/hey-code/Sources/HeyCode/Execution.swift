@@ -157,8 +157,8 @@ public actor NativeAgentExecution {
     public func configureProvider(_ id: String, provider: String) async throws {
         let _: ThreadDetail = try await store.call(["op": "configureExecutionProvider", "threadId": id, "provider": provider])
     }
-    public func configureModel(_ id: String, provider: String, model: String, node: String, cwd: String) async throws {
-        let _: ThreadDetail = try await store.call(["op": "configureExecutionModel", "threadId": id, "provider": provider, "model": model, "nodeId": node, "cwd": cwd])
+    public func configureModel(_ id: String, provider: String, model: String, effort: String? = nil, node: String, cwd: String) async throws {
+        let _: ThreadDetail = try await store.call(["op": "configureExecutionModel", "threadId": id, "provider": provider, "model": model, "effort": effort as Any? ?? NSNull(), "nodeId": node, "cwd": cwd])
     }
     private func modelCatalogOwner(project: String, provider: String) async throws -> ModelCatalogOwner {
         let result = try await store.json(["op": "executionTarget", "projectId": project])
@@ -234,12 +234,16 @@ public actor NativeAgentExecution {
             }
             var seen = Set<String>()
             let models = try choices.map { choice -> ChatModel in
+                let efforts = choice["efforts"] as? [String] ?? []
+                let supported = owner.provider == "codex" ? ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] : ["low", "medium", "high", "xhigh", "max"]
                 guard let selection = choice["selection"] as? [String: Any], let id = selection["id"] as? String, !id.isEmpty,
                       selection["route"] == nil || selection["route"] is NSNull,
+                      choice["efforts"] == nil || choice["efforts"] is [String],
+                      efforts.count <= supported.count, Set(efforts).count == efforts.count, efforts.allSatisfy(supported.contains),
                       let title = choice["label"] as? String, seen.insert(id).inserted else {
                     throw CodeError(message: "The execution host returned an invalid model choice.")
                 }
-                return ChatModel(id: id, provider: owner.provider, title: title.isEmpty ? id : title, efforts: [])
+                return ChatModel(id: id, provider: owner.provider, title: title.isEmpty ? id : title, efforts: efforts)
             }
             return NativeModelCatalog(node: owner.node, cwd: owner.cwd, models: models, error: catalog["error"] as? String)
         }

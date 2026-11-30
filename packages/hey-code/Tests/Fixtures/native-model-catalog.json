@@ -7,7 +7,15 @@
       "label": "GPT-6.2-Sol",
       "selection": {
         "id": "gpt-6.2-sol"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
     },
     {
       "advertised": true,
@@ -15,7 +23,15 @@
       "label": "GPT-6.2-Astra",
       "selection": {
         "id": "gpt-6.2-astra"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
     },
     {
       "advertised": true,
@@ -23,7 +39,15 @@
       "label": "GPT-6.1 Terra",
       "selection": {
         "id": "gpt-6.1-terra"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
     },
     {
       "advertised": true,
@@ -31,7 +55,15 @@
       "label": "GPT-6.1-Sol",
       "selection": {
         "id": "gpt-6.1-sol"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
     },
     {
       "advertised": true,
@@ -39,7 +71,15 @@
       "label": "GPT-6-Astra",
       "selection": {
         "id": "gpt-6-astra"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
     },
     {
       "advertised": true,
@@ -47,7 +87,15 @@
       "label": "GPT-6-Sol",
       "selection": {
         "id": "gpt-6-sol"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
     },
     {
       "advertised": true,
@@ -55,7 +103,14 @@
       "label": "GPT-6-Luna",
       "selection": {
         "id": "gpt-6-luna"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
     },
     {
       "advertised": true,
@@ -63,7 +118,15 @@
       "label": "GPT-5.6-Sol",
       "selection": {
         "id": "gpt-5.6-sol"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
     },
     {
       "advertised": true,
@@ -71,7 +134,15 @@
       "label": "GPT-5.6-Terra",
       "selection": {
         "id": "gpt-5.6-terra"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
     },
     {
       "advertised": true,
@@ -79,7 +150,14 @@
       "label": "GPT-5.6-Luna",
       "selection": {
         "id": "gpt-5.6-luna"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
     },
     {
       "advertised": true,
@@ -87,7 +165,15 @@
       "label": "Daybreak Blue",
       "selection": {
         "id": "gpt-daybreak-blue-latest"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
     },
     {
       "advertised": true,
@@ -95,7 +181,15 @@
       "label": "Daybreak Red",
       "selection": {
         "id": "gpt-daybreak-red-latest"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
     },
     {
       "advertised": true,
@@ -103,7 +197,13 @@
       "label": "GPT-5.5",
       "selection": {
         "id": "gpt-5.5"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
     },
     {
       "advertised": true,
@@ -111,7 +211,14 @@
       "label": "Codex Auto Review",
       "selection": {
         "id": "codex-auto-review"
-      }
+      },
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
     }
   ],
   "provider": "codex"

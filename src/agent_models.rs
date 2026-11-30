@@ -126,6 +126,7 @@ fn response(key: &Key, catalog: Option<ModelCatalog>, configured: &[ModelSelecti
                     label: selection.id.clone(),
                     configured: true,
                     advertised: false,
+                    efforts: Vec::new(),
                 });
             }
         }
@@ -133,6 +134,7 @@ fn response(key: &Key, catalog: Option<ModelCatalog>, configured: &[ModelSelecti
             if let Some(existing) = models.iter_mut().find(|m| m.selection == model.selection) {
                 existing.advertised = model.advertised;
                 existing.label = model.label;
+                existing.efforts = model.efforts;
             } else {
                 models.push(model);
             }

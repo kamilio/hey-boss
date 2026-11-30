@@ -162,6 +162,10 @@ impl Agent {
                     && (p["cursor"].is_null()
                         || setting("CATALOG_PAGES").as_deref() == Some("loop"));
                 result = json!({"data":[{"model":if p["cursor"].is_null(){"catalog-model"}else{"second-model"},"displayName":"Catalog model"}],"nextCursor":next.then_some("next")});
+                if let Some(efforts) = setting("CATALOG_EFFORTS") {
+                    result["data"][0]["supportedReasoningEfforts"] =
+                        serde_json::from_str(&efforts).unwrap();
+                }
             }
             "turn/steer" if text == "reject steering" => {
                 fail("fixture rejection");

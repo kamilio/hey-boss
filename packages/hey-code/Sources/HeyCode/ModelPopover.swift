@@ -31,16 +31,13 @@ struct ModelPopover: NSViewRepresentable {
             guard model.canChooseProvider || model.canChooseModel else { close(keyboard: false); return }
             let native = model.usesNativeModelCatalog
             let providerOnly = !native && model.canChooseProvider && !model.canChooseModel
-            pickerSize = native ? NSSize(width: 362, height: 348) : providerOnly ? NSSize(width: 288, height: 128) : NSSize(width: 554, height: 348)
-            if native, let controller = panel?.contentViewController as? NSHostingController<NativeModelOptionsPicker> {
-                controller.rootView = NativeModelOptionsPicker(model: model)
-                position(); return
-            }
+            let showsEffort = !native || model.availableModels.first { $0.id == model.thread?.model }?.efforts.isEmpty == false
+            pickerSize = providerOnly ? NSSize(width: 288, height: 128) : NSSize(width: showsEffort ? 554 : 362, height: 348)
             if providerOnly, let controller = panel?.contentViewController as? NSHostingController<ProviderOptionsPicker> {
                 controller.rootView = ProviderOptionsPicker(model: model) { [weak self] in self?.close(keyboard: true) }
                 position(); return
             }
-            if !native && !providerOnly, let controller = panel?.contentViewController as? NSHostingController<ModelOptionsPicker> {
+            if !providerOnly, let controller = panel?.contentViewController as? NSHostingController<ModelOptionsPicker> {
                 controller.rootView = ModelOptionsPicker(model: model, effortFocusRequest: effortFocusRequest)
                 position(); return
             }
@@ -52,10 +49,7 @@ struct ModelPopover: NSViewRepresentable {
             panel.dismiss = { [weak self] keyboard in self?.close(keyboard: keyboard) }
             panel.appearance = window.effectiveAppearance
             let controller: NSViewController
-            if native {
-                let host = NSHostingController(rootView: NativeModelOptionsPicker(model: model))
-                host.sizingOptions = []; controller = host
-            } else if providerOnly {
+            if providerOnly {
                 let host = NSHostingController(rootView: ProviderOptionsPicker(model: model) { [weak self] in self?.close(keyboard: true) })
                 host.sizingOptions = []; controller = host
             } else {

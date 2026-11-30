@@ -533,6 +533,34 @@ fn codex_effort_and_active_goal_survive_explicit_resume() {
 }
 
 #[test]
+fn claude_effort_reaches_the_provider_and_survives_explicit_resume() {
+    for effort in [Some("high"), None] {
+        let f = Fixture::new("claude");
+        let expected = effort.unwrap_or("medium");
+        let wrapper = fs::read_to_string(&f.binary).unwrap().replace(
+            "#!/bin/sh\n",
+            &format!("#!/bin/sh\nexport CLAUDE_CODE_EFFORT_LEVEL=medium HEY_BOSS_FIXTURE_EFFORT={expected}\n"),
+        );
+        fs::write(&f.binary, wrapper).unwrap();
+        f.call(json!({"action":"start","request_id":"start","launch":{"provider":"claude","cwd":f.root,"effort":effort}})).unwrap();
+        assert_eq!(f.settled("start")["receipt"]["status"], "completed");
+        f.call(json!({"action":"prompt","request_id":"first","text":"completed"}))
+            .unwrap();
+        assert_eq!(f.settled("first")["receipt"]["status"], "completed");
+        let state = f.wait(|v| v["state"]["turn"].is_null());
+        let reference = state["state"]["session"].clone();
+        f.stop("stop");
+        f.start("resume", reference);
+        f.call(json!({"action":"prompt","request_id":"second","text":"continued"}))
+            .unwrap();
+        assert_eq!(f.settled("second")["receipt"]["status"], "completed");
+        f.wait(|v| v["state"]["turn"].is_null());
+        assert_eq!(f.audit().len(), 2);
+        f.stop("finish");
+    }
+}
+
+#[test]
 fn interrupt_during_bootstrap_cancels_input_before_inference() {
     let f = Fixture::new("codex");
     let wrapper = fs::read_to_string(&f.binary)

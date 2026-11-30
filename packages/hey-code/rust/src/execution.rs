@@ -163,6 +163,14 @@ impl Store {
                 let id = string(v, "threadId")?;
                 let provider = string(v, "provider")?;
                 let model = string(v, "model")?;
+                let effort = v["effort"].as_str();
+                let supported: &[&str] = if provider == "codex" {
+                    &[
+                        "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+                    ]
+                } else {
+                    &["low", "medium", "high", "xhigh", "max"]
+                };
                 // Imported local projects deliberately have no fleet node identity.
                 let node = v["nodeId"].as_str().ok_or("Missing nodeId")?;
                 let cwd = string(v, "cwd")?;
@@ -173,9 +181,11 @@ impl Store {
                     || model.chars().any(|c| c.is_whitespace() || c.is_control())
                     || !v["route"].is_null()
                     || !v["effort"].is_null()
+                        && !effort.is_some_and(|value| supported.contains(&value))
                 {
                     return Err(
-                        "Choose an exact model ID without a route or reasoning override".into(),
+                        "Choose an exact model ID without a route and a supported reasoning effort"
+                            .into(),
                     );
                 }
                 let tx = self
@@ -203,7 +213,7 @@ impl Store {
                             .into(),
                     );
                 }
-                tx.execute("UPDATE threads SET model=?2,effort=NULL,model_override=1 WHERE id=?1 AND model IS NOT ?2",params![id,model])?;
+                tx.execute("UPDATE threads SET model=?2,effort=?3,model_override=1 WHERE id=?1 AND (model IS NOT ?2 OR effort IS NOT ?3)",params![id,model,effort])?;
                 tx.commit()?;
                 self.thread(id)
             }
@@ -398,7 +408,7 @@ impl Store {
             [id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,r.get(5)?)),
         )?;
-        if effort.is_some() && overridden && provider != "codex" {
+        if effort.is_some() && overridden && !["codex", "claude"].contains(&provider.as_str()) {
             return Err("This provider does not support a reasoning effort selection".into());
         }
         let imported: Option<(String, Option<String>, String, bool)> = tx
@@ -456,7 +466,7 @@ impl Store {
         if let Some(model) = model {
             launch["model"] = json!({"id":model});
         }
-        if provider == "codex" {
+        if provider == "codex" || provider == "claude" && overridden {
             if let Some(effort) = effort {
                 launch["effort"] = json!(effort);
             }
@@ -1183,7 +1193,7 @@ mod tests {
                 json!({"provider":"codex","model":"bad model"}),
                 json!({"provider":"codex","model":"-flag"}),
                 json!({"provider":"codex","model":"new","route":"other"}),
-                json!({"provider":"codex","model":"new","effort":"high"}),
+                json!({"provider":"codex","model":"new","effort":"unsupported"}),
             ] {
                 let mut request = request;
                 request["op"] = json!("configureExecutionModel");
@@ -1790,15 +1800,41 @@ mod tests {
         assert!(s.call(&poll).is_err());
     }
     #[test]
-    fn codex_launch_preserves_selected_effort_and_claude_rejects_unsupported_effort() {
+    fn native_model_effort_updates_preserve_drafts_and_launch_on_the_owning_host() {
         let mut s = setup();
-        for provider in ["codex", "claude"] {
-            s.call(&json!({"op":"write","threads":[{"id":provider,"projectId":"target","provider":provider,"title":"Chat","model":"m","effort":"high"}]})).unwrap();
-            let e = s.call(&json!({"op":"bindExecution","threadId":provider,"session":provider}));
-            if provider == "codex" {
-                assert_eq!(e.unwrap()["execution"]["launch"]["effort"], "high");
-            } else {
-                assert!(e.is_err());
+        s.call(&json!({"op":"executionTargets","items":[{"id":"local","host":"local","node_id":"local-node","cwd":"/work/local","local":true}]})).unwrap();
+        for (project, node, cwd) in [
+            ("target", "server-node", "/srv/repo"),
+            ("local", "local-node", "/work/local"),
+        ] {
+            for provider in ["codex", "claude"] {
+                let id = format!("{project}-{provider}");
+                s.call(&json!({"op":"write","threads":[{"id":id,"projectId":project,"provider":provider,"title":"Chat","model":"m","updatedAt":123}],"drafts":[{"threadId":id,"text":"Keep this draft"}]})).unwrap();
+                let mut request = json!({"op":"configureExecutionModel","threadId":id,"provider":provider,"model":"m","effort":"high","nodeId":node,"cwd":cwd});
+                for effort in [json!("high"), json!("low"), Value::Null, json!("high")] {
+                    request["effort"] = effort.clone();
+                    let changed = s.call(&request).unwrap();
+                    assert_eq!(changed["thread"]["effort"], effort);
+                    assert_eq!(changed["thread"]["updatedAt"], 123);
+                    assert_eq!(
+                        s.call(&json!({"op":"draft","threadId":id})).unwrap()["text"],
+                        "Keep this draft"
+                    );
+                    let writes = s.db.total_changes();
+                    assert_eq!(s.call(&request).unwrap(), changed);
+                    assert_eq!(s.db.total_changes(), writes);
+                }
+                for effort in [json!("unsupported"), json!(""), json!(5), json!(["high"])] {
+                    request["effort"] = effort;
+                    assert!(s.call(&request).is_err());
+                }
+                let execution = s
+                    .call(&json!({"op":"bindExecution","threadId":id,"session":id}))
+                    .unwrap();
+                assert_eq!(execution["execution"]["launch"]["effort"], "high");
+                assert_eq!(execution["execution"]["nodeId"], node);
+                request["effort"] = json!("low");
+                assert!(s.call(&request).is_err());
             }
         }
     }

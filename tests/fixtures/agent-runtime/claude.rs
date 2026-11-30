@@ -25,11 +25,31 @@ impl Agent {
                 }
                 let mut response = json!({});
                 if method == "initialize" && !enabled("DISCOVERY_FAILURE") {
+                    if let Some(effort) = setting("EFFORT") {
+                        assert_eq!(
+                            env::var("CLAUDE_CODE_EFFORT_LEVEL").as_deref(),
+                            Ok(effort.as_str())
+                        );
+                    }
                     let mut model = json!({"value":"moving-alias","displayName":"Catalog model"});
                     if !enabled("LEGACY_MODELS") {
                         model["resolvedModel"] = json!("catalog-model")
                     }
+                    if let Some(efforts) = setting("CATALOG_EFFORTS") {
+                        model["supportsEffort"] = json!(!enabled("EFFORT_UNSUPPORTED"));
+                        model["supportedEffortLevels"] = serde_json::from_str(&efforts).unwrap();
+                    }
                     response = json!({"models":[model]});
+                    if let Some(models) = setting("CATALOG_MODELS") {
+                        response["models"] = serde_json::from_str(&models).unwrap();
+                    }
+                    if setting("CATALOG_OVERSIZED").as_deref() == Some("bytes") {
+                        response["models"]
+                            .as_array_mut()
+                            .unwrap()
+                            .last_mut()
+                            .unwrap()["displayName"] = json!("x".repeat(2 * 1024 * 1024));
+                    }
                 }
                 send(
                     json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}}),

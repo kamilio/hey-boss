@@ -154,11 +154,61 @@ struct ProviderOptionsPicker: View {
     }
 }
 
-struct NativeModelOptionsPicker: View {
+struct ModelOptionsPicker: View {
     @Bindable var model: ConversationModel
+    let effortFocusRequest: Int
     @State private var searchFocused = false
+    @FocusState private var effortFocused: Bool
+    @State private var presentation = 0
+    @State private var searchInteraction = 0
+    private var current: ChatModel? { model.availableModels.first { $0.id == model.thread?.model } }
+    private var showsEffort: Bool { !model.usesNativeModelCatalog || current?.efforts.isEmpty == false }
     private var disabled: Bool { model.opening || model.configuringModel || model.pending.contains("send:\(model.thread?.id ?? "")") }
     var body: some View {
+        VStack(spacing: 0) {
+            if model.usesNativeModelCatalog { providerChoices.background(Color(nsColor: CodeColor.modelPicker)) }
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    ModelPicker(models: model.availableModels, selected: model.thread?.model, enabled: !disabled, searchFocus: $searchFocused, focusEffort: focusEffort, onSearchInteraction: { searchInteraction += 1 }, emptyMessage: model.loadingModels || model.modelCatalogError != nil ? "" : "No models available") { choice in
+                        let effort = model.thread?.effort.flatMap { choice.efforts.contains($0) ? $0 : nil }
+                        apply(choice.id, effort: effort, moveToEffort: true)
+                    }
+                    if model.loadingModels {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Loading models…").font(.system(size: 12))
+                            Spacer()
+                        }.padding(.horizontal, 12).padding(.vertical, 10)
+                    } else if let error = model.modelCatalogError {
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(error).font(.system(size: 12)).lineLimit(3).help(error).frame(maxWidth: .infinity, alignment: .leading)
+                            Button("Retry") { model.loadModels(refresh: true) }.buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+                                .accessibilityIdentifier("model-catalog-retry")
+                        }.padding(12)
+                    }
+                }.frame(width: 360).background(Color(nsColor: CodeColor.modelPicker))
+                if showsEffort {
+                    Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(width: 1).background(Color(nsColor: CodeColor.modelPicker))
+                    EffortPicker(modelTitle: current?.title ?? model.thread?.model ?? "", efforts: current?.efforts ?? [], selected: model.thread?.effort, enabled: !disabled, focused: $effortFocused, focusRequest: effortFocusRequest, focusSearch: { effortFocused = false; searchFocused = true }) { effort in
+                        guard let current else { return }
+                        effortFocused = true
+                        apply(current.id, effort: effort, moveToEffort: false)
+                    }.frame(width: 191)
+                }
+            }
+        }
+            .foregroundStyle(Color(nsColor: CodeColor.text)).frame(height: 346).padding(1)
+            .background(Color(nsColor: CodeColor.popover))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: CodeColor.text).opacity(0.1)))
+            .onAppear { presentation += 1; if effortFocusRequest > 0 { focusEffort() } else { searchFocused = true }; model.loadModels() }
+            .onDisappear { presentation += 1 }
+            .onChange(of: searchFocused) { _, isFocused in if isFocused { searchInteraction += 1 } }
+            .onChange(of: effortFocused) { _, isFocused in if isFocused { searchFocused = false } }
+            .onChange(of: effortFocusRequest) { _, _ in focusEffort() }
+            .onChange(of: showsEffort) { _, available in if !available { effortFocused = false; searchFocused = true } }
+            .onChange(of: model.modelCatalogGeneration) { _, _ in model.loadModels() }
+    }
+    private var providerChoices: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 ForEach(["codex", "claude"], id: \.self) { provider in
@@ -178,64 +228,7 @@ struct NativeModelOptionsPicker: View {
                 }
             }.padding(8)
             Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(height: 1)
-            ModelPicker(models: model.availableModels, selected: model.thread?.model, enabled: !disabled, searchFocus: $searchFocused, emptyMessage: model.loadingModels ? "" : model.modelCatalogError == nil ? "No models available" : "") { choice in
-                let threadID = model.thread?.id, generation = model.modelCatalogGeneration
-                Task {
-                    guard model.thread?.id == threadID, model.modelCatalogGeneration == generation else { return }
-                    await model.configureModel(id: choice.id, effort: nil)
-                }
-            }
-            if model.loadingModels {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Loading models…").font(.system(size: 12))
-                    Spacer()
-                }.padding(.horizontal, 12).padding(.vertical, 10)
-            } else if let error = model.modelCatalogError {
-                HStack(alignment: .top, spacing: 8) {
-                    Text(error).font(.system(size: 12)).lineLimit(3).help(error).frame(maxWidth: .infinity, alignment: .leading)
-                    Button("Retry") { model.loadModels(refresh: true) }.buttonStyle(.plain).font(.system(size: 12, weight: .medium))
-                        .accessibilityIdentifier("model-catalog-retry")
-                }.padding(12)
-            }
-        }.foregroundStyle(Color(nsColor: CodeColor.text)).frame(width: 360, height: 346).padding(1)
-            .background(Color(nsColor: CodeColor.modelPicker))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: CodeColor.text).opacity(0.1)))
-            .onAppear { searchFocused = true; model.loadModels() }
-            .onChange(of: model.modelCatalogGeneration) { _, _ in model.loadModels() }
-    }
-}
-
-struct ModelOptionsPicker: View {
-    @Bindable var model: ConversationModel
-    let effortFocusRequest: Int
-    @State private var searchFocused = false
-    @FocusState private var effortFocused: Bool
-    @State private var presentation = 0
-    @State private var searchInteraction = 0
-    private var current: ChatModel? { model.availableModels.first { $0.id == model.thread?.model } }
-    private var disabled: Bool { model.opening || model.configuringModel || model.pending.contains("send:\(model.thread?.id ?? "")") }
-    var body: some View {
-        HStack(spacing: 0) {
-            ModelPicker(models: model.availableModels, selected: model.thread?.model, enabled: !disabled, searchFocus: $searchFocused, focusEffort: focusEffort, onSearchInteraction: { searchInteraction += 1 }) { choice in
-                let effort = model.thread?.effort.flatMap { choice.efforts.contains($0) ? $0 : nil }
-                apply(choice.id, effort: effort, moveToEffort: true)
-            }.frame(width: 360)
-            Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(width: 1).background(Color(nsColor: CodeColor.modelPicker))
-            EffortPicker(modelTitle: current?.title ?? model.thread?.model ?? "", efforts: current?.efforts ?? [], selected: model.thread?.effort, enabled: !disabled, focused: $effortFocused, focusRequest: effortFocusRequest, focusSearch: { effortFocused = false; searchFocused = true }) { effort in
-                guard let current else { return }
-                effortFocused = true
-                apply(current.id, effort: effort, moveToEffort: false)
-            }.frame(width: 191)
         }
-            .frame(height: 346).padding(1)
-            .background(Color(nsColor: CodeColor.popover))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: CodeColor.text).opacity(0.1)))
-            .onAppear { presentation += 1; if effortFocusRequest > 0 { focusEffort() } else { searchFocused = true } }
-            .onDisappear { presentation += 1 }
-            .onChange(of: searchFocused) { _, isFocused in if isFocused { searchInteraction += 1 } }
-            .onChange(of: effortFocused) { _, isFocused in if isFocused { searchFocused = false } }
-            .onChange(of: effortFocusRequest) { _, _ in focusEffort() }
     }
     private func focusEffort() {
         if current?.efforts.isEmpty == false { searchFocused = false; effortFocused = true }
@@ -243,9 +236,9 @@ struct ModelOptionsPicker: View {
     }
     private func apply(_ id: String, effort: String?, moveToEffort: Bool) {
         guard !disabled else { return }
-        let threadID = model.thread?.id, requestPresentation = presentation, requestInteraction = searchInteraction
+        let threadID = model.thread?.id, requestPresentation = presentation, requestInteraction = searchInteraction, catalogGeneration = model.modelCatalogGeneration
         Task {
-            guard model.thread?.id == threadID else { return }
+            guard model.thread?.id == threadID, model.modelCatalogGeneration == catalogGeneration else { return }
             await model.configureModel(id: id, effort: effort)
             guard presentation == requestPresentation, model.thread?.id == threadID, model.thread?.model == id, model.thread?.effort == effort else { return }
             if moveToEffort && searchInteraction == requestInteraction { focusEffort() }
@@ -330,20 +323,16 @@ public struct ModelPicker: View {
     public init(models: [ChatModel], selected: String?, choose: @escaping (ChatModel) -> Void) {
         self.models = models; self.selected = selected; self.choose = choose
     }
-    init(models: [ChatModel], selected: String?, enabled: Bool, searchFocus: Binding<Bool>, focusEffort: @escaping () -> Void, onSearchInteraction: @escaping () -> Void, choose: @escaping (ChatModel) -> Void) {
+    init(models: [ChatModel], selected: String?, enabled: Bool, searchFocus: Binding<Bool>, focusEffort: @escaping () -> Void, onSearchInteraction: @escaping () -> Void, emptyMessage: String, choose: @escaping (ChatModel) -> Void) {
         self.init(models: models, selected: selected, choose: choose)
-        self.enabled = enabled; self.searchFocus = searchFocus; self.focusEffort = focusEffort; self.onSearchInteraction = onSearchInteraction
-    }
-    init(models: [ChatModel], selected: String?, enabled: Bool, searchFocus: Binding<Bool>, emptyMessage: String, choose: @escaping (ChatModel) -> Void) {
-        self.init(models: models, selected: selected, choose: choose)
-        self.enabled = enabled; self.searchFocus = searchFocus; self.emptyMessage = emptyMessage
+        self.enabled = enabled; self.searchFocus = searchFocus; self.focusEffort = focusEffort; self.onSearchInteraction = onSearchInteraction; self.emptyMessage = emptyMessage
     }
     public var body: some View {
         let matches = self.matches
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 Image(nsImage: CodeIcon.search).resizable().frame(width: 16, height: 16).foregroundStyle(Color(nsColor: CodeColor.mutedText).opacity(0.55)).offset(y: 1)
-                PickerSearchField(text: $query, label: "Search models", identifier: "model-picker-search", focused: searchFocus ?? $focused, command: searchCommand)
+                PickerSearchField(text: Binding(get: { query }, set: updateQuery), label: "Search models", identifier: "model-picker-search", focused: searchFocus ?? $focused, command: searchCommand)
             }.font(.system(size: 14)).frame(height: 26).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6).offset(y: -1)
             Rectangle().fill(Color(nsColor: (searchFocus?.wrappedValue ?? focused) ? CodeColor.pickerFocusRing : CodeColor.pickerBorder))
                 .frame(height: 1).padding(.horizontal, 12).offset(y: -1)
@@ -363,13 +352,15 @@ public struct ModelPicker: View {
                 }
                 highlighted = matches.indices.contains(index) ? matches[index].id : nil
             }
-            .onChange(of: query) { _, _ in
-                keyboardPointerPosition = NSEvent.mouseLocation
-                onSearchInteraction?()
-                let current = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? selected : nil
-                highlighted = matches.first { $0.id == current }?.id ?? matches.first?.id
-                scrollRequest += 1
-            }
+    }
+    private func updateQuery(_ value: String) {
+        guard value != query else { return }
+        query = value
+        keyboardPointerPosition = NSEvent.mouseLocation
+        onSearchInteraction?()
+        let current = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? selected : nil
+        highlighted = matches.first { $0.id == current }?.id ?? matches.first?.id
+        scrollRequest += 1
     }
     private func searchCommand(_ command: Selector) -> Bool {
         keyboardPointerPosition = NSEvent.mouseLocation
