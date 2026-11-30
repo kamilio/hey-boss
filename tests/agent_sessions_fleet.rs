@@ -847,6 +847,102 @@ fn configured_remote_sessions_match_local_controls_and_survive_transport_reconne
                 queued_messages, 1,
                 "Queue retries must not duplicate transcript messages"
             );
+            if host == "fixture.invalid" {
+                let before = f.request("main", host, session, "inspect", json!({}));
+                let reference = before["state"]["session"].clone();
+                let delivered = f.audit(side).len();
+                let deadline = Instant::now() + Duration::from_secs(40);
+                loop {
+                    let idle = f.request("main", host, session, "inspect", json!({}));
+                    if idle["owner"]["alive"] == false {
+                        assert_eq!(idle["phase"], "idle");
+                        assert_eq!(idle["state"]["session"], reference);
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "Remote idle owner stayed alive: {idle}"
+                    );
+                    thread::sleep(Duration::from_millis(250));
+                }
+                f.request(
+                    "main",
+                    host,
+                    session,
+                    "prompt",
+                    json!({"request_id":"resume-idle","text":"hold resumed after idle"}),
+                );
+                f.settled(host, session, "resume-idle");
+                let running = f.wait("main", host, session, None, |v| {
+                    v["state"]["turn"].is_string()
+                });
+                assert_eq!(running["state"]["session"], reference);
+                assert_ne!(running["owner"], before["owner"]);
+                assert_eq!(
+                    f.audit(side).len(),
+                    delivered + 1,
+                    "Idle resume replayed history"
+                );
+                let queued = json!({"request_id":"queued-before-owner-crash","text":"must not replay after owner crash"});
+                let receipt = f.request("main", host, session, "queue", queued.clone());
+                assert_eq!(receipt["receipt"]["status"], "queued");
+
+                // The PID and start identity come only from this isolated fixture's owner.
+                let pid = running["owner"]["pid"].as_u64().unwrap() as u32;
+                assert_eq!(
+                    hey_boss::agents::process_identity(pid).as_deref(),
+                    Some(running["owner"]["process_start"].as_str().unwrap())
+                );
+                assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+                let failed = f.wait(
+                    "main",
+                    host,
+                    session,
+                    Some("queued-before-owner-crash"),
+                    |v| v["owner"]["alive"] == false,
+                );
+                assert_eq!(failed["state"]["outcome_uncertain"], true);
+                assert_eq!(failed["receipt"]["status"], "uncertain");
+                let replay = f.request("main", host, session, "queue", queued.clone());
+                assert_eq!(replay["receipt"]["status"], "uncertain");
+
+                f.request(
+                    "main",
+                    host,
+                    session,
+                    "start",
+                    json!({"request_id":"resume-crashed-owner","launch":{"provider":provider,"cwd":f.fleet.root.join(side),"resume":reference}}),
+                );
+                f.settled(host, session, "resume-crashed-owner");
+                let replay = f.request("main", host, session, "queue", queued);
+                assert_eq!(replay["receipt"]["status"], "uncertain");
+                assert_eq!(
+                    f.audit(side).len(),
+                    delivered + 1,
+                    "Owner recovery replayed queued input"
+                );
+                f.request(
+                    "main",
+                    host,
+                    session,
+                    "prompt",
+                    json!({"request_id":"fresh-after-crash","text":"continued after owner crash"}),
+                );
+                f.settled(host, session, "fresh-after-crash");
+                let resumed = f.wait("main", host, session, None, |v| {
+                    v["state"]["turn"].is_null()
+                });
+                assert_eq!(resumed["state"]["session"], reference);
+                assert_ne!(resumed["owner"], running["owner"]);
+                let audit = f.audit(side);
+                assert_eq!(audit.len(), delivered + 2);
+                assert_eq!(audit.last().unwrap()["text"], "continued after owner crash");
+                assert!(
+                    !audit
+                        .iter()
+                        .any(|entry| entry["text"] == "must not replay after owner crash")
+                );
+            }
             f.request("main", host, session, "stop", json!({"request_id":"stop"}));
             f.settled(host, session, "stop");
             f.wait("main", host, session, None, |v| {
