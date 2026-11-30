@@ -659,33 +659,11 @@ impl Store {
             && issue.deleted_at.is_none()
             && matches!(issue.state.as_str(), "open" | "ready")
         {
-            // Delivery/goal completion is not an issue-resolution decision.
-            // Only the owning agent's explicit Close may resolve the issue.
+            // Run completion does not mark a task Ready or assign it to Boss.
+            // Only explicit task commands change its delivery status.
             // Failed attempts remain in run history; retries must not flood the
             // task with duplicate handoff comments or imply successful delivery.
-            if state == "completed" && job.requires_pr() && !watching {
-                mutate(
-                    &tx,
-                    &job.project,
-                    &job.actor,
-                    &if registry::project_settings(&tx, &job.project)?["prs_enabled"] == true {
-                        Operation::Ready {
-                            acknowledge_requirements: false,
-                            number: job.number(),
-                            force: false,
-                            guard: None,
-                            clear_manual_hold: false,
-                            keep_draft: false,
-                        }
-                    } else {
-                        Operation::AssignBoss {
-                            number: job.number(),
-                            force: false,
-                        }
-                    },
-                    now(),
-                )?;
-            } else if own && watching && !approval_hold {
+            if own && watching && !approval_hold {
                 watcher_waiting = assignments::release_worker(&tx, job, state)?;
             } else if own {
                 assignments::release_claim(
@@ -1996,7 +1974,7 @@ mod tests {
     }
 
     #[test]
-    fn pr_completion_marks_ready_for_boss_and_preserves_history() {
+    fn pr_completion_preserves_open_state_and_history_without_a_handoff() {
         let mut f = HandoffFixture::new(true);
         f.store
             .worker_finish(
@@ -2005,8 +1983,8 @@ mod tests {
                 "Fix PR is ready for review; not merged.",
             )
             .unwrap();
-        assert_eq!(f.issue().state, "ready");
-        assert_eq!(f.issue().assignee.as_deref(), Some("human:boss"));
+        assert_eq!(f.issue().state, "open");
+        assert!(f.issue().assignee.is_none());
         assert_eq!(f.state(), "completed");
         assert!(f.issue().closed_at.is_none());
         assert_eq!(
@@ -2028,7 +2006,7 @@ mod tests {
             f.store
                 .db
                 .query_row(
-                    "SELECT count(*) FROM events WHERE action='closed'",
+                    "SELECT count(*) FROM events WHERE action IN ('ready','closed') OR json_extract(data,'$.assignee')='human:boss'",
                     [],
                     |r| r.get::<_, i64>(0)
                 )
@@ -2059,7 +2037,7 @@ mod tests {
             .worker_finish(&f.job, "completed", "Ready for Boss.")
             .unwrap();
         assert_eq!(f.state(), "completed");
-        assert_eq!(f.issue().state, "ready");
+        assert_eq!(f.issue().state, "open");
         assert_eq!(f.issue().assignee.as_deref(), Some("human:boss"));
         assert_eq!(
             f.store
@@ -3256,7 +3234,7 @@ mod tests {
             .unwrap();
             transport.join().unwrap();
             assert_eq!(f.state(), "completed");
-            // Reconciliation must neither duplicate a committed handoff nor
+            // Reconciliation must neither duplicate a committed result nor
             // omit a transaction that rolled back with the lost connection.
             assert_eq!(
                 f.store
@@ -3269,7 +3247,8 @@ mod tests {
                     .unwrap(),
                 1
             );
-            assert_eq!(f.issue().assignee.as_deref(), Some("human:boss"));
+            assert!(f.issue().assignee.is_none());
+            assert_eq!(f.issue().state, "open");
             owner.stop();
         }
     }

@@ -932,7 +932,8 @@ Workers update/rebase the stack when upstream changes or merges.
 
 Ready is worker-controlled: attach the delivery PR, then run `issue ready NUMBER`.
 It assigns Boss and unblocks explicit dependencies and parent tasks, without
-checking CI independently. Completed PR worker runs mark Ready automatically.
+checking CI independently. Finishing a worker run or attaching a PR does not
+mark Ready; the worker must issue the command explicitly.
 Use `list --state ready` or the Ready tab to find PRs awaiting review. Reopen a
 Ready task before reworking it; descendants must account for upstream changes
 before returning to Ready. Closing remains a separate completion/merge action.
