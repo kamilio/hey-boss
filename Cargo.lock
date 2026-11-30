@@ -1544,6 +1544,7 @@ name = "hey-code-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "miniz_oxide",
  "rusqlite",
  "serde_json",
  "unicode-id-start",

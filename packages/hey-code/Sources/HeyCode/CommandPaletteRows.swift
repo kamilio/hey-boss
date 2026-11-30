@@ -3,6 +3,24 @@ import SwiftUI
 
 enum CommandPaletteSelection: Hashable { case newThread, allProjects, project(String), thread(String), moreProjects, moreThreads }
 
+struct SearchSnippet: Decodable, Equatable, Sendable {
+    let threadId: String
+    let seq: Int64
+    let token: Int64
+    let generation: Int64
+    let status: String
+    let kind: String?
+    let text: String?
+    let error: String?
+    var bodyMatch: SearchThread.BodyMatch { .init(seq: seq, token: token, generation: generation) }
+}
+
+struct SearchSnippetRequest: Equatable, Sendable {
+    let threadId: String
+    let bodyMatch: SearchThread.BodyMatch
+    var dictionary: [String: Any] { ["threadId": threadId, "seq": bodyMatch.seq, "token": bodyMatch.token, "generation": bodyMatch.generation] }
+}
+
 struct CommandPaletteRows: NSViewRepresentable {
     let model: CommandPaletteModel
     let actions: [CommandPaletteSelection]
@@ -30,7 +48,11 @@ struct CommandPaletteRows: NSViewRepresentable {
         table.dataSource = context.coordinator; table.delegate = context.coordinator
         table.setAccessibilityIdentifier("command-palette-rows")
         scroll.documentView = table; context.coordinator.table = table
+        context.coordinator.observe(scroll)
         return scroll
+    }
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+        coordinator.dismantle()
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator
@@ -52,6 +74,7 @@ struct CommandPaletteRows: NSViewRepresentable {
             c.actions = actions; c.projectsOnly = model.projectsOnly
             c.moreProjects = model.moreProjects; c.moreThreads = model.moreThreads
             c.loadedQuery = model.loadedQuery; c.queryEmpty = model.searchQuery.isEmpty; c.revision = model.resultsRevision
+            c.messageStartIndex = model.messageStartIndex
             table.reloadData()
             if let anchor = anchors.first(where: { c.row(for: $0.0) != nil }), let row = c.row(for: anchor.0) {
                 offset.y = table.rect(ofRow: row).minY + anchor.1
@@ -77,6 +100,7 @@ struct CommandPaletteRows: NSViewRepresentable {
             c.scrollRequest = scrollRequest
             if let next { table.scrollRowToVisible(next) }
         }
+        c.updateSnippets()
     }
 
     private final class Table: NSTableView {
@@ -84,6 +108,9 @@ struct CommandPaletteRows: NSViewRepresentable {
         private var pressed: CommandPaletteSelection?
         override var acceptsFirstResponder: Bool { false }
         override var canBecomeKeyView: Bool { false }
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); (delegate as? Coordinator)?.scheduleSnippets() }
+        override func viewDidHide() { super.viewDidHide(); (delegate as? Coordinator)?.updateSnippets() }
+        override func viewDidUnhide() { super.viewDidUnhide(); (delegate as? Coordinator)?.scheduleSnippets() }
         override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
@@ -117,20 +144,139 @@ struct CommandPaletteRows: NSViewRepresentable {
         var projectsOnly = false, moreProjects = false, moreThreads = false
         var loading = false, resultsCurrent = false, queryEmpty = true
         var loadedQuery: NSString?
+        var messageStartIndex: Int?
+        let snippetOwner = UUID().uuidString
+        private(set) var snippets: [String: SearchSnippet] = [:]
+        private(set) var snippetRequests: [SearchSnippetRequest] = []
+        private var snippetTask: Task<Void, Never>?
+        private var viewportTask: Task<Void, Never>?
+        private var snippetGeneration = 0
+        private var snippetRevision = -1
+        private var snippetQuery: NSString?
+        private var dismantled = false
+        private weak var closedWindow: NSWindow?
+        private struct SnippetPage: Decodable { let items: [SearchSnippet] }
         init(_ owner: CommandPaletteRows) { self.owner = owner }
+        func observe(_ scroll: NSScrollView) {
+            scroll.contentView.postsBoundsChangedNotifications = true
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(viewportChanged(_:)), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+            for name in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification, NSWindow.didExposeNotification, NSWindow.willCloseNotification] {
+                center.addObserver(self, selector: #selector(windowChanged(_:)), name: name, object: nil)
+            }
+        }
+        @objc private func viewportChanged(_ notification: Notification) { scheduleSnippets() }
+        @objc private func windowChanged(_ notification: Notification) {
+            guard let window = notification.object as? NSWindow, window === table?.window else { return }
+            if notification.name == NSWindow.willCloseNotification { closedWindow = window; updateSnippets() }
+            else { scheduleSnippets() }
+        }
+        func scheduleSnippets() {
+            guard viewportTask == nil, !dismantled else { return }
+            viewportTask = Task { @MainActor [weak self] in
+                await Task.yield()
+                guard !Task.isCancelled, let self else { return }
+                self.viewportTask = nil; self.updateSnippets()
+            }
+        }
+        private var snippetsActive: Bool {
+            guard !dismantled, current, !projectsOnly, let table, let window = table.window else { return false }
+            return window !== closedWindow && window.isVisible && !window.isMiniaturized && !table.isHiddenOrHasHiddenAncestor
+        }
+        private func visibleSnippetRequests() -> [SearchSnippetRequest] {
+            guard snippetsActive, let table else { return [] }
+            let visible = table.rows(in: table.visibleRect)
+            guard visible.location != NSNotFound else { return [] }
+            var requests: [SearchSnippetRequest] = []
+            for row in visible.location..<NSMaxRange(visible) {
+                guard let index = threadIndex(for: row) else { continue }
+                let thread = threads[index]
+                if thread.matchSource == "message", let bodyMatch = thread.bodyMatch {
+                    requests.append(.init(threadId: thread.id, bodyMatch: bodyMatch))
+                    if requests.count == 32 { break }
+                }
+            }
+            return requests
+        }
+        func updateSnippets() {
+            let requests = visibleSnippetRequests(), query = owner.model.queryText
+            guard requests != snippetRequests || snippetRevision != revision || snippetQuery != query else { return }
+            snippetTask?.cancel(); snippetGeneration += 1
+            let changedQuery = snippetQuery != query
+            snippetRequests = requests; snippetRevision = revision; snippetQuery = query
+            let wanted = Dictionary(uniqueKeysWithValues: requests.map { ($0.threadId, $0.bodyMatch) })
+            snippets = changedQuery ? [:] : snippets.filter { wanted[$0.key] == $0.value.bodyMatch }
+            let generation = snippetGeneration, resultRevision = revision, rawQuery = query as String
+            let store = owner.model.store, ownerID = snippetOwner
+            snippetTask = Task { @MainActor [weak self] in
+                do {
+                    let _: SnippetPage = try await store.call(["op": "searchSnippets", "owner": ownerID, "items": []])
+                    while !requests.isEmpty {
+                        try Task.checkCancellation()
+                        let page: SnippetPage = try await store.call(["op": "searchSnippets", "owner": ownerID, "items": requests.map(\.dictionary)])
+                        guard !Task.isCancelled,
+                              let pending = self?.receiveSnippets(page.items, requested: requests, generation: generation, revision: resultRevision, query: rawQuery) else { return }
+                        try await Task.sleep(for: .milliseconds(pending ? 150 : 1_000))
+                    }
+                } catch is CancellationError {
+                } catch {
+                    // A later demand change retries failed requests; retain the honest placeholder.
+                }
+            }
+        }
+        private func receiveSnippets(_ items: [SearchSnippet], requested: [SearchSnippetRequest], generation: Int, revision: Int, query: String) -> Bool? {
+            guard snippetsActive, snippetGeneration == generation, self.revision == revision,
+                  owner.model.queryText.isEqual(to: query), current, let table else { return nil }
+            let wanted = Dictionary(uniqueKeysWithValues: requested.map { ($0.threadId, $0.bodyMatch) })
+            let visible = table.rows(in: table.visibleRect)
+            var pending = false, stale = false
+            for snippet in items {
+                guard wanted[snippet.threadId] == snippet.bodyMatch,
+                      let index = threadIndices[snippet.threadId], threads.indices.contains(index),
+                      threads[index].bodyMatch == snippet.bodyMatch else { continue }
+                if snippet.status == "pending" { pending = true }
+                if snippet.status == "stale" || snippet.status == "missing" { stale = true }
+                if snippets[snippet.threadId] != snippet {
+                    snippets[snippet.threadId] = snippet
+                    let row = threadRow(for: index)
+                    if visible.location != NSNotFound, NSLocationInRange(row, visible) { refresh(row) }
+                }
+            }
+            if stale {
+                let model = owner.model
+                Task { await model.refreshStaleSearchResults(query: query, revision: revision) }
+            }
+            return pending
+        }
+        func dismantle() {
+            dismantled = true; viewportTask?.cancel(); viewportTask = nil
+            NotificationCenter.default.removeObserver(self)
+            updateSnippets()
+        }
         var current: Bool { owner.model.resultsCurrent && revision == owner.model.resultsRevision && projectsOnly == owner.model.projectsOnly }
         private var actionRows: Int { actions.isEmpty ? 0 : actions.count + 1 }
         private var showsProjects: Bool { projectsOnly || !projects.isEmpty }
         var showsThreads: Bool { !projectsOnly && !threads.isEmpty }
+        private var extraMessageHeading: Int { showsThreads && (messageStartIndex ?? 0) > 0 ? 1 : 0 }
         private var projectOffset: Int { actionRows + (showsProjects ? 1 : 0) }
         var threadOffset: Int { projectOffset + projects.count + (showsProjects && moreProjects ? 1 : 0) + (showsThreads ? 1 : 0) }
+        private var threadEnd: Int { threadOffset + threads.count + extraMessageHeading }
+        private func threadRow(for index: Int) -> Int { threadOffset + index + (index >= (messageStartIndex ?? threads.count) ? extraMessageHeading : 0) }
+        private func threadIndex(for row: Int) -> Int? {
+            var index = row - threadOffset
+            if extraMessageHeading > 0, let messageStartIndex, index >= messageStartIndex {
+                if index == messageStartIndex { return nil }
+                index -= 1
+            }
+            return showsThreads && threads.indices.contains(index) ? index : nil
+        }
         func row(for value: CommandPaletteSelection?) -> Int? {
             switch value {
             case .newThread, .allProjects: return actions.firstIndex(where: { $0 == value }).map { $0 + 1 }
             case .project(let id): return projectIndices[id].map { projectOffset + $0 }
-            case .thread(let id): return showsThreads ? threadIndices[id].map { threadOffset + $0 } : nil
+            case .thread(let id): return showsThreads ? threadIndices[id].map { threadRow(for: $0) } : nil
             case .moreProjects: return showsProjects && moreProjects ? projectOffset + projects.count : nil
-            case .moreThreads: return showsThreads && moreThreads ? threadOffset + threads.count : nil
+            case .moreThreads: return showsThreads && moreThreads ? threadEnd : nil
             case nil: return nil
             }
         }
@@ -141,19 +287,19 @@ struct CommandPaletteRows: NSViewRepresentable {
             if projects.indices.contains(project) { return .project(projects[project].id) }
             if showsProjects && moreProjects && project == projects.count { return .moreProjects }
             if showsThreads {
-                let thread = row - threadOffset
-                if threads.indices.contains(thread) { return .thread(threads[thread].id) }
-                if moreThreads && thread == threads.count { return .moreThreads }
+                if let index = threadIndex(for: row) { return .thread(threads[index].id) }
+                if moreThreads && row == threadEnd { return .moreThreads }
             }
             return nil
         }
         private func heading(for row: Int) -> String? {
             if !actions.isEmpty && row == 0 { return "Actions" }
             if showsProjects && row == projectOffset - 1 { return "Projects" }
-            if showsThreads && row == threadOffset - 1 { return queryEmpty ? "Recent Threads" : "Threads" }
+            if showsThreads && row == threadOffset - 1 { return messageStartIndex == 0 ? "In messages" : queryEmpty ? "Recent Threads" : "Threads" }
+            if extraMessageHeading > 0, let messageStartIndex, row == threadOffset + messageStartIndex { return "In messages" }
             return nil
         }
-        func numberOfRows(in tableView: NSTableView) -> Int { threadOffset + (showsThreads ? threads.count + (moreThreads ? 1 : 0) : 0) }
+        func numberOfRows(in tableView: NSTableView) -> Int { threadOffset + (showsThreads ? threads.count + extraMessageHeading + (moreThreads ? 1 : 0) : 0) }
         func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
         func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
             switch value(for: row) {
@@ -197,7 +343,8 @@ struct CommandPaletteRows: NSViewRepresentable {
                 guard let index = threadIndices[id], threads.indices.contains(index) else { return }
                 let thread = threads[index]
                 let environment = thread.environment.isEmpty ? "Local" : thread.environment
-                cell.configure(title: thread.title, detail: [thread.projectTitle, environment, thread.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.conversation, thread: thread, query: loadedQuery.map { $0 as String } ?? "")
+                let snippet = snippetQuery == loadedQuery && snippets[id]?.bodyMatch == thread.bodyMatch ? snippets[id] : nil
+                cell.configure(title: thread.title, detail: [thread.projectTitle, environment, thread.provider == "codex" ? "Codex" : "Claude"].filter { !$0.isEmpty }.joined(separator: " · "), icon: CodeIcon.conversation, thread: thread, query: loadedQuery.map { $0 as String } ?? "", snippet: snippet)
             }
             let more = value == .moreProjects || value == .moreThreads
             cell.alphaValue = more && owner.model.loading ? 0.5 : 1
@@ -271,7 +418,7 @@ struct CommandPaletteRows: NSViewRepresentable {
             setAccessibilityElement(true); setAccessibilityRole(.button)
         }
         required init?(coder: NSCoder) { fatalError() }
-        func configure(title: String, detail: String? = nil, icon: NSImage? = nil, shortcut: String? = nil, project: Project? = nil, thread: SearchThread? = nil, query: String = "") {
+        func configure(title: String, detail: String? = nil, icon: NSImage? = nil, shortcut: String? = nil, project: Project? = nil, thread: SearchThread? = nil, query: String = "", snippet: SearchSnippet? = nil) {
             let inline = thread?.matchSource == "title" || (thread?.matchSource == nil && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             let inlineThread = inline ? thread : nil
             self.title.attributedStringValue = NSAttributedString(string: title, attributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: CodeColor.text])
@@ -316,6 +463,31 @@ struct CommandPaletteRows: NSViewRepresentable {
                     }
                     self.detail.attributedStringValue = caption
                     accessibilityDetail = [detail ?? "", thread.path].filter { !$0.isEmpty }.joined(separator: " · ")
+                } else if thread.matchSource == "message" {
+                    let location = thread.environment.isEmpty ? "Local" : thread.environment
+                    suffix.stringValue = [thread.projectTitle, location].filter { !$0.isEmpty }.joined(separator: " · ")
+                    suffix.isHidden = suffix.stringValue.isEmpty
+                    let caption = NSMutableAttributedString(string: "")
+                    if let snippet, snippet.status == "ready", let text = snippet.text {
+                        let speaker: String, color: NSColor
+                        switch snippet.kind {
+                        case "user": speaker = "You"; color = CodeColor.working
+                        case "assistant": speaker = "Agent"; color = CodeColor.success
+                        case "tool": speaker = "Tool"; color = CodeColor.mutedText.withAlphaComponent(0.7)
+                        case "reasoning": speaker = "Reasoning"; color = CodeColor.mutedText.withAlphaComponent(0.7)
+                        default: speaker = "Message"; color = CodeColor.mutedText.withAlphaComponent(0.7)
+                        }
+                        caption.append(NSAttributedString(string: speaker + ": ", attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: color]))
+                        let prefixLength = caption.length
+                        caption.append(NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: CodeColor.mutedText.withAlphaComponent(0.85)]))
+                        for range in Self.hintMatches(text, query: query) {
+                            caption.addAttributes([.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: CodeColor.text], range: NSRange(location: prefixLength + range.location, length: range.length))
+                        }
+                    } else {
+                        caption.append(NSAttributedString(string: "Message match", attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: CodeColor.mutedText.withAlphaComponent(0.85)]))
+                    }
+                    self.detail.attributedStringValue = caption
+                    accessibilityDetail = [caption.string, detail ?? "", thread.path].filter { !$0.isEmpty }.joined(separator: " · ")
                 }
             }
             let description = [title, accessibilityDetail ?? ""].filter { !$0.isEmpty }.joined(separator: "\n")

@@ -1,6 +1,11 @@
 import AppKit
 
 enum CodeColor {
+    static let success = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor(srgbRed: 0, green: 212/255, blue: 146/255, alpha: 1)
+            : NSColor(srgbRed: 0, green: 122/255, blue: 85/255, alpha: 1)
+    }
     static let working = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             ? NSColor(srgbRed: 81/255, green: 162/255, blue: 1, alpha: 1)

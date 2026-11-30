@@ -2,6 +2,11 @@ import SwiftUI
 import Observation
 
 struct SearchThread: Decodable, Identifiable, Equatable {
+    struct BodyMatch: Decodable, Equatable, Hashable, Sendable {
+        let seq: Int64
+        let token: Int64
+        let generation: Int64
+    }
     let id: String
     let title: String
     let provider: String
@@ -15,6 +20,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
     var localFilesAvailable: Bool?
     var iconSource: ProjectIconSource?
     var matchSource: String?
+    var bodyMatch: BodyMatch?
 }
 
 @MainActor @Observable final class CommandPaletteModel {
@@ -32,6 +38,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
             if queryText != oldValue {
                 searchQuery = query.split(whereSeparator: \.isWhitespace).joined(separator: " ")
                 generation += 1; loading = false
+                threadRefreshPending = false; staleRefreshRevision = nil
             }
         }
     }
@@ -40,9 +47,10 @@ struct SearchThread: Decodable, Identifiable, Equatable {
         set { queryText = newValue as NSString }
     }
     private(set) var searchQuery = ""
-    private(set) var projectsOnly: Bool { didSet { if projectsOnly != oldValue { generation += 1; loading = false } } }
+    private(set) var projectsOnly: Bool { didSet { if projectsOnly != oldValue { generation += 1; loading = false; threadRefreshPending = false; staleRefreshRevision = nil } } }
     private(set) var projects: [Project] = []
     private(set) var threads: [SearchThread] = []
+    private(set) var messageStartIndex: Int?
     private(set) var visibleProjects: [Project] = []
     private(set) var resultsRevision = 0
     @ObservationIgnored private(set) var projectIndices: [String: Int] = [:]
@@ -60,12 +68,14 @@ struct SearchThread: Decodable, Identifiable, Equatable {
     private var parentQuery = ""
     private var projectRevision: Int64?
     private var requestedRevision: Int64 = 0
+    private var threadRefreshPending = false
+    private var staleRefreshRevision: Int?
     var resultsCurrent: Bool { queryText == loadedQuery && projectsOnly == loadedProjectsOnly }
     init(store: HistoryStore, currentProjectID: String? = nil, startsWithProjects: Bool = false) {
         self.store = store; self.currentProjectID = currentProjectID; projectsOnly = startsWithProjects
     }
     func back() { projectsOnly = false; query = parentQuery }
-    func cancel() { generation += 1; loading = false }
+    func cancel() { generation += 1; loading = false; threadRefreshPending = false; staleRefreshRevision = nil }
     func beginNewThread() async -> String? {
         guard resultsCurrent, !loading else { return nil }
         generation += 1; let current = generation, search = query, mode = projectsOnly
@@ -104,7 +114,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
                 threadPage = try await store.call(request)
             }
             guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return }
-            if more == nil { projects = []; threads = []; threadIndices = [:]; moreProjects = false; moreThreads = false; projectCursor = nil; threadCursor = nil }
+            if more == nil { projects = []; threads = []; messageStartIndex = nil; threadIndices = [:]; moreProjects = false; moreThreads = false; projectCursor = nil; threadCursor = nil }
             if let page = projectPage {
                 let existing = Dictionary(uniqueKeysWithValues: projects.enumerated().map { ($0.element.id, $0.offset) })
                 var merged = projects
@@ -119,7 +129,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
                 for thread in page.items {
                     if let index = existing[thread.id] { merged[index] = thread } else { existing[thread.id] = merged.count; merged.append(thread) }
                 }
-                threads = merged; threadIndices = existing; threadCursor = page.items.last ?? threadCursor; moreThreads = page.hasMore
+                publishThreads(merged); threadCursor = page.items.last ?? threadCursor; moreThreads = page.hasMore
             }
             if projectPage != nil || more == nil {
                 if mode, normalizedSearch.isEmpty, let pinned { visibleProjects = [pinned] + projects.filter { $0.id != pinned.id } }
@@ -136,6 +146,14 @@ struct SearchThread: Decodable, Identifiable, Equatable {
             if error == nil { await refreshCatalog() }
         }
     }
+    @discardableResult private func publishThreads(_ items: [SearchThread]) -> Bool {
+        let normal = items.filter { $0.matchSource != "message" }, messages = items.filter { $0.matchSource == "message" }
+        let ordered = messages.isEmpty ? normal : normal + messages
+        guard threads != ordered else { return false }
+        threads = ordered; messageStartIndex = messages.isEmpty ? nil : normal.count
+        threadIndices = Dictionary(uniqueKeysWithValues: ordered.enumerated().map { ($0.element.id, $0.offset) })
+        return true
+    }
     private func resolvedCurrentProject(in projects: [Project]) async throws -> Project? {
         guard projectsOnly, let currentProjectID else { return nil }
         if let project = projects.first(where: { $0.id == currentProjectID }) { return project }
@@ -150,15 +168,22 @@ struct SearchThread: Decodable, Identifiable, Equatable {
         requestedRevision = max(requestedRevision, revision)
         await refreshCatalog()
     }
+    func refreshStaleSearchResults(query: String, revision: Int) async {
+        guard resultsCurrent, !projectsOnly, queryText.isEqual(to: query), resultsRevision == revision,
+              staleRefreshRevision != revision else { return }
+        staleRefreshRevision = revision; threadRefreshPending = true
+        await refreshCatalog()
+    }
     private func refreshCatalog() async {
         guard !loading, resultsCurrent,
-              let baseline = projectRevision, requestedRevision > baseline else { return }
+              let baseline = projectRevision, requestedRevision > baseline || threadRefreshPending else { return }
         generation += 1; let current = generation, search = query, mode = projectsOnly
+        threadRefreshPending = false
         loading = true
         defer { if current == generation { loading = false } }
         do {
             var after = baseline, changes: [ProjectChange] = []
-            while mode || !searchQuery.isEmpty {
+            while requestedRevision > after && (mode || !searchQuery.isEmpty) {
                 var request: [String: Any] = ["op": "projectChanges", "afterRevision": after, "query": search.trimmingCharacters(in: .whitespacesAndNewlines)]
                 if let projectCursor { request["afterTitle"] = projectCursor.title; request["afterId"] = projectCursor.id }
                 let page: ProjectChanges = try await store.call(request)
@@ -196,11 +221,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
                 resultsRevision += 1
             }
             if let page = refreshedThreads {
-                if threads != page.items {
-                    threads = page.items
-                    threadIndices = Dictionary(uniqueKeysWithValues: threads.enumerated().map { ($0.element.id, $0.offset) })
-                    resultsRevision += 1
-                }
+                if publishThreads(page.items) { resultsRevision += 1 }
                 threadCursor = page.items.last; moreThreads = page.hasMore
             }
             projectRevision = after; error = nil
@@ -208,7 +229,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
         } catch { if current == generation, queryText.isEqual(to: search), projectsOnly == mode { self.error = error.localizedDescription } }
         if current == generation, error == nil, !Task.isCancelled {
             loading = false
-            if let projectRevision, requestedRevision > projectRevision { await refreshCatalog() }
+            if let projectRevision, requestedRevision > projectRevision || threadRefreshPending { await refreshCatalog() }
         }
     }
 }
@@ -266,7 +287,7 @@ public struct CommandPalette: View {
     }
     private var height: CGFloat {
         let projectCount = model.visibleProjects.count, threadCount = model.projectsOnly ? 0 : model.threads.count
-        let headings = (actions.isEmpty ? 0 : 1) + (model.projectsOnly || projectCount > 0 ? 1 : 0) + (threadCount > 0 ? 1 : 0)
+        let headings = (actions.isEmpty ? 0 : 1) + (model.projectsOnly || projectCount > 0 ? 1 : 0) + (threadCount > 0 ? 1 : 0) + (!model.projectsOnly && (model.messageStartIndex ?? 0) > 0 ? 1 : 0)
         let more = (model.moreProjects ? 1 : 0) + (!model.projectsOnly && model.moreThreads ? 1 : 0)
         let rows = headings * 28 + max(0, headings - 1) * 6 + (actions.count + more) * 32 + (projectCount + threadCount) * 48
         return min(420, 48 + 16 + CGFloat(max(choiceCount == 0 ? 96 : 0, rows)) + 41 + 2 + (model.error == nil ? 0 : 40))
@@ -387,12 +408,13 @@ public struct CommandPalette: View {
             paging = more
             defer { paging = nil }
             let query = model.query, mode = model.projectsOnly, count = more == .projects ? model.visibleProjects.count : model.threads.count
+            let previousThreads = model.threadIndices
             let loadingRow: Selection = more == .projects ? .moreProjects : .moreThreads
             let previousIndex = index(of: loadingRow) ?? 0
             await model.load(more: more)
             guard model.resultsCurrent, model.queryText.isEqual(to: query), model.projectsOnly == mode, selection == loadingRow else { return }
             if more == .projects, model.visibleProjects.count > count { selection = .project(model.visibleProjects[count].id) }
-            else if more == .threads, model.threads.count > count { selection = .thread(model.threads[count].id) }
+            else if more == .threads, let added = model.threads.first(where: { previousThreads[$0.id] == nil }) { selection = .thread(added.id) }
             else {
                 if index(of: loadingRow) == nil { selection = choice(at: min(previousIndex, choiceCount - 1)) }
             }

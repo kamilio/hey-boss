@@ -9,10 +9,12 @@ mod execution;
 mod highlight;
 mod import;
 mod project_query;
+mod snippets;
 use project_query::ProjectQuery;
 
 pub struct Store {
     db: Connection,
+    snippets: snippets::Snippets,
 }
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
@@ -248,8 +250,13 @@ impl Store {
             tx.execute_batch("INSERT INTO message_search(message_search) VALUES('rebuild')")?;
         }
         execution::schema(&tx)?;
+        snippets::schema(&tx)?;
         tx.commit()?;
-        Ok(Self { db })
+        snippets::register(&db)?;
+        Ok(Self {
+            db,
+            snippets: snippets::Snippets::new(path),
+        })
     }
     pub fn call(&mut self, request: &Value) -> Result<Value> {
         match string(request, "op")? {
@@ -292,6 +299,7 @@ impl Store {
             }
             "threads" => self.threads(request),
             "searchThreads" => self.search_threads(request, limit(request)),
+            "searchSnippets" => self.snippets.call(&mut self.db, request),
             "refreshSearchThreads" => {
                 let retained = request["retainedCount"]
                     .as_u64()
@@ -565,37 +573,45 @@ impl Store {
                 FROM origins WHERE key IS NOT NULL
             ), body_scope(key) AS (
                 SELECT id FROM scope UNION SELECT key FROM origins WHERE key IS NOT NULL
-            ), matched(rowid,source) AS (
-                SELECT thread_search.rowid,0 FROM scope CROSS JOIN thread_search
-                WHERE thread_search MATCH ('project_key: \"'||hex(scope.id)||'\" AND title: ('||?1||')')
-                UNION SELECT t.rowid,1 FROM scope CROSS JOIN projects p ON p.id=scope.id
-                CROSS JOIN project_search ON project_search.rowid=p.rowid
-                CROSS JOIN threads t INDEXED BY thread_project ON t.project_id=scope.id WHERE project_search MATCH ?1
-                UNION SELECT t.rowid,2 FROM body_scope CROSS JOIN message_search
+            ), body_hits AS MATERIALIZED (
+                SELECT t.rowid AS thread_rowid,m.seq,hc_first_hit(message_search) AS token FROM body_scope CROSS JOIN message_search
                 CROSS JOIN messages m INDEXED BY message_thread_lookup ON m.seq=message_search.rowid
                 CROSS JOIN threads t INDEXED BY sqlite_autoindex_threads_1 ON t.id=m.thread_id
                 WHERE message_search MATCH ('project_key: \"'||hex(body_scope.key)||'\" AND text: ('||?1||')') AND t.project_id IN (SELECT id FROM scope)
+            ), matched(rowid,source,seq) AS (
+                SELECT thread_search.rowid,0,NULL FROM scope CROSS JOIN thread_search
+                WHERE thread_search MATCH ('project_key: \"'||hex(scope.id)||'\" AND title: ('||?1||')')
+                UNION SELECT t.rowid,1,NULL FROM scope CROSS JOIN projects p ON p.id=scope.id
+                CROSS JOIN project_search ON project_search.rowid=p.rowid
+                CROSS JOIN threads t INDEXED BY thread_project ON t.project_id=scope.id WHERE project_search MATCH ?1
+                UNION ALL SELECT thread_rowid,2,seq FROM body_hits
             ), page AS MATERIALIZED (
-                SELECT t.rowid,min(matched.source) AS source FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
+                SELECT t.rowid,min(matched.source) AS source,min(matched.seq) AS seq FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
                 WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) GROUP BY t.rowid ORDER BY t.updated_at DESC,t.id LIMIT ?4
-            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path,page.source,p.rowid FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id"
+            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path,page.source,p.rowid,page.seq,body_hits.token,coalesce(s.generation,0) FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id LEFT JOIN body_hits ON body_hits.seq=page.seq AND page.source=2 LEFT JOIN message_snippets s ON s.seq=page.seq AND page.source=2 ORDER BY t.updated_at DESC,t.id"
         } else {
-            "WITH matched(rowid,source) AS (
-                SELECT rowid,0 FROM thread_search WHERE thread_search MATCH (CASE WHEN ?5 IS NULL THEN 'title: ('||?1||')' ELSE 'project_key: \"'||hex(?5)||'\" AND title: ('||?1||')' END)
-                UNION SELECT t.rowid,1 FROM project_search CROSS JOIN threads t ON t.project_id=project_search.id WHERE project_search MATCH ?1 AND (?5 IS NULL OR project_search.id=?5)
-                UNION SELECT rowid,2 FROM threads WHERE (?5 IS NULL OR project_id=?5) AND id IN (
-                    SELECT m.thread_id FROM message_search CROSS JOIN messages m INDEXED BY message_thread_lookup ON m.seq=message_search.rowid WHERE message_search MATCH (CASE WHEN ?5 IS NULL THEN 'text: ('||?1||')' ELSE 'project_key: \"'||hex(?5)||'\" AND text: ('||?1||')' END)
-                )
+            "WITH body_hits AS MATERIALIZED (
+                SELECT t.rowid AS thread_rowid,m.seq,hc_first_hit(message_search) AS token FROM message_search
+                CROSS JOIN messages m INDEXED BY message_thread_lookup ON m.seq=message_search.rowid
+                CROSS JOIN threads t INDEXED BY sqlite_autoindex_threads_1 ON t.id=m.thread_id
+                WHERE message_search MATCH ('text: ('||?1||')')
+            ), matched(rowid,source,seq) AS (
+                SELECT rowid,0,NULL FROM thread_search WHERE thread_search MATCH ('title: ('||?1||')')
+                UNION SELECT t.rowid,1,NULL FROM project_search CROSS JOIN threads t ON t.project_id=project_search.id WHERE project_search MATCH ?1
+                UNION ALL SELECT thread_rowid,2,seq FROM body_hits
             ), page AS MATERIALIZED (
-                SELECT t.rowid,min(matched.source) AS source FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
+                SELECT t.rowid,min(matched.source) AS source,min(matched.seq) AS seq FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
                 WHERE (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) GROUP BY t.rowid ORDER BY t.updated_at DESC,t.id LIMIT ?4
-            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path,page.source,p.rowid FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id ORDER BY t.updated_at DESC,t.id"
+            ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path,page.source,p.rowid,page.seq,body_hits.token,coalesce(s.generation,0) FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id LEFT JOIN body_hits ON body_hits.seq=page.seq AND page.source=2 LEFT JOIN message_snippets s ON s.seq=page.seq AND page.source=2 ORDER BY t.updated_at DESC,t.id"
         };
         let mut stmt = self.db.prepare_cached(sql)?;
         let mut items = stmt.query_map(params![query,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64,scope], |r| {
             let mut item=json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"projectTitle":r.get::<_,String>(6)?,"path":r.get::<_,String>(7)?,"environment":r.get::<_,String>(8)?,"iconPath":r.get::<_,Option<String>>(9)?});
             if !query.is_empty() {
                 item["matchSource"]=json!(match r.get::<_,i64>(10)? {0=>"title",1=>"context",_=>"message"});
+                if r.get::<_,i64>(10)? == 2 {
+                    item["bodyMatch"]=json!({"seq":r.get::<_,i64>(12)?,"token":r.get::<_,i64>(13)?,"generation":r.get::<_,i64>(14)?});
+                }
             }
             Ok((item,r.get::<_,i64>(11)?))
         })?.collect::<std::result::Result<Vec<_>,_>>()?;
@@ -1311,7 +1327,7 @@ mod tests {
                 let source = rusqlite::ffi::sqlite3_sql(statement);
                 if !source.is_null() {
                     let source = CStr::from_ptr(source).to_string_lossy();
-                    if source.starts_with("WITH matched(rowid,source)") {
+                    if source.starts_with("WITH body_hits AS MATERIALIZED") {
                         sql = Some(source.into_owned());
                         break;
                     }
