@@ -179,6 +179,7 @@ impl Store {
             | "acknowledgeExecution"
             | "executionActive"
             | "configureExecutionProvider"
+            | "configureExecutionModel"
             | "applyExecutionEvents" => self.execution(request),
             "write" => self.write(request),
             "import" => self.import(request),

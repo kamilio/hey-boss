@@ -159,6 +159,53 @@ impl Store {
     }
     pub(super) fn execution(&mut self, v: &Value) -> Result<Value> {
         match string(v, "op")? {
+            "configureExecutionModel" => {
+                let id = string(v, "threadId")?;
+                let provider = string(v, "provider")?;
+                let model = string(v, "model")?;
+                let node = string(v, "nodeId")?;
+                let cwd = string(v, "cwd")?;
+                if !["codex", "claude"].contains(&provider)
+                    || model.is_empty()
+                    || model.len() > 512
+                    || model.starts_with('-')
+                    || model.chars().any(|c| c.is_whitespace() || c.is_control())
+                    || !v["route"].is_null()
+                    || !v["effort"].is_null()
+                {
+                    return Err(
+                        "Choose an exact model ID without a route or reasoning override".into(),
+                    );
+                }
+                let tx = self
+                    .db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if !can_configure_provider(&tx, id)? {
+                    return Err(
+                        "Only a fresh, inactive chat in an execution project can change model"
+                            .into(),
+                    );
+                }
+                let current: String =
+                    tx.query_row("SELECT provider FROM threads WHERE id=?1", [id], |r| {
+                        r.get(0)
+                    })?;
+                if current != provider {
+                    return Err(
+                        "The chat provider changed; reload its models before selecting".into(),
+                    );
+                }
+                let same_target: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM threads t JOIN execution_targets e ON e.project_id=t.project_id WHERE t.id=?1 AND e.node_id=?2 AND e.cwd=?3)",params![id,node,cwd],|r|r.get(0))?;
+                if !same_target {
+                    return Err(
+                        "The chat owning checkout changed; reload its models before selecting"
+                            .into(),
+                    );
+                }
+                tx.execute("UPDATE threads SET model=?2,effort=NULL,model_override=1 WHERE id=?1 AND model IS NOT ?2",params![id,model])?;
+                tx.commit()?;
+                self.thread(id)
+            }
             "configureExecutionProvider" => {
                 let id = string(v, "threadId")?;
                 let provider = string(v, "provider")?;
@@ -1118,6 +1165,64 @@ mod tests {
         }
     }
     #[test]
+    fn fresh_models_preserve_drafts_and_freeze_when_bound() {
+        let mut s = setup();
+        s.call(&json!({"op":"executionTargets","items":[{"id":"local-model","host":"local","node_id":"local-node","cwd":"/work/local","repository":"owner/local","title":"Local","local":true}]})).unwrap();
+        for (id, project) in [("local-model", "local-model"), ("remote-model", "target")] {
+            let (node, cwd) = if id == "local-model" {
+                ("local-node", "/work/local")
+            } else {
+                ("server-node", "/srv/repo")
+            };
+            s.call(&json!({"op":"write","threads":[{"id":id,"projectId":project,"title":"Unchanged","provider":"codex","model":"old","effort":"high","updatedAt":123}],"drafts":[{"threadId":id,"text":"Exact draft\n"}]})).unwrap();
+            for request in [
+                json!({"provider":"claude","model":"other"}),
+                json!({"provider":"codex","model":"bad model"}),
+                json!({"provider":"codex","model":"-flag"}),
+                json!({"provider":"codex","model":"new","route":"other"}),
+                json!({"provider":"codex","model":"new","effort":"high"}),
+            ] {
+                let mut request = request;
+                request["op"] = json!("configureExecutionModel");
+                request["threadId"] = json!(id);
+                request["nodeId"] = json!(node);
+                request["cwd"] = json!(cwd);
+                assert!(s.call(&request).is_err());
+            }
+            let request = json!({"op":"configureExecutionModel","threadId":id,"provider":"codex","model":"exact-new","nodeId":node,"cwd":cwd});
+            for (field, replacement) in [("nodeId", "replaced-node"), ("cwd", "/replaced/cwd")] {
+                let mut stale = request.clone();
+                stale[field] = json!(replacement);
+                assert!(
+                    s.call(&stale)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("checkout changed")
+                );
+            }
+            let changed = s.call(&request).unwrap();
+            assert_eq!(changed["thread"]["title"], "Unchanged");
+            assert_eq!(changed["thread"]["updatedAt"], 123);
+            assert_eq!(changed["thread"]["model"], "exact-new");
+            assert!(changed["thread"]["effort"].is_null());
+            assert_eq!(
+                s.call(&json!({"op":"draft","threadId":id})).unwrap()["text"],
+                "Exact draft\n"
+            );
+            let writes = s.db.total_changes();
+            assert_eq!(s.call(&request).unwrap(), changed);
+            assert_eq!(s.db.total_changes(), writes);
+            let execution = s
+                .call(&json!({"op":"bindExecution","threadId":id,"session":id}))
+                .unwrap();
+            assert_eq!(
+                execution["execution"]["launch"]["model"],
+                json!({"id":"exact-new"})
+            );
+            assert!(s.call(&request).is_err());
+        }
+    }
+    #[test]
     fn provider_capability_and_operation_reject_history_imports_children_and_activity() {
         let mut s = setup();
         s.call(&json!({"op":"write","projects":[{"id":"not-configured","title":"Plain project"}],"threads":[
@@ -1148,6 +1253,7 @@ mod tests {
         ] {
             let before = s.call(&json!({"op":"thread","id":id})).unwrap();
             assert_eq!(before["thread"]["canConfigureProvider"], false, "{id}");
+            assert!(s.call(&json!({"op":"configureExecutionModel","threadId":id,"provider":"codex","model":"new","nodeId":"server-node","cwd":"/srv/repo"})).is_err(), "{id}");
             assert!(
                 s.call(
                     &json!({"op":"configureExecutionProvider","threadId":id,"provider":"claude"})
