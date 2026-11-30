@@ -38,7 +38,9 @@ impl Fixture {
         }
     }
     fn call(&self, mut value: Value) -> std::io::Result<Value> {
-        value["session"] = json!("fixture-chat");
+        if value.get("session").is_none() {
+            value["session"] = json!("fixture-chat");
+        }
         agent_sessions::request(&self.root, &self.binary, &value)
     }
     fn inspect(&self) -> Value {
@@ -59,10 +61,13 @@ impl Fixture {
         }
     }
     fn settled(&self, key: &str) -> Value {
+        self.settled_session("fixture-chat", key)
+    }
+    fn settled_session(&self, session: &str, key: &str) -> Value {
         let end = Instant::now() + Duration::from_secs(15);
         loop {
             let value = self
-                .call(json!({"action":"inspect","request_id":key}))
+                .call(json!({"session":session,"action":"inspect","request_id":key}))
                 .unwrap();
             if !matches!(
                 value["receipt"]["status"].as_str(),
@@ -101,17 +106,105 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         if let Ok(db) = Connection::open(self.root.join("agent-sessions/sessions.db")) {
-            if let Ok((pid,identity,provider,provider_identity))=db.query_row("SELECT pid,process_start,provider_pid,provider_start FROM sessions WHERE id='fixture-chat'",[],|r|Ok((r.get::<_,Option<u32>>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<u32>>(2)?,r.get::<_,Option<String>>(3)?))) {
-                for (pid,identity,group) in [(pid,identity,false),(provider,provider_identity,true)] {
-                    if let (Some(pid),Some(identity))=(pid,identity) {
-                        if hey_boss::agents::process_identity(pid).as_deref()==Some(identity.as_str()) {
-                            unsafe {libc::kill(if group{-(pid as i32)}else{pid as i32},libc::SIGKILL);}
+            if let Ok(mut query) =
+                db.prepare("SELECT pid,process_start,provider_pid,provider_start FROM sessions")
+                && let Ok(rows) = query.query_map([], |r| {
+                    Ok((
+                        r.get::<_, Option<u32>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<u32>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })
+            {
+                for (pid, identity, provider, provider_identity) in rows.flatten() {
+                    for (pid, identity, group) in
+                        [(pid, identity, false), (provider, provider_identity, true)]
+                    {
+                        if let (Some(pid), Some(identity)) = (pid, identity) {
+                            if hey_boss::agents::process_identity(pid).as_deref()
+                                == Some(identity.as_str())
+                            {
+                                unsafe {
+                                    libc::kill(
+                                        if group { -(pid as i32) } else { pid as i32 },
+                                        libc::SIGKILL,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
             }
         }
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn different_native_ids_cannot_resume_a_live_provider_and_can_resume_after_stop() {
+    for provider in ["codex", "claude"] {
+        let f = Fixture::new(provider);
+        f.start("start", Value::Null);
+        f.call(json!({"action":"prompt","request_id":"hold","text":"hold"}))
+            .unwrap();
+        f.settled("hold");
+        let running = f.wait(|v| v["state"]["turn"].is_string());
+        let reference = running["state"]["session"].clone();
+        assert!(reference.is_object());
+        let start = |request_id: &str| json!({"session":"alias","action":"start","request_id":request_id,"launch":{"provider":provider,"cwd":f.root,"resume":reference}});
+        f.call(start("duplicate")).unwrap();
+        let rejected = f.settled_session("alias", "duplicate");
+        assert_eq!(rejected["receipt"]["status"], "failed", "{rejected}");
+        assert!(
+            rejected["receipt"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("already has a native owner")
+        );
+        assert_eq!(f.inspect()["owner"]["pid"], running["owner"]["pid"]);
+        assert_eq!(f.inspect()["state"]["turn"], running["state"]["turn"]);
+        let db = Connection::open(f.root.join("agent-sessions/sessions.db")).unwrap();
+        assert!(
+            db.query_row(
+                "SELECT provider_pid FROM sessions WHERE id='alias'",
+                [],
+                |r| r.get::<_, Option<u32>>(0)
+            )
+            .unwrap()
+            .is_none(),
+            "Rejected alias must never launch a provider"
+        );
+        let end = Instant::now() + Duration::from_secs(5);
+        while f
+            .call(json!({"session":"alias","action":"inspect"}))
+            .unwrap()["owner"]["alive"]
+            == true
+        {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        f.stop("stop");
+        f.call(start("after-stop")).unwrap();
+        assert_eq!(
+            f.settled_session("alias", "after-stop")["receipt"]["status"],
+            "completed"
+        );
+        f.call(json!({"session":"alias","action":"stop","request_id":"stop-alias"}))
+            .unwrap();
+        assert_eq!(
+            f.settled_session("alias", "stop-alias")["receipt"]["status"],
+            "completed"
+        );
+        let end = Instant::now() + Duration::from_secs(5);
+        while f
+            .call(json!({"session":"alias","action":"inspect"}))
+            .unwrap()["owner"]["alive"]
+            == true
+        {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 

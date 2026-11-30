@@ -107,6 +107,8 @@ fn database(dir: &Path) -> Result<Connection> {
             id TEXT PRIMARY KEY, launch TEXT NOT NULL, state TEXT NOT NULL DEFAULT '{}',
             phase TEXT NOT NULL DEFAULT 'starting', pid INTEGER, process_start TEXT,
             provider_pid INTEGER, provider_start TEXT, error TEXT);
+        CREATE INDEX IF NOT EXISTS sessions_provider_reference ON sessions(
+            json_extract(state,'$.session.provider'),json_extract(state,'$.session.id'));
         CREATE TABLE IF NOT EXISTS commands (
             sequence INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL,
             request_id TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL,
@@ -136,6 +138,57 @@ fn alive(pid: Option<u32>, identity: Option<&str>) -> bool {
     pid.zip(identity).is_some_and(|(pid, identity)| {
         crate::agents::process_identity(pid).as_deref() == Some(identity)
     })
+}
+fn claim_provider(
+    db: &Connection,
+    dir: &Path,
+    id: &str,
+    reference: Option<&SessionRef>,
+    held: &mut Option<(Provider, String, File)>,
+) -> Result<()> {
+    let Some(reference) = reference else {
+        return Ok(());
+    };
+    if let Some((provider, session, _)) = held {
+        if *provider == reference.provider && *session == reference.id {
+            return Ok(());
+        }
+        return Err(invalid("Provider changed its owned session identity").into());
+    }
+    let identity = serde_json::to_string(&(reference.provider, &reference.id))?;
+    let guard = lock(dir, &identity, "provider-owner", false).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            invalid("This provider session already has a native owner on this machine")
+        } else {
+            error
+        }
+    })?;
+    // A dead owner releases its lock, but its provider can still be running.
+    // Only that original native session may recover and clean up its process.
+    let mut query = db.prepare("SELECT id,pid,process_start,provider_pid,provider_start,phase FROM sessions WHERE json_extract(state,'$.session.provider')=?1 AND json_extract(state,'$.session.id')=?2 AND id!=?3")?;
+    let mut rows = query.query(params![reference.provider.name(), reference.id, id])?;
+    while let Some(row) = rows.next()? {
+        let owner_pid = row.get(1)?;
+        let owner_identity: Option<String> = row.get(2)?;
+        let provider_pid = row.get(3)?;
+        let provider_identity: Option<String> = row.get(4)?;
+        let phase: String = row.get(5)?;
+        if phase != "starting" && alive(owner_pid, owner_identity.as_deref())
+            || alive(provider_pid, provider_identity.as_deref())
+            || provider_pid
+                .map(process_group_exists)
+                .transpose()?
+                .unwrap_or(false)
+        {
+            let owner: String = row.get(0)?;
+            return Err(invalid(&format!(
+                "This provider session is still owned by native session {owner}; resume that session"
+            ))
+            .into());
+        }
+    }
+    *held = Some((reference.provider, reference.id.clone(), guard));
+    Ok(())
 }
 fn owner(db: &Connection, id: &str) -> Result<Value> {
     let (pid, start): (Option<u32>, Option<String>) = db.query_row(
@@ -459,30 +512,42 @@ fn recover_provider(db: &Connection, id: &str) -> Result<()> {
         }
     }
     // A vanished leader can leave tools behind. Never signal a potentially reused group.
+    if process_group_exists(pid)? {
+        return Err(
+            invalid("Previous provider tools are still running; session was not resumed").into(),
+        );
+    }
+    Ok(())
+}
+fn process_group_exists(pid: u32) -> io::Result<bool> {
     let output = Command::new("ps").args(["-axo", "pgid=,stat="]).output()?;
     if !output.status.success() {
-        return Err(invalid("Cannot verify previous provider process group").into());
+        return Err(invalid("Cannot verify previous provider process group"));
     }
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let mut parts = line.split_whitespace();
         if parts.next().and_then(|s| s.parse::<u32>().ok()) == Some(pid)
             && parts.next().is_some_and(|s| !s.starts_with('Z'))
         {
-            return Err(invalid(
-                "Previous provider tools are still running; session was not resumed",
-            )
-            .into());
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 fn event(db: &Connection, id: &str, value: &Value) -> Result<()> {
     db.execute("INSERT INTO events(session,sequence,event) SELECT ?1,coalesce(max(sequence),0)+1,?2 FROM events WHERE session=?1",params![id,value.to_string()])?;
     Ok(())
 }
-fn launch(db: &Connection, id: &str, value: Value) -> Result<AgentSession> {
-    recover_provider(db, id)?;
+fn launch(
+    db: &Connection,
+    dir: &Path,
+    id: &str,
+    value: Value,
+    ownership: &mut Option<(Provider, String, File)>,
+) -> Result<AgentSession> {
     let selection: Selection = serde_json::from_value(value)?;
+    claim_provider(db, dir, id, selection.resume.as_ref(), ownership)?;
+    recover_provider(db, id)?;
     let agent = AgentSession::launch_recorded(selection.launch()?, |pid| {
         let start = crate::agents::process_identity(pid)
             .ok_or_else(|| invalid("Cannot verify provider identity"))?;
@@ -493,10 +558,21 @@ fn launch(db: &Connection, id: &str, value: Value) -> Result<AgentSession> {
         .map_err(io::Error::other)?;
         Ok(())
     })?;
+    claim_provider(db, dir, id, agent.state().session.as_ref(), ownership)?;
     Ok(agent)
 }
-fn save(db: &Connection, id: &str, agent: &AgentSession, phase: &str, goal: &Value) -> Result<()> {
-    let mut state = serde_json::to_value(agent.state())?;
+fn save(
+    db: &Connection,
+    dir: &Path,
+    id: &str,
+    agent: &AgentSession,
+    phase: &str,
+    goal: &Value,
+    ownership: &mut Option<(Provider, String, File)>,
+) -> Result<()> {
+    let snapshot = agent.state();
+    claim_provider(db, dir, id, snapshot.session.as_ref(), ownership)?;
+    let mut state = serde_json::to_value(snapshot)?;
     // Claude confirms a resumed session only after its first prompt. Preserve
     // the last confirmed reference even when this process has not echoed it yet.
     if state["session"].is_null() {
@@ -579,6 +655,7 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
     drop(startup);
     let phase: String =
         db.query_row("SELECT phase FROM sessions WHERE id=?1", [id], |r| r.get(0))?;
+    let mut provider_ownership = None;
     let mut agent = None;
     let saved: String =
         db.query_row("SELECT state FROM sessions WHERE id=?1", [id], |r| r.get(0))?;
@@ -592,7 +669,7 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
         let saved: Value = serde_json::from_str(&state)?;
         selection["resume"] = saved["session"].clone();
         goal = saved["goal"].clone();
-        agent = Some(launch(&db, id, selection)?);
+        agent = Some(launch(&db, &dir, id, selection, &mut provider_ownership)?);
     }
     let mut activity = Instant::now();
     let mut shutdown_guard = None;
@@ -617,7 +694,14 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
                         db.query_row("SELECT launch FROM sessions WHERE id=?1", [id], |r| {
                             r.get(0)
                         })?;
-                    launch(&db, id, serde_json::from_str(&saved)?).map(|started| {
+                    launch(
+                        &db,
+                        &dir,
+                        id,
+                        serde_json::from_str(&saved)?,
+                        &mut provider_ownership,
+                    )
+                    .map(|started| {
                         agent = Some(started);
                         json!({})
                     })
@@ -672,6 +756,7 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
             if let Some(agent) = &agent {
                 save(
                     &tx,
+                    &dir,
                     id,
                     agent,
                     if agent.state().outcome_uncertain {
@@ -682,6 +767,7 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
                         "ready"
                     },
                     &goal,
+                    &mut provider_ownership,
                 )?;
             }
             event(
@@ -766,6 +852,7 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
                 }
                 save(
                     &tx,
+                    &dir,
                     id,
                     agent,
                     if idle {
@@ -778,6 +865,7 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
                         "ready"
                     },
                     &goal,
+                    &mut provider_ownership,
                 )?;
                 tx.commit()?;
             }
@@ -817,6 +905,7 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
         [id],
     )?;
     tx.commit()?;
+    drop(provider_ownership);
     drop(shutdown_guard);
     Ok(())
 }
@@ -847,6 +936,65 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn provider_reference_lock_serializes_starting_aliases_and_releases_after_owner_exit() {
+        let f = Fixture::new();
+        let db = f.db();
+        let dir = f.0.join("agent-sessions");
+        let reference: SessionRef =
+            serde_json::from_value(json!({"provider":"codex","id":"shared","path":null})).unwrap();
+        let state = json!({"session":reference}).to_string();
+        db.execute("UPDATE sessions SET phase='starting',state=?1", [&state])
+            .unwrap();
+        db.execute("INSERT INTO sessions(id,launch,state,phase,pid,process_start) SELECT 'alias',launch,state,phase,pid,process_start FROM sessions WHERE id='chat'", []).unwrap();
+        let mut first = None;
+        claim_provider(&db, &dir, "chat", Some(&reference), &mut first).unwrap();
+        // Repeated state saves keep the same lock instead of acquiring it again.
+        claim_provider(&db, &dir, "chat", Some(&reference), &mut first).unwrap();
+        let mut second = None;
+        assert!(
+            claim_provider(&db, &dir, "alias", Some(&reference), &mut second)
+                .unwrap_err()
+                .to_string()
+                .contains("already has a native owner")
+        );
+        drop(first);
+        claim_provider(&db, &dir, "alias", Some(&reference), &mut second).unwrap();
+        let mut other_provider = None;
+        let mut claude = reference.clone();
+        claude.provider = Provider::Claude;
+        claim_provider(&db, &dir, "other", Some(&claude), &mut other_provider).unwrap();
+    }
+    #[test]
+    fn provider_reference_claim_rejects_orphaned_provider_and_old_live_owner() {
+        let f = Fixture::new();
+        let db = f.db();
+        let dir = f.0.join("agent-sessions");
+        let reference: SessionRef =
+            serde_json::from_value(json!({"provider":"codex","id":"shared","path":null})).unwrap();
+        db.execute(
+            "UPDATE sessions SET state=?1",
+            [json!({"session":reference}).to_string()],
+        )
+        .unwrap();
+        let mut alias = None;
+        assert!(
+            claim_provider(&db, &dir, "alias", Some(&reference), &mut alias)
+                .unwrap_err()
+                .to_string()
+                .contains("native session chat")
+        );
+        db.execute("UPDATE sessions SET provider_pid=pid,provider_start=process_start,pid=NULL,process_start=NULL", []).unwrap();
+        assert!(
+            claim_provider(&db, &dir, "alias", Some(&reference), &mut alias)
+                .unwrap_err()
+                .to_string()
+                .contains("native session chat")
+        );
+        // Its original native identity remains eligible for the existing recovery path.
+        let mut original = None;
+        claim_provider(&db, &dir, "chat", Some(&reference), &mut original).unwrap();
     }
     #[test]
     fn agent_sessions_dedupe_ignores_fleet_envelopes_but_rejects_changed_input() {
