@@ -9,6 +9,7 @@ final class SearchTextFieldCell: NSTextFieldCell {
     }()
     override func fieldEditor(for controlView: NSView) -> NSTextView? {
         editor.optionArrowsNavigateResults = controlView is PickerSearchField.Field
+        editor.sidebarSearch = controlView as? SidebarSearchField.Field
         editor.markedTextChanged = markedTextChanged
         return editor
     }
@@ -20,6 +21,7 @@ final class SearchTextFieldCell: NSTextFieldCell {
     }
     private final class Editor: NSTextView {
         var optionArrowsNavigateResults = false
+        weak var sidebarSearch: SidebarSearchField.Field?
         var markedTextChanged: ((String) -> Void)?
         private var unmarkingText = false
         override func unmarkText() {
@@ -36,6 +38,7 @@ final class SearchTextFieldCell: NSTextFieldCell {
             if !unmarkingText && !previous.isEqual(to: self.string) { markedTextChanged?(NSString(string: self.string) as String) }
         }
         override func keyDown(with event: NSEvent) {
+            if sidebarSearch?.handleNavigation(event) == true { return }
             // AppKit otherwise commits marked text before traversing to the previous key view.
             if hasMarkedText(), event.keyCode == 48,
                event.modifierFlags.intersection([.command, .control, .option, .shift]) == [.shift] { return }

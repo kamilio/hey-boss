@@ -182,6 +182,119 @@ final class SidebarSearchTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === editor)
     }
 
+    @MainActor func testSidebarModifierArrowsAndEnterKeepSearchRoutingAndComposition() async throws {
+        _ = NSApplication.shared
+        let store = try await HistoryStore(path: ":memory:")
+        try await store.write(["projects": [["id": "p", "title": "Project"]], "threads": [
+            ["id": "original", "projectId": "p", "title": "Original", "provider": "codex"],
+        ] + (0..<3).map { ["id": "t\($0)", "projectId": "p", "title": "Match \($0)", "provider": "codex", "updatedAt": 3 - $0] as [String: Any] }])
+        let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
+        var sent = 0
+        conversation.actions.send = { _, _, _ in sent += 1 }
+        await navigation.refresh(); await conversation.open("original"); navigation.selectedThreadID = "original"
+        conversation.draft = "Keep this unsent draft"
+        XCTAssertTrue(conversation.canSend, "The fixture must be capable of exposing accidental composer submission")
+        try await conversation.flushDrafts()
+        let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
+        window.makeKeyAndOrderFront(nil); defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle(_ milliseconds: Int = 80) async throws {
+            try await Task.sleep(for: .milliseconds(milliseconds)); window.contentView?.layoutSubtreeIfNeeded(); window.displayIfNeeded()
+        }
+        try await settle(220)
+        let content = try XCTUnwrap(window.contentView)
+        let field = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
+        func search(_ query: String = "Match") async throws -> (NSTextView, NSTableView?) {
+            XCTAssertTrue(window.makeFirstResponder(field))
+            let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+            editor.insertText(query, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            try await settle(220)
+            return (editor, descendants(content).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "sidebar-search-results" })
+        }
+        func key(_ characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) async throws {
+            let composing = (window.firstResponder as? NSTextView)?.hasMarkedText() == true
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
+            NSApp.postEvent(event, atStart: true)
+            let next = try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: .distantPast, inMode: .default, dequeue: true))
+            if modifiers.contains(.command) {
+                let handled = window.performKeyEquivalent(with: next)
+                if !composing { XCTAssertTrue(handled, "Sidebar search must own Command navigation: key=\(code) modifiers=\(modifiers)") }
+                if !handled { NSApp.sendEvent(next) }
+            } else { NSApp.sendEvent(next) }
+            try await settle()
+        }
+        let modifiers: [NSEvent.ModifierFlags] = [[], .option, .shift, .command, .control, [.option, .shift], [.command, .option], [.control, .option]]
+        let (editor, initial) = try await search(), table = try XCTUnwrap(initial)
+        XCTAssertEqual(navigation.searchResults.map(\.id), ["t0", "t1", "t2"])
+        let revision = navigation.searchResultsRevision, caret = NSRange(location: 2, length: 2)
+        for flags in modifiers {
+            for (down, expected) in [(false, 2), (true, 0), (true, 1), (false, 0)] {
+                editor.setSelectedRange(caret)
+                try await key(down ? "\u{f701}" : "\u{f700}", code: down ? 125 : 126, modifiers: flags)
+                XCTAssertEqual(table.selectedRow, expected, "Arrow modifiers: \(flags)")
+                XCTAssertEqual(editor.string, "Match"); XCTAssertEqual(editor.selectedRange(), caret)
+                XCTAssertEqual(navigation.search, "Match"); XCTAssertEqual(navigation.searchResultsRevision, revision)
+                XCTAssertTrue(window.firstResponder === editor)
+                XCTAssertEqual(conversation.thread?.id, "original"); XCTAssertEqual(conversation.draft, "Keep this unsent draft")
+                XCTAssertEqual(sent, 0)
+            }
+        }
+        for flags in modifiers {
+            for code: UInt16 in [36, 76] {
+                let (input, result) = try await search()
+                let resultTable = try XCTUnwrap(result)
+                resultTable.selectRowIndexes(IndexSet(integer: code == 36 ? 1 : 2), byExtendingSelection: false)
+                try await settle()
+                input.setSelectedRange(caret)
+                try await key(code == 76 ? "\u{3}" : "\r", code: code, modifiers: code == 76 ? flags.union(.numericPad) : flags)
+                XCTAssertEqual(conversation.thread?.id, code == 36 ? "t1" : "t2", "Enter opens the highlighted result: key=\(code) modifiers=\(flags)")
+                XCTAssertEqual(navigation.search, "", "Opening a result restores the catalog")
+                XCTAssertEqual(sent, 0, "Modified Enter in sidebar search must never send a composer draft")
+            }
+        }
+        await conversation.open("original"); navigation.selectedThreadID = "original"; try await settle()
+        XCTAssertEqual(conversation.draft, "Keep this unsent draft")
+        let (pendingEditor, _) = try await search()
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
+        defer { release.signal() }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        pendingEditor.insertText("Absent", replacementRange: NSRange(location: 0, length: pendingEditor.string.utf16.count))
+        try await settle(220)
+        XCTAssertFalse(navigation.searchResultsCurrent)
+        for flags in modifiers {
+            try await key("\r", code: 36, modifiers: flags)
+            XCTAssertEqual(conversation.thread?.id, "original", "Pending search must not activate a stale result")
+            XCTAssertEqual(navigation.search, "Absent"); XCTAssertTrue(window.firstResponder === pendingEditor)
+            XCTAssertEqual(sent, 0)
+        }
+        release.signal(); await held.value; try await settle(220)
+        XCTAssertTrue(navigation.searchResultsCurrent); XCTAssertTrue(navigation.searchResults.isEmpty)
+        for flags in modifiers {
+            for code: UInt16 in [36, 76] {
+                try await key(code == 76 ? "\u{3}" : "\r", code: code, modifiers: code == 76 ? flags.union(.numericPad) : flags)
+                XCTAssertEqual(conversation.thread?.id, "original"); XCTAssertEqual(navigation.search, "Absent")
+                XCTAssertTrue(window.firstResponder === pendingEditor); XCTAssertEqual(sent, 0)
+            }
+        }
+        let (composingEditor, composingResults) = try await search(), composingTable = try XCTUnwrap(composingResults)
+        composingTable.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false); try await settle()
+        for flags in modifiers {
+            for (characters, code): (String, UInt16) in [("\u{f700}", 126), ("\u{f701}", 125), ("\r", 36), ("\u{3}", 76)] {
+                composingEditor.setMarkedText("Match", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: 0, length: composingEditor.string.utf16.count))
+                XCTAssertTrue(composingEditor.hasMarkedText())
+                try await key(characters, code: code, modifiers: code == 76 ? flags.union(.numericPad) : flags)
+                XCTAssertEqual(composingTable.selectedRow, 1, "Composition owns navigation: key=\(code) modifiers=\(flags)")
+                XCTAssertEqual(navigation.search, composingEditor.string, "Native composition changes must remain published to search")
+                XCTAssertEqual(conversation.thread?.id, "original")
+                XCTAssertTrue(window.firstResponder === composingEditor); XCTAssertEqual(sent, 0)
+                composingEditor.unmarkText()
+            }
+        }
+        try await key("\u{1b}", code: 53)
+        XCTAssertEqual(navigation.search, ""); XCTAssertEqual(conversation.draft, "Keep this unsent draft")
+    }
+
     @MainActor func testFocusAndMarkedTextSurviveViewUpdates() async throws {
         _ = NSApplication.shared
         var text = "Match", focused = false

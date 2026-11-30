@@ -34,6 +34,21 @@ struct SidebarSearchField: NSViewRepresentable {
     }
     final class Field: NSTextField {
         var didFocus: (() -> Void)?
+        func handleNavigation(_ event: NSEvent) -> Bool {
+            guard event.type == .keyDown, event.window === window,
+                  let editor = currentEditor() as? NSTextView, window?.firstResponder === editor, !editor.hasMarkedText() else { return false }
+            let command: Selector
+            switch event.keyCode {
+            case 125: command = #selector(NSResponder.moveDown(_:))
+            case 126: command = #selector(NSResponder.moveUp(_:))
+            case 36, 76: command = #selector(NSResponder.insertNewline(_:))
+            default: return false
+            }
+            return delegate?.control?(self, textView: editor, doCommandBy: command) == true
+        }
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            handleNavigation(event) || super.performKeyEquivalent(with: event)
+        }
         override func becomeFirstResponder() -> Bool {
             let accepted = super.becomeFirstResponder()
             if accepted { didFocus?() }
