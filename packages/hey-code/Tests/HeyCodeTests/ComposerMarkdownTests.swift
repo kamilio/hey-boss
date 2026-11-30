@@ -119,6 +119,86 @@ final class ComposerMarkdownTests: XCTestCase {
         }
     }
 
+    @MainActor func testInlineCodePaddingKeepsSourceHitTestingAndLineHeight() throws {
+        _ = NSApplication.shared
+        let editor = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        editor.textContainerInset = .zero; editor.textContainer?.lineFragmentPadding = 0
+        let paragraph = NSMutableParagraphStyle(); paragraph.minimumLineHeight = 22.75; paragraph.maximumLineHeight = 22.75
+        editor.typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .baselineOffset: 3]
+        let markdown = ComposerMarkdown(); markdown.attach(to: editor)
+        editor.string = "before `swift λ🦀 test` after"; markdown.finishEditing()
+        let source = editor.string, span = try XCTUnwrap(markdown.spans.first)
+        let layout = try XCTUnwrap(editor.layoutManager), container = try XCTUnwrap(editor.textContainer)
+        let font = try XCTUnwrap(editor.textStorage?.attribute(.font, at: span.body.location, effectiveRange: nil) as? NSFont)
+        for active in [false, true, false] {
+            markdown.updateSelection(NSRange(location: active ? span.body.location + 2 : 0, length: 0), composing: false)
+            layout.ensureLayout(for: container)
+            for marker in [span.opening, span.closing] {
+                let glyph = layout.glyphIndexForCharacter(at: marker.location)
+                XCTAssertTrue(layout.propertyForGlyph(at: glyph).contains(.controlCharacter))
+                let x = layout.location(forGlyphAt: glyph).x, next = layout.location(forGlyphAt: glyph + 1).x
+                XCTAssertEqual(next - x, 3.22 + (active ? ("`" as NSString).size(withAttributes: [.font: font]).width : 0), accuracy: 0.01)
+                if !active {
+                    for fraction in [0.1, 0.9] {
+                        let hit = layout.characterIndex(for: NSPoint(x: x + (next - x) * fraction, y: 10), in: container, fractionOfDistanceBetweenInsertionPoints: nil)
+                        XCTAssertEqual(hit, marker == span.opening ? span.body.location : NSMaxRange(span.body), "Code padding must lead to its body, without an invisible syntax caret stop")
+                    }
+                }
+            }
+            XCTAssertNil(editor.textStorage?.attribute(.backgroundColor, at: span.body.location, effectiveRange: nil), "Code uses the padded rounded background, not a rectangular glyph background")
+            XCTAssertEqual(editor.string, source)
+        }
+        container.widthTracksTextView = false
+        for width: CGFloat in [45, 60, 90, 120, 400] {
+            container.containerSize = NSSize(width: width, height: 300)
+            layout.ensureLayout(for: container)
+            layout.enumerateLineFragments(forGlyphRange: NSRange(location: 0, length: layout.numberOfGlyphs)) { rect, _, _, _, _ in
+                XCTAssertEqual(rect.height, 22.75, accuracy: 0.01, "Code padding must not increase the reference line height")
+            }
+            let bitmap = try XCTUnwrap(editor.bitmapImageRepForCachingDisplay(in: editor.bounds))
+            editor.cacheDisplay(in: editor.bounds, to: bitmap)
+            XCTAssertEqual(editor.string, source)
+        }
+    }
+
+    @MainActor func testCodeLayoutKeepsNativeTabsControlsAndBidirectionalText() throws {
+        _ = NSApplication.shared
+        let prefix = "one\ttwo\nthree\u{2028}four\u{000B}five\u{200B}six\n"
+        func editor() -> NSTextView {
+            let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+            view.textContainerInset = .zero; view.textContainer?.lineFragmentPadding = 0
+            let paragraph = NSMutableParagraphStyle(); paragraph.minimumLineHeight = 22.75; paragraph.maximumLineHeight = 22.75
+            view.typingAttributes = [.font: NSFont.systemFont(ofSize: 14), .paragraphStyle: paragraph, .baselineOffset: 3]
+            return view
+        }
+        let rich = editor(), stock = editor(), markdown = ComposerMarkdown(); markdown.attach(to: rich)
+        for suffix in ["before `code` after", "לפני `קוד` אחרי", "قبل `swift λ🦀` بعد"] {
+            let source = prefix + suffix
+            rich.string = source; markdown.finishEditing(); stock.string = source
+            let layout = try XCTUnwrap(rich.layoutManager), native = try XCTUnwrap(stock.layoutManager)
+            let container = try XCTUnwrap(rich.textContainer)
+            native.ensureLayout(for: try XCTUnwrap(stock.textContainer))
+            for selection in [0, try XCTUnwrap(markdown.spans.first).body.location] {
+                markdown.updateSelection(NSRange(location: selection, length: 0), composing: false)
+                layout.ensureLayout(for: container)
+                for index in 0..<prefix.utf16.count {
+                    let glyph = layout.glyphIndexForCharacter(at: index), control = native.glyphIndexForCharacter(at: index)
+                    XCTAssertEqual(layout.location(forGlyphAt: glyph), native.location(forGlyphAt: control), "Tabs and control glyphs must keep native spacing")
+                    XCTAssertEqual(layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil), native.lineFragmentRect(forGlyphAt: control, effectiveRange: nil))
+                }
+                for y in stride(from: CGFloat(0), through: layout.usedRect(for: container).maxY, by: 10) {
+                    for x in stride(from: CGFloat(0), through: CGFloat(400), by: 10) {
+                        let hit = layout.characterIndex(for: NSPoint(x: x, y: y), in: container, fractionOfDistanceBetweenInsertionPoints: nil)
+                        XCTAssertTrue((0...source.utf16.count).contains(hit), "Bidirectional hit testing must keep source offsets valid")
+                    }
+                }
+                let bitmap = try XCTUnwrap(rich.bitmapImageRepForCachingDisplay(in: rich.bounds))
+                rich.cacheDisplay(in: rich.bounds, to: bitmap)
+                XCTAssertEqual(rich.string, source)
+            }
+        }
+    }
+
     @MainActor func testNativeShortcutsCopyUndoCompositionAndMouseSelection() async throws {
         let fixture = try await makeEditor(); defer { fixture.window.close() }
         let (window, model, editor) = fixture
@@ -260,7 +340,7 @@ final class ComposerMarkdownTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         for (name, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
             window.appearance = NSAppearance(named: appearance)
-            for (state, cursor) in [("resting", model.draft.utf16.count), ("editing", (model.draft as NSString).range(of: "native").location + 3)] {
+            for (state, cursor) in [("resting", model.draft.utf16.count), ("editing", (model.draft as NSString).range(of: "native").location + 3), ("code-editing", (model.draft as NSString).range(of: "swift").location + 3)] {
                 try await Task.sleep(for: .milliseconds(120))
                 editor.setSelectedRange(NSRange(location: cursor, length: 0))
                 try await Task.sleep(for: .milliseconds(80))

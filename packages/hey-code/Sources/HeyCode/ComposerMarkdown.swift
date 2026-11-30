@@ -256,23 +256,22 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
         let offsets = boundaries.sorted()
         for (start, end) in zip(offsets, offsets.dropFirst()) {
             let part = NSRange(location: start, length: end - start), active = intersecting(NSRange(location: start, length: 0))
-            var font = NSFont.systemFont(ofSize: 14), strike = false, code = false
+            var font = NSFont.systemFont(ofSize: 14), strike = false
             for span in active where NSLocationInRange(start, span.body) {
                 switch span.mark {
                 case .bold: font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
                 case .italic: font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask)
                 case .strike: strike = true
-                case .code: font = .monospacedSystemFont(ofSize: 12.88, weight: .regular); code = true
+                case .code: font = .monospacedSystemFont(ofSize: 12.88, weight: .regular)
                 }
             }
             var color = CodeColor.text
             for span in active where NSLocationInRange(start, span.opening) || NSLocationInRange(start, span.closing) {
-                if span.mark == .code { font = .monospacedSystemFont(ofSize: 12.88, weight: .regular); code = true }
-                else { font = .systemFont(ofSize: 14); color = CodeColor.mutedText.withAlphaComponent(0.75); strike = false; code = false }
+                if span.mark == .code { font = .monospacedSystemFont(ofSize: 12.88, weight: .regular) }
+                else { font = .systemFont(ofSize: 14); color = CodeColor.mutedText.withAlphaComponent(0.75); strike = false }
             }
             var desired: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
             if strike { desired[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-            if code { desired[.backgroundColor] = CodeColor.mutedText.withAlphaComponent(0.12) }
             storage.enumerateAttributes(in: part, options: .longestEffectiveRangeNotRequired) { current, run, _ in
                 for key: NSAttributedString.Key in [.font, .foregroundColor, .strikethroughStyle, .backgroundColor] {
                     if let value = desired[key] {
@@ -319,26 +318,91 @@ final class ComposerMarkdown: NSObject, NSTextStorageDelegate, NSLayoutManagerDe
     }
 
     func layoutManager(_ layoutManager: NSLayoutManager, shouldGenerateGlyphs glyphs: UnsafePointer<CGGlyph>, properties props: UnsafePointer<NSLayoutManager.GlyphProperty>, characterIndexes indexes: UnsafePointer<Int>, font: NSFont, forGlyphRange range: NSRange) -> Int {
-        guard !markers.isEmpty else { return 0 }
+        guard range.length > 0, !markers.isEmpty else { return 0 }
         var properties = Array(UnsafeBufferPointer(start: props, count: range.length))
+        let characterIndexes = UnsafeBufferPointer(start: indexes, count: range.length)
+        let first = characterIndexes.min()!, last = characterIndexes.max()!
+        let codeMarkers = Set(intersecting(NSRange(location: first, length: last - first + 1)).filter { $0.mark == .code }.flatMap { [$0.opening.location, $0.closing.location] })
         var marker = 0, upper = markers.count
         while marker < upper {
             let middle = (marker + upper) / 2
-            if NSMaxRange(markers[middle]) <= indexes[0] { marker = middle + 1 } else { upper = middle }
+            if NSMaxRange(markers[middle]) <= first { marker = middle + 1 } else { upper = middle }
         }
         for i in properties.indices {
+            while marker > 0, NSMaxRange(markers[marker - 1]) > indexes[i] { marker -= 1 }
             while marker < markers.count, NSMaxRange(markers[marker]) <= indexes[i] { marker += 1 }
-            if marker < markers.count, NSLocationInRange(indexes[i], markers[marker]), !revealed.contains(markers[marker]) { properties[i] = .null }
+            if codeMarkers.contains(indexes[i]) { properties[i] = .controlCharacter }
+            else if marker < markers.count, NSLocationInRange(indexes[i], markers[marker]), !revealed.contains(markers[marker]) { properties[i] = .null }
         }
         properties.withUnsafeBufferPointer { layoutManager.setGlyphs(glyphs, properties: $0.baseAddress!, characterIndexes: indexes, font: font, forGlyphRange: range) }
         return range.length
     }
 
+    private func codeSpan(at index: Int) -> Span? {
+        intersecting(NSRange(location: index, length: 0)).first { $0.mark == .code && ($0.opening.location == index || $0.closing.location == index) }
+    }
+
+    func layoutManager(_ layoutManager: NSLayoutManager, shouldUse action: NSLayoutManager.ControlCharacterAction, forControlCharacterAt index: Int) -> NSLayoutManager.ControlCharacterAction {
+        codeSpan(at: index) == nil ? action : .whitespace
+    }
+
+    func layoutManager(_ layoutManager: NSLayoutManager, boundingBoxForControlGlyphAt glyph: Int, for container: NSTextContainer, proposedLineFragment rect: NSRect, glyphPosition position: NSPoint, characterIndex index: Int) -> NSRect {
+        guard let span = codeSpan(at: index), let font = layoutManager.textStorage?.attribute(.font, at: index, effectiveRange: nil) as? NSFont else { return .zero }
+        let advance = revealed.contains(span.opening) ? ("`" as NSString).size(withAttributes: [.font: font]).width : 0
+        // The source backticks reserve native caret positions and the reference's .25em padding.
+        return NSRect(x: 0, y: 0, width: font.pointSize * 0.25 + advance, height: 0)
+    }
+
     /// AppKit otherwise divides the last visible glyph among its following null markers.
     final class Layout: NSLayoutManager {
+        override func drawBackground(forGlyphRange range: NSRange, at origin: NSPoint) {
+            if range.length > 0, let markdown = delegate as? ComposerMarkdown, let storage = textStorage {
+                let characters = characterRange(forGlyphRange: range, actualGlyphRange: nil)
+                for span in markdown.intersecting(characters) where span.mark == .code {
+                    guard let font = storage.attribute(.font, at: span.body.location, effectiveRange: nil) as? NSFont else { continue }
+                    let visible = glyphRange(forCharacterRange: NSIntersectionRange(span.range, characters), actualCharacterRange: nil)
+                    guard visible.length > 0 else { continue }
+                    enumerateLineFragments(forGlyphRange: visible) { line, _, container, lineGlyphs, _ in
+                        let lineCharacters = self.characterRange(forGlyphRange: lineGlyphs, actualGlyphRange: nil)
+                        let part = self.glyphRange(forCharacterRange: NSIntersectionRange(span.range, lineCharacters), actualCharacterRange: nil)
+                        let bounds = self.boundingRect(forGlyphRange: part, in: container)
+                        let offset = (storage.attribute(.baselineOffset, at: span.body.location, effectiveRange: nil) as? NSNumber)?.doubleValue ?? 0
+                        let baseline = line.minY + self.location(forGlyphAt: part.location).y - offset
+                        let pill = NSRect(x: bounds.minX + origin.x, y: baseline - font.ascender - font.pointSize * 0.05 + origin.y, width: bounds.width, height: font.ascender - font.descender + font.pointSize * 0.1)
+                        CodeColor.mutedText.withAlphaComponent(0.12).setFill()
+                        NSBezierPath(roundedRect: pill, xRadius: font.pointSize * 0.3, yRadius: font.pointSize * 0.3).fill()
+                    }
+                }
+            }
+            super.drawBackground(forGlyphRange: range, at: origin)
+        }
+
+        override func drawGlyphs(forGlyphRange range: NSRange, at origin: NSPoint) {
+            super.drawGlyphs(forGlyphRange: range, at: origin)
+            guard range.length > 0, let markdown = delegate as? ComposerMarkdown, let storage = textStorage else { return }
+            let characters = characterRange(forGlyphRange: range, actualGlyphRange: nil)
+            for span in markdown.intersecting(characters) where span.mark == .code && markdown.revealed.contains(span.opening) {
+                for marker in [span.opening, span.closing] where NSLocationInRange(marker.location, characters) {
+                    let glyph = glyphIndexForCharacter(at: marker.location)
+                    guard NSLocationInRange(glyph, range), let font = storage.attribute(.font, at: marker.location, effectiveRange: nil) as? NSFont else { continue }
+                    let line = lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil), position = location(forGlyphAt: glyph)
+                    let offset = (storage.attribute(.baselineOffset, at: marker.location, effectiveRange: nil) as? NSNumber)?.doubleValue ?? 0
+                    let point = NSPoint(x: line.minX + position.x + origin.x + (marker == span.opening ? font.pointSize * 0.25 : 0), y: line.minY + position.y - offset - font.ascender + origin.y)
+                    let selected = markdown.editor.map { NSLocationInRange(marker.location, $0.selectedRange()) } ?? false
+                    let color = selected ? markdown.editor?.selectedTextAttributes[.foregroundColor] as? NSColor : nil
+                    ("`" as NSString).draw(at: point, withAttributes: [.font: font, .foregroundColor: color ?? CodeColor.text])
+                }
+            }
+        }
+
         override func characterIndex(for point: NSPoint, in container: NSTextContainer, fractionOfDistanceBetweenInsertionPoints fraction: UnsafeMutablePointer<CGFloat>?) -> Int {
             var distance: CGFloat = 0
             let glyph = glyphIndex(for: point, in: container, fractionOfDistanceThroughGlyph: &distance)
+            if glyph < numberOfGlyphs, let markdown = delegate as? ComposerMarkdown,
+               let span = markdown.codeSpan(at: characterIndexForGlyph(at: glyph)), !markdown.revealed.contains(span.opening) {
+                fraction?.pointee = 0
+                return characterIndexForGlyph(at: glyph) == span.opening.location ? span.body.location : NSMaxRange(span.body)
+            }
             if glyph + 1 < numberOfGlyphs, propertyForGlyph(at: glyph + 1).contains(.null), let storage = textStorage {
                 let index = characterIndexForGlyph(at: glyph)
                 if index < storage.length {
