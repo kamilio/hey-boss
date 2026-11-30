@@ -2,6 +2,30 @@
 use super::*;
 use rusqlite::Transaction;
 
+// The importer verifies fallback identity, owner and cwd before calling this.
+pub(super) fn reconcile_import_project(
+    tx: &Transaction<'_>,
+    thread: &str,
+    target: &str,
+) -> Result<bool> {
+    let origin: Option<String> = tx.query_row(
+        "SELECT project_id FROM threads WHERE id=?1 AND project_id!=?2 AND origin_project_id IS NULL",
+        params![thread,target], |r| r.get(0),
+    ).optional()?;
+    let Some(origin) = origin else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE threads SET origin_project_id=project_id,project_id=?2 WHERE id=?1",
+        params![thread, target],
+    )?;
+    tx.execute("UPDATE projects SET icon_path=(SELECT icon_path FROM projects WHERE id=?2) WHERE id=?1 AND icon_path IS NULL AND (SELECT icon_path FROM projects WHERE id=?2) IS NOT NULL", params![target,origin])?;
+    for project in [origin.as_str(), target] {
+        tx.execute("INSERT INTO project_revisions(id,revision) VALUES(?1,(SELECT COALESCE(MAX(revision),0)+1 FROM project_revisions)) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision", [project])?;
+    }
+    Ok(true)
+}
+
 pub(super) fn schema(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("CREATE TABLE IF NOT EXISTS execution_targets (
         project_id TEXT PRIMARY KEY REFERENCES projects(id), host TEXT NOT NULL,

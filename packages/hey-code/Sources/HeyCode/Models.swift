@@ -195,35 +195,55 @@ import Observation
     public func refresh(project: Project? = nil, append: Bool = false) async {
         await refresh(projects: append && project == nil ? selectedProjects : project.map { [$0] } ?? [], append: append)
     }
+    private func updateProjectSelection(_ projects: [Project], ids: Set<String>) {
+        let changedScope = ids != selectedProjectIDs
+        if selectedProjects != projects { selectedProjects = projects.sorted(by: Self.projectPrecedes) }
+        selectedProjectIDs = ids
+        if changedScope && (ids != savedProjectSelectionIDs || projectSelectionDirty) {
+            projectSelectionDirty = true; _ = saveProjectSelection()
+        }
+        if changedScope {
+            navigationContext += 1
+            groups = []; extraProject = nil; hasMoreProjects = false; projectCursor = nil; revision += 1
+            searchGeneration += 1; searching = false; loadedSearchQuery = nil; searchError = nil
+            searchResults = []; hasMoreSearchResults = false; searchCursor = nil
+            searchResultsRevision += 1
+        }
+    }
     public func refresh(projects: [Project], append: Bool = false) async {
         var projectIDs = Set<String>()
-        let projects = projects.filter { projectIDs.insert($0.id).inserted }
+        var projects = projects.filter { projectIDs.insert($0.id).inserted }
         let changedScope = projectIDs != selectedProjectIDs
         guard !append || !isLoading || changedScope else { return }
         let interruptedRestore = projectSelectionRestoreGeneration != nil
         projectSelectionRestoreGeneration = nil
         generation += 1; let current = generation
         let appending = append && !changedScope
-        if selectedProjects != projects { selectedProjects = projects.sorted(by: Self.projectPrecedes) }
-        selectedProjectIDs = projectIDs
-        if interruptedRestore || changedScope && (projectIDs != savedProjectSelectionIDs || projectSelectionDirty) {
+        updateProjectSelection(projects, ids: projectIDs)
+        if interruptedRestore {
             projectSelectionDirty = true; _ = saveProjectSelection()
         }
-        if !appending {
+        if !appending && !changedScope {
             searchGeneration += 1; searching = false; loadedSearchQuery = nil; searchError = nil
         }
-        if changedScope {
-            navigationContext += 1
-            groups = []; extraProject = nil; hasMoreProjects = false; projectCursor = nil; revision += 1
-            searchResults = []; hasMoreSearchResults = false; searchCursor = nil
-            searchResultsRevision += 1
-        }
-        let target = appending ? nil : revealTarget, context = navigationContext
         isLoading = true
         defer { if current == generation { isLoading = false } }
         do {
+            var selectionRevision: Int64?
+            if !appending, !projects.isEmpty {
+                struct Selection: Decodable { let items: [Project]; let revision: Int64 }
+                let selection: Selection = try await store.call(["op": "resolveProjectSelection", "projectIds": projects.map(\.id)])
+                guard current == generation, !Task.isCancelled else { return }
+                projects = selection.items; projectIDs = Set(projects.map(\.id))
+                updateProjectSelection(projects, ids: projectIDs)
+                selectionRevision = selection.revision
+            }
+            let target = appending ? nil : revealTarget, context = navigationContext
             let next: [ProjectGroup], more: Bool, cursor: Project?, catalogRevision: Int64
-            if projects.count == 1, let project = projects.first {
+            if projects.count == 1, let project = projects.first, let selectionRevision {
+                next = [ProjectGroup(project)]; more = false; cursor = nil
+                catalogRevision = selectionRevision
+            } else if projects.count == 1, let project = projects.first {
                 let lookup: ProjectLookup = try await store.call(["op": "project", "id": project.id])
                 guard current == generation, !Task.isCancelled else { return }
                 let refreshed = lookup.project ?? project

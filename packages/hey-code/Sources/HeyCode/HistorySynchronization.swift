@@ -167,7 +167,7 @@ extension NativeAgentExecution {
                 var request: [String: Any] = ["op": "import", "provider": provider, "path": path]
                 request["ownerNodeId"] = history.localNode
                 let result = try await store.json(request)
-                if (result["records"] as? Int ?? 0) > 0 || (result["bytesRead"] as? Int ?? 0) > 0 { history.changed = true }
+                if result["changed"] as? Bool == true || (result["records"] as? Int ?? 0) > 0 || (result["bytesRead"] as? Int ?? 0) > 0 { history.changed = true }
                 let more = result["hasMore"] as? Bool == true
                 if !finish || !more { return more }
             } while true
@@ -181,12 +181,13 @@ extension NativeAgentExecution {
         }
         var prepare = source; prepare["op"] = "prepareImport"
         let prepared = try await store.json(prepare)
-        if prepared["stopped"] as? Bool == true || prepared["unchanged"] as? Bool == true && !finish { return false }
+        let reconcile = prepared["reconcile"] as? Bool == true
+        if !reconcile && (prepared["stopped"] as? Bool == true || prepared["unchanged"] as? Bool == true && !finish) { return false }
         guard var offset = prepared["offset"] as? Int,
               let encoded = prepared["anchor"] as? String, var anchor = Data(base64Encoded: encoded), anchor.count <= 128,
               let minimum = prepared["minimumLength"] as? Int, let length = source["length"] as? Int else { throw CodeError(message: "The saved history cursor is invalid") }
-        if offset == length {
-            // A renamed or metadata-changed complete file still needs its saved anchor checked by the owner.
+        if reconcile || offset == length {
+            // Reconciliation also verifies bound or unchanged sources without replaying provider output.
             let response = try await run(["agent", "history", "--host", node, "read"], input: ["provider": provider, "path": path, "device": source["device"]!, "inode": source["inode"]!, "offset": offset, "length": 0, "minimum_length": max(minimum, length), "anchor": anchor.base64EncodedString()])
             guard response["node_id"] as? String == node, response["offset"] as? Int == offset,
                   response["next_offset"] as? Int == offset, response["data"] as? String == "",
@@ -194,6 +195,17 @@ extension NativeAgentExecution {
                   metadata["provider"] as? String == provider,
                   (metadata["device"] as? NSNumber) == (source["device"] as? NSNumber), (metadata["inode"] as? NSNumber) == (source["inode"] as? NSNumber),
                   let size = metadata["length"] as? Int, size >= length else { throw CodeError(message: "The owner returned an invalid history cursor check") }
+        }
+        if reconcile {
+            var request = source
+            request["op"] = "applyImport"; request["offset"] = offset; request["anchor"] = anchor.base64EncodedString()
+            request["data"] = ""; request["observedLength"] = length; request["reconcile"] = true
+            let result = try await store.json(request)
+            if result["changed"] as? Bool == true { history.changed = true }
+            guard result["offset"] as? Int == offset else { throw CodeError(message: "Project reconciliation changed the saved history cursor") }
+            if result["stopped"] as? Bool == true { return false }
+            let more = result["hasMore"] as? Bool == true
+            if !finish || !more { return more }
         }
         var readOffset = offset, buffer = Data(), applications = 0, searched = 0
         while true {
@@ -213,6 +225,7 @@ extension NativeAgentExecution {
                 request["op"] = "applyImport"; request["offset"] = offset; request["anchor"] = anchor.base64EncodedString()
                 request["data"] = batch.base64EncodedString(); request["observedLength"] = batchLength > 0 ? offset + batchLength : readOffset
                 let result = try await store.json(request)
+                if result["changed"] as? Bool == true { history.changed = true }
                 if result["stopped"] as? Bool == true { return false }
                 history.changed = true
                 guard result["offset"] as? Int == offset + batchLength else { throw CodeError(message: "The history cursor did not advance as expected") }

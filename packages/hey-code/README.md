@@ -138,6 +138,8 @@ History failures remain visible per machine and provider until a complete scan s
 
 The importer groups sessions by working directory and keeps subagent transcripts separate. It reads public messages, tools, and reasoning; encrypted reasoning and binary attachments are not copied. Saved logs do not prove live execution, so imported sessions start idle. Existing host-owned status and goals survive imports.
 
+When a configured checkout becomes available, verified local and remote history moves from its generated project into that checkout. Saved project selections follow the move; drafts, chat IDs, execution bindings, and import cursors stay intact. Each source must match the checkout's owner and directory. Reconciliation does not reread or rebuild the message search index.
+
 Remote history retains its owning node and exact provider session ID. Before resuming, the app finishes importing committed records; subsequent updates come from the durable execution journal. Same-filesystem archive moves preserve the cursor and conversation. Identical session IDs on different nodes remain separate.
 
 An open imported chat checks for appended history every five seconds without starting a provider. Unchanged remote checks read metadata only. Confirmed native session references reuse existing chat and subagent IDs; logs discovered before identity confirmation remain separate, preserving existing drafts and history.

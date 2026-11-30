@@ -135,6 +135,155 @@ fn backfill_model(db: &Connection, thread: &Option<String>) -> Result<()> {
     Ok(())
 }
 
+fn reconciliation_target(
+    db: &Connection,
+    cursor: &Cursor,
+    provider: &str,
+    node: &str,
+    owner: &str,
+) -> Result<Option<String>> {
+    if owner.is_empty() {
+        return Ok(None);
+    }
+    let saved: Option<(String, String, String, Option<String>)> = db.query_row(
+        "SELECT t.project_id,i.cwd,t.provider,i.reference FROM threads t JOIN imported_sessions i ON i.thread_id=t.id WHERE t.id=?1 AND i.node_id=?2 AND t.origin_project_id IS NULL",
+        params![cursor.thread,node], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+    ).optional()?;
+    let Some((project, cwd, saved_provider, reference)) = saved else {
+        return Ok(None);
+    };
+    let fallback = if node.is_empty() {
+        format!("local:{cwd}")
+    } else {
+        format!("remote:project:{}", json!([node, cwd]))
+    };
+    if project != fallback || saved_provider != provider || !Path::new(&cwd).is_absolute() {
+        return Ok(None);
+    }
+    let target:Option<String>=db.query_row("SELECT project_id FROM execution_targets WHERE node_id=?1 AND cwd=?2 AND project_id!=?3 AND (?4=0 OR local_files=1) ORDER BY available DESC,project_id LIMIT 1",params![owner,cwd,project,node.is_empty()],|r|r.get(0)).optional()?;
+    if target.is_none() {
+        return Ok(None);
+    }
+    if let Some(reference) = reference {
+        let reference: Value = serde_json::from_str(&reference)?;
+        if reference["provider"] != provider || reference["id"].as_str().is_none_or(str::is_empty) {
+            return Err("Saved provider reference does not match its imported source".into());
+        }
+        let raw = format!("{provider}:{}", reference["id"].as_str().unwrap());
+        let expected = if node.is_empty() {
+            raw
+        } else {
+            format!("remote:thread:{}", json!([node, raw]))
+        };
+        if cursor.thread.as_deref() != Some(&expected)
+            && native_thread(
+                db,
+                owner,
+                provider,
+                reference["id"].as_str().unwrap(),
+                None,
+                None,
+            )?
+            .as_ref()
+                != cursor.thread.as_ref()
+        {
+            return Err("Saved provider reference does not match its imported thread".into());
+        }
+    }
+    Ok(target)
+}
+
+fn verify_local_reconciliation(
+    tx: &rusqlite::Transaction<'_>,
+    file: &mut File,
+    path: &Path,
+    provider: &str,
+    owner: &str,
+    cursor: &Cursor,
+) -> Result<u64> {
+    let meta = file.metadata()?;
+    if meta.dev() != cursor.device
+        || meta.ino() != cursor.inode
+        || meta.len() < cursor.length.max(cursor.source_length)
+    {
+        return Err("Source was replaced or truncated; existing history was preserved. Import the replacement into a new index.".into());
+    }
+    file.seek(SeekFrom::Start(
+        cursor
+            .offset
+            .checked_sub(cursor.anchor.len() as u64)
+            .ok_or("Invalid saved source anchor")?,
+    ))?;
+    let mut anchor = vec![0; cursor.anchor.len()];
+    file.read_exact(&mut anchor)?;
+    if anchor != cursor.anchor {
+        return Err(
+            "Source changed before its saved cursor; existing history was preserved".into(),
+        );
+    }
+    let (cwd, reference): (String, Option<String>) = tx.query_row(
+        "SELECT cwd,reference FROM imported_sessions WHERE thread_id=?1",
+        [&cursor.thread],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    file.seek(SeekFrom::Start(0))?;
+    // A Claude identity can share its first record with a large message. Keep
+    // the same maximum record bound as importing, without scanning the log.
+    let mut prefix = BufReader::new(file.take(MAX_RECORD));
+    let mut line = Vec::new();
+    let mut bytes = anchor.len() as u64;
+    for _ in 0..BATCH_RECORDS {
+        line.clear();
+        let read = prefix.read_until(b'\n', &mut line)?;
+        bytes += read as u64;
+        if read == 0 || line.last() != Some(&b'\n') {
+            break;
+        }
+        let record: Value = serde_json::from_slice(&line)?;
+        if let Some((found, actual_cwd, _)) = identity(provider, &record, path) {
+            let raw = if provider == "codex" {
+                record["payload"]["id"].as_str()
+            } else {
+                record["sessionId"].as_str()
+            }
+            .ok_or("Missing provider session identity")?;
+            let child = (provider == "claude")
+                .then(|| claude_child(&record, path))
+                .flatten();
+            let parent = if provider == "codex" {
+                record["payload"]["source"]["subagent"]["thread_spawn"]["parent_thread_id"].as_str()
+            } else {
+                child.map(|_| raw)
+            };
+            if actual_cwd != cwd
+                || Some(&found) != cursor.thread.as_ref()
+                    && native_thread(tx, owner, provider, raw, child, parent)?.as_ref()
+                        != cursor.thread.as_ref()
+            {
+                return Err(
+                    "Imported source no longer matches its saved identity or working directory"
+                        .into(),
+                );
+            }
+            if let Some(reference) = reference {
+                let reference: Value = serde_json::from_str(&reference)?;
+                let raw = if provider == "codex" {
+                    &record["payload"]["id"]
+                } else {
+                    &record["sessionId"]
+                };
+                if reference["provider"] != provider || &reference["id"] != raw {
+                    return Err(
+                        "Imported source no longer matches its saved provider reference".into(),
+                    );
+                }
+            }
+            return Ok(bytes);
+        }
+    }
+    Err("The bounded source prefix does not contain its saved session identity".into())
+}
+
 impl Store {
     pub(super) fn import_source(&self, request: &Value) -> Result<Value> {
         let saved: Option<(String, String)> = self
@@ -169,11 +318,14 @@ impl Store {
         let cursor = saved.unwrap_or_else(|| source.empty_cursor());
         backfill_model(&self.db, &cursor.thread)?;
         let stopped = bound(&self.db, &cursor)?;
-        if !stopped {
+        let reconcile =
+            reconciliation_target(&self.db, &cursor, source.provider, source.node, source.node)?
+                .is_some();
+        if !stopped || reconcile {
             source.validate(&cursor)?;
         }
         Ok(
-            json!({"threadId":cursor.thread,"offset":cursor.offset,"minimumLength":cursor.length.max(cursor.source_length),"anchor":STANDARD.encode(cursor.anchor),"unchanged":exists && saved_key==source.key && source.length==cursor.length && source.modified==cursor.modified && source.nanos==cursor.nanos,"stopped":stopped}),
+            json!({"threadId":cursor.thread,"offset":cursor.offset,"minimumLength":cursor.length.max(cursor.source_length),"anchor":STANDARD.encode(cursor.anchor),"unchanged":exists && saved_key==source.key && source.length==cursor.length && source.modified==cursor.modified && source.nanos==cursor.nanos,"stopped":stopped,"reconcile":reconcile}),
         )
     }
     pub(super) fn apply_import(&mut self, request: &Value) -> Result<Value> {
@@ -197,6 +349,10 @@ impl Store {
             return Err("Import batch exceeds 16 MiB".into());
         }
         let data = STANDARD.decode(encoded)?;
+        let reconcile_only = request["reconcile"].as_bool().unwrap_or(false);
+        if reconcile_only && !data.is_empty() {
+            return Err("A source reconciliation must not replay history".into());
+        }
         if data.len() as u64 > MAX_RECORD || !data.is_empty() && data.last() != Some(&b'\n') {
             return Err("Send complete JSONL records in a batch of at most 16 MiB".into());
         }
@@ -229,7 +385,10 @@ impl Store {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (saved_key, saved) = source.saved(&tx)?;
         let mut cursor = saved.unwrap_or_else(|| source.empty_cursor());
-        if bound(&tx, &cursor)? {
+        let target =
+            reconciliation_target(&tx, &cursor, source.provider, source.node, source.node)?;
+        let stopped_before = bound(&tx, &cursor)?;
+        if stopped_before && target.is_none() && !reconcile_only {
             return Ok(
                 json!({"threadId":cursor.thread,"records":0,"messages":0,"offset":cursor.offset,"hasMore":false,"stopped":true}),
             );
@@ -240,6 +399,26 @@ impl Store {
         }
         if observed < cursor.length {
             return Err("Observed source length moved behind the saved cursor".into());
+        }
+        let changed = if let Some(target) = target {
+            execution::reconcile_import_project(
+                &tx,
+                cursor.thread.as_deref().ok_or("Missing imported thread")?,
+                &target,
+            )?
+        } else {
+            false
+        };
+        if stopped_before && !data.is_empty() {
+            return Err("A bound source reconciliation must not replay history".into());
+        }
+        if stopped_before || reconcile_only || changed && data.is_empty() {
+            // A verified move does not acknowledge unread appended/partial
+            // records or change the native owner's immutable resume cursor.
+            tx.commit()?;
+            return Ok(
+                json!({"threadId":cursor.thread,"records":0,"messages":0,"offset":cursor.offset,"hasMore":!stopped_before && cursor.offset<source.length,"stopped":stopped_before,"changed":changed}),
+            );
         }
         let mut messages = 0;
         let mut imported_model = None;
@@ -294,7 +473,7 @@ impl Store {
         tx.execute("INSERT INTO imports(path,provider,device,inode,offset,length,modified,nanos,anchor,thread_id,title_set,source_length) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(path) DO UPDATE SET offset=excluded.offset,length=excluded.length,modified=excluded.modified,nanos=excluded.nanos,anchor=excluded.anchor,thread_id=excluded.thread_id,title_set=excluded.title_set,source_length=excluded.source_length",params![source.key,source.provider,source.device as i64,source.inode as i64,next as i64,observed as i64,source.modified,source.nanos,cursor.anchor,cursor.thread,cursor.title_set,source.length as i64])?;
         tx.commit()?;
         Ok(
-            json!({"threadId":cursor.thread,"records":records.len(),"messages":messages,"offset":next,"hasMore":!stopped && observed<source.length,"stopped":stopped}),
+            json!({"threadId":cursor.thread,"records":records.len(),"messages":messages,"offset":next,"hasMore":!stopped && observed<source.length,"stopped":stopped,"changed":changed}),
         )
     }
     pub(super) fn import(&mut self, request: &Value) -> Result<Value> {
@@ -332,10 +511,21 @@ impl Store {
             }
         }
         let mut bytes_read = 0;
+        let mut changed = false;
         let mut cursor = if let Some(c) = saved {
+            if let Some(target) = reconciliation_target(&tx, &c, provider, "", owner)? {
+                bytes_read +=
+                    verify_local_reconciliation(&tx, &mut file, &path, provider, owner, &c)?;
+                changed = execution::reconcile_import_project(
+                    &tx,
+                    c.thread.as_deref().ok_or("Missing imported thread")?,
+                    &target,
+                )?;
+            }
             if bound(&tx, &c)? {
+                tx.commit()?;
                 return Ok(
-                    json!({"threadId":c.thread,"records":0,"messages":0,"bytesRead":0,"offset":c.offset,"hasMore":false,"stopped":true}),
+                    json!({"threadId":c.thread,"records":0,"messages":0,"bytesRead":bytes_read,"offset":c.offset,"hasMore":false,"stopped":true,"changed":changed}),
                 );
             }
             if c.device != meta.dev() || c.inode != meta.ino() || meta.len() < c.length {
@@ -380,7 +570,7 @@ impl Store {
             {
                 tx.commit()?;
                 return Ok(
-                    json!({"threadId":c.thread,"records":0,"messages":0,"bytesRead":bytes_read,"offset":c.offset,"hasMore":false}),
+                    json!({"threadId":c.thread,"records":0,"messages":0,"bytesRead":bytes_read,"offset":c.offset,"hasMore":false,"changed":changed}),
                 );
             }
             file.seek(SeekFrom::Start(c.offset - c.anchor.len() as u64))?;
@@ -487,7 +677,7 @@ impl Store {
         tx.execute("INSERT INTO imports(path,provider,device,inode,offset,length,modified,nanos,anchor,thread_id,title_set) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(path) DO UPDATE SET offset=excluded.offset,length=excluded.length,modified=excluded.modified,nanos=excluded.nanos,anchor=excluded.anchor,thread_id=excluded.thread_id,title_set=excluded.title_set",params![path_string,provider,cursor.device as i64,cursor.inode as i64,cursor.offset as i64,observed as i64,meta.mtime(),meta.mtime_nsec(),cursor.anchor,cursor.thread,cursor.title_set])?;
         tx.commit()?;
         Ok(
-            json!({"threadId":cursor.thread,"records":records,"messages":messages,"bytesRead":bytes_read,"offset":cursor.offset,"hasMore":more,"stopped":stopped}),
+            json!({"threadId":cursor.thread,"records":records,"messages":messages,"bytesRead":bytes_read,"offset":cursor.offset,"hasMore":more,"stopped":stopped,"changed":changed}),
         )
     }
 }
@@ -1068,7 +1258,7 @@ mod tests {
         assert_eq!(store.call(&request).unwrap()["threadId"], old);
         assert_eq!(
             store.call(&json!({"op":"thread","id":old})).unwrap()["project"]["id"],
-            "local:/work/native"
+            "configured"
         );
         assert_eq!(
             store.call(&json!({"op":"draft","threadId":old})).unwrap()["text"],
@@ -1092,6 +1282,452 @@ mod tests {
                 .unwrap()["project"]["id"],
             "configured"
         );
+    }
+    #[test]
+    fn local_reconciliation_checks_unchanged_and_bound_sources_without_replaying() {
+        for provider in ["codex", "claude"] {
+            for is_bound in [false, true] {
+                let f = Fixture::new();
+                let mut s = Store::open(&f.path("index.db")).unwrap();
+                let record = if provider == "codex" {
+                    header("old")
+                } else {
+                    json!({"type":"user","sessionId":"old","cwd":"/work/native","message":{"content":"Original"}})
+                };
+                f.record("old.jsonl", record);
+                let request = json!({"op":"import","provider":provider,"path":f.path("old.jsonl"),"ownerNodeId":"owner"});
+                let id = s.call(&request).unwrap()["threadId"].clone();
+                s.call(&json!({"op":"write","drafts":[{"threadId":id,"text":"Keep draft"}]}))
+                    .unwrap();
+                let binding = if is_bound {
+                    Some(
+                        s.call(&json!({"op":"bindExecution","threadId":id,"session":"bound"}))
+                            .unwrap()["execution"]
+                            .clone(),
+                    )
+                } else {
+                    None
+                };
+                let source = s.call(&json!({"op":"importSource","threadId":id})).unwrap();
+                let messages = s.call(&json!({"op":"messages","threadId":id})).unwrap();
+                let reference: String =
+                    s.db.query_row(
+                        "SELECT reference FROM imported_sessions WHERE thread_id=?1",
+                        [id.as_str().unwrap()],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                s.call(&json!({"op":"executionTargets","items":[{"id":"configured","host":"local","node_id":"owner","cwd":"/work/native","local":true}]})).unwrap();
+                let changed = s.call(&request).unwrap();
+                assert_eq!(changed["changed"], true);
+                assert_eq!(changed["records"], 0);
+                assert_eq!(
+                    s.call(&json!({"op":"thread","id":id})).unwrap()["project"]["id"],
+                    "configured"
+                );
+                assert_eq!(
+                    s.call(&json!({"op":"importSource","threadId":id})).unwrap(),
+                    source
+                );
+                assert_eq!(
+                    s.call(&json!({"op":"messages","threadId":id})).unwrap(),
+                    messages
+                );
+                assert_eq!(
+                    s.call(&json!({"op":"draft","threadId":id})).unwrap()["text"],
+                    "Keep draft"
+                );
+                assert_eq!(
+                    s.db.query_row(
+                        "SELECT reference FROM imported_sessions WHERE thread_id=?1",
+                        [id.as_str().unwrap()],
+                        |r| r.get::<_, String>(0)
+                    )
+                    .unwrap(),
+                    reference
+                );
+                if let Some(binding) = binding {
+                    assert_eq!(changed["stopped"], true);
+                    assert_eq!(
+                        s.call(&json!({"op":"threadExecution","threadId":id}))
+                            .unwrap()["execution"],
+                        binding
+                    );
+                }
+                let unchanged = s.call(&request).unwrap();
+                assert_eq!(unchanged["changed"], false);
+                assert_eq!(unchanged["bytesRead"], 0);
+                s.call(&json!({"op":"executionTargets","items":[],"currentIds":[]}))
+                    .unwrap();
+                s.call(&json!({"op":"executionTargets","items":[{"id":"other","host":"local","node_id":"owner","cwd":"/work/native","local":true}]})).unwrap();
+                assert_eq!(
+                    s.call(&request).unwrap()["changed"],
+                    false,
+                    "A configured project is never reassigned"
+                );
+            }
+        }
+    }
+    #[test]
+    fn local_reconciliation_rejects_changed_identity_cwd_anchor_and_reference_atomically() {
+        for change in [
+            "identity",
+            "cwd",
+            "anchor",
+            "reference",
+            "inode",
+            "truncate",
+        ] {
+            let f = Fixture::new();
+            let mut s = Store::open(&f.path("index.db")).unwrap();
+            let original = jsonl(&[
+                header("old"),
+                message("assistant", &"long body ".repeat(100)),
+            ]);
+            std::fs::write(f.path("old.jsonl"), &original).unwrap();
+            let request = json!({"op":"import","provider":"codex","path":f.path("old.jsonl"),"ownerNodeId":"owner"});
+            let id = s.call(&request).unwrap()["threadId"].clone();
+            s.call(&json!({"op":"bindExecution","threadId":id,"session":"bound"}))
+                .unwrap();
+            let source = s.call(&json!({"op":"importSource","threadId":id})).unwrap();
+            s.call(&json!({"op":"executionTargets","items":[{"id":"configured","host":"local","node_id":"owner","cwd":"/work/native","local":true}]})).unwrap();
+            match change {
+                "reference" => {
+                    s.db.execute(
+                        "UPDATE imported_sessions SET reference=json_set(reference,'$.id','wrong')",
+                        [],
+                    )
+                    .unwrap();
+                }
+                "inode" => {
+                    std::fs::rename(f.path("old.jsonl"), f.path("saved.jsonl")).unwrap();
+                    std::fs::write(f.path("old.jsonl"), &original).unwrap();
+                }
+                "truncate" => std::fs::write(f.path("old.jsonl"), b"{}\n").unwrap(),
+                _ => {
+                    let text = String::from_utf8(original.clone()).unwrap();
+                    let changed = match change {
+                        "identity" => text.replacen("old", "new", 1),
+                        "cwd" => text.replacen("/work/native", "/work/otherx", 1),
+                        _ => text.replace("long body", "changedxx"),
+                    };
+                    std::fs::write(f.path("old.jsonl"), changed).unwrap();
+                }
+            }
+            assert!(s.call(&request).is_err(), "{change}");
+            assert_eq!(
+                s.call(&json!({"op":"thread","id":id})).unwrap()["project"]["id"],
+                "local:/work/native",
+                "{change}"
+            );
+            assert_eq!(
+                s.call(&json!({"op":"importSource","threadId":id})).unwrap(),
+                source
+            );
+            assert_eq!(
+                s.db.query_row(
+                    "SELECT origin_project_id FROM threads WHERE id=?1",
+                    [id.as_str().unwrap()],
+                    |r| r.get::<_, Option<String>>(0)
+                )
+                .unwrap(),
+                None
+            );
+        }
+    }
+    #[test]
+    fn local_reconciliation_accepts_a_large_first_claude_identity_record() {
+        let f = Fixture::new();
+        let mut s = Store::open(&f.path("index.db")).unwrap();
+        f.record("large.jsonl",json!({"type":"metadata","sessionId":"large","cwd":"/work/native","padding":"x".repeat(BATCH_BYTES as usize+1)}));
+        let request = json!({"op":"import","provider":"claude","path":f.path("large.jsonl"),"ownerNodeId":"owner"});
+        s.call(&request).unwrap();
+        s.call(&json!({"op":"executionTargets","items":[{"id":"target","host":"local","node_id":"owner","cwd":"/work/native","local":true}]})).unwrap();
+        let started = std::time::Instant::now();
+        let changed = s.call(&request).unwrap();
+        eprintln!(
+            "Large Claude identity reconciliation: {:?}, {} bytes read",
+            started.elapsed(),
+            changed["bytesRead"]
+        );
+        assert_eq!(changed["changed"], true);
+        assert_eq!(changed["messages"], 0);
+        assert!(changed["bytesRead"].as_u64().unwrap() <= MAX_RECORD + 128);
+        assert_eq!(s.call(&request).unwrap()["bytesRead"], 0);
+    }
+    #[test]
+    fn local_reconciliation_requires_exact_owner_and_each_childs_source() {
+        let f = Fixture::new();
+        let mut s = Store::open(&f.path("index.db")).unwrap();
+        f.record("parent.jsonl", header("parent"));
+        let mut child = header("child");
+        child["payload"]["source"] =
+            json!({"subagent":{"thread_spawn":{"parent_thread_id":"parent"}}});
+        f.record("child.jsonl", child);
+        let request = |name: &str| json!({"op":"import","provider":"codex","path":f.path(name),"ownerNodeId":"owner"});
+        s.call(&request("parent.jsonl")).unwrap();
+        s.call(&request("child.jsonl")).unwrap();
+        for (node, local, cwd) in [
+            ("other", true, "/work/native"),
+            ("owner", false, "/work/native"),
+            ("owner", true, "/other"),
+        ] {
+            s.call(&json!({"op":"executionTargets","items":[{"id":"configured","host":"local","node_id":node,"cwd":cwd,"local":local}]})).unwrap();
+            assert_eq!(s.call(&request("parent.jsonl")).unwrap()["changed"], false);
+        }
+        s.call(&json!({"op":"executionTargets","items":[{"id":"configured","host":"local","node_id":"owner","cwd":"/work/native","local":true,"available":false}]})).unwrap();
+        assert_eq!(
+            s.call(&request("parent.jsonl")).unwrap()["changed"],
+            true,
+            "Offline targets still own their saved history"
+        );
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"codex:child"})).unwrap()["project"]["id"],
+            "local:/work/native"
+        );
+        assert_eq!(s.call(&request("child.jsonl")).unwrap()["changed"], true);
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"codex:child"})).unwrap()["thread"]["parentId"],
+            "codex:parent"
+        );
+    }
+    #[test]
+    fn remote_reconciliation_preserves_bound_and_unbound_cursors_then_imports_appends() {
+        for provider in ["codex", "claude"] {
+            for is_bound in [false, true] {
+                let f = Fixture::new();
+                let mut s = Store::open(&f.path("index.db")).unwrap();
+                let record = if provider == "codex" {
+                    header("old")
+                } else {
+                    json!({"type":"user","sessionId":"old","cwd":"/work/native","message":{"content":"Original"}})
+                };
+                let data = jsonl(&[record]);
+                let source = remote("owner", provider, "/log.jsonl", data.len());
+                let cursor = prepare(&mut s, &source);
+                let id =
+                    apply(&mut s, &source, &cursor, &data, data.len()).unwrap()["threadId"].clone();
+                let binding = if is_bound {
+                    Some(
+                        s.call(&json!({"op":"bindExecution","threadId":id,"session":"bound"}))
+                            .unwrap()["execution"]
+                            .clone(),
+                    )
+                } else {
+                    None
+                };
+                let saved = s.call(&json!({"op":"importSource","threadId":id})).unwrap();
+                s.call(&json!({"op":"executionTargets","items":[{"id":"configured","host":"owner","node_id":"owner","cwd":"/work/native"}]})).unwrap();
+                let prepared = prepare(&mut s, &source);
+                assert_eq!(prepared["reconcile"], true);
+                assert_eq!(prepared["unchanged"], true);
+                assert_eq!(prepared["stopped"], is_bound);
+                let extra = jsonl(&[if provider == "codex" {
+                    message("assistant", "Appended")
+                } else {
+                    json!({"type":"assistant","sessionId":"old","cwd":"/work/native","uuid":"extra","message":{"content":"Appended"}})
+                }]);
+                let mut grown = source.clone();
+                grown["length"] = json!(data.len() + extra.len());
+                let mut stale = prepared.clone();
+                stale["anchor"] = json!(STANDARD.encode(b"wrong"));
+                assert!(apply(&mut s, &grown, &stale, &[], data.len() + extra.len()).is_err());
+                assert_eq!(prepare(&mut s, &source)["reconcile"], true);
+                let changed =
+                    apply(&mut s, &grown, &prepared, &[], data.len() + extra.len()).unwrap();
+                assert_eq!(changed["changed"], true);
+                assert_eq!(changed["stopped"], is_bound);
+                assert_eq!(changed["hasMore"], !is_bound);
+                assert_eq!(
+                    s.call(&json!({"op":"importSource","threadId":id})).unwrap(),
+                    saved
+                );
+                assert_eq!(
+                    s.call(&json!({"op":"thread","id":id})).unwrap()["project"]["id"],
+                    "configured"
+                );
+                if let Some(binding) = binding {
+                    assert_eq!(
+                        s.call(&json!({"op":"threadExecution","threadId":id}))
+                            .unwrap()["execution"],
+                        binding
+                    );
+                } else {
+                    let cursor = prepare(&mut s, &grown);
+                    assert_eq!(cursor["unchanged"], false);
+                    assert_eq!(cursor["reconcile"], false);
+                    assert_eq!(
+                        apply(&mut s, &grown, &cursor, &extra, data.len() + extra.len()).unwrap()["messages"],
+                        1
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn reconciliation_rolls_back_on_bad_append_and_keeps_partial_remote_readiness() {
+        let f = Fixture::new();
+        let mut s = Store::open(&f.path("index.db")).unwrap();
+        f.record("local.jsonl", header("local"));
+        let request = json!({"op":"import","provider":"codex","path":f.path("local.jsonl"),"ownerNodeId":"owner"});
+        s.call(&request).unwrap();
+        let saved = s
+            .call(&json!({"op":"importSource","threadId":"codex:local"}))
+            .unwrap();
+        s.call(&json!({"op":"executionTargets","items":[{"id":"local-target","host":"local","node_id":"owner","cwd":"/work/native","local":true}]})).unwrap();
+        f.append("local.jsonl", "not json\n");
+        assert!(s.call(&request).is_err());
+        assert_eq!(
+            s.call(&json!({"op":"thread","id":"codex:local"})).unwrap()["project"]["id"],
+            "local:/work/native"
+        );
+        assert_eq!(
+            s.call(&json!({"op":"importSource","threadId":"codex:local"}))
+                .unwrap(),
+            saved
+        );
+        let head = jsonl(&[header("partial")]);
+        let tail = jsonl(&[message("assistant", "Unread reply")]);
+        let source = remote("server", "codex", "/partial.jsonl", head.len() + tail.len());
+        let prepared = prepare(&mut s, &source);
+        let id = apply(&mut s, &source, &prepared, &head, head.len()).unwrap()["threadId"].clone();
+        s.call(&json!({"op":"executionTargets","items":[{"id":"remote-target","host":"server","node_id":"server","cwd":"/work/native"}]})).unwrap();
+        let prepared = prepare(&mut s, &source);
+        assert_eq!(prepared["reconcile"], true);
+        let mut replaced = source.clone();
+        replaced["inode"] = json!(999);
+        assert!(apply(&mut s, &replaced, &prepared, &[], head.len() + tail.len()).is_err());
+        let moved = apply(&mut s, &source, &prepared, &[], head.len() + tail.len()).unwrap();
+        assert_eq!(moved["changed"], true);
+        assert_eq!(moved["hasMore"], true);
+        assert!(
+            s.call(&json!({"op":"bindExecution","threadId":id,"session":"too-early"}))
+                .is_err()
+        );
+        let prepared = prepare(&mut s, &source);
+        assert_eq!(
+            apply(&mut s, &source, &prepared, &tail, head.len() + tail.len()).unwrap()["messages"],
+            1
+        );
+        assert!(
+            s.call(&json!({"op":"bindExecution","threadId":id,"session":"ready"}))
+                .is_ok()
+        );
+    }
+    #[test]
+    fn remote_reconciliation_children_need_their_own_owner_and_cursor_proof() {
+        let f = Fixture::new();
+        let mut s = Store::open(&f.path("index.db")).unwrap();
+        let parent = jsonl(&[
+            json!({"type":"user","sessionId":"parent","cwd":"/work/native","message":{"content":"Root"}}),
+        ]);
+        let child = jsonl(&[
+            json!({"type":"assistant","sessionId":"parent","agentId":"child","cwd":"/work/native","message":{"content":"Child"}}),
+        ]);
+        let root_source = remote("owner", "claude", "/root.jsonl", parent.len());
+        let child_source = remote(
+            "owner",
+            "claude",
+            "/subagents/agent-child.jsonl",
+            child.len(),
+        );
+        let prepared = prepare(&mut s, &root_source);
+        let root_id =
+            apply(&mut s, &root_source, &prepared, &parent, parent.len()).unwrap()["threadId"]
+                .clone();
+        let prepared = prepare(&mut s, &child_source);
+        let child_id =
+            apply(&mut s, &child_source, &prepared, &child, child.len()).unwrap()["threadId"]
+                .clone();
+        s.call(&json!({"op":"executionTargets","items":[{"id":"target","host":"other","node_id":"other","cwd":"/work/native"}]})).unwrap();
+        assert_eq!(prepare(&mut s, &root_source)["reconcile"], false);
+        s.call(&json!({"op":"executionTargets","items":[{"id":"target","host":"owner","node_id":"owner","cwd":"/work/native"}]})).unwrap();
+        let prepared = prepare(&mut s, &root_source);
+        assert_eq!(
+            apply(&mut s, &root_source, &prepared, &[], parent.len()).unwrap()["changed"],
+            true
+        );
+        assert_ne!(
+            s.call(&json!({"op":"thread","id":child_id})).unwrap()["project"]["id"],
+            "target"
+        );
+        let prepared = prepare(&mut s, &child_source);
+        assert_eq!(
+            apply(&mut s, &child_source, &prepared, &[], child.len()).unwrap()["changed"],
+            true
+        );
+        let detail = s.call(&json!({"op":"thread","id":child_id})).unwrap();
+        assert_eq!(detail["project"]["id"], "target");
+        assert_eq!(detail["thread"]["parentId"], root_id);
+        assert_eq!(detail["thread"]["canExecute"], false);
+    }
+    #[test]
+    fn remote_reconciliation_race_never_acknowledges_unread_appended_records() {
+        for concurrent_move in [false, true] {
+            let f = Fixture::new();
+            let path = f.path("index.db");
+            let mut s = Store::open(&path).unwrap();
+            let head = jsonl(&[header("raced")]);
+            let tail = jsonl(&[message("assistant", "Still unread")]);
+            let source = remote("owner", "codex", "/raced.jsonl", head.len());
+            let cursor = prepare(&mut s, &source);
+            let id =
+                apply(&mut s, &source, &cursor, &head, head.len()).unwrap()["threadId"].clone();
+            s.call(&json!({"op":"executionTargets","items":[{"id":"configured","host":"owner","node_id":"owner","cwd":"/work/native"}]})).unwrap();
+            let saved = s.call(&json!({"op":"importSource","threadId":id})).unwrap();
+            let mut grown = source.clone();
+            grown["length"] = json!(head.len() + tail.len());
+            let prepared = prepare(&mut s, &grown);
+            assert_eq!(prepared["reconcile"], true);
+            let mut reconciliation = grown.clone();
+            reconciliation["reconcile"] = json!(true);
+            let mut concurrent = Store::open(&path).unwrap();
+            if concurrent_move {
+                assert_eq!(
+                    apply(
+                        &mut concurrent,
+                        &reconciliation,
+                        &prepared,
+                        &[],
+                        head.len() + tail.len()
+                    )
+                    .unwrap()["changed"],
+                    true
+                );
+            } else {
+                concurrent.call(&json!({"op":"executionTargets","items":[{"id":"configured","host":"other","node_id":"other","cwd":"/work/native"}]})).unwrap();
+            }
+            let result = apply(
+                &mut s,
+                &reconciliation,
+                &prepared,
+                &[],
+                head.len() + tail.len(),
+            )
+            .unwrap();
+            assert_eq!(result["changed"], false);
+            assert_eq!(result["hasMore"], true);
+            assert_eq!(
+                s.call(&json!({"op":"importSource","threadId":id})).unwrap(),
+                saved
+            );
+            assert!(
+                apply(
+                    &mut s,
+                    &reconciliation,
+                    &prepared,
+                    &tail,
+                    head.len() + tail.len()
+                )
+                .is_err()
+            );
+            let cursor = prepare(&mut s, &grown);
+            assert_eq!(cursor["unchanged"], false);
+            assert_eq!(
+                apply(&mut s, &grown, &cursor, &tail, head.len() + tail.len()).unwrap()["messages"],
+                1
+            );
+        }
     }
     #[test]
     fn native_first_history_reuses_exact_owner_reference_without_reimporting_messages() {
@@ -1149,6 +1785,28 @@ mod tests {
                 let f = Fixture::new();
                 let mut store = Store::open(&f.path("index.db")).unwrap();
                 native(&mut store, "owner", provider, "native", "parent");
+                // A child emitted before inventory reconciliation inherits its
+                // parent's fallback project but already has a native identity.
+                let fallback = if local {
+                    "local:/work/native".to_owned()
+                } else {
+                    format!("remote:project:{}", json!(["owner", "/work/native"]))
+                };
+                store.call(&json!({"op":"write","projects":[{"id":fallback,"title":"History","path":"/work/native"}]})).unwrap();
+                store
+                    .db
+                    .execute(
+                        "UPDATE threads SET project_id=?1 WHERE id='native'",
+                        [&fallback],
+                    )
+                    .unwrap();
+                store
+                    .db
+                    .execute(
+                        "UPDATE execution_targets SET local_files=?1 WHERE project_id='native'",
+                        [local],
+                    )
+                    .unwrap();
                 store.call(&json!({"op":"applyExecutionEvents","threadId":"native","response":{"session":"native","cursor":2,"events":[{"sequence":2,"event":{"Subagent":{"id":"child","parent_id":"parent","title":"Research","status":"running"}}}]}})).unwrap();
                 let child = store
                     .call(&json!({"op":"subagents","parentId":"native"}))
@@ -1194,6 +1852,42 @@ mod tests {
                     .unwrap();
                 assert_eq!(children["items"].as_array().unwrap().len(), 1);
                 assert_eq!(children["items"][0]["title"], "Research");
+                let saved = store
+                    .call(&json!({"op":"importSource","threadId":child}))
+                    .unwrap();
+                let changed = if local {
+                    store.call(&json!({"op":"import","provider":provider,"path":f.path("subagents/agent-child.jsonl"),"ownerNodeId":"owner"})).unwrap()
+                } else {
+                    let source = &saved["source"];
+                    let cursor = prepare(&mut store, source);
+                    assert_eq!(cursor["reconcile"], true);
+                    apply(
+                        &mut store,
+                        source,
+                        &cursor,
+                        &[],
+                        source["length"].as_u64().unwrap() as usize,
+                    )
+                    .unwrap()
+                };
+                assert_eq!(changed["changed"], true);
+                assert_eq!(changed["threadId"], child);
+                assert_eq!(changed["messages"], 0);
+                assert_eq!(
+                    store.call(&json!({"op":"thread","id":child})).unwrap()["project"]["id"],
+                    "native"
+                );
+                assert_eq!(
+                    store.call(&json!({"op":"thread","id":"native"})).unwrap()["project"]["id"],
+                    fallback,
+                    "A child's proof does not move its parent"
+                );
+                assert_eq!(
+                    store
+                        .call(&json!({"op":"importSource","threadId":child}))
+                        .unwrap(),
+                    saved
+                );
                 if provider == "claude" {
                     assert!(store.call(&json!({"op":"bindExecution","threadId":child,"session":"unsafe-parent-resume"})).is_err());
                 }

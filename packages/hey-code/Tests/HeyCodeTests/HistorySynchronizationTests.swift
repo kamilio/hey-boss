@@ -53,6 +53,15 @@ final class HistorySynchronizationTests: XCTestCase {
         let result = try await store.json(request)
         return try XCTUnwrap(result["threadId"] as? String)
     }
+    private func seedRemote(_ file: URL, store: HistoryStore, execution: NativeAgentExecution) async throws -> String {
+        let response = try await execution.run(["agent", "history", "--host", "remote-node", "read"], input: ["provider": "codex", "path": "/owner/shared.jsonl", "length": 0])
+        var request = try XCTUnwrap(response["source"] as? [String: Any])
+        let data = try Data(contentsOf: file)
+        request["op"] = "applyImport"; request["nodeId"] = "remote-node"; request["offset"] = 0
+        request["anchor"] = ""; request["data"] = data.base64EncodedString(); request["observedLength"] = data.count
+        let result = try await store.json(request)
+        return try XCTUnwrap(result["threadId"] as? String)
+    }
     func testStoppingDiscoveryDrainsLocalAndRemoteListProcesses() async throws {
         let (_, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
         let delayed: [String: Any] = ["empty_pages": 2, "list_delay": 1.5]
@@ -164,6 +173,110 @@ final class HistorySynchronizationTests: XCTestCase {
         let lastRead = try XCTUnwrap(reads.firstIndex { $0["path"] as? String == "/owner/last.jsonl" })
         XCTAssertTrue(reads.dropFirst(lastRead + 1).contains { $0["path"] as? String == "/owner/shared.jsonl" && ($0["length"] as? Int ?? 0) > 0 }, "Later discovery pages must become visible before the first large source finishes")
         print("NATIVE_HISTORY_BACKFILL last_page_visible=\(String(describing: visible)) total=\(start.duration(to: .now))")
+    }
+    func testLocalReconciliationNotifiesForUnchangedAndBoundHistory() async throws {
+        for bound in [false, true] {
+            let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+            let file = try log(directory, name: "local.jsonl", id: "local-reconcile", messages: ["Saved local history"])
+            let imported = try await store.json(["op": "import", "provider": "codex", "path": file.path, "ownerNodeId": "viewer-node"])
+            let id = try XCTUnwrap(imported["threadId"] as? String)
+            if bound { _ = try await store.json(["op": "bindExecution", "threadId": id, "session": "existing-local-binding"]) }
+            let originalBinding = try await store.json(["op": "threadExecution", "threadId": id])
+            let originalSource = try await store.json(["op": "importSource", "threadId": id])
+            let target: [String: Any] = ["id": "configured-local", "host": "local", "node_id": "viewer-node", "cwd": "/project", "local": true, "available": true]
+            _ = try await store.json(["op": "executionTargets", "items": [target]])
+            await execution.updateHistoryOwners([target])
+            let more = try await execution.refreshImportedHistory(id)
+            XCTAssertEqual(more, false)
+            let state = await execution.history
+            XCTAssertTrue(state.changed, "Reconciliation must refresh the UI even with no new transcript records")
+            let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
+            XCTAssertEqual(detail.thread?.projectId, "configured-local")
+            let binding = try await store.json(["op": "threadExecution", "threadId": id])
+            let savedSource = try await store.json(["op": "importSource", "threadId": id])
+            XCTAssertEqual(binding as NSDictionary, originalBinding as NSDictionary)
+            XCTAssertEqual(savedSource as NSDictionary, originalSource as NSDictionary)
+            let page: TranscriptPage = try await store.call(["op": "messages", "threadId": id])
+            XCTAssertEqual(page.items.map(\.text), ["Saved local history"])
+            XCTAssertTrue(try calls(directory).isEmpty, "Local verification stays in the Rust file importer")
+        }
+    }
+    func testRemoteReconciliationVerifiesSavedAnchorWithoutReplayingBoundHistory() async throws {
+        for bound in [false, true] {
+            for changedAnchor in [false, true] {
+                let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+                let file = try log(directory, name: "remote.jsonl", id: "remote-reconcile", messages: ["Original history"])
+                try publish(["remote-node": ["sources": [source(file)]]], to: directory)
+                let id = try await seedRemote(file, store: store, execution: execution)
+                if bound { _ = try await store.json(["op": "bindExecution", "threadId": id, "session": "existing-remote-binding"]) }
+                let originalBinding = try await store.json(["op": "threadExecution", "threadId": id])
+                let originalSource = try await store.json(["op": "importSource", "threadId": id])
+                let before: ThreadDetail = try await store.call(["op": "thread", "id": id])
+                let bytes = try Data(contentsOf: file)
+                if changedAnchor {
+                    let rewritten = Data(String(decoding: bytes, as: UTF8.self).replacingOccurrences(of: "Original history", with: "Modified history").utf8)
+                    XCTAssertEqual(rewritten.count, bytes.count)
+                    let handle = try FileHandle(forWritingTo: file); try handle.write(contentsOf: rewritten); try handle.close()
+                } else if bound {
+                    let append = try JSONSerialization.data(withJSONObject: ["type": "response_item", "payload": ["type": "message", "role": "assistant", "content": [["type": "output_text", "text": "Do not replay bound provider output"]]]]) + Data([10])
+                    let handle = try FileHandle(forWritingTo: file); try handle.seekToEnd(); try handle.write(contentsOf: append); try handle.close()
+                }
+                _ = try await store.json(["op": "executionTargets", "items": [["id": "configured-remote", "host": "server", "node_id": "remote-node", "cwd": "/project", "local": false, "available": true]]])
+                try FileManager.default.removeItem(at: directory.appendingPathComponent("calls.jsonl"))
+                if changedAnchor {
+                    do { _ = try await execution.refreshImportedHistory(id); XCTFail("Changed source must not reconcile") }
+                    catch { XCTAssertTrue(error.localizedDescription.contains("Anchor changed")) }
+                } else {
+                    let more = try await execution.refreshImportedHistory(id)
+                    XCTAssertEqual(more, false)
+                }
+                let state = await execution.history
+                XCTAssertEqual(state.changed, !changedAnchor)
+                let detail: ThreadDetail = try await store.call(["op": "thread", "id": id])
+                XCTAssertEqual(detail.thread?.projectId, changedAnchor ? before.thread?.projectId : "configured-remote")
+                let binding = try await store.json(["op": "threadExecution", "threadId": id])
+                let savedSource = try await store.json(["op": "importSource", "threadId": id])
+                XCTAssertEqual(binding as NSDictionary, originalBinding as NSDictionary)
+                XCTAssertEqual(savedSource as NSDictionary, originalSource as NSDictionary)
+                let page: TranscriptPage = try await store.call(["op": "messages", "threadId": id])
+                XCTAssertEqual(page.items.map(\.text), ["Original history"])
+                let requests = try calls(directory)
+                XCTAssertEqual(requests.count, 2, "Only metadata and the saved cursor are read, never provider transcript bytes")
+                let anchored = try XCTUnwrap(requests.last?["input"] as? [String: Any])
+                XCTAssertEqual(anchored["offset"] as? Int, bytes.count)
+                XCTAssertEqual(anchored["length"] as? Int, 0)
+                XCTAssertEqual(anchored["anchor"] as? String, Data(bytes.suffix(128)).base64EncodedString())
+                XCTAssertEqual(anchored["minimum_length"] as? Int, try Data(contentsOf: file).count)
+                let savedCursor = try XCTUnwrap(originalSource["source"] as? [String: Any])
+                XCTAssertEqual(anchored["device"] as? NSNumber, savedCursor["device"] as? NSNumber)
+                XCTAssertEqual(anchored["inode"] as? NSNumber, savedCursor["inode"] as? NSNumber)
+                XCTAssertTrue(requests.allSatisfy { ($0["input"] as? [String: Any])?["length"] as? Int == 0 })
+                XCTAssertTrue(requests.allSatisfy { ($0["args"] as? [String]) == ["agent", "history", "--host", "remote-node", "read"] })
+            }
+        }
+    }
+    func testRemoteReconciliationKeepsUnreadAppendForNextImport() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        let file = try log(directory, name: "append.jsonl", id: "append-reconcile", messages: ["Before append"])
+        try publish(["remote-node": ["sources": [source(file)]]], to: directory)
+        let id = try await seedRemote(file, store: store, execution: execution)
+        let originalSource = try await store.json(["op": "importSource", "threadId": id])
+        _ = try await store.json(["op": "executionTargets", "items": [["id": "configured-remote", "host": "server", "node_id": "remote-node", "cwd": "/project", "local": false, "available": true]]])
+        let append = try JSONSerialization.data(withJSONObject: ["type": "response_item", "payload": ["type": "message", "role": "assistant", "content": [["type": "output_text", "text": "Unread append"]]]]) + Data([10])
+        let handle = try FileHandle(forWritingTo: file); try handle.seekToEnd(); try handle.write(contentsOf: append); try handle.close()
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("calls.jsonl"))
+        let more = try await execution.refreshImportedHistory(id)
+        XCTAssertEqual(more, true, "Reconciliation must keep appended records eligible for the next bounded slice")
+        let reconciledSource = try await store.json(["op": "importSource", "threadId": id])
+        XCTAssertEqual(reconciledSource as NSDictionary, originalSource as NSDictionary)
+        let firstPage: TranscriptPage = try await store.call(["op": "messages", "threadId": id])
+        XCTAssertEqual(firstPage.items.map(\.text), ["Before append"])
+        XCTAssertTrue(try calls(directory).allSatisfy { ($0["input"] as? [String: Any])?["length"] as? Int == 0 })
+        try await execution.finishImportedHistory(id)
+        let finalPage: TranscriptPage = try await store.call(["op": "messages", "threadId": id])
+        XCTAssertEqual(finalPage.items.map(\.text), ["Before append", "Unread append"])
+        let finalSource = try await store.json(["op": "importSource", "threadId": id])
+        XCTAssertEqual((finalSource["source"] as? [String: Any])?["offset"] as? Int, try Data(contentsOf: file).count)
     }
     func testFreshBindingFlushesRemoteAppendAndPreservesExactOwnerPath() async throws {
         let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }

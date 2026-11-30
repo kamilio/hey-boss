@@ -47,6 +47,23 @@ fn project_ids(v: &Value) -> Result<Vec<&str>> {
     }
     Ok(ids)
 }
+fn resolve_project_ids(db: &Connection, ids: &[&str]) -> Result<Vec<String>> {
+    // Seek the next mapping; DISTINCT alone still visits every migrated chat.
+    let mut stmt = db.prepare_cached(
+        "WITH RECURSIVE input(id) AS (SELECT DISTINCT value FROM json_each(?1)), mappings(origin,current) AS (
+            SELECT id,(SELECT min(project_id) FROM threads WHERE origin_project_id=input.id AND origin_project_id IS NOT NULL) FROM input
+            UNION ALL SELECT origin,(SELECT min(project_id) FROM threads WHERE origin_project_id=mappings.origin AND origin_project_id IS NOT NULL AND project_id>mappings.current)
+            FROM mappings WHERE current IS NOT NULL
+        ), resolved(id) AS (
+            SELECT id FROM input WHERE EXISTS(SELECT 1 FROM threads WHERE project_id=input.id)
+                OR NOT EXISTS(SELECT 1 FROM threads WHERE origin_project_id=input.id AND origin_project_id IS NOT NULL)
+            UNION SELECT current FROM mappings WHERE current IS NOT NULL
+        ) SELECT id FROM resolved",
+    )?;
+    Ok(stmt
+        .query_map([serde_json::to_string(ids)?], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
 fn search(value: &Value) -> String {
     value
         .as_str()
@@ -137,6 +154,48 @@ impl Store {
                 ALTER TABLE threads ADD COLUMN model_override INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
+        let has_origin: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='origin_project_id')",
+            [], |r| r.get(0),
+        )?;
+        if !has_origin {
+            tx.execute_batch(
+                "ALTER TABLE threads ADD COLUMN origin_project_id TEXT;
+                DROP TRIGGER IF EXISTS message_search_insert;
+                DROP TRIGGER IF EXISTS message_search_update;
+                DROP TRIGGER IF EXISTS message_search_delete;
+                DROP TRIGGER IF EXISTS message_search_project_update;
+                DROP VIEW IF EXISTS message_search_content;",
+            )?;
+        }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS thread_project_origin ON threads(project_id,origin_project_id) WHERE origin_project_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS thread_origin_project ON threads(origin_project_id,project_id) WHERE origin_project_id IS NOT NULL;")?;
+        // Only a visibility transition of a proven origin changes its catalog revision.
+        tx.execute_batch("CREATE TRIGGER IF NOT EXISTS project_origin_insert AFTER INSERT ON threads
+            WHEN new.origin_project_id IS NOT NULL OR EXISTS(SELECT 1 FROM threads WHERE origin_project_id=new.project_id AND origin_project_id IS NOT NULL) BEGIN
+            INSERT INTO project_revisions(id,revision)
+            SELECT id,(SELECT COALESCE(MAX(revision),0) FROM project_revisions)+row_number() OVER ()
+            FROM (SELECT new.project_id AS id UNION SELECT new.origin_project_id WHERE new.origin_project_id IS NOT NULL) AS affected
+            WHERE ((NOT EXISTS(SELECT 1 FROM threads WHERE origin_project_id=affected.id AND origin_project_id IS NOT NULL AND id!=new.id)) OR EXISTS(SELECT 1 FROM threads WHERE project_id=affected.id AND id!=new.id))
+                != ((NOT EXISTS(SELECT 1 FROM threads WHERE origin_project_id=affected.id AND origin_project_id IS NOT NULL)) OR EXISTS(SELECT 1 FROM threads WHERE project_id=affected.id))
+            ON CONFLICT(id) DO UPDATE SET revision=excluded.revision; END;
+            CREATE TRIGGER IF NOT EXISTS project_origin_delete AFTER DELETE ON threads
+            WHEN old.origin_project_id IS NOT NULL OR EXISTS(SELECT 1 FROM threads WHERE origin_project_id=old.project_id AND origin_project_id IS NOT NULL) BEGIN
+            INSERT INTO project_revisions(id,revision)
+            SELECT id,(SELECT COALESCE(MAX(revision),0) FROM project_revisions)+row_number() OVER ()
+            FROM (SELECT old.project_id AS id UNION SELECT old.origin_project_id WHERE old.origin_project_id IS NOT NULL) AS affected
+            WHERE ((old.origin_project_id IS NOT affected.id AND NOT EXISTS(SELECT 1 FROM threads WHERE origin_project_id=affected.id AND origin_project_id IS NOT NULL)) OR old.project_id=affected.id OR EXISTS(SELECT 1 FROM threads WHERE project_id=affected.id))
+                != ((NOT EXISTS(SELECT 1 FROM threads WHERE origin_project_id=affected.id AND origin_project_id IS NOT NULL)) OR EXISTS(SELECT 1 FROM threads WHERE project_id=affected.id))
+            ON CONFLICT(id) DO UPDATE SET revision=excluded.revision; END;
+            CREATE TRIGGER IF NOT EXISTS project_origin_update AFTER UPDATE OF project_id,origin_project_id ON threads
+            WHEN (old.project_id!=new.project_id OR old.origin_project_id IS NOT new.origin_project_id)
+                AND (old.origin_project_id IS NOT NULL OR new.origin_project_id IS NOT NULL OR EXISTS(SELECT 1 FROM threads WHERE origin_project_id IN (old.project_id,new.project_id) AND origin_project_id IS NOT NULL)) BEGIN
+            INSERT INTO project_revisions(id,revision)
+            SELECT id,(SELECT COALESCE(MAX(revision),0) FROM project_revisions)+row_number() OVER ()
+            FROM (SELECT old.project_id AS id UNION SELECT new.project_id UNION SELECT old.origin_project_id WHERE old.origin_project_id IS NOT NULL UNION SELECT new.origin_project_id WHERE new.origin_project_id IS NOT NULL) AS affected
+            WHERE ((old.origin_project_id IS NOT affected.id AND NOT EXISTS(SELECT 1 FROM threads WHERE origin_project_id=affected.id AND origin_project_id IS NOT NULL AND id!=new.id)) OR old.project_id=affected.id OR EXISTS(SELECT 1 FROM threads WHERE project_id=affected.id AND id!=new.id))
+                != ((NOT EXISTS(SELECT 1 FROM threads WHERE origin_project_id=affected.id AND origin_project_id IS NOT NULL)) OR EXISTS(SELECT 1 FROM threads WHERE project_id=affected.id))
+            ON CONFLICT(id) DO UPDATE SET revision=excluded.revision; END;")?;
         let scoped_search: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('thread_search') WHERE name='parent_key')", [], |r| r.get(0))?;
         if !scoped_search {
             tx.execute_batch("DROP TRIGGER IF EXISTS thread_insert; DROP TRIGGER IF EXISTS thread_update;
@@ -173,17 +232,17 @@ impl Store {
                 DROP TABLE IF EXISTS message_search;")?;
         }
         // External content keeps full message bodies in one place while FTS intersects project and text hits.
-        tx.execute_batch("CREATE VIEW IF NOT EXISTS message_search_content AS SELECT m.seq,m.text,hex(t.project_id) AS project_key FROM messages m JOIN threads t ON t.id=m.thread_id;
+        tx.execute_batch("CREATE VIEW IF NOT EXISTS message_search_content AS SELECT m.seq,m.text,hex(COALESCE(t.origin_project_id,t.project_id)) AS project_key FROM messages m JOIN threads t ON t.id=m.thread_id;
             CREATE VIRTUAL TABLE IF NOT EXISTS message_search USING fts5(text,project_key,content='message_search_content',content_rowid='seq');
-            CREATE TRIGGER IF NOT EXISTS message_search_insert AFTER INSERT ON messages BEGIN INSERT INTO message_search(rowid,text,project_key) SELECT new.seq,new.text,hex(project_id) FROM threads WHERE id=new.thread_id; END;
+            CREATE TRIGGER IF NOT EXISTS message_search_insert AFTER INSERT ON messages BEGIN INSERT INTO message_search(rowid,text,project_key) SELECT new.seq,new.text,hex(COALESCE(origin_project_id,project_id)) FROM threads WHERE id=new.thread_id; END;
             CREATE TRIGGER IF NOT EXISTS message_search_update AFTER UPDATE OF text,thread_id ON messages WHEN old.text IS NOT new.text OR old.thread_id != new.thread_id BEGIN
-                INSERT INTO message_search(message_search,rowid,text,project_key) SELECT 'delete',old.seq,old.text,hex(project_id) FROM threads WHERE id=old.thread_id;
-                INSERT INTO message_search(rowid,text,project_key) SELECT new.seq,new.text,hex(project_id) FROM threads WHERE id=new.thread_id;
+                INSERT INTO message_search(message_search,rowid,text,project_key) SELECT 'delete',old.seq,old.text,hex(COALESCE(origin_project_id,project_id)) FROM threads WHERE id=old.thread_id;
+                INSERT INTO message_search(rowid,text,project_key) SELECT new.seq,new.text,hex(COALESCE(origin_project_id,project_id)) FROM threads WHERE id=new.thread_id;
             END;
-            CREATE TRIGGER IF NOT EXISTS message_search_delete AFTER DELETE ON messages BEGIN INSERT INTO message_search(message_search,rowid,text,project_key) SELECT 'delete',old.seq,old.text,hex(project_id) FROM threads WHERE id=old.thread_id; END;
-            CREATE TRIGGER IF NOT EXISTS message_search_project_update AFTER UPDATE OF project_id ON threads WHEN old.project_id != new.project_id BEGIN
-                INSERT INTO message_search(message_search,rowid,text,project_key) SELECT 'delete',seq,text,hex(old.project_id) FROM messages WHERE thread_id=old.id;
-                INSERT INTO message_search(rowid,text,project_key) SELECT seq,text,hex(new.project_id) FROM messages WHERE thread_id=new.id;
+            CREATE TRIGGER IF NOT EXISTS message_search_delete AFTER DELETE ON messages BEGIN INSERT INTO message_search(message_search,rowid,text,project_key) SELECT 'delete',old.seq,old.text,hex(COALESCE(origin_project_id,project_id)) FROM threads WHERE id=old.thread_id; END;
+            CREATE TRIGGER IF NOT EXISTS message_search_project_update AFTER UPDATE OF project_id,origin_project_id ON threads WHEN COALESCE(old.origin_project_id,old.project_id) IS NOT COALESCE(new.origin_project_id,new.project_id) BEGIN
+                INSERT INTO message_search(message_search,rowid,text,project_key) SELECT 'delete',seq,text,hex(COALESCE(old.origin_project_id,old.project_id)) FROM messages WHERE thread_id=old.id;
+                INSERT INTO message_search(rowid,text,project_key) SELECT seq,text,hex(COALESCE(new.origin_project_id,new.project_id)) FROM messages WHERE thread_id=new.id;
             END;")?;
         if !scoped_message_search {
             tx.execute_batch("INSERT INTO message_search(message_search) VALUES('rebuild')")?;
@@ -214,6 +273,13 @@ impl Store {
             "importSource" => self.import_source(request),
             "projects" => self.projects(request),
             "projectSelection" => self.project_selection(),
+            "resolveProjectSelection" => {
+                let revision = self.project_revision()?;
+                let mut result = self
+                    .selected_projects(&resolve_project_ids(&self.db, &project_ids(request)?)?)?;
+                result["revision"] = json!(revision);
+                Ok(result)
+            }
             "projectChanges" => self.project_changes(request),
             "project" => {
                 let revision = self.project_revision()?;
@@ -255,14 +321,20 @@ impl Store {
             let ids = selection
                 .as_array()
                 .ok_or("projectSelection must be an array of nonempty strings")?;
+            let ids = ids
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .ok_or("projectSelection must contain only nonempty strings")
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let ids = resolve_project_ids(&tx, &ids)?;
             tx.execute("DELETE FROM project_selection", [])?;
             let mut insert = tx
                 .prepare_cached("INSERT OR IGNORE INTO project_selection(project_id) VALUES(?1)")?;
-            for value in ids {
-                let id = value
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or("projectSelection must contain only nonempty strings")?;
+            for id in ids {
                 insert.execute([id])?;
             }
         }
@@ -340,12 +412,23 @@ impl Store {
         )?)
     }
     fn project_selection(&self) -> Result<Value> {
+        let ids = self
+            .db
+            .prepare_cached("SELECT project_id FROM project_selection")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        self.selected_projects(&resolve_project_ids(
+            &self.db,
+            &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?)
+    }
+    fn selected_projects(&self, ids: &[String]) -> Result<Value> {
         let mut stmt = self.db.prepare_cached(
-            "SELECT s.project_id,COALESCE(p.title,s.project_id) AS title,COALESCE(p.path,''),COALESCE(p.environment,''),p.icon_path
-            FROM project_selection s LEFT JOIN projects p ON p.id=s.project_id
-            ORDER BY title COLLATE NOCASE,s.project_id",
+            "SELECT s.value,COALESCE(p.title,s.value) AS title,COALESCE(p.path,''),COALESCE(p.environment,''),p.icon_path
+            FROM json_each(?1) s LEFT JOIN projects p ON p.id=s.value
+            ORDER BY title COLLATE NOCASE,s.value",
         )?;
-        let mut items = stmt.query_map([], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let mut items = stmt.query_map([serde_json::to_string(ids)?], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         for item in &mut items {
             self.project_local_files(item, "id")?;
         }
@@ -368,9 +451,10 @@ impl Store {
             "SELECT p.id,p.title,p.path,p.environment,p.icon_path
             FROM json_each(?4) AS scope CROSS JOIN projects p ON p.id=scope.value
             WHERE (?3='' OR EXISTS(SELECT 1 FROM thread_search CROSS JOIN threads t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('project_key: \"'||hex(scope.value)||'\" AND title: ('||?3||')') AND t.parent_id IS NULL))
+            AND (NOT EXISTS(SELECT 1 FROM threads WHERE origin_project_id=p.id AND origin_project_id IS NOT NULL) OR EXISTS(SELECT 1 FROM threads WHERE project_id=p.id))
             AND (p.title,p.id)>(?1 COLLATE NOCASE,?2) ORDER BY p.title COLLATE NOCASE,p.id"
         } else {
-            "SELECT id,title,path,environment,icon_path FROM projects WHERE ?4 IS NULL AND (?3='' OR id IN(SELECT t.project_id FROM thread_search JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('title: ('||?3||')') AND t.parent_id IS NULL)) AND (title,id)>(?1 COLLATE NOCASE,?2) ORDER BY title COLLATE NOCASE,id"
+            "SELECT id,title,path,environment,icon_path FROM projects WHERE ?4 IS NULL AND (?3='' OR id IN(SELECT t.project_id FROM thread_search JOIN threads AS t ON t.rowid=thread_search.rowid WHERE thread_search MATCH ('title: ('||?3||')') AND t.parent_id IS NULL)) AND (NOT EXISTS(SELECT 1 FROM threads WHERE origin_project_id=projects.id AND origin_project_id IS NOT NULL) OR EXISTS(SELECT 1 FROM threads WHERE project_id=projects.id)) AND (title,id)>(?1 COLLATE NOCASE,?2) ORDER BY title COLLATE NOCASE,id"
         };
         let mut stmt = self.db.prepare_cached(sql)?;
         let mut rows = stmt.query(params![
@@ -404,13 +488,14 @@ impl Store {
         let max = limit(v);
         let mut stmt = self.db.prepare_cached(
             "SELECT p.id,p.title,p.path,p.environment,p.icon_path,c.revision,
-            (p.title COLLATE NOCASE<?3 OR (p.title COLLATE NOCASE=?3 AND p.id<=?4))
+            (p.title COLLATE NOCASE<?3 OR (p.title COLLATE NOCASE=?3 AND p.id<=?4)),
+            (NOT EXISTS(SELECT 1 FROM threads WHERE origin_project_id=p.id AND origin_project_id IS NOT NULL) OR EXISTS(SELECT 1 FROM threads WHERE project_id=p.id))
             FROM project_revisions AS c CROSS JOIN projects AS p ON p.id=c.id
             WHERE c.revision>?1 AND c.revision<=?2 ORDER BY c.revision LIMIT ?5",
         )?;
         let mut items = stmt.query_map(params![v["afterRevision"].as_i64().unwrap_or(0),revision,v["afterTitle"].as_str().unwrap_or(""),v["afterId"].as_str().unwrap_or(""),(max+1) as i64], |r| Ok(json!({
             "project":{"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?},
-            "revision":r.get::<_,i64>(5)?,"matches":query.contains(r.get_ref(1)?.as_str()?) || query.contains(r.get_ref(2)?.as_str()?) || query.contains(r.get_ref(3)?.as_str()?),"beforeCursor":r.get::<_,bool>(6)?
+            "revision":r.get::<_,i64>(5)?,"matches":r.get::<_,bool>(7)? && (query.contains(r.get_ref(1)?.as_str()?) || query.contains(r.get_ref(2)?.as_str()?) || query.contains(r.get_ref(3)?.as_str()?)),"beforeCursor":r.get::<_,bool>(6)?
         })))?.collect::<std::result::Result<Vec<_>,_>>()?;
         for item in &mut items {
             self.project_local_files(&mut item["project"], "id")?;
@@ -458,16 +543,24 @@ impl Store {
         } else if query.is_empty() {
             "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path FROM threads t JOIN projects p ON p.id=t.project_id WHERE (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
         } else if scope.is_some() {
-            "WITH scope(id) AS MATERIALIZED (SELECT value FROM json_each(?5)), matched(rowid) AS (
+            // A stable message partition can serve many chats; visit each origin only once.
+            // Look up each hit by thread ID before filtering, avoiding a probe per selected project.
+            "WITH RECURSIVE scope(id) AS MATERIALIZED (SELECT value FROM json_each(?5)), origins(project_id,key) AS (
+                SELECT id,(SELECT min(origin_project_id) FROM threads WHERE project_id=scope.id AND origin_project_id IS NOT NULL) FROM scope
+                UNION ALL SELECT project_id,(SELECT min(origin_project_id) FROM threads WHERE project_id=origins.project_id AND origin_project_id>origins.key)
+                FROM origins WHERE key IS NOT NULL
+            ), body_scope(key) AS (
+                SELECT id FROM scope UNION SELECT key FROM origins WHERE key IS NOT NULL
+            ), matched(rowid) AS (
                 SELECT thread_search.rowid FROM scope CROSS JOIN thread_search
                 WHERE thread_search MATCH ('project_key: \"'||hex(scope.id)||'\" AND title: ('||?1||')')
                 UNION SELECT t.rowid FROM scope CROSS JOIN projects p ON p.id=scope.id
                 CROSS JOIN project_search ON project_search.rowid=p.rowid
                 CROSS JOIN threads t INDEXED BY thread_project ON t.project_id=scope.id WHERE project_search MATCH ?1
-                UNION SELECT t.rowid FROM scope CROSS JOIN message_search
+                UNION SELECT t.rowid FROM body_scope CROSS JOIN message_search
                 CROSS JOIN messages m INDEXED BY message_thread_lookup ON m.seq=message_search.rowid
-                CROSS JOIN threads t ON t.id=m.thread_id
-                WHERE message_search MATCH ('project_key: \"'||hex(scope.id)||'\" AND text: ('||?1||')') AND t.project_id=scope.id
+                CROSS JOIN threads t INDEXED BY sqlite_autoindex_threads_1 ON t.id=m.thread_id
+                WHERE message_search MATCH ('project_key: \"'||hex(body_scope.key)||'\" AND text: ('||?1||')') AND t.project_id IN (SELECT id FROM scope)
             ), page AS MATERIALIZED (
                 SELECT t.rowid FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
                 WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4
@@ -820,6 +913,470 @@ mod tests {
             }
             total
         }
+    }
+    #[test]
+    fn reconciled_history_origin_visibility_changes_are_revisioned_only_at_boundaries() {
+        let mut s = store();
+        s.call(&json!({"op":"write","projects":[{"id":"local:/legacy","title":"Legacy"},{"id":"configured","title":"Configured"}],"threads":[{"id":"receipt","projectId":"local:/legacy","title":"Saved","provider":"codex"},{"id":"remaining","projectId":"local:/legacy","title":"Remaining","provider":"claude"}]})).unwrap();
+        let tx = s.db.transaction().unwrap();
+        execution::reconcile_import_project(&tx, "receipt", "configured").unwrap();
+        tx.commit().unwrap();
+        let revision = s.project_revision().unwrap();
+        s.db.execute_batch("DELETE FROM thread_search WHERE rowid=(SELECT rowid FROM threads WHERE id='remaining'); DELETE FROM threads WHERE id='remaining'")
+            .unwrap();
+        let changes = s
+            .call(&json!({"op":"projectChanges","afterRevision":revision}))
+            .unwrap();
+        assert_eq!(changes["items"].as_array().unwrap().len(), 1);
+        assert_eq!(changes["items"][0]["project"]["id"], "local:/legacy");
+        assert_eq!(changes["items"][0]["matches"], false);
+        let revision = s.project_revision().unwrap();
+        s.call(&json!({"op":"write","threads":[{"id":"new-first","projectId":"local:/legacy","title":"New unverified history","provider":"codex"}]})).unwrap();
+        let changes = s
+            .call(&json!({"op":"projectChanges","afterRevision":revision}))
+            .unwrap();
+        assert_eq!(changes["items"].as_array().unwrap().len(), 1);
+        assert_eq!(changes["items"][0]["matches"], true);
+        let revision = s.project_revision().unwrap();
+        s.call(&json!({"op":"write","threads":[{"id":"new-second","projectId":"local:/legacy","title":"More history","provider":"claude"}]})).unwrap();
+        s.db.execute_batch("DELETE FROM thread_search WHERE rowid=(SELECT rowid FROM threads WHERE id='new-first'); DELETE FROM threads WHERE id='new-first'")
+            .unwrap();
+        assert_eq!(
+            s.project_revision().unwrap(),
+            revision,
+            "Intermediate membership must not churn catalog revisions"
+        );
+        s.db.execute_batch("DELETE FROM thread_search WHERE rowid=(SELECT rowid FROM threads WHERE id='new-second'); DELETE FROM threads WHERE id='new-second'")
+            .unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"projectChanges","afterRevision":revision}))
+                .unwrap()["items"][0]["matches"],
+            false
+        );
+        let revision = s.project_revision().unwrap();
+        s.call(&json!({"op":"write","threads":[{"id":"ordinary","projectId":"p","title":"Ordinary","provider":"codex"}]})).unwrap();
+        assert_eq!(s.project_revision().unwrap(), revision);
+        s.call(&json!({"op":"write","threads":[{"id":"ordinary","projectId":"local:/legacy","title":"Ordinary","provider":"codex"}]})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"projectChanges","afterRevision":revision}))
+                .unwrap()["items"][0]["matches"],
+            true
+        );
+        let revision = s.project_revision().unwrap();
+        s.call(&json!({"op":"write","threads":[{"id":"ordinary","projectId":"p","title":"Ordinary","provider":"codex"}]})).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"projectChanges","afterRevision":revision}))
+                .unwrap()["items"][0]["matches"],
+            false
+        );
+        let revision = s.project_revision().unwrap();
+        s.db.execute_batch("DELETE FROM thread_search WHERE rowid=(SELECT rowid FROM threads WHERE id='receipt'); DELETE FROM threads WHERE id='receipt'")
+            .unwrap();
+        let changes = s
+            .call(&json!({"op":"projectChanges","afterRevision":revision}))
+            .unwrap();
+        assert_eq!(changes["items"].as_array().unwrap().len(), 1);
+        assert_eq!(changes["items"][0]["project"]["id"], "local:/legacy");
+        assert_eq!(
+            changes["items"][0]["matches"], true,
+            "Without a surviving receipt the legacy project is no longer proven hidden"
+        );
+    }
+    #[test]
+    fn reconciled_history_search_visits_shared_origin_once_across_selected_destinations() {
+        let mut s = store();
+        let destinations = (0..8)
+            .map(|i| format!("destination-{i}"))
+            .collect::<Vec<_>>();
+        let projects = std::iter::once(json!({"id":"local:/shared","title":"Legacy"}))
+            .chain(destinations.iter().map(|id| json!({"id":id,"title":id})))
+            .collect::<Vec<_>>();
+        s.call(&json!({"op":"write","projects":projects,"threads":(0..32).map(|i|json!({"id":format!("moved-{i:02}"),"projectId":"local:/shared","title":"Saved chat","provider":"codex"})).collect::<Vec<_>>(),"messages":(0..32).map(|i|json!({"threadId":format!("moved-{i:02}"),"id":"m","kind":"assistant","text":if i<4 {"sharedbodyneedle"} else {"other body"}})).collect::<Vec<_>>() })).unwrap();
+        let tx = s.db.transaction().unwrap();
+        for i in 0..32 {
+            assert!(
+                execution::reconcile_import_project(
+                    &tx,
+                    &format!("moved-{i:02}"),
+                    &destinations[i / 4]
+                )
+                .unwrap()
+            );
+        }
+        tx.commit().unwrap();
+        s.call(&json!({"op":"write","threads":(0..1000).map(|i|json!({"id":format!("unmoved-{i:04}"),"projectId":"local:/shared","title":"Unmoved chat","provider":"claude"})).collect::<Vec<_>>(),"messages":(0..1000).map(|i|json!({"threadId":format!("unmoved-{i:04}"),"id":"m","kind":"assistant","text":"sharedbodyneedle"})).collect::<Vec<_>>() })).unwrap();
+        let measure = |s: &mut Store, ids: &[String]| {
+            steps(s);
+            let result = s
+                .call(&json!({"op":"searchThreads","projectIds":ids,"query":"sharedbodyneedle"}))
+                .unwrap();
+            let work = steps(s);
+            assert_eq!(
+                result["items"].as_array().unwrap().len(),
+                if ids.contains(&destinations[0]) { 4 } else { 0 }
+            );
+            assert_eq!(result["hasMore"], false);
+            for item in result["items"].as_array().unwrap() {
+                assert!(ids.iter().any(|id| item["projectId"] == *id));
+                assert!(item["id"].as_str().unwrap().starts_with("moved-"));
+            }
+            work
+        };
+        let one = measure(&mut s, &destinations[..1]);
+        let all = measure(&mut s, &destinations);
+        let subset = measure(&mut s, &destinations[2..5]);
+        println!(
+            "SHARED_ORIGIN_SEARCH_WORK {}",
+            json!({"oneDestinationSteps":one,"eightDestinationSteps":all,"threeDestinationSteps":subset,"sharedBodyPostings":1004,"returnedMatches":4})
+        );
+        assert!(
+            all < one * 2 + 2000,
+            "Selecting eight destinations rescanned their shared partition: {one} -> {all}"
+        );
+        let original = s.call(&json!({"op":"searchThreads","projectIds":["local:/shared"],"query":"sharedbodyneedle","limit":200})).unwrap();
+        assert!(
+            original["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["projectId"] == "local:/shared"
+                    && item["id"].as_str().unwrap().starts_with("unmoved-"))
+        );
+    }
+    #[test]
+    fn reconciled_history_resolves_distinct_origins_without_scanning_every_receipt() {
+        let mut s = store();
+        s.call(&json!({"op":"write","projects":[{"id":"local:/legacy","title":"Legacy"},{"id":"configured","title":"Configured"}],"threads":[{"id":"saved","projectId":"local:/legacy","title":"Saved","provider":"codex"}],"messages":[{"threadId":"saved","id":"m","kind":"assistant","text":"rarebodyneedle"}],"projectSelection":["local:/legacy"]})).unwrap();
+        let tx = s.db.transaction().unwrap();
+        execution::reconcile_import_project(&tx, "saved", "configured").unwrap();
+        tx.commit().unwrap();
+        let requests = [
+            json!({"op":"resolveProjectSelection","projectIds":["local:/legacy"]}),
+            json!({"op":"searchThreads","projectId":"configured","query":"rarebodyneedle"}),
+        ];
+        let before = requests
+            .iter()
+            .map(|request| {
+                steps(&s);
+                s.call(request).unwrap();
+                steps(&s)
+            })
+            .collect::<Vec<_>>();
+        s.db.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
+            INSERT INTO threads(id,project_id,origin_project_id,title,provider,status,updated_at)
+            SELECT 'receipt-'||i,'configured','local:/legacy','Other','codex','idle',0 FROM n;",
+        )
+        .unwrap();
+        for (request, before) in requests.iter().zip(before) {
+            steps(&s);
+            let result = s.call(request).unwrap();
+            let after = steps(&s);
+            assert_eq!(result["items"].as_array().unwrap().len(), 1);
+            println!(
+                "RECONCILED_ORIGIN_WORK {}",
+                json!({"request":request,"beforeSteps":before,"afterSteps":after,"duplicateReceipts":10000})
+            );
+            assert!(
+                after < before * 3 + 2000,
+                "{request}: work grew from {before} to {after}"
+            );
+        }
+    }
+    #[test]
+    fn reconciled_history_keeps_body_index_and_filters_actual_project_ownership() {
+        let mut s = store();
+        s.call(&json!({"op":"write","projects":[{"id":"local:/legacy","title":"Legacy"},{"id":"configured-a","title":"First"},{"id":"configured-b","title":"Second"}],"threads":[{"id":"moved","projectId":"local:/legacy","title":"Saved chat","provider":"codex"},{"id":"remaining","projectId":"local:/legacy","title":"Other saved chat","provider":"claude"}],"messages":[{"threadId":"moved","id":"m","kind":"assistant","text":format!("{}sharedneedle", "padding ".repeat(128*1024))},{"threadId":"remaining","id":"m","kind":"assistant","text":"sharedneedle"}]})).unwrap();
+        unsafe extern "C" fn count_body_writes(
+            context: *mut std::ffi::c_void,
+            _: i32,
+            _: *const c_char,
+            table: *const c_char,
+            _: i64,
+        ) {
+            if unsafe { CStr::from_ptr(table) }
+                .to_bytes()
+                .starts_with(b"message_search_")
+            {
+                unsafe {
+                    *(context as *mut usize) += 1;
+                }
+            }
+        }
+        let mut writes = 0usize;
+        unsafe {
+            rusqlite::ffi::sqlite3_update_hook(
+                s.db.handle(),
+                Some(count_body_writes),
+                (&mut writes as *mut usize).cast(),
+            );
+        }
+        let tx = s.db.transaction().unwrap();
+        let changed = execution::reconcile_import_project(&tx, "moved", "configured-a");
+        tx.commit().unwrap();
+        unsafe {
+            rusqlite::ffi::sqlite3_update_hook(s.db.handle(), None, std::ptr::null_mut());
+        }
+        assert!(changed.unwrap());
+        assert_eq!(
+            writes, 0,
+            "Reconciliation must not write any message FTS shadow rows"
+        );
+        for (project, expected) in [("local:/legacy", "remaining"), ("configured-a", "moved")] {
+            let page = s
+                .call(&json!({"op":"searchThreads","projectId":project,"query":"sharedneedle"}))
+                .unwrap();
+            assert_eq!(page["items"].as_array().unwrap().len(), 1);
+            assert_eq!(page["items"][0]["id"], expected);
+        }
+        assert_eq!(s.call(&json!({"op":"searchThreads","projectIds":["configured-a","local:/legacy"],"query":"sharedneedle"})).unwrap()["items"].as_array().unwrap().len(),2);
+        s.call(&json!({"op":"write","messages":[{"threadId":"moved","id":"m","kind":"assistant","text":"replacementneedle"},{"threadId":"moved","id":"new","kind":"assistant","text":"newneedle"}]})).unwrap();
+        assert_eq!(
+            s.call(
+                &json!({"op":"searchThreads","projectId":"configured-a","query":"sharedneedle"})
+            )
+            .unwrap()["items"],
+            json!([])
+        );
+        for query in ["replacementneedle", "newneedle"] {
+            assert_eq!(
+                s.call(&json!({"op":"searchThreads","projectId":"configured-a","query":query}))
+                    .unwrap()["items"][0]["id"],
+                "moved"
+            );
+        }
+        // Ordinary moves of a reconciled thread retain its partition and still change visible ownership.
+        s.call(&json!({"op":"write","threads":[{"id":"moved","projectId":"configured-b","title":"Saved chat","provider":"codex"}]})).unwrap();
+        assert_eq!(s.call(&json!({"op":"searchThreads","projectId":"configured-a","query":"replacementneedle"})).unwrap()["items"],json!([]));
+        assert_eq!(s.call(&json!({"op":"searchThreads","projectId":"configured-b","query":"replacementneedle"})).unwrap()["items"][0]["id"],"moved");
+        // Changing the effective partition, moving a message, and deleting it must maintain FTS integrity.
+        s.db.execute(
+            "UPDATE threads SET origin_project_id=NULL WHERE id='moved'",
+            [],
+        )
+        .unwrap();
+        s.db.execute(
+            "UPDATE messages SET thread_id='t' WHERE thread_id='moved' AND item_id='new'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","projectId":"p","query":"newneedle"}))
+                .unwrap()["items"][0]["id"],
+            "t"
+        );
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","projectId":"configured-b","query":"newneedle"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        s.db.execute("DELETE FROM messages WHERE thread_id='moved'", [])
+            .unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","query":"replacementneedle"}))
+                .unwrap()["items"],
+            json!([])
+        );
+        s.db.execute(
+            "INSERT INTO message_search(message_search,rank) VALUES('integrity-check',1)",
+            [],
+        )
+        .unwrap();
+    }
+    #[test]
+    fn reconciled_history_upgrade_preserves_existing_fts_storage_without_rebuild() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.build");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!(
+            "origin-migration-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut s = Store::open(&path).unwrap();
+        s.call(&json!({"op":"write","projects":[{"id":"local:/legacy","title":"Saved"},{"id":"configured","title":"Configured"}],"threads":[{"id":"saved","projectId":"local:/legacy","title":"Saved chat","provider":"claude"}],"messages":[{"threadId":"saved","id":"m","kind":"assistant","text":"oldbodyneedle"}]})).unwrap();
+        s.db.execute_batch("DROP INDEX thread_project_origin; DROP INDEX thread_origin_project;
+            DROP TRIGGER project_origin_insert; DROP TRIGGER project_origin_update; DROP TRIGGER project_origin_delete;
+            DROP TRIGGER message_search_insert; DROP TRIGGER message_search_update; DROP TRIGGER message_search_delete; DROP TRIGGER message_search_project_update;
+            DROP VIEW message_search_content; ALTER TABLE threads DROP COLUMN origin_project_id;
+            CREATE VIEW message_search_content AS SELECT m.seq,m.text,hex(t.project_id) AS project_key FROM messages m JOIN threads t ON t.id=m.thread_id;
+            CREATE TRIGGER message_search_insert AFTER INSERT ON messages BEGIN INSERT INTO message_search(rowid,text,project_key) SELECT new.seq,new.text,hex(project_id) FROM threads WHERE id=new.thread_id; END;
+            CREATE TRIGGER message_search_update AFTER UPDATE OF text,thread_id ON messages WHEN old.text IS NOT new.text OR old.thread_id != new.thread_id BEGIN
+                INSERT INTO message_search(message_search,rowid,text,project_key) SELECT 'delete',old.seq,old.text,hex(project_id) FROM threads WHERE id=old.thread_id;
+                INSERT INTO message_search(rowid,text,project_key) SELECT new.seq,new.text,hex(project_id) FROM threads WHERE id=new.thread_id; END;
+            CREATE TRIGGER message_search_delete AFTER DELETE ON messages BEGIN INSERT INTO message_search(message_search,rowid,text,project_key) SELECT 'delete',old.seq,old.text,hex(project_id) FROM threads WHERE id=old.thread_id; END;
+            CREATE TRIGGER message_search_project_update AFTER UPDATE OF project_id ON threads WHEN old.project_id != new.project_id BEGIN
+                INSERT INTO message_search(message_search,rowid,text,project_key) SELECT 'delete',seq,text,hex(old.project_id) FROM messages WHERE thread_id=old.id;
+                INSERT INTO message_search(rowid,text,project_key) SELECT seq,text,hex(new.project_id) FROM messages WHERE thread_id=new.id; END;").unwrap();
+        let storage =
+            s.db.prepare("SELECT id,block FROM message_search_data ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(
+            s.db.total_changes(),
+            0,
+            "Opening the old schema must not rewrite messages or FTS data"
+        );
+        let upgraded =
+            s.db.prepare("SELECT id,block FROM message_search_data ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+        assert_eq!(upgraded, storage);
+        let tx = s.db.transaction().unwrap();
+        assert!(execution::reconcile_import_project(&tx, "saved", "configured").unwrap());
+        tx.commit().unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"searchThreads","projectId":"configured","query":"oldbodyneedle"}))
+                .unwrap()["items"][0]["id"],
+            "saved"
+        );
+        s.call(&json!({"op":"write","messages":[{"threadId":"saved","id":"m","kind":"assistant","text":"updatedbodyneedle"}]})).unwrap();
+        s.db.execute(
+            "INSERT INTO message_search(message_search,rank) VALUES('integrity-check',1)",
+            [],
+        )
+        .unwrap();
+        drop(s);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn reconciled_history_canonicalizes_partial_stale_selections_and_catalog_revisions() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.build");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!(
+            "origin-selection-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut s = Store::open(&path).unwrap();
+        s.call(&json!({"op":"write","projects":[{"id":"local:/legacy","title":"Legacy custom name","iconPath":"custom.svg"},{"id":"configured-a","title":"Configured A"},{"id":"configured-b","title":"Configured B","iconPath":"keep.svg"}],"threads":[{"id":"first","projectId":"local:/legacy","title":"First","provider":"codex"},{"id":"second","projectId":"local:/legacy","title":"Second","provider":"claude"}],"projectSelection":["local:/legacy"]})).unwrap();
+        let revision = s.project_revision().unwrap();
+        let tx = s.db.transaction().unwrap();
+        assert!(execution::reconcile_import_project(&tx, "first", "configured-a").unwrap());
+        assert!(!execution::reconcile_import_project(&tx, "first", "configured-b").unwrap());
+        tx.commit().unwrap();
+        let partial = s.call(&json!({"op":"resolveProjectSelection","projectIds":["local:/legacy","configured-a","local:/legacy"]})).unwrap();
+        assert!(partial["revision"].as_i64().unwrap() > revision);
+        assert_eq!(
+            partial["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["configured-a", "local:/legacy"]
+        );
+        assert_eq!(partial["items"][0]["iconPath"], "custom.svg");
+        assert_eq!(
+            s.call(&json!({"op":"projectSelection"})).unwrap()["items"],
+            partial["items"]
+        );
+        s.call(&json!({"op":"write","projectSelection":["local:/legacy"]}))
+            .unwrap();
+        assert_eq!(
+            s.db.query_row("SELECT count(*) FROM project_selection", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            s.call(&json!({"op":"projects"})).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let before_last = s.project_revision().unwrap();
+        let tx = s.db.transaction().unwrap();
+        assert!(execution::reconcile_import_project(&tx, "second", "configured-b").unwrap());
+        tx.commit().unwrap();
+        let resolved = s
+            .call(&json!({"op":"resolveProjectSelection","projectIds":["local:/legacy"]}))
+            .unwrap();
+        assert_eq!(
+            resolved["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["configured-a", "configured-b"]
+        );
+        assert_eq!(resolved["items"][1]["iconPath"], "keep.svg");
+        let catalog = s.call(&json!({"op":"projects"})).unwrap();
+        assert_eq!(catalog["items"], resolved["items"]);
+        assert_eq!(
+            s.call(&json!({"op":"projects","projectIds":["local:/legacy"]}))
+                .unwrap()["items"],
+            json!([])
+        );
+        let changes = s
+            .call(&json!({"op":"projectChanges","afterRevision":before_last}))
+            .unwrap();
+        let changes = changes["items"].as_array().unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(
+            changes
+                .iter()
+                .any(|item| item["project"]["id"] == "local:/legacy" && item["matches"] == false)
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|item| item["project"]["id"] == "configured-b" && item["matches"] == true)
+        );
+        let legacy = s
+            .call(&json!({"op":"project","id":"local:/legacy"}))
+            .unwrap();
+        assert_eq!(legacy["project"]["title"], "Legacy custom name");
+        assert_eq!(legacy["project"]["iconPath"], "custom.svg");
+        s.call(&json!({"op":"write","projectSelection":["local:/legacy"]}))
+            .unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"projectSelection"})).unwrap()["items"],
+            resolved["items"]
+        );
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"projectSelection"})).unwrap()["items"],
+            resolved["items"]
+        );
+        s.call(&json!({"op":"write","projectSelection":[]}))
+            .unwrap();
+        assert_eq!(
+            s.call(&json!({"op":"projectSelection"})).unwrap()["items"],
+            json!([])
+        );
+        let resolved_again = s
+            .call(&json!({"op":"resolveProjectSelection","projectIds":["local:/legacy"]}))
+            .unwrap();
+        assert_eq!(resolved_again["items"], resolved["items"]);
+        assert_eq!(
+            s.call(&json!({"op":"projectSelection"})).unwrap()["items"],
+            json!([]),
+            "Resolving an in-memory scope must not overwrite saved All"
+        );
+        assert_eq!(
+            s.call(&json!({"op":"resolveProjectSelection","projectIds":[]}))
+                .unwrap()["items"],
+            json!([])
+        );
+        drop(s);
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn project_selection_persists_all_ids_and_all_clears_after_reopen() {
@@ -1511,7 +2068,9 @@ mod tests {
             .db
             .execute_batch("DROP TABLE drafts; DROP INDEX message_excerpt_page; DROP INDEX message_thread_lookup; CREATE INDEX message_page ON messages(thread_id,seq);
                 DROP TABLE execution_targets;
-                DROP TRIGGER project_revision_insert; DROP TRIGGER project_revision_update; DROP TABLE project_revisions;
+                DROP TRIGGER project_revision_insert; DROP TRIGGER project_revision_update;
+                DROP TRIGGER project_origin_insert; DROP TRIGGER project_origin_update; DROP TRIGGER project_origin_delete;
+                DROP TABLE project_revisions;
                 DROP INDEX project_catalog; CREATE INDEX project_order ON projects(title COLLATE NOCASE,id);
                 ALTER TABLE projects DROP COLUMN icon_path;
                 ALTER TABLE messages DROP COLUMN revision;
