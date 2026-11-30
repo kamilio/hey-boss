@@ -58,6 +58,30 @@ fn claude_config_roundtrips_and_rejects_unsafe_destinations_and_client_credentia
 }
 
 #[tokio::test]
+async fn missing_proxy_credentials_report_login_failure_not_overload() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(dir.path(), "http://127.0.0.1:1");
+    std::fs::remove_file(dir.path().join("claude.json")).unwrap();
+    let (url, proxy_task) = serve(router(config).unwrap()).await;
+    let response = reqwest::Client::new()
+        .post(format!("{url}/v1/messages"))
+        .body(input(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "api_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("claude-login")
+    );
+    proxy_task.abort();
+}
+
+#[tokio::test]
 async fn native_messages_preserve_wire_bytes_and_replace_all_client_credentials() {
     let expected = input(false);
     let compare = expected.clone();
