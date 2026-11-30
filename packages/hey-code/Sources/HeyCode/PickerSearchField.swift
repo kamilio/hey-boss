@@ -36,6 +36,7 @@ struct PickerSearchField: NSViewRepresentable {
         var focusRequest = 0
         var shouldFocus = true
         var didFocus: (() -> Void)?
+        var savedSelection: NSRange?
         // Command-Return bypasses the field editor's normal text-command path.
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             if event.window === window, [36, 76].contains(event.keyCode), event.modifierFlags.contains(.command),
@@ -59,6 +60,11 @@ struct PickerSearchField: NSViewRepresentable {
             DispatchQueue.main.async { [weak self, weak window] in
                 guard let self, let window, self.window === window, self.shouldFocus, self.focusRequest == request, self.currentEditor() == nil else { return }
                 window.makeFirstResponder(self)
+                if let selection = self.savedSelection, let editor = self.currentEditor() as? NSTextView {
+                    let length = (self.stringValue as NSString).length
+                    let location = min(selection.location, length)
+                    editor.setSelectedRange(NSRange(location: location, length: min(selection.length, length - location)))
+                }
             }
         }
     }
@@ -68,6 +74,10 @@ struct PickerSearchField: NSViewRepresentable {
         init(_ owner: PickerSearchField) { self.owner = owner }
         func controlTextDidBeginEditing(_ notification: Notification) { owner.focused?.wrappedValue = true }
         func controlTextDidEndEditing(_ notification: Notification) { owner.focused?.wrappedValue = false }
+        func control(_ control: NSControl, textShouldEndEditing fieldEditor: NSText) -> Bool {
+            (control as? Field)?.savedSelection = (fieldEditor as? NSTextView)?.selectedRange()
+            return true
+        }
         func controlTextDidChange(_ notification: Notification) {
             if let field = notification.object as? NSTextField {
                 representedText = field.stringValue as NSString

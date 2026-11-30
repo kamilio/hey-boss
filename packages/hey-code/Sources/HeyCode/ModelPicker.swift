@@ -159,6 +159,7 @@ struct ModelOptionsPicker: View {
     let effortFocusRequest: Int
     @State private var searchFocused = false
     @FocusState private var effortFocused: Bool
+    @FocusState private var focusedProvider: String?
     @State private var presentation = 0
     @State private var searchInteraction = 0
     @State private var hoveredProvider: String?
@@ -173,7 +174,7 @@ struct ModelOptionsPicker: View {
                     Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(width: 1)
                 }
                 VStack(spacing: 0) {
-                    ModelPicker(models: model.availableModels, selected: model.thread?.model, enabled: !disabled, searchFocus: $searchFocused, focusEffort: focusEffort, onSearchInteraction: { searchInteraction += 1 }, emptyMessage: model.loadingModels || model.modelCatalogError != nil ? "" : "No models available") { choice in
+                    ModelPicker(models: model.availableModels, selected: model.thread?.model, enabled: !disabled, searchFocus: $searchFocused, focusEffort: focusEffort, focusProvider: focusProviders, onSearchInteraction: { searchInteraction += 1 }, emptyMessage: model.loadingModels || model.modelCatalogError != nil ? "" : "No models available") { choice in
                         let effort = model.thread?.effort.flatMap { choice.efforts.contains($0) ? $0 : nil }
                         apply(choice.id, effort: effort, moveToEffort: true)
                     }
@@ -194,7 +195,7 @@ struct ModelOptionsPicker: View {
             }.frame(width: 360)
             if showsEffort {
                 Rectangle().fill(Color(nsColor: CodeColor.pickerBorder)).frame(width: 1).background(Color(nsColor: CodeColor.modelPicker))
-                EffortPicker(modelTitle: current?.title ?? model.thread?.model ?? "", efforts: current?.efforts ?? [], selected: model.thread?.effort, enabled: !disabled, focused: $effortFocused, focusRequest: effortFocusRequest, focusSearch: { effortFocused = false; searchFocused = true }) { effort in
+                EffortPicker(modelTitle: current?.title ?? model.thread?.model ?? "", efforts: current?.efforts ?? [], selected: model.thread?.effort, enabled: !disabled, focused: $effortFocused, focusRequest: effortFocusRequest, focusSearch: focusSearch) { effort in
                     guard let current else { return }
                     effortFocused = true
                     apply(current.id, effort: effort, moveToEffort: false)
@@ -206,24 +207,34 @@ struct ModelOptionsPicker: View {
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: CodeColor.text).opacity(0.1)))
             .onAppear { presentation += 1; if effortFocusRequest > 0 { focusEffort() } else { searchFocused = true }; model.loadModels() }
             .onDisappear { presentation += 1 }
-            .onChange(of: searchFocused) { _, isFocused in if isFocused { searchInteraction += 1 } }
+            .onChange(of: searchFocused) { _, isFocused in if isFocused { focusedProvider = nil; effortFocused = false; searchInteraction += 1 } }
             .onChange(of: effortFocused) { _, isFocused in if isFocused { searchFocused = false } }
+            .onChange(of: focusedProvider) { _, provider in if provider != nil { searchInteraction += 1 } }
+            .onChange(of: disabled || !model.canChooseProvider) { _, unavailable in if unavailable && focusedProvider != nil { focusSearch() } }
             .onChange(of: effortFocusRequest) { _, _ in focusEffort() }
-            .onChange(of: showsEffort) { _, available in if !available { effortFocused = false; searchFocused = true } }
+            // SwiftUI clears the live focus binding when the effort view is removed.
+            .onChange(of: showsEffort) { [effortFocused] _, available in if !available && effortFocused { focusSearch() } }
             .onChange(of: model.modelCatalogGeneration) { _, _ in model.loadModels() }
     }
     private var providerChoices: some View {
         VStack(spacing: 4) {
             ForEach(["codex", "claude"], id: \.self) { provider in
-                Button {
-                    let threadID = model.thread?.id
-                    Task { if model.thread?.id == threadID { await model.configureProvider(provider) } }
-                } label: {
+                Button { chooseProvider(provider) } label: {
                     Image(nsImage: provider == "claude" ? CodeIcon.claude : CodeIcon.openAI).resizable().frame(width: 20, height: 20)
                         .foregroundStyle(provider == "claude" ? Color(red: 215/255, green: 119/255, blue: 87/255) : Color(nsColor: CodeColor.mutedText))
                         .frame(width: 36, height: 36).contentShape(Rectangle())
                 }.buttonStyle(.plain).disabled(disabled || !model.canChooseProvider)
-                    .background(!disabled && model.canChooseProvider && hoveredProvider == provider ? Color(nsColor: CodeColor.text).opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                    .focusable(interactions: .edit).focusEffectDisabled().focused($focusedProvider, equals: provider)
+                    .background(!disabled && model.canChooseProvider && (hoveredProvider == provider || focusedProvider == provider) ? Color(nsColor: CodeColor.text).opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                    .onKeyPress(keys: [.upArrow, .downArrow, .rightArrow, .return, .space], phases: [.down, .repeat]) { key in
+                        guard !disabled, model.canChooseProvider, key.modifiers.intersection([.command, .control, .option, .shift]).isEmpty else { return .ignored }
+                        switch key.key {
+                        case .upArrow, .downArrow: focusedProvider = provider == "codex" ? "claude" : "codex"
+                        case .rightArrow: focusSearch()
+                        default: if key.phase == .down { chooseProvider(provider) }
+                        }
+                        return .handled
+                    }
                     .overlay(alignment: .trailing) {
                         if model.thread?.provider == provider {
                             Capsule().fill(Color(nsColor: CodeColor.pickerFocusRing)).frame(width: 3, height: 20).allowsHitTesting(false)
@@ -237,6 +248,21 @@ struct ModelOptionsPicker: View {
             }
             Spacer(minLength: 0)
         }.padding(4).frame(width: 44).background(Color(nsColor: CodeColor.modelPicker).opacity(0.75))
+    }
+    private func focusProviders() -> Bool {
+        guard model.usesNativeModelCatalog, !disabled, model.canChooseProvider else { return false }
+        searchInteraction += 1; effortFocused = false; searchFocused = false
+        focusedProvider = model.thread?.provider == "claude" ? "claude" : "codex"
+        return true
+    }
+    private func focusSearch() {
+        focusedProvider = nil; effortFocused = false; searchFocused = true
+    }
+    private func chooseProvider(_ provider: String) {
+        guard !disabled, model.canChooseProvider else { return }
+        let threadID = model.thread?.id
+        focusSearch()
+        Task { if model.thread?.id == threadID { await model.configureProvider(provider) } }
     }
     private func focusEffort() {
         if current?.efforts.isEmpty == false { searchFocused = false; effortFocused = true }
@@ -320,6 +346,7 @@ public struct ModelPicker: View {
     private var enabled = true
     private var searchFocus: Binding<Bool>?
     private var focusEffort: (() -> Void)?
+    private var focusProvider: (() -> Bool)?
     private var onSearchInteraction: (() -> Void)?
     private var emptyMessage = "No models found"
     @State private var query = ""
@@ -331,9 +358,9 @@ public struct ModelPicker: View {
     public init(models: [ChatModel], selected: String?, choose: @escaping (ChatModel) -> Void) {
         self.models = models; self.selected = selected; self.choose = choose
     }
-    init(models: [ChatModel], selected: String?, enabled: Bool, searchFocus: Binding<Bool>, focusEffort: @escaping () -> Void, onSearchInteraction: @escaping () -> Void, emptyMessage: String, choose: @escaping (ChatModel) -> Void) {
+    init(models: [ChatModel], selected: String?, enabled: Bool, searchFocus: Binding<Bool>, focusEffort: @escaping () -> Void, focusProvider: @escaping () -> Bool, onSearchInteraction: @escaping () -> Void, emptyMessage: String, choose: @escaping (ChatModel) -> Void) {
         self.init(models: models, selected: selected, choose: choose)
-        self.enabled = enabled; self.searchFocus = searchFocus; self.focusEffort = focusEffort; self.onSearchInteraction = onSearchInteraction; self.emptyMessage = emptyMessage
+        self.enabled = enabled; self.searchFocus = searchFocus; self.focusEffort = focusEffort; self.focusProvider = focusProvider; self.onSearchInteraction = onSearchInteraction; self.emptyMessage = emptyMessage
     }
     public var body: some View {
         let matches = self.matches
@@ -373,6 +400,10 @@ public struct ModelPicker: View {
     private func searchCommand(_ command: Selector) -> Bool {
         keyboardPointerPosition = NSEvent.mouseLocation
         switch command {
+        case #selector(NSResponder.moveLeft(_:)), #selector(NSResponder.insertBacktab(_:)):
+            let modifiers = NSApp.currentEvent?.modifierFlags.intersection([.command, .shift, .option, .control]) ?? []
+            guard command == #selector(NSResponder.moveLeft(_:)) ? query.isEmpty && modifiers.isEmpty : modifiers == [.shift] else { return false }
+            return focusProvider?() ?? false
         case #selector(NSResponder.moveDown(_:)): move(1); return true
         case #selector(NSResponder.moveUp(_:)): move(-1); return true
         case #selector(NSResponder.scrollToBeginningOfDocument(_:)), #selector(NSResponder.scrollToEndOfDocument(_:)):

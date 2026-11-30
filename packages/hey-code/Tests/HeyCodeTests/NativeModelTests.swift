@@ -285,6 +285,127 @@ final class NativeModelTests: XCTestCase {
         XCTAssertTrue(model.availableModels.isEmpty); XCTAssertFalse(model.loadingModels)
         XCTAssertTrue(try calls(directory).isEmpty)
     }
+    @MainActor func testProviderRailKeyboardKeepsNavigationSeparateFromActivationAndPreservesEditing() async throws {
+        _ = NSApplication.shared
+        let (store, execution, directory) = try await fixture()
+        try response(["catalog": ["provider": "codex", "models": [["selection": ["id": "codex-model"], "label": "Codex model", "efforts": ["low", "high"]]]]], at: directory)
+        try await store.write(["threads": [["id": "a", "projectId": "p", "title": "New conversation", "provider": "codex", "model": "codex-model", "effort": "high"]]])
+        let model = ConversationModel(store: store), navigation = NavigationModel(store: store)
+        model.connectExecution(execution); defer { model.suspendExecutionPolling() }
+        await navigation.refresh(); await model.open("a"); model.suspendExecutionPolling(); model.draft = "Keep this draft and caret."
+        var configured: [String] = []
+        let configure = try XCTUnwrap(model.actions.configureProvider)
+        model.actions.configureProvider = { id, provider in configured.append(provider); try await configure(id, provider) }
+        let window = HeyCodeWindow(navigation: navigation, conversation: model)
+        window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+        defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(100)); window.contentView?.layoutSubtreeIfNeeded() }
+        func key(_ target: NSWindow, _ text: String, code: UInt16, modifiers: NSEvent.ModifierFlags = []) async throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: target.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text.lowercased(), isARepeat: false, keyCode: code))
+            if modifiers.contains(.command) { _ = target.performKeyEquivalent(with: event) }
+            else {
+                NSApp.postEvent(event, atStart: true)
+                NSApp.sendEvent(try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: Date(), inMode: .default, dequeue: true)))
+            }
+            try await settle()
+        }
+        try await settle()
+        let composer = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
+        XCTAssertTrue(window.makeFirstResponder(composer)); composer.setSelectedRange(NSRange(location: 5, length: 4))
+        try await key(window, "M", code: 46, modifiers: [.command, .shift])
+        let panel = try XCTUnwrap(window.childWindows?.compactMap { $0 as? ModelPopover.Panel }.first { $0.isVisible })
+        try await finishLoading(model)
+        let search = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        try await key(panel, "\u{f702}", code: 123)
+        XCTAssertFalse(panel.firstResponder === search, "Empty-query Left enters the selected provider")
+        try response(["catalog": ["provider": "codex", "models": [["selection": ["id": "codex-model"], "label": "Codex model"]]]], at: directory)
+        model.loadModels(refresh: true); try await finishLoading(model); try await settle()
+        XCTAssertEqual(panel.frame.width, 362, accuracy: 1)
+        XCTAssertFalse(panel.firstResponder === search, "A late catalog removing effort must not take focus from the rail")
+        try response(["catalog": ["provider": "codex", "models": [["selection": ["id": "codex-model"], "label": "Codex model", "efforts": ["low", "high"]]]]], at: directory)
+        model.loadModels(refresh: true); try await finishLoading(model); try await settle()
+        XCTAssertFalse(panel.firstResponder === search, "Adding effort must retain rail focus too")
+        try await key(panel, "E", code: 14, modifiers: [.command, .shift])
+        XCTAssertFalse(panel.firstResponder === search)
+        try await key(panel, "l", code: 37); try await key(panel, "\r", code: 36)
+        XCTAssertEqual(model.thread?.effort, "low", "The effort shortcut must move focus out of the rail")
+        guard model.thread?.effort == "low" else { return }
+        try response(["catalog": ["provider": "codex", "models": [["selection": ["id": "codex-model"], "label": "Codex model"]]]], at: directory)
+        model.loadModels(refresh: true); try await finishLoading(model); try await settle()
+        XCTAssertTrue(panel.firstResponder === search, "Removing the focused effort pane returns to search")
+        guard panel.firstResponder === search else { return }
+        try await key(panel, "\u{f702}", code: 123)
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("models.json"))
+        try await key(panel, "\u{f701}", code: 125)
+        XCTAssertEqual(model.thread?.provider, "codex"); XCTAssertTrue(configured.isEmpty, "Arrows only move focus")
+        try await key(panel, "\u{f703}", code: 124)
+        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "")
+        try await key(panel, "\u{f702}", code: 123)
+        try await key(panel, "\u{f700}", code: 126)
+        try await key(panel, "\r", code: 36)
+        try await finishLoading(model); try await settle()
+        XCTAssertEqual(configured, ["claude"], "Up wraps from the selected Codex provider to Claude")
+        XCTAssertTrue(panel.firstResponder === search, "Activation returns to search")
+        search.insertText("model", replacementRange: NSRange(location: 0, length: 0)); search.setSelectedRange(NSRange(location: 0, length: 0))
+        try await key(panel, "\u{f702}", code: 123)
+        XCTAssertTrue(panel.firstResponder === search, "Left at the start of a nonempty query edits text")
+        search.setSelectedRange(NSRange(location: 1, length: 2))
+        try await key(panel, "\t", code: 48, modifiers: .shift)
+        XCTAssertFalse(panel.firstResponder === search, "Shift+Tab enters the rail with a nonempty query")
+        try await key(panel, "\u{f703}", code: 124)
+        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "model")
+        XCTAssertEqual(search.selectedRange(), NSRange(location: 1, length: 2), "Returning from the rail preserves the search selection")
+        try await key(panel, "\t", code: 48, modifiers: .shift)
+        for modifiers: NSEvent.ModifierFlags in [.shift, .option, .control, .command] {
+            try await key(panel, "\u{f701}", code: 125, modifiers: modifiers)
+        }
+        try await key(panel, "\r", code: 36)
+        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(configured, ["claude"], "Activating the selected provider is a no-op")
+        try await key(panel, "\t", code: 48, modifiers: .shift)
+        try await key(panel, "\u{f701}", code: 125)
+        try await key(panel, " ", code: 49)
+        try await finishLoading(model); try await settle()
+        XCTAssertEqual(configured, ["claude", "codex"], "Down wraps from Claude and Space activates Codex")
+        XCTAssertTrue(panel.firstResponder === search); XCTAssertEqual(search.string, "model")
+        search.selectAll(nil); search.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
+        for modifiers: NSEvent.ModifierFlags in [.shift, .option, [.option, .shift], .control, .command] {
+            try await key(panel, "\u{f702}", code: 123, modifiers: modifiers)
+            XCTAssertTrue(panel.firstResponder === search, "Modified Left stays in the editor")
+        }
+        try await key(panel, "\u{f702}", code: 123)
+        XCTAssertFalse(panel.firstResponder === search)
+        var release: CheckedContinuation<Void, Never>?
+        defer { release?.resume() }
+        model.actions.configureProvider = { id, provider in
+            configured.append(provider)
+            await withCheckedContinuation { release = $0 }
+            try await configure(id, provider)
+        }
+        let pendingChange = Task { await model.configureProvider("claude") }
+        for _ in 0..<40 where release == nil { try await Task.sleep(for: .milliseconds(25)) }
+        try await settle()
+        XCTAssertTrue(model.configuringModel)
+        XCTAssertTrue(panel.firstResponder === search, "Disabling a focused rail returns to search")
+        try await key(panel, "\u{f702}", code: 123)
+        XCTAssertTrue(panel.firstResponder === search, "Empty-query Left cannot enter a disabled rail")
+        try await key(panel, "\r", code: 36); try await key(panel, " ", code: 49)
+        XCTAssertEqual(configured, ["claude", "codex", "claude"], "Disabled rail keys cannot activate another provider")
+        release?.resume(); release = nil; _ = await pendingChange.value
+        try await finishLoading(model); try await settle()
+        XCTAssertTrue(panel.firstResponder === search, "A configuration reply must not take focus back")
+        search.selectAll(nil); search.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
+        search.setMarkedText("x", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: 0, length: 0))
+        try await key(panel, "\t", code: 48, modifiers: .shift)
+        XCTAssertTrue(panel.firstResponder === search, "IME composition must not enter the provider rail")
+        XCTAssertEqual(configured, ["claude", "codex", "claude"])
+        search.unmarkText()
+        try await key(panel, "\u{1b}", code: 53)
+        XCTAssertFalse(panel.isVisible); XCTAssertTrue(window.firstResponder === composer)
+        XCTAssertEqual(model.draft, "Keep this draft and caret."); XCTAssertEqual(composer.selectedRange(), NSRange(location: 5, length: 4))
+        try await model.flushDrafts()
+    }
+
     @MainActor func testNativePickerKeepsPanelSearchAndDraftAcrossLoadingAndRetry() async throws {
         _ = NSApplication.shared
         NSApp.accessibilitySetValue(true, forAttribute: .init(rawValue: "AXEnhancedUserInterface"))
