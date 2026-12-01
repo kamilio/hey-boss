@@ -64,6 +64,9 @@ final class FlatSidebarTests: XCTestCase {
         XCTAssertTrue(try button("tool").title.contains("Read Sidebar.swift"))
         try button("tool").performClick(nil); try await settle()
         XCTAssertTrue(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.contains { $0.string.contains("Input\n") && $0.string.contains("Sidebar source") })
+        try await store.write(["messages": [["threadId": "new", "id": "tool", "kind": "tool", "text": "Sidebar source", "toolInput": "{\"file_path\":\"Updated.swift\"}"]]])
+        await conversation.refreshLatest(); try await settle()
+        XCTAssertTrue(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSTextView }.contains { $0.string.contains("Updated.swift") && $0.string.contains("Sidebar source") })
         try button("work-turn:user").performClick(nil); try await settle()
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             window.appearance = NSAppearance(named: appearance); try await settle()

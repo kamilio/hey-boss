@@ -986,7 +986,7 @@ private struct TranscriptTable: NSViewRepresentable {
         }
         var threadID: String?
         var consumedMessageReveal: UUID?
-        var cache: [String: (source: String, kind: String, attributed: NSAttributedString, naturalWidth: CGFloat?)] = [:]
+        var cache: [String: (source: String, kind: String, input: String?, status: String, attributed: NSAttributedString, naturalWidth: CGFloat?)] = [:]
         var heights: [String: (width: CGFloat, height: CGFloat, truncated: Bool)] = [:]
         var pendingHeights = Set<String>(), heightUpdateScheduled = false
         struct Position { var id: String?; var offset: CGFloat; var bottom: Bool }
@@ -1110,10 +1110,10 @@ private struct TranscriptTable: NSViewRepresentable {
         }
         func numberOfRows(in tableView: NSTableView) -> Int { items.count }
         func text(_ item: TranscriptItem) -> NSAttributedString {
-            if let cached = cache[item.id], cached.source == item.text, cached.kind == item.kind { return cached.attributed }
+            if let cached = cache[item.id], cached.source == item.text, cached.kind == item.kind, cached.input == item.toolInput, cached.status == item.status { return cached.attributed }
             let body = item.kind == "tool" && item.toolInput != nil ? "Input\n" + item.toolInput! + (["running", "inProgress"].contains(item.status) ? "" : "\n\nOutput\n" + item.text) : item.text
             let value = transcriptText(body, kind: item.kind)
-            cache[item.id] = (item.text, item.kind, value, nil); return value
+            cache[item.id] = (item.text, item.kind, item.toolInput, item.status, value, nil); return value
         }
         func collapsed(_ item: TranscriptItem) -> Bool { ["work", "working"].contains(item.kind) || (["tool", "reasoning"].contains(item.kind) && !expanded.contains(item.id)) }
         func width(_ table: NSTableView, for item: TranscriptItem) -> CGFloat {
@@ -1122,7 +1122,7 @@ private struct TranscriptTable: NSViewRepresentable {
         }
         func cachedHeight(_ item: TranscriptItem, width: CGFloat) -> CGFloat? {
             guard let cached = heights[item.id], cached.width == width, cached.truncated == item.truncated,
-                  let rendered = cache[item.id], rendered.source == item.text, rendered.kind == item.kind else { return nil }
+                  let rendered = cache[item.id], rendered.source == item.text, rendered.kind == item.kind, rendered.input == item.toolInput, rendered.status == item.status else { return nil }
             return cached.height
         }
         func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
