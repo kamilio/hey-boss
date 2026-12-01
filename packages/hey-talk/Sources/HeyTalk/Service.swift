@@ -930,10 +930,6 @@ final class TalkService: NSObject, NSApplicationDelegate {
                        reply: @escaping ([String: Any]) -> Void) {
         guard conversation == nil, !switchingToDictation else { reply(failure("Stop voice chat before starting dictation.")); return }
         if session.phase == .listening { cancel() }
-        if session.phase == .idle || session.phase == .failed {
-            self.showOverlay(showOverlay)
-            overlay?.preparing(focusedInput == nil ? .recording : .listening)
-        }
         let id: UInt64
         do { id = try session.begin(listening: focusedInput != nil) } catch { reply(failure(error.localizedDescription)); return }
         speech.stop()
@@ -943,7 +939,10 @@ final class TalkService: NSObject, NSApplicationDelegate {
         self.paste = paste; self.pressEnter = pressEnter; transcriptionSource = "microphone"
         clearAutomatic()
         automatic = focusedInput.map { AutoRecording(target: $0, followsFocus: $0.app.bundleIdentifier != "com.t3tools.t3code") }
-        target = focusedInput?.app ?? FocusedInput.keyboardApp
+        let keyboardApp = focusedInput?.app ?? FocusedInput.keyboardApp
+        // The system-wide AX query can fail even while the front app exposes its
+        // focused editor. Capture that destination; delivery still verifies keyboard ownership.
+        target = keyboardApp ?? NSWorkspace.shared.frontmostApplication
         slackTeam = paste && correctionSettings.enabled ? SlackTools.route(target)?.pathComponents[2] : nil
         recordingHost = BrowserPage.host(in: target)
         targetName = target?.localizedName
@@ -954,7 +953,10 @@ final class TalkService: NSObject, NSApplicationDelegate {
         visibleThread = paste && correctionSettings.enabled && startingInput?.canUseThreadActions != true ? VisibleT3Thread.read(target) : nil
         if paste {
             Paste.log.notice("Capture: target=\(self.target?.bundleIdentifier ?? "none", privacy: .public), field=\(self.startingInput != nil), return=\(self.returnToField)")
+            if keyboardApp == nil { Paste.log.notice("Capture: system keyboard focus unavailable; used frontmost app") }
         }
+        self.showOverlay(showOverlay)
+        overlay?.preparing(focusedInput == nil ? .recording : .listening)
         idleRelease?.cancel(); hotkey?.captureEscape(true)
         let begin: () -> Void = {
             guard self.session.generation == id, self.session.phase == .recording || self.session.phase == .listening else { return }
