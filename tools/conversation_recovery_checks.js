@@ -11,6 +11,7 @@ async page => {
     if (p.action === 'state') {
       polls++;
       if (failed) return route.fulfill({status:503,body:''});
+      if(p.chat && !messages.has(p.chat))return route.fulfill({json:{status:'error',error:'Chat not found.'}});
       const end=Math.min(p.before ?? Infinity,messages.get(chat).length), start=Math.max(0,end-50);
       Object.assign(r,{chat,queuedSend:true,canSend:true,voice:{phase:'idle',detail:'Voice off'},start,end,revision});
       if (p.revision!==revision || p.chat!==chat)
@@ -125,5 +126,18 @@ async page => {
   messages.get(chat).push({speaker:'You',text:'New message while reading history'}); revision++;
   await page.waitForFunction(r=>rendered===r,revision);
   if(await page.locator('#timeline').evaluate(el=>el.scrollTop)!==position) throw Error('A new message moved the reader within earlier history');
+  const missing='30000000-0000-4000-8000-000000000000', unsent='40000000-0000-4000-8000-000000000000', sent=sends;
+  await page.evaluate(({missing,unsent})=>{
+    sessionStorage.setItem('conversation-chat',missing);localStorage.setItem('conversation-chat',missing);
+    localStorage.setItem('conversation-draft:'+missing,'Keep the missing chat draft.');
+    localStorage.setItem('conversation-send:'+unsent,JSON.stringify({id:unsent,chat:missing,text:'Keep this queued in the missing chat.',created:1}));
+  },{missing,unsent});
+  await page.reload();
+  await page.waitForFunction(id=>snapshot?.chat===id && connected,chat);
+  if(!await page.evaluate(({missing,unsent})=>
+    localStorage.getItem('conversation-draft:'+missing)==='Keep the missing chat draft.' &&
+    JSON.parse(localStorage.getItem('conversation-send:'+unsent)).chat===missing &&
+    $('draft').value!=='Keep the missing chat draft.' && !$('history').disabled && !$('talk').disabled,{missing,unsent}) || sends!==sent)
+    throw Error('Missing chat recovery lost its draft, redirected queued text, or left navigation disconnected');
   return 'Conversations recovery checks passed';
 }

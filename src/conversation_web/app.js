@@ -208,7 +208,14 @@ function button(id, available, label, symbol) {
 }
 async function refresh() {
   const sequence = ++refreshCount;
-  const s = await api('state',{revision:rendered,before});
+  let s;
+  try { s = await api('state',{revision:rendered,before}); }
+  catch(e) {
+    if(!chat || e.message!=='Chat not found.')throw e;
+    // Empty or deleted chats can disappear while the phone is away.
+    // Keep their drafts and queued messages tied to their original chat.
+    s = await api('state',{chat:null,revision:null,before:null});
+  }
   if (sequence !== refreshCount) return;
   if ($('notice').hasAttribute('data-connection')) {
     $('notice').removeAttribute('data-connection'); text($('notice'), '');
