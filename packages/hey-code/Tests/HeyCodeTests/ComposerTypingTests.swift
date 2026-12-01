@@ -493,7 +493,7 @@ final class ComposerTypingTests: XCTestCase {
 
         XCTAssertTrue(chat.window.performKeyEquivalent(with: try chat.event("k", code: 40, modifiers: .command)))
         try await chat.settle()
-        let sheet = try XCTUnwrap(chat.window.attachedSheet)
+        let sheet = try XCTUnwrap(chat.window.commandPalette)
         XCTAssertTrue(chat.window.makeFirstResponder(chat.table))
         chat.table.keyDown(with: try chat.event("x", code: 7))
         XCTAssertFalse(chat.canPaste(chat.table))
@@ -506,7 +506,7 @@ final class ComposerTypingTests: XCTestCase {
         XCTAssertEqual(search.string, "qAppend")
         XCTAssertEqual(chat.model.draft, draft)
         try chat.key("\u{1b}", code: 53, in: sheet); try await chat.settle()
-        XCTAssertNil(chat.window.attachedSheet)
+        XCTAssertNil(chat.window.commandPalette)
 
         XCTAssertTrue(chat.window.performKeyEquivalent(with: try chat.event("M", code: 46, modifiers: [.command, .shift])))
         try await chat.settle()

@@ -337,7 +337,7 @@ final class ModelPopoverTests: XCTestCase {
         let third = try await open()
         try key(third, "k", code: 40, modifiers: .command); try await settle()
         XCTAssertFalse(third.isVisible)
-        let palette = try XCTUnwrap(window.attachedSheet)
+        let palette = try XCTUnwrap(window.commandPalette)
         XCTAssertTrue(palette.firstResponder is NSTextView)
         try key(palette, "\u{1b}", code: 53); try await settle()
         let anchor = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? ModelPopover.Anchor }.first)

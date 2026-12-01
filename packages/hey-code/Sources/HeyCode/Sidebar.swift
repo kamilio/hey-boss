@@ -120,10 +120,12 @@ public struct ProjectSidebar: View {
                 guard !navigation.creatingThread, !navigation.isLoading, !preparingNewThread else { return }
                 newChat(nil)
             }))
-            .sheet(item: $palette, onDismiss: {
-                let action = searchAction; searchAction = nil; action?()
-            }) { mode in
-                CommandPalette(store: navigation.store, currentProjectID: currentProjectID, startsWithProjects: mode == .projects, catalogRevision: navigation.catalogRevision, open: { id in searchAction = { activate(id) } }, openMessage: openMessage.map { action in { id, sequence in searchAction = { action(id, sequence) } } }, chooseProject: { project in Task { await navigation.refresh(project: project) } }, newThread: { projectID in searchAction = { newChat(projectID) } })
+            .background {
+                if let mode = palette {
+                    CommandPalettePanel(content: CommandPalette(store: navigation.store, currentProjectID: currentProjectID, startsWithProjects: mode == .projects, catalogRevision: navigation.catalogRevision, open: { id in searchAction = { activate(id) } }, openMessage: openMessage.map { action in { id, sequence in searchAction = { action(id, sequence) } } }, chooseProject: { project in Task { await navigation.refresh(project: project) } }, newThread: { projectID in searchAction = { newChat(projectID) } }), mode: mode.rawValue, dismiss: { palette = nil }, didClose: {
+                        let action = searchAction; searchAction = nil; action?()
+                    })
+                }
             }
             .task(id: navigation.searchQuery) {
                 if !navigation.searchQuery.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }; guard !Task.isCancelled else { return }; await navigation.searchThreads()

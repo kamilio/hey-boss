@@ -104,10 +104,10 @@ final class ProjectSidebarScopeTests: XCTestCase {
             XCTAssertTrue(window.makeFirstResponder(composer)); composer.setSelectedRange(NSRange(location: 5, length: 4))
         }
         try key(window, "n", code: 45, modifiers: .command); try await settle(window)
-        let chooser = try XCTUnwrap(window.attachedSheet, "Cmd+N with multiple projects asks for the destination")
+        let chooser = try XCTUnwrap(window.commandPalette, "Cmd+N with multiple projects asks for the destination")
         XCTAssertTrue(created.isEmpty); XCTAssertEqual(conversation.thread?.id, "local-current")
         try key(chooser, "\u{1b}", code: 53); try await settle(window)
-        XCTAssertNil(window.attachedSheet); XCTAssertTrue(created.isEmpty)
+        XCTAssertNil(window.commandPalette); XCTAssertTrue(created.isEmpty)
         XCTAssertEqual(navigation.selectedProjectIDs, Set(["local", "remote"]))
         XCTAssertTrue(window.firstResponder === composer); XCTAssertEqual(composer.selectedRange(), NSRange(location: 5, length: 4))
         XCTAssertEqual(conversation.draft, "Keep this reply while I search both projects.")

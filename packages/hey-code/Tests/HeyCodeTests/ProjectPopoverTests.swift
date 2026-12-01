@@ -862,7 +862,7 @@ final class ProjectPopoverTests: XCTestCase {
         let commandK = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: fifth.windowNumber, context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40))
         XCTAssertTrue(fifth.performKeyEquivalent(with: commandK)); try await settle()
         XCTAssertFalse(fifth.isVisible)
-        let palette = try XCTUnwrap(window.attachedSheet, "Cmd+K remains available from the project popover")
+        let palette = try XCTUnwrap(window.commandPalette, "Cmd+K remains available from the project popover")
         try key(palette, "\u{1b}", code: 53); try await settle()
     }
 }

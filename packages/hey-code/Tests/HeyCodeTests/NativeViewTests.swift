@@ -665,19 +665,19 @@ final class NativeViewTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(outline))
         try key(window, "k", code: 40, modifiers: .command)
         try await Task.sleep(for: .milliseconds(250))
-        let palette = try XCTUnwrap(window.attachedSheet)
+        let palette = try XCTUnwrap(window.commandPalette)
         let field = try XCTUnwrap(palette.firstResponder as? NSTextView)
         field.setMarkedText("候", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
         try key(palette, "\u{1b}", code: 53)
         try await Task.sleep(for: .milliseconds(100))
-        XCTAssertTrue(window.attachedSheet === palette, "Escape cancels composition before dismissing commands")
+        XCTAssertTrue(window.commandPalette === palette, "Escape cancels composition before dismissing commands")
         XCTAssertFalse(field.hasMarkedText())
         field.selectAll(nil); field.insertText("", replacementRange: NSRange(location: NSNotFound, length: 0))
         field.insertText("hiddenneedle", replacementRange: NSRange(location: NSNotFound, length: 0))
         try key(palette, "\r", code: 36)
         XCTAssertTrue(created.isEmpty, "Return during a pending query must not run the previous selected action")
         try await Task.sleep(for: .milliseconds(200))
-        XCTAssertNotNil(window.attachedSheet)
+        XCTAssertNotNil(window.commandPalette)
         XCTAssertTrue(created.isEmpty)
         let matches: Page<SearchThread> = try await store.call(["op": "searchThreads", "query": "hiddenneedle"])
         XCTAssertEqual(matches.items.map(\.id), ["child", "t"])
@@ -690,11 +690,11 @@ final class NativeViewTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(20))
         try key(palette, "\r", code: 36)
         for _ in 0..<40 {
-            if conversation.thread?.id == "child" && window.attachedSheet == nil { break }
+            if conversation.thread?.id == "child" && window.commandPalette == nil { break }
             try await Task.sleep(for: .milliseconds(50))
         }
         XCTAssertEqual(conversation.thread?.id, "child")
-        XCTAssertNil(window.attachedSheet)
+        XCTAssertNil(window.commandPalette)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertFalse(conversation.canSend, "This child has no independently verified resume identity")
         XCTAssertFalse(composer.isEditable)
@@ -705,10 +705,10 @@ final class NativeViewTests: XCTestCase {
         XCTAssertTrue(window.makeFirstResponder(composer))
         try key(window, "k", code: 40, modifiers: .command)
         try await Task.sleep(for: .milliseconds(200))
-        let reopened = try XCTUnwrap(window.attachedSheet)
+        let reopened = try XCTUnwrap(window.commandPalette)
         try key(reopened, "\u{1b}", code: 53)
         try await Task.sleep(for: .milliseconds(200))
-        XCTAssertNil(window.attachedSheet)
+        XCTAssertNil(window.commandPalette)
         XCTAssertEqual(conversation.draft, "Keep my unfinished reply")
         XCTAssertTrue(window.firstResponder === composer, "Cancelling search returns to the previous responder")
         XCTAssertTrue(window.makeFirstResponder(outline))
@@ -721,7 +721,7 @@ final class NativeViewTests: XCTestCase {
         XCTAssertEqual(conversation.draft, "Keep my unfinished reply")
         try key(window, "k", code: 40, modifiers: .command)
         try await Task.sleep(for: .milliseconds(250))
-        let delayedPalette = try XCTUnwrap(window.attachedSheet)
+        let delayedPalette = try XCTUnwrap(window.commandPalette)
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
         let held = Task.detached { await store.holdForRaceTest(entered: entered, release: release) }
         defer { release.signal() }
@@ -731,10 +731,10 @@ final class NativeViewTests: XCTestCase {
         try key(delayedPalette, "\u{1b}", code: 53)
         release.signal(); await held.value
         try await Task.sleep(for: .milliseconds(300))
-        XCTAssertNil(window.attachedSheet); XCTAssertEqual(created, ["p"], "Cancelling a pending project lookup cannot create a chat")
+        XCTAssertNil(window.commandPalette); XCTAssertEqual(created, ["p"], "Cancelling a pending project lookup cannot create a chat")
         try key(window, "k", code: 40, modifiers: .command)
         try await Task.sleep(for: .milliseconds(250))
-        try key(try XCTUnwrap(window.attachedSheet), "\u{1b}", code: 53)
+        try key(try XCTUnwrap(window.commandPalette), "\u{1b}", code: 53)
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(created, ["p"], "A cancelled lookup cannot leave an action queued for the next dismissal")
         XCTAssertEqual(conversation.draft, "Keep my unfinished reply")
@@ -746,11 +746,11 @@ final class NativeViewTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(25))
         try key(window, "k", code: 40, modifiers: .command)
         try await Task.sleep(for: .milliseconds(200))
-        try key(try XCTUnwrap(window.attachedSheet), "\u{1b}", code: 53)
+        try key(try XCTUnwrap(window.commandPalette), "\u{1b}", code: 53)
         try await Task.sleep(for: .milliseconds(250))
         releaseOuter.signal(); await heldOuter.value
         try await Task.sleep(for: .milliseconds(250))
-        XCTAssertNil(window.attachedSheet); XCTAssertEqual(created, ["p"], "Opening and cancelling commands invalidates the earlier global new-thread lookup")
+        XCTAssertNil(window.commandPalette); XCTAssertEqual(created, ["p"], "Opening and cancelling commands invalidates the earlier global new-thread lookup")
     }
     @MainActor func testNewThreadProjectPickerShortcutsPreserveDraftAndDistinguishScope() async throws {
         _ = NSApplication.shared
@@ -774,7 +774,7 @@ final class NativeViewTests: XCTestCase {
         func settle() async throws { try await Task.sleep(for: .milliseconds(240)); window.contentView?.layoutSubtreeIfNeeded() }
         func waitForCreation(_ count: Int) async throws {
             for _ in 0..<60 {
-                if conversation.thread?.id == "new-\(count)", !conversation.loading, !navigation.creatingThread, window.attachedSheet == nil { return }
+                if conversation.thread?.id == "new-\(count)", !conversation.loading, !navigation.creatingThread, window.commandPalette == nil { return }
                 try await Task.sleep(for: .milliseconds(25))
             }
             XCTAssertEqual(conversation.thread?.id, "new-\(count)")
@@ -789,7 +789,7 @@ final class NativeViewTests: XCTestCase {
         let editor = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
         XCTAssertTrue(window.makeFirstResponder(editor)); editor.setSelectedRange(NSRange(location: 5, length: 2))
         try key(window, "O", code: 31, modifiers: [.command, .shift]); try await settle()
-        var sheet = try XCTUnwrap(window.attachedSheet)
+        var sheet = try XCTUnwrap(window.commandPalette)
         for _ in 0..<40 {
             if sheet.contentView?.bounds.height == 231 { break }
             try await Task.sleep(for: .milliseconds(25))
@@ -811,25 +811,25 @@ final class NativeViewTests: XCTestCase {
         XCTAssertTrue(created.isEmpty, "New thread in Cmd+K enters the project submenu")
         XCTAssertEqual((sheet.firstResponder as? NSTextView)?.string, "")
         try key(sheet, "\u{1b}", code: 53); try await settle()
-        XCTAssertNil(window.attachedSheet); XCTAssertTrue(window.firstResponder === editor)
+        XCTAssertNil(window.commandPalette); XCTAssertTrue(window.firstResponder === editor)
         XCTAssertEqual(conversation.draft, "Keep my draft and selection"); XCTAssertEqual(editor.selectedRange(), NSRange(location: 5, length: 2))
 
         try key(window, "n", code: 45, modifiers: .command); try await settle()
-        sheet = try XCTUnwrap(window.attachedSheet)
+        sheet = try XCTUnwrap(window.commandPalette)
         // The first Down must highlight the first row, rather than skipping the current project.
         try key(sheet, "\u{f701}", code: 125); try key(sheet, "\r", code: 36); try await waitForCreation(1); try await settle()
         XCTAssertEqual(created, ["z"]); XCTAssertEqual(conversation.thread?.projectId, "z")
-        XCTAssertEqual(navigation.selectedProject?.id, "a"); XCTAssertNil(window.attachedSheet)
+        XCTAssertEqual(navigation.selectedProject?.id, "a"); XCTAssertNil(window.commandPalette)
         XCTAssertTrue(window.firstResponder === editor); XCTAssertEqual(conversation.draft, "")
         navigation.selectedThreadID = "original"; await conversation.open("original"); try await settle()
         XCTAssertEqual(conversation.draft, "Keep my draft and selection")
 
         try key(window, "N", code: 45, modifiers: [.command, .shift]); try await waitForCreation(2); try await settle()
         XCTAssertEqual(created, ["z", "z"], "Cmd+Shift+N uses the active chat rather than the project filter")
-        XCTAssertNil(window.attachedSheet); XCTAssertEqual(navigation.selectedProject?.id, "a")
+        XCTAssertNil(window.commandPalette); XCTAssertEqual(navigation.selectedProject?.id, "a")
         navigation.selectedThreadID = "original"; await conversation.open("original"); try await settle()
         try key(window, "n", code: 45, modifiers: .command); try await settle()
-        sheet = try XCTUnwrap(window.attachedSheet)
+        sheet = try XCTUnwrap(window.commandPalette)
         let search = try XCTUnwrap(sheet.firstResponder as? NSTextView)
         search.insertText("Alpha", replacementRange: NSRange(location: NSNotFound, length: 0))
         try key(sheet, "\r", code: 36)
@@ -850,7 +850,7 @@ final class NativeViewTests: XCTestCase {
         if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { window.sendEvent(up) }
         try await waitForCreation(4); try await settle()
         XCTAssertEqual(created, ["z", "z", "a", "a"], "The toolbar uses the explicit project filter")
-        XCTAssertNil(window.attachedSheet)
+        XCTAssertNil(window.commandPalette)
         navigation.selectedThreadID = "original"; await conversation.open("original"); try await settle()
         NSApp.postEvent(try mouse(.leftMouseUp, modifiers: .shift), atStart: true); window.sendEvent(try mouse(.leftMouseDown, modifiers: .shift))
         if let up = NSApp.nextEvent(matching: .leftMouseUp, until: Date(), inMode: .default, dequeue: true) { window.sendEvent(up) }
@@ -858,10 +858,10 @@ final class NativeViewTests: XCTestCase {
         XCTAssertEqual(created, ["z", "z", "a", "a", "z"], "Shift-click follows the active conversation")
         navigation.selectedThreadID = "original"; await conversation.open("original"); try await settle()
         try key(window, "n", code: 45, modifiers: .command); try await settle()
-        try key(try XCTUnwrap(window.attachedSheet), "N", code: 45, modifiers: [.command, .shift])
+        try key(try XCTUnwrap(window.commandPalette), "N", code: 45, modifiers: [.command, .shift])
         try await waitForCreation(6)
         XCTAssertEqual(created, ["z", "z", "a", "a", "z", "z"], "The current-project shortcut also works while the picker owns keyboard focus")
-        XCTAssertNil(window.attachedSheet)
+        XCTAssertNil(window.commandPalette)
         await conversation.open("original"); XCTAssertEqual(conversation.draft, "Keep my draft and selection")
     }
     @MainActor func testSidebarFullTextSearchKeyboardAndClearPreserveDraft() async throws {

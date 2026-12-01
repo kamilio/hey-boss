@@ -665,7 +665,7 @@ final class ProjectIconTests: XCTestCase {
         let command = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "n", charactersIgnoringModifiers: "n", isARepeat: false, keyCode: 45))
         XCTAssertTrue(window.performKeyEquivalent(with: command))
         try await Task.sleep(for: .milliseconds(400))
-        let sheet = try XCTUnwrap(window.attachedSheet)
+        let sheet = try XCTUnwrap(window.commandPalette)
         func icons(_ view: NSView) -> [ProjectIconView] { (view as? ProjectIconView).map { [$0] } ?? view.subviews.flatMap(icons) }
         let content = try XCTUnwrap(sheet.contentView)
         content.layoutSubtreeIfNeeded(); sheet.displayIfNeeded()

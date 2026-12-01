@@ -274,6 +274,7 @@ public struct CommandPalette: View {
     @State private var paging: CommandPaletteModel.More?
     @State private var importTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
+    var dismissAction: (() -> Void)?
     private let open: (String) -> Void
     private let openMessage: ((String, Int64) -> Void)?
     private let chooseProject: (Project?) -> Void
@@ -423,7 +424,7 @@ public struct CommandPalette: View {
         return true
     }
     private func back() { guard !model.importingThread else { return }; selection = nil; queryClearedSelection = false; model.back(); searchFocusRequest += 1 }
-    private func close() { importTask?.cancel(); model.cancel(); dismiss() }
+    private func close() { importTask?.cancel(); model.cancel(); if let dismissAction { dismissAction() } else { dismiss() } }
     private func activateSelection() {
         if let selection { activate(selection) }
         else if queryClearedSelection, let first = choice(at: 0) { activate(first) }
@@ -492,15 +493,6 @@ private struct PaletteWindow: NSViewRepresentable {
     func updateNSView(_ view: KeyView, context: Context) { view.newLocalThread = newLocalThread }
     final class KeyView: NSView {
         var newLocalThread: (() -> Void)?
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            DispatchQueue.main.async { [weak self] in
-                guard let window = self?.window, window.sheetParent != nil else { return }
-                window.isOpaque = false; window.backgroundColor = .clear
-                let frame = window.contentView?.superview
-                frame?.wantsLayer = true; frame?.layer?.cornerRadius = 16; frame?.layer?.masksToBounds = true
-            }
-        }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
             guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .shift],

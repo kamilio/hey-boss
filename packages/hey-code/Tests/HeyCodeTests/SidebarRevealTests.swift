@@ -116,7 +116,7 @@ final class SidebarRevealTests: XCTestCase {
             windowNumber: window.windowNumber, context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40))
         XCTAssertTrue(window.performKeyEquivalent(with: shortcut))
         try await settle(window)
-        let palette = try XCTUnwrap(window.attachedSheet)
+        let palette = try XCTUnwrap(window.commandPalette)
         let search = try XCTUnwrap(palette.firstResponder as? NSTextView)
         search.insertText("Acrossscope", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
         let rows = try XCTUnwrap(descendants(try XCTUnwrap(palette.contentView)).compactMap { $0 as? NSTableView }.first { $0.accessibilityIdentifier() == "command-palette-rows" })
@@ -157,7 +157,7 @@ final class SidebarRevealTests: XCTestCase {
         }
         for _ in 0..<80 {
             window.contentView?.layoutSubtreeIfNeeded()
-            if conversation.thread?.id == "target", !conversation.loading, !navigation.isLoading, window.attachedSheet == nil,
+            if conversation.thread?.id == "target", !conversation.loading, !navigation.isLoading, window.commandPalette == nil,
                superseded || (window.firstResponder as? NSTextView)?.accessibilityIdentifier() == "message-composer" { break }
             try await Task.sleep(for: .milliseconds(25))
         }
@@ -165,7 +165,7 @@ final class SidebarRevealTests: XCTestCase {
         XCTAssertEqual(conversation.thread?.id, "target")
         XCTAssertEqual(navigation.selectedProject?.id, superseded ? "c" : "a")
         XCTAssertEqual(navigation.groups.map { $0.project.id }, superseded ? ["c"] : ["a"])
-        XCTAssertNil(window.attachedSheet)
+        XCTAssertNil(window.commandPalette)
         if superseded {
             XCTAssertEqual(navigation.revealRequest, request, "A newer scope choice invalidates the entire pending activation")
             XCTAssertEqual(conversation.composerFocusRequest, focusRequest)

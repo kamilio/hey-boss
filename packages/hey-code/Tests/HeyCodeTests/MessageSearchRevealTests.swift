@@ -185,14 +185,14 @@ final class MessageSearchRevealTests: XCTestCase {
         XCTAssertFalse(model.items.contains { $0.id == "m40" })
         let focus = model.composerFocusRequest
         try key(window, "k", code: 40, modifiers: .command)
-        try await eventually(window) { window.attachedSheet?.firstResponder is NSTextView }
-        let sheet = try XCTUnwrap(window.attachedSheet), search = try XCTUnwrap(sheet.firstResponder as? NSTextView)
+        try await eventually(window) { window.commandPalette?.firstResponder is NSTextView }
+        let sheet = try XCTUnwrap(window.commandPalette), search = try XCTUnwrap(sheet.firstResponder as? NSTextView)
         search.insertText("weekoldmatch", replacementRange: NSRange(location: NSNotFound, length: 0))
         let matches = try XCTUnwrap(descendants(try XCTUnwrap(sheet.contentView)).compactMap { $0 as? NSTableView }.first)
         let rows = try XCTUnwrap(matches.delegate as? CommandPaletteRows.Coordinator)
         try await eventually(sheet) { rows.current && rows.threads.first?.bodyMatch?.seq == 81 }
         try key(sheet, "\r", code: 36)
-        try await eventually(window) { window.attachedSheet == nil && model.messageReveal?.itemID == "m40" && model.composerFocusRequest > focus && window.firstResponder === composer }
+        try await eventually(window) { window.commandPalette == nil && model.messageReveal?.itemID == "m40" && model.composerFocusRequest > focus && window.firstResponder === composer }
         try await settle(window)
         XCTAssertEqual(model.thread?.id, "t"); XCTAssertEqual(navigation.selectedThreadID, "t")
         XCTAssertEqual(model.items.first?.id, "m40"); XCTAssertFalse(model.followsLatest)
@@ -201,8 +201,8 @@ final class MessageSearchRevealTests: XCTestCase {
 
         let retained = model.items, retainedFocus = model.composerFocusRequest
         try key(window, "k", code: 40, modifiers: .command)
-        try await eventually(window) { window.attachedSheet?.firstResponder is NSTextView }
-        let missingSheet = try XCTUnwrap(window.attachedSheet)
+        try await eventually(window) { window.commandPalette?.firstResponder is NSTextView }
+        let missingSheet = try XCTUnwrap(window.commandPalette)
         let missingSearch = try XCTUnwrap(missingSheet.firstResponder as? NSTextView)
         missingSearch.insertText("missingmatch", replacementRange: NSRange(location: NSNotFound, length: 0))
         let missingTable = try XCTUnwrap(descendants(try XCTUnwrap(missingSheet.contentView)).compactMap { $0 as? NSTableView }.first)
@@ -214,12 +214,12 @@ final class MessageSearchRevealTests: XCTestCase {
         XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
         try sql(directory, "DELETE FROM messages WHERE thread_id='other' AND item_id='other20'")
         try key(missingSheet, "\r", code: 36)
-        try await eventually(window) { window.attachedSheet == nil && navigation.selectedThreadID == "other" && model.loading }
+        try await eventually(window) { window.commandPalette == nil && navigation.selectedThreadID == "other" && model.loading }
         release.signal(); await held.value
         try await eventually(window) { !model.loading && model.error == "This message is no longer available" && navigation.selectedThreadID == "t" }
         XCTAssertEqual(model.thread?.id, "t"); XCTAssertEqual(model.items, retained)
         XCTAssertEqual(model.composerFocusRequest, retainedFocus)
-        XCTAssertEqual(model.draft, "Keep the unfinished reply"); XCTAssertNil(window.attachedSheet)
+        XCTAssertEqual(model.draft, "Keep the unfinished reply"); XCTAssertNil(window.commandPalette)
         XCTAssertEqual(table.rect(ofRow: 0).minY - scroll.contentView.bounds.minY, 0, accuracy: 1)
     }
 
