@@ -18,7 +18,6 @@ public struct ProjectSidebar: View {
     @FocusState private var newThreadFocused: Bool
     @State private var projectKeyboardFocus = true
     @State private var newThreadKeyboardFocus = true
-    @State private var showingHistoryError = false
     @State private var choosing = false
     @State private var palette: PaletteMode?
     @State private var preparingNewThread = false
@@ -113,19 +112,7 @@ public struct ProjectSidebar: View {
                     }.padding(.horizontal, 8)
                 }
             }
-            if let error = navigation.historyError {
-                Button { showingHistoryError.toggle() } label: {
-                    Label("Some history couldn’t sync", systemImage: "exclamationmark.circle")
-                        .font(.system(size: 12)).foregroundStyle(.secondary)
-                }.buttonStyle(.plain).padding(12)
-                    .popover(isPresented: $showingHistoryError) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("History sync").font(.headline)
-                            Text("Your saved chats are safe. Some external sessions could not be imported.")
-                            ScrollView { Text(error).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 220)
-                        }.font(.system(size: 12)).padding(16).frame(width: 360)
-                    }
-            }
+
         }.frame(minWidth: 230, idealWidth: 264, maxWidth: 330).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.sidebar))
             .background(SidebarShortcuts(open: {
                 newThreadRequest += 1; preparingNewThread = false; palette = .commands

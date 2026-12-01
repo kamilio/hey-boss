@@ -9,7 +9,6 @@ import HeyCode
     var execution: NativeAgentExecution?
     var executionRecovery: Task<Void, Never>?
     var executionDiscovery: Task<Void, Never>?
-    var historySynchronization: Task<Void, Never>?
     let args = CommandLine.arguments
     func value(_ flag: String) -> String? { guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }; return args[i+1] }
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -82,20 +81,6 @@ import HeyCode
                             await navigation.refresh(projects: navigation.selectedProjects)
                             targetError = error.localizedDescription; navigation.error = targetError
                         }
-                        // Resolve configured project ownership before importing the first history page.
-                        if historySynchronization == nil, !Task.isCancelled {
-                            historySynchronization = Task {
-                                while !Task.isCancelled {
-                                    let update = await execution.synchronizeHistory()
-                                    if update.changed {
-                                        await navigation.refresh(projects: navigation.selectedProjects)
-                                        await conversation.refreshLatest()
-                                    }
-                                    navigation.historyError = update.error
-                                    try? await Task.sleep(for: .milliseconds(500))
-                                }
-                            }
-                        }
                         try? await Task.sleep(for: .seconds(30))
                     }
                 }
@@ -136,10 +121,9 @@ import HeyCode
             do {
                 try await conversation.flushDrafts()
                 try await navigation?.flushProjectSelection()
-                executionRecovery?.cancel(); executionDiscovery?.cancel(); historySynchronization?.cancel()
+                executionRecovery?.cancel(); executionDiscovery?.cancel()
                 conversation.suspendExecutionPolling()
                 await executionDiscovery?.value
-                await historySynchronization?.value
                 await execution?.stopHistorySynchronization()
                 await execution?.shutdownTitles()
                 await execution?.shutdownModelDiscovery()

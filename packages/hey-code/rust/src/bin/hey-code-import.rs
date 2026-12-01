@@ -46,6 +46,9 @@ fn import(
             counts.messages += result["messages"].as_u64().unwrap_or(0);
             counts.bytes += result["bytesRead"].as_u64().unwrap_or(0);
             if result["hasMore"] != true {
+                if let Some(id) = result["threadId"].as_str() {
+                    store.call(&json!({"op":"openThread","id":id}))?;
+                }
                 break;
             }
         }
@@ -186,6 +189,12 @@ fn remote_source(store: &mut Store, host: &str, source: &Value, counts: &mut Cou
             break;
         }
     }
+    let mut request = source.clone();
+    request["op"] = json!("prepareImport");
+    let result = store.call(&request)?;
+    if let Some(id) = result["threadId"].as_str() {
+        store.call(&json!({"op":"openThread","id":id}))?;
+    }
     counts.files += 1;
     Ok(())
 }
@@ -251,6 +260,9 @@ fn run() -> Result<()> {
         loop {
             let progress = store.call(&json!({"op":"importT3Thread","threadId":args[2]}))?;
             if progress["hasMore"] != true {
+                if let Some(id) = progress["threadId"].as_str() {
+                    store.call(&json!({"op":"openThread","id":id}))?;
+                }
                 println!("{progress}");
                 return Ok(());
             }

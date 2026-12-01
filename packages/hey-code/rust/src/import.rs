@@ -1239,7 +1239,7 @@ mod tests {
     }
 
     #[test]
-    fn imported_history_stays_searchable_without_populating_workspace() {
+    fn imported_history_stays_hidden_until_explicitly_opened() {
         let fixture = Fixture::new();
         fixture.record("chat.jsonl", header("past"));
         fixture.record("chat.jsonl", message("user", "# AGENTS.md instructions for /work/native\n<INSTRUCTIONS>Be careful</INSTRUCTIONS>"));
@@ -1262,9 +1262,11 @@ mod tests {
         let hits = store
             .call(&json!({"op":"searchThreads","query":"native window"}))
             .unwrap();
-        let id = hits["items"][0]["id"].as_str().unwrap();
-        assert_eq!(hits["items"][0]["title"], "Fix the native window");
-        let project = hits["items"][0]["projectId"].as_str().unwrap();
+        assert_eq!(hits["items"], json!([]));
+        let id = "codex:past";
+        let detail = store.call(&json!({"op":"thread","id":id})).unwrap();
+        assert_eq!(detail["thread"]["title"], "Fix the native window");
+        let project = detail["thread"]["projectId"].as_str().unwrap();
         assert_eq!(
             store
                 .call(&json!({"op":"threads","projectId":project,"workspace":true}))

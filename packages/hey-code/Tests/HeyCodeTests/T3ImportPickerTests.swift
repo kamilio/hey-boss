@@ -29,7 +29,7 @@ final class T3ImportPickerTests: XCTestCase {
         try capture(window, "t3-import-action")
     }
 
-    @MainActor func testRepositoryHeadingsGroupMachinesWithoutChangingThreadTargets() async throws {
+    @MainActor func testFlatWorkspaceKeepsConfiguredMachinesAndThreadTargetsDistinct() async throws {
         _ = NSApplication.shared
         let store = try await HistoryStore(path: ":memory:")
         let targets: [[String: Any]] = [
@@ -45,33 +45,22 @@ final class T3ImportPickerTests: XCTestCase {
         window.makeKeyAndOrderFront(nil); defer { window.close() }
         try await Task.sleep(for: .milliseconds(200)); window.contentView?.layoutSubtreeIfNeeded()
         let outline = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? NSOutlineView }.first)
-        XCTAssertEqual(outline.numberOfChildren(ofItem: nil), 2, "Repository identity groups matching remotes, not matching names")
-        let root = try XCTUnwrap((0..<outline.numberOfChildren(ofItem: nil)).compactMap { outline.child($0, ofItem: nil) as? ProjectGroup }.first { $0.project.id.hasPrefix("repository:") })
-        outline.expandItem(root)
-        XCTAssertEqual(outline.numberOfChildren(ofItem: root), 2)
-        for index in 0..<2 {
-            let checkout = try XCTUnwrap(outline.child(index, ofItem: root) as? ProjectGroup)
-            outline.expandItem(checkout)
-            await navigation.load(checkout)
-        }
-        try await Task.sleep(for: .milliseconds(200)); window.contentView?.layoutSubtreeIfNeeded()
-        let mac = try XCTUnwrap(navigation.groups.first { $0.project.id == "mac" })
-        let server = try XCTUnwrap(navigation.groups.first { $0.project.id == "server" })
-        XCTAssertEqual(mac.threads.first?.thread.projectId, "mac"); XCTAssertEqual(server.threads.first?.thread.projectId, "server")
-        for (group, title) in [(mac, "This Mac"), (server, "devbox")] {
-            let row = outline.row(forItem: group)
-            XCTAssertGreaterThanOrEqual(row, 0)
+        XCTAssertEqual(outline.numberOfChildren(ofItem: nil), 3)
+        let threads = (0..<outline.numberOfRows).compactMap { outline.item(atRow: $0) as? ThreadNode }
+        XCTAssertEqual(Set(threads.compactMap(\.thread.projectId)), ["mac", "server", "different"])
+        for node in threads {
+            XCTAssertNil(outline.parent(forItem: node))
+            XCTAssertFalse(outline.isExpandable(node))
+            let row = outline.row(forItem: node)
             let cell = try XCTUnwrap(outline.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView)
-            XCTAssertEqual(cell.textField?.stringValue, title)
-            XCTAssertTrue(descendants(cell).contains { $0.accessibilityIdentifier() == "project-new-thread-" + group.project.id })
+            XCTAssertEqual(cell.textField?.stringValue, node.thread.title)
+            XCTAssertFalse(try XCTUnwrap(cell.imageView).isHidden)
         }
-        outline.collapseItem(root)
         navigation.selectedThreadID = "chat-server"
-        await navigation.reveal(try XCTUnwrap(server.threads.first?.thread))
+        await navigation.reveal(try XCTUnwrap(threads.first { $0.thread.id == "chat-server" }).thread)
         try await Task.sleep(for: .milliseconds(200)); window.contentView?.layoutSubtreeIfNeeded()
-        XCTAssertTrue(outline.isItemExpanded(root))
-        XCTAssertGreaterThanOrEqual(outline.row(forItem: try XCTUnwrap(server.threads.first)), 0)
-        try capture(window, "repository-groups")
+        XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.projectId, "server")
+        try capture(window, "flat-machine-threads")
         let binding = try await store.json(["op": "bindExecution", "threadId": "chat-server", "session": "test-session"])
         let execution = try XCTUnwrap(binding["execution"] as? [String: Any])
         XCTAssertEqual(execution["nodeId"] as? String, "server-node")

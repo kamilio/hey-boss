@@ -20,24 +20,7 @@ def metadata(source)
   {'provider'=>source['provider'], 'path'=>source['path'], 'device'=>source.fetch('device', stat.dev), 'inode'=>source.fetch('inode', stat.ino), 'length'=>stat.size, 'modified'=>stat.mtime.to_i, 'nanos'=>stat.mtime.nsec}
 end
 result = {'ok'=>true, 'node_id'=>owner.fetch('node', node == 'local' ? 'viewer-node' : node)}
-if ARGV.last == 'list'
-  if owner['empty_pages'] && input['provider'] == 'codex'
-    sleep owner.fetch('list_delay', 0)
-    after = input.dig('cursor', 'after') || 0
-    puts JSON.generate(result.merge({'sources'=>[], 'cursor'=>{'scan'=>'pages', 'after'=>after + 1}, 'has_more'=>after + 1 < owner['empty_pages']})); exit
-  end
-  marker = File.join(__dir__, 'expired-once')
-  if owner['expire_once'] && input['provider'] == 'codex' && !File.exist?(marker)
-    if input['cursor']
-      File.write(marker, 'expired')
-      abort('History discovery expired or provider roots changed; restart discovery')
-    end
-    puts JSON.generate(result.merge({'sources'=>[], 'cursor'=>{'scan'=>'expired', 'after'=>1}, 'has_more'=>true})); exit
-  end
-  after = input.dig('cursor', 'after') || 0
-  page = sources.drop(after).first(64)
-  result.merge!({'sources'=>page.map { |s| metadata(s) }, 'cursor'=>{'scan'=>'fixture', 'after'=>after + page.length}, 'has_more'=>after + page.length < sources.length})
-else
+abort('Unexpected global history discovery') if ARGV.last == 'list'
   source = sources.find { |s| s['path'] == input['path'] }
   abort('Source unavailable') unless source
   abort(source['error']) if source['error']
@@ -53,5 +36,4 @@ else
     bytes = file.read(input.fetch('length', 1024 * 1024)) || ''.b
     result.merge!({'source'=>meta, 'offset'=>offset, 'next_offset'=>offset + bytes.bytesize, 'data'=>Base64.strict_encode64(bytes), 'has_more'=>offset + bytes.bytesize < meta['length']})
   end
-end
 puts JSON.generate(result)

@@ -11,6 +11,7 @@ mod import;
 mod project_query;
 mod snippets;
 mod t3;
+mod workspace;
 use project_query::ProjectQuery;
 
 pub struct Store {
@@ -309,7 +310,16 @@ impl Store {
         tx.execute_batch("CREATE INDEX IF NOT EXISTS workspace_thread_order ON threads(project_id,updated_at DESC,id) WHERE parent_id IS NULL AND workspace=1;
             CREATE INDEX IF NOT EXISTS workspace_project_catalog ON projects(title COLLATE NOCASE,id) WHERE workspace=1;")?;
         snippets::schema(&tx)?;
+        let migrate_workspace: bool =
+            tx.query_row("PRAGMA user_version", [], |r| Ok(r.get::<_, i64>(0)? < 1))?;
+        let pruned = migrate_workspace && workspace::prune(&tx)?;
         tx.commit()?;
+        if migrate_workspace {
+            if pruned || db.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))? > 0 {
+                db.execute_batch("VACUUM")?;
+            }
+            db.pragma_update(None, "user_version", 1)?;
+        }
         snippets::register(&db)?;
         Ok(Self {
             db,
@@ -392,11 +402,7 @@ impl Store {
             "openThread" => {
                 let id = string(request, "id")?;
                 let tx = self.db.transaction()?;
-                tx.execute(
-                    "UPDATE threads SET workspace=1 WHERE id=?1 AND workspace=0",
-                    [id],
-                )?;
-                tx.execute("UPDATE projects SET workspace=1 WHERE id=(SELECT project_id FROM threads WHERE id=?1) AND workspace=0", [id])?;
+                workspace::open(&tx, id)?;
                 tx.commit()?;
                 self.thread(id)
             }
@@ -688,9 +694,9 @@ impl Store {
             "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path,3,p.rowid
             FROM json_each(?5) AS scope CROSS JOIN threads t INDEXED BY thread_project ON t.project_id=scope.value
             JOIN projects p ON p.id=t.project_id
-            WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
+            WHERE t.workspace=1 AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
         } else if query.is_empty() {
-            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path,3,p.rowid FROM threads t JOIN projects p ON p.id=t.project_id WHERE (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
+            "SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path,3,p.rowid FROM threads t JOIN projects p ON p.id=t.project_id WHERE t.workspace=1 AND (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) ORDER BY t.updated_at DESC,t.id LIMIT ?4"
         } else if scope.is_some() {
             // A stable message partition can serve many chats; visit each origin only once.
             // Look up each hit by thread ID before filtering, avoiding a probe per selected project.
@@ -714,7 +720,7 @@ impl Store {
                 UNION ALL SELECT thread_rowid,2,seq FROM body_hits
             ), page AS MATERIALIZED (
                 SELECT t.rowid,min(matched.source) AS source,min(matched.seq) AS seq FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
-                WHERE (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) GROUP BY t.rowid ORDER BY t.updated_at DESC,t.id LIMIT ?4
+                WHERE t.workspace=1 AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) GROUP BY t.rowid ORDER BY t.updated_at DESC,t.id LIMIT ?4
             ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path,page.source,p.rowid,page.seq,body_hits.token,coalesce(s.generation,0) FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id LEFT JOIN body_hits ON body_hits.seq=page.seq AND page.source=2 LEFT JOIN message_snippets s ON s.seq=page.seq AND page.source=2 ORDER BY t.updated_at DESC,t.id"
         } else {
             "WITH body_hits AS MATERIALIZED (
@@ -728,7 +734,7 @@ impl Store {
                 UNION ALL SELECT thread_rowid,2,seq FROM body_hits
             ), page AS MATERIALIZED (
                 SELECT t.rowid,min(matched.source) AS source,min(matched.seq) AS seq FROM matched CROSS JOIN threads t ON t.rowid=matched.rowid
-                WHERE (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) GROUP BY t.rowid ORDER BY t.updated_at DESC,t.id LIMIT ?4
+                WHERE t.workspace=1 AND (?5 IS NULL OR t.project_id=?5) AND (t.updated_at<?2 OR (t.updated_at=?2 AND t.id>?3)) GROUP BY t.rowid ORDER BY t.updated_at DESC,t.id LIMIT ?4
             ) SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,p.title,p.path,p.environment,p.icon_path,page.source,p.rowid,page.seq,body_hits.token,coalesce(s.generation,0) FROM page CROSS JOIN threads t ON t.rowid=page.rowid JOIN projects p ON p.id=t.project_id LEFT JOIN body_hits ON body_hits.seq=page.seq AND page.source=2 LEFT JOIN message_snippets s ON s.seq=page.seq AND page.source=2 ORDER BY t.updated_at DESC,t.id"
         };
         let mut stmt = self.db.prepare_cached(sql)?;

@@ -1,128 +1,19 @@
 import Foundation
 import CoreFoundation
 
-struct HistoryOwner: Hashable {
-    let node: String
-    let provider: String
-}
 struct NativeHistoryState {
-    var nodes: [String] = []
     var localNode: String?
-    var attemptedLocalDiscovery = false
-    var nextNode = 0
-    var nextProvider: [String: Int] = [:]
-    var cursors: [HistoryOwner: [String: Any]] = [:]
-    var backfill: [HistoryOwner: [String: Any]] = [:]
-    var nextScan: [HistoryOwner: ContinuousClock.Instant] = [:]
-    var workers: [HistoryOwner: Task<Void, Never>] = [:]
     var sources: [String: Task<Bool, Error>] = [:]
-    var changed = false
-    var errors: [HistoryOwner: String] = [:]
-    var failedScans: Set<HistoryOwner> = []
-}
-public struct HistorySynchronizationUpdate: Sendable {
-    public let changed: Bool
-    public let error: String?
 }
 
 extension NativeAgentExecution {
     func updateHistoryOwners(_ targets: [[String: Any]]) {
         if let local = targets.first(where: { $0["local"] as? Bool == true })?["node_id"] as? String { history.localNode = local }
-        history.nodes = Array(Set(targets.filter { $0["available"] as? Bool != false && $0["local"] as? Bool != true }.compactMap { $0["node_id"] as? String })).sorted()
-        let nodes = Set(history.nodes + ["local"])
-        history.cursors = history.cursors.filter { nodes.contains($0.key.node) }
-        history.backfill = history.backfill.filter { nodes.contains($0.key.node) }
-        history.nextScan = history.nextScan.filter { nodes.contains($0.key.node) }
-        history.nextProvider = history.nextProvider.filter { nodes.contains($0.key) }
-        history.errors = history.errors.filter { nodes.contains($0.key.node) }
-        history.failedScans = history.failedScans.filter { nodes.contains($0.node) }
-        for (owner, task) in history.workers where !nodes.contains(owner.node) { task.cancel() }
-    }
-
-    /// Starts at most three independent owners; polling never waits for their network requests.
-    public func synchronizeHistory() -> HistorySynchronizationUpdate {
-        let errors = history.errors.values.sorted().prefix(3)
-        let result = HistorySynchronizationUpdate(changed: history.changed, error: errors.isEmpty ? nil : errors.joined(separator: "\n"))
-        history.changed = false
-        scheduleHistoryWorkers()
-        return result
-    }
-    private func scheduleHistoryWorkers() {
-        // Discover the viewer's immutable node before indexing configured nodes, avoiding duplicates.
-        let nodes = ["local"] + (history.localNode == nil && !history.attemptedLocalDiscovery ? [] : history.nodes.filter { $0 != history.localNode })
-        let providers = ["codex", "claude"], start = history.nextNode % nodes.count
-        for distance in nodes.indices {
-            guard history.workers.count < 3 else { break }
-            let index = (start + distance) % nodes.count, node = nodes[index]
-            guard !history.workers.keys.contains(where: { $0.node == node }) else { continue }
-            let firstProvider = history.nextProvider[node] ?? 0
-            for offset in providers.indices {
-                let provider = (firstProvider + offset) % providers.count, owner = HistoryOwner(node: node, provider: providers[provider])
-                guard history.nextScan[owner].map({ $0 <= .now }) ?? true else { continue }
-                history.nextNode = (index + 1) % nodes.count; history.nextProvider[node] = (provider + 1) % providers.count
-                history.workers[owner] = Task { await self.synchronizeHistoryPage(owner) }
-                break
-            }
-        }
     }
     public func stopHistorySynchronization() async {
-        let workers = Array(history.workers.values), sources = Array(history.sources.values)
-        for task in workers { task.cancel() }
+        let sources = Array(history.sources.values)
         for task in sources { task.cancel() }
-        for task in workers { await task.value }
         for task in sources { _ = try? await task.value }
-    }
-    private func historyError(_ error: Error, owner: HistoryOwner) {
-        guard !(error is CancellationError), !Task.isCancelled else { return }
-        history.errors[owner] = "\(owner.node) (\(owner.provider)): \(String(error.localizedDescription.prefix(1000)))"
-    }
-    private func synchronizeHistoryPage(_ owner: HistoryOwner) async {
-        defer {
-            history.workers[owner] = nil
-            if !Task.isCancelled { scheduleHistoryWorkers() }
-        }
-        do {
-            if history.cursors[owner] == nil { history.failedScans.remove(owner) }
-            var input: [String: Any] = ["provider": owner.provider]
-            input["cursor"] = history.cursors[owner]
-            let response = try await run(["agent", "history", "--host", owner.node, "list"], input: input)
-            try Task.checkCancellation()
-            guard let node = response["node_id"] as? String, !node.isEmpty, owner.node == "local" || node == owner.node,
-                  var sources = response["sources"] as? [[String: Any]], sources.count <= 64,
-                  let more = response["has_more"] as? Bool,
-                  let cursor = response["cursor"] as? [String: Any], cursor["scan"] is String, cursor["after"] is NSNumber else { throw CodeError(message: "The owner returned an invalid history page") }
-            if owner.node == "local" { history.localNode = node; history.attemptedLocalDiscovery = true }
-            for source in sources { try validateHistorySource(source, provider: owner.provider) }
-            // Give every source one bounded slice, then release this owner slot for other machines.
-            var unfinished = false
-            while !sources.isEmpty {
-                try Task.checkCancellation()
-                var source = sources.removeFirst(); source["nodeId"] = owner.node == "local" ? "" : node
-                do {
-                    if try await importHistorySource(source, finish: false) { unfinished = true }
-                } catch {
-                    try Task.checkCancellation()
-                    history.failedScans.insert(owner)
-                    historyError(CodeError(message: "\(source["path"] as? String ?? "History file"): \(error.localizedDescription)"), owner: owner)
-                }
-            }
-            try Task.checkCancellation()
-            if unfinished && history.backfill[owner] == nil {
-                history.backfill[owner] = ["scan": cursor["scan"]!, "after": (input["cursor"] as? [String: Any])?["after"] ?? 0]
-            }
-            // Reach later chats before revisiting the earliest unfinished page.
-            // Reuse the owner's filename spool; retain no transcript/source queue here.
-            history.cursors[owner] = more ? cursor : history.backfill.removeValue(forKey: owner)
-            history.nextScan[owner] = history.cursors[owner] != nil ? .now : .now.advanced(by: .seconds(30))
-            // Only a complete healthy pass verifies recovery, including sources on earlier pages.
-            if history.cursors[owner] == nil && !history.failedScans.contains(owner) { history.errors[owner] = nil }
-        } catch {
-            if owner.node == "local" { history.attemptedLocalDiscovery = true }
-            historyError(error, owner: owner)
-            let expired = history.cursors[owner] != nil && error.localizedDescription.contains("History discovery expired or provider roots changed")
-            if expired { history.cursors[owner] = nil; history.backfill[owner] = nil }
-            history.nextScan[owner] = expired ? .now : .now.advanced(by: .seconds(30))
-        }
     }
     private func validateHistorySource(_ source: [String: Any], provider: String) throws {
         guard ["codex", "claude"].contains(provider), source["provider"] as? String == provider,
@@ -167,7 +58,6 @@ extension NativeAgentExecution {
                 var request: [String: Any] = ["op": "import", "provider": provider, "path": path]
                 request["ownerNodeId"] = history.localNode
                 let result = try await store.json(request)
-                if result["changed"] as? Bool == true || (result["records"] as? Int ?? 0) > 0 || (result["bytesRead"] as? Int ?? 0) > 0 { history.changed = true }
                 let more = result["hasMore"] as? Bool == true
                 if !finish || !more { return more }
             } while true
@@ -201,7 +91,6 @@ extension NativeAgentExecution {
             request["op"] = "applyImport"; request["offset"] = offset; request["anchor"] = anchor.base64EncodedString()
             request["data"] = ""; request["observedLength"] = length; request["reconcile"] = true
             let result = try await store.json(request)
-            if result["changed"] as? Bool == true { history.changed = true }
             guard result["offset"] as? Int == offset else { throw CodeError(message: "Project reconciliation changed the saved history cursor") }
             if result["stopped"] as? Bool == true { return false }
             let more = result["hasMore"] as? Bool == true
@@ -225,9 +114,7 @@ extension NativeAgentExecution {
                 request["op"] = "applyImport"; request["offset"] = offset; request["anchor"] = anchor.base64EncodedString()
                 request["data"] = batch.base64EncodedString(); request["observedLength"] = batchLength > 0 ? offset + batchLength : readOffset
                 let result = try await store.json(request)
-                if result["changed"] as? Bool == true { history.changed = true }
                 if result["stopped"] as? Bool == true { return false }
-                history.changed = true
                 guard result["offset"] as? Int == offset + batchLength else { throw CodeError(message: "The history cursor did not advance as expected") }
                 offset += batchLength; anchor.append(batch); anchor = Data(anchor.suffix(128)); buffer.removeFirst(batchLength); applications += 1; searched = 0
                 if batchLength == 0 || offset == length {

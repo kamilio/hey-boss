@@ -1089,6 +1089,8 @@ mod tests {
         std::fs::write(&path, record("before needle")).unwrap();
         s.call(&json!({"op":"import","provider":"claude","path":path}))
             .unwrap();
+        s.call(&json!({"op":"openThread","id":"claude:saved"}))
+            .unwrap();
         let first = item(&mut s, "needle");
         std::fs::write(
             &path,

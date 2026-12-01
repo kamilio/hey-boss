@@ -9,7 +9,6 @@ final class FirstLaunchTests: XCTestCase {
         try await store.write(["projects": [["id": "native", "title": "Hey Code", "path": "/workspace/hey-code"]]])
         let navigation = NavigationModel(store: store), conversation = ConversationModel(store: store)
         await navigation.restoreProjectSelection()
-        navigation.historyError = "Codex: one external history record could not be read."
         let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
         window.makeKeyAndOrderFront(nil); defer { window.close() }
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()

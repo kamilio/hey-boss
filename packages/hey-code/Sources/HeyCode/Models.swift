@@ -41,7 +41,6 @@ import Observation
     public var selectedProject: Project? { selectedProjects.count == 1 ? selectedProjects.first : nil }
     public private(set) var projectSelectionSaveError: String?
     public var error: String?
-    public var historyError: String?
     public var search = "" {
         didSet {
             guard oldValue.trimmingCharacters(in: .whitespacesAndNewlines) != searchQuery else { return }

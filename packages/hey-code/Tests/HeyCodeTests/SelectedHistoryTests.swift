@@ -64,6 +64,18 @@ final class SelectedHistoryTests: XCTestCase {
         XCTAssertTrue(snapshot.requests.isEmpty, file: file, line: line)
         XCTAssertNil(snapshot.error, file: file, line: line)
     }
+    func testRefreshingConfiguredTargetsDoesNotDiscoverOrIndexOtherSessions() async throws {
+        let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
+        try JSONSerialization.data(withJSONObject: ["ok": true, "targets": [
+            ["id": "project", "host": "local", "node_id": "viewer-node", "cwd": "/project", "local": true]
+        ]]).write(to: directory.appendingPathComponent("targets.json"))
+        try JSONSerialization.data(withJSONObject: ["local": ["error": "History must not be scanned"]]).write(to: directory.appendingPathComponent("history.json"))
+        _ = try await execution.synchronizeTargets()
+        await execution.stopHistorySynchronization()
+        let stats: StoreStats = try await store.call(["op": "stats"])
+        XCTAssertEqual(stats.threads, 0); XCTAssertEqual(stats.messages, 0)
+        XCTAssertEqual(try calls(directory).compactMap { $0["args"] as? [String] }, [["agent", "targets"]])
+    }
     func testRefreshReadsLocalAndRemoteAppendsWithoutDiscoveryOrExecution() async throws {
         for remote in [false, true] {
             let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
@@ -94,9 +106,6 @@ final class SelectedHistoryTests: XCTestCase {
             try assertWatching(try await execution.refresh(id))
             let after: TranscriptPage = try await store.call(["op": "messages", "threadId": id])
             XCTAssertEqual(before.items, after.items)
-            let state = await execution.history
-            XCTAssertFalse(state.changed)
-            XCTAssertTrue(state.workers.isEmpty)
             let requests = try calls(directory)
             XCTAssertEqual(requests.count, remote ? 1 : 0)
             XCTAssertTrue(requests.allSatisfy { ($0["input"] as? [String: Any])?["length"] as? Int == 0 })
@@ -310,8 +319,6 @@ final class SelectedHistoryTests: XCTestCase {
         }
         XCTAssertFalse(local.active); XCTAssertFalse(remote.active)
         XCTAssertFalse(local.nativeGoalAvailable); XCTAssertFalse(remote.nativeGoalAvailable)
-        let state = await execution.history
-        XCTAssertTrue(state.workers.isEmpty, "Selected history must not depend on the global discovery loop")
         XCTAssertTrue(try calls(directory).allSatisfy { ($0["args"] as? [String])?[1] == "history" })
     }
     @MainActor func testSlowPreviousChatRefreshCannotReplaceSelectionOrDraft() async throws {
