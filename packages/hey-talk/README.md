@@ -44,8 +44,9 @@ without stopping recording. Shift+Enter still inserts a newline. In T3, moving t
 thread leaves the destination pinned. Leaving the original field for two seconds
 finishes the T3 recording. In other allowed apps, finishing chooses the
 destination and leaving allowed inputs for two seconds discards the recording.
-Escape or turning Auto off discards immediately. After Escape, leave and refocus
-the field to resume. Hyper+R and clicking the pill still start and stop dictation;
+Escape discards the current dictation and returns to listening while an allowed
+field has focus. Turning Auto off discards and stops listening.
+Hyper+R and clicking the pill still start and stop dictation;
 Hyper+E changes Auto Submit without interrupting recording.
 Auto mode changes and AI correction menu changes show their status on the right of the pill for three seconds. Click × to dismiss just that status.
 
@@ -464,7 +465,8 @@ The vocabulary test leaves the running app, microphone, clipboard, preferences,
 and history untouched. Set `HEY_TALK_TEST_APP` to an installed app path to test it.
 
 Auto checks: toggle Auto mode in the menu and inspect the glow; focus T3's Message field and
-check it listens without recording; Escape or focus a search field and check it stops.
+check it listens without recording; Escape discards and returns to listening,
+while focusing a search field stops listening.
 Refocus, dictate, and pause: exactly one message should submit and the
 microphone should reopen. Move between inputs while speaking and verify the
 recording stays pinned to its starting T3 field; return there to receive it. Also check Hyper+E toggles

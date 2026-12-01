@@ -628,6 +628,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
     @objc private func cancelDictation() {
         guard conversation == nil else { return }
         cancel()
+        if autoSettings.enabled { restartAutomatic(id: session.generation) }
     }
     private func insertLast() {
         guard session.phase != .recording, session.phase != .processing || waitingPaste != nil else {

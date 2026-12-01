@@ -30,8 +30,8 @@ struct AutoDictationSettings {
 }
 
 /// A focus visit is consumed even when a manual recording or decode is in progress.
-/// Cancellation and failure do not reopen the microphone. A successful submit
-/// or an empty attempt explicitly rearms the trigger for the next utterance.
+/// A successful submit, empty attempt, or explicit cancellation rearms the
+/// trigger for the next utterance. Failures do not reopen the microphone.
 struct FocusTrigger<T: Equatable> {
     private var previous: T?
     mutating func update(_ target: T?, available: Bool) -> Bool {

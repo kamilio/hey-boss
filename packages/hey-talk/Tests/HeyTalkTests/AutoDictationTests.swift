@@ -45,7 +45,7 @@ final class AutoDictationTests: XCTestCase {
         XCTAssertEqual(reloaded.bundleIDs, ["com.example.Editor"])
     }
 
-    func testFocusStartsOnceAndDoesNotRestartAfterCancelOrFailure() {
+    func testFocusStartsOnceUntilRefocusedOrExplicitlyRearmed() {
         var trigger = FocusTrigger<String>()
         XCTAssertTrue(trigger.update("composer", available: true))
         XCTAssertFalse(trigger.update("composer", available: false))
