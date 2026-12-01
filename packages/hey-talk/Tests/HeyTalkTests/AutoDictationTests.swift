@@ -13,12 +13,12 @@ final class AutoDictationTests: XCTestCase {
               let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == "com.t3tools.t3code" else {
             throw XCTSkip("System focus must be unavailable while T3 is frontmost")
         }
-        let input = try XCTUnwrap(FocusedInput.read(app: app))
-        XCTAssertEqual(FocusedInput.current(bundleIDs: ["com.t3tools.t3code"]), input)
-        XCTAssertNil(FocusedInput.current(bundleIDs: []))
         let monitor = InputFocusMonitor()
         monitor.start(bundleIDs: ["com.t3tools.t3code"])
         defer { monitor.stop() }
+        let input = try XCTUnwrap(FocusedInput.read(app: app))
+        XCTAssertEqual(FocusedInput.current(bundleIDs: ["com.t3tools.t3code"]), input)
+        XCTAssertNil(FocusedInput.current(bundleIDs: []))
         XCTAssertEqual(monitor.current, input)
         XCTAssertFalse(input.isFocused(), "Delivery must still require confirmed keyboard ownership")
     }
