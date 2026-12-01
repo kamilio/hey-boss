@@ -48,10 +48,6 @@ enum Action {
         #[arg(long)]
         stdout: bool,
     },
-    /// Allow an enrolled machine to read and write this record.
-    Grant { name: String, machine: String },
-    /// Remove a machine from future revisions (old copies cannot be erased).
-    Revoke { name: String, machine: String },
     /// Publish a signed deletion. Offline peers learn it when they reconnect.
     Delete { name: String },
     /// Import a field from the Agents vault, with optional local Keychain fallback.
@@ -115,6 +111,7 @@ fn execute(options: &Options) -> Result<()> {
             let bytes = input(file.as_ref(), 16384)?;
             let card = serde_json::from_slice(bytes.expose()).map_err(|_| Error::InvalidInput)?;
             store.trust(&card)?;
+            store.reconcile()?;
             json(serde_json::json!({"trusted":true}))
         }
         Action::List => json(store.inventory()?),
@@ -150,6 +147,7 @@ fn execute(options: &Options) -> Result<()> {
             store.trust(&remote)?;
             let card = serde_json::to_vec(&local).map_err(|_| Error::InvalidRecord)?;
             backend::command(ssh("~/.local/bin/hey-boss secrets trust".into()), &card)?;
+            store.reconcile()?;
             json(remote)
         }
         Action::Put {
@@ -175,8 +173,6 @@ fn execute(options: &Options) -> Result<()> {
                     .map_err(|_| Error::StorageFailure)
             }
         }
-        Action::Grant { name, machine } => json(store.grant(name, machine, true)?),
-        Action::Revoke { name, machine } => json(store.grant(name, machine, false)?),
         Action::Delete { name } => json(store.delete(name)?),
         Action::Import {
             name,

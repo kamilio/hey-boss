@@ -6,26 +6,26 @@
   const machine = id => inventory.machines.find(m => m.machine.id === id)?.machine.label || id.slice(0, 12);
   const access = record => record.status === 'available';
   const date = ms => new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-  const state = r => ({ available: 'Granted', deleted: 'Deleted', not_granted: 'No grant', untrusted_writer: 'Untrusted owner' }[r.status] || 'Unavailable');
+  const state = r => ({ available: 'Available', deleted: 'Deleted', pending_history: 'Sync pending', untrusted_writer: 'Machine sync pending' }[r.status] || 'Unavailable');
   function empty(title, text) { const el = node('div', null, 'vault-empty'); el.append(node('h3', title), node('p', text)); return el; }
   function detail(record) {
     const el = $('detail'); el.replaceChildren();
     el.append(node('span', record.kind.toUpperCase(), 'badge'), node('h2', record.name), node('p', `${state(record)} on this machine. Latest update from ${record.writer_label}.`, 'intro'));
     const dl = node('dl');
-    for (const [label, value] of [['Updated', date(record.updated_ms)], ['Access owner', record.owner_label], ['Access version', String(record.access_version)], ['Revision', record.revision], ['Record ID', record.id]]) {
+    for (const [label, value] of [['Updated', date(record.updated_ms)], ['Created on', record.owner_label], ['Revision', record.revision], ['Record ID', record.id]]) {
       const row = node('div'); row.append(node('dt', label), node('dd', value, label === 'Revision' || label === 'Record ID' ? 'fingerprint' : '')); dl.append(row);
     }
-    el.append(dl, node('h3', 'Machines with access'));
+    el.append(dl, node('h3', 'Encrypted for'));
     for (const id of record.recipients) {
       const card = node('div', null, 'machine-card'), label = node('div', machine(id));
-      label.append(node('small', id.slice(0, 16), 'fingerprint')); card.append(label, node('span', id === record.owner ? 'Owner · read / write' : 'Read / write')); el.append(card);
+      label.append(node('small', id.slice(0, 16), 'fingerprint')); card.append(label, node('span', 'Read / write')); el.append(card);
     }
-    el.append(node('p', 'Concurrent updates use the latest signed revision. Access changes are signed by the owner. Offline copies update when peers reconnect.', 'intro'));
+    el.append(node('p', 'Every enrolled machine can read and write secrets. Offline copies update when peers reconnect.', 'intro'));
   }
   function render() {
     if (!inventory) return;
     const q = $('search').value.trim().toLowerCase();
-    const rows = inventory.records.filter(r => (filter === 'deleted' ? r.deleted : !r.deleted && (filter !== 'granted' || access(r))) && `${r.name} ${r.kind} ${r.writer_label} ${r.owner_label}`.toLowerCase().includes(q));
+    const rows = inventory.records.filter(r => (filter === 'deleted' ? r.deleted : !r.deleted) && `${r.name} ${r.kind} ${r.writer_label} ${r.owner_label}`.toLowerCase().includes(q));
     $('records').replaceChildren();
     for (const record of rows) {
       const button = node('button', null, 'record'); button.type = 'button'; button.setAttribute('aria-pressed', String(selected === record.id));
@@ -35,7 +35,7 @@
     }
     if (!rows.length) $('records').append(empty(q ? 'No matches' : 'No records here yet', q ? 'Try another name or machine.' : inventory.machine ? 'Import a credential or save a named record with the CLI.' : 'Run hey-boss secrets init on this machine to get started.'));
     const active = inventory.records.filter(r => !r.deleted);
-    $('total').textContent = active.length; $('granted').textContent = active.filter(access).length;
+    $('total').textContent = active.length; $('available').textContent = active.filter(access).length;
     $('storage').textContent = inventory.backend === 'keychain' ? 'Keychain' : inventory.backend === 'pass' ? 'pass' : inventory.backend;
     $('machine').textContent = inventory.machine?.machine.label || 'Not initialized';
     const current = inventory.records.find(r => r.id === selected); if (current) detail(current);

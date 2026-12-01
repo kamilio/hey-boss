@@ -2,6 +2,7 @@
 pub mod backend;
 pub mod client;
 mod crypto;
+mod legacy;
 pub mod provision;
 mod store;
 pub use crypto::Enrollment;
@@ -10,7 +11,8 @@ pub use store::{Inventory, Record, Store};
 use zeroize::Zeroizing;
 
 pub const MAX_SECRET: usize = 1024 * 1024;
-pub const KIND: &str = "secret_revision_v1";
+pub const KIND: &str = "secret_revision_v2";
+pub const LEGACY_KIND: &str = "secret_revision_v1";
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Fixed errors deliberately exclude command output, credential values and paths.
@@ -23,8 +25,6 @@ pub enum Error {
     InvalidInput,
     InvalidRecord,
     UntrustedWriter,
-    NotWriter,
-    NotGranted,
     StaleRevision,
     Conflict,
     PendingHistory,

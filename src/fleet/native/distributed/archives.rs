@@ -466,6 +466,7 @@ pub(super) fn revision(payload: &str) -> Result<Option<Revision>> {
         return Err(replica::invalid("Unsupported distributed protocol"));
     }
     if header["kind"] == hey_boss_secrets::KIND
+        || header["kind"] == hey_boss_secrets::LEGACY_KIND
         || header["kind"] == crate::event_log::KIND
         || header["kind"] == crate::event_log::RETIRED
     {

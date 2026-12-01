@@ -185,7 +185,7 @@ fn parse_icon_file(value: &str) -> Result<std::path::PathBuf, String> {
 enum Command {
     /// Durable fleet events: inspect history or follow newly arriving facts.
     Events(event_cli::Options),
-    /// Local encrypted records, explicit machine grants, and metadata inventory.
+    /// Encrypted secrets shared by every enrolled machine.
     Secrets(secrets_cli::Options),
     /// Run the separately installed proxy (all arguments pass through to hey-proxy).
     Proxy,

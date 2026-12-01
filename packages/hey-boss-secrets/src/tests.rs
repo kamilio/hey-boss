@@ -22,7 +22,7 @@ impl backend::Backend for Memory {
         Ok(())
     }
 }
-fn setup(label: &str) -> (tempfile::TempDir, Store) {
+pub(super) fn setup(label: &str) -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(
         dir.path(),
@@ -33,7 +33,7 @@ fn setup(label: &str) -> (tempfile::TempDir, Store) {
     store.initialize(label).unwrap();
     (dir, store)
 }
-fn sync(a: &Store, b: &mut Store) {
+pub(super) fn sync(a: &Store, b: &mut Store) {
     let source = hey_boss_sync::Engine::open(a.journal_path()).unwrap();
     let mut target = hey_boss_sync::Engine::open(b.journal_path()).unwrap();
     loop {
@@ -94,7 +94,7 @@ fn local_roundtrip_redaction_and_stale_updates() {
 }
 
 #[test]
-fn replication_requires_trust_and_grant_and_survives_writer_offline() {
+fn replication_shares_with_enrolled_machines_and_survives_writer_offline() {
     let (_a, mut a) = setup("writer");
     let (_b, mut b) = setup("reader");
     let (_c, mut c) = setup("outsider");
@@ -102,15 +102,12 @@ fn replication_requires_trust_and_grant_and_survives_writer_offline() {
     a.put("cookies", b"synthetic-cookie-jar", "blob", None)
         .unwrap();
     sync(&a, &mut b);
-    assert_eq!(b.get("cookies").unwrap_err(), Error::UntrustedWriter);
+    assert_eq!(b.get("cookies").unwrap_err(), Error::NotFound);
     b.trust(&a.enrollment().unwrap()).unwrap();
-    assert_eq!(b.get("cookies").unwrap_err(), Error::NotGranted);
-    a.grant("cookies", &b.enrollment().unwrap().machine.id, true)
-        .unwrap();
-    sync(&a, &mut b);
+    assert_eq!(b.get("cookies").unwrap().expose(), b"synthetic-cookie-jar");
     sync(&b, &mut c);
     c.trust(&a.enrollment().unwrap()).unwrap();
-    assert_eq!(c.get("cookies").unwrap_err(), Error::NotGranted);
+    assert_eq!(c.get("cookies").unwrap_err(), Error::PendingHistory);
     drop(a);
     assert_eq!(b.get("cookies").unwrap().expose(), b"synthetic-cookie-jar");
     let r = b.inventory().unwrap().records.remove(0);
@@ -128,19 +125,14 @@ fn replication_requires_trust_and_grant_and_survives_writer_offline() {
 }
 
 #[test]
-fn revocation_and_deletion_deny_previously_read_values() {
+fn deletion_reaches_every_enrolled_machine() {
     let (_a, mut a) = setup("writer");
     let (_b, mut b) = setup("reader");
     a.trust(&b.enrollment().unwrap()).unwrap();
     b.trust(&a.enrollment().unwrap()).unwrap();
     a.put("key", b"synthetic", "value", None).unwrap();
-    let id = b.enrollment().unwrap().machine.id;
-    a.grant("key", &id, true).unwrap();
     sync(&a, &mut b);
     b.get("key").unwrap();
-    a.grant("key", &id, false).unwrap();
-    sync(&a, &mut b);
-    assert_eq!(b.get("key").unwrap_err(), Error::NotGranted);
     a.delete("key").unwrap();
     sync(&a, &mut b);
     assert_eq!(a.get("key").unwrap_err(), Error::NotFound);
@@ -171,10 +163,8 @@ fn survivors_converge_without_owner_and_regardless_of_delivery_order() {
         peer.trust(&a.enrollment().unwrap()).unwrap();
     }
     a.put("shared", b"initial", "value", None).unwrap();
-    for peer in [&b, &c] {
-        a.grant("shared", &peer.enrollment().unwrap().machine.id, true)
-            .unwrap();
-    }
+    b.trust(&c.enrollment().unwrap()).unwrap();
+    c.trust(&b.enrollment().unwrap()).unwrap();
     sync(&a, &mut b);
     sync(&a, &mut c);
     drop(a);
@@ -195,29 +185,35 @@ fn survivors_converge_without_owner_and_regardless_of_delivery_order() {
 }
 
 #[test]
-fn later_stale_policy_write_cannot_undo_revocation() {
-    let (_da, mut a) = setup("owner");
-    let (_db, mut b) = setup("revoked");
+fn enrollment_shares_existing_records_without_the_original_machine() {
+    let (_da, mut a) = setup("creator");
+    let (_db, mut b) = setup("survivor");
+    let (_dc, mut c) = setup("new-machine");
+    a.put("shared", b"initial", "value", None).unwrap();
     a.trust(&b.enrollment().unwrap()).unwrap();
     b.trust(&a.enrollment().unwrap()).unwrap();
-    a.put("shared", b"initial", "value", None).unwrap();
-    a.grant("shared", &b.enrollment().unwrap().machine.id, true)
-        .unwrap();
+    a.reconcile().unwrap();
     sync(&a, &mut b);
-    a.grant("shared", &b.enrollment().unwrap().machine.id, false)
+    drop(a);
+    b.trust(&c.enrollment().unwrap()).unwrap();
+    c.trust(&b.enrollment().unwrap()).unwrap();
+    b.reconcile().unwrap();
+    let revision = b.inventory().unwrap().records[0].revision.clone();
+    b.reconcile().unwrap();
+    assert_eq!(b.inventory().unwrap().records[0].revision, revision);
+    sync(&b, &mut c);
+    assert_eq!(c.get("shared").unwrap().expose(), b"initial");
+    c.put("shared", b"new-machine-update", "value", None)
         .unwrap();
-    b.put("shared", b"stale-policy-data", "value", None)
-        .unwrap();
-    sync(&b, &mut a);
-    sync(&a, &mut b);
-    assert_eq!(a.get("shared").unwrap().expose(), b"initial");
-    assert_eq!(b.get("shared").unwrap_err(), Error::NotGranted);
+    sync(&c, &mut b);
+    assert_eq!(b.get("shared").unwrap().expose(), b"new-machine-update");
 }
 
 #[test]
 fn tampered_ciphertext_and_policy_never_materialize() {
     let (_da, mut a) = setup("owner");
     let (_db, mut b) = setup("peer");
+    b.trust(&a.enrollment().unwrap()).unwrap();
     a.put("valid", b"synthetic", "value", None).unwrap();
     let source = hey_boss_sync::Engine::open(a.journal_path()).unwrap();
     let payload = source.pending(0).unwrap().pop().unwrap().2;
@@ -226,7 +222,7 @@ fn tampered_ciphertext_and_policy_never_materialize() {
     let mut target = hey_boss_sync::Engine::open(b.journal_path()).unwrap();
     target.put(&wire.to_string()).unwrap();
     let mut wire: serde_json::Value = serde_json::from_str(&payload).unwrap();
-    wire["revision"]["body"]["access"]["policy"]["name"] = "spoofed".into();
+    wire["revision"]["body"]["name"] = "spoofed".into();
     target.put(&wire.to_string()).unwrap();
     assert!(b.inventory().unwrap().records.is_empty());
     sync(&a, &mut b);
@@ -284,4 +280,27 @@ fn sdk_protocol_preserves_bytes_and_returns_fixed_errors() {
     );
     let reply = client::serve(&mut store, b"synthetic-secret-malformed-request");
     assert_eq!(reply.expose(), br#"{"ok":false,"error":"invalid_input"}"#);
+}
+
+#[test]
+fn enrollment_does_not_overwrite_concurrent_value_changes_or_deletions() {
+    let (_da, mut a) = setup("east");
+    let (_db, mut b) = setup("west");
+    let (_dc, c) = setup("new-machine");
+    a.trust(&b.enrollment().unwrap()).unwrap();
+    b.trust(&a.enrollment().unwrap()).unwrap();
+    for name in ["changed", "deleted"] {
+        a.put(name, b"initial", "value", None).unwrap();
+    }
+    sync(&a, &mut b);
+    b.put("changed", b"new-value", "value", None).unwrap();
+    b.delete("deleted").unwrap();
+    a.trust(&c.enrollment().unwrap()).unwrap();
+    a.reconcile().unwrap();
+    sync(&a, &mut b);
+    sync(&b, &mut a);
+    assert_eq!(a.get("changed").unwrap().expose(), b"new-value");
+    assert_eq!(b.get("changed").unwrap().expose(), b"new-value");
+    assert_eq!(a.get("deleted").unwrap_err(), Error::NotFound);
+    assert_eq!(b.get("deleted").unwrap_err(), Error::NotFound);
 }

@@ -13,43 +13,37 @@ use std::{
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Policy {
-    record: String,
-    name: String,
-    owner: Enrollment,
-    version: u64,
-    updated_ms: u64,
-    members: Vec<Enrollment>,
+pub(super) struct Body {
+    pub record: String,
+    pub name: String,
+    pub owner: Enrollment,
+    pub writer: Enrollment,
+    pub sender: Enrollment,
+    pub recipients: Vec<Enrollment>,
+    pub modified_ms: u64,
+    pub logical: u64,
+    pub kind: String,
+    pub deleted: bool,
+    pub ciphertext: String,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SignedPolicy {
-    policy: Policy,
-    signature: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Body {
-    access: SignedPolicy,
-    writer: Enrollment,
-    modified_ms: u64,
-    logical: u64,
-    kind: String,
-    deleted: bool,
-    ciphertext: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Revision {
+struct SignedRevision {
     body: Body,
     signature: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Revision {
+    pub body: Body,
+    pub id: String,
+    pub legacy_order: Option<(u64, u64, String)>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wire {
     protocol: u32,
     kind: String,
-    revision: Revision,
+    revision: SignedRevision,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,7 +56,6 @@ pub struct Record {
     pub writer: String,
     pub writer_label: String,
     pub revision: String,
-    pub access_version: u64,
     pub recipients: Vec<String>,
     pub updated_ms: u64,
     pub deleted: bool,
@@ -92,7 +85,7 @@ fn now() -> u64 {
         .as_millis()
         .min(u64::MAX as u128) as u64
 }
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 120
         && name
@@ -102,60 +95,56 @@ fn valid_name(name: &str) -> bool {
             .split('/')
             .all(|s| !s.is_empty() && s != "." && s != "..")
 }
-impl Revision {
-    fn id(&self) -> Result<String> {
-        Ok(hey_boss_sync::digest(&crypto::encode(self)?))
-    }
+impl SignedRevision {
     fn validate(&self) -> Result<()> {
         let b = &self.body;
-        let p = &b.access.policy;
-        p.owner.validate()?;
+        b.owner.validate()?;
         b.writer.validate()?;
-        if !valid_name(&p.name)
-            || p.version == 0
-            || p.members.is_empty()
-            || p.members.len() > 64
-            || p.record
-                != hey_boss_sync::digest(format!("{}:{}", p.owner.machine.id, p.name).as_bytes())
+        b.sender.validate()?;
+        if !valid_name(&b.name)
+            || b.record
+                != hey_boss_sync::digest(format!("{}:{}", b.owner.machine.id, b.name).as_bytes())
             || !matches!(b.kind.as_str(), "value" | "bundle" | "blob" | "cookies")
             || b.ciphertext.len() > 2 * MAX_SECRET
             || b.deleted != b.ciphertext.is_empty()
-            || b.modified_ms < p.updated_ms
+            || b.recipients.is_empty()
         {
             return Err(Error::InvalidRecord);
         }
         let mut ids = std::collections::BTreeSet::new();
-        for m in &p.members {
-            m.validate()?;
-            if !ids.insert(&m.machine.id) {
+        for recipient in &b.recipients {
+            recipient.validate()?;
+            if !ids.insert(&recipient.machine.id) {
                 return Err(Error::InvalidRecord);
             }
         }
-        if !p.members.contains(&p.owner) || !p.members.contains(&b.writer) {
-            return Err(Error::InvalidRecord);
-        }
-        crypto::verify(&p.owner.machine.signing_key, p, &b.access.signature)?;
-        crypto::verify(&b.writer.machine.signing_key, b, &self.signature)
+        crypto::verify(&b.sender.machine.signing_key, b, &self.signature)
     }
-    /// Access changes dominate data written under an obsolete access policy.
-    /// Within that policy the hybrid clock and stable identity resolve ties.
-    fn order(&self) -> Result<(u64, u64, String, u64, u64, String, String)> {
-        let p = &self.body.access.policy;
-        Ok((
-            p.version,
-            p.updated_ms,
-            hey_boss_sync::digest(&crypto::encode(&self.body.access)?),
+}
+impl Revision {
+    fn order(&self) -> (bool, u64, u64, &str, u64, u64, &str, usize, &str) {
+        let (version, updated, policy) = self
+            .legacy_order
+            .as_ref()
+            .map(|(version, updated, policy)| (*version, *updated, policy.as_str()))
+            .unwrap_or_default();
+        (
+            self.legacy_order.is_none(),
+            version,
+            updated,
+            policy,
             self.body.modified_ms,
             self.body.logical,
-            self.body.writer.machine.id.clone(),
-            self.id()?,
-        ))
+            &self.body.writer.machine.id,
+            self.body.recipients.len(),
+            &self.id,
+        )
     }
 }
 impl Store {
     pub fn open(root: &Path, journal: &Path, backend: Box<dyn Backend>) -> Result<Self> {
         backend::private_dir(root)?;
-        let path = root.join("index.db");
+        let path = root.join("shared-index.db");
         backend::private_file(&path)?;
         let db = storage(Connection::open(path))?;
         storage(db.busy_timeout(std::time::Duration::from_secs(10)))?;
@@ -166,6 +155,25 @@ impl Store {
             CREATE TABLE IF NOT EXISTS trusted(id TEXT PRIMARY KEY,enrollment TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS cursor(id INTEGER PRIMARY KEY CHECK(id=1),position INTEGER NOT NULL);
             INSERT OR IGNORE INTO cursor VALUES(1,0);"))?;
+        let old = root.join("index.db");
+        let migrated: i64 = storage(db.query_row("PRAGMA user_version", [], |r| r.get(0)))?;
+        if migrated == 0 && old.exists() {
+            let old = storage(Connection::open_with_flags(
+                old,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ))?;
+            let mut pins = storage(old.prepare("SELECT id,enrollment FROM trusted"))?;
+            for pin in storage(pins.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }))? {
+                let (id, enrollment) = storage(pin)?;
+                storage(db.execute(
+                    "INSERT OR IGNORE INTO trusted VALUES(?1,?2)",
+                    params![id, enrollment],
+                ))?;
+            }
+        }
+        storage(db.execute_batch("PRAGMA user_version=1"))?;
         Ok(Self {
             root: root.into(),
             journal: journal.into(),
@@ -198,6 +206,8 @@ impl Store {
         {
             let e = self.enrollment()?;
             self.identity()?;
+            drop(_lock);
+            self.trust(&e)?;
             return Ok(e);
         }
         // A failed public-file publication must not replace an existing identity.
@@ -215,6 +225,7 @@ impl Store {
         let enrollment = identity.enrollment(label)?;
         let path = self.root.join("machine.json");
         backend::write_private(&path, &crypto::encode(&enrollment)?)?;
+        drop(_lock);
         self.trust(&enrollment)?;
         Ok(enrollment)
     }
@@ -229,6 +240,7 @@ impl Store {
         Ok(id)
     }
     pub fn trust(&mut self, enrollment: &Enrollment) -> Result<()> {
+        let _lock = self.lock()?;
         enrollment.validate()?;
         let old: Option<String> = storage(
             self.db
@@ -244,10 +256,16 @@ impl Store {
         if old.as_ref().is_some_and(|o| o != &encoded) {
             return Err(Error::Conflict);
         }
-        storage(self.db.execute(
+        let tx = storage(self.db.transaction())?;
+        let inserted = storage(tx.execute(
             "INSERT OR IGNORE INTO trusted VALUES(?1,?2)",
             params![enrollment.machine.id, encoded],
         ))?;
+        if inserted != 0 {
+            // Revisit signed revisions received before their writer was enrolled.
+            storage(tx.execute("UPDATE cursor SET position=0", []))?;
+        }
+        storage(tx.commit())?;
         Ok(())
     }
     fn trusted(&self, e: &Enrollment) -> Result<bool> {
@@ -259,6 +277,10 @@ impl Store {
         ))
     }
     pub fn synchronize(&mut self) -> Result<()> {
+        let _lock = self.lock()?;
+        self.project()
+    }
+    fn project(&mut self) -> Result<()> {
         let journal = storage(hey_boss_sync::Engine::open(&self.journal))?;
         loop {
             let after: i64 = storage(
@@ -266,21 +288,19 @@ impl Store {
                     .query_row("SELECT position FROM cursor", [], |r| r.get(0)),
             )?;
             let (through, entries) = storage(
-                journal.pending_prefix(after, r#"{"protocol":2,"kind":"secret_revision_v1","#),
+                journal.pending_prefix(after, r#"{"protocol":2,"kind":"secret_revision_v"#),
             )?;
             if through <= after {
                 break;
             }
+            let revisions = entries
+                .iter()
+                .map(|(_, _, payload)| self.decode(payload))
+                .collect::<Vec<_>>();
             let tx = storage(self.db.transaction())?;
-            for (position, _, payload) in &entries {
-                if payload.contains(KIND)
-                    && let Ok(w) = serde_json::from_str::<Wire>(payload)
-                    && w.protocol == 2
-                    && w.kind == KIND
-                    && w.revision.validate().is_ok()
-                {
-                    let rev = &w.revision;
-                    let p = &rev.body.access.policy;
+            for ((position, _, _), revision) in entries.iter().zip(revisions) {
+                if let Ok(rev) = revision {
+                    let p = &rev.body;
                     let previous: Option<String> = storage(
                         tx.query_row(
                             "SELECT payload FROM revisions WHERE record=?1",
@@ -294,9 +314,7 @@ impl Store {
                         .transpose()?;
                     if previous
                         .as_ref()
-                        .map(|r| r.order())
-                        .transpose()?
-                        .is_some_and(|o| rev.order().is_ok_and(|n| n <= o))
+                        .is_some_and(|old| rev.order() <= old.order())
                     {
                         storage(
                             tx.execute("UPDATE cursor SET position=max(position,?1)", [position]),
@@ -309,10 +327,10 @@ impl Store {
                     storage(tx.execute(
                         "INSERT OR IGNORE INTO revisions VALUES(?1,?2,?3,?4)",
                         params![
-                            rev.id()?,
+                            rev.id.clone(),
                             p.record,
                             p.name,
-                            serde_json::to_string(rev).map_err(|_| Error::InvalidRecord)?
+                            serde_json::to_string(&rev).map_err(|_| Error::InvalidRecord)?
                         ],
                     ))?;
                 }
@@ -333,12 +351,10 @@ impl Store {
         for row in rows {
             let rev: Revision =
                 serde_json::from_str(&storage(row)?).map_err(|_| Error::InvalidRecord)?;
-            let key = rev.body.access.policy.record.clone();
+            let key = rev.body.record.clone();
             if records
                 .get(&key)
-                .map(|r| r.order())
-                .transpose()?
-                .is_none_or(|old| rev.order().is_ok_and(|new| new > old))
+                .is_none_or(|old| rev.order() > old.order())
             {
                 records.insert(key, rev);
             }
@@ -346,7 +362,7 @@ impl Store {
         if records.len() > 1 {
             let mut trusted = Vec::new();
             for r in records.values() {
-                if self.trusted(&r.body.access.policy.owner)? {
+                if self.trusted(&r.body.sender)? {
                     trusted.push(r.clone());
                 }
             }
@@ -359,15 +375,15 @@ impl Store {
         Ok(records.into_values().next())
     }
     fn authorize(&self, rev: &Revision) -> Result<()> {
-        if !self.trusted(&rev.body.access.policy.owner)? {
+        if !self.trusted(&rev.body.sender)? {
             return Err(Error::UntrustedWriter);
         }
         if rev.body.deleted {
             return Err(Error::NotFound);
         }
         let me = self.enrollment()?;
-        if !rev.body.access.policy.members.contains(&me) {
-            return Err(Error::NotGranted);
+        if !rev.body.recipients.contains(&me) {
+            return Err(Error::PendingHistory);
         }
         Ok(())
     }
@@ -379,7 +395,7 @@ impl Store {
         self.read(name).map(|(_, secret)| secret)
     }
     pub fn read(&mut self, name: &str) -> Result<(Record, Secret)> {
-        self.synchronize()?;
+        self.reconcile()?;
         let rev = self.latest(name)?.ok_or(Error::NotFound)?;
         let secret = self.clear(&rev)?;
         Ok((self.describe(&rev)?, secret))
@@ -398,127 +414,139 @@ impl Store {
             return Err(Error::TooLarge);
         }
         let _lock = self.lock()?;
-        self.synchronize()?;
+        self.project()?;
         let me = self.enrollment()?;
-        let id = self.identity()?;
         let old = self.latest(name)?;
         if let Some(expected) = expected
-            && old.as_ref().map(|r| r.id()).transpose()?.as_deref() != Some(expected)
+            && old.as_ref().map(|r| r.id.as_str()) != Some(expected)
         {
             return Err(Error::StaleRevision);
         }
-        let access = if let Some(r) = &old {
+        if let Some(r) = &old {
             self.authorize(r)?;
-            r.body.access.clone()
-        } else {
-            let policy = Policy {
-                record: hey_boss_sync::digest(format!("{}:{name}", me.machine.id).as_bytes()),
-                name: name.into(),
-                owner: me.clone(),
-                version: 1,
-                updated_ms: now(),
-                members: vec![me.clone()],
-            };
-            let signature = id.sign(&policy)?;
-            SignedPolicy { policy, signature }
-        };
-        self.publish(access, old.as_ref(), kind, Some(bytes))
+        }
+        let mut body = old.map(|r| r.body).unwrap_or_else(|| Body {
+            record: hey_boss_sync::digest(format!("{}:{name}", me.machine.id).as_bytes()),
+            name: name.into(),
+            owner: me.clone(),
+            writer: me.clone(),
+            sender: me,
+            recipients: vec![],
+            modified_ms: 0,
+            logical: 0,
+            kind: kind.into(),
+            deleted: false,
+            ciphertext: String::new(),
+        });
+        body.kind = kind.into();
+        self.advance(&mut body)?;
+        self.publish(body, Some(bytes))
     }
-    fn publish(
-        &mut self,
-        access: SignedPolicy,
-        old: Option<&Revision>,
-        kind: &str,
-        bytes: Option<&[u8]>,
-    ) -> Result<Record> {
-        let me = self.enrollment()?;
-        let id = self.identity()?;
-        let modified_ms = now()
-            .max(access.policy.updated_ms)
-            .max(old.map_or(0, |r| r.body.modified_ms));
-        let logical = match old {
-            Some(r) if modified_ms == r.body.modified_ms => {
-                r.body.logical.checked_add(1).ok_or(Error::InvalidRecord)?
-            }
-            _ => 0,
+    fn advance(&self, body: &mut Body) -> Result<()> {
+        let modified_ms = now().max(body.modified_ms);
+        body.logical = if modified_ms == body.modified_ms {
+            body.logical.checked_add(1).ok_or(Error::InvalidRecord)?
+        } else {
+            0
         };
-        let ciphertext = bytes
-            .map(|b| crypto::encrypt(b, &access.policy.members))
+        body.modified_ms = modified_ms;
+        body.writer = self.enrollment()?;
+        Ok(())
+    }
+    fn publish(&mut self, mut body: Body, bytes: Option<&[u8]>) -> Result<Record> {
+        let id = self.identity()?;
+        for recipient in self.machines()? {
+            if !body.recipients.contains(&recipient) {
+                body.recipients.push(recipient);
+            }
+        }
+        body.recipients
+            .sort_by(|a, b| a.machine.id.cmp(&b.machine.id));
+        body.ciphertext = bytes
+            .map(|b| crypto::encrypt(b, &body.recipients))
             .transpose()?
             .unwrap_or_default();
-        let body = Body {
-            access,
-            writer: me,
-            modified_ms,
-            logical,
-            kind: kind.into(),
-            deleted: bytes.is_none(),
-            ciphertext,
-        };
+        body.deleted = bytes.is_none();
+        body.sender = self.enrollment()?;
         let signature = id.sign(&body)?;
-        let revision = Revision { body, signature };
+        let revision = SignedRevision { body, signature };
         revision.validate()?;
         let wire = Wire {
             protocol: 2,
             kind: KIND.into(),
-            revision: revision.clone(),
+            revision,
         };
+        let payload = serde_json::to_string(&wire).map_err(|_| Error::InvalidRecord)?;
+        let revision = self.decode(&payload)?;
         let mut engine = storage(hey_boss_sync::Engine::open(&self.journal))?;
-        storage(engine.put(&serde_json::to_string(&wire).map_err(|_| Error::InvalidRecord)?))?;
-        self.synchronize()?;
+        storage(engine.put(&payload))?;
+        self.project()?;
         self.describe(&revision)
     }
-    pub fn grant(&mut self, name: &str, machine: &str, allow: bool) -> Result<Record> {
+    fn decode(&self, payload: &str) -> Result<Revision> {
+        if payload.starts_with(r#"{"protocol":2,"kind":"secret_revision_v1","#) {
+            return crate::legacy::decode(payload);
+        }
+        let wire: Wire = serde_json::from_str(payload).map_err(|_| Error::InvalidRecord)?;
+        if wire.protocol != 2 || wire.kind != KIND {
+            return Err(Error::InvalidRecord);
+        }
+        wire.revision.validate()?;
+        if !self.trusted(&wire.revision.body.sender)? {
+            return Err(Error::UntrustedWriter);
+        }
+        Ok(Revision {
+            id: hey_boss_sync::digest(&crypto::encode(&wire.revision)?),
+            body: wire.revision.body,
+            legacy_order: None,
+        })
+    }
+    /// Re-encrypt existing records when machine enrollment expands, including legacy records.
+    pub fn reconcile(&mut self) -> Result<()> {
         let _lock = self.lock()?;
-        self.synchronize()?;
-        let old = self.latest(name)?.ok_or(Error::NotFound)?;
-        let mut policy = old.body.access.policy.clone();
-        let me = self.enrollment()?;
-        if policy.owner != me {
-            return Err(Error::NotWriter);
+        self.project()?;
+        let machines = self.machines()?;
+        let records = self.records()?;
+        for record in records {
+            let old = self.latest(&record.id)?.ok_or(Error::NotFound)?;
+            if record.status != "available" && record.status != "deleted" {
+                continue;
+            }
+            if old.legacy_order.is_none()
+                && (record.deleted || machines.iter().all(|m| old.body.recipients.contains(m)))
+            {
+                continue;
+            }
+            let bytes = if record.deleted {
+                None
+            } else {
+                Some(self.clear(&old)?)
+            };
+            // Enrollment changes encryption only; concurrent value edits keep their order.
+            self.publish(old.body, bytes.as_ref().map(Secret::expose))?;
         }
-        if machine == me.machine.id && !allow {
-            return Err(Error::InvalidInput);
-        }
-        let has = policy.members.iter().any(|m| m.machine.id == machine);
-        if has == allow {
-            return self.describe(&old);
-        }
-        let bytes = self.clear(&old)?;
-        if allow {
-            let data: String = storage(self.db.query_row(
-                "SELECT enrollment FROM trusted WHERE id=?1",
-                [machine],
-                |r| r.get(0),
-            ))?;
-            policy
-                .members
-                .push(serde_json::from_str(&data).map_err(|_| Error::InvalidRecord)?);
-        } else {
-            policy.members.retain(|m| m.machine.id != machine)
-        }
-        policy
-            .members
-            .sort_by(|a, b| a.machine.id.cmp(&b.machine.id));
-        policy.version = policy.version.checked_add(1).ok_or(Error::InvalidRecord)?;
-        policy.updated_ms = now().max(policy.updated_ms);
-        let signature = self.identity()?.sign(&policy)?;
-        self.publish(
-            SignedPolicy { policy, signature },
-            Some(&old),
-            &old.body.kind,
-            Some(bytes.expose()),
-        )
+        Ok(())
+    }
+    pub fn machines(&self) -> Result<Vec<Enrollment>> {
+        let mut statement = storage(
+            self.db
+                .prepare("SELECT enrollment FROM trusted ORDER BY id"),
+        )?;
+        storage(statement.query_map([], |r| r.get::<_, String>(0)))?
+            .map(|r| serde_json::from_str(&storage(r)?).map_err(|_| Error::InvalidRecord))
+            .collect()
     }
     pub fn delete(&mut self, name: &str) -> Result<Record> {
         let _lock = self.lock()?;
-        self.synchronize()?;
+        self.project()?;
         let old = self.latest(name)?.ok_or(Error::NotFound)?;
         self.authorize(&old)?;
-        self.publish(old.body.access.clone(), Some(&old), &old.body.kind, None)
+        let mut body = old.body;
+        self.advance(&mut body)?;
+        self.publish(body, None)
     }
     fn describe(&self, rev: &Revision) -> Result<Record> {
-        let p = &rev.body.access.policy;
+        let p = &rev.body;
         let b = &rev.body;
         let status = match self.authorize(rev) {
             Ok(()) => "available".into(),
@@ -533,16 +561,14 @@ impl Store {
             owner_label: p.owner.machine.label.clone(),
             writer: b.writer.machine.id.clone(),
             writer_label: b.writer.machine.label.clone(),
-            revision: rev.id()?,
-            access_version: p.version,
-            recipients: p.members.iter().map(|m| m.machine.id.clone()).collect(),
+            revision: rev.id.clone(),
+            recipients: p.recipients.iter().map(|m| m.machine.id.clone()).collect(),
             updated_ms: b.modified_ms,
             deleted: b.deleted,
             status,
         })
     }
-    pub fn inventory(&mut self) -> Result<Inventory> {
-        self.synchronize()?;
+    fn records(&self) -> Result<Vec<Record>> {
         let mut statement = storage(
             self.db
                 .prepare("SELECT DISTINCT record FROM revisions ORDER BY name,record"),
@@ -550,17 +576,14 @@ impl Store {
         let ids = storage(statement.query_map([], |r| r.get::<_, String>(0)))?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|_| Error::StorageFailure)?;
-        let records = ids
-            .iter()
+        ids.iter()
             .map(|id| self.describe(&self.latest(id)?.ok_or(Error::NotFound)?))
-            .collect::<Result<Vec<_>>>()?;
-        let mut statement = storage(
-            self.db
-                .prepare("SELECT enrollment FROM trusted ORDER BY id"),
-        )?;
-        let machines = storage(statement.query_map([], |r| r.get::<_, String>(0)))?
-            .map(|r| serde_json::from_str(&storage(r)?).map_err(|_| Error::InvalidRecord))
-            .collect::<Result<Vec<_>>>()?;
+            .collect()
+    }
+    pub fn inventory(&mut self) -> Result<Inventory> {
+        self.synchronize()?;
+        let records = self.records()?;
+        let machines = self.machines()?;
         Ok(Inventory {
             machine: self.enrollment().ok(),
             backend: self.backend.name().into(),
@@ -571,74 +594,55 @@ impl Store {
 }
 
 #[cfg(test)]
-mod conflict_tests {
+mod migration_tests {
     use super::*;
-    fn revision(owner: &Identity, writer: &Identity, timestamp: u64) -> Revision {
-        let owner_card = owner.enrollment("owner").unwrap();
-        let writer_card = writer.enrollment("writer").unwrap();
-        let policy = Policy {
-            record: hey_boss_sync::digest(format!("{}:key", owner_card.machine.id).as_bytes()),
-            name: "key".into(),
-            owner: owner_card.clone(),
-            version: 1,
-            updated_ms: 1,
-            members: vec![owner_card, writer_card.clone()],
-        };
-        let access = SignedPolicy {
-            signature: owner.sign(&policy).unwrap(),
-            policy,
-        };
-        let body = Body {
-            access,
-            writer: writer_card,
-            modified_ms: timestamp,
-            logical: 0,
-            kind: "value".into(),
-            deleted: false,
-            ciphertext: "synthetic-ciphertext-for-order-test".into(),
-        };
-        Revision {
-            signature: writer.sign(&body).unwrap(),
-            body,
-        }
-    }
+    use crate::tests::{setup, sync};
+
     #[test]
-    fn equal_clocks_have_stable_ties_and_observed_clock_advances() {
-        let owner = Identity::generate();
-        let writer = Identity::generate();
-        let a = revision(&owner, &writer, 100);
-        let mut b = a.clone();
-        b.body.ciphertext = "other-synthetic-ciphertext".into();
-        b.signature = writer.sign(&b.body).unwrap();
-        a.validate().unwrap();
-        b.validate().unwrap();
-        assert_ne!(a.order().unwrap(), b.order().unwrap());
-        let left = [a.clone(), b.clone()]
-            .into_iter()
-            .max_by_key(|r| r.order().unwrap())
+    fn existing_encrypted_records_are_shared_by_a_surviving_machine() {
+        let (_da, a) = setup("creator");
+        let (_db, mut b) = setup("survivor");
+        let (_dc, mut c) = setup("new-machine");
+        let owner = a.enrollment().unwrap();
+        let payload = crate::legacy::fixture(
+            &a.identity().unwrap(),
+            owner.clone(),
+            vec![owner.clone(), b.enrollment().unwrap()],
+            Some(b"legacy-secret"),
+        );
+        hey_boss_sync::Engine::open(a.journal_path())
             .unwrap()
-            .id()
+            .put(&payload)
             .unwrap();
-        let right = [b, a.clone()]
-            .into_iter()
-            .max_by_key(|r| r.order().unwrap())
-            .unwrap()
-            .id()
-            .unwrap();
-        assert_eq!(left, right);
-        let mut after = a.clone();
-        after.body.logical = 1;
-        after.signature = writer.sign(&after.body).unwrap();
-        assert!(after.order().unwrap() > a.order().unwrap());
+        b.trust(&owner).unwrap();
+        b.trust(&c.enrollment().unwrap()).unwrap();
+        c.trust(&b.enrollment().unwrap()).unwrap();
+        sync(&a, &mut b);
+        drop(a);
+        b.reconcile().unwrap();
+        sync(&b, &mut c);
+        assert_eq!(c.get("legacy").unwrap().expose(), b"legacy-secret");
+        assert_eq!(b.inventory().unwrap().records[0].owner, owner.machine.id);
+        assert!(b.latest("legacy").unwrap().unwrap().legacy_order.is_none());
+        c.delete("legacy").unwrap();
+        sync(&c, &mut b);
+        assert_eq!(b.get("legacy").unwrap_err(), Error::NotFound);
     }
+
     #[test]
-    fn valid_signature_cannot_substitute_an_ungranted_writer() {
-        let owner = Identity::generate();
-        let writer = Identity::generate();
-        let outsider = Identity::generate();
-        let mut rev = revision(&owner, &writer, 100);
-        rev.body.writer = outsider.enrollment("outsider").unwrap();
-        rev.signature = outsider.sign(&rev.body).unwrap();
-        assert_eq!(rev.validate().unwrap_err(), Error::InvalidRecord);
+    fn legacy_deletions_stay_deleted() {
+        let (_da, mut a) = setup("creator");
+        let owner = a.enrollment().unwrap();
+        let mut journal = hey_boss_sync::Engine::open(a.journal_path()).unwrap();
+        journal
+            .put(&crate::legacy::fixture(
+                &a.identity().unwrap(),
+                owner.clone(),
+                vec![owner.clone()],
+                None,
+            ))
+            .unwrap();
+        a.reconcile().unwrap();
+        assert_eq!(a.get("legacy").unwrap_err(), Error::NotFound);
     }
 }

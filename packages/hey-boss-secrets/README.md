@@ -8,7 +8,7 @@ The installer runs `hey-boss secrets install`: a private machine identity goes i
 
 macOS SSH logins can have a locked Keychain even when the desktop session is unlocked. Installation retries identity initialization in that user's existing desktop session through a temporary launchd job. Only setup arguments and an exit status cross that boundary; no credential files are created. If that session is also locked or absent, installation fails. Rust decrypts each authorized record from its signed revision. The platform store holds only the machine identity for new data; older per-record cache entries are ignored and left intact. Reads and writes run in the caller's session and still fail closed when its Keychain is unavailable.
 
-`hey-boss secrets enroll HOST` exchanges signed public cards over an already trusted SSH host. It initializes the destination if needed. Enrollment establishes trust; it does **not** grant records. `hey-boss secrets grant NAME MACHINE_ID` grants read/write access to one record. Only that record's original owner can grant or revoke.
+Every machine connected to Hey Boss can read and write every secret. Fleet connections exchange signed public machine identities automatically and re-encrypt existing records for newly enrolled machines. `hey-boss secrets enroll HOST` also exchanges identities over an already trusted SSH connection.
 
 Import a field with `hey-boss secrets import NAME --reference op://Agents/ITEM/FIELD`. This uses the existing `~/.hey-proxy/op-agent` identity. An optional `--keychain-service SERVICE --keychain-account ACCOUNT` is tried if 1Password is unavailable. No provider is contacted after import. Nothing is written back to 1Password automatically.
 
@@ -16,17 +16,17 @@ Use `put NAME --file PATH --kind bundle` for first-party credential JSON, or pip
 
 ## Replication and conflicts
 
-Each immutable journal entry contains a signed policy, signed writer identity, timestamps, and age-encrypted content. Ed25519 authenticates revisions; age X25519 encrypts a fresh payload for the explicitly granted machines. The existing cr-sqlite journal distributes those entries. Plaintext never enters a replicated database. The local index retains winning encrypted revisions only; history stays in the journal.
+Each immutable journal entry contains machine identities, timestamps, and age-encrypted content. Ed25519 authenticates revisions. Age X25519 encrypts each payload for the enrolled machines. The existing cr-sqlite journal distributes those entries. Plaintext never enters a replicated database. The local index retains winning encrypted revisions only; history stays in the journal.
 
-Any granted machine can read and write locally with every other machine offline. Surviving machines exchange updates over existing direct fleet peer routes. Configure reachable `sync_address` entries for those machines; a star with only a controller cannot replicate while its controller is down. Replication resumes automatically after a partition. Losing all links means local operation continues, but updates cannot travel until a link returns.
+Any enrolled machine can read and write locally with every other machine offline. Surviving machines exchange updates over existing direct fleet peer routes. Configure reachable `sync_address` entries for those machines; a star with only a controller cannot replicate while its controller is down. Replication resumes automatically after a partition. Losing all links means local operation continues, but updates cannot travel until a link returns.
 
-For the same access policy, the largest `(wall-clock milliseconds, logical counter, writer ID, revision hash)` wins. The logical counter advances when a write observes an equal/later clock, so the next observed write wins even when the local clock is behind. Equal timestamps resolve deterministically, independent of delivery order. Whole bundles/blobs are replaced, never field-merged. Keep clocks reasonably synchronized: disconnected machines cannot know real global write order.
+The largest `(wall-clock milliseconds, logical counter, writer ID)` wins. Encryption updates preserve this data clock, so enrolling a machine cannot overwrite a concurrent edit or deletion. Equivalent data revisions prefer the larger recipient set, then the revision hash. The logical counter advances when a write observes an equal/later clock, so the next observed write wins even when the local clock is behind. Equal timestamps resolve deterministically, independent of delivery order. Whole bundles/blobs are replaced, never field-merged. Keep clocks reasonably synchronized: disconnected machines cannot know real global write order.
 
-Access policy version takes precedence over data time. A revoked machine cannot undo revocation with a newer timestamp under its old policy. Access changes require the owner's signing key; **data access does not depend on the owner being online**. Losing the owner permanently requires recovery from its local identity backup or creating a new record from a surviving granted copy. This first version has no automatic ownership recovery.
+Existing encrypted records migrate automatically when a machine holding a readable copy reconnects or reads them. Any such machine can share them with a new peer while the original creator is offline. Upgrade all peers together because earlier binaries cannot read the new journal format.
 
 Independently created records with the same name and different trusted owners remain distinct. Address them by record ID if a name is ambiguous. `--expected REVISION` (or SDK `expected`) provides optional stale-write detection; normal updates use latest-wins.
 
-Revocation cannot erase copies already delivered, old encrypted journal entries, or a credential's validity at Google. Rotate a provider credential after revoking a machine. Offline machines learn grants, revocations, and deletions only on reconnection. Deletions are signed tombstones. Deleted records cannot currently be recreated under the same owner/name.
+Offline machines learn updates and deletions when they reconnect. Deletions are signed tombstones. Deleted records cannot currently be recreated under the same creator/name.
 
 ## SDKs
 
@@ -38,7 +38,7 @@ Other languages can call `hey-boss secrets get NAME --stdout` over a private pip
 
 This unattended model trusts processes running as the machine's OS user. Linux private keys have no passphrase, as explicitly chosen for this version. On macOS, enrollment installs a private Rust reader at `~/.local/share/hey-boss/keychain/reader-v1`. Keychain authorizes that exact executable for new identities, so upgrades preserve it. Back up this directory with the login Keychain; a rebuild may not be authorized to read the same item. The machine reader and the separate external import reader never prompt or change item permissions. A locked or unavailable Keychain fails closed. No plaintext backend fallback exists. Hardware-backed identity keys and user-presence checks are outside this version.
 
-`/secrets` and `/api/secrets` show metadata only. They never read Keychain/pass values, expose ciphertext, or provide a reveal operation. “Granted” reports the access policy, not whether the local Keychain is currently unlocked.
+`/secrets` and `/api/secrets` show metadata only. They never read Keychain/pass values, expose ciphertext, or provide a reveal operation. “Available” means an encrypted copy exists for this machine. Reading it also requires the local Keychain or pass store to be available.
 
 ## Older Macs
 

@@ -490,7 +490,7 @@ pub(super) fn stdio(ctx: Context, startup: super::handshake::Progress) -> Result
     let mut incremental_history = false;
     startup.phase("snapshot");
     let chief_ownership = crate::chief_ownership::read(&db)?;
-    let hello = json!({"kind":"hello","capabilities":{"agent_sessions_v1":true,"peer_sync_v1":true,"distributed_v1":true,"utils_v1":true,"worker_history_v1":true,"job_execution":true,"pull_gzip_chunks":true,"issue_archives":true,"github_reads_v1":github.is_some()},"node":ctx.node,"hostname":crate::issues::identity::host(),"build":Context::running_build(),"projects":replica::rows(&db,"SELECT * FROM projects",&[])?,"local_config":local_config(&ctx)?,"chief_ownership":chief_ownership,"project_checkouts":super::projects::resolved(&ctx)?,"workers":workers,"cursor":replica::state_get(&db,"cursor",Value::Null)?,"revision":replica::state_get(&db,"revision",Value::Null)?,"pending":count(&db,"fleet_outbox")?});
+    let hello = json!({"kind":"hello","secrets_identity":crate::secrets::open_at(&ctx.path).and_then(|s| s.enrollment()).ok(),"capabilities":{"agent_sessions_v1":true,"peer_sync_v1":true,"distributed_v1":true,"utils_v1":true,"worker_history_v1":true,"job_execution":true,"pull_gzip_chunks":true,"issue_archives":true,"github_reads_v1":github.is_some()},"node":ctx.node,"hostname":crate::issues::identity::host(),"build":Context::running_build(),"projects":replica::rows(&db,"SELECT * FROM projects",&[])?,"local_config":local_config(&ctx)?,"chief_ownership":chief_ownership,"project_checkouts":super::projects::resolved(&ctx)?,"workers":workers,"cursor":replica::state_get(&db,"cursor",Value::Null)?,"revision":replica::state_get(&db,"revision",Value::Null)?,"pending":count(&db,"fleet_outbox")?});
     let status = Arc::new(Mutex::new(ConnectionStatus::new(
         ctx.clone(),
         replica::state_get(&db, "last_sync", Value::Null)?,
@@ -668,6 +668,13 @@ pub(super) fn stdio(ctx: Context, startup: super::handshake::Progress) -> Result
                     )?;
                 }
                 Some("ping") => {
+                    let secrets_error = message.get("secrets_machines").and_then(|cards| {
+                        serde_json::from_value::<Vec<hey_boss_secrets::Enrollment>>(cards.clone())
+                            .map_err(|_| hey_boss_secrets::Error::InvalidRecord)
+                            .and_then(|cards| crate::secrets::sync_machines(&ctx.path, &cards))
+                            .err()
+                            .map(|e| e.to_string())
+                    });
                     let utility_error = message
                         .get("global_utilities")
                         .map(|names| super::global_utilities::apply(&ctx, names))
@@ -696,6 +703,7 @@ pub(super) fn stdio(ctx: Context, startup: super::handshake::Progress) -> Result
                     heartbeat["sync"] = super::distributed::health::cached(&ctx)?;
                     heartbeat["peer_sync"] = super::peer_sync::status(&ctx)?;
                     heartbeat["utility_error"] = utility_error;
+                    heartbeat["secrets_error"] = json!(secrets_error);
                     // Only a fully collected heartbeat advances the delta baseline.
                     // A failed observation must not lose runs on the next ping.
                     if incremental_history {

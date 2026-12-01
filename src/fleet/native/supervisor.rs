@@ -1241,6 +1241,10 @@ impl Supervisor {
         if hello["kind"] != "hello" || hello["version"] != 1 {
             return Err(invalid("Companion has an incompatible fleet protocol"));
         }
+        if let Some(card) = hello.get("secrets_identity").filter(|card| !card.is_null()) {
+            let card: hey_boss_secrets::Enrollment = serde_json::from_value(card.clone())?;
+            crate::secrets::open_at(&self.ctx.path)?.trust(&card)?;
+        }
         let node = hello["node"]
             .as_str()
             .ok_or_else(|| invalid("Companion has no machine identity"))?;
@@ -1362,7 +1366,7 @@ impl Supervisor {
                 }
                 send(
                     &mut *input.lock().unwrap(),
-                    json!({"kind":"ping","global_utilities":super::global_utilities::desired(&self.ctx)?}),
+                    json!({"kind":"ping","secrets_machines":crate::secrets::open_at(&self.ctx.path)?.machines()?,"global_utilities":super::global_utilities::desired(&self.ctx)?}),
                 )?;
                 last_ping = Instant::now();
             }
@@ -1436,7 +1440,7 @@ impl Supervisor {
                         pressure["observed_at"] = json!(now());
                     }
                     self.update(host, json!({"pressure":pressure}))?;
-                    self.update(host, json!({"utility_error":message["utility_error"]}))?;
+                    self.update(host, json!({"utility_error":message["utility_error"],"secrets_error":message["secrets_error"]}))?;
                     history.receive(&mut message, incremental_history)?;
                     if hello["capabilities"]["job_execution"] == true {
                         self.update(host, json!({"jobs":message["jobs"]}))?;
@@ -1693,6 +1697,10 @@ impl Supervisor {
         // Configuration failures are recoverable; an incompatible store is not.
         drop(crate::issues::Store::open(&self.ctx.path)?);
         let hosts = self.ctx.inventory()?;
+        let secrets_error = crate::secrets::sync_machines(&self.ctx.path, &[])
+            .err()
+            .map(|e| e.to_string());
+        self.update("local", json!({"secrets_error":secrets_error}))?;
         let utility_error = super::global_utilities::desired(&self.ctx)
             .map(|names| super::global_utilities::apply(&self.ctx, &names))
             .unwrap_or_else(|error| json!(error.to_string()));

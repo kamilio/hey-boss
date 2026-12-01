@@ -1,6 +1,6 @@
 //! Local encrypted store integration; deliberately independent of the database service.
 use hey_boss_secrets::{Error, Result, Store, backend};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 pub fn home() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -9,6 +9,9 @@ pub fn home() -> Result<PathBuf> {
 }
 pub fn open() -> Result<Store> {
     let db = crate::issues::database_path().map_err(|_| Error::StorageFailure)?;
+    open_at(&db)
+}
+pub fn open_at(db: &Path) -> Result<Store> {
     let root = db.parent().ok_or(Error::StorageFailure)?.join("secrets");
     Store::open(
         &root,
@@ -17,7 +20,16 @@ pub fn open() -> Result<Store> {
     )
 }
 
-/// Installer entry point: creates a machine identity, never grants record access.
+/// Cards arrive through the fleet's authenticated SSH connection.
+pub fn sync_machines(db: &Path, machines: &[hey_boss_secrets::Enrollment]) -> Result<()> {
+    let mut store = open_at(db)?;
+    for machine in machines {
+        store.trust(machine)?;
+    }
+    store.reconcile()
+}
+
+/// Installer entry point for the machine identity used by encrypted fleet sync.
 pub fn install() -> Result<()> {
     let home = home()?;
     backend::prepare_native(&home)?;
