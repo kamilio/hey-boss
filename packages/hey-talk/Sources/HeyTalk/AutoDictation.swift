@@ -88,7 +88,9 @@ struct FocusedInput: Equatable {
         guard let other else { return "no_editable_field" }
         guard app.processIdentifier == other.app.processIdentifier else { return "app_changed" }
         guard Self.equal(window, other.window) else { return "window_changed" }
-        guard document == other.document else { return "document_changed" }
+        guard document == other.document else {
+            return isDraftPromotion(to: other) || other.isDraftPromotion(to: self) ? nil : "document_changed"
+        }
         // T3 includes the mutable thread title in the message editor’s AX description.
         if window != nil, Self.isMessageLabel(composerLabel), Self.isMessageLabel(other.composerLabel),
            let document, Self.composerLink(document) != nil { return nil }
@@ -97,6 +99,20 @@ struct FocusedInput: Equatable {
         guard window != nil, composerLabel != nil, let document,
               document.hasPrefix("slack://channel?") else { return "element_changed" }
         return nil
+    }
+    // T3 preserves the draft editor while replacing its route with the saved thread.
+    // A different editor or an ordinary thread switch cannot establish this link.
+    func isDraftPromotion(to other: Self) -> Bool {
+        app.processIdentifier == other.app.processIdentifier && window != nil && Self.equal(window, other.window) &&
+            CFEqual(element, other.element) && Self.isMessageLabel(composerLabel) && Self.isMessageLabel(other.composerLabel) &&
+            document?.hasPrefix("t3code://app/#/draft/") == true && document.flatMap(Self.composerLink) != nil &&
+            other.document.flatMap(Self.threadLink) != nil
+    }
+    func resolvingDraftPromotion() -> Self {
+        guard document?.hasPrefix("t3code://app/#/draft/") == true,
+              let current = Self.identify(element, app: app), isDraftPromotion(to: current) else { return self }
+        Paste.log.notice("Capture: draft promoted to saved thread")
+        return current
     }
     private static func equal(_ lhs: AXUIElement?, _ rhs: AXUIElement?) -> Bool {
         if let lhs, let rhs { return CFEqual(lhs, rhs) }
@@ -233,6 +249,8 @@ struct FocusedInput: Equatable {
         return URL(string: "t3code://threads/draft/" + id)
     }
     func restoreFocus() {
+        let resolved = resolvingDraftPromotion()
+        if resolved.document != document { resolved.restoreFocus(); return }
         guard let window, Self.value(window, kAXRoleAttribute) as? String == kAXWindowRole else {
             Paste.log.notice("Return: original window unavailable")
             return
@@ -409,7 +427,7 @@ final class InputFocusMonitor {
         publish(FocusedInput.read(app: app))
     }
     private func publish(_ input: FocusedInput?) {
-        guard current != input else { return }
+        guard current != input || current?.document != input?.document else { return }
         current = input; onChange?(input)
     }
     private func attach(_ app: NSRunningApplication) {

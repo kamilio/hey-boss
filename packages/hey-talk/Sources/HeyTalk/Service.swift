@@ -1095,7 +1095,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
         let started = ProcessInfo.processInfo.systemUptime
         let target = self.target, host = recordingHost, automatic = autoTarget
         let visibleThread = self.visibleThread
-        var field = automatic ?? startingInput
+        var field = (automatic ?? startingInput)?.resolvingDraftPromotion()
         let needsField = target?.bundleIdentifier == "com.t3tools.t3code" || returnToField || automatic != nil
         let current = { self.session.generation == id && self.session.phase == .processing }
         func allowsSubmit() -> Bool {

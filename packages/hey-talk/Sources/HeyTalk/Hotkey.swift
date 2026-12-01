@@ -114,6 +114,8 @@ enum Paste {
                         needsField: Bool, onWait: ((Timer) -> Void)?,
                         isCurrent: @escaping () -> Bool, onNewField: ((FocusedInput) -> Void)? = nil, listedThreads: [T3ThreadRow]? = nil,
                         completion: @escaping (String, PasteBlockReason?) -> Void) {
+        var originalField = originalField?.resolvingDraftPromotion()
+        var returnToField = returnToField?.resolvingDraftPromotion()
         let windowThread: VisibleT3Thread?
         switch action {
         case .pinThread, .settleThread, .rename: windowThread = visibleThread
@@ -129,7 +131,13 @@ enum Paste {
             if reason == nil {
                 var mismatch: String?
                 if let field = originalField {
-                    mismatch = field.mismatch(FocusedInput.read(app: field.app, forAuto: false))
+                    let current = FocusedInput.read(app: field.app, forAuto: false)
+                    if let current, field.isDraftPromotion(to: current) {
+                        originalField = current
+                        if returnToField != nil { returnToField = current }
+                        log.notice("Delivery: draft promoted to saved thread")
+                    }
+                    mismatch = originalField?.mismatch(current)
                     if let tab = field.cmuxTab, SpeechAX.value(tab, kAXSelectedAttribute) as? Bool != true { mismatch = "cmux_tab_changed" }
                 } else if needsField { mismatch = "no_captured_field" }
                 if let mismatch {

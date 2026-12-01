@@ -90,6 +90,33 @@ final class AutoDictationTests: XCTestCase {
         XCTAssertNotEqual(field(first, dms, "Message A"), field(first, dms, "Message B"))
     }
 
+    func testDraftPromotionKeepsTheDestinationThroughTitleChangesAndRemounts() {
+        let app = NSRunningApplication.current
+        let editor = AXUIElementCreateApplication(app.processIdentifier), remounted = AXUIElementCreateSystemWide()
+        let draftRoute = "t3code://app/#/draft/80d9fef0-18a1-4f4b-b1d4-9b9defac6d1d"
+        let threadRoute = "t3code://app/#/0a75001f-0193-4acc-b0e8-abc0dd3b8a77/80d9fef0-18a1-4f4b-b1d4-9b9defac6d1e"
+        func field(_ element: AXUIElement, _ route: String, _ label: String = "Message", window: AXUIElement? = nil) -> FocusedInput {
+            FocusedInput(app: app, element: element, window: window ?? editor, document: route, composerLabel: label)
+        }
+        let draft = field(editor, draftRoute)
+        let saved = field(editor, threadRoute, "Message New title")
+        XCTAssertTrue(draft.isDraftPromotion(to: saved))
+        XCTAssertEqual(draft, saved)
+        XCTAssertEqual(saved, draft)
+        var recording = AutoRecording(target: draft, followsFocus: false)
+        recording.focusChanged(saved, at: 1)
+        XCTAssertEqual(recording.target.document, threadRoute)
+        let rebuilt = field(remounted, threadRoute, "Message Renamed again")
+        XCTAssertEqual(recording.target, rebuilt)
+        XCTAssertFalse(draft.isDraftPromotion(to: rebuilt), "A different editor cannot prove which thread consumed the draft")
+        XCTAssertEqual(draft.mismatch(rebuilt), "document_changed")
+        XCTAssertFalse(draft.isDraftPromotion(to: field(editor, threadRoute, "Search")))
+        XCTAssertFalse(draft.isDraftPromotion(to: field(editor, threadRoute, window: remounted)))
+        XCTAssertFalse(draft.isDraftPromotion(to: field(editor, draftRoute + "x")))
+        XCTAssertFalse(field(editor, "t3code://app/#/draft/invalid").isDraftPromotion(to: saved))
+        XCTAssertEqual(saved.mismatch(field(editor, threadRoute.replacingOccurrences(of: "6d1e", with: "6d1f"), "Message New title")), "document_changed")
+    }
+
     func testSlackDestinationSeparatesChannelDraftsAndIndividualThreadReplies() {
         let channel = "https://app.slack.com/client/T123/C456"
         let inbox = "https://app.slack.com/client/T123/activity-inbox"
@@ -154,6 +181,9 @@ final class AutoDictationTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(50))
         }
         guard start.isFocused() else { return XCTFail("Did not leave the scratch draft") }
+        let returned = try XCTUnwrap(FocusedInput.read(app: start.app))
+        XCTAssertFalse(draft.isDraftPromotion(to: returned), "Opening an unrelated saved thread must not promote the draft")
+        XCTAssertEqual(draft.resolvingDraftPromotion().document, draft.document)
         let marker = "Hey Talk return fixture " + UUID().uuidString
         let board = NSPasteboard.general
         let saved = (board.pasteboardItems ?? []).map { item in
