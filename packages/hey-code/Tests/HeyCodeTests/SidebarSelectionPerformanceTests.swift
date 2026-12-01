@@ -10,7 +10,6 @@ final class SidebarSelectionPerformanceTests: XCTestCase {
         try await store.write(["projects": [["id": "p", "title": "Project"]]])
         let navigation = NavigationModel(store: store)
         await navigation.refresh()
-        let group = try XCTUnwrap(navigation.groups.first)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 264, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = NSHostingView(rootView: ProjectSidebar(navigation: navigation, open: { navigation.selectedThreadID = $0 }, newChat: { _ in }))
@@ -32,38 +31,41 @@ final class SidebarSelectionPerformanceTests: XCTestCase {
         }
         var smallSelection = 0.0
         for count in [80, 10_000, 50_000] {
-            group.threads = (0..<count).map { ThreadNode(ThreadSummary(id: "t\($0)", projectId: "p", title: "Chat \($0)", provider: "codex", status: "completed")) }
-            group.loaded = true; group.hasMore = false; group.revision += 1
-            navigation.selectedThreadID = group.threads.last?.thread.id
-            await navigation.reveal(try XCTUnwrap(group.threads.last).thread)
+            for start in stride(from: 0, to: count, by: 1000) {
+                try await store.write(["threads": (start..<min(start + 1000, count)).map { ["id": "t\($0)", "projectId": "p", "title": "Chat \($0)", "provider": "codex", "updatedAt": count - $0] as [String: Any] }])
+            }
+            await navigation.refresh()
+            while navigation.hasMoreThreads { await navigation.loadSidebarThreads(append: true) }
+            navigation.selectedThreadID = navigation.sidebarThreads.last?.thread.id
+            await navigation.reveal(try XCTUnwrap(navigation.sidebarThreads.last).thread)
             try await Task.sleep(for: .milliseconds(100)); paint()
-            XCTAssertEqual(outline.numberOfRows, count + 1)
+            XCTAssertEqual(outline.numberOfRows, count)
             var selection: [Double] = [], reveal: [Double] = []
             for index in 0..<40 {
-                let target = group.threads[count - 2 + index % 2]
+                let target = navigation.sidebarThreads[count - 2 + index % 2]
                 let start = ContinuousClock.now
                 navigation.selectedThreadID = target.thread.id
                 let deadline = Date().addingTimeInterval(5)
                 repeat {
                     try await Task.sleep(for: .milliseconds(1)); paint()
-                } while (outline.item(atRow: outline.selectedRow) as? ThreadNode) !== target && Date() < deadline
+                } while (outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id != target.thread.id && Date() < deadline
                 selection.append(milliseconds(start))
-                XCTAssertTrue((outline.item(atRow: outline.selectedRow) as? ThreadNode) === target)
+                XCTAssertTrue((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id == target.thread.id)
                 XCTAssertTrue(window.firstResponder === editor)
             }
             for index in 0..<40 {
-                let target = group.threads[count - 2 + index % 2]
+                let target = navigation.sidebarThreads[count - 2 + index % 2]
                 scroll.contentView.scroll(to: .zero); scroll.reflectScrolledClipView(scroll.contentView); paint()
-                XCTAssertFalse(outline.visibleRect.intersects(outline.rect(ofRow: outline.row(forItem: target))))
+                XCTAssertFalse(outline.visibleRect.intersects(outline.rect(ofRow: navigation.sidebarThreads.firstIndex { $0.thread.id == target.thread.id }!)))
                 let start = ContinuousClock.now
                 navigation.selectedThreadID = target.thread.id
                 await navigation.reveal(target.thread)
                 let deadline = Date().addingTimeInterval(5)
                 repeat {
                     try await Task.sleep(for: .milliseconds(1)); paint()
-                } while ((outline.item(atRow: outline.selectedRow) as? ThreadNode) !== target || !outline.visibleRect.intersects(outline.rect(ofRow: outline.selectedRow))) && Date() < deadline
+                } while ((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id != target.thread.id || !outline.visibleRect.intersects(outline.rect(ofRow: outline.selectedRow))) && Date() < deadline
                 reveal.append(milliseconds(start))
-                XCTAssertTrue((outline.item(atRow: outline.selectedRow) as? ThreadNode) === target)
+                XCTAssertTrue((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id == target.thread.id)
                 XCTAssertTrue(outline.visibleRect.intersects(outline.rect(ofRow: outline.selectedRow)))
                 XCTAssertTrue(window.firstResponder === editor)
             }

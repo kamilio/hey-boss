@@ -119,6 +119,21 @@ impl Store {
             tx.execute("INSERT INTO threads(id,project_id,title,provider,status,updated_at,model,effort,workspace) VALUES(?1,?2,?3,?4,'idle',?5,?6,?7,0)", params![id,project,string(&thread,"title")?,provider,updated,thread["modelSelection"]["model"].as_str(),effort])?;
             tx.execute("INSERT INTO imported_sessions(thread_id,cwd,reference,node_id,ready) VALUES(?1,?2,?3,'',0)", params![id,cwd,reference.map(|v|v.to_string())])?;
             tx.execute("INSERT INTO execution_targets(project_id,host,node_id,cwd,repository,local_files) VALUES(?1,'local','',?2,'',1) ON CONFLICT(project_id) DO NOTHING",params![project,cwd])?;
+            tx.execute(
+                "UPDATE threads SET sidebar_at=coalesce(unixepoch(?2),sidebar_at) WHERE id=?1",
+                params![id, thread["createdAt"].as_str()],
+            )?;
+            let has_runs: bool = source.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='orchestration_v2_projection_runs')", [], |r|r.get(0))?;
+            if has_runs {
+                let mut runs = source.prepare("SELECT run_id,payload_json FROM orchestration_v2_projection_runs WHERE thread_id=?1")?;
+                for run in runs.query_map([raw_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })? {
+                    let (run_id, payload) = run?;
+                    let run: Value = serde_json::from_str(&payload)?;
+                    tx.execute("INSERT INTO work_turns(thread_id,id,started_at,completed_at,status) VALUES(?1,?2,unixepoch(?3),unixepoch(?4),?5)",params![id,run_id,run["startedAt"].as_str().or(run["requestedAt"].as_str()),run["completedAt"].as_str(),run["status"].as_str().unwrap_or("completed")])?;
+                }
+            }
             let through: i64 = source.query_row("SELECT COALESCE(MAX(ordinal),-1) FROM orchestration_v2_turn_item_positions WHERE thread_id=?1", [raw_id], |r|r.get(0))?;
             tx.execute(
                 "INSERT INTO t3_imports(source_id,thread_id,through) VALUES(?1,?2,?3)",
@@ -141,7 +156,7 @@ impl Store {
             bytes += payload.len();
             let item: Value = serde_json::from_str(&payload)?;
             if let Some((kind, text)) = item_text(&item) {
-                tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,text_chars) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(thread_id,item_id) DO NOTHING",params![id,string(&item,"id")?,kind,text,text.chars().count() as i64])?;
+                tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,text_chars,created_at,completed_at,turn_id,tool_name,tool_input,status) VALUES(?1,?2,?3,?4,?5,unixepoch(?6),unixepoch(?7),?8,?9,?10,?11) ON CONFLICT(thread_id,item_id) DO NOTHING",params![id,string(&item,"id")?,kind,text,text.chars().count() as i64,item["createdAt"].as_str(),item["completedAt"].as_str().or(item["updatedAt"].as_str()),item["runId"].as_str(),item["toolName"].as_str().or(item["title"].as_str()).or(item["type"].as_str()),item.get("input").map(|value| value.as_str().map(str::to_owned).unwrap_or_else(||value.to_string())),item["status"].as_str().unwrap_or("")])?;
                 messages += 1;
             }
             position = row.get(0)?;
@@ -196,6 +211,17 @@ fn item_text(item: &Value) -> Option<(&'static str, String)> {
         "user_input_request" => ("tool", &["questions", "questionAnswer"]),
         _ => return None,
     };
+    if kind == "tool"
+        && let Some(output) = item.get("output").filter(|v| !v.is_null())
+    {
+        return Some((
+            kind,
+            output
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| output.to_string()),
+        ));
+    }
     let mut parts = Vec::new();
     for key in keys {
         match &item[key] {
@@ -220,15 +246,13 @@ mod tests {
     struct Fixture(std::path::PathBuf);
     impl Fixture {
         fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let root = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../.build")
                 .join(format!(
                     "t3-import-{}-{}",
                     std::process::id(),
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos()
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 ));
             std::fs::create_dir_all(&root).unwrap();
             std::fs::write(root.join("environment-id"), "test-environment").unwrap();
@@ -384,7 +408,7 @@ mod tests {
             item_text(
                 &json!({"type":"command_execution","input":"pwd","output":"/work","status":"running"})
             ),
-            Some(("tool", "pwd\n/work".into()))
+            Some(("tool", "/work".into()))
         );
         assert_eq!(
             item_text(

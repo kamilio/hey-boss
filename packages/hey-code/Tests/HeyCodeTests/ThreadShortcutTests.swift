@@ -9,8 +9,8 @@ final class ThreadShortcutTests: XCTestCase {
         let store = try await HistoryStore(path: ":memory:")
         try await store.write(["projects": [["id": "a", "title": "Alpha"], ["id": "b", "title": "Beta"]],
                                "threads": [
-                                ["id": "a0", "projectId": "a", "title": "First Alpha", "provider": "codex", "updatedAt": 2],
-                                ["id": "a1", "projectId": "a", "title": "Second Alpha", "provider": "claude", "updatedAt": 1],
+                                ["id": "a0", "projectId": "a", "title": "First Alpha", "provider": "codex", "updatedAt": 4],
+                                ["id": "a1", "projectId": "a", "title": "Second Alpha", "provider": "claude", "updatedAt": 3],
                                 ["id": "b0", "projectId": "b", "title": "First Beta", "provider": "codex", "updatedAt": 2],
                                 ["id": "b1", "projectId": "b", "title": "Second Beta", "provider": "claude", "updatedAt": 1],
                                ]])
@@ -59,18 +59,17 @@ final class ThreadShortcutTests: XCTestCase {
         navigation.search = ""; try await settle()
 
         let alpha = try XCTUnwrap(navigation.groups.first { $0.project.id == "a" })
-        outline.collapseItem(alpha); try await settle()
         try await key(next: true)
-        XCTAssertEqual(conversation.thread?.id, "b0", "The current chat in a collapsed project can navigate to the next project")
-        try await key(next: false, handled: false)
-        XCTAssertEqual(conversation.thread?.id, "b0", "Other chats in collapsed projects are skipped")
+        XCTAssertEqual(conversation.thread?.id, "b0", "Shortcuts follow the global conversation order")
+        try await key(next: false)
+        XCTAssertEqual(conversation.thread?.id, "a1")
+        try await key(next: true)
         try await key(next: true)
         XCTAssertEqual(conversation.thread?.id, "b1")
         try await key(next: true, handled: false)
         XCTAssertEqual(conversation.thread?.id, "b1", "Next does not wrap at the end")
 
         await navigation.refresh(project: alpha.project); try await settle()
-        outline.expandItem(try XCTUnwrap(navigation.groups.first)); try await settle()
         try await key(next: true, handled: false)
         XCTAssertEqual(conversation.thread?.id, "b1", "An active chat outside the selected project is not silently replaced")
         navigation.selectedThreadID = nil; try await settle()
@@ -87,7 +86,6 @@ final class ThreadShortcutTests: XCTestCase {
         }])
         let navigation = NavigationModel(store: store)
         await navigation.refresh()
-        let group = try XCTUnwrap(navigation.groups.first)
         var opened = 0
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 264, height: 500), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -103,7 +101,7 @@ final class ThreadShortcutTests: XCTestCase {
         }
         let previous = try event(next: false), next = try event(next: true)
         func measure() async throws -> Double {
-            let count = group.threads.count
+            let count = navigation.sidebarThreads.count
             navigation.selectedThreadID = "t\(count - 1)"; try await settle()
             let before = opened, revision = navigation.revision
             var durations: [Double] = []
@@ -119,8 +117,8 @@ final class ThreadShortcutTests: XCTestCase {
             return durations.sorted()[189]
         }
         let small = try await measure()
-        while group.hasMore { await navigation.load(group, append: true) }
-        XCTAssertEqual(group.threads.count, 10_000)
+        while navigation.hasMoreThreads { await navigation.loadSidebarThreads(append: true) }
+        XCTAssertEqual(navigation.sidebarThreads.count, 10_000)
         let large = try await measure()
         XCTAssertLessThan(large, max(5, small * 5), "Dispatch must not scale with the number of loaded chats")
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
@@ -130,7 +128,8 @@ final class ThreadShortcutTests: XCTestCase {
         XCTAssertLessThan(rows, 24)
 
         try await store.write(["threads": [["id": "t9999", "projectId": "p", "title": "Now first", "provider": "codex", "updatedAt": 20_000]]])
-        await navigation.load(group); try await settle()
+        try await store.write(["messages": [["threadId": "t9999", "id": "new-input", "kind": "user", "text": "Continue", "createdAt": 20000]]])
+        await navigation.loadSidebarThreads(); try await settle()
         XCTAssertFalse(window.performKeyEquivalent(with: previous), "Refreshing order invalidates the old position cache")
         XCTAssertTrue(window.performKeyEquivalent(with: next))
         XCTAssertEqual(navigation.selectedThreadID, "t0")

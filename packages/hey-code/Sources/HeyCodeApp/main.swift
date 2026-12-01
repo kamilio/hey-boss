@@ -210,7 +210,7 @@ import HeyCode
             guard let content = window.contentView,
                   let outline = descendants(content).compactMap({ $0 as? NSOutlineView }).first,
                   let node = navigation?.groups.first(where: { $0.project.id == "core" })?.threads.first(where: { $0.thread.id == "core-0" }),
-                  let cell = outline.view(atColumn: 0, row: outline.row(forItem: node), makeIfNecessary: false),
+                  let cell = outline.view(atColumn: 0, row: sidebarRow(node.thread.id, in: outline), makeIfNecessary: false),
                   descendants(cell).compactMap({ $0 as? NSTextField }).contains(where: { $0.accessibilityIdentifier() == "sidebar-thread-status" && $0.stringValue == "Goal" && !$0.isHiddenOrHasHiddenAncestor }) else { throw CodeError(message: "The running goal has no native sidebar badge") }
             guard let breadcrumb = descendants(content).first(where: { $0.accessibilityIdentifier() == "conversation-breadcrumb" }),
                   abs(breadcrumb.frame.height - 52) <= 1 / window.backingScaleFactor,
@@ -234,7 +234,7 @@ import HeyCode
                       let node = navigation.groups.first?.threads.first(where: { $0.thread.id == id }), node.thread.goalStatus == status else { throw CodeError(message: "Goal controls lost token usage, sidebar status, or project scope") }
                 try await Task.sleep(for: .milliseconds(150))
                 guard let content = window.contentView, let outline = descendants(content).compactMap({ $0 as? NSOutlineView }).first,
-                      let cell = outline.view(atColumn: 0, row: outline.row(forItem: node), makeIfNecessary: true),
+                      let cell = outline.view(atColumn: 0, row: sidebarRow(node.thread.id, in: outline), makeIfNecessary: true),
                       descendants(cell).compactMap({ $0 as? NSTextField }).contains(where: { $0.accessibilityIdentifier() == "sidebar-thread-status" && $0.stringValue == (status == "active" ? "Goal" : "Working") }) else { throw CodeError(message: "Goal controls left a stale native sidebar badge") }
                 try await capture(window, path: directory + "/native-goal-\(name).png")
             }
@@ -253,53 +253,14 @@ import HeyCode
             conversation.draft = ""
             window.appearance = NSAppearance(named: .darkAqua)
         }
-        if let navigation, let content = window.contentView,
-           let group = navigation.groups.first(where: { $0.project.id == "core" }),
-           let outline = descendants(content).compactMap({ $0 as? NSOutlineView }).first {
+        if let content = window.contentView, let outline = descendants(content).compactMap({ $0 as? NSOutlineView }).first {
             window.makeFirstResponder(outline)
-            for (name, characters, code) in [("native-sidebar-keyboard-project", "\u{f729}", UInt16(115)), ("native-sidebar-keyboard-thread", "\u{f703}", UInt16(124))] {
-                guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code) else { throw CodeError(message: "Could not navigate sidebar") }
-                window.sendEvent(event)
+            outline.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            for (name, appearance) in [("native-sidebar-flat-light", NSAppearance.Name.aqua), ("native-sidebar-flat-dark", .darkAqua)] {
+                window.appearance = NSAppearance(named: appearance)
                 try await Task.sleep(for: .milliseconds(200))
                 try await capture(window, path: directory + "/\(name).png")
             }
-            window.appearance = NSAppearance(named: .aqua)
-            try await Task.sleep(for: .milliseconds(200))
-            try await capture(window, path: directory + "/native-sidebar-keyboard-thread-light.png")
-            window.appearance = NSAppearance(named: .darkAqua)
-            if let action = descendants(outline).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "project-new-thread-core" }) {
-                window.makeFirstResponder(action)
-                try await Task.sleep(for: .milliseconds(200))
-                try await capture(window, path: directory + "/native-project-action-focus.png")
-                window.appearance = NSAppearance(named: .aqua)
-                try await Task.sleep(for: .milliseconds(200))
-                try await capture(window, path: directory + "/native-project-action-focus-light.png")
-                window.appearance = NSAppearance(named: .darkAqua)
-            }
-            if let composer = descendants(content).compactMap({ $0 as? NSTextView }).first(where: { $0.accessibilityIdentifier() == "message-composer" }) { window.makeFirstResponder(composer) }
-            if let row = outline.rowView(atRow: outline.row(forItem: group), makeIfNecessary: false),
-               let hover = NSEvent.enterExitEvent(with: .mouseEntered, location: row.convert(NSPoint(x: 40, y: 16), to: nil), modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil),
-               let exit = NSEvent.enterExitEvent(with: .mouseExited, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil) {
-                row.mouseEntered(with: hover)
-                try await capture(window, path: directory + "/native-project-action-hover.png")
-                if let action = descendants(row).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "project-new-thread-core" }) {
-                    action.mouseEntered(with: hover)
-                    for (name, appearance) in [("native-project-action-button-hover", NSAppearance.Name.darkAqua), ("native-project-action-button-hover-light", .aqua)] {
-                        window.appearance = NSAppearance(named: appearance)
-                        try await Task.sleep(for: .milliseconds(200))
-                        try await capture(window, path: directory + "/\(name).png")
-                    }
-                    action.mouseExited(with: exit)
-                    window.appearance = NSAppearance(named: .darkAqua)
-                }
-                row.mouseExited(with: exit)
-            }
-            outline.collapseItem(group)
-            try await Task.sleep(for: .milliseconds(200))
-            try await capture(window, path: directory + "/native-sidebar-collapsed.png")
-            outline.expandItem(group)
-            try await Task.sleep(for: .milliseconds(200))
-            try await capture(window, path: directory + "/native-sidebar-expanded.png")
         }
         if let navigation, let project = navigation.groups.first(where: { $0.project.id == "core" })?.project {
             await navigation.refresh(project: project)
@@ -605,6 +566,11 @@ import HeyCode
 
     func captureSidebarSearchScreenshots(_ directory: String, window: NSWindow) async throws {
         if value("--fixture") != nil, let content = window.contentView {
+            for id in ["work-turn:u", "work-tools:t"] {
+                if let group = descendants(content).compactMap({ $0 as? NSButton }).first(where: { $0.accessibilityIdentifier() == "disclosure-" + id }) {
+                    group.performClick(nil); try await Task.sleep(for: .milliseconds(100))
+                }
+            }
             func toolDisclosure() -> NSButton? { descendants(content).compactMap { $0 as? NSButton }.first { $0.accessibilityIdentifier() == "disclosure-t" } }
             guard let disclosure = toolDisclosure() else { throw CodeError(message: "Fixture tool disclosure is unavailable") }
             disclosure.performClick(nil)
@@ -806,7 +772,7 @@ import HeyCode
         guard conversation.thread?.id == "__more__", navigation.search.isEmpty else { throw CodeError(message: "Return did not open the selected sidebar result") }
         guard let outline = descendants(content).compactMap({ $0 as? NSOutlineView }).first,
               let selected = outline.item(atRow: outline.selectedRow) as? ThreadNode, selected.thread.id == "__more__",
-              let parent = outline.parent(forItem: selected) as? ProjectGroup, outline.isItemExpanded(parent),
+              outline.parent(forItem: selected) == nil,
               outline.visibleRect.contains(outline.rect(ofRow: outline.selectedRow)) else { throw CodeError(message: "The opened chat was not revealed in its project") }
         for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
             window.appearance = NSAppearance(named: appearance)
@@ -880,19 +846,13 @@ import HeyCode
         try await Task.sleep(for: .milliseconds(150))
         guard window.firstResponder === typingComposer, conversation.draft.hasSuffix("\nPasted from Edit → Paste.") else { throw CodeError(message: "Edit menu Paste did not append to the draft") }
         try await verifyComposerEditMenu(window, conversation: conversation)
-        guard let refreshIndex = navigation.groups.firstIndex(where: { $0.project.id == "poe" }), refreshIndex >= 6 else { throw CodeError(message: "Refresh fixture must be beyond the initial project prefetch") }
-        let refreshProject = navigation.groups[refreshIndex]
-        if !refreshProject.loaded { await navigation.load(refreshProject) }
-        for group in navigation.groups { outline.collapseItem(group) }
-        outline.expandItem(refreshProject)
         await conversation.open("poe-0"); navigation.selectedThreadID = "poe-0"
         try await Task.sleep(for: .milliseconds(150))
-        guard let refreshThread = refreshProject.threads.first(where: { $0.thread.id == "poe-0" }),
-              let sidebarScroll = outline.enclosingScrollView else { throw CodeError(message: "Expanded refresh fixture has no conversation") }
+        guard let sidebarScroll = outline.enclosingScrollView else { throw CodeError(message: "Sidebar is unavailable") }
         window.makeFirstResponder(outline)
-        outline.selectRowIndexes(IndexSet(integer: outline.row(forItem: refreshThread)), byExtendingSelection: false)
-        sidebarScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, outline.rect(ofRow: outline.row(forItem: refreshProject)).minY - 20)))
-        sidebarScroll.reflectScrolledClipView(sidebarScroll.contentView)
+        let refreshRow = sidebarRow("poe-0", in: outline)
+        outline.selectRowIndexes(IndexSet(integer: refreshRow), byExtendingSelection: false)
+        outline.scrollRowToVisible(refreshRow)
         for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
             window.appearance = NSAppearance(named: appearance)
             try await Task.sleep(for: .milliseconds(150))
@@ -905,9 +865,9 @@ import HeyCode
         await navigation.refresh()
         try await Task.sleep(for: .milliseconds(150))
         guard let refreshedProject = navigation.groups.first(where: { $0.project.id == "poe" }), refreshedProject.loaded,
-              refreshedProject.threads.first?.thread.id == "poe-refresh", outline.isItemExpanded(refreshedProject),
+              refreshedProject.threads.first?.thread.id == "poe-refresh",
               refreshedProject.threads.first(where: { $0.thread.id == "poe-1" })?.thread.title == "Keyboard focus verified",
-              (outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id == "poe-0" else { throw CodeError(message: "Refresh lost the expanded project or its current rows") }
+              (outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id == "poe-0" else { throw CodeError(message: "Refresh lost the current conversation or updated rows") }
         for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
             window.appearance = NSAppearance(named: appearance)
             try await Task.sleep(for: .milliseconds(150))
@@ -927,10 +887,9 @@ import HeyCode
         try await Task.sleep(for: .milliseconds(250))
         guard conversation.thread?.id == "archive-150", navigation.search.isEmpty,
               let retained = outline.item(atRow: outline.selectedRow) as? ThreadNode, retained.thread.id == "archive-150",
-              let retainedProject = outline.parent(forItem: retained) as? ProjectGroup, retainedProject.project.id == "core",
-              retainedProject.threads.count == 80, !retainedProject.threads.contains(where: { $0.thread.id == "archive-150" }),
+              retained.thread.projectId == "core",
               retained.thread.title == "Archive review", retained.thread.status == "running",
-              outline.isItemExpanded(retainedProject), outline.visibleRect.insetBy(dx: 0, dy: -1 / window.backingScaleFactor).contains(outline.rect(ofRow: outline.selectedRow)) else { throw CodeError(message: "Search did not reveal the older active conversation outside its first page") }
+              outline.visibleRect.insetBy(dx: 0, dy: -1 / window.backingScaleFactor).contains(outline.rect(ofRow: outline.selectedRow)) else { throw CodeError(message: "Search did not reveal the older active conversation outside its first page") }
         for (theme, appearance) in [("dark", NSAppearance.Name.darkAqua), ("light", .aqua)] {
             window.appearance = NSAppearance(named: appearance)
             try await Task.sleep(for: .milliseconds(150))
@@ -946,8 +905,7 @@ import HeyCode
               navigation.selectedThreadID == "archive-150",
               let refreshed = outline.item(atRow: outline.selectedRow) as? ThreadNode, refreshed.thread.id == "archive-150",
               refreshed.thread.title == "Archive review ready", refreshed.thread.status == "waiting", refreshed.thread.updatedAt == -150,
-              let refreshedGroup = outline.parent(forItem: refreshed) as? ProjectGroup, outline.isItemExpanded(refreshedGroup),
-              refreshedGroup.threads.count == 80, !refreshedGroup.threads.contains(where: { $0.thread.id == "archive-150" }),
+              refreshed.thread.projectId == "core",
               let refreshedCell = outline.view(atColumn: 0, row: outline.selectedRow, makeIfNecessary: false) as? NSTableCellView,
               refreshedCell.textField?.stringValue == "Archive review ready", refreshedCell.accessibilityLabel() == "Archive review ready, waiting",
               abs(outline.rect(ofRow: outline.selectedRow).minY - sidebarScroll.contentView.bounds.minY - retainedOffset) <= 1,
@@ -972,18 +930,17 @@ import HeyCode
         try await Task.sleep(for: .milliseconds(150))
         guard let statusProject = navigation.groups.first(where: { $0.project.id == "poe" }),
               let split = descendants(content).compactMap({ $0 as? NSSplitView }).first else { throw CodeError(message: "Sidebar status fixture is unavailable") }
-        for group in navigation.groups { outline.collapseItem(group) }
-        outline.expandItem(statusProject)
-        sidebarScroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, outline.rect(ofRow: outline.row(forItem: statusProject)).minY - 12)))
+        await navigation.refresh(project: statusProject.project)
+        try await Task.sleep(for: .milliseconds(150))
+        sidebarScroll.contentView.scroll(to: .zero)
         sidebarScroll.reflectScrolledClipView(sidebarScroll.contentView)
         let normalSidebarWidth = split.arrangedSubviews[0].frame.width
         func verifyStatusRows(_ states: [String: String]) throws {
-            guard let group = navigation.groups.first(where: { $0.project.id == "poe" }), outline.isItemExpanded(group),
-                  outline.visibleRect.insetBy(dx: 0, dy: -1 / window.backingScaleFactor).contains(outline.rect(ofRow: outline.row(forItem: group))) else { throw CodeError(message: "Status project header is not visible") }
+            guard let group = navigation.groups.first(where: { $0.project.id == "poe" }) else { throw CodeError(message: "Status project is unavailable") }
             let tolerance = 1 / window.backingScaleFactor
             for (id, state) in states {
                 guard let node = group.threads.first(where: { $0.thread.id == id }), node.thread.status == state,
-                      let cell = outline.view(atColumn: 0, row: outline.row(forItem: node), makeIfNecessary: false) as? NSTableCellView,
+                      let cell = outline.view(atColumn: 0, row: sidebarRow(node.thread.id, in: outline), makeIfNecessary: false) as? NSTableCellView,
                       let title = cell.textField else { throw CodeError(message: "Status fixture row is not rendered") }
                 let children = descendants(cell)
                 let badge = children.compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-thread-status" }
@@ -1193,6 +1150,9 @@ import HeyCode
         try await Task.sleep(for: .milliseconds(250))
     }
 
+    func sidebarRow(_ id: String, in outline: NSOutlineView) -> Int {
+        (0..<outline.numberOfRows).first { (outline.item(atRow: $0) as? ThreadNode)?.thread.id == id } ?? -1
+    }
     func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
     func verifyScrollerPointer(_ target: NSWindow, rows: NSTableView) async throws {
         guard let content = target.contentView, let scroll = rows.enclosingScrollView,

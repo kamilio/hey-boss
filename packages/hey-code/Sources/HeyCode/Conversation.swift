@@ -942,17 +942,18 @@ private struct TranscriptTable: NSViewRepresentable {
         c.pendingPosition = position; c.restoringViewport = true
         let switchedThread = c.threadID != model.thread?.id
         if switchedThread { c.cancelPageScroll() }
-        c.threadID = model.thread?.id; c.items = model.items; c.revision = model.revision
+        c.threadID = model.thread?.id; c.revision = model.revision
         let ids = Set(model.items.map(\.id))
         if switchedThread { c.cache.removeAll(); c.heights.removeAll(); c.expanded.removeAll() }
         else {
             c.cache = c.cache.filter { ids.contains($0.key) }; c.heights = c.heights.filter { ids.contains($0.key) }
-            c.expanded.formIntersection(ids)
+            c.expanded = c.expanded.filter { ids.contains($0) || $0.hasPrefix("work-") }
         }
-        if !switchedThread && oldItems.map(\.id) == model.items.map(\.id) {
-            let changed = IndexSet(model.items.indices.filter { oldItems[$0].text != model.items[$0].text || oldItems[$0].status != model.items[$0].status || oldItems[$0].kind != model.items[$0].kind || oldItems[$0].truncated != model.items[$0].truncated })
+        c.rebuildWork(revealing: reveal?.itemID)
+        if !switchedThread && oldItems.map(\.id) == c.items.map(\.id) {
+            let changed = IndexSet(c.items.indices.filter { oldItems[$0] != c.items[$0] })
             for row in changed {
-                c.heights.removeValue(forKey: model.items[row].id)
+                c.heights.removeValue(forKey: c.items[row].id)
                 if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? MessageCell { c.configure(cell, row: row, in: table) }
             }
             if !changed.isEmpty {
@@ -967,6 +968,22 @@ private struct TranscriptTable: NSViewRepresentable {
         var owner: TranscriptTable
         weak var table: NSTableView?; weak var scroll: NSScrollView?
         var items: [TranscriptItem] = [], revision = -1, expanded = Set<String>()
+        var workGroups: [String: [TranscriptItem]] = [:]
+        func rebuildWork(revealing id: String? = nil) {
+            let working = ["running", "starting", "queued", "waiting"].contains(owner.model.thread?.status ?? "")
+            var work = TranscriptWork(items: owner.model.items, turns: owner.model.workTurns, working: working, hasNewer: owner.model.hasNewer, expanded: expanded)
+            if let id {
+                // Reveal can cross both the completed-turn and consecutive-tool disclosures.
+                for _ in 0..<2 {
+                    for (group, members) in work.groups where members.contains(where: { $0.id == id }) { expanded.insert(group) }
+                    work = TranscriptWork(items: owner.model.items, turns: owner.model.workTurns, working: working, hasNewer: owner.model.hasNewer, expanded: expanded)
+                }
+                expanded.insert(id)
+            }
+            items = work.items; workGroups = work.groups
+            let retained = Set(owner.model.items.map(\.id)).union(work.groups.keys)
+            expanded.formIntersection(retained)
+        }
         var threadID: String?
         var consumedMessageReveal: UUID?
         var cache: [String: (source: String, kind: String, attributed: NSAttributedString, naturalWidth: CGFloat?)] = [:]
@@ -1094,10 +1111,11 @@ private struct TranscriptTable: NSViewRepresentable {
         func numberOfRows(in tableView: NSTableView) -> Int { items.count }
         func text(_ item: TranscriptItem) -> NSAttributedString {
             if let cached = cache[item.id], cached.source == item.text, cached.kind == item.kind { return cached.attributed }
-            let value = transcriptText(item.text, kind: item.kind)
+            let body = item.kind == "tool" && item.toolInput != nil ? "Input\n" + item.toolInput! + (["running", "inProgress"].contains(item.status) ? "" : "\n\nOutput\n" + item.text) : item.text
+            let value = transcriptText(body, kind: item.kind)
             cache[item.id] = (item.text, item.kind, value, nil); return value
         }
-        func collapsed(_ item: TranscriptItem) -> Bool { ["tool", "reasoning"].contains(item.kind) && !expanded.contains(item.id) }
+        func collapsed(_ item: TranscriptItem) -> Bool { ["work", "working"].contains(item.kind) || (["tool", "reasoning"].contains(item.kind) && !expanded.contains(item.id)) }
         func width(_ table: NSTableView, for item: TranscriptItem) -> CGFloat {
             let content = max(100, min(736, (scroll?.bounds.width ?? table.bounds.width) - 96))
             return item.kind == "user" ? content * 0.8 - 24 : content
@@ -1236,6 +1254,12 @@ private struct TranscriptTable: NSViewRepresentable {
             let wasApplying = applying; applying = true; defer { applying = wasApplying }
             var position = position(); position.bottom = false; pendingPosition = position
             if expanded.contains(id) { expanded.remove(id) } else { expanded.insert(id) }
+            if workGroups[id] != nil {
+                rebuildWork(); table.reloadData(); restore(position)
+                owner.model.followsLatest = self.position().bottom && !owner.model.hasNewer
+                if !heightUpdateScheduled { pendingPosition = nil }
+                return
+            }
             heights.removeValue(forKey: id)
             if let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? MessageCell { configure(cell, row: row, in: table) }
             table.noteHeightOfRows(withIndexesChanged: IndexSet(integer: row))
@@ -1277,6 +1301,8 @@ private final class TranscriptTextView: NSTextView {
 private final class MessageCell: NSTableCellView {
     let body = TranscriptTextView(), bubble = NSView(), note = NSButton(title: "Show full message…", target: nil, action: nil)
     let disclosure = NSButton(title: "", target: nil, action: nil)
+    private var timer: Timer?
+    private var liveStart: Int64?
     var user = false
     var naturalWidth: CGFloat?
     var showFull: (() -> Void)?
@@ -1287,7 +1313,8 @@ private final class MessageCell: NSTableCellView {
         body.textContainerInset = .zero; body.textContainer?.lineFragmentPadding = 0; body.isHorizontallyResizable = false
         note.font = .systemFont(ofSize: 10); note.isBordered = false; note.contentTintColor = .secondaryLabelColor
         note.target = self; note.action = #selector(openFull)
-        disclosure.font = .systemFont(ofSize: 11); disclosure.isBordered = false; disclosure.alignment = .left
+        disclosure.font = .systemFont(ofSize: 12); disclosure.isBordered = false; disclosure.alignment = .left
+        disclosure.cell?.lineBreakMode = .byTruncatingTail
         disclosure.contentTintColor = .secondaryLabelColor; disclosure.target = self; disclosure.action = #selector(toggle)
         disclosure.setAccessibilityElement(true); disclosure.setAccessibilityRole(.disclosureTriangle)
         addSubview(bubble); addSubview(body); addSubview(note); addSubview(disclosure)
@@ -1300,9 +1327,15 @@ private final class MessageCell: NSTableCellView {
         user = item.kind == "user"; body.textStorage?.setAttributedString(text ?? NSAttributedString(string: ""))
         self.naturalWidth = item.truncated ? nil : naturalWidth
         body.isHidden = text == nil; bubble.isHidden = !user; note.isHidden = text == nil || !item.truncated
-        disclosure.isHidden = !["tool", "reasoning"].contains(item.kind)
-        let label = item.kind == "reasoning" ? "Thinking" : "Tool activity"
-        disclosure.title = "\(expanded ? "▾" : "▸") \(label)\(item.status.isEmpty ? "" : "  ·  \(item.status)")"
+        timer?.invalidate(); timer = nil; liveStart = item.kind == "working" ? item.createdAt : nil
+        disclosure.isHidden = !["tool", "reasoning", "work", "working"].contains(item.kind)
+        let label = ["work", "working"].contains(item.kind) ? item.text : TranscriptWork.toolLabel(item)
+        disclosure.isEnabled = item.kind != "working"
+        disclosure.image = item.kind == "work" && item.status == "running" ? CodeIcon.working.copy() as? NSImage : nil
+        disclosure.image?.size = NSSize(width: 12, height: 12); disclosure.imagePosition = .imageLeft
+        disclosure.contentTintColor = item.status == "failed" ? CodeColor.failed : CodeColor.mutedText
+        disclosure.title = (item.kind == "working" ? "" : "\(expanded ? "▾" : "▸") ") + label + (item.status == "failed" ? " · Failed" : "")
+        if item.kind == "working" { updateElapsed(); startClock() }
         disclosure.setAccessibilityIdentifier("disclosure-\(item.id)")
         disclosure.setAccessibilityLabel(label + (item.status.isEmpty ? "" : ", " + item.status))
         disclosure.setAccessibilityExpanded(expanded)
@@ -1310,6 +1343,22 @@ private final class MessageCell: NSTableCellView {
         updateBubbleColor()
         needsLayout = true
     }
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil { timer?.invalidate(); timer = nil } else { startClock() }
+    }
+    private func startClock() {
+        guard liveStart != nil, timer == nil else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
+            guard let self, self.window != nil else { timer.invalidate(); return }
+            self.updateElapsed()
+        }
+    }
+    private func updateElapsed() {
+        disclosure.title = TranscriptWork.label(start: liveStart, end: nil, active: true)
+        disclosure.setAccessibilityLabel(disclosure.title)
+    }
+    deinit { timer?.invalidate() }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); updateBubbleColor() }
     private func updateBubbleColor() {
         effectiveAppearance.performAsCurrentDrawingAppearance { bubble.layer?.backgroundColor = CodeColor.message.cgColor }

@@ -26,6 +26,12 @@ import Observation
 @MainActor @Observable public final class NavigationModel {
     public let store: HistoryStore
     public private(set) var groups: [ProjectGroup] = []
+    public private(set) var sidebarThreads: [SidebarThread] = []
+    private(set) var sidebarRevision = 0
+    private(set) var hasMoreThreads = false
+    private(set) var loadingThreads = false
+    private var sidebarCursor: ThreadSummary?
+    private var sidebarGeneration = 0
     public private(set) var revision = 0
     private(set) var catalogRevision: Int64 = 0
     public var selectedThreadID: String? { didSet { if oldValue != selectedThreadID { navigationContext += 1; navigationIntent += 1; clearReveal() } } }
@@ -127,6 +133,7 @@ import Observation
         let right = rhs.title.utf8.lazy.map { (65...90).contains($0) ? $0 + 32 : $0 }
         return left.elementsEqual(right) ? lhs.id.utf8.lexicographicallyPrecedes(rhs.id.utf8) : left.lexicographicallyPrecedes(right)
     }
+    private var sidebarRevealID: String?
     private func clearReveal() {
         var changed = false
         if let target = revealTarget, let group = groups.first(where: { $0.project.id == target.project.id }), group.revealedThread != nil {
@@ -135,6 +142,7 @@ import Observation
         if let extraProject { groups.removeAll { $0 === extraProject }; changed = true }
         extraProject = nil; revealTarget = nil
         if changed { revision += 1 }
+        if let id = sidebarRevealID { sidebarThreads.removeAll { $0.thread.id == id }; sidebarRevealID = nil; sidebarRevision += 1 }
     }
     private func includeRevealedThread() {
         guard let target = revealTarget, selectedThreadID == target.node.thread.id,
@@ -191,6 +199,10 @@ import Observation
             if revealTarget?.project.id != projectID { clearReveal() }
             revealTarget = (project, ThreadNode(thread))
             includeRevealedThread()
+            if !sidebarThreads.contains(where: { $0.thread.id == thread.id }) {
+                sidebarThreads.append(SidebarThread(thread: thread, project: project)); sidebarRevealID = thread.id
+                sortSidebarThreads(); sidebarRevision += 1
+            }
             revealRequest += 1; revision += 1
         } catch is CancellationError {
         } catch { if context == navigationContext { self.error = error.localizedDescription } }
@@ -208,6 +220,7 @@ import Observation
         if changedScope {
             navigationContext += 1
             if !reconciling { navigationIntent += 1 }
+            sidebarGeneration += 1; sidebarThreads = []; sidebarCursor = nil; hasMoreThreads = false; loadingThreads = false; sidebarRevealID = nil; sidebarRevision += 1
             groups = []; extraProject = nil; hasMoreProjects = false; projectCursor = nil; revision += 1
             searchGeneration += 1; searching = false; loadedSearchQuery = nil; searchError = nil
             searchResults = []; hasMoreSearchResults = false; searchCursor = nil
@@ -314,10 +327,43 @@ import Observation
             self.catalogRevision = catalogRevision
         } catch is CancellationError {
         } catch { if current == generation { self.error = error.localizedDescription } }
-        if !appending, current == generation, !Task.isCancelled { await searchThreads() }
+        if !appending, current == generation, !Task.isCancelled {
+            await loadSidebarThreads(); await searchThreads()
+        }
+    }
+    private func sortSidebarThreads() {
+        sidebarThreads.sort { ($0.thread.sidebarAt ?? 0) != ($1.thread.sidebarAt ?? 0) ? ($0.thread.sidebarAt ?? 0) > ($1.thread.sidebarAt ?? 0) : $0.thread.id < $1.thread.id }
+    }
+    func loadSidebarThreads(append: Bool = false) async {
+        guard !append || (!loadingThreads && hasMoreThreads) else { return }
+        sidebarGeneration += 1; let requestID = sidebarGeneration, scope = selectedProjectIDs
+        loadingThreads = true
+        defer { if requestID == sidebarGeneration { loadingThreads = false } }
+        do {
+            var request: [String: Any] = ["op": "sidebarThreads", "limit": append ? 80 : max(80, sidebarThreads.count - (sidebarRevealID == nil ? 0 : 1))]
+            if !scope.isEmpty { request["projectIds"] = Array(scope) }
+            if append, let cursor = sidebarCursor { request["afterTime"] = cursor.sidebarAt ?? 0; request["afterId"] = cursor.id }
+            let page: Page<SidebarThread> = try await store.call(request)
+            guard requestID == sidebarGeneration, scope == selectedProjectIDs, !Task.isCancelled else { return }
+            if append {
+                if let id = sidebarRevealID { sidebarThreads.removeAll { $0.thread.id == id } }
+                let incoming = Set(page.items.map { $0.thread.id })
+                sidebarThreads.removeAll { incoming.contains($0.thread.id) }; sidebarThreads += page.items
+            } else { sidebarThreads = page.items }
+            sidebarCursor = page.items.last?.thread ?? (append ? sidebarCursor : nil)
+            sidebarRevealID = nil
+            if let target = revealTarget, selectedThreadID == target.node.thread.id,
+               scope.isEmpty || scope.contains(target.project.id), !sidebarThreads.contains(where: { $0.thread.id == target.node.thread.id }) {
+                sidebarThreads.append(SidebarThread(thread: target.node.thread, project: target.project)); sidebarRevealID = target.node.thread.id
+            }
+            sortSidebarThreads(); hasMoreThreads = page.hasMore; sidebarRevision += 1; error = nil
+        } catch is CancellationError {} catch { if requestID == sidebarGeneration { self.error = error.localizedDescription } }
     }
     /// Update only a loaded project's rows when execution metadata changes.
     public func updateExecutionThread(_ thread: ThreadSummary) {
+        if let index = sidebarThreads.firstIndex(where: { $0.thread.id == thread.id }), sidebarThreads[index].thread != thread {
+            sidebarThreads[index] = SidebarThread(thread: thread, project: sidebarThreads[index].project); sortSidebarThreads(); sidebarRevision += 1
+        }
         guard let group = groups.first(where: { $0.project.id == thread.projectId }), thread.parentId == nil else { return }
         if let index = group.threads.firstIndex(where: { $0.thread.id == thread.id }) {
             let previous = group.threads[index].thread
@@ -429,6 +475,7 @@ import Observation
             if let group = groups.first(where: { $0.project.id == createdProjectID }) {
                 group.loading = false
                 await load(group)
+                await loadSidebarThreads()
             } else {
                 await refresh(projects: selectedProjects)
             }
@@ -614,6 +661,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
     public private(set) var parentTitle: String?
     public private(set) var subagents: [ThreadSummary] = []
     public private(set) var hasMoreSubagents = false
+    private(set) var workTurns: [WorkTurn] = []
     public private(set) var items: [TranscriptItem] = []
     public private(set) var hasOlder = false
     public private(set) var hasNewer = false
@@ -794,7 +842,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
             self.thread = thread; project = detail.project; parentTitle = detail.parentTitle
             if previousID != id { agentRequests = []; agentAnswers = [:]; nativeGoalAvailable = false; canResumeExecution = false }
             pollExecution()
-            subagents = detail.subagents; hasMoreSubagents = detail.hasMoreSubagents; items = page.items
+            subagents = detail.subagents; hasMoreSubagents = detail.hasMoreSubagents; items = page.items; workTurns = page.turns ?? []
             if drafts[id] == nil { drafts[id] = (saved?.text ?? "", 0) }
             if let previousID { discardSavedDraft(previousID) }
             hasOlder = page.hasOlder; hasNewer = page.hasNewer
@@ -822,6 +870,9 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
                 let combined = items + page.items; items = Array(combined.suffix(160))
                 hasNewer = page.hasNewer; hasOlder = hasOlder || combined.count > 160
             }
+            let retainedTurns = Set(items.compactMap(\.turnId))
+            let incomingTurns = page.turns ?? []
+            workTurns = workTurns.filter { turn in retainedTurns.contains(turn.id) && !incomingTurns.contains(where: { $0.id == turn.id }) } + incomingTurns
             followsLatest = false; scrollToLatest = false; revision += 1
         } catch is CancellationError {
         } catch { if current == generation { self.error = error.localizedDescription } }
@@ -876,7 +927,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
                 guard let item = merged[sequence] else { throw CodeError(message: "The history refresh is missing a message") }
                 return item
             }
-            if items != next { items = next; revision += 1 }
+            if items != next || workTurns != (page.turns ?? []) || previous?.status != thread?.status { items = next; workTurns = page.turns ?? []; revision += 1 }
             hasOlder = page.hasOlder; hasNewer = page.hasNewer; scrollToLatest = false
         } catch is CancellationError {
         } catch { if current == generation { self.error = error.localizedDescription } }

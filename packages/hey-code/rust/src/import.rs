@@ -855,7 +855,15 @@ fn project_record(
             )?;
             cursor.title_set = true;
         }
+        if record["type"] == "session_meta" || record["type"] == "system" {
+            tx.execute("UPDATE threads SET sidebar_at=coalesce(unixepoch(?2),sidebar_at) WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM messages WHERE thread_id=?1 AND kind='user')",params![id,record["timestamp"].as_str()])?;
+        }
         for (index, (kind, text)) in items(provider, record).into_iter().enumerate() {
+            let timestamp: Option<i64> = tx.query_row(
+                "SELECT unixepoch(?1)",
+                [record["timestamp"].as_str()],
+                |r| r.get(0),
+            )?;
             if text.is_empty() {
                 continue;
             }
@@ -874,7 +882,56 @@ fn project_record(
             let item_id = native_id
                 .map(|s| format!("history:id:{s}:{index}"))
                 .unwrap_or_else(|| format!("history:offset:{}:{index}", cursor.offset));
-            tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,text_chars) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(thread_id,item_id) DO UPDATE SET kind=excluded.kind,text=excluded.text,text_chars=excluded.text_chars,revision=messages.revision+1",params![id,item_id,kind,text,text.chars().count() as i64])?;
+            let block = if provider == "codex" {
+                &record["payload"]
+            } else {
+                record["message"]["content"]
+                    .as_array()
+                    .and_then(|blocks| {
+                        blocks
+                            .iter()
+                            .filter(|b| {
+                                matches!(
+                                    b["type"].as_str(),
+                                    Some(
+                                        "text" | "thinking" | "tool_use" | "tool_result" | "image"
+                                    )
+                                )
+                            })
+                            .nth(index)
+                    })
+                    .unwrap_or(&Value::Null)
+            };
+            let call = block["call_id"]
+                .as_str()
+                .or(block["tool_use_id"].as_str())
+                .or_else(|| {
+                    (block["type"] == "tool_use")
+                        .then(|| block["id"].as_str())
+                        .flatten()
+                });
+            let item_id = if kind == "tool" {
+                call.map(|id| format!("history:tool:{id}"))
+                    .unwrap_or(item_id)
+            } else {
+                item_id
+            };
+            let output = matches!(
+                block["type"].as_str(),
+                Some("function_call_output" | "custom_tool_call_output" | "tool_result")
+            );
+            let tool_name = block["name"].as_str();
+            let input = block
+                .get("input")
+                .or(block.get("arguments"))
+                .map(|value| match value {
+                    Value::String(s) => s.clone(),
+                    value => value.to_string(),
+                });
+            tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,text_chars,created_at,completed_at,tool_name,tool_input,status) VALUES(?1,?2,?3,?4,?5,?6,CASE WHEN ?9 THEN ?6 END,?7,?8,?10)
+                ON CONFLICT(thread_id,item_id) DO UPDATE SET kind=excluded.kind,text=excluded.text,text_chars=excluded.text_chars,
+                completed_at=coalesce(excluded.completed_at,messages.completed_at),tool_name=coalesce(excluded.tool_name,messages.tool_name),tool_input=coalesce(excluded.tool_input,messages.tool_input),status=excluded.status,revision=messages.revision+1",
+                params![id,item_id,kind,text,text.chars().count() as i64,timestamp,tool_name,input,output,if block["is_error"]==true {"failed"} else if output {"completed"} else {""}])?;
             *messages += 1;
         }
     } else if !items(provider, record).is_empty() {
@@ -1300,7 +1357,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        store.db.execute_batch("DROP INDEX workspace_thread_order; DROP INDEX workspace_project_catalog; ALTER TABLE threads DROP COLUMN workspace; ALTER TABLE projects DROP COLUMN workspace;").unwrap();
+        store.db.execute_batch("DROP INDEX workspace_thread_order; DROP INDEX workspace_sidebar_order; DROP INDEX workspace_sidebar_project; DROP INDEX workspace_project_catalog; ALTER TABLE threads DROP COLUMN workspace; ALTER TABLE projects DROP COLUMN workspace;").unwrap();
         let before = count(&mut store);
         drop(store);
         let mut store = Store::open(&path).unwrap();

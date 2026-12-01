@@ -114,6 +114,39 @@ impl Store {
           CREATE VIRTUAL TABLE IF NOT EXISTS thread_search USING fts5(id UNINDEXED,title,project_key,parent_key);
           CREATE TRIGGER IF NOT EXISTS project_insert AFTER INSERT ON projects BEGIN INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;
           CREATE TRIGGER IF NOT EXISTS project_update AFTER UPDATE ON projects BEGIN DELETE FROM project_search WHERE rowid=old.rowid; INSERT INTO project_search(rowid,id,title,path,environment) VALUES(new.rowid,new.id,new.title,new.path,new.environment); END;")?;
+        let has_sidebar_time: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('threads') WHERE name='sidebar_at')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_sidebar_time {
+            tx.execute_batch(
+                "ALTER TABLE threads ADD COLUMN sidebar_at INTEGER NOT NULL DEFAULT 0;
+                UPDATE threads SET sidebar_at=updated_at;",
+            )?;
+        }
+        let has_message_time: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='created_at')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_message_time {
+            tx.execute_batch(
+                "ALTER TABLE messages ADD COLUMN created_at INTEGER;
+                ALTER TABLE messages ADD COLUMN completed_at INTEGER;
+                ALTER TABLE messages ADD COLUMN tool_name TEXT;
+                ALTER TABLE messages ADD COLUMN tool_input TEXT;
+                ALTER TABLE messages ADD COLUMN turn_id TEXT;",
+            )?;
+        }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS work_turns(thread_id TEXT NOT NULL,id TEXT NOT NULL,started_at INTEGER,completed_at INTEGER,status TEXT NOT NULL DEFAULT 'running',PRIMARY KEY(thread_id,id));
+            CREATE INDEX IF NOT EXISTS work_turn_active ON work_turns(thread_id,started_at DESC) WHERE completed_at IS NULL;
+            CREATE TRIGGER IF NOT EXISTS thread_sidebar_insert AFTER INSERT ON threads BEGIN
+            UPDATE threads SET sidebar_at=new.updated_at WHERE id=new.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS thread_sidebar_user AFTER INSERT ON messages WHEN new.kind='user' AND new.created_at IS NOT NULL BEGIN
+            UPDATE threads SET sidebar_at=new.created_at WHERE id=new.thread_id;
+            END;")?;
         let has_source_length: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('imports') WHERE name='source_length')",
             [],
@@ -220,7 +253,11 @@ impl Store {
             )?;
         }
         // Serve transcript pages from bounded excerpts without reading large message bodies.
-        tx.execute_batch("CREATE INDEX IF NOT EXISTS message_excerpt_page ON messages(thread_id,seq,item_id,kind,status,text_chars,revision,substr(text,1,8192)); DROP INDEX IF EXISTS message_page;")?;
+        let old_excerpt_index: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='message_excerpt_page' AND instr(sql,'created_at')=0)",[],|r|r.get(0))?;
+        if old_excerpt_index {
+            tx.execute_batch("DROP INDEX message_excerpt_page")?;
+        }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS message_excerpt_page ON messages(thread_id,seq,item_id,kind,status,text_chars,revision,substr(text,1,8192),created_at,completed_at,tool_name,substr(tool_input,1,8192),turn_id); DROP INDEX IF EXISTS message_page;")?;
         // Full-text hits need only the owner, without loading large message bodies.
         tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS message_thread_lookup ON messages(seq,thread_id)",
@@ -268,6 +305,7 @@ impl Store {
                     AND id NOT IN (SELECT project_id FROM project_selection);")?;
             import::repair_context_titles(&tx)?;
         }
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS workspace_sidebar_order ON threads(sidebar_at DESC,id) WHERE parent_id IS NULL AND workspace=1; CREATE INDEX IF NOT EXISTS workspace_sidebar_project ON threads(project_id,sidebar_at DESC,id) WHERE parent_id IS NULL AND workspace=1;")?;
         tx.execute_batch("CREATE INDEX IF NOT EXISTS workspace_thread_order ON threads(project_id,updated_at DESC,id) WHERE parent_id IS NULL AND workspace=1;
             CREATE INDEX IF NOT EXISTS workspace_project_catalog ON projects(title COLLATE NOCASE,id) WHERE workspace=1;")?;
         snippets::schema(&tx)?;
@@ -322,6 +360,7 @@ impl Store {
                 Ok(json!({"project":project,"revision":revision}))
             }
             "threads" => self.threads(request),
+            "sidebarThreads" => self.sidebar_threads(request),
             "searchThreads" => self.search_threads(request, limit(request)),
             "searchSnippets" => self.snippets.call(&mut self.db, request),
             "refreshSearchThreads" => {
@@ -444,7 +483,7 @@ impl Store {
             return Err("Write at most 1000 messages per batch".into());
         }
         for m in messages {
-            tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,status,text_chars) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(thread_id,item_id) DO UPDATE SET kind=excluded.kind,text=excluded.text,status=excluded.status,text_chars=excluded.text_chars,revision=messages.revision+1",params![string(m,"threadId")?,string(m,"id")?,string(m,"kind")?,m["text"].as_str().unwrap_or(""),m["status"].as_str().unwrap_or(""),m["text"].as_str().unwrap_or("").chars().count() as i64])?;
+            tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,status,text_chars,created_at,completed_at,tool_name,tool_input,turn_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(thread_id,item_id) DO UPDATE SET kind=excluded.kind,text=excluded.text,status=excluded.status,text_chars=excluded.text_chars,created_at=coalesce(excluded.created_at,messages.created_at),completed_at=coalesce(excluded.completed_at,messages.completed_at),tool_name=coalesce(excluded.tool_name,messages.tool_name),tool_input=coalesce(excluded.tool_input,messages.tool_input),turn_id=coalesce(excluded.turn_id,messages.turn_id),revision=messages.revision+1",params![string(m,"threadId")?,string(m,"id")?,string(m,"kind")?,m["text"].as_str().unwrap_or(""),m["status"].as_str().unwrap_or(""),m["text"].as_str().unwrap_or("").chars().count() as i64,m["createdAt"].as_i64(),m["completedAt"].as_i64(),m["toolName"].as_str(),m["toolInput"].as_str(),m["turnId"].as_str()])?;
         }
         for draft in v["drafts"].as_array().into_iter().flatten() {
             let id = string(draft, "threadId")?;
@@ -575,6 +614,36 @@ impl Store {
         Ok(
             json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more,"revision":revision}),
         )
+    }
+    fn sidebar_threads(&self, v: &Value) -> Result<Value> {
+        let max = v["limit"].as_u64().unwrap_or(80).clamp(1, 100_000) as usize;
+        let ids = project_ids(v)?;
+        let scope = if ids.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&ids)?)
+        };
+        let source = if scope.is_some() {
+            "json_each(?1) scope CROSS JOIN threads t INDEXED BY workspace_sidebar_project ON t.project_id=scope.value"
+        } else {
+            "threads t INDEXED BY workspace_sidebar_order"
+        };
+        let sql = format!("SELECT t.id,t.title,t.provider,t.status,t.updated_at,t.project_id,t.sidebar_at,
+            CASE WHEN json_type(t.goal,'$.status')='text' THEN json_extract(t.goal,'$.status') END,
+            p.title,p.path,p.environment,p.icon_path FROM {source} JOIN projects p ON p.id=t.project_id
+            WHERE t.workspace=1 AND t.parent_id IS NULL AND (t.sidebar_at<?2 OR (t.sidebar_at=?2 AND t.id>?3))
+            ORDER BY t.sidebar_at DESC,t.id LIMIT ?4");
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        let mut items = stmt.query_map(params![scope,v["afterTime"].as_i64().unwrap_or(i64::MAX),v["afterId"].as_str().unwrap_or(""),(max+1) as i64], |r| Ok(json!({
+            "thread":{"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"provider":r.get::<_,String>(2)?,"status":r.get::<_,String>(3)?,"updatedAt":r.get::<_,i64>(4)?,"projectId":r.get::<_,String>(5)?,"sidebarAt":r.get::<_,i64>(6)?,"goalStatus":r.get::<_,Option<String>>(7)?},
+            "project":{"id":r.get::<_,String>(5)?,"title":r.get::<_,String>(8)?,"path":r.get::<_,String>(9)?,"environment":r.get::<_,String>(10)?,"iconPath":r.get::<_,Option<String>>(11)?}
+        })))?.collect::<std::result::Result<Vec<_>,_>>()?;
+        let more = items.len() > max;
+        items.truncate(max);
+        for item in &mut items {
+            self.project_local_files(&mut item["project"], "id")?;
+        }
+        Ok(json!({"items":items,"hasMore":more}))
     }
     fn threads(&self, v: &Value) -> Result<Value> {
         let query = search(&v["query"]);
@@ -708,12 +777,12 @@ impl Store {
         )
     }
     fn thread(&self, id: &str) -> Result<Value> {
-        let (mut value, mut project, parent_title)=self.db.query_row("SELECT t.id,t.project_id,t.title,t.provider,t.status,t.updated_at,t.goal,t.parent_id,t.model,t.effort,p.id,p.title,p.path,p.environment,p.icon_path,parent.title FROM threads AS t LEFT JOIN projects AS p ON p.id=t.project_id LEFT JOIN threads AS parent ON parent.id=t.parent_id WHERE t.id=?1",[id],|r|{
+        let (mut value, mut project, parent_title)=self.db.query_row("SELECT t.id,t.project_id,t.title,t.provider,t.status,t.updated_at,t.goal,t.parent_id,t.model,t.effort,p.id,p.title,p.path,p.environment,p.icon_path,parent.title,t.sidebar_at FROM threads AS t LEFT JOIN projects AS p ON p.id=t.project_id LEFT JOIN threads AS parent ON parent.id=t.parent_id WHERE t.id=?1",[id],|r|{
             let goal:Option<String>=r.get(6)?;
             let project=if let Some(project_id)=r.get::<_,Option<String>>(10)? {
                 json!({"id":project_id,"title":r.get::<_,String>(11)?,"path":r.get::<_,String>(12)?,"environment":r.get::<_,String>(13)?,"iconPath":r.get::<_,Option<String>>(14)?})
             } else { Value::Null };
-            Ok((json!({"id":r.get::<_,String>(0)?,"projectId":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"provider":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"updatedAt":r.get::<_,i64>(5)?,"goal":goal.and_then(|g|serde_json::from_str::<Value>(&g).ok()),"parentId":r.get::<_,Option<String>>(7)?,"model":r.get::<_,Option<String>>(8)?,"effort":r.get::<_,Option<String>>(9)?}),project,r.get::<_,Option<String>>(15)?))
+            Ok((json!({"id":r.get::<_,String>(0)?,"projectId":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,"provider":r.get::<_,String>(3)?,"status":r.get::<_,String>(4)?,"updatedAt":r.get::<_,i64>(5)?,"sidebarAt":r.get::<_,i64>(16)?,"goal":goal.and_then(|g|serde_json::from_str::<Value>(&g).ok()),"parentId":r.get::<_,Option<String>>(7)?,"model":r.get::<_,Option<String>>(8)?,"effort":r.get::<_,Option<String>>(9)?}),project,r.get::<_,Option<String>>(15)?))
         }).optional()?.unwrap_or((Value::Null, Value::Null, None));
         if !value.is_null() {
             value["canExecute"]=json!(self.db.query_row("SELECT (parent_id IS NULL OR EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id AND i.reference IS NOT NULL)) AND NOT EXISTS(SELECT 1 FROM imported_sessions i WHERE i.thread_id=t.id AND (i.ready=0 OR i.reference IS NULL)) FROM threads t WHERE id=?1",[id],|r|r.get::<_,bool>(0))?);
@@ -749,15 +818,15 @@ impl Store {
             |known| Value::Object(known.clone()).to_string(),
         );
         let sql = if after.is_some() {
-            "SELECT seq,item_id,kind,CASE WHEN revision=json_extract(?4,'$.\"'||seq||'\"') THEN NULL ELSE substr(text,1,8192) END,status,text_chars>8192,revision FROM messages WHERE thread_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3"
+            "SELECT seq,item_id,kind,CASE WHEN revision=json_extract(?4,'$.\"'||seq||'\"') THEN NULL ELSE substr(text,1,8192) END,status,text_chars>8192,revision,created_at,completed_at,tool_name,substr(tool_input,1,8192),turn_id FROM messages WHERE thread_id=?1 AND seq>?2 ORDER BY seq LIMIT ?3"
         } else {
-            "SELECT seq,item_id,kind,CASE WHEN revision=json_extract(?4,'$.\"'||seq||'\"') THEN NULL ELSE substr(text,1,8192) END,status,text_chars>8192,revision FROM messages WHERE thread_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3"
+            "SELECT seq,item_id,kind,CASE WHEN revision=json_extract(?4,'$.\"'||seq||'\"') THEN NULL ELSE substr(text,1,8192) END,status,text_chars>8192,revision,created_at,completed_at,tool_name,substr(tool_input,1,8192),turn_id FROM messages WHERE thread_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3"
         };
         let mut stmt = tx.prepare_cached(sql)?;
         let mut rows = stmt.query_map(params![id,after.unwrap_or_else(||v["before"].as_i64().unwrap_or(i64::MAX)),max as i64,known], |r| {
             let sequence: i64 = r.get(0)?;
             let text: Option<String> = r.get(3)?;
-            let item = if let Some(text) = text { Some(json!({"sequence":sequence,"id":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"text":text,"status":r.get::<_,String>(4)?,"truncated":r.get::<_,bool>(5)?,"revision":r.get::<_,i64>(6)?})) } else { None };
+            let item = if let Some(text) = text { Some(json!({"sequence":sequence,"id":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,"text":text,"status":r.get::<_,String>(4)?,"truncated":r.get::<_,bool>(5)?,"revision":r.get::<_,i64>(6)?,"createdAt":r.get::<_,Option<i64>>(7)?,"completedAt":r.get::<_,Option<i64>>(8)?,"toolName":r.get::<_,Option<String>>(9)?,"toolInput":r.get::<_,Option<String>>(10)?,"turnId":r.get::<_,Option<String>>(11)?})) } else { None };
             Ok((sequence, item))
         })?.collect::<std::result::Result<Vec<_>,_>>()?;
         if after.is_none() {
@@ -779,9 +848,13 @@ impl Store {
         }
         let order: Vec<_> = rows.iter().map(|r| r.0).collect();
         let items: Vec<_> = rows.into_iter().filter_map(|r| r.1).collect();
+        let turns = {
+            let mut statement = tx.prepare_cached("SELECT id,started_at,completed_at,status FROM work_turns WHERE thread_id=?1 AND (id IN (SELECT turn_id FROM messages WHERE thread_id=?1 AND seq>=?2 AND seq<=?3) OR (completed_at IS NULL AND status='running'))")?;
+            statement.query_map(params![id,order.first().copied().unwrap_or(0),order.last().copied().unwrap_or(0)], |r| Ok(json!({"id":r.get::<_,String>(0)?,"startedAt":r.get::<_,Option<i64>>(1)?,"completedAt":r.get::<_,Option<i64>>(2)?,"status":r.get::<_,String>(3)?})))?.collect::<std::result::Result<Vec<_>,_>>()?
+        };
         drop(stmt);
         tx.commit()?;
-        Ok(json!({"items":items,"order":order,"hasOlder":older,"hasNewer":newer}))
+        Ok(json!({"items":items,"order":order,"hasOlder":older,"hasNewer":newer,"turns":turns}))
     }
 }
 fn response(result: Result<Value>) -> *mut c_char {

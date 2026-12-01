@@ -131,6 +131,19 @@ fn database(dir: &Path) -> Result<Connection> {
             session TEXT NOT NULL, sequence INTEGER NOT NULL, event TEXT NOT NULL,
             PRIMARY KEY(session,sequence));",
     )?;
+    let migration = Transaction::new_unchecked(&db, TransactionBehavior::Immediate)?;
+    let has_time: bool = migration.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='created_at')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_time {
+        migration.execute_batch("ALTER TABLE events ADD COLUMN created_at INTEGER")?;
+    }
+    migration.execute_batch("CREATE TRIGGER IF NOT EXISTS event_created_at AFTER INSERT ON events WHEN new.created_at IS NULL BEGIN
+        UPDATE events SET created_at=unixepoch() WHERE session=new.session AND sequence=new.sequence;
+        END;")?;
+    migration.commit()?;
     Ok(db)
 }
 fn lock(dir: &Path, id: &str, suffix: &str, wait: bool) -> io::Result<File> {
@@ -373,7 +386,7 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
             if after > i64::MAX as u64 || !(1..=200).contains(&limit) {
                 return Err(invalid("Invalid event cursor or page limit").into());
             }
-            let mut query = tx.prepare("SELECT sequence,event FROM events WHERE session=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3")?;
+            let mut query = tx.prepare("SELECT sequence,event,created_at FROM events WHERE session=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3")?;
             let mut rows = query.query(params![id, after, limit + 1])?;
             let mut items = vec![];
             let mut cursor = after;
@@ -391,7 +404,7 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
                 bytes += event.len();
                 cursor = sequence;
                 items.push(
-                    json!({"sequence":sequence,"event":serde_json::from_str::<Value>(&event)?}),
+                    json!({"sequence":sequence,"timestamp":row.get::<_,Option<i64>>(2)?,"event":serde_json::from_str::<Value>(&event)?}),
                 );
             }
             result["events"] = json!(items);
@@ -635,7 +648,7 @@ fn process_group_exists(pid: u32) -> io::Result<bool> {
     Ok(false)
 }
 fn event(db: &Connection, id: &str, value: &Value) -> Result<()> {
-    db.execute("INSERT INTO events(session,sequence,event) SELECT ?1,coalesce(max(sequence),0)+1,?2 FROM events WHERE session=?1",params![id,value.to_string()])?;
+    db.execute("INSERT INTO events(session,sequence,event,created_at) SELECT ?1,coalesce(max(sequence),0)+1,?2,unixepoch() FROM events WHERE session=?1",params![id,value.to_string()])?;
     Ok(())
 }
 fn launch(
@@ -946,7 +959,7 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
                 for event in &events {
                     sequence += 1;
                     tx.execute(
-                        "INSERT INTO events(session,sequence,event) VALUES(?1,?2,?3)",
+                        "INSERT INTO events(session,sequence,event,created_at) VALUES(?1,?2,?3,unixepoch())",
                         params![id, sequence, event],
                     )?;
                 }
@@ -1134,6 +1147,7 @@ mod tests {
         let events = f.call(json!({"action":"events"})).unwrap();
         assert_eq!(events["events"].as_array().unwrap().len(), 1);
         assert_eq!(events["events"][0]["event"]["Command"], rejected["receipt"]);
+        assert!(events["events"][0]["timestamp"].as_i64().unwrap() > 0);
     }
     #[test]
     fn provider_reference_lock_serializes_starting_aliases_and_releases_after_owner_exit() {
@@ -1224,7 +1238,7 @@ mod tests {
         let large = json!({"TextDelta":{"text":"a".repeat(600_000)}}).to_string();
         for sequence in 1..=3 {
             tx.execute(
-                "INSERT INTO events VALUES('chat',?1,?2)",
+                "INSERT INTO events(session,sequence,event) VALUES('chat',?1,?2)",
                 params![sequence, large],
             )
             .unwrap();

@@ -28,6 +28,7 @@ public struct ThreadSummary: Codable, Identifiable, Sendable, Equatable {
     public var provider: String
     public var status: String
     public var updatedAt: Int64?
+    public var sidebarAt: Int64?
     public var goal: Goal?
     public var goalStatus: String?
     public var parentId: String?
@@ -37,6 +38,11 @@ public struct ThreadSummary: Codable, Identifiable, Sendable, Equatable {
     public var canExecute: Bool?
     public var canConfigureProvider: Bool?
 }
+public struct SidebarThread: Decodable {
+    public let thread: ThreadSummary
+    public let project: Project
+}
+
 public struct TranscriptItem: Codable, Identifiable, Sendable, Equatable {
     public var id: String
     public var sequence: Int64
@@ -45,13 +51,24 @@ public struct TranscriptItem: Codable, Identifiable, Sendable, Equatable {
     public var text: String
     public var status: String
     public var truncated: Bool
+    public var createdAt: Int64?
+    public var completedAt: Int64?
+    public var turnId: String?
+    public var toolName: String?
+    public var toolInput: String?
 }
 public struct Page<T: Decodable>: Decodable { public let items: [T]; public let hasMore: Bool }
 struct ProjectPage: Decodable { let items: [Project]; let hasMore: Bool; let revision: Int64 }
 struct ProjectLookup: Decodable { let project: Project?; let revision: Int64 }
 struct ProjectChange: Decodable { let project: Project; let revision: Int64; let matches: Bool; let beforeCursor: Bool }
 struct ProjectChanges: Decodable { let items: [ProjectChange]; let hasMore: Bool; let revision: Int64 }
-public struct TranscriptPage: Decodable { public let items: [TranscriptItem]; public let order: [Int64]; public let hasOlder: Bool; public let hasNewer: Bool }
+public struct WorkTurn: Decodable, Equatable {
+    public let id: String
+    public let startedAt: Int64?
+    public let completedAt: Int64?
+    public let status: String
+}
+public struct TranscriptPage: Decodable { public let items: [TranscriptItem]; public let order: [Int64]; public let hasOlder: Bool; public let hasNewer: Bool; public var turns: [WorkTurn]? }
 public struct ThreadDetail: Decodable { public let thread: ThreadSummary?; public let project: Project?; public let parentTitle: String?; public let subagents: [ThreadSummary]; public let hasMoreSubagents: Bool }
 public struct StoreStats: Decodable { public let projects: Int; public let threads: Int; public let messages: Int }
 public struct ImportProgress: Decodable, Sendable {

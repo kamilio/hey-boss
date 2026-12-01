@@ -833,6 +833,7 @@ impl Store {
                             &tx,
                             id,
                             first,
+                            None,
                             &json!({"TextDelta":{"text":text}}),
                             &mut assistant,
                             &mut final_id,
@@ -844,6 +845,7 @@ impl Store {
                     &tx,
                     id,
                     sequence,
+                    envelope["timestamp"].as_i64(),
                     &envelope["event"],
                     &mut assistant,
                     &mut final_id,
@@ -858,6 +860,7 @@ impl Store {
                 &tx,
                 id,
                 first,
+                None,
                 &json!({"TextDelta":{"text":text}}),
                 &mut assistant,
                 &mut final_id,
@@ -966,8 +969,9 @@ fn put(
     kind: &str,
     text: &str,
     status: &str,
+    timestamp: Option<i64>,
 ) -> Result<()> {
-    tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,text_chars,status) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(thread_id,item_id) DO UPDATE SET kind=excluded.kind,text=excluded.text,text_chars=excluded.text_chars,status=excluded.status,revision=messages.revision+1 WHERE kind IS NOT excluded.kind OR text IS NOT excluded.text OR status IS NOT excluded.status",params![thread,id,kind,text,text.chars().count() as i64,status])?;
+    tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,text_chars,status,created_at,turn_id) VALUES(?1,?2,?3,?4,?5,?6,?7,(SELECT id FROM work_turns WHERE thread_id=?1 ORDER BY rowid DESC LIMIT 1)) ON CONFLICT(thread_id,item_id) DO UPDATE SET kind=excluded.kind,text=excluded.text,text_chars=excluded.text_chars,status=excluded.status,revision=messages.revision+1 WHERE kind IS NOT excluded.kind OR text IS NOT excluded.text OR status IS NOT excluded.status",params![thread,id,kind,text,text.chars().count() as i64,status,timestamp])?;
     Ok(())
 }
 fn apply_receipt(tx: &Transaction<'_>, id: &str, request: &str, receipt: &Value) -> Result<()> {
@@ -1058,6 +1062,7 @@ fn project_event(
     tx: &Transaction<'_>,
     thread: &str,
     sequence: i64,
+    timestamp: Option<i64>,
     event: &Value,
     assistant: &mut Option<String>,
     final_id: &mut Option<String>,
@@ -1073,7 +1078,8 @@ fn project_event(
     if let Some(child) = event.get("Subagent") {
         project_subagent(tx, thread, child)?;
     }
-    if event.get("TurnStarted").is_some() {
+    if let Some(turn) = event.get("TurnStarted") {
+        tx.execute("INSERT INTO work_turns(thread_id,id,started_at) VALUES(?1,?2,?3) ON CONFLICT DO NOTHING",params![thread,turn["id"].as_str().map(str::to_owned).unwrap_or_else(||format!("execution:turn:{sequence}")),timestamp])?;
         *assistant = None;
         *final_id = None;
         tx.execute(
@@ -1084,7 +1090,7 @@ fn project_event(
     if let Some(delta) = event.get("TextDelta") {
         let id = assistant.get_or_insert_with(|| format!("execution:assistant:{sequence}"));
         let text = delta["text"].as_str().ok_or("Invalid text delta")?;
-        tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,text_chars,status) VALUES(?1,?2,'assistant',?3,?4,'streaming') ON CONFLICT(thread_id,item_id) DO UPDATE SET text=text||excluded.text,text_chars=text_chars+excluded.text_chars,revision=revision+1",params![thread,id.as_str(),text,text.chars().count() as i64])?;
+        tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,text_chars,status,created_at,turn_id) VALUES(?1,?2,'assistant',?3,?4,'streaming',?5,(SELECT id FROM work_turns WHERE thread_id=?1 ORDER BY rowid DESC LIMIT 1)) ON CONFLICT(thread_id,item_id) DO UPDATE SET text=text||excluded.text,text_chars=text_chars+excluded.text_chars,revision=revision+1",params![thread,id.as_str(),text,text.chars().count() as i64,timestamp])?;
         *final_id = Some(id.clone());
     }
     if let Some(message) = event.get("Message") {
@@ -1094,7 +1100,7 @@ fn project_event(
             let id = assistant
                 .take()
                 .unwrap_or_else(|| format!("execution:assistant:{sequence}"));
-            put(tx, thread, &id, "assistant", text, "")?;
+            put(tx, thread, &id, "assistant", text, "", timestamp)?;
             *final_id = Some(id);
         } else if role == "user" {
             let id = message["request_id"]
@@ -1108,6 +1114,7 @@ fn project_event(
                 "user",
                 text,
                 message["status"].as_str().unwrap_or(""),
+                timestamp,
             )?;
         }
     }
@@ -1118,7 +1125,8 @@ fn project_event(
             tool["name"].as_str().unwrap_or("Tool"),
             tool["input"]
         );
-        put(tx, thread, &id, "tool", &text, "running")?;
+        tx.execute("INSERT INTO messages(thread_id,item_id,kind,text,text_chars,status,created_at,turn_id,tool_name,tool_input) VALUES(?1,?2,'tool',?3,?4,'running',?5,(SELECT id FROM work_turns WHERE thread_id=?1 ORDER BY rowid DESC LIMIT 1),?6,?7)
+            ON CONFLICT(thread_id,item_id) DO UPDATE SET text=excluded.text,text_chars=excluded.text_chars,status=excluded.status,tool_name=excluded.tool_name,tool_input=excluded.tool_input,revision=messages.revision+1",params![thread,id,text,text.chars().count() as i64,timestamp,tool["name"].as_str(),tool["input"].to_string()])?;
         *assistant = None;
     }
     if let Some(tool) = event.get("ToolCompleted") {
@@ -1138,6 +1146,7 @@ fn project_event(
             } else {
                 "completed"
             },
+            timestamp,
         )?;
     }
     for (tag, kind) in [("Approval", "approval"), ("Input", "input")] {
@@ -1151,6 +1160,7 @@ fn project_event(
         requests.retain(|r| r["id"] != cancelled["id"]);
     }
     if let Some(turn) = event.get("TurnCompleted") {
+        tx.execute("UPDATE work_turns SET completed_at=?3,status=?4 WHERE thread_id=?1 AND id=coalesce(?2,(SELECT id FROM work_turns WHERE thread_id=?1 ORDER BY rowid DESC LIMIT 1))",params![thread,turn["id"].as_str(),timestamp,turn["status"].as_str().unwrap_or("Completed").to_lowercase()])?;
         let failed = turn["status"] == "Failed";
         let status = if failed { "failed" } else { "" };
         let mut output = turn["output"].as_str().unwrap_or("");
@@ -1175,7 +1185,7 @@ fn project_event(
         )?;
         if let Some(block) = block {
             if !output.is_empty() {
-                put(tx, thread, &block, "assistant", output, status)?;
+                put(tx, thread, &block, "assistant", output, status, timestamp)?;
             } else {
                 tx.execute("UPDATE messages SET status=?3,revision=revision+1 WHERE thread_id=?1 AND item_id=?2 AND status IS NOT ?3",params![thread,block,status])?;
             }
@@ -1187,7 +1197,11 @@ fn project_event(
                 "assistant",
                 output,
                 status,
+                timestamp,
             )?;
+        }
+        if let Some(id) = final_id.as_ref() {
+            tx.execute("UPDATE messages SET completed_at=?3,revision=revision+1 WHERE thread_id=?1 AND item_id=?2 AND completed_at IS NOT ?3",params![thread,id,timestamp])?;
         }
         *final_id = None;
         requests.clear();
@@ -1203,6 +1217,14 @@ fn project_event(
     if let Some(receipt) = event.get("Command") {
         if let Some(request) = receipt["request_id"].as_str() {
             apply_receipt(tx, thread, request, receipt)?;
+        }
+    }
+    if let Some(tool) = event.get("ToolCompleted") {
+        tx.execute("UPDATE messages SET completed_at=?3,revision=revision+1 WHERE thread_id=?1 AND item_id=?2 AND completed_at IS NOT ?3",params![thread,format!("execution:tool:{}",string(tool,"id")?),timestamp])?;
+    }
+    if event.get("Message").is_some() || event.get("TurnCompleted").is_some() {
+        if let Some(id) = final_id.as_ref() {
+            tx.execute("UPDATE messages SET completed_at=?3,revision=revision+1 WHERE thread_id=?1 AND item_id=?2 AND completed_at IS NOT ?3",params![thread,id,timestamp])?;
         }
     }
     Ok(())
@@ -2289,6 +2311,31 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+    }
+    #[test]
+    fn tool_metadata_and_turn_times_survive_completion_and_replay() {
+        let mut s = setup();
+        let events = json!([
+            {"sequence":1,"timestamp":100,"event":{"TurnStarted":{"id":"run"}}},
+            {"sequence":2,"timestamp":101,"event":{"ToolStarted":{"id":"read","name":"Read","input":{"path":"main.rs"}}}},
+            {"sequence":3,"timestamp":110,"event":{"ToolCompleted":{"id":"read","output":"contents","failed":false}}},
+            {"sequence":4,"timestamp":7300,"event":{"TurnCompleted":{"id":"run","status":"Completed","output":"Done"}}}
+        ]);
+        project(&mut s, events.clone());
+        let page = s.call(&json!({"op":"messages","threadId":"t"})).unwrap();
+        assert_eq!(page["items"][0]["toolName"], "Read");
+        assert_eq!(page["items"][0]["toolInput"], r#"{"path":"main.rs"}"#);
+        assert_eq!(page["items"][0]["text"], "contents");
+        assert_eq!(page["items"][0]["createdAt"], 101);
+        assert_eq!(page["items"][0]["completedAt"], 110);
+        assert_eq!(page["items"][0]["turnId"], "run");
+        assert_eq!(page["turns"][0]["startedAt"], 100);
+        assert_eq!(page["turns"][0]["completedAt"], 7300);
+        project(&mut s, events);
+        assert_eq!(
+            page,
+            s.call(&json!({"op":"messages","threadId":"t"})).unwrap()
         );
     }
     #[test]
@@ -3522,6 +3569,7 @@ fn project_subagent(tx: &Transaction<'_>, root: &str, event: &Value) -> Result<(
             "assistant",
             output,
             "",
+            None,
         )?;
     }
     Ok(())

@@ -79,7 +79,7 @@ final class ProjectSidebarScopeTests: XCTestCase {
         let outline = try XCTUnwrap(descendants(content).compactMap { $0 as? NSOutlineView }.first)
         for group in navigation.groups { outline.expandItem(group) }
         try await settle(window)
-        XCTAssertEqual(outline.numberOfRows, 10, "Only both selected groups and their conversations appear")
+        XCTAssertEqual(outline.numberOfRows, 8, "Only conversations from the selected projects appear")
         let search = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let output = package.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("out/hey-code-native/project-multiselect")

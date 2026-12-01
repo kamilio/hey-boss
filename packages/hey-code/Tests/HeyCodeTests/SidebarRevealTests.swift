@@ -11,10 +11,6 @@ final class SidebarRevealTests: XCTestCase {
         try await checkReveal(.unloadedProject)
     }
 
-    @MainActor func testSearchRevealsThreadInsideCollapsedProject() async throws {
-        try await checkReveal(.collapsedProject)
-    }
-
     @MainActor func testSearchRevealsOffscreenThreadOnlyOnce() async throws {
         try await checkReveal(.offscreenThread)
     }
@@ -27,12 +23,12 @@ final class SidebarRevealTests: XCTestCase {
         try await checkCrossScopeActivation(superseded: true)
     }
 
-    private enum Scenario { case olderThread, unloadedProject, collapsedProject, offscreenThread }
+    private enum Scenario { case olderThread, unloadedProject, offscreenThread }
 
     @MainActor private func checkReveal(_ scenario: Scenario) async throws {
         _ = NSApplication.shared
         let projectCount = scenario == .unloadedProject ? 180 : 1
-        let threadCount = scenario == .olderThread ? 180 : scenario == .offscreenThread ? 80 : 2
+        let threadCount = scenario != .offscreenThread ? 180 : scenario == .offscreenThread ? 80 : 2
         let targetProject = scenario == .unloadedProject ? "p179" : "p000"
         let projects = (0..<projectCount).map { ["id": String(format: "p%03d", $0), "title": String(format: "Project %03d", $0)] }
         let threads: [[String: Any]] = (0..<threadCount).map { index in
@@ -47,24 +43,15 @@ final class SidebarRevealTests: XCTestCase {
         await navigation.refresh()
         await conversation.open("t\(threadCount - 1)")
         navigation.selectedThreadID = conversation.thread?.id
-        let originalGroups = navigation.groups
-        let initialThreadCount = originalGroups.reduce(0) { $0 + $1.threads.count }
         let window = HeyCodeWindow(navigation: navigation, conversation: conversation)
         window.makeKeyAndOrderFront(nil); defer { window.close() }
         try await settle(window)
         let content = try XCTUnwrap(window.contentView)
         let outline = try XCTUnwrap(descendants(content).compactMap { $0 as? NSOutlineView }.first)
         let scroll = try XCTUnwrap(outline.enclosingScrollView)
-        if scenario == .collapsedProject {
-            outline.collapseItem(try XCTUnwrap(navigation.groups.first))
-            try await settle(window)
-        } else if scenario == .offscreenThread {
+        if scenario == .offscreenThread {
             scroll.contentView.scroll(to: .zero); scroll.reflectScrolledClipView(scroll.contentView)
-            let target = try XCTUnwrap(navigation.groups.first?.threads.first { $0.thread.id == "t0" })
-            XCTAssertFalse(outline.visibleRect.intersects(outline.rect(ofRow: outline.row(forItem: target))))
-        } else {
-            XCTAssertFalse(navigation.groups.flatMap(\.threads).contains { $0.thread.id == "t0" })
-        }
+        } else { XCTAssertFalse(navigation.sidebarThreads.contains { $0.thread.id == "t0" }) }
 
         let field = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextField }.first { $0.accessibilityIdentifier() == "sidebar-search" })
         XCTAssertTrue(window.makeFirstResponder(field))
@@ -90,59 +77,19 @@ final class SidebarRevealTests: XCTestCase {
         XCTAssertEqual(navigation.search, "")
         let selected = try XCTUnwrap(outline.item(atRow: outline.selectedRow) as? ThreadNode)
         XCTAssertEqual(selected.thread.id, "t0", "Opening search must reveal the target in the restored catalog")
-        let parent = try XCTUnwrap(outline.parent(forItem: selected) as? ProjectGroup)
-        XCTAssertEqual(parent.project.id, targetProject)
-        XCTAssertTrue(outline.isItemExpanded(parent))
+        XCTAssertNil(outline.parent(forItem: selected))
+        XCTAssertEqual(selected.thread.projectId, targetProject)
         XCTAssertTrue(outline.visibleRect.contains(outline.rect(ofRow: outline.selectedRow)))
-        XCTAssertTrue((outline.rowView(atRow: outline.selectedRow, makeIfNecessary: false) as? SidebarRow)?.isCurrent == true)
         XCTAssertEqual((window.firstResponder as? NSTextView)?.accessibilityIdentifier(), "message-composer")
-        XCTAssertLessThanOrEqual(navigation.groups.count, originalGroups.count + 1)
-        XCTAssertLessThanOrEqual(navigation.groups.reduce(0) { $0 + $1.threads.count }, initialThreadCount + 81,
-                                 "Reveal must not load every preceding catalog page")
-        XCTAssertTrue(originalGroups.allSatisfy { original in navigation.groups.contains { $0 === original } },
-                      "Revealing a target preserves previously browsed project objects")
-
-        if scenario == .olderThread {
-            let anchor = try XCTUnwrap(parent.threads.first)
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: outline.rect(ofRow: outline.row(forItem: anchor)).minY + 7))
-            scroll.reflectScrolledClipView(scroll.contentView)
-            let offset = scroll.contentView.bounds.minY, request = navigation.revealRequest
-            XCTAssertFalse(outline.visibleRect.intersects(outline.rect(ofRow: outline.selectedRow)))
-            await navigation.refresh()
-            try await settle(window)
-            let refreshed = try XCTUnwrap(navigation.groups.first)
-            XCTAssertEqual(refreshed.threads.count, 80)
-            XCTAssertEqual(refreshed.revealedThread?.thread.id, "t0", "A full refresh must retain the extra active root")
-            XCTAssertEqual(navigation.revealRequest, request)
-            XCTAssertEqual(scroll.contentView.bounds.minY, offset, accuracy: 1, "A full refresh must not repeat the reveal scroll")
-            XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t0")
-            XCTAssertFalse(outline.visibleRect.intersects(outline.rect(ofRow: outline.selectedRow)))
-            for _ in 0..<4 where refreshed.hasMore { await navigation.load(refreshed, append: true) }
-            let ids = refreshed.threads.map(\.thread.id)
-            XCTAssertFalse(refreshed.hasMore)
-            XCTAssertEqual(ids.count, threadCount)
-            XCTAssertEqual(Set(ids), Set(threads.compactMap { $0["id"] as? String }), "Reveal must preserve the thread paging cursor")
-        } else if scenario == .unloadedProject {
-            for _ in 0..<4 where navigation.hasMoreProjects { await navigation.refresh(append: true) }
-            let ids = navigation.groups.map { $0.project.id }
-            XCTAssertFalse(navigation.hasMoreProjects)
-            XCTAssertEqual(ids.count, projectCount)
-            XCTAssertEqual(Set(ids), Set(projects.compactMap { $0["id"] }), "Reveal must preserve the project paging cursor")
-            let target = try XCTUnwrap(navigation.groups.first { $0.project.id == targetProject })
-            if !target.loaded { await navigation.load(target) }
-            XCTAssertEqual(target.threads.map(\.thread.id), ["t0"], "Ordinary paging must not duplicate the revealed target")
-        } else if scenario == .offscreenThread {
-            let anchor = try XCTUnwrap(parent.threads.first { $0.thread.id == "t79" })
-            scroll.contentView.scroll(to: NSPoint(x: 0, y: outline.rect(ofRow: outline.row(forItem: anchor)).minY + 7))
-            scroll.reflectScrolledClipView(scroll.contentView)
-            let offset = scroll.contentView.bounds.minY
-            XCTAssertFalse(outline.visibleRect.intersects(outline.rect(ofRow: outline.selectedRow)))
-            await navigation.load(parent)
-            try await settle(window)
-            XCTAssertEqual(scroll.contentView.bounds.minY, offset, accuracy: 1, "A background refresh must not repeat activation's scroll")
-            XCTAssertFalse(outline.visibleRect.intersects(outline.rect(ofRow: outline.selectedRow)))
-            XCTAssertEqual((outline.item(atRow: outline.selectedRow) as? ThreadNode)?.thread.id, "t0")
-        }
+        XCTAssertLessThanOrEqual(navigation.sidebarThreads.count, 81)
+        let request = navigation.revealRequest
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 7)); scroll.reflectScrolledClipView(scroll.contentView)
+        await navigation.refresh(); try await settle(window)
+        XCTAssertEqual(navigation.revealRequest, request)
+        XCTAssertEqual(scroll.contentView.bounds.minY, 7, accuracy: 1)
+        while navigation.hasMoreThreads { await navigation.loadSidebarThreads(append: true) }
+        XCTAssertEqual(Set(navigation.sidebarThreads.map(\.thread.id)), Set(threads.compactMap { $0["id"] as? String }))
+        XCTAssertEqual(navigation.sidebarThreads.count, threadCount)
     }
 
     @MainActor private func checkCrossScopeActivation(superseded: Bool) async throws {
@@ -187,8 +134,10 @@ final class SidebarRevealTests: XCTestCase {
             XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
         }
         defer { release.signal() }
-        palette.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-            windowNumber: palette.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)))
+        let enter = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: palette.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36))
+        NSApp.postEvent(enter, atStart: true)
+        NSApp.sendEvent(try XCTUnwrap(NSApp.nextEvent(matching: .keyDown, until: .distantPast, inMode: .default, dequeue: true)))
         if superseded {
             for _ in 0..<80 {
                 if conversation.loading, navigation.selectedThreadID == "target" { break }
