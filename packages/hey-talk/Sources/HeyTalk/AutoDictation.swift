@@ -366,7 +366,10 @@ struct FocusedInput: Equatable {
         return Self.read(app: app, forAuto: false) == self
     }
     static func current(bundleIDs: [String]) -> Self? {
-        guard let app = keyboardApp, bundleIDs.contains(app.bundleIdentifier ?? "") else { return nil }
+        // The system-wide query can fail while the front app still exposes its
+        // focused editor. Auto may listen there; delivery verifies keyboard ownership.
+        guard let app = keyboardApp ?? NSWorkspace.shared.frontmostApplication,
+              bundleIDs.contains(app.bundleIdentifier ?? "") else { return nil }
         return read(app: app)
     }
     private static func value(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
@@ -419,7 +422,8 @@ final class InputFocusMonitor {
         publish(nil)
     }
     func refresh() {
-        guard !suspended, AXIsProcessTrusted(), let app = FocusedInput.keyboardApp,
+        guard !suspended, AXIsProcessTrusted(),
+              let app = FocusedInput.keyboardApp ?? NSWorkspace.shared.frontmostApplication,
               bundleIDs.contains(app.bundleIdentifier ?? "") else {
             detach(); publish(nil); return
         }

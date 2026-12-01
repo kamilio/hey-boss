@@ -4,6 +4,25 @@ import XCTest
 @testable import HeyTalk
 
 final class AutoDictationTests: XCTestCase {
+    @MainActor
+    func testLiveAutoFocusSurvivesUnavailableSystemFocus() throws {
+        guard ProcessInfo.processInfo.environment["HEY_TALK_AUTO_FOCUS_TEST"] == "1" else {
+            throw XCTSkip("Requires a focused T3 composer and a failing system AX focus query")
+        }
+        guard FocusedInput.keyboardApp == nil,
+              let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == "com.t3tools.t3code" else {
+            throw XCTSkip("System focus must be unavailable while T3 is frontmost")
+        }
+        let input = try XCTUnwrap(FocusedInput.read(app: app))
+        XCTAssertEqual(FocusedInput.current(bundleIDs: ["com.t3tools.t3code"]), input)
+        XCTAssertNil(FocusedInput.current(bundleIDs: []))
+        let monitor = InputFocusMonitor()
+        monitor.start(bundleIDs: ["com.t3tools.t3code"])
+        defer { monitor.stop() }
+        XCTAssertEqual(monitor.current, input)
+        XCTAssertFalse(input.isFocused(), "Delivery must still require confirmed keyboard ownership")
+    }
+
     func testSettingsDefaultToManualWithT3AllowedAndPersistChanges() throws {
         let suite = "hey-talk-test-\(UUID())"
         let defaults = UserDefaults(suiteName: suite)!
