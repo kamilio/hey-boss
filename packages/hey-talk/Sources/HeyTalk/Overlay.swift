@@ -130,8 +130,9 @@ final class Overlay {
     private let wave = WaveView()
     private let resultIcon = NSImageView()
     private let chatButton = NSButton()
-    private let listenPause = NSButton()
+    private let conversationPause = NSButton()
     var onPauseListening: ((Bool) -> Void)?
+    var onPausePlayback: ((Bool) -> Void)?
     private var hover = false
     private let editSpelling = NSButton()
     private var addedTerm: String?
@@ -287,10 +288,10 @@ final class Overlay {
         chatButton.toolTip = "Start conversation"; chatButton.setAccessibilityLabel("Start conversation")
         chatButton.target = self; chatButton.action = #selector(startConversation)
         pillContent.addSubview(chatButton)
-        listenPause.isBordered = false; listenPause.imagePosition = .imageOnly
-        listenPause.contentTintColor = TalkDesign.active
-        listenPause.target = self; listenPause.action = #selector(pauseListening)
-        listenPause.isHidden = true; pillContent.addSubview(listenPause)
+        conversationPause.title = ""; conversationPause.isBordered = false; conversationPause.imagePosition = .imageOnly
+        conversationPause.contentTintColor = TalkDesign.active
+        conversationPause.target = self; conversationPause.action = #selector(pauseConversation)
+        conversationPause.isHidden = true; pillContent.addSubview(conversationPause)
         connecting.font = .systemFont(ofSize: 12, weight: .medium)
         connecting.textColor = .secondaryLabelColor
         connecting.isHidden = true
@@ -421,7 +422,7 @@ final class Overlay {
         conversation = state
         guard let state else { update(.idle); return }
         let name = state["phase"] as? String
-        let busy = ["decoding", "thinking", "starting"].contains(name) && state["approval"] as? Bool != true
+        let busy = ["decoding", "thinking", "starting"].contains(name) && state["approval"] as? Bool != true && state["playbackPaused"] as? Bool != true
         let next: Phase = name == "recording" ? .recording : busy ? .processing : .idle
         clearStatus(); clearNotice()
         update(next, waitingForAudio: false)
@@ -442,6 +443,8 @@ final class Overlay {
             let symbol: String
             switch (conversation["phase"] as? String, conversation["message"] as? String) {
             case _ where conversation["approval"] as? Bool == true: symbol = "hand.raised.fill"
+            case _ where conversation["listeningPaused"] as? Bool == true: symbol = "mic.slash"
+            case _ where conversation["playbackPaused"] as? Bool == true: symbol = "pause.fill"
             case (_, "Listening paused"), (_, "Microphone muted"), ("idle", _): symbol = "mic.slash"
             case (_, "Paused"): symbol = "pause.fill"
             case ("speaking", _): symbol = "speaker.wave.2.fill"
@@ -500,6 +503,7 @@ final class Overlay {
         }
     }
     private func showPasteWait(_ instruction: String) {
+        guard conversation == nil else { return }
         update(.idle); clearNotice(); clearStatus()
         let view = PasteWaitView(instruction: instruction) { [weak self] in self?.onCancelPaste?() }
         pasteWait = view; pillContent.addSubview(view)
@@ -599,9 +603,9 @@ final class Overlay {
         onEditVocabulary?(addedTerm)
     }
     @objc private func showHistory() { onShowHistory?() }
-    @objc private func pauseListening() {
-        guard let paused = conversation?["listeningPaused"] as? Bool else { return }
-        onPauseListening?(!paused)
+    @objc private func pauseConversation() {
+        if let paused = conversation?["playbackPaused"] as? Bool { onPausePlayback?(!paused) }
+        else if let paused = conversation?["listeningPaused"] as? Bool { onPauseListening?(!paused) }
     }
     @objc private func startConversation() { onStartConversation?() }
     @objc private func openTranscript() { onOpenTranscript?() }
@@ -610,8 +614,8 @@ final class Overlay {
     private func updateModeAppearance() {
         if let conversation {
             let recording = ["listening", "recording"].contains(conversation["phase"] as? String)
-            let color = conversation["approval"] as? Bool == true ? NSColor.systemOrange : recording ? TalkDesign.active : TalkDesign.accent
-            chatIcon.contentTintColor = conversation["listeningPaused"] as? Bool == true ? .secondaryLabelColor : color
+            let color = conversation["approval"] as? Bool == true ? NSColor.systemOrange : conversation["listeningPaused"] as? Bool == true ? .secondaryLabelColor : recording ? TalkDesign.active : TalkDesign.accent
+            chatIcon.contentTintColor = color
             pillContent.accent = color; identity.color = color; wave.color = color
             autoHalo.isHidden = true
             pillContent.toolTip = (conversation["detail"] as? String ?? "") + " · " + (conversation["action"] as? String ?? "") + " · Separate dictation: Hyper+R"
@@ -664,12 +668,13 @@ final class Overlay {
         let statusWidth = labelX + connecting.frame.width + 12
         let leftExtension = confirmation.isHidden ? 0 : ceil(confirmation.frame.width) + 26 + (editSpelling.isHidden ? 0 : 26)
         let rightExtension = closingStatus ? 0 : status?.frame.width ?? 0
-        let pause = conversation?["listeningPaused"] as? Bool
-        listenPause.isHidden = pause == nil
+        let playbackPause = conversation?["playbackPaused"] as? Bool
+        let pause = playbackPause ?? conversation?["listeningPaused"] as? Bool
+        conversationPause.isHidden = pause == nil
         if let pause {
-            let action = pause ? "Resume listening" : "Pause listening"
-            listenPause.image = NSImage(systemSymbolName: pause ? "play.fill" : "pause.fill", accessibilityDescription: nil)
-            listenPause.toolTip = action; listenPause.setAccessibilityLabel(action)
+            let action = playbackPause != nil ? (pause ? "Resume reply" : "Pause reply") : (pause ? "Resume listening" : "Pause listening")
+            conversationPause.image = NSImage(systemSymbolName: pause ? "play.fill" : "pause.fill", accessibilityDescription: nil)
+            conversationPause.toolTip = action; conversationPause.setAccessibilityLabel(action)
         }
         let showChat = hover && canRevealChat
         chatButton.isEnabled = showChat
@@ -734,7 +739,7 @@ final class Overlay {
         let contentWidth = size.width - (pause == nil ? 0 : 32)
         let contentOrigin = leftExtension + (contentWidth - (showConnecting ? statusWidth : TalkDesign.recordingSize.width)) / 2
         let markX = expanded || showConnecting ? contentOrigin + 9 : leftExtension + (showChat ? 13 : (contentWidth - 22) / 2)
-        listenPause.frame = NSRect(x: leftExtension + contentWidth - 3, y: 1, width: 32, height: 34)
+        conversationPause.frame = NSRect(x: leftExtension + contentWidth - 3, y: 1, width: 32, height: 34)
         chatIcon.frame = NSRect(x: markX + 2, y: 9, width: 18, height: 18)
         chatSpinner.frame = NSRect(x: markX + 3, y: 10, width: 16, height: 16)
         chatButton.frame = NSRect(x: 44, y: 3, width: 32, height: 30)
@@ -832,7 +837,7 @@ final class Overlay {
         layout(animated: true)
     }
     func showStatus(_ message: String) {
-        guard enabled, pasteWait == nil, notice == nil else { return }
+        guard enabled, conversation == nil, pasteWait == nil, notice == nil else { return }
         clearStatus()
         let dismiss = { [weak self] in
             guard let self, !closingStatus else { return }
@@ -882,7 +887,7 @@ final class Overlay {
         showActivity(message, failed: failed)
     }
     func showActivity(_ message: String, failed: Bool, term: String? = nil) {
-        guard enabled, pasteWait == nil, notice == nil else { return }
+        guard enabled, conversation == nil, pasteWait == nil, notice == nil else { return }
         clearNotice()
         confirmation.stringValue = message
         confirmation.sizeToFit()

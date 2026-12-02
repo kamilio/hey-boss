@@ -4,6 +4,30 @@ import TalkCore
 @testable import HeyTalk
 
 final class AudioTests: XCTestCase {
+    func testConversationDictationShowsTheSameSubmitPreferenceAsTheShortcut() throws {
+        func record(fromConversation: Bool) throws -> String {
+            let rig = try CaptureRig(buffer: firstBuffer())
+            let service = TalkService(headless: true, capture: rig.capture()) { request in
+                switch request["command"] as? String {
+                case "conversation_pause": return ["status": "ok", "pause_id": UUID().uuidString]
+                case "conversation_resume": return ["status": "ok", "conversation": ["active": false]]
+                default: return nil
+                }
+            }
+            func value(_ command: String, _ key: String) -> Any? {
+                var result: [String: Any] = [:]
+                service.command(["command": command]) { result = $0 }
+                return result[key]
+            }
+            if fromConversation { service.applyConversation(["active": true, "phase": "listening", "message": "Listening"]) }
+            service.handleShortcut(.toggle(.submit))
+            defer { service.command(["command": "cancel"]) { _ in } }
+            eventually { value("status", "microphone_ready") as? Bool == true }
+            return try XCTUnwrap(value("deck", "submit") as? String)
+        }
+        XCTAssertEqual(try record(fromConversation: true), try record(fromConversation: false))
+    }
+
     func testDictationReturnsMicrophoneToListeningAndSpeakingConversation() throws {
         guard let binary = ProcessInfo.processInfo.environment["HEY_BOSS_HANDOFF_TEST_BINARY"] else {
             throw XCTSkip("Run via tools/conversation_checks.sh with the desktop audit binary")

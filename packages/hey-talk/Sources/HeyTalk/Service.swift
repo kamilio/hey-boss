@@ -95,8 +95,8 @@ final class TalkService: NSObject, NSApplicationDelegate {
         catch { fputs("hey-talk: \(error.localizedDescription)\n", stderr); NSApp.terminate(nil); return }
         server.deckSnapshot = { [weak self] in self?.deckSnapshot() ?? [:] }
         server.handle = { [weak self] request, reply in self?.command(request, reply: reply) }
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(conversationChanged(_:)), name: .init("local.hey-boss.conversation"), object: "local.hey-boss.desktop")
-        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(conversationChanged(_:)), name: .init("local.hey-boss.conversation"), object: "local.hey-boss.desktop", suspensionBehavior: .deliverImmediately)
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification, NSWorkspace.didActivateApplicationNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(conversationAppChanged(_:)), name: name, object: nil)
         }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(updateSubmitIndicator),
@@ -203,7 +203,6 @@ final class TalkService: NSObject, NSApplicationDelegate {
         vocabularyTimer.setEventHandler { [weak self] in self?.refreshVocabulary() }
         vocabularyTimer.resume(); self.vocabularyTimer = vocabularyTimer
         showOverlay(overlayEnabled)
-        refreshConversation()
         applyAutoMode()
         if CommandLine.arguments.contains("--show-history") { showHistory() }
         for number in [SIGTERM, SIGINT] {
@@ -212,6 +211,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
             source.setEventHandler { NSApp.terminate(nil) }; source.resume(); signals.append(source)
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.cancel(keepMicrophoneWarm: false) }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.refreshConversation() }
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard pausedConversation != nil || switchingToDictation else { return .terminateNow }
@@ -307,7 +307,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
     }
     @objc private func conversationAppChanged(_ notification: Notification) {
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              app.bundleIdentifier == "local.hey-boss.desktop" else { return }
+              ["local.hey-boss.desktop", "local.hey-boss.chats"].contains(app.bundleIdentifier) else { return }
         refreshConversation()
     }
     private func refreshConversation() {
@@ -373,7 +373,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
                 self.pausedConversation = pause
                 if self.quitAfterHandoff { self.returnMicrophoneToConversation(); return }
                 self.applyConversation(nil)
-                self.start(showOverlay: self.overlayEnabled, paste: true) { result in
+                self.start(showOverlay: self.overlayEnabled, paste: true, pressEnter: true) { result in
                     if result["ok"] as? Bool != true { self.returnMicrophoneToConversation() }
                 }
             }
@@ -464,6 +464,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
             view.onShowHistory = { [weak self] in self?.showHistory() }
             view.onStartConversation = { [weak self] in self?.startConversation() }
             view.onPauseListening = { [weak self] paused in self?.controlConversation(paused ? "pause_listening" : "resume_listening") }
+            view.onPausePlayback = { [weak self] paused in self?.controlConversation(paused ? "pause_reply" : "resume_reply") }
             view.onOpenTranscript = { [weak self] in
                 guard let self else { return }
                 if let desktop = NSRunningApplication.runningApplications(withBundleIdentifier: "local.hey-boss.desktop").first {
@@ -491,8 +492,10 @@ final class TalkService: NSObject, NSApplicationDelegate {
             view.setAutoMode(autoSettings.enabled)
             view.setCorrection(correctionSettings.enabled)
             overlay = view
+            view.showConversation(conversation)
         }
         overlayEnabled = show; overlay?.show(show)
+        refreshConversation()
         overlayMenuItem?.title = show ? "Hide Pill" : "Show Pill"
         updateStatusTooltip()
         DispatchQueue.main.async { [weak self] in self?.updateSubmitIndicator() }

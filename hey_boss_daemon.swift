@@ -5705,6 +5705,7 @@ final class AgentsOverview: NSObject, NSTableViewDataSource, NSTableViewDelegate
         if action == "dictation_busy" { chat.stop("Finish dictating before starting voice chat.") }
         else if action == "stop" { chat.stop("Microphone off") }
         else if action == "pause_listening" || action == "resume_listening" { chat.setListeningPaused(action == "pause_listening", source: source) }
+        else if action == "pause_reply" || action == "resume_reply" { chat.setPlaybackPaused(action == "pause_reply", source: source) }
         else if action == "interrupt" { chat.listenForNextTurn() }
         else { chat.toggle() }
         return true
@@ -8039,9 +8040,16 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         renderNextPassage()
     }
     private var paused = false
-    func pause() { paused = true; if player.engine != nil { player.pause() } }
+    func pause() {
+        guard !paused else { return }
+        // The native player's reported time can reset briefly when paused.
+        if schedulePassage != nil { parkedFrame = playbackFrame }
+        paused = true
+        if player.engine != nil { player.pause() }
+    }
     func resume() {
         guard paused else { return }
+        if let parkedFrame { playedThrough = max(playedThrough, parkedFrame); self.parkedFrame = nil }
         paused = false
         if engine.isRunning && passages.first?.deliver != nil { player.play() }
     }
@@ -9755,7 +9763,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         if next != .speaking || playbackPaused { caption.orderOut(nil) }
         if next == .idle { sessionLock = nil }
-        phase = next; status.stringValue = micMuted && (next == .listening || next == .recording) ? "Listening paused" : message
+        phase = next; status.stringValue = playbackPaused ? "Paused" : micMuted && (next == .listening || next == .recording) ? "Listening paused" : message
         if let choices = settings.menu.items.first(where: { $0.submenu != nil })?.submenu {
             for choice in choices.items { choice.isEnabled = canSelectModel }
         }
@@ -9793,15 +9801,19 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         var result: [String: Any] = ["active": window.isKeyWindow || phase != .idle, "phase": phase.rawValue,
                 "microphone": !micMuted && (phase == .starting || (audio != nil && audio?.stopped == false)),
                 "approval": approvalSheet != nil,
-                "message": approvalSheet == nil ? label : "Needs approval", "detail": status.stringValue, "action": action, "interrupt": canListenNext && approvalSheet == nil]
+                "message": approvalSheet == nil ? (playbackPaused ? "Paused" : label) : "Needs approval", "detail": status.stringValue, "action": action, "interrupt": canListenNext && approvalSheet == nil]
         if restoreError == nil, !micMuted, audio != nil {
             result["selection_chat"] = selected.uuidString
         }
         if canPauseListening { result["listeningPaused"] = micMuted }
+        if canPausePlayback { result["playbackPaused"] = playbackPaused }
         return result
     }
     private var canPauseListening: Bool {
         pauseID == nil && approvalSheet == nil && audio?.stopped == false && (phase == .listening || phase == .recording)
+    }
+    private var canPausePlayback: Bool {
+        pauseID == nil && approvalSheet == nil && audio?.stopped == false && answering
     }
     func setListeningPaused(_ paused: Bool, source: String = "Hey Boss") {
         guard canPauseListening, micMuted != paused else { return }
@@ -9878,7 +9890,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         muteMic.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         muteMic.toolTip = action; muteMic.setAccessibilityLabel(action)
         muteMic.contentTintColor = micMuted ? .systemOrange : .secondaryLabelColor
-        pauseReply.isHidden = pauseID != nil || phase != .speaking
+        pauseReply.isHidden = !canPausePlayback
         let playbackAction = playbackPaused ? "Resume reply" : "Pause reply"
         pauseReply.image = NSImage(systemSymbolName: playbackPaused ? "play.fill" : "pause.fill", accessibilityDescription: nil)
         pauseReply.toolTip = playbackAction; pauseReply.setAccessibilityLabel(playbackAction)
@@ -9906,11 +9918,14 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         publishVoiceStatus()
     }
     @objc func togglePlayback() {
-        guard let audio, phase == .speaking else { return }
-        playbackPaused.toggle()
-        if playbackPaused { audio.pause(); state(.speaking, "Paused") }
-        else { audio.resume(); state(.speaking, "Speaking"); playNext() }
-        showControlToast?("Hey Boss", playbackPaused ? "Reply paused" : "Reply resumed", playbackPaused ? "pause.fill" : "play.fill", pauseReply)
+        setPlaybackPaused(!playbackPaused)
+    }
+    func setPlaybackPaused(_ paused: Bool, source: String = "Hey Boss") {
+        guard let audio, canPausePlayback, playbackPaused != paused else { return }
+        playbackPaused = paused
+        if playbackPaused { audio.pause(); state(phase, "Paused") }
+        else { audio.resume(); state(phase, phase == .speaking ? "Speaking" : "Thinking…"); playNext() }
+        showControlToast?(source, playbackPaused ? "Reply paused" : "Reply resumed", playbackPaused ? "pause.fill" : "play.fill", pauseReply)
     }
     @objc func toggleMute() {
         guard let audio, !audio.stopped, phase != .starting else { return }
@@ -10055,7 +10070,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         state(.listening, "Listening")
     }
     func receive(_ event: ReviewAudio.Event) {
-        guard pauseID == nil, audio != nil, !micMuted else { return }
+        guard pauseID == nil, audio != nil, !micMuted, !playbackPaused else { return }
         switch event {
         case .began where phase == .listening || phase == .decoding || answering:
             if answering {

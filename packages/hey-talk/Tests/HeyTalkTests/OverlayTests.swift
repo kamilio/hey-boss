@@ -4,6 +4,51 @@ import XCTest
 @testable import HeyTalk
 
 final class OverlayTests: XCTestCase {
+    @MainActor func testConversationReplacesPendingDictationFeedbackWithoutText() async throws {
+        let app = NSApplication.shared, windows = Set(app.windows.map(\.windowNumber))
+        let overlay = Overlay()
+        defer { overlay.show(false) }
+        let panel = try XCTUnwrap(app.windows.first { !windows.contains($0.windowNumber) && $0.title == "Hey Talk — Recording" })
+        func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+        let root = try XCTUnwrap(panel.contentView)
+        let surface = try XCTUnwrap(views(root).first { $0.layer?.sublayers?.contains { $0.name == "ai-disabled" } == true })
+        let retry = Timer(timeInterval: 10, repeats: false) { _ in }
+        defer { retry.invalidate() }
+        overlay.preparing()
+        overlay.waitToPaste("Return to the editor", while: retry)
+        overlay.showStatus("AI correction off")
+        for phase in ["listening", "recording", "thinking", "speaking"] {
+            overlay.showConversation(["phase": phase, "message": phase.capitalized, "action": "Stop voice"])
+            let size = panel.frame.size
+            overlay.showStatus("Auto mode on")
+            overlay.showActivity("Pinned", failed: false)
+            overlay.update(.idle)
+            XCTAssertEqual(panel.frame.size, size)
+            XCTAssertTrue(surface.accessibilityLabel()?.contains(phase.capitalized) == true)
+            XCTAssertFalse(views(root).contains { $0 is NSTextField && !$0.isHiddenOrHasHiddenAncestor })
+        }
+        overlay.showConversation(["phase": "listening", "message": "Listening", "listeningPaused": true])
+        let icon = try XCTUnwrap(views(root).compactMap { $0 as? NSImageView }.first { !$0.isHidden && $0.image?.accessibilityDescription == "Listening" })
+        XCTAssertEqual(icon.contentTintColor, .secondaryLabelColor)
+        try await Task.sleep(nanoseconds: 900_000_000)
+        XCTAssertTrue(surface.accessibilityLabel()?.contains("Listening") == true)
+        XCTAssertFalse(views(root).contains { $0 is NSTextField && !$0.isHiddenOrHasHiddenAncestor }, "Late dictation callbacks must not cover the conversation")
+        overlay.showConversation(nil)
+        XCTAssertTrue(surface.accessibilityLabel()?.contains("Start dictation") == true)
+    }
+
+    @MainActor func testPillCreatedDuringConversationUsesItsCurrentState() throws {
+        let app = NSApplication.shared, windows = Set(app.windows.map(\.windowNumber))
+        let state: [String: Any] = ["active": true, "phase": "listening", "message": "Listening", "action": "Stop voice"]
+        let service = TalkService(headless: true, chatRequest: { _ in ["conversation": state] })
+        service.applyConversation(state)
+        service.command(["command": "overlay", "visible": true]) { _ in }
+        defer { service.command(["command": "overlay", "visible": false]) { _ in } }
+        let panel = try XCTUnwrap(app.windows.first { !windows.contains($0.windowNumber) && $0.title == "Hey Talk — Recording" })
+        func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+        XCTAssertTrue(views(try XCTUnwrap(panel.contentView)).contains { $0.accessibilityLabel()?.contains("Chat · Listening") == true })
+    }
+
     @MainActor func testChatOwnsPillUntilReleasedAndStartupIsImmediate() async throws {
         let app = NSApplication.shared, windows = Set(app.windows.map(\.windowNumber))
         let overlay = Overlay()
@@ -41,6 +86,24 @@ final class OverlayTests: XCTestCase {
             }
         }
         XCTAssertEqual(requests, [true, false, true, false])
+        var playbackRequests: [Bool] = []
+        overlay.onPausePlayback = { playbackRequests.append($0) }
+        overlay.onPauseListening = { _ in XCTFail("Reply pause must preserve playback, not change listening") }
+        for phase in ["thinking", "speaking"] {
+            var position: NSRect?
+            for paused in [false, true] {
+                overlay.showConversation(["phase": phase, "message": paused ? "Paused" : phase.capitalized, "playbackPaused": paused])
+                let label = paused ? "Resume reply" : "Pause reply"
+                let button = try XCTUnwrap(all.compactMap { $0 as? NSButton }.first { !$0.isHidden && $0.accessibilityLabel() == label })
+                let rect = button.convert(button.bounds, to: panel.contentView)
+                XCTAssertTrue(panel.contentView?.hitTest(NSPoint(x: rect.midX, y: rect.midY)) === button)
+                XCTAssertEqual(button.title, "")
+                if let position { XCTAssertEqual(position, rect) }
+                position = rect
+                button.performClick(nil)
+            }
+        }
+        XCTAssertEqual(playbackRequests, [true, false, true, false])
         overlay.showConversation(["phase": "thinking", "message": "Needs approval", "action": "Open chat", "approval": true])
         XCTAssertEqual(overlay.contextMenu().items.map(\.title), ["Open chat", "Stop conversation", "", "Chats", "New Chat"])
         overlay.showConversation(["phase": "speaking", "message": "Speaking", "action": "Stop voice", "interrupt": true])

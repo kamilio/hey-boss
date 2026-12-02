@@ -5495,12 +5495,32 @@ func auditDictationHandoff(_ root: String) {
     precondition(resume(listen) && chat.phase == .listening && audio.engine.isRunning)
     precondition(chat.conversationHistory == [["role": "user", "content": "Keep this message"]])
     chat.state(.thinking, "Thinking")
+    if !peer { chat.setPlaybackPaused(true) }
     chat.event(["Message": ["text": "Start reading this sentence. Continue with several more words so we can check the middle of the passage."]])
     func frame() -> Int { audio.playbackFrame }
+    if !peer {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        precondition(chat.phase == .thinking && !audio.player.isPlaying && chat.voiceStatus["playbackPaused"] as? Bool == true)
+        chat.setPlaybackPaused(false)
+    }
     let deadline = Date().addingTimeInterval(20)
     while frame() < 5000 && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
     precondition(frame() >= 5000 && chat.phase == .speaking)
     let history = chat.rows.map(\.stringValue)
+    if !peer {
+        precondition(chat.voiceStatus["playbackPaused"] as? Bool == false)
+        chat.setPlaybackPaused(true); chat.setPlaybackPaused(true)
+        let pausedFrame = frame()
+        chat.receive(.began); chat.receive(.pcm(Data(count: 640))); chat.receive(.ended)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        precondition(frame() == pausedFrame && !audio.player.isPlaying && chat.phase == .speaking && chat.recording == nil, "Paused frame=\(pausedFrame), now=\(frame()), playing=\(audio.player.isPlaying), phase=\(chat.phase), recording=\(chat.recording != nil)")
+        precondition(chat.voiceStatus["playbackPaused"] as? Bool == true && chat.voiceStatus["message"] as? String == "Paused")
+        chat.setPlaybackPaused(false); chat.setPlaybackPaused(false)
+        let resumed = Date().addingTimeInterval(0.08)
+        while frame() <= pausedFrame && Date() < resumed { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) }
+        precondition(frame() > pausedFrame && frame() - pausedFrame < 4096, "Reply must resume at its paused playback cursor")
+        precondition(chat.rows.map(\.stringValue) == history && chat.voiceStatus["playbackPaused"] as? Bool == false)
+    }
     let speech = pause()
     precondition(!audio.engine.isRunning && !audio.player.isPlaying && speech != listen)
     let parked = frame()
