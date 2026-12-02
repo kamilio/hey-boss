@@ -11994,7 +11994,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         if let failure = imageFailure ?? session.failure { status.stringValue = failure; status.textColor = .systemRed }
         else {
             status.textColor = .tertiaryLabelColor
-            status.stringValue = !imageQueue.isEmpty ? "Attaching image…" : loading ? "Loading…" : session.saving || session.dirty ? (session.launch.skillSession == nil ? "Saving…" : "Saving & syncing…") : (session.launch.skillSession == nil ? "Saved" : session.version > 0 ? "Synced everywhere · previous versions kept" : "Edits sync everywhere · previous versions kept")
+            status.stringValue = !imageQueue.isEmpty ? "Attaching image…" : loading ? "Loading…" : ""
         }
         status.toolTip = status.stringValue
         if closed, !session.dirty, !session.saving { onClose() }
