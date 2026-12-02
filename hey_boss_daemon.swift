@@ -5713,6 +5713,7 @@ final class AgentsOverview: NSObject, NSTableViewDataSource, NSTableViewDelegate
     func currentConversation() -> VoiceConversation {
         let sessions = conversationWindow as? VoiceConversation.Sessions ?? VoiceConversation.Sessions(VoiceConversation(cli: cli ?? "/opt/homebrew/bin/hey-boss"))
         let conversation = sessions.current
+        DesktopRolloutGuard.shared.prepare = { [weak sessions] in sessions?.prepareForRollout() ?? true }
         conversation.showControlToast = { [weak self] source, message, symbol, control in
             guard let self else { return }
             self.toast.show(source, message, symbol: symbol, below: self.statusItem?.button, control: control)
@@ -8574,6 +8575,15 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             chat.chatID = chat.selected; chat.sessions = self; chats[chat.selected] = chat
         }
         var active: [VoiceConversation] { chats.values.filter { $0.sessionLock != nil }.sorted { $0.selected.uuidString < $1.selected.uuidString } }
+        func prepareForRollout() -> Bool {
+            guard chats.values.allSatisfy({ chat in
+                chat.phase == .idle && chat.sessionLock == nil && chat.recording == nil && chat.transcriptionID == nil
+                    && chat.recordedClips.isEmpty && chat.queuedMessages.isEmpty && chat.approvals.isEmpty
+                    && chat.delegateResults.isEmpty && !chat.activities.contains(where: { $0.state == "Running" })
+                    && chat.t3Watcher == nil && chat.pauseID == nil
+            }) else { return false }
+            return chats.values.allSatisfy { $0.save() }
+        }
         func phone(_ request: PhoneRequest) throws -> [String:Any] {
             let source = request.session.flatMap { id in chats.values.first { $0.audio?.phoneSession == id } }
             if ["exchange", "stop"].contains(request.action), let source { return try source.phone(request) }
@@ -12859,19 +12869,28 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
 // Running phone/desktop replies keep their own session locks independently of this one.
 final class DesktopRolloutGuard {
     static let shared = DesktopRolloutGuard()
+    var prepare: (() -> Bool)?
     private var lock: FileHandle?
     private var quietSince = Date()
     private var timer: Timer?
+    private var inputMonitor: Any?
+    private let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Hey Boss/Conversation")
     func start() {
         update()
+        try? Data(String(getpid()).utf8).write(to: folder.appendingPathComponent("rollout-guard-pid"), options: .atomic)
+        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel, .leftMouseDown, .leftMouseDragged, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+            self?.quietSince = Date(); self?.update(); return event
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.update() }
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.update() }
     }
     private func update() {
         if NSApp.isActive || ArtifactEditors.shared.windows.contains(where: { $0.session.dirty }) { quietSince = Date() }
-        if Date().timeIntervalSince(quietSince) >= 60 { lock = nil; return }
+        if Date().timeIntervalSince(quietSince) >= 60 {
+            if lock != nil, prepare?() == false { quietSince = Date(); return }
+            lock = nil; return
+        }
         guard lock == nil else { return }
-        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Hey Boss/Conversation")
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let fd = open(folder.appendingPathComponent("upgrade.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
