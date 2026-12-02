@@ -7090,78 +7090,73 @@ struct ArtifactLibraryDocument: Decodable {
     var updatedDate: Date? { updated_at.map { Date(timeIntervalSince1970: $0 / 1_000) } }
 }
 
-final class ArtifactDocumentRow: NSButton {
-    let document: ArtifactLibraryDocument
-    var open: () -> Void = {}
+final class ArtifactDocumentRow: NSTableCellView {
+    var document: ArtifactLibraryDocument? { didSet {
+        let date = document?.updatedDate.map { $0.formatted(date: .abbreviated, time: .omitted) } ?? ""
+        let excerpt = (document?.preview ?? "").components(separatedBy: .newlines).filter { !$0.isEmpty }.joined(separator: " ")
+        detail = [date, excerpt].filter { !$0.isEmpty }.joined(separator: "  ·  ")
+        toolTip = document?.title; setAccessibilityLabel(document?.title); needsDisplay = true
+    } }
+    private var detail = ""
     override var isFlipped: Bool { true }
-    init(_ document: ArtifactLibraryDocument) {
-        self.document = document
-        super.init(frame: .zero)
-        title = ""; isBordered = false; setButtonType(.momentaryChange)
-        target = self; action = #selector(activate)
-        setAccessibilityLabel(document.title)
-        setAccessibilityHelp(document.preview ?? "Open document")
-        toolTip = document.title
-    }
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    @objc func activate() { open() }
     override func draw(_ dirtyRect: NSRect) {
-        if isHighlighted {
-            NSColor.controlAccentColor.withAlphaComponent(0.08).setFill()
-            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).fill()
-        }
-        NSColor.separatorColor.withAlphaComponent(0.4).setFill()
-        NSRect(x: 44, y: bounds.height - 1, width: bounds.width - 44, height: 0.5).fill()
+        guard let document else { return }
         let icon = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)!
-            .withSymbolConfiguration(.init(paletteColors: [.secondaryLabelColor]))!
-        icon.draw(in: NSRect(x: 12, y: 20, width: 16, height: 20), from: .zero, operation: .sourceOver, fraction: 0.8, respectFlipped: true, hints: nil)
+            .withSymbolConfiguration(.init(paletteColors: [.labelColor.withAlphaComponent(0.65)]))!
+        icon.draw(in: NSRect(x: 12, y: 18, width: 18, height: 22), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         func label(_ value: String, _ rect: NSRect, _ font: NSFont, _ color: NSColor) {
-            let style = NSMutableParagraphStyle(); style.lineBreakMode = .byWordWrapping; style.lineSpacing = 3
-            (value as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
+            let style = NSMutableParagraphStyle(); style.lineBreakMode = .byTruncatingTail
+            (value as NSString).draw(in: rect, withAttributes: [.font: font, .foregroundColor: color, .paragraphStyle: style])
         }
-        label(document.title, NSRect(x: 44, y: 17, width: bounds.width - 168, height: 40), .systemFont(ofSize: 15, weight: .semibold), .labelColor)
-        label(document.preview ?? "", NSRect(x: 44, y: 62, width: bounds.width - 60, height: 36), .systemFont(ofSize: 13), .secondaryLabelColor)
-        let date = document.updatedDate.map { $0.formatted(date: .abbreviated, time: .omitted) } ?? ""
-        label(date, NSRect(x: bounds.width - 112, y: 20, width: 104, height: 18), .systemFont(ofSize: 11), .tertiaryLabelColor)
+        label(document.title, NSRect(x: 46, y: 10, width: bounds.width - 62, height: 20), .systemFont(ofSize: 14, weight: .medium), .labelColor)
+        label(detail, NSRect(x: 46, y: 33, width: bounds.width - 62, height: 18), .systemFont(ofSize: 12), .secondaryLabelColor)
     }
 }
 
-final class ArtifactLibraryList: NSView {
-    override var isFlipped: Bool { true }
-}
-
-final class ArtifactLibraryView: NSView {
+final class ArtifactLibraryView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     let heading = NSTextField(labelWithString: "Documents")
     let subtitle = NSTextField(labelWithString: "")
-    let create = NSButton(title: "New document", target: nil, action: nil)
     let scroll = NSScrollView()
-    let list = ArtifactLibraryList()
+    let list = NSTableView()
     let message = NSTextField(labelWithString: "Loading documents…")
     let detail = NSTextField(wrappingLabelWithString: "")
     let retry = NSButton(title: "Try again", target: nil, action: nil)
     let more = NSButton(title: "Load more documents", target: nil, action: nil)
-    var rows: [ArtifactDocumentRow] = []
+    var documents: [ArtifactLibraryDocument] = []
+    var open: (String) -> Void = { _ in }
     override var isFlipped: Bool { true }
     override init(frame: NSRect) {
         super.init(frame: frame)
-        heading.font = .systemFont(ofSize: 22, weight: .semibold)
-        subtitle.font = .systemFont(ofSize: 13); subtitle.textColor = .secondaryLabelColor; subtitle.lineBreakMode = .byTruncatingMiddle
-        create.bezelStyle = .rounded; create.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil); create.imagePosition = .imageLeading
+        heading.font = .systemFont(ofSize: 24, weight: .semibold)
+        subtitle.font = .systemFont(ofSize: 12); subtitle.textColor = .secondaryLabelColor
+        let column = NSTableColumn(identifier: .init("document")); list.addTableColumn(column)
+        list.headerView = nil; list.rowHeight = 64; list.intercellSpacing = .zero
+        list.style = .plain; list.backgroundColor = .clear; list.focusRingType = .none
+        list.dataSource = self; list.delegate = self; list.target = self; list.action = #selector(activate)
+        list.setAccessibilityLabel("Documents"); list.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         scroll.documentView = list; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.drawsBackground = false
-        scroll.scrollerStyle = .overlay; scroll.verticalLineScroll = 32
+        scroll.scrollerStyle = .overlay; scroll.wantsLayer = true
         message.font = .systemFont(ofSize: 17, weight: .medium); message.alignment = .center
         detail.font = .systemFont(ofSize: 13); detail.textColor = .secondaryLabelColor; detail.alignment = .center
         retry.bezelStyle = .rounded; retry.isHidden = true
-        more.bezelStyle = .rounded; more.isHidden = true; list.addSubview(more)
-        [heading, subtitle, create, scroll, message, detail, retry].forEach { addSubview($0) }
+        more.bezelStyle = .inline; more.isHidden = true
+        [heading, subtitle, scroll, message, detail, retry, more].forEach { addSubview($0) }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func draw(_ dirtyRect: NSRect) { NSColor.textBackgroundColor.setFill(); bounds.fill() }
+    func numberOfRows(in tableView: NSTableView) -> Int { documents.count }
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let id = NSUserInterfaceItemIdentifier("document")
+        let cell = list.makeView(withIdentifier: id, owner: self) as? ArtifactDocumentRow ?? ArtifactDocumentRow(frame: .zero)
+        cell.identifier = id; cell.document = documents[row]; return cell
+    }
+    @objc func activate() { if documents.indices.contains(list.selectedRow) { open(documents[list.selectedRow].id) } }
     func update(_ documents: [ArtifactLibraryDocument], project: String, query: String, loading: Bool, failed: Bool, hasMore: Bool, open: @escaping (String) -> Void) {
-        rows.forEach { $0.removeFromSuperview() }
-        rows = documents.map { document in let row = ArtifactDocumentRow(document); row.open = { open(document.id) }; list.addSubview(row); return row }
-        subtitle.stringValue = project + (loading ? " · Loading…" : failed || project.isEmpty ? "" : " · \(documents.count)\(hasMore ? "+" : "") \(documents.count == 1 ? "document" : "documents")")
-        create.isEnabled = !project.isEmpty
+        let position = scroll.contentView.bounds.origin
+        self.documents = documents; self.open = open; list.reloadData()
+        scroll.contentView.scroll(to: position)
+        heading.stringValue = project.isEmpty ? "Documents" : project
+        subtitle.stringValue = loading ? "Loading…" : failed || project.isEmpty ? "" : "\(documents.count)\(hasMore ? "+" : "") \(documents.count == 1 ? "document" : "documents")"
         let empty = documents.isEmpty
         message.isHidden = !empty; detail.isHidden = !empty; scroll.isHidden = empty; retry.isHidden = !failed || !empty
         more.isHidden = !hasMore || empty; more.isEnabled = !loading
@@ -7173,26 +7168,41 @@ final class ArtifactLibraryView: NSView {
     }
     override func layout() {
         super.layout()
-        let margin = max(24, (bounds.width - 860) / 2), width = max(1, bounds.width - margin * 2)
-        heading.frame = NSRect(x: margin, y: 28, width: width - 150, height: 30)
-        subtitle.frame = NSRect(x: margin, y: 63, width: width, height: 20)
-        create.frame = NSRect(x: margin + width - 146, y: 28, width: 146, height: 30)
-        scroll.frame = NSRect(x: margin, y: 108, width: width, height: max(0, bounds.height - 124))
-        scroll.tile()
-        // A legacy scrollbar consumes width only after the document's height is
-        // known. Retile before the second pass so resizing never clips a row.
-        for _ in 0..<2 {
-            let available = scroll.contentSize.width
-            for (index, row) in rows.enumerated() { row.frame = NSRect(x: 0, y: CGFloat(index) * 112, width: available, height: 112) }
-            let bottom = CGFloat(rows.count) * 112 + 16
-            more.frame = NSRect(x: (available - 230) / 2, y: bottom, width: 230, height: 32)
-            list.frame = NSRect(x: 0, y: 0, width: available, height: max(scroll.contentSize.height, bottom + (more.isHidden ? 0 : 48)))
-            scroll.tile()
-        }
-        let top = min(270, max(205, bounds.height * 0.4))
+        let margin = max(24, (bounds.width - 800) / 2), width = max(1, bounds.width - margin * 2)
+        heading.frame = NSRect(x: margin + 12, y: 24, width: width - 24, height: 32)
+        subtitle.frame = NSRect(x: margin + 12, y: 63, width: width - 24, height: 18)
+        scroll.frame = NSRect(x: margin, y: 100, width: width, height: max(0, bounds.height - 116 - (more.isHidden ? 0 : 36)))
+        more.frame = NSRect(x: margin, y: bounds.height - 44, width: width, height: 28)
+        let top = min(270, max(155, bounds.height * 0.4))
         message.frame = NSRect(x: margin, y: top, width: width, height: 30)
         detail.frame = NSRect(x: margin + 12, y: top + 44, width: width - 24, height: 48)
         retry.frame = NSRect(x: (bounds.width - 100) / 2, y: top + 104, width: 100, height: 32)
+    }
+}
+
+/// Persist only navigation metadata. Drafts and document bodies stay in their own store.
+final class ArtifactRecentDocuments {
+    static let changed = Notification.Name("ArtifactRecentDocumentsChanged")
+    let file: URL
+    init(root: URL) { file = root.appendingPathComponent("recent-documents.json") }
+    func read() -> [ArtifactLaunch] {
+        guard let data = try? Data(contentsOf: file), let entries = try? JSONDecoder().decode([ArtifactLaunch].self, from: data) else { return [] }
+        return entries
+    }
+    static func same(_ lhs: ArtifactLaunch, _ rhs: ArtifactLaunch) -> Bool {
+        if let file = lhs.file { return file == rhs.file }
+        return rhs.file == nil && lhs.id == rhs.id && lhs.project == rhs.project && lhs.host == rhs.host
+    }
+    func record(_ launch: ArtifactLaunch, title: String) {
+        guard launch.file != nil || !(launch.id ?? "").isEmpty else { return }
+        let entry = ArtifactLaunch(project: launch.project, id: launch.file == nil ? launch.id : nil, host: launch.file == nil ? launch.host : nil, title: title, file: launch.file)
+        var entries = read(); entries.removeAll { Self.same($0, entry) }; entries.insert(entry, at: 0)
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try JSONEncoder().encode(Array(entries.prefix(100))).write(to: file, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            NotificationCenter.default.post(name: Self.changed, object: file)
+        } catch { NSLog("Could not save recent documents: %@", error.localizedDescription) }
     }
 }
 
@@ -11466,7 +11476,10 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     let table = NSTableView()
     let libraryScroll = NSScrollView()
     let libraryHeader = NSStackView()
-    let librarySpacer = NSView()
+    let recentEmpty = NSTextField(labelWithString: "Opened documents appear here")
+    let history: ArtifactRecentDocuments
+    var recentDocuments: [ArtifactLaunch] = []
+    var updatingRecentDocuments = false
     let status = NSTextField(labelWithString: "Loading…")
     let outline = NSMenuToolbarItem(itemIdentifier: .init("outline"))
     let modes = NSToolbarItem(itemIdentifier: .init("reading"))
@@ -11510,6 +11523,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     let quickView: Bool
     let present: Bool
     init(launch: ArtifactLaunch, journalRoot: URL, cli: String? = nil, present: Bool = true, quickView: Bool = false) {
+        history = ArtifactRecentDocuments(root: journalRoot)
         session = ArtifactEditingSession(launch: launch, journalRoot: journalRoot)
         backend = ArtifactBackend(launch, cli: cli)
         libraryProject = launch.project
@@ -11544,6 +11558,8 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         window.delegate = self
         session.changed = { [weak self] in self?.updateStatus() }
         session.writer = { [weak self] request, completion in self?.write(request, completion: completion) }
+        NotificationCenter.default.addObserver(self, selector: #selector(refreshRecentDocuments), name: ArtifactRecentDocuments.changed, object: nil)
+        refreshRecentDocuments()
         load()
     }
     func buildUI() {
@@ -11553,43 +11569,55 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         let sideController = NSViewController(), main = NSViewController()
         sideController.view = sidebar; main.view = paper
         let library = NSSplitViewItem(sidebarWithViewController: sideController)
-        library.minimumThickness = 200; library.maximumThickness = 320; library.preferredThicknessFraction = 0.25
+        library.minimumThickness = 230; library.maximumThickness = 330; library.preferredThicknessFraction = 0.25
         library.canCollapse = true
         let content = NSSplitViewItem(viewController: main); content.minimumThickness = 460
         split.addSplitViewItem(library); split.addSplitViewItem(content)
         window.contentViewController = split
-        let libraryTitle = NSTextField(labelWithString: "Library")
-        libraryTitle.font = .systemFont(ofSize: 12, weight: .semibold); libraryTitle.textColor = .secondaryLabelColor
-        search.placeholderString = "Search notes"; search.delegate = self; search.controlSize = .regular
-        search.toolTip = "Quick switch (⌘P)"
-        projectPicker.addItem(withTitle: libraryProject == "global" ? "Choose a project" : libraryProject.components(separatedBy: "/").last?.replacingOccurrences(of: "named:", with: "") ?? libraryProject)
+        let libraryTitle = NSTextField(labelWithString: "Recent")
+        libraryTitle.font = .systemFont(ofSize: 11, weight: .medium); libraryTitle.textColor = .secondaryLabelColor
+        search.placeholderString = "Search"; search.delegate = self; search.controlSize = .regular
+        search.focusRingType = .none; search.isBezeled = false; search.drawsBackground = false
+        search.toolTip = "Search documents (⌘P)"
+        projectPicker.addItem(withTitle: libraryProject == "global" ? "Choose a project" : libraryProject)
         projectPicker.selectedItem?.representedObject = libraryProject
         projectPicker.target = self; projectPicker.action = #selector(selectProject)
-        projectPicker.setAccessibilityLabel("Project"); projectPicker.toolTip = libraryProject == "global" ? nil : libraryProject
-        projectPicker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let home = NSButton(title: "All documents", target: self, action: #selector(returnToLibrary))
-        home.bezelStyle = .accessoryBar; home.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil); home.imagePosition = .imageLeading
-        let new = NSButton(image: NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: "New note")!, target: self, action: #selector(newDocument))
-        new.isBordered = false; new.toolTip = "New note (⌘N)"
-        let header = libraryHeader
-        [libraryTitle, NSView(), new].forEach { header.addArrangedSubview($0) }; header.spacing = 8
-        let open = NSButton(title: "Open Markdown…", target: self, action: #selector(openFile))
-        open.bezelStyle = .accessoryBar; open.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil); open.imagePosition = .imageLeading
-        open.toolTip = "Open Markdown (⌘O)"
+        projectPicker.setAccessibilityLabel("Project"); projectPicker.toolTip = "Choose project"
+        projectPicker.isBordered = false; projectPicker.imagePosition = .imageOnly
+        projectPicker.itemArray.forEach { $0.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil) }
+        let home = NSButton(title: "Documents", target: self, action: #selector(returnToLibrary))
+        home.isBordered = false; home.alignment = .left; home.font = .systemFont(ofSize: 14, weight: .medium)
+        home.image = NSImage(systemSymbolName: "square.grid.2x2", accessibilityDescription: nil); home.imagePosition = .imageLeading
+        let new = NSButton(image: NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: "New document")!, target: self, action: #selector(newDocument))
+        let open = NSButton(image: NSImage(systemSymbolName: "folder.badge.plus", accessibilityDescription: "Open file")!, target: self, action: #selector(openFile))
+        new.toolTip = "New document (⌘N)"; open.toolTip = "Open file (⌘O)"
+        for button in [new, open] {
+            button.isBordered = false; button.contentTintColor = .secondaryLabelColor
+            button.widthAnchor.constraint(equalToConstant: 28).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        }
+        let navigation = NSStackView(views: [home, NSView(), open]); navigation.spacing = 6
+        let controls = NSStackView(views: [search, projectPicker, new]); controls.spacing = 4
+        projectPicker.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        search.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        search.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        libraryHeader.addArrangedSubview(libraryTitle)
         let column = NSTableColumn(identifier: .init("title")); column.resizingMask = .autoresizingMask; table.addTableColumn(column)
-        table.headerView = nil; table.rowHeight = 46; table.style = .sourceList; table.backgroundColor = .clear
+        table.headerView = nil; table.rowHeight = 40; table.style = .plain; table.backgroundColor = .clear
+        table.intercellSpacing = NSSize(width: 0, height: 1); table.focusRingType = .none
         table.dataSource = self; table.delegate = self; table.target = self; table.doubleAction = #selector(openSelection)
-        table.setAccessibilityLabel("Notes")
+        table.setAccessibilityLabel("Recently opened documents")
         libraryScroll.documentView = table; libraryScroll.hasVerticalScroller = true; libraryScroll.autohidesScrollers = true; libraryScroll.drawsBackground = false
-        libraryScroll.scrollerStyle = .overlay; libraryScroll.verticalScroller?.controlSize = .small
-        librarySpacer.isHidden = true
-        let side = NSStackView(views: [projectPicker, search, home, header, libraryScroll, librarySpacer, open])
-        side.orientation = .vertical; side.alignment = .leading; side.spacing = 16; side.translatesAutoresizingMaskIntoConstraints = false
+        libraryScroll.scrollerStyle = .overlay; libraryScroll.wantsLayer = true
+        recentEmpty.font = .systemFont(ofSize: 11); recentEmpty.textColor = .secondaryLabelColor
+        let side = NSStackView(views: [navigation, controls, libraryHeader, recentEmpty, libraryScroll])
+        side.orientation = .vertical; side.alignment = .leading; side.spacing = 12; side.translatesAutoresizingMaskIntoConstraints = false
         sidebar.addSubview(side)
         NSLayoutConstraint.activate([
-            side.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 16), side.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -16),
-            side.topAnchor.constraint(equalTo: sidebar.safeAreaLayoutGuide.topAnchor, constant: 16), side.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -16),
-            projectPicker.widthAnchor.constraint(equalTo: side.widthAnchor), search.widthAnchor.constraint(equalTo: side.widthAnchor), header.widthAnchor.constraint(equalTo: side.widthAnchor), libraryScroll.widthAnchor.constraint(equalTo: side.widthAnchor)
+            side.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 8), side.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -8),
+            side.topAnchor.constraint(equalTo: sidebar.safeAreaLayoutGuide.topAnchor, constant: 8), side.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -8),
+            navigation.widthAnchor.constraint(equalTo: side.widthAnchor), controls.widthAnchor.constraint(equalTo: side.widthAnchor), libraryHeader.widthAnchor.constraint(equalTo: side.widthAnchor), libraryScroll.widthAnchor.constraint(equalTo: side.widthAnchor),
+            navigation.heightAnchor.constraint(equalToConstant: 32)
         ])
         recovery.target = self; recovery.action = #selector(exportCopy); recovery.toolTip = "Export your current text as Markdown (⌘⇧S)"
         reload.target = self; reload.action = #selector(reloadDocument); reload.toolTip = "Load the latest saved revision; a recovery copy keeps unsent edits"
@@ -11620,7 +11648,6 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             gallery.leadingAnchor.constraint(equalTo: paper.leadingAnchor), gallery.trailingAnchor.constraint(equalTo: paper.trailingAnchor),
             gallery.topAnchor.constraint(equalTo: paper.safeAreaLayoutGuide.topAnchor), gallery.bottomAnchor.constraint(equalTo: paper.bottomAnchor)
         ])
-        gallery.create.target = self; gallery.create.action = #selector(newDocument)
         gallery.retry.target = self; gallery.retry.action = #selector(retryLibrary)
         gallery.more.target = self; gallery.more.action = #selector(moreDocuments)
         [scroll, readerScroll, htmlReader.container, footer, reviewBar].forEach { $0.translatesAutoresizingMaskIntoConstraints = false; page.addSubview($0) }
@@ -11657,7 +11684,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             footer.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: 36), footer.trailingAnchor.constraint(equalTo: page.trailingAnchor, constant: -36), footer.bottomAnchor.constraint(equalTo: page.bottomAnchor, constant: -12)
         ])
         window.setContentSize(NSSize(width: 960, height: 740))
-        window.contentView?.layoutSubtreeIfNeeded(); split.splitView.setPosition(240, ofDividerAt: 0)
+        window.contentView?.layoutSubtreeIfNeeded(); split.splitView.setPosition(264, ofDividerAt: 0)
         if quickView { split.splitViewItems.first?.isCollapsed = true } else { toggleFocus() }
         // AppKit prepares its overdraw region ahead of scrolling. Styling on
         // every bounds notification changes line heights during the gesture.
@@ -11789,6 +11816,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         }
     }
     func loaded(read: Bool = false) {
+        history.record(session.launch, title: session.title)
         gallery.isHidden = true; page.isHidden = false; setDocumentControls(true)
         loading = false; titleField.stringValue = session.title; titleField.isEditable = session.launch.file == nil
         highlightedCharacters.removeAll()
@@ -12142,6 +12170,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             return
         }
         if notification.object as? NSSearchField === search {
+            refreshRecentDocuments()
             searchTimer?.invalidate(); searchTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in self?.refreshLibrary() }
         } else if notification.object as? NSTextField === titleField {
             session.change(title: titleField.stringValue, body: text.string)
@@ -12477,6 +12506,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
                     self.projectPicker.addItem(withTitle: self.libraryProject)
                     self.projectPicker.lastItem?.representedObject = self.libraryProject
                 }
+                self.projectPicker.itemArray.forEach { $0.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil) }
                 self.projectPicker.select(self.projectPicker.itemArray.first { $0.representedObject as? String == self.libraryProject })
                 self.projectPicker.toolTip = self.libraryProject == "global" ? nil : self.libraryProject
                 if resolveProject { self.refreshLibrary() } else { self.renderLibrary() }
@@ -12490,10 +12520,9 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         guard let project = projectPicker.selectedItem?.representedObject as? String, project != libraryProject else { return }
         session.flush(); libraryProject = project; projectPicker.toolTip = project
         searchTimer?.invalidate(); search.stringValue = ""
-        showLibrary(); refreshLibrary()
+        refreshRecentDocuments(); showLibrary(); refreshLibrary()
     }
     func setDocumentControls(_ enabled: Bool) {
-        libraryScroll.isHidden = !enabled; libraryHeader.isHidden = !enabled; librarySpacer.isHidden = enabled
         if let toolbar = window.toolbar {
             let controls = ["outline", "format", "sharing", "catch-up", "reading"]
             if enabled {
@@ -12512,7 +12541,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     @objc func showLibrary() {
         guard !quickView else { return }
         commentPopover.performClose(nil); endReview(); session.flush(); gallery.isHidden = false; page.isHidden = true
-        titleField.stringValue = "Library"; titleField.isEditable = false
+        titleField.stringValue = ""; titleField.placeholderString = ""; titleField.isEditable = false
         setDocumentControls(false)
         if focusMode { toggleFocus() }
         table.deselectAll(nil); renderLibrary(); window.makeFirstResponder(nil)
@@ -12543,20 +12572,30 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             self.renderLibrary()
         }
     }
-    func numberOfRows(in tableView: NSTableView) -> Int { documents.count }
+    @objc func refreshRecentDocuments() {
+        updatingRecentDocuments = true; defer { updatingRecentDocuments = false }
+        recentDocuments = history.read().filter {
+            search.stringValue.isEmpty || ($0.title ?? "").localizedCaseInsensitiveContains(search.stringValue) || ($0.file ?? $0.project).localizedCaseInsensitiveContains(search.stringValue)
+        }
+        table.reloadData(); recentEmpty.isHidden = !recentDocuments.isEmpty
+        recentEmpty.stringValue = search.stringValue.isEmpty ? "Opened documents appear here" : "No recent matches"
+    }
+    func numberOfRows(in tableView: NSTableView) -> Int { recentDocuments.count }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let identifier = NSUserInterfaceItemIdentifier("artifact-row")
         let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? LibraryRow ?? LibraryRow(frame: .zero)
-        cell.identifier = identifier; cell.textField?.stringValue = documents[row].title; cell.toolTip = documents[row].title
-        cell.detail.stringValue = documents[row].updatedDate.map { date in
-            Calendar.current.isDateInToday(date) ? date.formatted(date: .omitted, time: .shortened) : date.formatted(date: .abbreviated, time: .omitted)
-        } ?? ""
+        let document = recentDocuments[row]
+        cell.identifier = identifier; cell.textField?.stringValue = document.title ?? "Untitled"
+        cell.toolTip = document.file ?? [document.host, document.project].compactMap { $0 }.joined(separator: " · ")
+        cell.detail.stringValue = document.file.map { URL(fileURLWithPath: $0).deletingLastPathComponent().lastPathComponent } ?? document.project.replacingOccurrences(of: "named:", with: "")
         return cell
     }
     func tableViewSelectionDidChange(_ notification: Notification) { if table.selectedRow >= 0 { openSelection() } }
     @objc func openSelection() {
-        guard documents.indices.contains(table.selectedRow) else { return }
-        openDocument(documents[table.selectedRow].id)
+        guard !updatingRecentDocuments, recentDocuments.indices.contains(table.selectedRow) else { return }
+        let launch = recentDocuments[table.selectedRow]
+        if ArtifactRecentDocuments.same(launch, session.launch), session.ready { revealDocument() }
+        else { session.flush(); onOpen(launch) }
     }
     func openDocument(_ id: String) {
         if id == session.launch.id && libraryProject == session.launch.project && session.ready {
@@ -12566,13 +12605,15 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     }
     func revealDocument() {
         guard session.ready else { return }
+        history.record(session.launch, title: session.title)
         gallery.isHidden = true; page.isHidden = false; setDocumentControls(true)
         titleField.stringValue = session.title; titleField.isEditable = session.launch.file == nil
         window.makeFirstResponder(previewing ? reader : text)
     }
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        if control === search, selector == #selector(NSResponder.insertNewline(_:)), !recentDocuments.isEmpty { onOpen(recentDocuments[0]); return true }
         if control === search, selector == #selector(NSResponder.insertNewline(_:)), !documents.isEmpty { openDocument(documents[0].id); return true }
-        if control === search, selector == #selector(NSResponder.moveDown(_:)), !documents.isEmpty { window.makeFirstResponder(table); table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false); return true }
+        if control === search, selector == #selector(NSResponder.moveDown(_:)), !recentDocuments.isEmpty { window.makeFirstResponder(table); table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false); return true }
         return false
     }
     @objc func toggleFocus() {

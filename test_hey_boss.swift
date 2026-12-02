@@ -3607,7 +3607,7 @@ func auditPoeMarkdownCorpus(_ path: String) {
 }
 
 func auditArtifactLibrary() {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("hb-library-tests-" + UUID().uuidString)
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".viewer-library-tests-" + UUID().uuidString)
     try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
     let cli = root.appendingPathComponent("fixture")
@@ -3634,7 +3634,7 @@ func auditArtifactLibrary() {
     }
     wait { editor.documents.count == 2 && editor.projectPicker.numberOfItems == 2 }
     precondition(!editor.gallery.isHidden && editor.page.isHidden, "Home displays documents instead of a blank editor")
-    precondition(editor.libraryScroll.isHidden && editor.libraryHeader.isHidden, "The library lists each document once")
+    precondition(!editor.libraryScroll.isHidden && !editor.libraryHeader.isHidden, "Recent documents remain available on the library screen")
     precondition(editor.window.toolbar!.items.allSatisfy { !["outline", "format", "sharing", "catch-up", "reading"].contains($0.itemIdentifier.rawValue) }, "The library omits document-only controls")
     precondition(editor.documents[0].preview?.contains("calm space") == true, "List previews reach the native gallery without per-document reads")
     precondition(Calendar.current.component(.year, from: editor.documents[0].updatedDate!) == 2026, "Artifact timestamps use milliseconds")
@@ -3643,7 +3643,7 @@ func auditArtifactLibrary() {
     precondition(editor.documents.last?.id == "page-two" && !editor.libraryMore, "Pagination keeps older documents reachable")
     var opened: [ArtifactLaunch] = []
     editor.onOpen = { opened.append($0) }
-    editor.gallery.rows[0].performClick(nil)
+    editor.gallery.list.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false); editor.gallery.activate()
     precondition(opened.count == 1 && opened[0].id == "atlas" && opened[0].host == "test-host")
     editor.projectPicker.selectItem(at: 1); editor.selectProject()
     wait { editor.documents.first?.id == "studio" }
@@ -3661,7 +3661,7 @@ func auditArtifactLibrary() {
     editor.search.stringValue = "failure"; editor.refreshLibrary()
     wait { !editor.libraryLoading }
     precondition(editor.gallery.message.stringValue == "Couldn’t load documents" && !editor.gallery.retry.isHidden, "Failures are visible and retryable")
-    precondition(editor.gallery.subtitle.stringValue == "Studio", "A failed request must not claim the project has zero documents")
+    precondition(editor.gallery.heading.stringValue == "Studio" && editor.gallery.subtitle.stringValue.isEmpty, "A failed request must not claim the project has zero documents")
     editor.search.stringValue = ""; editor.refreshLibrary()
     wait { editor.documents.count == 1 }
     for file in [nil, cli.path] as [String?] {
@@ -3672,10 +3672,35 @@ func auditArtifactLibrary() {
         }
         wait { unscoped.documents.count == 2 && !unscoped.libraryLoading }
         precondition(unscoped.libraryProject == "named:Atlas" && !unscoped.libraryFailed, "Local skill files and restored global windows browse a registered project")
-        precondition(!unscoped.projectPicker.itemTitles.contains("global") && unscoped.gallery.subtitle.stringValue == "Atlas · 2+ documents")
+        precondition(!unscoped.projectPicker.itemTitles.contains("global") && unscoped.gallery.heading.stringValue == "Atlas" && unscoped.gallery.subtitle.stringValue == "2+ documents")
         precondition(unscoped.session.launch.project == "global" && unscoped.session.launch.file == file, "Resolving the library must not retarget the open file")
         unscoped.window.delegate = nil; unscoped.window.close()
     }
+    let history = ArtifactRecentDocuments(root: root)
+    let earlierCount = history.read().count
+    let local = ArtifactLaunch(project: "global", title: "ignored", body: "private body", file: root.appendingPathComponent("Proposal.md").path, skillSession: "private-session")
+    history.record(local, title: "Agent architecture proposal")
+    history.record(ArtifactLaunch(project: "named:Atlas", id: "atlas", host: "test-host"), title: "Release notes")
+    history.record(local, title: "Architecture proposal")
+    let restored = ArtifactRecentDocuments(root: root).read()
+    precondition(restored.count == earlierCount + 2 && restored[0].title == "Architecture proposal", "History persists, updates titles, and deduplicates file opens")
+    precondition(restored.allSatisfy { $0.body == nil && $0.skillSession == nil && $0.recoveryID == nil }, "History stores navigation metadata only")
+    history.record(ArtifactLaunch(project: "named:Atlas", id: "atlas", host: "other-host"), title: "Other authority")
+    history.record(ArtifactLaunch(project: "named:Atlas"), title: "Library")
+    precondition(history.read().count == earlierCount + 3, "Authorities remain distinct and library opens are not documents")
+    editor.search.stringValue = "Architecture"; editor.refreshRecentDocuments()
+    precondition(editor.recentDocuments.count == 1 && editor.recentDocuments[0].file == local.file)
+    editor.table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+    precondition(opened.last?.file == local.file, "Recent local files reopen their original path")
+    editor.search.stringValue = ""; editor.refreshRecentDocuments()
+    // A large library creates cells only for the visible viewport.
+    let many = (0..<10000).map { ArtifactLibraryDocument(id: String($0), title: "Document \($0)", preview: "A short excerpt", updated_at: nil) }
+    editor.gallery.update(many, project: "Atlas", query: "", loading: false, failed: false, hasMore: false, open: { _ in })
+    editor.window.contentView!.layoutSubtreeIfNeeded()
+    var visible = 0
+    editor.gallery.list.enumerateAvailableRowViews { _, _ in visible += 1 }
+    precondition(visible < 50 && editor.gallery.list.numberOfRows == 10000, "Large libraries reuse only visible native rows")
+    editor.renderLibrary()
     if let directory = ProcessInfo.processInfo.environment["HEY_BOSS_LIBRARY_SCREENSHOTS"] {
         try! FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         editor.projectPicker.selectItem(at: 0); editor.selectProject()
@@ -3697,7 +3722,7 @@ func auditArtifactLibrary() {
             let view = editor.window.contentView!, bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
             view.cacheDisplay(in: view.bounds, to: bitmap)
             try! bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"))
-            precondition(editor.gallery.rows.allSatisfy { $0.frame.maxX <= editor.gallery.scroll.contentView.bounds.width }, "Document rows fit the viewport")
+            precondition(editor.gallery.list.tableColumns[0].width <= editor.gallery.scroll.contentView.bounds.width, "Document rows fit the viewport")
         }
     }
     editor.session.adopt(ArtifactDocument(id: "atlas", title: "A thoughtful release", body: "Original", version: 1))
@@ -4878,6 +4903,14 @@ func auditHTMLReader() {
     precondition(ready, "Native HTML frame renders")
     wait("Native preview sizes to its content", { (js("document.querySelector('.html-preview iframe').clientHeight") as? Int ?? 0) > 250 })
     let initialHeight = js("document.querySelector('.html-preview iframe').clientHeight") as! Int
+    _ = js("window.scrollHold = setInterval(() => dispatchEvent(new Event('scroll')), 30); dispatchEvent(new Event('scroll'))")
+    _ = js("document.querySelector('#extra').style.height='1800px'; document.querySelector('#toggle').click()", frame: editor.htmlReader.previewFrame)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    precondition(js("document.querySelector('.html-preview iframe').clientHeight") as? Int == initialHeight, "Embeds cannot shift document layout during a scroll gesture")
+    _ = js("clearInterval(window.scrollHold)")
+    wait("Deferred embed size applies after scrolling", { (js("document.querySelector('.html-preview iframe').clientHeight") as? Int ?? 0) > 1800 })
+    _ = js("document.querySelector('#toggle').click()", frame: editor.htmlReader.previewFrame)
+    wait("Deferred embed restores its height", { (js("document.querySelector('.html-preview iframe').clientHeight") as? Int ?? 0) <= initialHeight + 2 })
     _ = js("document.querySelector('#extra').style.height='2600px'; document.querySelector('#toggle').click()", frame: editor.htmlReader.previewFrame)
     wait("Native preview grows without a height cap", { (js("document.querySelector('.html-preview iframe').clientHeight") as? Int ?? 0) > 2600 })
     _ = js("document.querySelector('#toggle').click()", frame: editor.htmlReader.previewFrame)

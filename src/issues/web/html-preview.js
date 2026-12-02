@@ -37,6 +37,9 @@ const HeyBossHTML = (() => {
     clearTimeout(item.timer);
   }
   function load(item) {
+    clearTimeout(item.loadTimer);
+    if (!item.figure.isConnected) return;
+    if (scrolling()) { item.loadTimer = setTimeout(() => load(item),200); return; }
     observer.unobserve(item.figure);
     if (!item.figure.isConnected || item.frame) return;
     const frame = document.createElement("iframe");
@@ -123,6 +126,13 @@ const HeyBossHTML = (() => {
       });
     }
   }
+  function resize(item, height) {
+    clearTimeout(item.resizeTimer);
+    if (!item.figure.isConnected) return;
+    if (scrolling()) { item.resizeTimer = setTimeout(() => resize(item,height),200); return; }
+    const value = Math.max(1,Math.ceil(height)) + "px";
+    if (item.frame.style.height !== value) item.frame.style.height = value;
+  }
   addEventListener("message", event => {
     const data = event.data;
     if (data?.channel !== channel) return;
@@ -132,7 +142,7 @@ const HeyBossHTML = (() => {
       item.ready = true; clearTimeout(item.timer); item.expand.disabled = false;
       if (item.figure.dataset.state !== "error") {item.figure.dataset.state="ready";item.status.hidden=true;}
     } else if (data.type === "size" && Number.isFinite(data.height) && data.height > 0) {
-      item.frame.style.height = Math.max(1,Math.ceil(data.height)) + "px";
+      resize(item,data.height);
     } else if (data.type === "error") {
       failed(item,typeof data.message === "string" ? data.message.slice(0,180) : "The preview could not run. Check its HTML source.");
     } else if (data.type === "escape") {
@@ -170,7 +180,7 @@ const HeyBossHTML = (() => {
   let queued = false;
   const mutations = new MutationObserver(records => {
     for (const item of previews) if (!item.figure.isConnected) {
-      observer.unobserve(item.figure); clearTimeout(item.timer); if (item.stage.matches(":modal")) item.stage.close(); previews.delete(item);
+      observer.unobserve(item.figure); clearTimeout(item.timer); clearTimeout(item.loadTimer); clearTimeout(item.resizeTimer); if (item.stage.matches(":modal")) item.stage.close(); previews.delete(item);
     }
     if (queued || !records.some(record => [...record.addedNodes].some(node => node.nodeType === 1 && (node.matches?.(".markdown,pre,code,iframe") || node.querySelector?.(".markdown,pre > code.language-html-render,iframe"))))) return;
     queued = true; requestAnimationFrame(() => {queued=false;mount(document);});
