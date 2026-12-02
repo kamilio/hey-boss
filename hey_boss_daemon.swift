@@ -7139,7 +7139,7 @@ final class ArtifactLibraryView: NSView, NSTableViewDataSource, NSTableViewDeleg
         message.font = .systemFont(ofSize: 17, weight: .medium); message.alignment = .center
         detail.font = .systemFont(ofSize: 13); detail.textColor = .secondaryLabelColor; detail.alignment = .center
         retry.bezelStyle = .rounded; retry.isHidden = true
-        more.bezelStyle = .inline; more.isHidden = true
+        more.bezelStyle = .inline; more.isBordered = false; more.isHidden = true
         [heading, subtitle, scroll, message, detail, retry, more].forEach { addSubview($0) }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -7172,7 +7172,7 @@ final class ArtifactLibraryView: NSView, NSTableViewDataSource, NSTableViewDeleg
         heading.frame = NSRect(x: margin + 12, y: 24, width: width - 24, height: 32)
         subtitle.frame = NSRect(x: margin + 12, y: 63, width: width - 24, height: 18)
         scroll.frame = NSRect(x: margin, y: 100, width: width, height: max(0, bounds.height - 116 - (more.isHidden ? 0 : 36)))
-        more.frame = NSRect(x: margin, y: bounds.height - 44, width: width, height: 28)
+        more.frame = NSRect(x: (bounds.width - 220) / 2, y: bounds.height - 44, width: 220, height: 28)
         let top = min(270, max(155, bounds.height * 0.4))
         message.frame = NSRect(x: margin, y: top, width: width, height: 30)
         detail.frame = NSRect(x: margin + 12, y: top + 44, width: width - 24, height: 48)
@@ -11624,7 +11624,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         let libraryTitle = NSTextField(labelWithString: "Recent")
         libraryTitle.font = .systemFont(ofSize: 11, weight: .medium); libraryTitle.textColor = .secondaryLabelColor
         search.placeholderString = "Search"; search.delegate = self; search.controlSize = .regular
-        search.focusRingType = .none; search.isBezeled = false; search.drawsBackground = false
+        search.focusRingType = .none; search.drawsBackground = false
         search.toolTip = "Search documents (⌘P)"
         projectPicker.addItem(withTitle: libraryProject == "global" ? "Choose a project" : libraryProject)
         projectPicker.selectedItem?.representedObject = libraryProject
