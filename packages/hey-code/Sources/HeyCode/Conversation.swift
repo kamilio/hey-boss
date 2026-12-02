@@ -898,7 +898,7 @@ private struct TranscriptTable: NSViewRepresentable {
             return super.validateUserInterfaceItem(item)
         }
     }
-    @MainActor final class ScrollView: NSScrollView {
+    @MainActor final class ScrollView: WheelScrollView {
         weak var coordinator: Coordinator?
         override func scrollWheel(with event: NSEvent) {
             coordinator?.cancelPageScroll()
@@ -928,20 +928,20 @@ private struct TranscriptTable: NSViewRepresentable {
         NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.windowResignedKey), name: NSWindow.didResignKeyNotification, object: nil)
         return scroll
     }
-    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) { coordinator.cancelPageScroll() }
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) { coordinator.cancelPageScroll(); coordinator.scroll?.cancelWheelScroll() }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator; c.owner = self
-        if model.opening { c.cancelPageScroll() }
+        if model.opening { c.cancelPageScroll(); c.scroll?.cancelWheelScroll() }
         guard c.revision != model.revision, let table = c.table else { return }
         let applying = c.applying; c.applying = true; defer { c.applying = applying }
         let oldItems = c.items
         let reveal = model.messageReveal.flatMap { $0.token == c.consumedMessageReveal ? nil : $0 }
-        if reveal != nil { c.cancelPageScroll() }
+        if reveal != nil { c.cancelPageScroll(); c.scroll?.cancelWheelScroll() }
         var position = reveal.map { Coordinator.Position(id: $0.itemID, offset: 0, bottom: false) } ?? c.position()
         if reveal == nil { position.bottom = model.scrollToLatest || (model.followsLatest && position.bottom) }
         c.pendingPosition = position; c.restoringViewport = true
         let switchedThread = c.threadID != model.thread?.id
-        if switchedThread { c.cancelPageScroll() }
+        if switchedThread { c.cancelPageScroll(); c.scroll?.cancelWheelScroll() }
         c.threadID = model.thread?.id; c.revision = model.revision
         let ids = Set(model.items.map(\.id))
         if switchedThread { c.cache.removeAll(); c.heights.removeAll(); c.expanded.removeAll() }
@@ -966,7 +966,7 @@ private struct TranscriptTable: NSViewRepresentable {
     }
     @MainActor final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         var owner: TranscriptTable
-        weak var table: NSTableView?; weak var scroll: NSScrollView?
+        weak var table: NSTableView?; weak var scroll: ScrollView?
         var items: [TranscriptItem] = [], revision = -1, expanded = Set<String>()
         var workGroups: [String: [TranscriptItem]] = [:]
         func rebuildWork(revealing id: String? = nil) {
@@ -1016,7 +1016,7 @@ private struct TranscriptTable: NSViewRepresentable {
             scheduleReflow()
         }
         @objc func windowResignedKey(_ notification: Notification) {
-            if notification.object as? NSWindow === scroll?.window { cancelPageScroll() }
+            if notification.object as? NSWindow === scroll?.window { cancelPageScroll(); scroll?.cancelWheelScroll() }
         }
         @objc func userScrolled(_ notification: Notification? = nil) {
             if notification != nil { cancelPageScroll() }
@@ -1064,6 +1064,7 @@ private struct TranscriptTable: NSViewRepresentable {
                 let frameTime = max(0, now - max(motion.lastFrame, motion.started + 0.15))
                 let speed = max(0, (scroll?.contentView.bounds.height ?? 0) - 36) / 0.15 * (1 + min((elapsed - 0.15) / 0.4, 1))
                 delta += speed * frameTime
+            scroll?.cancelWheelScroll()
             }
             motion.lastFrame = now; pageMotion = motion
             let before = scroll?.contentView.bounds.minY
