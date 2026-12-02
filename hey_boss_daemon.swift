@@ -58,6 +58,7 @@ struct PhoneRequest: Codable {
 }
 
 struct Request: Codable {
+    var control_source: String?
     var phone: PhoneRequest?
     let command: String
     let chat_id: UUID?
@@ -5417,7 +5418,11 @@ final class HostPressureNotifications {
     deinit { timer?.cancel() }
 }
 
-final class AgentsOverview: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuItemValidation, NSWindowDelegate, NSMenuDelegate {
+final class AgentsOverview: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuItemValidation, NSWindowDelegate, NSMenuDelegate, NSApplicationDelegate {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !hasVisibleWindows { show() }
+        return true
+    }
     lazy var issuesShortcut = GlobalShortcut(key: kVK_ANSI_O, modifiers: cmdKey | controlKey | optionKey | shiftKey, signature: 0x4842494F) { [weak self] in self?.showIssues() }
     lazy var quickIssueShortcut = GlobalShortcut(key: kVK_ANSI_I, modifiers: cmdKey | controlKey | optionKey | shiftKey, signature: 0x48425149) { [weak self] in
         guard let self else { return }; self.quickIssue.open(cli: self.cli, voice: true)
@@ -5693,6 +5698,7 @@ final class AgentsOverview: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var conversationWindow: NSObject?
     @available(macOS 26, *)
     @objc func showConversation() {
+        guard DesktopApplication.current == .chats else { DesktopApplication.chats.open(background: false); return }
         currentConversation().show()
     }
     @available(macOS 26, *)
@@ -5709,6 +5715,41 @@ final class AgentsOverview: NSObject, NSTableViewDataSource, NSTableViewDelegate
         else if action == "interrupt" { chat.listenForNextTurn() }
         else { chat.toggle() }
         return true
+    }
+    @available(macOS 26, *)
+    func handleConversation(_ request: Request, _ reply: Reply, ui: Interface) {
+        if request.command == "selection_notice" || request.command == "selection_insert" {
+            var number: Int?
+            if let time = request.selection_time, let source = request.selection_source, let text = request.selection_text {
+                number = currentConversation().addSelection(chat: request.selection_chat, time: time, source: source, text: text)
+            }
+            if request.command == "selection_insert", number == nil { reply.send(["status": "error"]); return }
+            ui.showSelection(request, number: number); reply.send(["status": "ok"]); return
+        }
+        if request.command.hasPrefix("chat_") {
+            // The owner-private socket also serves authenticated SSH companions.
+            currentConversation().handleChat(request, reply); return
+        }
+        if request.command == "conversation_pause" || request.command == "conversation_resume" {
+            reply.send(currentConversation().handleSessionRequest(request)); return
+        }
+        if request.command == "conversation_status" {
+            reply.send(["status": "ok", "conversation": conversationStatus]); return
+        }
+        if request.command == "conversation_control" {
+            reply.send(["status": controlConversation(request.title, source: request.control_source ?? "Hey Boss") ? "ok" : "unhandled", "conversation": conversationStatus]); return
+        }
+        if request.command == "conversation_start" {
+            currentConversation().startFromPill()
+            reply.send(["status": "ok"]); return
+        }
+        currentConversation().openWithContext(source: request.title, text: request.description, t3: request.link_url, t3Update: request.t3_update)
+        reply.send(["status": "ok"])
+    }
+    @available(macOS 26, *)
+    func closeConversations() -> Bool {
+        guard let sessions = conversationWindow as? VoiceConversation.Sessions else { return true }
+        return sessions.close()
     }
     @available(macOS 26, *)
     func currentConversation() -> VoiceConversation {
@@ -7896,7 +7937,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         self.worker = worker
         worker.executableURL = URL(fileURLWithPath: cli); worker.arguments = ["review-audio"] + (duplex ? ["--duplex"] : []) + (conversation ? ["--conversation"] : [])
         worker.standardInput = input; worker.standardOutput = output; worker.standardError = FileHandle.nullDevice
-        if conversation, let resources = Bundle.main.resourceURL {
+        if conversation, let resources = DesktopApplication.resources.resourceURL {
             worker.environment = ProcessInfo.processInfo.environment.merging(["HEY_BOSS_TURN_RESOURCES": resources.path]) { _, new in new }
         }
         if conversation {
@@ -8279,7 +8320,7 @@ final class ConversationMeter: NSButton {
             return sqrt(samples.reduce(0) { let v = Double($1)/32768; return $0 + v*v } / Double(max(1, samples.count)))
         }
         heights.removeFirst(); heights.append(4 + 18 * pow(min(1, rms * 8), 0.75)); needsLayout = true
-        if Bundle.main.bundleIdentifier == "local.hey-boss.desktop" {
+        if ["local.hey-boss.desktop", "local.hey-boss.chats"].contains(Bundle.main.bundleIdentifier ?? "") {
             DistributedNotificationCenter.default().postNotificationName(.init("local.hey-boss.conversation"), object: "local.hey-boss.desktop", userInfo: ["level": rms], deliverImmediately: true)
         }
     }
@@ -8627,6 +8668,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             chat.chatID = chat.selected; chat.sessions = self; chats[chat.selected] = chat
         }
         var active: [VoiceConversation] { chats.values.filter { $0.sessionLock != nil }.sorted { $0.selected.uuidString < $1.selected.uuidString } }
+        func close() -> Bool {
+            for chat in chats.values { chat.stop("Voice off") }
+            return chats.values.allSatisfy { $0.save() }
+        }
         func prepareForRollout() -> Bool {
             guard chats.values.allSatisfy({ chat in
                 chat.phase == .idle && chat.sessionLock == nil && chat.recording == nil && chat.transcriptionID == nil
@@ -9001,7 +9046,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     var decoding: SFSpeechRecognitionTask?
     var timeout: Timer?
     var reply: Task<Void, Never>?
-    private let instructions = Bundle.main.url(forResource: "conversation", withExtension: "md")
+    private let instructions = DesktopApplication.resources.url(forResource: "conversation", withExtension: "md")
         .flatMap { try? String(contentsOf: $0, encoding: .utf8) }?.trimmingCharacters(in: .whitespacesAndNewlines)
     private var stream = "", published = "", lastMessage: String?
     private var messageLabel: ConversationText?
@@ -9329,7 +9374,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     func generateTitle() {
         guard titleTask == nil, SystemLanguageModel.default.isAvailable,
-              let url = Bundle.main.url(forResource: "conversation-title", withExtension: "md"),
+              let url = DesktopApplication.resources.url(forResource: "conversation-title", withExtension: "md"),
               let instruction = try? String(contentsOf: url, encoding: .utf8), !instruction.isEmpty else { return }
         if !messages.isEmpty, !library.chats.contains(where: { $0.id == selected }) { rememberTurn(); save() }
         let pending = pageChats.filter { $0.generatedTitle != true }
@@ -9867,7 +9912,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         showControlToast?(source, paused ? "Listening paused" : "Listening resumed", paused ? "pause.fill" : "play.fill", muteMic)
     }
     private func publishVoiceStatus() {
-        guard foreground, Bundle.main.bundleIdentifier == "local.hey-boss.desktop" else { return }
+        guard foreground, ["local.hey-boss.desktop", "local.hey-boss.chats"].contains(Bundle.main.bundleIdentifier ?? "") else { return }
         DistributedNotificationCenter.default().postNotificationName(.init("local.hey-boss.conversation"), object: "local.hey-boss.desktop", userInfo: voiceStatus, deliverImmediately: true)
     }
     func windowDidBecomeKey(_ notification: Notification) {
@@ -10643,7 +10688,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         try startBridge(child)
     }
     func startSol() throws {
-        guard let resources = Bundle.main.resourceURL else { throw StorageError(description: "The conversation agent is missing. Reinstall Hey Boss.") }
+        guard let resources = DesktopApplication.resources.resourceURL else { throw StorageError(description: "The conversation agent is missing. Reinstall Hey Boss.") }
         let child = Process()
         child.executableURL = resources.appendingPathComponent("conversation-agent")
         child.arguments = [agentStateURL.path]
@@ -11254,7 +11299,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     func windowWillClose(_ notification: Notification) {
         releaseStandby(); stop("Ready"); save()
-        if Bundle.main.bundleIdentifier == "local.hey-boss.desktop" {
+        if ["local.hey-boss.desktop", "local.hey-boss.chats"].contains(Bundle.main.bundleIdentifier ?? "") {
             DistributedNotificationCenter.default().postNotificationName(.init("local.hey-boss.conversation"), object: "local.hey-boss.desktop", userInfo: ["active": false], deliverImmediately: true)
         }
     }
@@ -12859,13 +12904,14 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     func windowDidBecomeKey(_ notification: Notification) { Self.installMenu(for: self) }
     static func installMenu(for editor: NativeArtifactEditor? = nil) {
         let bar = NSMenu()
-        let appItem = NSMenuItem(); let appMenu = NSMenu(title: "Hey Boss")
-        appMenu.addItem(withTitle: "Hide Hey Boss", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "Hey Boss"
+        let appItem = NSMenuItem(); let appMenu = NSMenu(title: name)
+        appMenu.addItem(withTitle: "Hide " + name, action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit Hey Boss", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Quit " + name, action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu; bar.addItem(appItem)
         let groups: [(String, [(String, String, Bool)])] = [
             ("File", [("New note", "n", false), ("Open Markdown…", "o", false), ("Export Markdown…", "s", true), ("Close", "w", false)]),
@@ -12954,7 +13000,7 @@ final class DesktopRolloutGuard {
     private let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Hey Boss/Conversation")
     func start() {
         update()
-        try? Data(String(getpid()).utf8).write(to: folder.appendingPathComponent("rollout-guard-pid"), options: .atomic)
+        try? Data(String(getpid()).utf8).write(to: folder.appendingPathComponent("rollout-guard" + (DesktopApplication.current.map { "-" + $0.rawValue } ?? "") + "-pid"), options: .atomic)
         inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel, .leftMouseDown, .leftMouseDragged, .rightMouseDown, .otherMouseDown]) { [weak self] event in
             self?.quietSince = Date(); self?.update(); return event
         }
@@ -13067,10 +13113,160 @@ final class ArtifactEditors: NSObject, NSApplicationDelegate {
     }
 }
 
+// Each Dock entry owns its windows. The background service forwards its existing
+// protocol, including streamed replies, over owner-private local sockets.
+enum DesktopApplication: String {
+    case chats, editor
+    var identifier: String { "local.hey-boss." + rawValue }
+    var name: String { self == .chats ? "Chats" : "Markdown Editor" }
+    static var current: Self? { [.chats, .editor].first { $0.identifier == Bundle.main.bundleIdentifier } }
+    static var resources: Bundle {
+        guard current != nil else { return .main }
+        return Bundle(url: Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())!
+    }
+    var socketPath: String {
+        let root = ProcessInfo.processInfo.environment["HEY_BOSS_STATE_DIR"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/hey-boss").path
+        return root + "/" + rawValue + ".sock"
+    }
+    private func address() throws -> sockaddr_un {
+        var value = sockaddr_un()
+        guard socketPath.utf8.count < MemoryLayout.size(ofValue: value.sun_path) else { throw StorageError(description: "Application socket path is too long") }
+        value.sun_family = sa_family_t(AF_UNIX); value.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        withUnsafeMutableBytes(of: &value.sun_path) { bytes in socketPath.utf8CString.withUnsafeBytes { bytes.copyMemory(from: $0) } }
+        return value
+    }
+    func open(background: Bool, completion: @escaping (Error?) -> Void = { if let error = $0 { reportFailure(error) } }) {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = !background
+        config.environment = ProcessInfo.processInfo.environment
+        config.arguments = background ? ["--background"] : []
+        NSWorkspace.shared.openApplication(at: Self.resources.bundleURL.appendingPathComponent("Contents/Helpers/\(name).app"), configuration: config) { _, error in completion(error) }
+    }
+    func forward(_ request: Request, _ reply: Reply) {
+        if self == .chats {
+            guard #available(macOS 26, *) else { reply.send(["status": "error", "error": "Voice chat requires macOS 26."]); return }
+        }
+        func connect() {
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    var address = try address()
+                    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+                    guard fd >= 0 else { throw StorageError(description: "Could not connect to \(name)") }
+                    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                    var connected = false
+                    for _ in 0..<100 {
+                        connected = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0 } }
+                        if connected { break }
+                        usleep(20_000)
+                    }
+                    guard connected else { throw StorageError(description: "Could not connect to \(name)") }
+                    var noSignal: Int32 = 1
+                    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
+                    try handle.write(contentsOf: JSONEncoder().encode(request)); shutdown(fd, SHUT_WR)
+                    while true {
+                        let bytes = try handle.read(upToCount: 64 * 1024) ?? Data()
+                        if bytes.isEmpty { reply.channel.close(); return }
+                        guard reply.isConnected else { return }
+                        let data = bytes.withUnsafeBytes { DispatchData(bytes: $0) }
+                        let written = DispatchSemaphore(value: 0)
+                        var failed = false
+                        reply.channel.write(offset: 0, data: data, queue: .global(qos: .userInitiated)) { done, _, error in
+                            if done { failed = error != 0; written.signal() }
+                        }
+                        written.wait()
+                        if failed { reply.channel.close(); return }
+                    }
+                } catch { reply.send(["status": "error", "error": error.localizedDescription]) }
+            }
+        }
+        if NSRunningApplication.runningApplications(withBundleIdentifier: identifier).isEmpty {
+            onMain { open(background: true) { error in
+                if let error { reply.send(["status": "error", "error": error.localizedDescription]) }
+                else { connect() }
+            } }
+        } else { connect() }
+    }
+    private func listen(_ handle: @escaping (Request, Reply) -> Void) throws -> FileHandle {
+        let directory = URL(fileURLWithPath: socketPath).deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let lockFD = Darwin.open(socketPath + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else { throw StorageError(description: "Could not lock \(name)") }
+        let lock = FileHandle(fileDescriptor: lockFD, closeOnDealloc: true)
+        guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { throw StorageError(description: "\(name) is already running") }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw StorageError(description: "Could not create application socket") }
+        var address = try address()
+        unlink(socketPath)
+        let bound = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        guard bound == 0, chmod(socketPath, 0o600) == 0, Darwin.listen(fd, 16) == 0 else { Darwin.close(fd); throw StorageError(description: "Could not listen for \(name)") }
+        let readers = DispatchSemaphore(value: 16)
+        DispatchQueue.global(qos: .userInitiated).async {
+            while true {
+                readers.wait()
+                let client = accept(fd, nil, nil)
+                if client < 0 { readers.signal(); if errno == EINTR { continue }; return }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { readers.signal() }
+                    let reply = Reply(client)
+                    do {
+                        let request = try JSONDecoder().decode(Request.self, from: readRequest(client))
+                        onMain { handle(request, reply) }
+                    } catch { reply.send(["status": "error", "error": "Invalid application request"]) }
+                }
+            }
+        }
+        return lock
+    }
+    func run() {
+        signal(SIGPIPE, SIG_IGN)
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        NativeArtifactEditor.installMenu()
+        DesktopRolloutGuard.shared.start()
+        do {
+            switch self {
+            case .editor:
+                app.delegate = ArtifactEditors.shared
+                let lock = try listen { ArtifactEditors.shared.handle($0, $1) }
+                ArtifactEditors.shared.restoreDrafts()
+                withExtendedLifetime(lock) { app.run() }
+            case .chats:
+                #if canImport(FoundationModels)
+                if #available(macOS 26, *) {
+                    let controller = ChatsApplication()
+                    app.delegate = controller
+                    let lock = try listen { controller.overview.handleConversation($0, $1, ui: controller.ui) }
+                    withExtendedLifetime((lock, controller)) { app.run() }
+                }
+                #endif
+            }
+        } catch { reportFailure(error) }
+        unlink(socketPath)
+    }
+}
+
+#if canImport(FoundationModels)
+@available(macOS 26, *)
+final class ChatsApplication: NSObject, NSApplicationDelegate {
+    let overview = AgentsOverview(present: false)
+    let ui = Interface(present: true)
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if !CommandLine.arguments.contains("--background") { overview.showConversation() }
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        if !overview.currentConversation().window.isVisible { overview.showConversation() }
+        return true
+    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        overview.closeConversations() ? .terminateNow : .terminateCancel
+    }
+}
+#endif
+
 @main
 struct Daemon {
     static func main() {
-        if Bundle.main.bundleIdentifier != "local.hey-boss.desktop" {
+        if Bundle.main.bundleURL.pathExtension != "app" {
             NSApplication.shared.applicationIconImage = applicationIcon()
         }
         #if HEY_BOSS_MOBILE_AUDIT
@@ -13088,15 +13284,15 @@ struct Daemon {
         #elseif HEY_BOSS_AUDIT
         audit()
         #else
+        if let application = DesktopApplication.current { application.run(); return }
         signal(SIGPIPE, SIG_IGN)
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
-        app.delegate = ArtifactEditors.shared
         DesktopRolloutGuard.shared.start()
         NativeArtifactEditor.installMenu()
-        ArtifactEditors.shared.restoreDrafts()
         let ui = Interface(present: true)
         let overview = AgentsOverview()
+        app.delegate = overview
         _ = overview.quickIssueShortcut
         _ = overview.issuesShortcut
         let secrets = SecretPrompts()
@@ -13162,48 +13358,13 @@ struct Daemon {
                     if request.command == "protocol" {
                         reply.send(["task_id": "protocol", "status": "ok", "result": "1"])
                     } else if ["chat_phone", "chat_exec", "chat_list", "chat_sessions", "chat_stop", "chat_read", "chat_rename", "chat_delete", "chat_archive", "chat_restore", "conversation_start", "conversation_context", "conversation_status", "conversation_control", "conversation_pause", "conversation_resume"].contains(request.command) {
-                        #if canImport(FoundationModels)
-                        if #available(macOS 26, *) {
-                            onMain {
-                                if request.command.hasPrefix("chat_") {
-                                    // The owner-private socket also serves authenticated SSH companions.
-                                    overview.currentConversation().handleChat(request, reply); return
-                                }
-                                if request.command == "conversation_pause" || request.command == "conversation_resume" {
-                                    reply.send(overview.currentConversation().handleSessionRequest(request)); return
-                                }
-                                if request.command == "conversation_status" {
-                                    reply.send(["status": "ok", "conversation": overview.conversationStatus]); return
-                                }
-                                if request.command == "conversation_control" {
-                                    var pid: pid_t = 0, length = socklen_t(MemoryLayout<pid_t>.size)
-                                    let source = getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0
-                                        ? NSRunningApplication(processIdentifier: pid)?.localizedName : nil
-                                    reply.send(["status": overview.controlConversation(request.title, source: source ?? "Hey Boss") ? "ok" : "unhandled", "conversation": overview.conversationStatus]); return
-                                }
-                                if request.command == "conversation_start" {
-                                    overview.currentConversation().startFromPill()
-                                    reply.send(["status": "ok"]); return
-                                }
-                                overview.currentConversation().openWithContext(source: request.title, text: request.description, t3: request.link_url, t3Update: request.t3_update)
-                                reply.send(["status": "ok"])
-                            }
-                            return
-                        }
-                        #endif
-                        reply.send(["status": "error", "error": "Voice chat requires macOS 26."])
+                        var request = request
+                        var pid: pid_t = 0, length = socklen_t(MemoryLayout<pid_t>.size)
+                        if getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 { request.control_source = NSRunningApplication(processIdentifier: pid)?.localizedName }
+                        DesktopApplication.chats.forward(request, reply)
                     } else if request.command == "selection_notice" || request.command == "selection_insert" {
-                        onMain {
-                            var number: Int?
-                            #if canImport(FoundationModels)
-                            if #available(macOS 26, *), request.command == "selection_insert" || request.selection_chat != nil,
-                               let time = request.selection_time, let source = request.selection_source, let text = request.selection_text {
-                                number = overview.currentConversation().addSelection(chat: request.selection_chat, time: time, source: source, text: text)
-                            }
-                            #endif
-                            if request.command == "selection_insert", number == nil { reply.send(["status": "error"]); return }
-                            ui.showSelection(request, number: number); reply.send(["status": "ok"])
-                        }
+                        if request.command == "selection_insert" || request.selection_chat != nil { DesktopApplication.chats.forward(request, reply) }
+                        else { onMain { ui.showSelection(request, number: nil); reply.send(["status": "ok"]) } }
                     } else if request.command == "toast" {
                         let lines = [request.title, request.question].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
                         guard lines.count == 2, lines.allSatisfy({ !$0.isEmpty && $0.count <= 160 && $0.rangeOfCharacter(from: .controlCharacters) == nil }) else {
@@ -13218,7 +13379,7 @@ struct Daemon {
                     } else if request.command == "action" {
                         actions.handle(request) { reply.send($0) }
                     } else if request.command == "artifact_editor" || request.command == "file_preview" {
-                        onMain { ArtifactEditors.shared.handle(request, reply) }
+                        DesktopApplication.editor.forward(request, reply)
                     } else if request.command == "overview" {
                         onMain { overview.show() }
                         reply.send(["task_id": "overview", "status": "ok"])

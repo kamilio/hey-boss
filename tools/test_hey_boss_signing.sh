@@ -40,12 +40,22 @@ fi
 test "$before" = "$(shasum -a 256 "$cli")"
 printf 'PASS: missing certificate leaves the input unchanged\n'
 swift package_hey_boss.swift /usr/bin/true "$app"
+for name in Chats 'Markdown Editor'; do
+  child="$app/Contents/Helpers/$name.app/Contents"
+  test "$(plutil -extract CFBundleName raw "$child/Info.plist")" = "$name"
+  test "$(plutil -extract CFBundleExecutable raw "$child/Info.plist")" = "$name"
+  test -x "$child/MacOS/$name"
+  if plutil -extract LSUIElement raw "$child/Info.plist" >/dev/null 2>&1; then
+    printf 'FAIL: %s must own a regular Dock entry\n' "$name" >&2; exit 1
+  fi
+done
+printf 'PASS: Chats and Markdown Editor have their own regular app identities\n'
 # CLI-only changes must not require another write to a protected app bundle.
 swift package_hey_boss.swift --check-desktop "$app"
 mkdir -p "$stage/source/assets" "$stage/source/src"
 cp package_hey_boss.swift hey_boss_daemon.swift Cargo.toml "$stage/source/"
 cp -R assets/conversation-native assets/conversation-tools "$stage/source/assets/"
-cp assets/hey-boss.icns assets/conversation*.md assets/poe-code-LICENSE assets/mermaid-LICENSE assets/onnxruntime-LICENSE assets/smart-turn-LICENSE assets/package-smart-turn.sh assets/signing-identity.sha1 "$stage/source/assets/"
+cp assets/hey-boss.icns assets/chats.icns assets/hey-t3.mjs assets/conversation*.md assets/poe-code-LICENSE assets/mermaid-LICENSE assets/onnxruntime-LICENSE assets/smart-turn-LICENSE assets/package-smart-turn.sh assets/signing-identity.sha1 "$stage/source/assets/"
 printf '// Changed CLI source\n' > "$stage/source/src/main.rs"
 swift "$stage/source/package_hey_boss.swift" --check-desktop "$app"
 printf '\n// Changed desktop source\n' >> "$stage/source/hey_boss_daemon.swift"

@@ -31,7 +31,7 @@ func desktopBuild() throws -> String {
     var hash = SHA256()
     // CLI changes must not rewrite the app. Include every desktop packaging input.
     let rust = "assets/conversation-native"
-    var inputs = ["assets/hey-t3.mjs", "hey_boss_daemon.swift", "package_hey_boss.swift", "Cargo.toml", "assets/hey-boss.icns", "assets/chats.icns", "assets/chats-dock.swift", "assets/package-smart-turn.sh", "assets/smart-turn-LICENSE", "assets/onnxruntime-LICENSE", "assets/mermaid-LICENSE", "assets/poe-code-LICENSE", "assets/signing-identity.sha1", rust + "/Cargo.toml", rust + "/Cargo.lock"]
+    var inputs = ["assets/hey-t3.mjs", "hey_boss_daemon.swift", "package_hey_boss.swift", "Cargo.toml", "assets/hey-boss.icns", "assets/chats.icns", "assets/package-smart-turn.sh", "assets/smart-turn-LICENSE", "assets/onnxruntime-LICENSE", "assets/mermaid-LICENSE", "assets/poe-code-LICENSE", "assets/signing-identity.sha1", rust + "/Cargo.toml", rust + "/Cargo.lock"]
     for folder in ["assets", "assets/conversation-tools"] {
         inputs += try files.contentsOfDirectory(atPath: root.appendingPathComponent(folder).path)
             .filter { $0.hasSuffix(".md") }.map { folder + "/" + $0 }
@@ -217,20 +217,21 @@ let info: [String: Any] = [
 try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
     .write(to: contents.appendingPathComponent("Info.plist"), options: .atomic)
 try Data("APPL????".utf8).write(to: contents.appendingPathComponent("PkgInfo"), options: .atomic)
-let chats = contents.appendingPathComponent("Helpers/Chats.app")
-let chatContents = chats.appendingPathComponent("Contents")
-for folder in ["MacOS", "Resources"] { try files.createDirectory(at: chatContents.appendingPathComponent(folder), withIntermediateDirectories: true) }
-let compiler = Process()
-compiler.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-compiler.arguments = ["swiftc", "-O", root.appendingPathComponent("assets/chats-dock.swift").path, "-o", chatContents.appendingPathComponent("MacOS/Chats").path]
-try compiler.run(); compiler.waitUntilExit()
-require(compiler.terminationStatus == 0, "Could not build the Chats launcher")
-try Data(contentsOf: root.appendingPathComponent("assets/chats.icns")).write(to: chatContents.appendingPathComponent("Resources/chats.icns"), options: .atomic)
-let chatInfo: [String: Any] = ["CFBundleIdentifier":"local.hey-boss.chats", "CFBundleName":"Chats", "CFBundleExecutable":"Chats",
-                "CFBundlePackageType":"APPL", "CFBundleIconFile":"chats.icns", "CFBundleVersion":version,
-                "CFBundleShortVersionString":version, "LSMinimumSystemVersion":"26.0", "LSUIElement":true]
-try PropertyListSerialization.data(fromPropertyList: chatInfo, format: .xml, options: 0)
-    .write(to: chatContents.appendingPathComponent("Info.plist"), options: .atomic)
-try sign(chats, identifier: "local.hey-boss.chats")
+for (name, role, icon) in [("Chats", "chats", "chats.icns"), ("Markdown Editor", "editor", "hey-boss.icns")] {
+    let child = contents.appendingPathComponent("Helpers/\(name).app")
+    let childContents = child.appendingPathComponent("Contents")
+    for folder in ["MacOS", "Resources"] { try files.createDirectory(at: childContents.appendingPathComponent(folder), withIntermediateDirectories: true) }
+    let childExecutable = childContents.appendingPathComponent("MacOS/" + name)
+    try Data(contentsOf: source).write(to: childExecutable, options: .atomic)
+    try files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: childExecutable.path)
+    try Data(contentsOf: root.appendingPathComponent("assets/" + icon)).write(to: childContents.appendingPathComponent("Resources/" + icon), options: .atomic)
+    let childInfo: [String: Any] = ["CFBundleIdentifier":"local.hey-boss." + role, "CFBundleName":name, "CFBundleDisplayName":name,
+        "CFBundleExecutable":name, "CFBundlePackageType":"APPL", "CFBundleIconFile":icon, "CFBundleVersion":version,
+        "CFBundleShortVersionString":version, "LSMinimumSystemVersion":role == "chats" ? "26.0" : "15.0",
+        "NSMicrophoneUsageDescription":"Listen while you review a document or start a local voice conversation."]
+    try PropertyListSerialization.data(fromPropertyList: childInfo, format: .xml, options: 0)
+        .write(to: childContents.appendingPathComponent("Info.plist"), options: .atomic)
+    try sign(child, identifier: "local.hey-boss." + role)
+}
 try sign(app, identifier: "local.hey-boss.desktop")
 print(app.path)

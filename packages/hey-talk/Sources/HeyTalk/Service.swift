@@ -312,7 +312,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
     }
     private func refreshConversation() {
         guard !openingConversation, !switchingToDictation else { return }
-        guard !NSRunningApplication.runningApplications(withBundleIdentifier: "local.hey-boss.desktop").isEmpty else { applyConversation(nil); return }
+        guard !NSRunningApplication.runningApplications(withBundleIdentifier: "local.hey-boss.chats").isEmpty else { applyConversation(nil); return }
         let revision = conversationRevision
         contextQueue.async {
             guard let state = (try? self.chatRequest(["command": "conversation_status", "sync": false]))?["conversation"] as? [String: Any] else { return }
@@ -336,7 +336,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
             if speech.active { speech.stop() }
         }
         if next?["phase"] as? String == "recording", conversation?["phase"] as? String != "recording",
-           let app = FocusedInput.keyboardApp, app.bundleIdentifier != "local.hey-boss.desktop" {
+           let app = FocusedInput.keyboardApp, !["local.hey-boss.desktop", "local.hey-boss.chats"].contains(app.bundleIdentifier ?? "") {
             conversationFocus = ConversationFocus(app: app)
         }
         let previous = conversation != nil
@@ -437,7 +437,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
     private func recordShortcut() {
         guard !openingConversation, !switchingToDictation else { return }
         if conversation != nil { switchToDictation(); return }
-        guard let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == "local.hey-boss.desktop",
+        guard let app = NSWorkspace.shared.frontmostApplication, ["local.hey-boss.desktop", "local.hey-boss.chats"].contains(app.bundleIdentifier ?? ""),
               session.phase == .idle || session.phase == .failed else { toggle(); return }
         contextQueue.async {
             // The transcript can gain focus before its status notification arrives.
@@ -467,7 +467,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
             view.onPausePlayback = { [weak self] paused in self?.controlConversation(paused ? "pause_reply" : "resume_reply") }
             view.onOpenTranscript = { [weak self] in
                 guard let self else { return }
-                if let desktop = NSRunningApplication.runningApplications(withBundleIdentifier: "local.hey-boss.desktop").first {
+                if let desktop = NSRunningApplication.runningApplications(withBundleIdentifier: "local.hey-boss.chats").first {
                     NSApp.yieldActivation(to: desktop)
                 }
                 self.contextQueue.async {

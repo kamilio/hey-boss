@@ -128,6 +128,9 @@ fn build_desktop(source: &Path, executable: &Path) -> io::Result<()> {
 
 fn restart_companion_processes() {
     let _ = Command::new("/usr/bin/pkill")
+        .args(["-TERM", "-f", "/Contents/Helpers/(Chats|Markdown Editor).app/Contents/MacOS/"])
+        .status();
+    let _ = Command::new("/usr/bin/pkill")
         .args(["-TERM", "-f", "hey-boss fleet companion"])
         .status();
     let _ = Command::new("/usr/bin/pkill")

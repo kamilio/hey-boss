@@ -1,12 +1,15 @@
 import AppKit
 
 // Also protects the first rollout, before the installed daemon has its own UI lock.
-let bundles: Set<String> = ["local.hey-boss.desktop", "local.hey-boss.chats", "local.hey-boss.markdown"]
+let bundles: Set<String> = ["local.hey-boss.desktop", "local.hey-boss.chats", "local.hey-boss.markdown", "local.hey-boss.editor"]
 func inUse() -> Bool {
-    let marker = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Hey Boss/Conversation/rollout-guard-pid")
-    let guardedPID = (try? String(contentsOf: marker, encoding: .utf8)).flatMap(Int32.init)
-    // An older daemon cannot flush idle drafts cooperatively. Its first update waits for a normal exit.
-    if NSRunningApplication.runningApplications(withBundleIdentifier: "local.hey-boss.desktop").contains(where: { $0.processIdentifier != guardedPID }) { return true }
+    let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Hey Boss/Conversation")
+    // Older processes cannot flush drafts cooperatively; wait for their normal exit.
+    for (bundle, suffix) in [("local.hey-boss.desktop", ""), ("local.hey-boss.chats", "-chats"), ("local.hey-boss.editor", "-editor")] {
+        let marker = folder.appendingPathComponent("rollout-guard" + suffix + "-pid")
+        let guardedPID = (try? String(contentsOf: marker, encoding: .utf8)).flatMap(Int32.init)
+        if NSRunningApplication.runningApplications(withBundleIdentifier: bundle).contains(where: { $0.processIdentifier != guardedPID }) { return true }
+    }
     guard let front = NSWorkspace.shared.frontmostApplication else { return true }
     return front.bundleIdentifier.map(bundles.contains) ?? false
 }
