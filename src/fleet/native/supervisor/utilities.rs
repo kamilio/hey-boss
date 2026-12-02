@@ -118,6 +118,7 @@ impl Supervisor {
         // deserialize the execution definition with deny_unknown_fields.
         if let Some(utility) = utility.as_object_mut() {
             utility.remove("global");
+            utility.remove("global_except");
         }
         if request["kind"] == "utils_resolve" {
             return Ok(json!({"ok":true,"utility":utility}));

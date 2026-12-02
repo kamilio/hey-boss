@@ -79,6 +79,15 @@ fn parse(text: &str) -> Result<Value> {
         if utility.global && name == "hey-boss" {
             return Err(invalid("Global utility name hey-boss is reserved"));
         }
+        if utility
+            .global_except
+            .iter()
+            .any(|host| !doc.machines.contains_key(host))
+        {
+            return Err(invalid(
+                "Utility global_except must name configured machines",
+            ));
+        }
         if let Some(host) = &utility.destination
             && !doc.machines.contains_key(host)
         {
@@ -800,15 +809,19 @@ mod tests {
     }
     #[test]
     fn global_utilities_round_trip_and_are_opt_in() {
-        let text = "machines: {local: {}}\nutils:\n  ans-ck: {command: ck, destination: local, global: true}\n  private: {command: cat}\n";
+        let text = "machines: {local: {}}\nutils:\n  ans-ck: {command: ck, destination: local, global: true, global_except: [local]}\n  private: {command: cat}\n";
         let doc = parse(text).unwrap();
         assert_eq!(doc["utils"]["ans-ck"]["global"], true);
+        assert_eq!(doc["utils"]["ans-ck"]["global_except"], json!(["local"]));
         assert_ne!(doc["utils"]["private"]["global"], true);
         assert_eq!(
             parse(&serde_yaml_ng::to_string(&compact(&doc)).unwrap()).unwrap(),
             doc
         );
         assert!(parse(&text.replace("ans-ck:", "hey-boss:")).is_err());
+        assert!(
+            parse(&text.replace("global_except: [local]", "global_except: [missing]")).is_err()
+        );
     }
     #[test]
     fn utilities_round_trip_and_validate_destination() {

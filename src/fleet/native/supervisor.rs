@@ -1366,7 +1366,7 @@ impl Supervisor {
                 }
                 send(
                     &mut *input.lock().unwrap(),
-                    json!({"kind":"ping","secrets_machines":crate::secrets::open_at(&self.ctx.path)?.machines()?,"global_utilities":super::global_utilities::desired(&self.ctx)?}),
+                    json!({"kind":"ping","secrets_machines":crate::secrets::open_at(&self.ctx.path)?.machines()?,"global_utilities":super::global_utilities::desired(&self.ctx, host)?}),
                 )?;
                 last_ping = Instant::now();
             }
@@ -1701,7 +1701,7 @@ impl Supervisor {
             .err()
             .map(|e| e.to_string());
         self.update("local", json!({"secrets_error":secrets_error}))?;
-        let utility_error = super::global_utilities::desired(&self.ctx)
+        let utility_error = super::global_utilities::desired(&self.ctx, "local")
             .map(|names| super::global_utilities::apply(&self.ctx, &names))
             .unwrap_or_else(|error| json!(error.to_string()));
         self.update("local", json!({"utility_error":utility_error}))?;
@@ -2697,9 +2697,13 @@ done"#
         use base64::{Engine, engine::general_purpose::STANDARD};
         let (_directory, mut app) = test_supervisor();
         app.ctx.desired = app.ctx.state.join("fleet.yaml");
-        std::fs::write(&app.ctx.desired, "machines: {local: {}, peer: {}}\nutils:\n  echo: {command: cat, destination: local, global: true}\n  remote: {command: cat, destination: peer, global: true}\n").unwrap();
+        std::fs::write(&app.ctx.desired, "machines: {local: {}, peer: {}}\nutils:\n  echo: {command: cat, destination: local, global: true, global_except: [local]}\n  remote: {command: cat, destination: peer, global: true}\n").unwrap();
         assert_eq!(
-            super::super::global_utilities::desired(&app.ctx).unwrap(),
+            super::super::global_utilities::desired(&app.ctx, "local").unwrap(),
+            json!(["remote"])
+        );
+        assert_eq!(
+            super::super::global_utilities::desired(&app.ctx, "peer").unwrap(),
             json!(["echo", "remote"])
         );
         let request = json!({"kind":"utils_start","name":"echo","args":[],"stdin":STANDARD.encode(b"binary\0\xff")});
@@ -2708,6 +2712,7 @@ done"#
             .unwrap();
         assert_eq!(resolved["utility"]["command"], "cat");
         assert!(resolved["utility"].get("global").is_none());
+        assert!(resolved["utility"].get("global_except").is_none());
         let started = app.authoritative(&request).unwrap();
         let poll = json!({"kind":"utils_poll","id":started["id"]});
         let deadline = Instant::now() + Duration::from_secs(5);

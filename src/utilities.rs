@@ -24,6 +24,8 @@ pub struct Definition {
     pub destination: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub global: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub global_except: Vec<String>,
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -198,6 +200,7 @@ mod tests {
             command: "wire".into(),
             destination: Some("local".into()),
             global: false,
+            global_except: vec![],
         };
         let args = ["two words", "", "$(touch injected)", "--help"].map(OsString::from);
         let launch = definition.launch(&args).unwrap();
@@ -279,6 +282,7 @@ mod tests {
                 command: " ".into(),
                 destination: None,
                 global: false,
+                global_except: vec![],
             }
             .validate()
             .is_err()

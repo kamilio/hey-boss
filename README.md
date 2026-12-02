@@ -83,6 +83,9 @@ updates or removes them when the configuration changes. That directory must be
 on PATH. Existing commands are preserved; collisions appear in `fleet status`.
 Offline machines apply changes after reconnecting. A shell function, as above,
 places fixed arguments after the caller's arguments.
+Use `global_except: [local]` alongside `global: true` to skip the supervisor's
+launcher, for example when `wire` runs there and other machines should forward
+to it. Exclusions name configured machine keys.
 
 The Rust [agent runtime](docs/agent-runtime.md) controls owned Codex, Claude Code,
 and Pi sessions through one API, including resume, activity, steering, interruption,

@@ -13,7 +13,7 @@ use std::{
     path::Path,
 };
 
-pub(super) fn desired(ctx: &Context) -> Result<Value> {
+pub(super) fn desired(ctx: &Context, host: &str) -> Result<Value> {
     if !configuration::is_yaml(&ctx.desired) {
         return Ok(json!([]));
     }
@@ -24,6 +24,11 @@ pub(super) fn desired(ctx: &Context) -> Result<Value> {
             .into_iter()
             .flatten()
             .filter(|(_, definition)| definition["global"] == true)
+            .filter(|(_, definition)| {
+                !definition["global_except"]
+                    .as_array()
+                    .is_some_and(|hosts| hosts.iter().any(|excluded| excluded == host))
+            })
             .map(|(name, _)| name)
             .collect::<Vec<_>>()
     ))
@@ -141,6 +146,28 @@ mod tests {
         os::unix::fs::{PermissionsExt, symlink},
         process::Command,
     };
+
+    #[test]
+    fn excluded_machine_removes_launcher_while_other_machines_keep_it() {
+        let (root, mut ctx, store) = super::super::context::tests::test_context();
+        ctx.desired = root.join("fleet.yaml");
+        let config = "machines: {local: {}, peer: {}}\nutils:\n  wire: {command: wire, destination: local, global: true}\n";
+        fs::write(&ctx.desired, config).unwrap();
+        reconcile(&ctx, &desired(&ctx, "local").unwrap()).unwrap();
+        let launcher = ctx.home.join(".local/bin/wire");
+        assert!(launcher.exists());
+        fs::write(
+            &ctx.desired,
+            config.replace("global: true", "global: true, global_except: [local]"),
+        )
+        .unwrap();
+        reconcile(&ctx, &desired(&ctx, "local").unwrap()).unwrap();
+        assert!(launcher.symlink_metadata().is_err());
+        assert_eq!(desired(&ctx, "peer").unwrap(), json!(["wire"]));
+        assert_eq!(desired(&ctx, "future-peer").unwrap(), json!(["wire"]));
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn global_utilities_forward_arguments_update_and_remove_only_owned_links() {
