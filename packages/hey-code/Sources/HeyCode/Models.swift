@@ -96,7 +96,7 @@ import Observation
               !projectSelectionDirty, !Task.isCancelled else { return }
         projectSelectionRestoreGeneration = nil
         if navigationContext == context, let projects {
-            savedProjectSelectionIDs = Set(projects.map(\.id))
+            savedProjectSelectionIDs = Set(projects.flatMap(\.scopeIDs))
             await refresh(projects: projects)
         } else { await refresh(projects: selectedProjects) }
         if let failure, generation == current + 1, navigationContext == context { error = failure }
@@ -228,7 +228,11 @@ import Observation
     }
     public func refresh(projects: [Project], append: Bool = false) async {
         var projectIDs = Set<String>()
-        var projects = projects.filter { projectIDs.insert($0.id).inserted }
+        var projects = projects.filter { project in
+            let fresh = !projectIDs.contains(project.id)
+            projectIDs.formUnion(project.scopeIDs)
+            return fresh
+        }
         let changedScope = projectIDs != selectedProjectIDs
         guard !append || !isLoading || changedScope else { return }
         let interruptedRestore = projectSelectionRestoreGeneration != nil
@@ -250,16 +254,16 @@ import Observation
                 struct Selection: Decodable { let items: [Project]; let revision: Int64 }
                 let selection: Selection = try await store.call(["op": "resolveProjectSelection", "projectIds": projects.map(\.id)])
                 guard current == generation, !Task.isCancelled else { return }
-                projects = selection.items; projectIDs = Set(projects.map(\.id))
+                projects = selection.items; projectIDs = Set(projects.flatMap(\.scopeIDs))
                 updateProjectSelection(projects, ids: projectIDs, reconciling: true)
                 selectionRevision = selection.revision
             }
             let target = appending ? nil : revealTarget, context = navigationContext
             let next: [ProjectGroup], more: Bool, cursor: Project?, catalogRevision: Int64
-            if projects.count == 1, let project = projects.first, let selectionRevision {
+            if projectIDs.count == 1, let project = projects.first, let selectionRevision {
                 next = [ProjectGroup(project)]; more = false; cursor = nil
                 catalogRevision = selectionRevision
-            } else if projects.count == 1, let project = projects.first {
+            } else if projectIDs.count == 1, let project = projects.first {
                 let lookup: ProjectLookup = try await store.call(["op": "project", "id": project.id])
                 guard current == generation, !Task.isCancelled else { return }
                 let refreshed = lookup.project ?? project
@@ -268,7 +272,7 @@ import Observation
                 catalogRevision = lookup.revision
             } else {
                 var request: [String: Any] = ["op": "projects", "workspace": true, "limit": 80]
-                if !projects.isEmpty { request["projectIds"] = projects.map(\.id) }
+                if !projects.isEmpty { request["projectIds"] = Array(projectIDs) }
                 if appending, let last = projectCursor { request["afterTitle"] = last.title; request["afterId"] = last.id }
                 let page: ProjectPage = try await store.call(request)
                 next = page.items.map(ProjectGroup.init); more = page.hasMore
@@ -314,7 +318,11 @@ import Observation
             } else { groups = next; extraProject = nil }
             if !selectedProjects.isEmpty {
                 let refreshedProjects = Dictionary(uniqueKeysWithValues: next.map { ($0.project.id, $0.project) })
-                let refreshedSelection = selectedProjects.map { refreshedProjects[$0.id] ?? $0 }
+                let refreshedSelection = selectedProjects.map { project in
+                    var refreshed = refreshedProjects[project.id] ?? project
+                    refreshed.projectIds = project.projectIds
+                    return refreshed
+                }
                 if refreshedSelection != selectedProjects { selectedProjects = refreshedSelection.sorted(by: Self.projectPrecedes) }
             }
             if let target, context == navigationContext, selectedThreadID == target.node.thread.id, target.node === revealTarget?.node {
@@ -325,7 +333,7 @@ import Observation
             hasMoreProjects = more; revision += 1; error = nil
             self.catalogRevision = catalogRevision
         } catch is CancellationError {
-        } catch { if current == generation { self.error = error.localizedDescription } }
+        } catch { if current == generation { self.error = error.localizedDescription }; return }
         if !appending, current == generation, !Task.isCancelled {
             await loadSidebarThreads(); await searchThreads()
         }
@@ -422,7 +430,7 @@ import Observation
         defer { if current == searchGeneration { searching = false } }
         do {
             var request: [String: Any] = ["op": "searchThreads", "query": query, "limit": 80]
-            if !projectIDs.isEmpty { request["projectIds"] = selectedProjects.map(\.id) }
+            if !projectIDs.isEmpty { request["projectIds"] = Array(projectIDs) }
             if append, let cursor = searchCursor { request["afterTime"] = cursor.updatedAt; request["afterId"] = cursor.id }
             let page: Page<SearchThread> = try await store.call(request)
             guard current == searchGeneration, query == searchQuery, projectIDs == selectedProjectIDs, !Task.isCancelled else { return }

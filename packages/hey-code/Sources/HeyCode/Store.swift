@@ -15,6 +15,8 @@ public struct Project: Codable, Identifiable, Hashable, Sendable {
     public var iconPath: String?
     public var localFilesAvailable: Bool?
     public var iconSource: ProjectIconSource?
+    public var projectIds: [String]?
+    public var scopeIDs: [String] { projectIds ?? [id] }
 }
 public struct Goal: Codable, Sendable, Equatable {
     public var objective: String

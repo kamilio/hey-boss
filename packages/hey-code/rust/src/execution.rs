@@ -2995,7 +2995,7 @@ mod tests {
     fn owner_icon_migration_preserves_local_icon_draft_and_revision_updates() {
         let mut s = setup();
         s.call(&json!({"op":"write","projects":[{"id":"target","title":"Repo","iconPath":"viewer.svg"}],"drafts":[{"threadId":"t","text":"Saved draft"}]})).unwrap();
-        s.db.execute_batch("DROP TRIGGER execution_target_icon_update; ALTER TABLE execution_targets DROP COLUMN icon").unwrap();
+        s.db.execute_batch("DROP TRIGGER project_choice_target_update; DROP TRIGGER execution_target_icon_update; ALTER TABLE execution_targets DROP COLUMN icon").unwrap();
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../.build/execution-tests/icon-migration-{}-{}",
             std::process::id(),

@@ -23,6 +23,7 @@ final class ProjectPickerReconciliationTests: XCTestCase {
         let request: [String: Any] = ["op": "import", "provider": "codex", "path": file.path, "ownerNodeId": "picker-owner"]
         let imported = try await store.json(request)
         let threadID = try XCTUnwrap(imported["threadId"] as? String)
+        _ = try await store.json(["op": "openThread", "threadId": threadID])
         let before: ThreadDetail = try await store.call(["op": "thread", "id": threadID])
         let legacy = try XCTUnwrap(before.project), canonicalID = "configured-picker-project"
         XCTAssertEqual(legacy.title, "Workspace 040 legacy")

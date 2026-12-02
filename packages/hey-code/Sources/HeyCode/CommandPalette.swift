@@ -111,7 +111,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
         loading = true
         defer { if generation == current { loading = false } }
         do {
-            let page: Page<Project> = try await store.call(["op": "projects", "workspace": true, "limit": 2])
+            let page: Page<Project> = try await store.call(["op": "projectChoices", "workspace": true, "limit": 2])
             guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return nil }
             if page.items.count == 1, !page.hasMore { return page.items[0].id }
             if !mode { parentQuery = search }
@@ -130,7 +130,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
         do {
             var projectPage: ProjectPage?, threadPage: ThreadPage?, pinned = currentProject
             if !t3Import && more != .threads && (mode || !normalizedSearch.isEmpty) {
-                var request: [String: Any] = ["op": "projects", "workspace": true, "query": search.trimmingCharacters(in: .whitespacesAndNewlines), "limit": mode ? 80 : 8]
+                var request: [String: Any] = ["op": "projectChoices", "workspace": true, "query": search.trimmingCharacters(in: .whitespacesAndNewlines), "limit": mode ? 80 : 8]
                 if more == .projects, let cursor = projectCursor { request["afterTitle"] = cursor.title; request["afterId"] = cursor.id }
                 projectPage = try await store.call(request)
             }
@@ -185,7 +185,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
     }
     private func resolvedCurrentProject(in projects: [Project]) async throws -> Project? {
         guard projectsOnly, let currentProjectID else { return nil }
-        if let project = projects.first(where: { $0.id == currentProjectID }) { return project }
+        if let project = projects.first(where: { $0.scopeIDs.contains(currentProjectID) }) { return project }
         struct Lookup: Decodable { let project: Project? }
         let lookup: Lookup = try await store.call(["op": "project", "id": currentProjectID])
         guard lookup.project != nil else { return nil }
@@ -213,7 +213,7 @@ struct SearchThread: Decodable, Identifiable, Equatable {
         do {
             var after = baseline, changes: [ProjectChange] = []
             while requestedRevision > after && (mode || !searchQuery.isEmpty) {
-                var request: [String: Any] = ["op": "projectChanges", "workspace": true, "afterRevision": after, "query": search.trimmingCharacters(in: .whitespacesAndNewlines)]
+                var request: [String: Any] = ["op": "projectChoiceChanges", "workspace": true, "afterRevision": after, "query": search.trimmingCharacters(in: .whitespacesAndNewlines)]
                 if let projectCursor { request["afterTitle"] = projectCursor.title; request["afterId"] = projectCursor.id }
                 let page: ProjectChanges = try await store.call(request)
                 guard current == generation, queryText.isEqual(to: search), projectsOnly == mode, !Task.isCancelled else { return }

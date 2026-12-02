@@ -1359,7 +1359,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        store.db.execute_batch("DROP INDEX workspace_thread_order; DROP INDEX workspace_sidebar_order; DROP INDEX workspace_sidebar_project; DROP INDEX workspace_project_catalog; ALTER TABLE threads DROP COLUMN workspace; ALTER TABLE projects DROP COLUMN workspace;").unwrap();
+        store.db.execute_batch("DROP TRIGGER project_choice_metadata_update; DROP INDEX workspace_thread_order; DROP INDEX workspace_sidebar_order; DROP INDEX workspace_sidebar_project; DROP INDEX workspace_project_catalog; ALTER TABLE threads DROP COLUMN workspace; ALTER TABLE projects DROP COLUMN workspace;").unwrap();
         let before = count(&mut store);
         drop(store);
         let mut store = Store::open(&path).unwrap();

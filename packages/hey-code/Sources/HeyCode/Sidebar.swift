@@ -153,7 +153,7 @@ public struct ProjectSidebar: View {
         Task {
             defer { if request == newThreadRequest { preparingNewThread = false } }
             do {
-                let page: Page<Project> = try await navigation.store.call(["op": "projects", "workspace": true, "limit": 2])
+                let page: Page<Project> = try await navigation.store.call(["op": "projectChoices", "workspace": true, "limit": 2])
                 guard request == newThreadRequest, scope == navigation.selectedProjectIDs, selection == navigation.selectedThreadID, query == navigation.searchQuery, !navigation.creatingThread, palette == nil else { return }
                 if page.items.count == 1, !page.hasMore { newChat(page.items[0].id) }
                 else { palette = .projects }
@@ -241,7 +241,9 @@ public struct ProjectSelector: View {
     private var initialSelection: Selection? {
         if !searchQuery.isEmpty { return projects.first.map { .project($0.id) } }
         if selectedIDs.isEmpty { return .all }
-        if selectedIDs.count == 1, let id = selectedIDs.first, projectIndices[id] != nil { return .project(id) }
+        for id in selectedIDs {
+            if let index = projectIndices[id], Set(projects[index].scopeIDs) == selectedIDs { return .project(id) }
+        }
         return nil
     }
     private var listHeight: CGFloat { min(max(40, maximumHeight - 43), max(40, CGFloat(projects.count + (loadedQuery?.length == 0 ? 1 : 0) + (hasMore || error != nil ? 1 : 0)) * 32 + 8)) }
@@ -361,7 +363,7 @@ public struct ProjectSelector: View {
         loading = true; error = nil
         defer { if generation == requestGeneration { loading = false } }
         do {
-            var request: [String: Any] = ["op": "projects", "workspace": true, "query": current, "limit": 80]
+            var request: [String: Any] = ["op": "projectChoices", "workspace": true, "query": current, "limit": 80]
             if appending, let last = cursor { request["afterTitle"] = last.title; request["afterId"] = last.id }
             let page: ProjectPage = try await store.call(request)
             guard generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), !Task.isCancelled else { return }
@@ -415,7 +417,7 @@ public struct ProjectSelector: View {
         do {
             var after = baseline, changes: [ProjectChange] = []
             while true {
-                var request: [String: Any] = ["op": "projectChanges", "workspace": true, "afterRevision": after, "query": current]
+                var request: [String: Any] = ["op": "projectChoiceChanges", "workspace": true, "afterRevision": after, "query": current]
                 if let cursor { request["afterTitle"] = cursor.title; request["afterId"] = cursor.id }
                 let page: ProjectChanges = try await store.call(request)
                 guard generation == requestGeneration, (current as NSString).isEqual(to: searchQuery), !Task.isCancelled else { return }
