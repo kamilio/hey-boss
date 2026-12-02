@@ -10,6 +10,7 @@ mod highlight;
 mod import;
 mod project_choices;
 mod project_query;
+mod rollout;
 mod snippets;
 mod t3;
 mod workspace;
@@ -312,6 +313,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS workspace_project_catalog ON projects(title COLLATE NOCASE,id) WHERE workspace=1;")?;
         snippets::schema(&tx)?;
         let migrate_workspace: bool =
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS rollout_busy_threads ON threads(id) WHERE workspace=1 AND (status IN ('running','waiting') OR json_extract(goal,'$.status')='active')")?;
             tx.query_row("PRAGMA user_version", [], |r| Ok(r.get::<_, i64>(0)? < 1))?;
         let pruned = migrate_workspace && workspace::prune(&tx)?;
         tx.commit()?;
@@ -372,6 +374,7 @@ impl Store {
                 Ok(json!({"project":project,"revision":revision}))
             }
             "threads" => self.threads(request),
+            "rolloutStatus" => self.rollout_status(),
             "sidebarThreads" => self.sidebar_threads(request),
             "searchThreads" => self.search_threads(request, limit(request)),
             "searchSnippets" => self.snippets.call(&mut self.db, request),

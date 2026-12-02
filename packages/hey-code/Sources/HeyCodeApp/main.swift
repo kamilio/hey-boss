@@ -9,6 +9,9 @@ import HeyCode
     var execution: NativeAgentExecution?
     var executionRecovery: Task<Void, Never>?
     var executionDiscovery: Task<Void, Never>?
+    var rolloutTask: Task<Void, Never>?
+    var rolloutRequested = false
+    let updates = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Hey Code/Updates")
     let args = CommandLine.arguments
     func value(_ flag: String) -> String? { guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }; return args[i+1] }
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -61,12 +64,16 @@ import HeyCode
             }
             let window = HeyCodeWindow(navigation: navigation, conversation: conversation); self.window = window
             if value("--fixture") == nil { window.setFrameAutosaveName("HeyCodeWindow") }
-            showWindow(nil)
+            if !args.contains("--rollout") { showWindow(nil) }
+            else if UserDefaults.standard.bool(forKey: "rollout-window-visible") { window.orderBack(nil) }
             if value("--fixture") != nil {
                 await navigation.refresh()
                 navigation.selectedThreadID = "core-0"; await conversation.open("core-0")
             } else {
                 await navigation.restoreProjectSelection()
+                if args.contains("--rollout"), let id = UserDefaults.standard.string(forKey: "rollout-thread") {
+                    navigation.selectedThreadID = id; await conversation.open(id)
+                }
             }
             if let execution {
                 executionDiscovery = Task {
@@ -89,6 +96,22 @@ import HeyCode
                         if let changed = try? await execution.reconcilePending() { for thread in changed { navigation.updateExecutionThread(thread) } }
                         if let changed = try? await execution.reconcileTitles() { for thread in changed { navigation.updateExecutionThread(thread) } }
                         try? await Task.sleep(for: .seconds(5))
+                    }
+                }
+            }
+            if value("--fixture") == nil {
+                rolloutTask = Task { [weak self] in
+                    var idle = RolloutIdle()
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(5))
+                        guard let self else { return }
+                        guard FileManager.default.fileExists(atPath: updates.appendingPathComponent("pending.app").path) else { idle = RolloutIdle(); continue }
+                        let status: RolloutStatus? = try? await store.call(["op": "rolloutStatus"])
+                        if idle.ready(active: NSApp.isActive, busy: status?.busy != false || !conversation.pending.isEmpty || navigation.creatingThread) {
+                            rolloutRequested = true
+                            NSApp.terminate(nil)
+                            idle = RolloutIdle()
+                        }
                     }
                 }
             }
@@ -121,6 +144,16 @@ import HeyCode
             do {
                 try await conversation.flushDrafts()
                 try await navigation?.flushProjectSelection()
+                if rolloutRequested {
+                    let status: RolloutStatus = try await conversation.store.call(["op": "rolloutStatus"])
+                    guard !sender.isActive, !status.busy, conversation.pending.isEmpty, navigation?.creatingThread != true else {
+                        rolloutRequested = false; sender.reply(toApplicationShouldTerminate: false); return
+                    }
+                    UserDefaults.standard.set(navigation?.selectedThreadID, forKey: "rollout-thread")
+                    UserDefaults.standard.set(window?.isVisible == true && window?.isMiniaturized != true && !sender.isHidden, forKey: "rollout-window-visible")
+                    try Data().write(to: updates.appendingPathComponent("resume"), options: .atomic)
+                }
+                rolloutTask?.cancel()
                 executionRecovery?.cancel(); executionDiscovery?.cancel()
                 conversation.suspendExecutionPolling()
                 await executionDiscovery?.value
@@ -130,7 +163,11 @@ import HeyCode
                 await execution?.disconnectProjectIcons()
                 sender.reply(toApplicationShouldTerminate: true)
             }
-            catch { window?.makeKeyAndOrderFront(nil); sender.reply(toApplicationShouldTerminate: false) }
+            catch {
+                if !rolloutRequested { window?.makeKeyAndOrderFront(nil) }
+                rolloutRequested = false
+                sender.reply(toApplicationShouldTerminate: false)
+            }
         }
         return .terminateLater
     }

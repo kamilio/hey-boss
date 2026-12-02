@@ -6,6 +6,8 @@ The package exports `HeyCodeWindow`, `HeyCodeWorkspace`, `ProjectSidebar`, `Proj
 
 Install the signed macOS app on this Mac with `PATH="$HOME/.cargo/bin:$PATH" packages/hey-code/install.sh`. It lives in `~/Applications/Hey Code.app`; open it from Finder, Spotlight, or **Hey Code…** in the Hey Boss status-bar menu. The build uses the shared local signing identity configured for Hey Talk.
 
+Installation queues the newest signed build. Hey Code saves drafts and restarts quietly after a minute out of focus with no running chats, active goals, pending requests, or queued commands. Older versions wait for a normal quit. The queue survives logout and reboot in `~/Library/Application Support/Hey Code/Updates`.
+
 Hey Code appears in the Dock and Command-Tab. Closing its window leaves the app running; clicking the Dock icon or choosing File → Open Window reopens it. Cmd+Q saves drafts and quits. The app remembers its window position and uses `~/Library/Application Support/Hey Code/history.db` by default; `--database PATH` still opens an explicit store. Reinstalling the app leaves history and drafts intact.
 
 The workspace and both search surfaces contain only chats you create or explicitly open/import in Hey Code, including their subagents. The app never scans other Codex/Claude sessions. Existing databases discard unused automatic imports and compact once, preserving chosen chats, drafts, execution bindings, and original provider logs.
