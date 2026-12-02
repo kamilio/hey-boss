@@ -4,7 +4,10 @@ use std::borrow::Cow;
 pub(super) fn clean(html: &str) -> String {
     let mut builder = ammonia::Builder::default();
     builder
-        .add_tags(["details", "summary", "input"])
+        .add_tags(["details", "summary", "input", "iframe"])
+        .add_tag_attributes("iframe", ["src", "width", "height", "title"])
+        .set_tag_attribute_value("iframe", "sandbox", "allow-scripts")
+        .set_tag_attribute_value("iframe", "referrerpolicy", "no-referrer")
         .add_tag_attributes("details", ["open"])
         .add_tag_attributes(
             "input",
@@ -24,6 +27,26 @@ pub(super) fn clean(html: &str) -> String {
         .add_url_schemes(["file"])
         .link_rel(None)
         .attribute_filter(|tag, attribute, value| match attribute {
+            "src" if tag == "iframe" => {
+                let url = reqwest::Url::parse(value).ok()?;
+                (matches!(url.scheme(), "http" | "https")
+                    || (url.scheme() == "file"
+                        && url.host_str().is_none_or(|host| host == "localhost")
+                        && url.to_file_path().ok().is_some_and(|path| {
+                            path.extension()
+                                .and_then(|ext| ext.to_str())
+                                .is_some_and(|ext| {
+                                    ext.eq_ignore_ascii_case("html")
+                                        || ext.eq_ignore_ascii_case("htm")
+                                })
+                        })))
+                .then_some(Cow::Borrowed(value))
+            }
+            "width" | "height" if tag == "iframe" => {
+                let number = value.strip_suffix('%').unwrap_or(value);
+                (!number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+                    .then_some(Cow::Borrowed(value))
+            }
             "class" => {
                 let safe: Vec<_> = value
                     .split_whitespace()

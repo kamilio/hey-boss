@@ -40,5 +40,24 @@ async page => {
       assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),appearance+' '+width+' stays within the viewport');
     }
   }
-  console.log('PASS HTML interaction, sandbox, resizing, theme, mobile widths, source and expansion');
+  await page.route('https://chart.example.test/chart.html', route => route.fulfill({contentType:'text/html',body:'<!doctype html><button id="chart-counter" onclick="this.textContent++">0</button>'}));
+  await page.evaluate(() => {
+    const section = document.createElement('section');
+    section.className = 'markdown'; section.id = 'local-iframe-check';
+    section.innerHTML = '<iframe src="file:///path/to/chart.html" width="100%" height="360" sandbox="allow-scripts"></iframe><iframe sandbox="allow-scripts"></iframe><iframe src="https://chart.example.test/chart.html" width="100%" height="360" sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe><pre><code>&lt;iframe src="file:///example.html"&gt;&lt;/iframe&gt;</code></pre>';
+    document.body.append(section);
+  });
+  const local = page.locator('#local-iframe-check');
+  await local.getByRole('link', {name:'Open local HTML file'}).waitFor();
+  assert(await local.locator('iframe').count()===1,'Web readers preserve URL frames, replace local frames and discard invalid ones');
+  assert(await local.locator('a').getAttribute('href')==='file:///path/to/chart.html','Local file destination survives');
+  assert((await local.locator('code').textContent()).includes('<iframe'),'Iframe code examples remain literal');
+  const chart = local.frameLocator('iframe');
+  await chart.locator('#chart-counter').click();
+  assert(await chart.locator('#chart-counter').innerText()==='1','URL iframe scripts respond to clicks');
+  assert(await local.locator('iframe').evaluate(node=>node.clientHeight)===360,'URL iframe keeps requested height');
+  assert(await chart.locator('body').evaluate(()=>{try{return !!parent.document.body}catch{return false}})===false,'URL iframe cannot access the host');
+  assert(await chart.locator('body').evaluate(()=>{try{return !!localStorage}catch{return false}})===false,'URL iframe has no origin storage');
+  await local.evaluate(node=>node.remove());
+  console.log('PASS HTML interaction, sandbox, resizing, theme, mobile widths, source, expansion, URL iframes and local iframe fallback');
 };

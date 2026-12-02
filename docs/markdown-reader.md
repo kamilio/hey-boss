@@ -22,7 +22,14 @@ the source instead of recursively rendering it.
 
 Headings, nested/task lists, tables, quotes, GitHub alerts, inline formatting,
 highlighted code, links, footnotes and images use native text attributes.
-Frontmatter is hidden; HTML is literal text. Links open through the application's
+Frontmatter is hidden; HTML uses the isolated web reader. Local HTML embeds such
+as `<iframe src="file:///path/to/chart.html" width="100%" height="360"></iframe>`
+preserve their dimensions and run scripts in a sandbox. HTTP and HTTPS iframe
+URLs render on both desktop and web, when the destination permits embedding.
+Local files must be `.html` or
+`.htm`, at most 1 MiB, and available on the Mac displaying the document. External
+resources and access to the app are blocked. The web app shows a local-file link;
+browsers cannot load local files from a web page. Links open through the application's
 URL handler. Code wraps visually without inserting copied line breaks.
 
 Cmd-C and the native Copy menu export the selection as plain text and RTF,

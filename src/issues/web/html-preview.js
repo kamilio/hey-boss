@@ -64,6 +64,22 @@ const HeyBossHTML = (() => {
     }
   }, {rootMargin:"300px"});
   function mount(root) {
+    for (const frame of root.querySelectorAll('.markdown iframe:not([data-local-html])')) {
+      if (frame.closest('.html-preview')) continue;
+      const source = frame.getAttribute('src');
+      if (/^https?:\/\//i.test(source || '')) continue;
+      if (!source || !/^file:\/\//i.test(source)) { frame.remove(); continue; }
+      if (location.protocol === 'hey-boss-preview:') {
+        frame.dataset.localHtml = source;
+        frame.title ||= 'Local HTML preview';
+        frame.src = new URL('/html-file?source=' + encodeURIComponent(source), document.baseURI).href;
+      } else {
+        const link = document.createElement('a');
+        link.href = source; link.textContent = 'Open local HTML file';
+        link.title = 'Local HTML embeds render in the native reader.';
+        frame.replaceWith(link);
+      }
+    }
     for (const code of root.querySelectorAll(".markdown pre > code.language-html-render, pre > code.language-html-render")) {
       if (code.closest(".html-preview") || !code.closest(".markdown")) continue;
       const pre = code.parentElement, figure = document.createElement("figure");
@@ -137,7 +153,7 @@ const HeyBossHTML = (() => {
     for (const item of previews) if (!item.figure.isConnected) {
       observer.unobserve(item.figure); clearTimeout(item.timer); if (item.stage.matches(":modal")) item.stage.close(); previews.delete(item);
     }
-    if (queued || !records.some(record => [...record.addedNodes].some(node => node.nodeType === 1 && (node.matches?.(".markdown,pre,code") || node.querySelector?.(".markdown,pre > code.language-html-render"))))) return;
+    if (queued || !records.some(record => [...record.addedNodes].some(node => node.nodeType === 1 && (node.matches?.(".markdown,pre,code,iframe") || node.querySelector?.(".markdown,pre > code.language-html-render,iframe"))))) return;
     queued = true; requestAnimationFrame(() => {queued=false;mount(document);});
   });
   function start() {

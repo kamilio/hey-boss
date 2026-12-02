@@ -7193,6 +7193,20 @@ final class ArtifactHTMLReader: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         switch url.path {
         case "/document": reply(Data(document.document.utf8), "text/html; charset=utf-8")
         case "/html-preview": reply(Data(document.frame.utf8), "text/html; charset=utf-8", document.policy)
+        case "/html-file":
+            guard let source = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "source" })?.value,
+                  let file = URL(string: source), file.isFileURL, file.host == nil || file.host == "" || file.host == "localhost",
+                  ["html", "htm"].contains(file.pathExtension.lowercased()) else { reply(nil, "text/html"); return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                let data: Data?
+                if values?.isRegularFile == true, let size = values?.fileSize, size <= 1024 * 1024 {
+                    data = try? Data(contentsOf: file)
+                } else { data = nil }
+                let content = data.flatMap { $0.count <= 1024 * 1024 ? $0 : nil }
+                    ?? Data("<!doctype html><p>This local HTML file is unavailable or exceeds 1 MiB.</p>".utf8)
+                onMain { reply(content, "text/html; charset=utf-8", document.policy) }
+            }
         case "/image":
             guard let source = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "source" })?.value else { reply(nil, "image/png"); return }
             imageLoader(source) { data in onMain { reply(data, "image/png") } }
@@ -7204,7 +7218,7 @@ final class ArtifactHTMLReader: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         guard let url = action.request.url else { decisionHandler(.cancel); return }
         let internalURL = url.scheme == "hey-boss-preview" && url.host == "reader"
         if action.targetFrame?.isMainFrame == false {
-            if internalURL && url.path == "/html-preview" { previewFrame = action.targetFrame; decisionHandler(.allow) }
+            if (internalURL && url.path == "/html-preview") || (action.sourceFrame.isMainFrame && ((internalURL && url.path == "/html-file") || ["http", "https"].contains(url.scheme ?? ""))) { previewFrame = action.targetFrame; decisionHandler(.allow) }
             else { decisionHandler(.cancel) }
         } else if internalURL && url.path == "/document" || url.absoluteString == "about:blank" {
             decisionHandler(.allow)

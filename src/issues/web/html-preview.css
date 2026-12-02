@@ -2,6 +2,7 @@
 .markdown details > summary { cursor: pointer; font-weight: 600; }
 .markdown details[open] > summary { margin-bottom: 12px; }
 .markdown .html-preview { margin: 1.3em 0; min-width: 0; }
+.markdown iframe { max-width: 100%; border: 0; }
 .html-preview > figcaption { display: flex; justify-content: space-between; align-items: center; min-height: 30px; margin-bottom: 8px; color: var(--muted); font: 500 11px/1.5 -apple-system,BlinkMacSystemFont,sans-serif; }
 .html-preview button { border: 0; border-radius: 6px; padding: 5px 9px; background: transparent; color: var(--muted); font: inherit; cursor: pointer; }
 .html-preview button:hover { background: var(--hover); color: var(--text); }

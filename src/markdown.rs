@@ -85,7 +85,7 @@ fn web_document(source: &str) -> WebDocument {
     let script = include_str!("issues/web/html-preview.js");
     let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(script.as_bytes()));
     let document = render("", false)
-        .replace("default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:; base-uri 'none'; form-action 'none'", &format!("default-src 'none'; script-src 'sha256-{hash}'; style-src 'unsafe-inline'; img-src hey-boss-preview: data:; frame-src hey-boss-preview:; base-uri 'none'; form-action 'none'"))
+        .replace("default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:; base-uri 'none'; form-action 'none'", &format!("default-src 'none'; script-src 'sha256-{hash}'; style-src 'unsafe-inline'; img-src hey-boss-preview: data:; frame-src hey-boss-preview: https: http:; base-uri 'none'; form-action 'none'"))
         .replace("</style></head>", &format!("{}\n:root{{--text:var(--fg);--solid:var(--bg);--accent:var(--link);--hover:var(--code);--danger:#b64559}}\n</style><script>{script}</script></head>", include_str!("issues/web/html-preview.css")))
         .replace("<article></article>", &format!("<article class=\"markdown\">{}</article>", render_fragment(source)));
     WebDocument {

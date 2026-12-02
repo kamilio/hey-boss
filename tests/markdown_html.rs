@@ -78,7 +78,7 @@ fn author_html_cannot_control_the_host_or_execute_code() {
     assert!(html.contains("Safe"), "{html}");
     for unsafe_text in [
         "<script",
-        "<iframe",
+        "src=\"/api/bootstrap\"",
         "<form",
         "onclick=",
         "onerror=",
@@ -90,6 +90,58 @@ fn author_html_cannot_control_the_host_or_execute_code() {
     ] {
         assert!(!html.contains(unsafe_text), "{unsafe_text}: {html}");
     }
+}
+
+#[test]
+fn local_html_iframes_keep_dimensions_but_cannot_control_the_host() {
+    let source = r#"<iframe src="file:///path/to/chart.html" width="100%" height="360" sandbox="allow-same-origin allow-scripts" srcdoc="<script>run()</script>" onload="run()"></iframe>"#;
+    let html = render_fragment(source);
+    for expected in [
+        "<iframe",
+        "src=\"file:///path/to/chart.html\"",
+        "width=\"100%\"",
+        "height=\"360\"",
+        "sandbox=\"allow-scripts\"",
+        "referrerpolicy=\"no-referrer\"",
+    ] {
+        assert!(html.contains(expected), "{html}");
+    }
+    for forbidden in ["allow-same-origin", "srcdoc", "onload"] {
+        assert!(!html.contains(forbidden), "{html}");
+    }
+    for source in [
+        "javascript:run()",
+        "/api/bootstrap",
+        "file://remote/chart.html",
+        "file:///private/key.txt",
+    ] {
+        let html = render_fragment(&format!(
+            "<iframe src=\"{source}\" width=\"calc(100%)\"></iframe>"
+        ));
+        assert!(!html.contains("src="), "{html}");
+        assert!(!html.contains("width="), "{html}");
+    }
+    for source in [
+        "https://example.com/chart.html",
+        "http://localhost:8000/chart",
+    ] {
+        let html = render_fragment(&format!(
+            "<iframe src=\"{source}\" width=\"100%\" height=\"360\"></iframe>"
+        ));
+        assert!(html.contains(&format!("src=\"{source}\"")), "{html}");
+        assert!(html.contains("sandbox=\"allow-scripts\""), "{html}");
+    }
+    let native: serde_json::Value =
+        serde_json::from_str(&hey_boss::markdown::render_native_document(source)).unwrap();
+    assert!(
+        native["web"]["document"]
+            .as_str()
+            .unwrap()
+            .contains("src=\"file:///path/to/chart.html\"")
+    );
+    let code =
+        render_fragment("```html\n<iframe src=\"file:///path/to/chart.html\"></iframe>\n```");
+    assert!(!code.contains("<iframe"), "{code}");
 }
 
 #[test]

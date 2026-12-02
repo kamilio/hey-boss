@@ -4635,7 +4635,7 @@ func previewSubscriptionQuota(_ state: String) {
 }
 
 func auditHTMLReader() {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent("hb-html-native-" + UUID().uuidString)
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".html-native-" + UUID().uuidString)
     try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
     let fixture = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("tests/fixtures/html-render.md")
@@ -4730,7 +4730,27 @@ func auditHTMLReader() {
         precondition((try! Data(contentsOf: path)) == Data(wholePage.utf8), "Preview never changes the imported file")
         imported.window.close()
     }
-    print("PASS native HTML reader, whole pages, uncapped height, sandbox, scripts, images, checklists, source fidelity, Find and teardown")
+    let chart = root.appendingPathComponent("chart with spaces.html")
+    try! Data("<!doctype html><button id='counter' onclick='this.textContent++'>0</button>".utf8).write(to: chart)
+    let embed = "# Chart\n\n<iframe src=\"\(chart.absoluteString)\" width=\"100%\" height=\"360\"></iframe>"
+    editor.togglePreview()
+    editor.text.setSelectedRange(NSRange(location: 0, length: (editor.text.string as NSString).length))
+    editor.text.insertText(embed, replacementRange: editor.text.selectedRange())
+    editor.togglePreview()
+    wait("Local iframe loads", { editor.htmlReader.loaded && editor.htmlReader.previewFrame != nil })
+    wait("Local iframe content loads", { js("document.querySelector('#counter')?.textContent", frame: editor.htmlReader.previewFrame) as? String == "0" })
+    precondition(js("document.querySelector('iframe').clientHeight") as? Int == 360, "Iframe preserves explicit height")
+    precondition(js("document.querySelector('iframe').clientWidth <= document.querySelector('article').clientWidth") as? Bool == true, "Iframe fits the reader")
+    precondition(js("document.querySelector('#counter').click(); document.querySelector('#counter').textContent", frame: editor.htmlReader.previewFrame) as? String == "1", "Local scripts run")
+    precondition(js("(() => { try { return !!parent.document.body } catch { return false } })()", frame: editor.htmlReader.previewFrame) as? Bool == false, "Local HTML cannot access the reader")
+    precondition(js("(() => { try { return !!localStorage } catch { return false } })()", frame: editor.htmlReader.previewFrame) as? Bool == false, "Local HTML cannot access storage")
+    precondition(editor.text.string == embed, "Iframe source is preserved")
+    _ = js("location.href='/html-file?source=file%3A%2F%2F%2Fprivate%2Fother.html'; true", frame: editor.htmlReader.previewFrame)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    precondition(js("document.querySelector('#counter')?.textContent", frame: editor.htmlReader.previewFrame) as? String == "1", "An embedded script cannot open another local file")
+    _ = js("document.querySelector('iframe').src='/html-file?source=file%3A%2F%2F%2Fmissing-chart.html'; true")
+    wait("Missing local HTML has a visible error", { (js("document.body.textContent", frame: editor.htmlReader.previewFrame) as? String)?.contains("unavailable") == true })
+    print("PASS native HTML reader, local iframes, whole pages, uncapped height, sandbox, scripts, images, checklists, source fidelity, Find and teardown")
 }
 
 func auditSkillEditor(_ path: String) {
