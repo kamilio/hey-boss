@@ -7724,7 +7724,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     private var schedulePassage: (() -> Void)?
     var playbackFrame: Int {
         if let parkedFrame { return parkedFrame }
-        guard let rendered = player.lastRenderTime, let time = player.playerTime(forNodeTime: rendered) else { return playedThrough }
+        guard player.engine != nil, let rendered = player.lastRenderTime, let time = player.playerTime(forNodeTime: rendered) else { return playedThrough }
         return max(playedThrough, playbackBase + Int(time.sampleTime))
     }
     private var rendering: Passage?
@@ -8227,16 +8227,17 @@ struct ConversationTitle { var title: String }
 @available(macOS 26, *)
 final class ConversationMeter: NSButton {
     private(set) var phase = VoiceConversation.Phase.idle
+    private var paused = false, muted = false
     private var heights = Array(repeating: CGFloat(4), count: 11)
     private var lastSample: TimeInterval = 0
-    private lazy var width = widthAnchor.constraint(equalToConstant: 56)
+    private lazy var width = widthAnchor.constraint(equalToConstant: 36)
     private let glass = NSGlassEffectView()
     private let face = NSView()
     private let mark = CAShapeLayer(), wave = CAShapeLayer(), rim = CAShapeLayer()
     override init(frame: NSRect) {
         super.init(frame: frame)
         title = ""; isBordered = false; focusRingType = .exterior
-        glass.style = .clear; glass.cornerRadius = 18; glass.contentView = face
+        glass.style = .clear; glass.cornerRadius = 8; glass.contentView = face
         glass.frame = bounds; glass.autoresizingMask = [.width, .height]; addSubview(glass)
         face.wantsLayer = true
         for layer in [mark, wave, rim] { face.layer?.addSublayer(layer) }
@@ -8249,18 +8250,19 @@ final class ConversationMeter: NSButton {
     override func highlight(_ flag: Bool) {
         super.highlight(flag); glass.alphaValue = flag ? 0.65 : 1
     }
-    func show(_ next: VoiceConversation.Phase) {
-        guard next != phase else { return }
+    func show(_ next: VoiceConversation.Phase, paused: Bool = false, muted: Bool = false) {
+        guard next != phase || self.paused != paused || self.muted != muted else { return }
+        self.paused = paused; self.muted = muted
         phase = next; heights = Array(repeating: 4, count: 11)
-        let expanded = next == .listening || next == .recording
+        let expanded = (next == .listening || next == .recording) && !paused && !muted
         let motion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         NSAnimationContext.runAnimationGroup { context in
             context.duration = motion ? 0.18 : 0
             context.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0, 0, 1)
-            width.animator().constant = expanded ? 104 : 56
+            width.animator().constant = expanded ? 64 : 36
         }
         rim.removeAnimation(forKey: "breathe")
-        rim.isHidden = ![.starting, .decoding, .thinking].contains(next)
+        rim.isHidden = paused || ![.starting, .decoding, .thinking].contains(next)
         if !rim.isHidden && motion {
             let pulse = CABasicAnimation(keyPath: "opacity")
             pulse.fromValue = 0.35; pulse.toValue = 1; pulse.duration = 0.95
@@ -8284,17 +8286,18 @@ final class ConversationMeter: NSButton {
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsLayout = true }
     override func layout() {
         super.layout()
-        let expanded = phase == .listening || phase == .recording
+        let expanded = (phase == .listening || phase == .recording) && !paused && !muted
         let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         // Hey Talk's glass control: three-bar identity, teal capture, indigo processing rim.
         let rgb = expanded ? (dark ? 0x80cfca : 0x168179) : (dark ? 0xa1afff : 0x4655b5)
         let ink = NSColor(srgbRed: CGFloat(rgb >> 16)/255, green: CGFloat(rgb >> 8 & 255)/255, blue: CGFloat(rgb & 255)/255, alpha: 1)
-        let mid = bounds.midY, x = expanded ? CGFloat(20) : bounds.midX
+        let mid = bounds.midY, x = bounds.midX
         let logo = CGMutablePath(), bars = CGMutablePath()
-        if phase == .speaking, let speaker = NSImage(systemSymbolName: "speaker.wave.2.fill", accessibilityDescription: nil) {
+        let symbol = paused ? "pause.fill" : muted ? "mic.slash" : phase == .speaking ? "speaker.wave.2.fill" : nil
+        if let symbol, let speaker = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
             mark.contents = speaker.withSymbolConfiguration(.init(paletteColors: [ink]))?.cgImage(forProposedRect: nil, context: nil, hints: nil)
             mark.contentsGravity = .resizeAspect
-        } else {
+        } else if !expanded {
             mark.contents = nil
             for (dx, h): (CGFloat, CGFloat) in [(-5, 6), (0, 14), (5, 9)] {
                 logo.addRoundedRect(in: CGRect(x: x + dx - 1, y: mid - h/2, width: 2, height: h), cornerWidth: 1, cornerHeight: 1)
@@ -8302,17 +8305,29 @@ final class ConversationMeter: NSButton {
         }
         if expanded {
             for (i,h) in heights.enumerated() {
-                bars.addRoundedRect(in: CGRect(x: 39 + CGFloat(i)*5, y: mid-h/2, width: 2, height: h), cornerWidth: 1, cornerHeight: 1)
+                bars.addRoundedRect(in: CGRect(x: 6 + CGFloat(i)*5, y: mid-h/2, width: 2, height: h), cornerWidth: 1, cornerHeight: 1)
             }
         }
         CATransaction.begin(); CATransaction.setDisableActions(true)
-        mark.frame = phase == .speaking ? CGRect(x: x-9, y: mid-9, width: 18, height: 18) : bounds
+        if symbol == nil { mark.contents = nil }
+        mark.frame = symbol != nil ? CGRect(x: x-9, y: mid-9, width: 18, height: 18) : bounds
         mark.path = logo; mark.fillColor = ink.cgColor
         wave.path = bars; wave.fillColor = ink.withAlphaComponent(phase == .listening ? 0.5 : 1).cgColor
-        rim.isHidden = ![.starting, .thinking, .decoding].contains(phase)
+        rim.isHidden = paused || ![.starting, .thinking, .decoding].contains(phase)
         rim.path = CGPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), cornerWidth: mid-1, cornerHeight: mid-1, transform: nil)
         rim.strokeColor = ink.withAlphaComponent(0.7).cgColor
         CATransaction.commit()
+    }
+}
+
+@available(macOS 26, *)
+final class ConversationStatus: NSTextField {
+    override var stringValue: String { didSet { toolTip = stringValue; setAccessibilityLabel(stringValue); needsDisplay = true } }
+    override var intrinsicContentSize: NSSize { NSSize(width: 24, height: 32) }
+    override func draw(_ dirtyRect: NSRect) {
+        NSImage(systemSymbolName: "exclamationmark.circle", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(paletteColors: [.secondaryLabelColor]))?
+            .draw(in: NSRect(x: (bounds.width - 16)/2, y: (bounds.height - 16)/2, width: 16, height: 16))
     }
 }
 
@@ -8728,11 +8743,12 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
 
     var titleTask: Task<Void, Never>?
     private var refreshingHistory = false
-    let status = NSTextField(wrappingLabelWithString: "")
+    let status = ConversationStatus(labelWithString: "")
     let meter = ConversationMeter()
     let listenNext = NSButton()
     let muteMic = NSButton()
     let pauseReply = NSButton()
+    let endVoice = NSButton()
     var showControlToast: ((String, String, String, NSButton) -> Void)?
     private var playbackPaused = false
     private var micMuted: Bool { audio?.inputMuted == true }
@@ -9032,7 +9048,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         input.setAccessibilityLabel("Message")
         send.bezelStyle = .accessoryBarAction; send.isBordered = false
         send.image = NSImage(systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: "Send message")?.withSymbolConfiguration(.init(pointSize: 23, weight: .medium))
-        send.contentTintColor = .controlAccentColor; send.target = self; send.action = #selector(sendTyped)
+        send.contentTintColor = .labelColor; send.target = self; send.action = #selector(sendTyped)
         status.font = .systemFont(ofSize: 12, weight: .medium); status.textColor = .secondaryLabelColor
         listenNext.bezelStyle = .accessoryBarAction; listenNext.controlSize = .small
         listenNext.imagePosition = .imageOnly
@@ -9041,19 +9057,25 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         muteMic.imagePosition = .imageOnly; muteMic.target = self; muteMic.action = #selector(toggleMute)
         pauseReply.bezelStyle = .accessoryBarAction; pauseReply.controlSize = .small
         pauseReply.imagePosition = .imageOnly; pauseReply.target = self; pauseReply.action = #selector(togglePlayback)
+        endVoice.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)
+        endVoice.toolTip = "End voice"; endVoice.setAccessibilityLabel("End voice")
+        endVoice.target = self; endVoice.action = #selector(stopVoice)
         stopReply.bezelStyle = .accessoryBarAction; stopReply.controlSize = .small
         stopReply.imagePosition = .imageOnly
         stopReply.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: nil)
         stopReply.toolTip = "Stop reply"; stopReply.setAccessibilityLabel("Stop reply")
         stopReply.target = self; stopReply.action = #selector(stopCurrentReply)
         queueMenu.bezelStyle = .accessoryBar; queueMenu.controlSize = .small
-        for control in [muteMic, pauseReply, stopReply, listenNext] {
+        for control in [muteMic, pauseReply, stopReply, listenNext, endVoice, send] {
             control.isBordered = false
             control.widthAnchor.constraint(equalToConstant: 32).isActive = true
             control.heightAnchor.constraint(equalToConstant: 32).isActive = true
         }
-        let voiceStatus = NSStackView(views: [muteMic, pauseReply, status, queueMenu, stopReply, listenNext])
-        voiceStatus.alignment = .centerY; voiceStatus.spacing = 8
+        for control in [muteMic, pauseReply, stopReply, listenNext, endVoice] {
+            control.symbolConfiguration = .init(pointSize: 14, weight: .regular)
+        }
+        let voiceStatus = NSStackView(views: [status, queueMenu, muteMic, pauseReply, listenNext, stopReply, endVoice, send])
+        voiceStatus.alignment = .centerY; voiceStatus.spacing = 2
         meter.target = self; meter.action = #selector(toggle)
         for view in [scroll,welcome,dock] { view.translatesAutoresizingMaskIntoConstraints = false; body.addSubview(view) }
         attachmentStrip.drawsBackground = false; attachmentStrip.scrollerStyle = .overlay
@@ -9070,17 +9092,17 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         ])
         refreshAttachments()
         entry.orientation = .vertical; entry.alignment = .leading; entry.spacing = 6
-        for view in [entry,send,meter,voiceStatus] { view.translatesAutoresizingMaskIntoConstraints = false; panel.addSubview(view) }
+        for view in [entry,meter,voiceStatus] { view.translatesAutoresizingMaskIntoConstraints = false; panel.addSubview(view) }
         NSLayoutConstraint.activate([
             scroll.topAnchor.constraint(equalTo: body.safeAreaLayoutGuide.topAnchor), scroll.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: 24), scroll.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -24), scroll.bottomAnchor.constraint(equalTo: dock.topAnchor, constant: -8),
             turns.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor), turns.topAnchor.constraint(equalTo: scroll.contentView.topAnchor), turns.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
             welcome.centerXAnchor.constraint(equalTo: scroll.centerXAnchor), welcome.centerYAnchor.constraint(equalTo: scroll.centerYAnchor), welcome.widthAnchor.constraint(lessThanOrEqualTo: scroll.widthAnchor),
             dock.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: 16), dock.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -16), dock.bottomAnchor.constraint(equalTo: body.bottomAnchor, constant: -14),
-            entry.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 16), entry.topAnchor.constraint(equalTo: panel.topAnchor, constant: 14), entry.trailingAnchor.constraint(equalTo: send.leadingAnchor, constant: -8), input.widthAnchor.constraint(equalTo: entry.widthAnchor),
-            send.centerYAnchor.constraint(equalTo: input.centerYAnchor), send.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -14),
+            entry.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 16), entry.topAnchor.constraint(equalTo: panel.topAnchor, constant: 14), entry.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -16), input.widthAnchor.constraint(equalTo: entry.widthAnchor),
+            input.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
             meter.leadingAnchor.constraint(equalTo: input.leadingAnchor), meter.heightAnchor.constraint(equalToConstant: 36),
-            voiceStatus.leadingAnchor.constraint(equalTo: meter.trailingAnchor, constant: 6), voiceStatus.centerYAnchor.constraint(equalTo: meter.centerYAnchor), voiceStatus.topAnchor.constraint(greaterThanOrEqualTo: input.bottomAnchor, constant: 5),
-            meter.topAnchor.constraint(equalTo: input.bottomAnchor, constant: 10), meter.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -10), voiceStatus.trailingAnchor.constraint(lessThanOrEqualTo: send.trailingAnchor)
+            voiceStatus.leadingAnchor.constraint(greaterThanOrEqualTo: meter.trailingAnchor, constant: 8), voiceStatus.centerYAnchor.constraint(equalTo: meter.centerYAnchor),
+            meter.topAnchor.constraint(equalTo: input.bottomAnchor, constant: 8), meter.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -10), voiceStatus.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -12)
         ])
         caption.media.close.target = self; caption.media.close.action = #selector(hideMedia)
         refreshScope(); refreshHistory(); state(.idle, "Voice off"); window.initialFirstResponder = input; window.center(); restore()
@@ -9481,7 +9503,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             let end = min(messages.count, max(0, p.before ?? messages.count)), start = max(0, end - Self.pageSize)
             var result: [String:Any] = ["chat":selected.uuidString, "voice":voiceStatus, "mine":owns,
                 "passage":owns && reading ? playingPassage : "", "spoken":playingThrough,
-                "paused":playbackPaused, "muted":micMuted, "revision":phoneRevision, "start":start, "end":end,
+                "paused":playbackPaused || heldReply, "canPause":canPausePlayback || canResumeHeldReply, "muted":micMuted, "revision":phoneRevision, "start":start, "end":end,
                 "model":model, "models":directory == nil ? Self.models.map { ["id":$0.id,"name":$0.name] } : [], "canSelectModel":canSelectModel,
                 "queuedSend":true, "serverQueue":true, "queuePaused":queuePaused, "turn":activeTurn?.uuidString ?? NSNull(),
                 "queue":queuedMessages.map { ["id":$0.id.uuidString,"text":$0.text,"files":($0.files ?? []).map(\.payload)] as [String:Any] },
@@ -9794,7 +9816,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             watchT3()
             DispatchQueue.main.async { [weak self] in self?.deliverT3Update() }
         }
-        meter.show(next)
+        meter.show(next, paused: playbackPaused, muted: micMuted)
         let voiceAction = voiceStatus["action"] as! String
         meter.isEnabled = true
         status.isHidden = next != .idle || ["Ready", "Voice off", "Microphone off", "Reply stopped"].contains(message)
@@ -9906,18 +9928,20 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     private func updateComposerActions() {
         updateBackgroundEscape()
-        meter.isEnabled = pauseID == nil
+        meter.show(phase, paused: playbackPaused, muted: micMuted)
+        meter.isEnabled = pauseID == nil && (phase == .idle || phase == .starting || phase == .recording)
+        endVoice.isHidden = pauseID != nil || (audio == nil && phase != .starting)
         muteMic.isHidden = pauseID != nil || audio == nil || audio?.stopped == true || phase == .starting
         let action = canPauseListening ? (micMuted ? "Resume listening" : "Pause listening") : (micMuted ? "Unmute microphone" : "Mute microphone")
-        let symbol = canPauseListening ? (micMuted ? "play.fill" : "pause.fill") : (micMuted ? "mic.slash.fill" : "mic")
+        let symbol = micMuted ? "mic.slash.fill" : "mic.slash"
         muteMic.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         muteMic.toolTip = action; muteMic.setAccessibilityLabel(action)
         muteMic.contentTintColor = micMuted ? .systemOrange : .secondaryLabelColor
-        pauseReply.isHidden = !canPausePlayback
-        let playbackAction = playbackPaused ? "Resume reply" : "Pause reply"
-        pauseReply.image = NSImage(systemSymbolName: playbackPaused ? "play.fill" : "pause.fill", accessibilityDescription: nil)
+        pauseReply.isHidden = !canPausePlayback && !canResumeHeldReply
+        let playbackAction = playbackPaused || canResumeHeldReply ? "Resume reply" : "Pause reply"
+        pauseReply.image = NSImage(systemSymbolName: playbackPaused || canResumeHeldReply ? "play.fill" : "pause.fill", accessibilityDescription: nil)
         pauseReply.toolTip = playbackAction; pauseReply.setAccessibilityLabel(playbackAction)
-        send.isEnabled = pauseID == nil && restoreError == nil && terminal == nil && (acceptsTypedMessage || answering)
+        send.isEnabled = pauseID == nil && restoreError == nil && terminal == nil && (acceptsTypedMessage || answering) && !input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         send.toolTip = answering && !turnDone ? "Queue message after this reply" : phase == .recording ? "Send typed message instead of recording" : "Send message"
         stopReply.isHidden = !answering && !heldReply && approvalSheet == nil
         queueMenu.isHidden = queuedMessages.isEmpty
@@ -9935,14 +9959,22 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         send.setAccessibilityLabel(send.toolTip)
         listenNext.isHidden = !canListenNext
         listenNext.title = turnDone ? "Skip reading" : "Interrupt reply"
-        listenNext.image = NSImage(systemSymbolName: turnDone ? "forward.end.fill" : "hand.raised", accessibilityDescription: nil)
-        listenNext.setAccessibilityLabel(listenNext.title)
-        listenNext.toolTip = turnDone ? "Skip the rest of this spoken answer" : "Stop this reply"
+        listenNext.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: nil)
+        listenNext.imagePosition = .imageOnly
+        listenNext.toolTip = "Pause the reply and speak"
+        listenNext.setAccessibilityLabel("Speak now")
         publishVoiceStatus()
     }
     @objc func togglePlayback() {
+        if canResumeHeldReply {
+            heldReply = false; audio?.resume()
+            state(reading ? .speaking : .thinking, reading ? "Speaking" : "Thinking…")
+            playNext(); return
+        }
         setPlaybackPaused(!playbackPaused)
     }
+    private var canResumeHeldReply: Bool { heldReply && phase == .listening && pauseID == nil && approvalSheet == nil && audio?.stopped == false }
+    @objc private func stopVoice() { stop("Voice off") }
     func setPlaybackPaused(_ paused: Bool, source: String = "Hey Boss") {
         guard let audio, canPausePlayback, playbackPaused != paused else { return }
         playbackPaused = paused
@@ -9958,6 +9990,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     @objc func listenForNextTurn() {
         guard canListenNext else { return }
+        playbackPaused = false
+        audio?.muteInput(false)
         audio?.pause(); heldReply = true
         state(.listening, "Listening")
     }
@@ -10036,6 +10070,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     func controlTextDidChange(_ notification: Notification) {
         if (input.currentEditor() as? NSTextView)?.hasMarkedText() == true { return }
         input.validateEditing(); input.invalidateIntrinsicContentSize()
+        updateComposerActions()
     }
     @objc func toggle() {
         guard pauseID == nil else { return }

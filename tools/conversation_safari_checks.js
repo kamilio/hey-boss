@@ -6,7 +6,7 @@ async (page) => {
   let chat = "10000000-0000-4000-8000-000000000000";
   const firstChat=chat, secondChat="30000000-0000-4000-8000-000000000000";
   let active = false, muted = false, recorded = false, heard = false, stall = false;
-  let phase = 'listening', paused = false, approval = null, failStartPoll = true, interruptLabel = 'Interrupt reply';
+  let phase = 'listening', paused = false, approval = null, failStartPoll = true, interruptLabel = 'Interrupt reply', held = false;
   const frames = [];
   const requests = [];
   let offline=false, continuous=false, loseReply=false, exchangesAfterLoss=[];
@@ -32,10 +32,11 @@ async (page) => {
       approval=null;
     }
     if (p.action === "state") Object.assign(r, {
-      chat, mine:active, voice:{phase:active ? phase:"idle", message:phase, interrupt:phase==='speaking', approval:!!approval,
+      chat, mine:active, voice:{phase:active ? phase:"idle", message:phase, interrupt:phase==='speaking' && !approval, approval:!!approval,
         listeningPaused:active && ['listening','recording'].includes(phase) ? muted : undefined},
       heading:"Work with Codex", hint:"Folder conversation", placeholder:"Message Codex…",
-      paused, muted, approval, interruptLabel, passage:phase==='speaking'?'A spoken reply':'', spoken:2,
+      paused, muted, approval, interruptLabel, canPause:active && !approval && (held || ['thinking','speaking'].includes(phase)),
+      canCancel:active && (held || ['thinking','speaking'].includes(phase)), passage:phase==='speaking'?'A spoken reply':'', spoken:2,
       start:0, end:0, revision:1, messages:[], tools:[], visuals:[]
     });
     if (p.action === "exchange") {
@@ -104,7 +105,7 @@ async (page) => {
     document.querySelector('.conversation-bar strong').style.fontSize='26px';
   });
   if (!await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth &&
-      [...document.querySelectorAll('header button')].every(b=>b.getBoundingClientRect().width >= 44))) throw Error('Header actions clipped with large text');
+      [...document.querySelectorAll('header button')].filter(b=>b.getClientRects().length).every(b=>b.getBoundingClientRect().width >= 44))) throw Error('Header actions clipped with large text');
   await page.evaluate(()=>{
     for(const el of document.querySelectorAll('.conversation-bar .brand, .conversation-bar strong')) el.style.removeProperty('font-size');
   });
@@ -139,8 +140,42 @@ async (page) => {
   });
   await page.getByRole("button",{name:"Start voice"}).click();
   await page.getByRole("button",{name:"End voice"}).waitFor();
+  await page.waitForFunction(()=>voice && snapshot?.mine && !$('empty').checkVisibility());
   if(await page.getByRole("heading",{name:"Work with Codex"}).isVisible()) throw Error("An active conversation still offered to start one");
   if(await page.evaluate(()=>window.screenLocks)!==1) throw Error("Foreground voice did not request the screen");
+  // Exercise the actual composer with the crowded voice states, not only the empty page.
+  for(const colorScheme of ['light','dark']) {
+    await page.emulateMedia({colorScheme});
+    for(const width of [320,390,768,1440]) {
+      await page.setViewportSize({width,height:844});
+      for(const state of ['starting','listening','recording','decoding','thinking','speaking','paused','muted','held','approval']) {
+        phase=['paused','muted','approval'].includes(state)?'speaking':state==='held'?'listening':state;
+        paused=state==='paused'||state==='held'; muted=state==='muted'; held=state==='held';
+        approval=state==='approval'?{id:'layout',text:'Allow this action?'}:null;
+        await page.evaluate(()=>refresh());
+        await page.locator('#draft').fill(state==='recording'?'First line\nA longer follow-up question\nThird line':'');
+        const problem=await page.evaluate(()=>{
+          const dock=$('dock').getBoundingClientRect();
+          const controls=[...$('composer').querySelectorAll('button')].filter(el=>el.getClientRects().length);
+          const rects=controls.map(el=>el.getBoundingClientRect());
+          if(document.documentElement.scrollWidth>innerWidth || dock.bottom>innerHeight+1)return 'overflow';
+          for(let i=0;i<rects.length;i++) {
+            const r=rects[i];
+            if(r.left<dock.left || r.right>dock.right || r.height<44)return 'clipped '+controls[i].id;
+            if(rects.slice(i+1).some(b=>r.left<b.right && r.right>b.left && r.top<b.bottom && r.bottom>b.top))return 'overlap '+controls[i].id;
+          }
+          if($('send').disabled!==!$('draft').value.trim())return 'empty send';
+          if(snapshot.paused && $('pause').ariaLabel!=='Resume reply')return 'missing resume';
+        });
+        if(problem)throw Error(`Notebook ${state}, ${width}px, ${colorScheme}: ${problem}`);
+        if(process.env.CONVERSATION_SCREENSHOTS && width===390)await page.locator('#dock').screenshot({path:process.env.CONVERSATION_SCREENSHOTS+'/'+colorScheme+'-'+state+'.png'});
+      }
+    }
+  }
+  phase='listening';paused=false;muted=false;held=false;approval=null;
+  await page.emulateMedia({colorScheme:'light'});await page.setViewportSize({width:390,height:844});
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  await page.evaluate(async()=>{await refresh();voiceExpanded(true);});
   await page.getByRole("button",{name:"Chats",exact:true}).click();
   await page.getByRole("button",{name:"Current chat"}).click();
   if (requests.includes("open") || requests.includes("stop")) throw Error("Selecting the current chat interrupted voice");
@@ -234,9 +269,9 @@ async (page) => {
   if(!paused || await page.evaluate(()=>voice.nodes.size))throw Error('Reconnect resumed a manually paused reply');
   await page.getByRole("button",{name:"Resume reply"}).click();
   if (paused || await page.locator('#caption b').textContent()!=='A ') throw Error("Playback controls or spoken caption lost their place");
-  await page.getByRole("button",{name:"Interrupt reply",exact:true}).waitFor();
+  await page.getByRole("button",{name:"Speak now",exact:true}).waitFor();
   interruptLabel='Skip reading';
-  await page.getByRole("button",{name:"Skip reading",exact:true}).click();
+  await page.getByRole("button",{name:"Speak now",exact:true}).click();
   await page.getByRole("button",{name:"End voice",exact:true}).waitFor();
   await page.getByRole("button",{name:"Pause listening"}).click();
   await page.getByRole("button",{name:"Resume listening"}).click();

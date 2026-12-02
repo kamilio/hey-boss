@@ -50,6 +50,9 @@ func audit() {
         }
         app.run(); return
     }
+    if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_NOTEBOOK"] {
+        app.finishLaunching(); auditNotebook(root); return
+    }
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_MODELS"] {
         app.finishLaunching(); try! auditConversationModels(root); return
     }
@@ -6007,7 +6010,7 @@ func auditChatPolish(_ root: String) {
         chat.state(phase, "Test state")
         precondition(chat.voiceStatus["phase"] as? String == phase.rawValue)
         precondition(chat.voiceStatus["action"] as? String == chat.meter.accessibilityLabel())
-        precondition(chat.meter.isEnabled, "Every active phase must be cancellable")
+        precondition(chat.meter.isEnabled == [.idle, .starting, .recording].contains(phase), "Only start, cancel startup, and finish recording belong on the meter")
     }
     chat.approvalSheet = NSAlert(); chat.state(.thinking, "Waiting for approval")
     precondition(chat.voiceStatus["message"] as? String == "Needs approval" && chat.meter.accessibilityLabel() == "Open chat")
@@ -6361,7 +6364,7 @@ func auditConversation(_ root: String) {
         ui.window.makeFirstResponder(ui.input)
         let composer = ui.input.currentEditor() as! NSTextView
         let lineHeight = ui.input.bounds.height
-        let draft = String(repeating: "draft ", count: 18)
+        let draft = String(repeating: "draft ", count: 36)
         composer.insertText(draft, replacementRange: NSRange(location: NSNotFound, length: 0))
         ui.window.setContentSize(NSSize(width: 410, height: 490))
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
@@ -6378,9 +6381,13 @@ func auditConversation(_ root: String) {
         composer.insertText("Second line", replacementRange: NSRange(location: NSNotFound, length: 0))
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
         ui.window.contentView?.layoutSubtreeIfNeeded()
-        precondition(ui.rows.isEmpty && composer.string == "First line\nSecond line" && ui.input.bounds.height > lineHeight, "Shift-Return: rows=\(ui.rows.count), draft=\(composer.string.debugDescription), height=\(lineHeight) → \(ui.input.bounds.height)")
+        precondition(ui.rows.isEmpty && composer.string == "First line\nSecond line" && ui.input.bounds.height >= lineHeight, "Shift-Return must insert a newline without sending")
+        pressReturn(.shift)
+        composer.insertText("Third line", replacementRange: NSRange(location: NSNotFound, length: 0))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        precondition(ui.input.bounds.height > lineHeight, "A multiline draft must grow beyond the Notebook's minimum height")
         pressReturn([])
-        precondition(ui.rows.first?.stringValue == "First line\nSecond line")
+        precondition(ui.rows.first?.stringValue == "First line\nSecond line\nThird line")
         ui.window.close()
     }
     let captured = "## Grocery list\nThe fruit on this page is pineapple."
@@ -6408,6 +6415,7 @@ func auditConversation(_ root: String) {
         chat.input.stringValue = " "; chat.sendTyped()
         precondition(chat.phase == .recording && chat.recording == preRoll && chat.rows.isEmpty)
         chat.input.stringValue = "Guys, this is interstellar."
+        chat.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: chat.input))
         chat.send.performClick(nil); chat.receive(.ended)
         precondition(chat.rows.first?.stringValue == "Guys, this is interstellar." && chat.phase == .thinking && chat.recording == nil, "Send the typed correction instead of the unfinished recording")
         precondition(chat.audio === mic && !mic.stopped && chat.input.stringValue.isEmpty)
@@ -6439,6 +6447,7 @@ func auditConversation(_ root: String) {
         preparing.listenNext.performClick(nil)
         precondition(preparing.phase == .listening && preparing.audio === voice && preparing.rows.last?.stringValue.contains("pineapple") == true)
         preparing.respond("Hello"); preparing.input.stringValue = "Follow-up draft"
+        preparing.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: preparing.input))
         precondition(!preparing.listenNext.isHidden && preparing.listenNext.title == "Interrupt reply" && preparing.send.isEnabled && preparing.send.toolTip == "Queue message after this reply")
         preparing.receive(.began); preparing.receive(.pcm(preRoll))
         precondition(preparing.phase == .recording && preparing.recording == preRoll && preparing.audio === voice && !voice.stopped && preparing.reply != nil,
@@ -6499,6 +6508,9 @@ func auditConversation(_ root: String) {
     wait("first streamed word") { ui.phase == .speaking && highlighted() != nil }
     precondition(ui.caption.isVisible && !ui.caption.isKeyWindow && ui.caption.line.stringValue.contains(highlighted()!))
     precondition(!ui.listenNext.isHidden && ui.listenNext.title == "Interrupt reply")
+    precondition(!ui.send.isEnabled, "An empty draft cannot be sent")
+    ui.input.stringValue = "Follow-up draft"
+    ui.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: ui.input))
     precondition(ui.send.isEnabled && ui.send.toolTip == "Queue message after this reply", "Typed input queues while the current model turn is still arriving")
     precondition(ui.meter.phase == .speaking && audio.readerVoice != nil && ui.rows.last!.stringValue == opening)
     ui.event(["TextDelta": ["text": "**early words** can play while the rest is still arriving.\n\nAnother paragraph"]])
@@ -6514,6 +6526,8 @@ func auditConversation(_ root: String) {
     ui.event(["TurnCompleted": ["status": "Completed", "output": full]])
     precondition(ui.listenNext.title == "Skip reading")
     precondition(ui.send.isEnabled, "A typed follow-up can skip the remaining playback once the answer is complete")
+    ui.input.stringValue = ""
+    ui.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: ui.input))
     wait("second paragraph highlight") { highlighted() == "Another" }
     wait("table header") { highlighted() == "Part" }
     let atHeader = playedPassages
@@ -7375,4 +7389,83 @@ func auditConversationModels(_ path: String) throws {
     precondition((try! folder.phone(request("state"))["models"] as! [[String:String]]).isEmpty)
     precondition((try? folder.phone(request("model",["chat":try folder.phone(request("state"))["chat"]!,"text":"poe/Gemini-4-Neon"]))) == nil)
     print("PASS model settings: default, saved empty chat, native menu, invalid/busy guards, inference payload, history, chat isolation and folder mode")
+}
+
+@available(macOS 26, *)
+func auditNotebook(_ path: String) {
+    let root = URL(fileURLWithPath: path)
+    try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let chat = VoiceConversation(cli: "/usr/bin/false", saveURL: root.appendingPathComponent("current.json"))
+    let audio = ReviewAudio()
+    precondition(audio.playbackFrame == 0, "Playback may be paused before the audio graph is attached")
+    chat.connect(audio)
+    chat.append("Let's revisit the proposal.", from: "You")
+    chat.append("We can continue from the point where you interrupted.", from: "Hey Boss")
+    func draft(_ text: String) {
+        chat.input.stringValue = text
+        chat.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: chat.input))
+    }
+    for phase: VoiceConversation.Phase in [.idle, .starting, .listening, .recording, .decoding, .thinking, .speaking] {
+        chat.state(phase, phase.rawValue)
+        draft(" \n "); precondition(!chat.send.isEnabled)
+        draft("Follow up")
+        precondition(chat.send.isEnabled == ![.starting, .decoding].contains(phase))
+        precondition(!chat.endVoice.isHidden, "Every voice phase needs an explicit end control")
+    }
+    draft("Keep this draft")
+    chat.state(.speaking, "Speaking")
+    chat.togglePlayback()
+    precondition(chat.voiceStatus["playbackPaused"] as? Bool == true && chat.pauseReply.accessibilityLabel() == "Resume reply")
+    chat.toggleMute()
+    chat.listenForNextTurn()
+    precondition(chat.phase == .listening && !audio.inputMuted && chat.pauseReply.accessibilityLabel() == "Resume reply")
+    let messages = chat.rows.map(\.stringValue)
+    chat.togglePlayback()
+    precondition(!chat.pauseReply.isHidden && chat.pauseReply.accessibilityLabel() == "Pause reply")
+    precondition(chat.audio === audio && !audio.stopped && chat.rows.map(\.stringValue) == messages && chat.input.stringValue == "Keep this draft")
+    chat.listenForNextTurn(); chat.receive(.began)
+    precondition(chat.phase == .recording && chat.pauseReply.isHidden && chat.meter.isEnabled)
+    chat.state(.listening, "Listening"); chat.toggleMute()
+    precondition(audio.inputMuted && chat.muteMic.accessibilityLabel() == "Resume listening")
+    chat.toggleMute()
+    chat.window.orderFront(nil)
+    func capture(_ name: String) {
+        chat.window.contentView!.layoutSubtreeIfNeeded()
+        let buttons = [chat.meter, chat.muteMic, chat.pauseReply, chat.listenNext, chat.stopReply, chat.endVoice, chat.send]
+        let visible = buttons.filter { !$0.isHidden }
+        let bounds = visible.map { $0.convert($0.bounds, to: chat.window.contentView) }
+        for (index, rect) in bounds.enumerated() {
+            precondition(chat.window.contentView!.bounds.contains(rect), "Clipped control: \(name)")
+            for other in bounds.dropFirst(index + 1) { precondition(!rect.intersects(other), "Overlapping controls: \(name)") }
+        }
+        var done = false
+        Task { @MainActor in
+            try! await Task.sleep(for: .milliseconds(250))
+            let windows = try! await SCShareableContent.currentProcess.windows
+            let filter = SCContentFilter(desktopIndependentWindow: windows.first { $0.windowID == UInt32(chat.window.windowNumber) }!)
+            let config = SCStreamConfiguration(); config.showsCursor = false; config.ignoreShadowsSingleWindow = true
+            config.width = Int(chat.window.frame.width); config.height = Int(chat.window.frame.height)
+            let image = try! await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            try! NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent(name + ".png"))
+            done = true
+        }
+        while !done { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    }
+    for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+        chat.window.appearance = NSAppearance(named: appearance)
+        for width in [640, 410] {
+            chat.window.setContentSize(NSSize(width: width, height: 600))
+            for phase: VoiceConversation.Phase in [.idle, .starting, .listening, .recording, .decoding, .thinking, .speaking] {
+                chat.state(phase, phase == .idle ? "A connection error. Try again." : phase.rawValue)
+                draft(phase == .recording ? "First line\nA longer follow-up question\nThird line" : "")
+                capture("\(appearance.rawValue)-\(width)-\(phase.rawValue)")
+            }
+            chat.togglePlayback(); capture("\(appearance.rawValue)-\(width)-paused")
+            chat.listenForNextTurn(); capture("\(appearance.rawValue)-\(width)-held")
+            chat.togglePlayback(); chat.toggleMute(); capture("\(appearance.rawValue)-\(width)-muted")
+            chat.toggleMute()
+        }
+    }
+    chat.stop("Ready"); chat.window.orderOut(nil)
+    print("PASS Notebook: empty/typed drafts, all phases, explicit end, pause/speak/resume, retained draft and transcript, mute, narrow/wide layouts and light/dark screenshots")
 }

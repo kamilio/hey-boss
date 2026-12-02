@@ -32,14 +32,18 @@ article > :first-child { margin-top: 0 } article > :last-child { margin-bottom: 
 main pre, #approval pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30dvh; overflow: auto }
 main img { max-width: 100%; height: auto } main details { margin: 8px 0 }
 dialog.glass { background: var(--solid) }
-footer { width: min(calc(100% - 32px), 46rem); margin: 8px 0 14px; padding: 3px 8px 5px 15px; max-height: 65dvh; overflow: auto }
+footer { width: min(calc(100% - 32px), 46rem); margin: 8px 0 14px; padding: 14px 14px 8px; max-height: 65dvh; overflow: auto; border-radius: 18px }
 form, .controls, .bar { display: flex; align-items: center; gap: 6px }
-#draft { flex: 1; min-width: 0; background: transparent; border: 0; padding: 10px 0; field-sizing: content; max-height: 24dvh; resize: none }
+#composer { display: block }
+#draft { display: block; width: 100%; min-width: 0; min-height: 44px; background: transparent; border: 0; padding: 0 2px 8px; field-sizing: content; max-height: 24dvh; resize: none }
 #draft, #code { font-size: 16px }
+#draft:focus-visible { outline: none }
+footer:has(#draft:focus-visible) { box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent) }
 #code { min-width: 0 }
-#composer button { color: var(--accent); width: 44px; padding: 0; display: grid; place-items: center }
-#composer svg { width: 25px; height: 25px }
-#composer #attach { color: var(--muted); flex: 0 0 36px; width: 36px }
+#composer button { padding: 0; display: grid; place-items: center }
+#composer #send { color: var(--text); margin-left: 4px }
+#send svg { width: 27px; height: 27px }
+#attach { color: var(--muted) }
 #attachments { display: flex; gap: 8px; overflow-x: auto; padding: 4px 0 10px }
 #attachments[hidden] { display: none }
 .file-chip { display: flex; align-items: center; gap: 4px; flex-shrink: 0; max-width: 230px; border: 1px solid var(--line); border-radius: 12px; padding: 4px; background: var(--hover) }
@@ -50,29 +54,36 @@ form, .controls, .bar { display: flex; align-items: center; gap: 6px }
 .message-files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px }
 .message-files .button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 #list button[data-active]::after { content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-left: 8px; background: var(--accent) }
-.controls { flex-wrap: wrap; column-gap: 2px; font-size: 12px; font-weight: 500 }
+.controls { column-gap: 0; font-size: 12px; font-weight: 500; margin-inline: -6px }
+.controls button { flex-shrink: 0 }
 .icons { position: absolute; width: 0; height: 0; overflow: hidden }
 .sr-only, #voice-label { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
-.controls .icon-button { width: 44px; min-width: 44px; height: 44px; padding: 11px }
+#composer .icon-button { width: 44px; min-width: 44px; height: 44px; padding: 11px }
 .controls .icon-button svg, #statusBadge svg { width: 20px; height: 20px }
-#statusBadge { margin-left: auto; color: var(--muted); display: flex; align-items: center; gap: 5px }
+#statusBadge { color: var(--muted); display: flex; align-items: center; gap: 5px; padding-inline: 4px }
 #statusBadge[data-alert] { color: var(--danger) }
-#statusBadge[data-alert] #status { position: static; width: auto; height: auto; clip-path: none; white-space: normal; font-size: 11px }
-body.voice-active #statusBadge:not([data-alert]) { display: none }
-body.voice-active #pocket { margin-left: auto }
+body.voice-active #statusBadge:not([data-alert]), #statusBadge:not([data-alert])[data-idle] { display: none }
 .controls button, .bar button, #pairForm button, #approval button, #earlier, #latest, #more { min-height: 44px }
 .controls .button { padding-inline: 9px }
-#talk { padding: 0; color: var(--accent); background: transparent; border-radius: 22px }
-#talk span { display: flex; align-items: center; justify-content: center; gap: 10px; min-width: 56px; height: 36px; padding: 0 12px; border-radius: 18px; border: 1px solid var(--line); box-shadow: 0 1px 3px #0001 }
+#talk { padding: 0; color: var(--muted); background: transparent; border-radius: 8px; margin-right: auto }
+#composer #talk { width: auto }
+#mute[data-active] { color: var(--danger); background: var(--hover) }
+#talk span { display: flex; align-items: center; justify-content: center; gap: 6px; min-width: 40px; height: 36px; padding: 0 6px; border-radius: 8px }
 #voice-label { font-size: 12px; font-weight: 600 }
 #voice-label:empty { display: none }
 #talk svg { width: 16px; height: 18px; stroke-width: 2 }
-#talk #levels, #talk #speaker { display: none }
+#talk #levels, #talk #speaker, #talk #voiceState { display: none }
 #talk:is([data-phase=listening], [data-phase=recording]) { color: var(--active) }
 #talk:is([data-phase=listening], [data-phase=recording]) #levels { display: block; width: 54px; height: 24px }
 #talk:is([data-phase=listening], [data-phase=recording], [data-phase=speaking]) svg:first-child { display: none }
 #talk[data-phase=speaking] #speaker { display: block }
-#talk:is([data-phase=thinking], [data-phase=decoding], [data-phase=starting]) span { border-color: currentColor }
+#talk:is([data-paused], [data-muted]) :is(svg:first-child, #levels, #speaker) { display: none }
+#talk:is([data-paused], [data-muted]) #voiceState { display: block }
+#talk:is([data-phase=thinking], [data-phase=decoding], [data-phase=starting]) span { box-shadow: inset 0 0 0 1px var(--line) }
+#talk:disabled { opacity: 1; cursor: default }
+.controls:has(#talk[data-phase=disconnected]) :is(#mute, #pause, #interrupt) { display: none }
+.controls:has(#statusBadge[data-alert]) #talk { margin-right: 0 }
+#statusBadge[data-alert] { margin-right: auto }
 #notice, #caption { margin: 5px 0; max-height: 17dvh; overflow: auto; font-size: 14px }
 #caption b { color: var(--text) }
 #notice, #pairError { color: var(--danger) }
@@ -88,6 +99,8 @@ body.voice-active #pocket { margin-left: auto }
 #minimizeVoice { flex: 1; height: 44px; background: transparent; border: 0; display: grid; place-items: center; padding-left: 88px }
 #minimizeVoice span { display: block; width: 36px; height: 4px; border-radius: 4px; background: var(--muted); opacity: .45 }
 #voiceGrab > .icon-button { width: 44px; height: 44px; flex: none }
+#voiceGrab #pocket { order: 1 }
+#voiceGrab #sheetHistory { order: 2 }
 #visualViewer, #pocketLock { inset: 0; margin: 0; width: 100%; height: 100dvh; max-width: none; max-height: none; border: 0; border-radius: 0; padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom)); background: var(--solid); overflow: hidden }
 #visualViewer[open] { display: flex; flex-direction: column }
 #visualViewer .bar { flex: none; padding-left: 8px }
@@ -152,3 +165,6 @@ body:has(#pair[open]) > #workspace, body:has(#pair[open]) .conversation-bar > bu
 #connection:empty { display: none }
 .queued small { display: block; margin-top: 6px; white-space: normal }
 .queued .button { display: block; min-height: 44px; margin-top: 4px }
+
+@media (max-width: 470px) { #composer .icon-button { width: 40px; min-width: 40px; padding: 10px } }
+@media (max-width: 360px) { #composer .icon-button { width: 32px; min-width: 32px; padding: 6px } #talk span { min-width: 32px; padding-inline: 4px } #talk #levels { width: 44px } }
