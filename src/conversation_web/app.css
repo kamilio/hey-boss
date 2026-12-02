@@ -1,14 +1,23 @@
 body { height: 100dvh; display: flex; flex-direction: column; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left) }
 .app-header { width: 100%; height: auto; flex: none }
 .conversation-bar { width: 100%; margin: auto; display: flex; align-items: center; gap: 10px; padding: 6px 16px }
-.conversation-title { flex: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px }
+.conversation-title { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0 10px; overflow-wrap: anywhere }
 .conversation-bar strong { color: var(--muted); font-size: 13px; font-weight: 550 }
-.conversation-bar .brand { gap: 8px; font-size: 17px }
+.conversation-bar .brand { gap: 8px; font-size: 17px; min-width: 0 }
+.conversation-bar > .icon-button { flex-shrink: 0 }
+.conversation-bar .brand img { flex-shrink: 0 }
 .conversation-bar .brand > span { display: inline }
 .conversation-bar .icon-button, #composer button { width: 44px; height: 44px }
 @media (max-width: 360px) { .conversation-bar { gap: 6px; padding-inline: 8px } }
 #workspace { display: flex; flex: 1; min-height: 0 }
 #conversation { display: flex; flex-direction: column; flex: 1; min-width: 0; overflow: hidden }
+#settingsSheet { width: min(420px, calc(100% - 32px)); border-radius: 18px; padding: 20px }
+#settingsSheet .bar { justify-content: space-between; margin-bottom: 20px }
+#settingsTitle { font-size: 16px; margin: 0 }
+#settingsSheet label { display: block; margin-bottom: 8px; font-size: 13px; font-weight: 600 }
+#model { width: 100%; min-height: 44px; font-size: 16px }
+#modelHint, #modelError { font-size: 13px; margin-bottom: 0 }
+#modelError { color: var(--danger) }
 main, footer { width: min(100%, 48rem); align-self: center }
 main { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 24px }
 #empty:not([hidden]) { min-height: 100%; display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center }

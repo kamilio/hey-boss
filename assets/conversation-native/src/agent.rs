@@ -62,6 +62,11 @@ pub async fn run_with_input(
     input: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
 ) -> Result<()> {
     let turn = field(request, "turn")?;
+    let model = request["model"].as_str().unwrap_or("gpt-6.2-sol");
+    ensure!(
+        matches!(model, "gpt-6.2-sol" | "poe/Gemini-4-Neon"),
+        "Unknown conversation model: {model}"
+    );
     std::fs::create_dir_all(tools.cwd)?;
     let mut prompt = context::prompt(tools.home, tools.cwd)?;
     let attached = request["t3_thread"].as_str();
@@ -151,6 +156,7 @@ pub async fn run_with_input(
             tools.http,
             url,
             key,
+            model,
             &prompt,
             &book.messages,
             &schemas,
@@ -227,6 +233,7 @@ pub async fn run_with_input(
                 tools.http,
                 url,
                 key,
+                model,
                 include_str!("../../conversation-compact.md"),
                 &book.messages[..cut],
                 &[],

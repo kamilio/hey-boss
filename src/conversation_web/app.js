@@ -4,6 +4,18 @@ let chat, voice, starting, snapshot, after, refreshCount = 0, rendered, before;
 let connected = null, sending = false;
 let stopping = null;
 let listing = false;
+let choosingModel = false;
+function modelSettings() {
+  const models = snapshot?.models || [], picker = $('model');
+  if(picker.dataset.models !== JSON.stringify(models)) {
+    picker.replaceChildren(...models.map(model=>new Option(model.name,model.id)));
+    picker.dataset.models=JSON.stringify(models);
+  }
+  if(!choosingModel)picker.value=snapshot?.model || '';
+  picker.disabled=!connected || choosingModel || !models.length || !snapshot?.canSelectModel;
+  $('settings').disabled=!snapshot;
+  text($('modelHint'),!models.length ? 'Folder conversations use your configured Codex model.' : !snapshot.canSelectModel ? 'Finish the current turn to change models.' : 'Saved for this conversation.');
+}
 const wide = matchMedia('(min-width: 800px)');
 const draftKey = id => 'conversation-draft:' + (id || 'new');
 const queuePrefix = 'conversation-send:';
@@ -73,6 +85,7 @@ function queued() {
     .map(key=>JSON.parse(localStorage.getItem(key))).sort((a,b)=>a.created-b.created || a.id.localeCompare(b.id));
 }
 function connection() {
+  modelSettings();
   text($('connection'), voice?.interrupted ? 'Audio paused · tap voice to resume.' : voice?.disconnected ? 'Disconnected · voice paused. Reconnecting automatically…' : connected ? '' : connected===null ? 'Connecting to your Mac…' : 'Offline · messages stay on this device until your Mac reconnects.');
   if(voice?.disconnected) {
     text($('status'),voice.interrupted ? 'Paused' : 'Disconnected'); text($('voice-label'),'End voice');
@@ -188,6 +201,7 @@ async function api(action, fields = {}) {
   if (res.status === 403) {
     connected=false; connection();
     $('chats').close();
+    $('settingsSheet').close();
     if (!$('pair').open) $('pair').show();
     throw Error('Pair this device to continue.');
   }
@@ -239,6 +253,7 @@ async function refresh() {
     catch { notice(Error('Could not read the saved draft on this device.')); }
   }
   chat = s.chat; snapshot = s;
+  modelSettings();
   if(previous?.chat!==chat)renderAttachments();
   try { sessionStorage.setItem('conversation-chat',chat); localStorage.setItem('conversation-chat',chat); } catch { notice(Error('Could not save on this device.')); }
   const v = s.voice, mine = !!voice && s.mine;
@@ -655,6 +670,15 @@ function openVisual(source) {
   img.src=source.src;$('visualViewer').showModal();if(img.complete)fitVisual();
 }
 $('closeVisual').onclick=()=>$('visualViewer').close();
+$('settings').onclick=()=>{text($('modelError'),'');modelSettings();$('settingsSheet').showModal();};
+$('closeSettings').onclick=()=>$('settingsSheet').close();
+$('model').onchange=async()=>{
+  const target=chat, model=$('model').value;
+  choosingModel=true;modelSettings();text($('modelError'),'');
+  try {await api('model',{chat:target,text:model});await refresh();}
+  catch(e){text($('modelError'),e.message);}
+  finally{choosingModel=false;modelSettings();}
+};
 $('visualViewer').onclose=()=>{touches.clear();$('visualImage').removeAttribute('src');};
 $('zoomIn').onclick=()=>zoomVisual(zoom*1.5);$('zoomOut').onclick=()=>zoomVisual(zoom/1.5);$('fitVisual').onclick=fitVisual;
 $('visualStage').onpointerdown=e=>{e.preventDefault();touches.set(e.pointerId,{x:e.clientX,y:e.clientY});$('visualStage').setPointerCapture(e.pointerId);};

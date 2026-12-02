@@ -3,6 +3,7 @@
 set -eu
 root=$(mktemp -d "$PWD/.conversation-test.XXXXXX")
 trap 'rm -rf "$root"' EXIT
+HEY_BOSS_AUDIT_MODELS="$root/models" "$2"
 HEY_BOSS_AUDIT_T3_VOICE="$root/t3" "$2"
 HEY_BOSS_AUDIT_SESSIONS="$root/sessions" "$2"
 HEY_BOSS_AUDIT_PHONE_PRESENTATION="$root/phone-presentation" "$2"

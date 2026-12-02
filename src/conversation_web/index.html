@@ -34,7 +34,13 @@
   </div>
   <button class="icon-button" id="history" title="Chat history" aria-label="Chats" aria-controls="chats" aria-expanded="false"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M9 4v16"/></svg></button>
   <button class="icon-button" id="fresh" title="New conversation" aria-label="New conversation"><svg viewBox="0 0 24 24"><path d="M13 5H6a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-7M11 15l1-4 8-8 3 3-8 8z"/></svg></button>
+  <button class="icon-button" id="settings" title="Conversation settings" aria-label="Conversation settings"><svg viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="4"/></svg></button>
 </div></header>
+<dialog class="glass" id="settingsSheet" aria-labelledby="settingsTitle">
+  <div class="bar"><h2 id="settingsTitle">Conversation settings</h2><button class="button" id="closeSettings">Done</button></div>
+  <label for="model">Model</label><select class="text-input" id="model" aria-describedby="modelHint"></select>
+  <p id="modelHint">Saved for this conversation.</p><p id="modelError" role="alert"></p>
+</dialog>
 <div id="workspace">
 <dialog id="chats" aria-labelledby="chatsTitle">
   <div class="bar"><h2 id="chatsTitle">Chats</h2><button class="button" id="close">Done</button></div>

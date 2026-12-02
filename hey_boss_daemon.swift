@@ -8528,6 +8528,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private(set) var media = ConversationMediaView()
     private struct Visual: Codable, Equatable { let id: UUID; let afterMessage: Int; let title: String; let kind: String; var cardHeight: CGFloat? = nil }
     private var phoneRevision = Int.random(in: 0..<Int(Int32.max))
+    private static let models = [(id: "gpt-6.2-sol", name: "GPT-6.2 Sol"), (id: "poe/Gemini-4-Neon", name: "Gemini 4 Neon")]
+    private var model = "gpt-6.2-sol"
+    private var modelName: String { Self.models.first { $0.id == model }?.name ?? model }
     private var visuals: [Visual] = [] { didSet { phoneRevision += 1 } }
     private var pendingVisuals: [ConversationMediaView] = []
     private var visibilityQueued = false
@@ -8588,7 +8591,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 guard target.restoreError == nil else { throw StorageError(description:target.restoreError!) }
                 target.library = current.library; target.sessions = self; chats[id] = target
                 if fresh {
-                    target.library.chats.insert(Chat(id:id,title:"New chat",workspace:"GPT-6.1 Sol",updated:Date()), at:0)
+                    target.library.chats.insert(Chat(id:id,title:"New chat",workspace:target.modelName,updated:Date()), at:0)
                     guard target.save() else { chats.removeValue(forKey:id); throw StorageError(description:target.status.stringValue) }
                 }
             }
@@ -8837,6 +8840,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         var queuedMessages: [QueuedMessage]?
         var queuePaused: Bool?
         var cancelledMessages: [QueuedMessage]?
+        var model: String?
     }
     // Each line replaces only the changed suffixes; composer state travels with the
     // same record so an interrupted turn never restores mismatched text and tools.
@@ -9122,7 +9126,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         while let item = delegateResults.first {
             do {
                 let text = String(decoding: try JSONSerialization.data(withJSONObject: item, options: [.sortedKeys]), as: UTF8.self)
-                try write(["turn":text,"delegate_result":item,"mode":"queue"])
+                try write(["turn":text,"delegate_result":item,"mode":"queue","model":model])
                 delegateResults.removeFirst()
             } catch { workspaceFailed(error.localizedDescription); return }
         }
@@ -9257,7 +9261,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let previous = library.chats.first { $0.id == selected }
         let title = first?.text.isEmpty == false ? first!.text : first?.files?.first?.name ?? "T3 Catch-up"
         let chat = Chat(id: selected, title: previous?.title ?? String(title.prefix(120)).split(whereSeparator: \.isWhitespace).joined(separator: " "),
-                        workspace: t3Thread == nil ? directory?.lastPathComponent ?? "GPT-6.1 Sol" : "T3 Catch-up", updated: Date(), generatedTitle: previous?.generatedTitle, archived: previous?.archived)
+                        workspace: t3Thread == nil ? directory?.lastPathComponent ?? modelName : "T3 Catch-up", updated: Date(), generatedTitle: previous?.generatedTitle, archived: previous?.archived)
         library.chats.removeAll { $0.id == chat.id }; library.chats.insert(chat, at: 0); refreshHistory()
     }
     func generateTitle() {
@@ -9391,6 +9395,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return try sessions.phone(p)
         }
         let owns = p.session != nil && audio?.phoneSession == p.session
+        if p.action == "model", p.chat == selected, let model = p.text {
+            try selectModel(model)
+            return [:]
+        }
         if p.action == "upload", p.chat == selected, let file = p.file, let encoded = p.data {
             guard file.size > 0 && file.size <= 5 * 1024 * 1024, encoded.utf8.count <= 7 * 1024 * 1024,
                   !file.name.isEmpty, file.name.utf8.count <= 255, file.name != ".", file.name != "..",
@@ -9413,7 +9421,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 try JSONEncoder().encode(file).write(to:metadata,options:.atomic)
             }
             if !library.chats.contains(where: { $0.id == selected }) {
-                library.chats.insert(Chat(id:selected,title:"New chat",workspace:directory?.lastPathComponent ?? "GPT-6.1 Sol",updated:Date()),at:0)
+                library.chats.insert(Chat(id:selected,title:"New chat",workspace:directory?.lastPathComponent ?? modelName,updated:Date()),at:0)
                 guard save() else { throw StorageError(description:status.stringValue) }
             }
             return ["file":file.payload]
@@ -9433,6 +9441,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             var result: [String:Any] = ["chat":selected.uuidString, "voice":voiceStatus, "mine":owns,
                 "passage":owns && reading ? playingPassage : "", "spoken":playingThrough,
                 "paused":playbackPaused, "muted":micMuted, "revision":phoneRevision, "start":start, "end":end,
+                "model":model, "models":directory == nil ? Self.models.map { ["id":$0.id,"name":$0.name] } : [], "canSelectModel":canSelectModel,
                 "queuedSend":true, "serverQueue":true, "queuePaused":queuePaused, "turn":activeTurn?.uuidString ?? NSNull(),
                 "queue":queuedMessages.map { ["id":$0.id.uuidString,"text":$0.text,"files":($0.files ?? []).map(\.payload)] as [String:Any] },
                 "canCancel":restoreError == nil && pauseID == nil && terminal == nil && (owns || audio == nil) && (answering || approvalSheet != nil), "canSend":restoreError == nil && pauseID == nil && terminal == nil &&
@@ -9656,17 +9665,48 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     func refreshScope() {
         let menu = NSMenu()
         menu.addItem(withTitle: "Conversation settings", action: nil, keyEquivalent: "")
-        menu.addItem(withTitle: directory?.lastPathComponent ?? "GPT-6.1 Sol", action: nil, keyEquivalent: "").state = .on
+        if directory == nil {
+            let item = menu.addItem(withTitle: "Model · " + modelName, action: nil, keyEquivalent: "")
+            let models = NSMenu()
+            models.autoenablesItems = false
+            for option in Self.models {
+                let choice = models.addItem(withTitle: option.name, action: #selector(changeModel(_:)), keyEquivalent: "")
+                choice.target = self; choice.representedObject = option.id
+                choice.state = model == option.id ? .on : .off
+                choice.isEnabled = canSelectModel
+            }
+            item.submenu = models
+        } else {
+            menu.addItem(withTitle: directory!.lastPathComponent, action: nil, keyEquivalent: "").state = .on
+        }
         menu.addItem(.separator())
-        menu.addItem(withTitle: "New Conversation with Sol", action: #selector(newLocal), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "New Conversation", action: #selector(newLocal), keyEquivalent: "").target = self
         menu.addItem(withTitle: "New Conversation in Folder…", action: #selector(chooseFolder), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "Show Voice Recordings", action: #selector(showRecordings), keyEquivalent: "").target = self
         settings.menu = menu
         headline.stringValue = directory == nil ? "Start a conversation" : "Work with Codex"
-        hint.stringValue = directory == nil ? "Talk with GPT-6.1 Sol. Type a message or turn on voice." : "Run commands, edit files, and use tools\nwith your configured Codex account."
+        hint.stringValue = directory == nil ? "Talk with \(modelName). Type a message or turn on voice." : "Run commands, edit files, and use tools\nwith your configured Codex account."
         input.placeholderString = directory == nil ? "Message Hey Boss…" : "Message Codex…"
     }
+    @objc private func changeModel(_ item: NSMenuItem) {
+        guard let model = item.representedObject as? String else { return }
+        do { try selectModel(model) }
+        catch { status.isHidden = false; status.stringValue = error.localizedDescription }
+    }
+    private func selectModel(_ value: String) throws {
+        guard directory == nil, Self.models.contains(where: { $0.id == value }) else { throw StorageError(description: "Unknown conversation model.") }
+        guard restoreError == nil else { throw StorageError(description: restoreError!) }
+        guard canSelectModel else { throw StorageError(description: "Finish the current turn to change models.") }
+        let previous = model
+        model = value
+        if !library.chats.contains(where: { $0.id == selected }) {
+            library.chats.insert(Chat(id:selected,title:"New chat",workspace:modelName,updated:Date()),at:0)
+        }
+        guard save() else { model = previous; throw StorageError(description: status.stringValue) }
+        phoneRevision += 1; refreshScope(); refreshHistory()
+    }
+    private var canSelectModel: Bool { directory == nil && restoreError == nil && (phase == .idle || phase == .listening) && pauseID == nil && terminal == nil }
     @objc func newConversation() { selectDirectory(directory) }
     @objc func newLocal() { selectDirectory(nil) }
     @objc func chooseFolder() {
@@ -9690,6 +9730,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return save()
     }
     func clearTurns() {
+        model = "gpt-6.2-sol"
         t3Thread = nil; t3LastUpdate = nil; t3Pending = nil; t3Processing = nil
         firstRendered = 0
         for row in turns.arrangedSubviews { row.removeFromSuperview() }
@@ -9705,6 +9746,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         if next != .speaking || playbackPaused { caption.orderOut(nil) }
         if next == .idle { sessionLock = nil }
         phase = next; status.stringValue = micMuted && (next == .listening || next == .recording) ? "Listening paused" : message
+        if let choices = settings.menu.items.first(where: { $0.submenu != nil })?.submenu {
+            for choice in choices.items { choice.isEnabled = canSelectModel }
+        }
         if next == .listening, t3Thread != nil {
             watchT3()
             DispatchQueue.main.async { [weak self] in self?.deliverT3Update() }
@@ -10274,7 +10318,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             self.reply = nil
             do {
                 if process == nil { try startSol() }
-                var request: [String: Any] = ["turn": question, "mode": "follow-up"]
+                var request: [String: Any] = ["turn": question, "mode": "follow-up", "model":model]
                 if !files.isEmpty { request["files"] = files.map { ["name":$0.name,"type":$0.type,"path":self.attachmentURL($0).path] } }
                 request["message"] = activeTurn?.uuidString
                 if let t3Thread {
@@ -11035,13 +11079,14 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if !messages.isEmpty || library.chats.contains(where: { $0.id == selected }) {
                 // Only a relaunch before the next checkpoint sees this notice.
                 let rows = unfinishedWorkspace ? messages + [Message(text: "No final workspace reply was saved.", speaker: "Conversation")] : messages
-                let saved = Saved(messages: rows, selections: selections.isEmpty ? nil : selections, pendingCapture: pendingCapture, draftText: input.stringValue.isEmpty ? nil : input.stringValue, directory: directory, thread: thread, visuals: visuals.isEmpty ? nil : visuals, activities: activities, interruptedAfter: interruptedAfter, t3Thread: t3Thread, t3LastUpdate: t3LastUpdate, queuedMessages: queuedMessages.isEmpty ? nil : queuedMessages, queuePaused: queuePaused, cancelledMessages: cancelledMessages.isEmpty ? nil : cancelledMessages)
+                let saved = Saved(messages: rows, selections: selections.isEmpty ? nil : selections, pendingCapture: pendingCapture, draftText: input.stringValue.isEmpty ? nil : input.stringValue, directory: directory, thread: thread, visuals: visuals.isEmpty ? nil : visuals, activities: activities, interruptedAfter: interruptedAfter, t3Thread: t3Thread, t3LastUpdate: t3LastUpdate, queuedMessages: queuedMessages.isEmpty ? nil : queuedMessages, queuePaused: queuePaused, cancelledMessages: cancelledMessages.isEmpty ? nil : cancelledMessages, model:model)
                 try recordChat(saved)
             }
             try writeLibrary(); return true
         } catch { status.isHidden = false; status.stringValue = "Couldn’t save this conversation: " + error.localizedDescription; return false }
     }
     private func apply(_ saved: Saved) {
+        model = saved.model ?? "gpt-6.2-sol"
         cancelledMessages = saved.cancelledMessages ?? []
         queuedMessages = saved.queuedMessages ?? []; queuePaused = !queuedMessages.isEmpty || (saved.queuePaused ?? false)
         t3Thread = saved.t3Thread; t3LastUpdate = saved.t3LastUpdate

@@ -50,13 +50,48 @@ pub async fn complete(
     client: &reqwest::Client,
     url: &str,
     key: &str,
+    model: &str,
     prompt: &str,
     messages: &[Value],
     tools: &[Value],
     speak: bool,
 ) -> Result<(Value, Value)> {
-    let body = json!({"model":"gpt-6.2-sol","instructions":prompt,"input":input(messages)?,"tools":tools,"stream":true,"store":false,"reasoning":{"effort":"low"},"text":{"verbosity":"low"}});
-    let res = client.post(url).bearer_auth(key).json(&body).send().await?;
+    let chat = model == "poe/Gemini-4-Neon";
+    let body = if chat {
+        let mut history = vec![json!({"role":"system","content":prompt})];
+        history.extend(chat_messages(messages)?);
+        let mut body = json!({"model":model,"messages":history,"stream":true,"stream_options":{"include_usage":true}});
+        if !tools.is_empty() {
+            body["tools"] = json!(
+                tools
+                    .iter()
+                    .map(|tool| {
+                        let mut function = tool.clone();
+                        function.as_object_mut().unwrap().remove("type");
+                        json!({"type":"function","function":function})
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        body
+    } else {
+        json!({"model":model,"instructions":prompt,"input":input(messages)?,"tools":tools,"stream":true,"store":false,"reasoning":{"effort":"low"},"text":{"verbosity":"low"}})
+    };
+    let endpoint = if chat {
+        format!(
+            "{}/chat/completions",
+            url.strip_suffix("/responses")
+                .context("Invalid conversation endpoint")?
+        )
+    } else {
+        url.to_owned()
+    };
+    let res = client
+        .post(endpoint)
+        .bearer_auth(key)
+        .json(&body)
+        .send()
+        .await?;
     if !res.status().is_success() {
         bail!(
             "Conversation provider: HTTP {}: {}",
@@ -69,6 +104,9 @@ pub async fn complete(
     let mut data = String::new();
     let mut items = vec![];
     let mut delta = String::new();
+    let mut calls = std::collections::BTreeMap::<u64, Value>::new();
+    let mut finished = false;
+    let mut usage = Value::Null;
     loop {
         let line = lines.next_line().await?;
         if let Some(s) = line.as_deref().filter(|s| !s.is_empty()) {
@@ -78,8 +116,63 @@ pub async fn complete(
             }
             continue;
         }
+        if chat && (data.trim() == "[DONE]" || (line.is_none() && data.trim().is_empty())) {
+            ensure!(finished, "Conversation stream ended before completion");
+            let mut message = json!({"role":"assistant","content":delta});
+            if !calls.is_empty() {
+                for call in calls.values() {
+                    ensure!(
+                        !field(call, "id")?.is_empty()
+                            && !field(&call["function"], "name")?.is_empty(),
+                        "Incomplete tool call"
+                    );
+                    serde_json::from_str::<Value>(field(&call["function"], "arguments")?)?;
+                }
+                message["tool_calls"] = json!(calls.into_values().collect::<Vec<_>>());
+            }
+            return Ok((message, usage));
+        }
         if !data.trim().is_empty() && data.trim() != "[DONE]" {
             let event: Value = serde_json::from_str(&data)?;
+            if chat {
+                if let Some(error) = event.get("error") {
+                    bail!("Conversation provider: {error}");
+                }
+                if let Some(reported) = event.get("usage").filter(|v| v.is_object()) {
+                    usage = json!({"input_tokens":reported["prompt_tokens"],"output_tokens":reported["completion_tokens"],"input_tokens_details":reported["prompt_tokens_details"],"output_tokens_details":reported["completion_tokens_details"]});
+                }
+                for choice in event["choices"].as_array().into_iter().flatten() {
+                    if choice["index"].as_u64().unwrap_or(0) != 0 {
+                        continue;
+                    }
+                    let change = &choice["delta"];
+                    if let Some(text) = change["content"].as_str() {
+                        delta.push_str(text);
+                        if speak {
+                            emit(json!({"TextDelta":{"text":text}}))?;
+                        }
+                    }
+                    for part in change["tool_calls"].as_array().into_iter().flatten() {
+                        let index = part["index"].as_u64().context("Missing tool call index")?;
+                        let call = calls.entry(index).or_insert_with(|| json!({"id":"","type":"function","function":{"name":"","arguments":""}}));
+                        for path in ["/id", "/function/name", "/function/arguments"] {
+                            if let Some(text) = part.pointer(path).and_then(Value::as_str) {
+                                let target = call.pointer_mut(path).unwrap();
+                                *target = json!(format!("{}{text}", target.as_str().unwrap()));
+                            }
+                        }
+                    }
+                    if let Some(reason) = choice["finish_reason"].as_str() {
+                        ensure!(
+                            matches!(reason, "stop" | "tool_calls"),
+                            "Conversation stopped: {reason}"
+                        );
+                        finished = true;
+                    }
+                }
+                data.clear();
+                continue;
+            }
             match event["type"].as_str() {
                 Some("response.output_text.delta") => {
                     let s = event["delta"].as_str().context("Invalid text delta")?;
@@ -135,5 +228,206 @@ pub async fn complete(
             line.is_some(),
             "Conversation stream ended before completion"
         );
+    }
+}
+
+fn chat_messages(messages: &[Value]) -> Result<Vec<Value>> {
+    let mut history = vec![];
+    let mut images = vec![];
+    for message in messages {
+        if message["role"] != "tool" && !images.is_empty() {
+            history.push(json!({"role":"user","content":std::mem::take(&mut images)}));
+        }
+        let mut message = message.clone();
+        if message["role"] == "tool" {
+            message["tool_call_id"] = message["toolCallId"].take();
+            message.as_object_mut().unwrap().remove("toolCallId");
+            // Chat Completions tool replies are text; images follow as user content.
+            if let Some(parts) = message["content"].as_array() {
+                let mut text = vec![];
+                for part in parts {
+                    match field(part, "type")? {
+                        "text" => text.push(field(part, "text")?.to_owned()),
+                        "image" => images.push(json!({"type":"image_url","image_url":{"url":format!("data:{};base64,{}",field(part,"mimeType")?,field(part,"data")?)}})),
+                        kind => bail!("Unknown tool output: {kind}"),
+                    }
+                }
+                message["content"] = json!(text.join("\n"));
+                history.push(message);
+                continue;
+            }
+        } else if let Some(parts) = message["content"].as_array_mut() {
+            for part in parts {
+                *part = match field(part, "type")? {
+                    "input_text" | "output_text" => json!({"type":"text","text":part["text"]}),
+                    "input_image" => {
+                        json!({"type":"image_url","image_url":{"url":part["image_url"]}})
+                    }
+                    "input_file" => {
+                        json!({"type":"file","file":{"filename":part["filename"],"file_data":part["file_data"]}})
+                    }
+                    kind => bail!("Unknown message content: {kind}"),
+                };
+            }
+        }
+        history.push(message);
+    }
+    if !images.is_empty() {
+        history.push(json!({"role":"user","content":images}));
+    }
+    Ok(history)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn neon_streams_tool_fragments_and_preserves_history_and_usage() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/v1/responses", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut stream = BufReader::new(stream);
+            let mut header = String::new();
+            stream.read_line(&mut header).await?;
+            ensure!(header.starts_with("POST /v1/chat/completions "));
+            let mut len = 0;
+            loop {
+                header.clear();
+                stream.read_line(&mut header).await?;
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some(n) = header.to_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse()?;
+                }
+            }
+            let mut bytes = vec![0; len];
+            stream.read_exact(&mut bytes).await?;
+            let request: Value = serde_json::from_slice(&bytes)?;
+            let events = [
+                json!({"choices":[{"index":0,"delta":{"content":"Checking ","tool_calls":[{"index":0,"id":"call_1","function":{"name":"shell","arguments":"{\"command\":"}}]}}]}),
+                json!({"choices":[{"index":0,"delta":{"content":"now.","tool_calls":[{"index":0,"function":{"arguments":"\"pwd\"}"}}]},"finish_reason":"tool_calls"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":8,"prompt_tokens_details":{"cached_tokens":3}}}),
+            ];
+            let body = events
+                .iter()
+                .map(|e| format!("data: {e}\n\n"))
+                .collect::<String>()
+                + "data: [DONE]\n\n";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            Ok::<_, anyhow::Error>(request)
+        });
+        let messages = vec![
+            json!({"role":"user","content":[{"type":"input_text","text":"Inspect"},{"type":"input_image","image_url":"data:image/png;base64,YQ=="},{"type":"input_file","filename":"a.pdf","file_data":"data:application/pdf;base64,Yg=="}]}),
+            json!({"role":"assistant","content":"","tool_calls":[{"id":"old","type":"function","function":{"name":"shell","arguments":"{}"}}]}),
+            json!({"role":"tool","name":"shell","toolCallId":"old","content":"done"}),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (message, usage) = crate::EVENTS
+            .scope(
+                tx,
+                complete(
+                    &reqwest::Client::new(),
+                    &url,
+                    "test",
+                    "poe/Gemini-4-Neon",
+                    "Test",
+                    &messages,
+                    &[json!({"type":"function","name":"shell","parameters":{"type":"object"}})],
+                    true,
+                ),
+            )
+            .await?;
+        assert_eq!(message["content"], "Checking now.");
+        assert_eq!(
+            message["tool_calls"][0]["function"]["arguments"],
+            r#"{"command":"pwd"}"#
+        );
+        assert_eq!(usage["input_tokens"], 12);
+        assert_eq!(usage["input_tokens_details"]["cached_tokens"], 3);
+        assert_eq!(rx.try_recv()?["TextDelta"]["text"], "Checking ");
+        let request = server.await??;
+        assert_eq!(request["model"], "poe/Gemini-4-Neon");
+        assert_eq!(
+            request["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,YQ=="
+        );
+        assert_eq!(
+            request["messages"][1]["content"][2]["file"]["filename"],
+            "a.pdf"
+        );
+        assert_eq!(request["messages"][3]["tool_call_id"], "old");
+        assert_eq!(request["tools"][0]["function"]["name"], "shell");
+        assert!(request.get("reasoning").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn neon_rejects_truncated_filtered_and_failed_streams() -> Result<()> {
+        for body in [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: [DONE]\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+            "data: {\"error\":{\"message\":\"unavailable\"}}\n\n",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/v1/responses", listener.local_addr()?);
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 8192];
+                stream.read(&mut buf).await.unwrap();
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            });
+            assert!(
+                complete(
+                    &reqwest::Client::new(),
+                    &url,
+                    "test",
+                    "poe/Gemini-4-Neon",
+                    "Test",
+                    &[],
+                    &[],
+                    false
+                )
+                .await
+                .is_err()
+            );
+            server.await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tool_images_follow_all_tool_results() -> Result<()> {
+        let messages = chat_messages(&[
+            json!({"role":"tool","toolCallId":"one","content":[{"type":"image","mimeType":"image/png","data":"YQ=="}]}),
+            json!({"role":"tool","toolCallId":"two","content":"result"}),
+        ])?;
+        assert_eq!(messages[0]["tool_call_id"], "one");
+        assert_eq!(messages[1]["tool_call_id"], "two");
+        assert_eq!(messages[2]["role"], "user");
+        Ok(())
     }
 }
