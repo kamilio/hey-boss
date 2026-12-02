@@ -288,9 +288,25 @@
   flex-shrink: 0;
   justify-content: end;
 }
-.issue-row-end > .comment-count { grid-column: 1; grid-row: 1; justify-content: space-between; font-variant-numeric: tabular-nums; }
-.issue-row-end > .list-assignee { grid-column: 2; grid-row: 1; }
-.issue-row-end > .issue-list-actions { grid-column: 3; grid-row: 1; }
+.issue-row-end:has(.issue-review-actions) { grid-template-columns: auto 48px 36px 36px; }
+.issue-row-end > .comment-count { grid-column: -4 / -3; grid-row: 1; justify-content: space-between; font-variant-numeric: tabular-nums; }
+.issue-row-end > .list-assignee { grid-column: -3 / -2; grid-row: 1; }
+.issue-row-end > .issue-list-actions { grid-column: -2 / -1; grid-row: 1; }
+.issue-review-actions { grid-column: 1; grid-row: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.issue-review-actions .issue-pr-link {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 32px; height: 32px; padding: 0; border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--line));
+  background: color-mix(in srgb, var(--accent) 6%, var(--solid));
+  color: var(--accent);
+}
+.issue-review-actions .issue-pr-link:not(.issue-commit-link) {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+  background: color-mix(in srgb, var(--accent) 13%, var(--solid));
+}
+.issue-review-actions .issue-pr-link:hover { background: color-mix(in srgb, var(--accent) 22%, var(--solid)); border-color: var(--accent); text-decoration: none; }
+.issue-review-actions .issue-pr-link svg { width: 17px; height: 17px; }
+.issue-review-actions .pr-link-title { display: none; }
 .comment-count {
   display: flex;
   align-items: center;
@@ -2899,7 +2915,10 @@ button.avatar.self:hover {
 .assignment-card-primary svg { color: inherit; }
 .assignment-card-action svg { width: 16px; height: 16px; flex-shrink: 0; color: var(--muted); }
 @media (max-width: 640px), (pointer: coarse) {
-  .issue-row-end { grid-template-columns: 48px 44px 44px; }
+  .issue-row-end { grid-template-columns: 32px 44px 44px; }
+  .issue-row-end:has(.issue-review-actions) { grid-template-columns: minmax(0, auto) 32px 44px 44px; }
+  .issue-review-actions { gap: 4px; }
+  .issue-review-actions .issue-pr-link { width: 44px; height: 44px; }
   .assignment-badge { width: 44px; height: 44px; }
   .assignment-card-action { min-height: 44px; }
   .list-label-filter { min-height: 32px; display: inline-flex; align-items: center; }

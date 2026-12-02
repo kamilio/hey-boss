@@ -5,7 +5,7 @@ const {createServer} = require('node:http');
 const {resolve} = require('node:path');
 const {chromium, webkit} = require('playwright');
 const root = resolve('src/issues/web');
-const project = {id:'named:Badge QA',name:'Badge QA',open:7,closed:0,ready:0,blocked:0,deleted:0,unassigned:2,prs_enabled:true};
+const project = {id:'github.com/example/project',name:'Badge QA',open:7,closed:0,ready:0,blocked:0,deleted:0,unassigned:2,prs_enabled:true};
 const issues = [
   {title:'Recover the native stream after upstream closes',assignment:{kind:'agent',actor:'codex:astra',machine_name:'Devbox'},assignee:'codex:astra'},
   {title:'Expose the existing filesystem to packaged Workers',assignment:{kind:'boss'},assignee:'human:boss'},
@@ -25,7 +25,9 @@ for (const number of [3,6,7]) {
   issue.pull_requests=[{url,status:'open',purpose:'fix'}];
   issue.github_status={monitoring:true,fetches:{[url]:{finished_at:Date.now()-60000}},prs:{[url]:{checked_at:Date.now(),evidence:{repository:'example/project',number,conflicts:number===3?'clean':'conflicting',complete:false,required:[]}}}};
 }
-const common={ok:true,csrf:'fixture',actor:{id:'human:boss'},boss:{id:'human:boss',name:'Boss'},project,projects:[project],labels:['needs-boss'],actor_models:{'codex:astra':'gpt-6-astra'},assignees:['codex:astra','human:boss','watcher:github'],assignment_machines:[{id:'box',name:'Devbox'}]};
+for (const number of [1,4,12]) issues[number-1].commits=[{sha:'abcdef0123456789',url:'https://github.com/example/project/commit/abcdef0123456789',title:'Preserve the review entry point',review_available:number!==12,added_by:'codex:astra'}];
+issues[3].pull_requests=[{url:'https://github.com/example/project/pull/4',status:'open'}];
+const common={ok:true,csrf:'fixture',actor:{id:'human:boss'},boss:{id:'human:boss',name:'Boss'},project,projects:[project],pending_reviews:{3:['review-3'],4:['review-4'],6:['review-6','review-6b']},labels:['needs-boss'],actor_models:{'codex:astra':'gpt-6-astra'},assignees:['codex:astra','human:boss','watcher:github'],assignment_machines:[{id:'box',name:'Devbox'}]};
 const requests=[];
 const server=createServer(async(req,res)=>{
   if(req.url.startsWith('/api/fleet/assignment')){
@@ -57,7 +59,7 @@ const server=createServer(async(req,res)=>{
 });
 (async()=>{
   await new Promise(r=>server.listen(0,'127.0.0.1',r));
-  const base='http://127.0.0.1:'+server.address().port+'/'+'#project=named%3ABadge+QA';
+  const base='http://127.0.0.1:'+server.address().port+'/#project='+encodeURIComponent(project.id);
   try {
     for(const engine of [chromium,webkit]){
       const browser=await engine.launch({headless:true});
@@ -80,6 +82,35 @@ const server=createServer(async(req,res)=>{
           assert.equal(await page.locator('#issue-assignment').inputValue(),'unassigned');
           if(process.env.BADGE_SCREENSHOTS) await page.screenshot({path:`${process.env.BADGE_SCREENSHOTS}/${engine.name()}-${width}-history.png`,fullPage:true});
           await list();
+          const row=n=>page.locator(`[data-issue-number="${n}"]`);
+          assert.equal(await row(5).locator('.issue-review-actions').count(),0,'No review action means no reserved review container');
+          assert.equal(await row(12).locator('.issue-review-actions').count(),0,'External commits stay in metadata');
+          assert.equal(await row(12).locator('.issue-meta .issue-commit-link').getAttribute('target'),'_blank');
+          for (const [number,count] of [[1,1],[3,1],[4,2],[6,2]]) {
+            const links=row(number).locator('.issue-review-actions a');
+            assert.equal(await links.count(),count,'Only available review actions consume space');
+            assert(await links.evaluateAll(links=>links.every(link=>link.getAttribute('aria-label')&&link.title&&link.querySelector('svg'))),'Icon links have accessible names and tooltips');
+          }
+          assert.equal(await row(4).locator('.issue-review-actions a').first().getAttribute('href'),'/commit-review?project=github.com%2Fexample%2Fproject&issue=4&commit=abcdef0123456789');
+          assert.equal(await row(4).locator('.issue-meta [data-review-preview]').count(),0,'Modal links move out of the metadata');
+          assert.equal(await row(4).locator('.issue-commit-trace').count(),1,'Commit trace is retained');
+          if(width>=768){
+            const widths=await Promise.all([5,1,4].map(n=>row(n).locator('.issue-row-main').evaluate(el=>el.getBoundingClientRect().width)));
+            assert(Math.abs(widths[0]-widths[1]-44)<1,'A single button uses exactly its width and gap');
+            assert(Math.abs(widths[0]-widths[2]-82)<1,'A second button uses only its width and gap');
+          }
+          await page.route('**/commit-review?*',route=>route.fulfill({contentType:'text/html',body:'<p>Commit preview fixture</p>'}));
+          await page.route('**/code-review',route=>route.fulfill({contentType:'text/html',body:'<p>Code review fixture</p>'}));
+          for(const [selector,title] of [['.issue-commit-link','Commit review'],['a:not(.issue-commit-link)','Code review']]){
+            const link=row(4).locator('.issue-review-actions '+selector);
+            await link.focus();await page.keyboard.press('Enter');
+            await page.locator('#review-preview[open]').waitFor();
+            assert.equal(await page.locator('#preview-title').innerText(),title,'Keyboard opens the existing review modal');
+            assert((await page.locator('#preview-frame').getAttribute('src')).includes('issue=4'),'Review retains issue context');
+            await page.keyboard.press('Escape');await page.locator('#review-preview').waitFor({state:'hidden'});
+            await page.waitForFunction(()=>!document.querySelector('#preview-frame').hasAttribute('src'));
+          }
+          await page.unroute('**/commit-review?*');await page.unroute('**/code-review');
           const alignment = await page.locator('.issue-row-end').evaluateAll(ends => ends.map(end => {
             const badge = end.querySelector('.assignment-badge')?.getBoundingClientRect();
             const comments = end.querySelector('.comment-count')?.getBoundingClientRect();
@@ -87,6 +118,7 @@ const server=createServer(async(req,res)=>{
             const row = end.closest('.issue-row').getBoundingClientRect();
             return {badge:badge && badge.x-row.right, badgeRight:badge && badge.right-row.right, comments:comments && comments.x-row.right, commentsRight:comments && comments.right-row.right,
               actions:actions.x-row.right, actionsRight:actions.right-row.right, actionsCenter:actions.y+actions.height/2,
+              reviewCenters:[...end.querySelectorAll('.issue-review-actions a')].map(link=>{const r=link.getBoundingClientRect();return r.y+r.height/2;}),
               badgeCenter:badge && badge.y+badge.height/2, commentsCenter:comments && comments.y+comments.height/2};
           }));
           const badges = alignment.filter(r => r.badge != null), comments = alignment.filter(r => r.comments != null);
@@ -96,6 +128,8 @@ const server=createServer(async(req,res)=>{
           assert(Math.max(...alignment.map(r=>r.actions))-Math.min(...alignment.map(r=>r.actions))<1, 'Actions align for assigned, unassigned and draft rows, with and without comments');
           assert(alignment.every(r=>(r.badgeRight==null||r.badgeRight<=r.actions)&&(r.commentsRight==null||r.commentsRight<=r.actions)), 'Actions consistently follow comments and assignment');
           assert(alignment.every(r=>(r.badgeCenter==null||Math.abs(r.badgeCenter-r.actionsCenter)<1)&&(r.commentsCenter==null||Math.abs(r.commentsCenter-r.actionsCenter)<1)), 'All row controls stay on one line');
+          assert(alignment.every(r=>r.reviewCenters.every(center=>Math.abs(center-r.actionsCenter)<1)), 'Review buttons align with the existing icons without increasing row height');
+          assert(await page.locator('#issue-list .issue-row').evaluateAll(rows=>rows.every(row=>row.scrollWidth<=row.clientWidth&&row.getBoundingClientRect().right<=innerWidth)), 'Review controls and mixed rows fit the viewport');
           for (const scheme of ['light','dark']) {
             await page.emulateMedia({colorScheme:scheme});
             assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth), 'Mixed issue rows fit the viewport');

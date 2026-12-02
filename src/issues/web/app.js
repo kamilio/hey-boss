@@ -953,6 +953,21 @@ function renderList(result) {
         )
         .join("")
     : emptyState();
+  for (const row of $$("#issue-list > .issue-row")) {
+    const meta = $(".issue-meta", row);
+    const reviews = [...$$(".issue-commit-link[data-review-preview]", meta), ...$$(":scope > a[data-review-preview]", meta)];
+    if (!reviews.length) continue;
+    const actions = document.createElement("span");
+    actions.className = "issue-review-actions";
+    for (const link of reviews) {
+      link.title ||= link.getAttribute("aria-label");
+      if (!$("svg", link)) link.innerHTML = `${icon("review")}<span class="pr-link-title">${link.innerHTML}</span>`;
+      actions.append(link);
+    }
+    $(".issue-row-end", row).prepend(actions);
+    $$(".issue-commit-chip:empty", meta).forEach(chip => chip.remove());
+    $$(".issue-commits-summary:empty", meta).forEach(summary => summary.remove());
+  }
   $("#list-footer").hidden = !result.issues.length || page.pages > 1;
   $("#list-summary").textContent = result.issues.length
     ? `${result.issues.length} ${result.issues.length === 1 ? "issue" : "issues"}`
