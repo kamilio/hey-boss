@@ -9509,7 +9509,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 "queue":queuedMessages.map { ["id":$0.id.uuidString,"text":$0.text,"files":($0.files ?? []).map(\.payload)] as [String:Any] },
                 "canCancel":restoreError == nil && pauseID == nil && terminal == nil && (owns || audio == nil) && (answering || approvalSheet != nil), "canSend":restoreError == nil && pauseID == nil && terminal == nil &&
                     (owns || audio == nil) && (acceptsTypedMessage || answering) && input.stringValue.isEmpty && pendingCapture == nil && selections.isEmpty]
-            if owns && canListenNext { result["interruptLabel"] = listenNext.title }
+            if owns && canListenNext { result["interruptLabel"] = turnDone ? "Skip reading" : "Interrupt reply" }
             if let alert = approvalSheet, let id = approvals.first?.0 {
                 let view = (alert.accessoryView as? NSScrollView)?.documentView as? NSTextView
                 result["approval"] = ["id":id, "text":[alert.messageText, alert.informativeText, view?.string ?? ""].joined(separator:"\n")]
@@ -9958,7 +9958,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         send.setAccessibilityLabel(send.toolTip)
         listenNext.isHidden = !canListenNext
-        listenNext.title = turnDone ? "Skip reading" : "Interrupt reply"
+        listenNext.title = ""
         listenNext.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: nil)
         listenNext.imagePosition = .imageOnly
         listenNext.toolTip = "Pause the reply and speak"

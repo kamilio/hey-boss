@@ -6448,7 +6448,7 @@ func auditConversation(_ root: String) {
         precondition(preparing.phase == .listening && preparing.audio === voice && preparing.rows.last?.stringValue.contains("pineapple") == true)
         preparing.respond("Hello"); preparing.input.stringValue = "Follow-up draft"
         preparing.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: preparing.input))
-        precondition(!preparing.listenNext.isHidden && preparing.listenNext.title == "Interrupt reply" && preparing.send.isEnabled && preparing.send.toolTip == "Queue message after this reply")
+        precondition(!preparing.listenNext.isHidden && preparing.listenNext.accessibilityLabel() == "Speak now" && preparing.send.isEnabled && preparing.send.toolTip == "Queue message after this reply")
         preparing.receive(.began); preparing.receive(.pcm(preRoll))
         precondition(preparing.phase == .recording && preparing.recording == preRoll && preparing.audio === voice && !voice.stopped && preparing.reply != nil,
                      "Keep the pending reply until the interruption is transcribed")
@@ -6462,7 +6462,7 @@ func auditConversation(_ root: String) {
         chat.event(["Session": ["id": "folder-fixture"]])
         precondition(chat.listenNext.isHidden, "A thread ID by itself can still refer to an empty conversation")
         chat.event(["Session": ["id": "folder-fixture", "accepted": true]])
-        precondition(!chat.listenNext.isHidden && chat.listenNext.title == "Interrupt reply")
+        precondition(!chat.listenNext.isHidden && chat.listenNext.accessibilityLabel() == "Speak now")
         chat.listenNext.performClick(nil)
         precondition(chat.phase == .listening && chat.audio === voice)
         chat.window.close()
@@ -6507,7 +6507,7 @@ func auditConversation(_ root: String) {
     }
     wait("first streamed word") { ui.phase == .speaking && highlighted() != nil }
     precondition(ui.caption.isVisible && !ui.caption.isKeyWindow && ui.caption.line.stringValue.contains(highlighted()!))
-    precondition(!ui.listenNext.isHidden && ui.listenNext.title == "Interrupt reply")
+    precondition(!ui.listenNext.isHidden && ui.listenNext.accessibilityLabel() == "Speak now")
     precondition(!ui.send.isEnabled, "An empty draft cannot be sent")
     ui.input.stringValue = "Follow-up draft"
     ui.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: ui.input))
@@ -6524,7 +6524,7 @@ func auditConversation(_ root: String) {
     wait("next paragraph while streaming") { ui.rows.last!.stringValue.hasSuffix("Another paragraph") }
     ui.event(["Message": ["text": full]])
     ui.event(["TurnCompleted": ["status": "Completed", "output": full]])
-    precondition(ui.listenNext.title == "Skip reading")
+    precondition(ui.listenNext.accessibilityLabel() == "Speak now")
     precondition(ui.send.isEnabled, "A typed follow-up can skip the remaining playback once the answer is complete")
     ui.input.stringValue = ""
     ui.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: ui.input))
@@ -6562,7 +6562,7 @@ func auditConversation(_ root: String) {
     }
     precondition(ui.phase == .listening && ui.audio === audio && !ui.contextChip.isHidden)
     feed("first")
-    wait("first spoken reply") { ui.phase == .speaking && audio.player.isPlaying && !ui.listenNext.isHidden && ui.listenNext.title == "Skip reading" }
+    wait("first spoken reply") { ui.phase == .speaking && audio.player.isPlaying && !ui.listenNext.isHidden && ui.listenNext.accessibilityLabel() == "Speak now" }
     precondition(ui.rows[2].stringValue.lowercased().hasPrefix("so") && ui.rows[2].stringValue.localizedCaseInsensitiveContains("fruit"), "A thinking pause after So must not cut off the question")
     ui.listenNext.performClick(nil)
     precondition(ui.phase == .listening && ui.audio === audio && !audio.player.isPlaying)
@@ -7416,6 +7416,7 @@ func auditNotebook(_ path: String) {
     chat.state(.speaking, "Speaking")
     chat.togglePlayback()
     precondition(chat.voiceStatus["playbackPaused"] as? Bool == true && chat.pauseReply.accessibilityLabel() == "Resume reply")
+    precondition(chat.listenNext.title.isEmpty && chat.listenNext.image != nil && chat.listenNext.imagePosition == .imageOnly, "Speak now must never draw a text label")
     chat.toggleMute()
     chat.listenForNextTurn()
     precondition(chat.phase == .listening && !audio.inputMuted && chat.pauseReply.accessibilityLabel() == "Resume reply")
