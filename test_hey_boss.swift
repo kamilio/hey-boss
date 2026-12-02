@@ -7026,7 +7026,7 @@ func auditConversationAgent(_ root: String) {
 func auditSolChat(_ root: String) {
     let saved = URL(fileURLWithPath: root).appendingPathComponent("stream/current.json")
     let chat = VoiceConversation(cli: ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"]!, saveURL: saved)
-    precondition(chat.settings.menu.items.contains(where: { $0.title == "GPT-6.1 Sol" && $0.state == .on }), "Ordinary chats must use GPT-6.1 Sol")
+    precondition(chat.settings.menu.items.compactMap(\.submenu).flatMap(\.items).contains(where: { $0.representedObject as? String == "gpt-6.2-sol" && $0.state == .on }), "Ordinary chats must default to Sol in the model picker")
     let audio = ReviewAudio()
     audio.engine.attach(audio.player); audio.engine.connect(audio.player, to: audio.engine.mainMixerNode, format: nil)
     audio.engine.mainMixerNode.outputVolume = 0; try! audio.engine.start()
