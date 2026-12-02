@@ -1,24 +1,22 @@
-// A separate Dock entry for the chat hosted by the signed desktop app.
+// A launch shortcut; the desktop app owns the window and its Dock entry.
 import AppKit
 
-final class ChatsDock: NSObject, NSApplicationDelegate {
+final class ChatsLauncher: NSObject, NSApplicationDelegate {
     private var opening = false
 
-    func applicationDidBecomeActive(_ notification: Notification) { openChat() }
+    func applicationDidFinishLaunching(_ notification: Notification) { openChat() }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         openChat(); return false
     }
     private func openChat() {
         guard !opening else { return }
         opening = true
-        if let desktop = NSRunningApplication.runningApplications(withBundleIdentifier: "local.hey-boss.desktop").first {
-            NSApp.yieldActivation(to: desktop)
-        }
         DispatchQueue.global(qos: .userInitiated).async {
             let opened = Self.requestChat()
             DispatchQueue.main.async {
-                if opened { self.opening = false }
+                if opened { NSApp.terminate(nil) }
                 else {
+                    NSApp.activate(ignoringOtherApps: true)
                     let alert = NSAlert(); alert.messageText = "Couldn’t open Chats"
                     alert.informativeText = "Check that Hey Boss is installed and running on this Mac."
                     alert.runModal(); NSApp.terminate(nil)
@@ -52,7 +50,7 @@ final class ChatsDock: NSObject, NSApplicationDelegate {
     }
 }
 
-let app = NSApplication.shared, delegate = ChatsDock()
+let app = NSApplication.shared, delegate = ChatsLauncher()
 app.delegate = delegate
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(.accessory)
 app.run()

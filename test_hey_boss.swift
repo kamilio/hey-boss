@@ -14,6 +14,42 @@ func audit() {
     setbuf(stdout, nil)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_CHAT_ACTIVATION"] {
+        app.setActivationPolicy(.regular)
+        Task { @MainActor in
+            let root = URL(fileURLWithPath: path)
+            try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let note = root.appendingPathComponent("note.md")
+            try! "An unrelated document".write(to: note, atomically: true, encoding: .utf8)
+            let editor = NativeArtifactEditor(launch: ArtifactLaunch(project: "global", file: note.path), journalRoot: root)
+            let delegate = ArtifactEditors()
+            delegate.windows = [editor]
+            editor.show()
+            let chat = VoiceConversation(cli: "/usr/bin/false", saveURL: root.appendingPathComponent("current.json"))
+            chat.input.stringValue = "Keep my draft"
+            chat.window.makeKeyAndOrderFront(nil)
+            app.activate(ignoringOtherApps: true)
+            for _ in 0..<100 where !chat.window.isKeyWindow { try? await Task.sleep(for: .milliseconds(50)) }
+            chat.window.makeFirstResponder(chat.input)
+            precondition(chat.window.isKeyWindow, "The chat must be active before testing reopen")
+            let responder = chat.window.firstResponder
+            let frame = chat.window.frame
+            precondition(delegate.applicationShouldHandleReopen(app, hasVisibleWindows: true))
+            precondition(chat.window.isKeyWindow, "Reopening the app must not replace a visible chat with an editor")
+            precondition(chat.window.firstResponder === responder && chat.input.stringValue == "Keep my draft")
+            precondition(chat.window.frame == frame && chat.window.level == .normal)
+            precondition(!chat.window.hidesOnDeactivate && chat.window.styleMask.contains(.miniaturizable))
+            chat.window.miniaturize(nil)
+            try? await Task.sleep(for: .seconds(1))
+            chat.show()
+            try? await Task.sleep(for: .seconds(1))
+            precondition(!chat.window.isMiniaturized && chat.window.isVisible && chat.input.stringValue == "Keep my draft")
+            chat.window.close(); editor.window.close()
+            print("PASS chat activation: visible window, keyboard focus, draft, frame, and minimize/restore")
+            exit(0)
+        }
+        app.run(); return
+    }
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_MODELS"] {
         app.finishLaunching(); try! auditConversationModels(root); return
     }

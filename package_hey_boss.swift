@@ -195,8 +195,8 @@ let manifest = try String(contentsOf: root.appendingPathComponent("Cargo.toml"),
 let version = manifest.components(separatedBy: .newlines).first { $0.hasPrefix("version = ") }!.components(separatedBy: "\"")[1]
 let info: [String: Any] = [
     "CFBundleIdentifier": "local.hey-boss.desktop",
-    "CFBundleName": "Markdown Editor",
-    "CFBundleDisplayName": "Markdown Editor",
+    "CFBundleName": "Hey Boss",
+    "CFBundleDisplayName": "Hey Boss",
     "CFBundleExecutable": "hey-boss-daemon",
     "CFBundlePackageType": "APPL",
     "CFBundleInfoDictionaryVersion": "6.0",
@@ -224,11 +224,11 @@ let compiler = Process()
 compiler.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
 compiler.arguments = ["swiftc", "-O", root.appendingPathComponent("assets/chats-dock.swift").path, "-o", chatContents.appendingPathComponent("MacOS/Chats").path]
 try compiler.run(); compiler.waitUntilExit()
-require(compiler.terminationStatus == 0, "Could not build the Chats Dock app")
+require(compiler.terminationStatus == 0, "Could not build the Chats launcher")
 try Data(contentsOf: root.appendingPathComponent("assets/chats.icns")).write(to: chatContents.appendingPathComponent("Resources/chats.icns"), options: .atomic)
-let chatInfo = ["CFBundleIdentifier":"local.hey-boss.chats", "CFBundleName":"Chats", "CFBundleExecutable":"Chats",
+let chatInfo: [String: Any] = ["CFBundleIdentifier":"local.hey-boss.chats", "CFBundleName":"Chats", "CFBundleExecutable":"Chats",
                 "CFBundlePackageType":"APPL", "CFBundleIconFile":"chats.icns", "CFBundleVersion":version,
-                "CFBundleShortVersionString":version, "LSMinimumSystemVersion":"26.0"]
+                "CFBundleShortVersionString":version, "LSMinimumSystemVersion":"26.0", "LSUIElement":true]
 try PropertyListSerialization.data(fromPropertyList: chatInfo, format: .xml, options: 0)
     .write(to: chatContents.appendingPathComponent("Info.plist"), options: .atomic)
 try sign(chats, identifier: "local.hey-boss.chats")

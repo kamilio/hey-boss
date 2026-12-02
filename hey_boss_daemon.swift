@@ -9096,12 +9096,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         presentConversation()
     }
     private func presentConversation() {
-        if Bundle.main.bundleIdentifier == "local.hey-boss.desktop",
-           NSRunningApplication.runningApplications(withBundleIdentifier: "local.hey-boss.chats").isEmpty {
-            let config = NSWorkspace.OpenConfiguration()
-            config.activates = false
-            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/Chats.app"), configuration: config)
-        }
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
         if !rows.isEmpty { revealLatest() }
@@ -11226,7 +11220,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     func windowWillClose(_ notification: Notification) {
         releaseStandby(); stop("Ready"); save()
         if Bundle.main.bundleIdentifier == "local.hey-boss.desktop" {
-            for dock in NSRunningApplication.runningApplications(withBundleIdentifier: "local.hey-boss.chats") { dock.terminate() }
             DistributedNotificationCenter.default().postNotificationName(.init("local.hey-boss.conversation"), object: "local.hey-boss.desktop", userInfo: ["active": false], deliverImmediately: true)
         }
     }
@@ -12831,8 +12824,13 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     func windowDidBecomeKey(_ notification: Notification) { Self.installMenu(for: self) }
     static func installMenu(for editor: NativeArtifactEditor? = nil) {
         let bar = NSMenu()
-        let appItem = NSMenuItem(); let appMenu = NSMenu(title: "Markdown Editor")
-        appMenu.addItem(withTitle: "Quit Markdown Editor", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let appItem = NSMenuItem(); let appMenu = NSMenu(title: "Hey Boss")
+        appMenu.addItem(withTitle: "Hide Hey Boss", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        let hideOthers = appMenu.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "Show All", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit Hey Boss", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu; bar.addItem(appItem)
         let groups: [(String, [(String, String, Bool)])] = [
             ("File", [("New note", "n", false), ("Open Markdown…", "o", false), ("Export Markdown…", "s", true), ("Close", "w", false)]),
@@ -12998,6 +12996,7 @@ final class ArtifactEditors: NSObject, NSApplicationDelegate {
         next.show(); return next
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if flag { return true }
         if let editor = windows.last(where: { !$0.closed }) { editor.show() }
         else if let context = lastContext { open(ArtifactLaunch(project: context.project, host: context.host)) }
         return true
