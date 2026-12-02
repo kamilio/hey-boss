@@ -234,14 +234,14 @@ fn restart_desktop(binary: &Path) -> io::Result<()> {
         binary,
         &home()?.join("Library/LaunchAgents/local.hey-boss-fleet-controller.plist"),
     )?;
-    reload_registration(
+    restart_registered(
         Path::new("/bin/launchctl"),
         &home()?.join("Library/LaunchAgents/local.hey-boss.plist"),
         "local.hey-boss",
     )?;
     let web = home()?.join("Library/LaunchAgents/local.hey-boss.conversation-web.plist");
     if web.try_exists()? {
-        reload_registration(
+        restart_registered(
             Path::new("/bin/launchctl"),
             &web,
             "local.hey-boss.conversation-web",
@@ -249,13 +249,27 @@ fn restart_desktop(binary: &Path) -> io::Result<()> {
     }
     let connector = home()?.join("Library/LaunchAgents/local.hey-boss-companion.plist");
     if connector.try_exists()? {
-        reload_registration(
+        restart_registered(
             Path::new("/bin/launchctl"),
             &connector,
             "local.hey-boss-companion",
         )?;
     }
     Ok(())
+}
+fn restart_registered(launchctl: &Path, registration: &Path, label: &str) -> io::Result<()> {
+    // Desktop/CLI packages now retain their pinned signing identity. Reuse the
+    // registration so ordinary upgrades don't announce a new background item.
+    let service = format!("gui/{}/{label}", unsafe { libc::getuid() });
+    if Command::new(launchctl)
+        .args(["kickstart", "-k", &service])
+        .output()?
+        .status
+        .success()
+    {
+        return Ok(());
+    }
+    reload_registration(launchctl, registration, label)
 }
 fn reload_registration(launchctl: &Path, registration: &Path, label: &str) -> io::Result<()> {
     let domain = format!("gui/{}", unsafe { libc::getuid() });
@@ -453,10 +467,24 @@ fn publish_to(
             .recursive(true)
             .mode(0o700)
             .create(&folder)?;
-        Some(conversation_lock(&folder, binary)?)
+        loop {
+            queue::current(snapshot)?;
+            output(Command::new("/usr/bin/swift").arg(snapshot.join("assets/rollout-idle.swift")))?;
+            let lock = conversation_lock(&folder, binary)?;
+            queue::current(snapshot)?;
+            let ready = Command::new("/usr/bin/swift")
+                .arg(snapshot.join("assets/rollout-idle.swift"))
+                .arg("--check")
+                .status()?;
+            if ready.success() {
+                break Some(lock);
+            }
+            drop(lock);
+        }
     } else {
         None
     };
+    queue::current(snapshot)?;
     // Schema changes precede any service restart or binary replacement.
     output(
         Command::new(built)
@@ -993,6 +1021,21 @@ esac
                 );
             }
         }
+    }
+
+    #[test]
+    fn ordinary_desktop_restart_keeps_the_background_registration() {
+        let temp = Temp::new().unwrap();
+        let launchctl = temp.0.join("launchctl");
+        script(
+            &launchctl,
+            "test \"$1\" = kickstart && test \"$2\" = -k || exit 19\necho restart >> \"$0.calls\"",
+        );
+        restart_registered(&launchctl, &temp.0.join("service.plist"), "local.hey-boss").unwrap();
+        assert_eq!(
+            fs::read_to_string(launchctl.with_extension("calls")).unwrap(),
+            "restart\n"
+        );
     }
 
     #[test]

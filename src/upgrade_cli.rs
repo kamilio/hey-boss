@@ -65,8 +65,13 @@ const MANIFEST: &str = ".hey-boss-source.json";
 // shared Cargo target. Refresh every packaged source, including companion crates.
 const REFRESH_BUILD_INPUTS: &str = "touch \"$upgrade_stage/build.rs\"; for source in src packages/hey-boss-sync packages/hey-boss-secrets packages/git-shelf/src packages/hey-gh/src packages/hey-boss-http/src packages/hey-proxy packages/hey-code/rust; do if test -d \"$upgrade_stage/$source\"; then find \"$upgrade_stage/$source\" -type f -exec touch {} +; fi; done";
 
-#[derive(Args)]
+#[derive(Args, Clone, Serialize, Deserialize)]
 pub struct Options {
+    /// Wait for installation instead of queuing it on this Mac.
+    #[arg(long)]
+    wait: bool,
+    #[arg(long, hide = true)]
+    drain_queue: bool,
     /// Explicit development checkout; remember its location, not uncommitted changes.
     #[arg(long)]
     source: Option<PathBuf>,
@@ -784,6 +789,8 @@ fn sync_build_tree(source: &Path, target: &Path) -> io::Result<()> {
 // Installer implementation lives separately from snapshot and reporting policy.
 #[path = "upgrade_install.rs"]
 mod install;
+#[path = "upgrade_queue.rs"]
+mod queue;
 
 fn ordered_install<T>(
     state: &Path,
@@ -906,7 +913,16 @@ struct Report {
 }
 fn rollout(options: &Options, binary: &Path) -> io::Result<i32> {
     let temp = Temp::new()?;
-    let (mut source, root) = snapshot(options, &temp.0)?;
+    let (source, root) = snapshot(options, &temp.0)?;
+    rollout_snapshot(options, binary, &temp.0, source, &root)
+}
+fn rollout_snapshot(
+    options: &Options,
+    binary: &Path,
+    snapshot: &Path,
+    mut source: Source,
+    root: &Path,
+) -> io::Result<i32> {
     let mut hosts = vec!["local".to_owned()];
     if !options.local_only {
         let registered = fs::read_to_string(state()?.join("companion-hosts")).unwrap_or_default();
@@ -943,6 +959,7 @@ fn rollout(options: &Options, binary: &Path) -> io::Result<i32> {
             error: None,
         };
         let result = (|| -> io::Result<()> {
+            queue::current(snapshot)?;
             let before = before?;
             let observed = before.receipt.as_ref().map(|r| r.generation);
             entry.installed_build = before.build.clone();
@@ -973,14 +990,14 @@ fn rollout(options: &Options, binary: &Path) -> io::Result<i32> {
                 {
                     before.clone()
                 } else if host == "local" {
-                    apply(&temp.0, binary, observed, options.force)?
+                    apply(snapshot, binary, observed, options.force)?
                 } else {
                     remote_install(
                         &source,
                         target_inspect(&host, binary)?,
                         observed,
                         options.force,
-                        || remote_apply(&temp.0, &host, observed, options.force),
+                        || remote_apply(snapshot, &host, observed, options.force),
                     )?
                 };
                 if !installed.matches_build(&source)
@@ -1138,6 +1155,9 @@ fn rollout(options: &Options, binary: &Path) -> io::Result<i32> {
 }
 
 pub fn run(options: &Options) -> io::Result<()> {
+    if options.drain_queue {
+        return queue::drain();
+    }
     if let Some(build) = &options.reload_workers {
         let report = hey_boss::fleet::rollout_workers(build, !options.check)?;
         println!("{report}");
@@ -1167,6 +1187,9 @@ pub fn run(options: &Options) -> io::Result<()> {
             serde_json::to_string(&installation).map_err(io::Error::other)?
         );
         return Ok(());
+    }
+    if cfg!(target_os = "macos") && !options.check && !options.wait {
+        return queue::enqueue(options, &binary);
     }
     std::process::exit(rollout(options, &binary)?);
 }
@@ -1222,17 +1245,13 @@ mod tests {
         for name in PAYLOAD {
             copy_tree(&root.join(name), &staged.0.join(name)).unwrap();
         }
-        output(
-            Command::new("cargo")
-                .current_dir(&staged.0)
-                .args([
-                    "metadata",
-                    "--offline",
-                    "--locked",
-                    "--no-deps",
-                    "--format-version=1",
-                ]),
-        )
+        output(Command::new("cargo").current_dir(&staged.0).args([
+            "metadata",
+            "--offline",
+            "--locked",
+            "--no-deps",
+            "--format-version=1",
+        ]))
         .unwrap();
     }
 
@@ -1635,6 +1654,8 @@ mod tests {
     }
     fn options(source: Option<PathBuf>) -> Options {
         Options {
+            wait: false,
+            drain_queue: false,
             source,
             check: true,
             force: false,

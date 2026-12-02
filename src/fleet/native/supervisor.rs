@@ -1611,7 +1611,7 @@ impl Supervisor {
         self.update(host, json!({"deployment":"updating"}))?;
         self.event(host, "deployment", "Installing desired software");
         let mut command = Command::new(&self.ctx.binary);
-        command.args(["upgrade", "--json"]);
+        command.args(["upgrade", "--json", "--wait"]);
         if host == "local" {
             command.arg("--local-only");
         } else {

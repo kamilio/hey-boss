@@ -12855,6 +12855,33 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     }
 }
 
+// Share the conversation lock while the desktop is in use, including reading and typing.
+// Running phone/desktop replies keep their own session locks independently of this one.
+final class DesktopRolloutGuard {
+    static let shared = DesktopRolloutGuard()
+    private var lock: FileHandle?
+    private var quietSince = Date()
+    private var timer: Timer?
+    func start() {
+        update()
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.update() }
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.update() }
+    }
+    private func update() {
+        if NSApp.isActive || ArtifactEditors.shared.windows.contains(where: { $0.session.dirty }) { quietSince = Date() }
+        if Date().timeIntervalSince(quietSince) >= 60 { lock = nil; return }
+        guard lock == nil else { return }
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Hey Boss/Conversation")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let fd = open(folder.appendingPathComponent("upgrade.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { return }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            if flock(fd, LOCK_SH | LOCK_NB) == 0 { lock = handle }
+        } catch { NSLog("Desktop update guard: %@", error.localizedDescription) }
+    }
+}
+
 final class ArtifactEditors: NSObject, NSApplicationDelegate {
     static let shared = ArtifactEditors()
     var windows: [NativeArtifactEditor] = []
@@ -12968,6 +12995,7 @@ struct Daemon {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         app.delegate = ArtifactEditors.shared
+        DesktopRolloutGuard.shared.start()
         NativeArtifactEditor.installMenu()
         ArtifactEditors.shared.restoreDrafts()
         let ui = Interface(present: true)
