@@ -415,7 +415,7 @@ blockquote[class^=markdown-alert]::before {{ display:block; font-weight:650; mar
 .markdown-alert-important {{ border-color:#9970dd; }} .markdown-alert-important::before {{ content:"Important"; color:#9970dd; }}
 .markdown-alert-warning {{ border-color:#c18313; }} .markdown-alert-warning::before {{ content:"Warning"; color:#c18313; }}
 .markdown-alert-caution {{ border-color:#e05555; }} .markdown-alert-caution::before {{ content:"Caution"; color:#e05555; }}
-table {{ border-collapse:collapse; display:block; max-width:100%; overflow-x:auto; font-size:14px; }} th,td {{ padding:9px 13px; border:1px solid var(--line); }} th {{ background:var(--code); text-align:left; font-weight:600; }}
+table {{ border-collapse:collapse; display:block; max-width:100%; overflow-x:auto; overflow-wrap:normal; font-size:14px; }} th,td {{ padding:9px 13px; border:1px solid var(--line); vertical-align:top; }} th {{ background:var(--code); text-align:left; font-weight:600; }} th code,td code {{ white-space:nowrap; }}
 hr {{ border:0; border-top:1px solid var(--line); margin:28px 0; }} img {{ max-width:100%; height:auto; border-radius:8px; }} input[type=checkbox] {{ accent-color:var(--link); margin-right:.45em; }}
 .footnote-definition {{ font-size:13px; color:var(--muted); }} .footnote-definition-label {{ float:left; margin-right:.6em; }}
 @media(max-width:500px) {{ article {{ padding:24px 22px 48px; }} h1 {{ font-size:26px; }} }}
