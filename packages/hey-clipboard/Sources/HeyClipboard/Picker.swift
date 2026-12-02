@@ -87,22 +87,44 @@ private struct QuickPickerView: View {
                         LazyVStack(spacing: 6) {
                             ForEach(history.clips) { clip in
                                 let selected = selectedID == clip.id
-                                HStack(spacing: 12) {
-                                    if let image = history.thumbnail(clip) {
-                                        Image(nsImage: image).resizable().scaledToFit().frame(width: 54, height: 42)
-                                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                                    }
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        Text(clip.preview).font(.system(size: 13, weight: selected ? .medium : .regular))
-                                            .lineLimit(selected ? 2 : 1)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                        Text(clip.app).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
-                                    }
+                                Group {
                                     if selected {
-                                        Image(systemName: "return").font(.system(size: 12, weight: .semibold)).foregroundStyle(.teal)
+                                        VStack(alignment: .leading, spacing: 12) {
+                                            HStack(spacing: 6) {
+                                                Text(clip.app).lineLimit(1).truncationMode(.tail)
+                                                Text("·")
+                                                Text(clip.copiedAt, style: .relative).lineLimit(1)
+                                                Spacer(minLength: 8)
+                                                Image(systemName: "return").foregroundStyle(.teal)
+                                            }.font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                                            if let image = history.thumbnail(clip) {
+                                                Image(nsImage: image).resizable().scaledToFit()
+                                                    .frame(maxWidth: .infinity).frame(height: 130)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            } else {
+                                                Text(clip.preview).font(.system(size: 18, weight: .medium))
+                                                    .lineSpacing(3).lineLimit(5).truncationMode(.tail)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                            }
+                                        }.padding(16)
+                                    } else {
+                                        HStack(spacing: 10) {
+                                            if let image = history.thumbnail(clip) {
+                                                Image(nsImage: image).resizable().scaledToFit().frame(width: 24, height: 24)
+                                                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                                            }
+                                            Text(clip.preview).font(.system(size: 11))
+                                                .lineLimit(1).truncationMode(.tail)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                            Text(clip.app).font(.system(size: 10))
+                                                .lineLimit(1).truncationMode(.tail).frame(width: 72, alignment: .trailing)
+                                        }.foregroundStyle(.secondary)
+                                            .padding(.horizontal, 14)
+                                            // Text, images, and long app names occupy the same collapsed row.
+                                            .frame(height: 32).clipped()
                                     }
                                 }
-                                    .padding(.horizontal, 14).padding(.vertical, 11)
                                     .background {
                                         if selected {
                                             if #available(macOS 26, *) {
@@ -113,6 +135,9 @@ private struct QuickPickerView: View {
                                             }
                                         }
                                     }
+                                    .overlay(alignment: .leading) {
+                                        if selected { Capsule().fill(.teal).frame(width: 3, height: 32) }
+                                    }
                                     .contentShape(RoundedRectangle(cornerRadius: 16))
                                     .onTapGesture(count: 2) { model.selected = clip.id; model.pasteSelection() }
                                     .onTapGesture { model.selected = clip.id }
@@ -121,7 +146,7 @@ private struct QuickPickerView: View {
                         }.padding(12)
                     }
                     .scrollIndicators(.never)
-                    .onChange(of: model.selected) { _, id in if let id { proxy.scrollTo(id) } }
+                    .onChange(of: model.selected) { _, id in if let id { proxy.scrollTo(id, anchor: .center) } }
                 }
             }
             if let warning = model.message {
