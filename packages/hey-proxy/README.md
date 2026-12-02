@@ -176,7 +176,7 @@ For services without Keychain access, export the key on each host with
 repeat it when rotating the key.
 
 Add another ID to `models`, then run `hey-proxy configure-pi`. Pi gets exactly those
-Poe models with Chat Completions selected; existing non-Poe models are preserved.
+Poe models with Chat Completions selected. Other configured Pi providers and models are removed.
 Removing an ID also removes it from Pi on the next setup. Proxy routing reloads
 automatically. Context and compaction limits use the existing `model_registry`.
 
@@ -357,7 +357,7 @@ hey-proxy configure-pi
 pi
 ```
 
-Everything comes from your proxy config, so there is nothing to type. The command writes a `hey-proxy` provider to `~/.pi/agent/models.json` using the address the proxy listens on. Explicit account model lists use their configured API shape; overwrites use Responses. The model list includes account entries as `account/model` and your overwrites: every overwrite name plus the model each one routes to. With the [overwrite example](examples/overwrites.config.yaml) above, Pi offers `coding`, `fast` and `reasoning` alongside `gpt-4.1`, `gpt-4.1-mini`, `gpt-5` and `gpt-5-mini`. An overwrite with `reasoning` or `reasoning_routes` is marked as a thinking model, so Pi sends the effort level your routes select on. It then points `defaultProvider` and `defaultModel` in `~/.pi/agent/settings.json` at the proxy and your first overwrite. Switch models inside Pi with Ctrl+P, and save a different startup model with `/model` and Ctrl+S.
+Setup replaces Pi's configured providers with `hey-proxy`. When accounts have explicit `models` lists, only those entries are included, using their configured API shape. Otherwise, older configs use overwrite names and destinations with Responses. Retired model overrides and compaction budgets are removed, and `enabledModels` is reset to the generated list. Setup chooses the first overwrite still in the list, or the first listed model, as the startup default. Restart Pi after setup.
 
 Put model limits and compaction budgets in the proxy config's [`model_registry`](docs/configuration.md#model-budget-registry). This is the authoritative source for `configure-pi`: define each backend once and every alias inherits it. For example:
 
@@ -380,7 +380,7 @@ Put model limits and compaction budgets in the proxy config's [`model_registry`]
 }
 ```
 
-After editing the registry or routes, run `hey-proxy configure-pi` again. It regenerates context/output limits in Pi's model entries and per-model compaction budgets in its settings, replacing stale values and removing competing limit overrides. Other providers, global settings, and unrelated metadata (reasoning, costs, compatibility, theme, packages) are preserved. Changed files are backed up privately; unchanged files are not rewritten.
+After editing the registry or routes, run `hey-proxy configure-pi` again. It regenerates context/output limits in Pi's model entries and per-model compaction budgets in its settings, replacing stale values and removing competing limit overrides. Global settings and metadata for retained models (reasoning, costs, compatibility, theme, packages) are preserved. Changed files are backed up privately; unchanged files are not rewritten.
 
 An alias that can reach several models through reasoning routes or fallbacks uses the smallest of each budget across those destinations. Unknown backends inherit `defaults`; those conservative defaults are compatibility settings, not verified upstream maxima. The Gemini entry above uses limits validated directly against `gemini-early-exp` on 2026-09-28; they are not applied to unrelated models.
 

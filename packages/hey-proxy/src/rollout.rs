@@ -232,15 +232,25 @@ pub fn configure_gemini_authenticated(
     println!("Gemini profile ready: {}", path.display());
     Ok(())
 }
-/// The provider id Pi uses for this proxy. Only this entry is ever rewritten.
+/// The provider id Pi uses for this proxy.
 const PI_PROVIDER: &str = "hey-proxy";
 use crate::model_registry::DEFAULT_BUDGET;
 
-/// Every model this proxy serves by name: each overwrite plus the models it
-/// routes to. A reasoning overwrite is marked so Pi sends an effort level, which
-/// is what `reasoning_routes` selects on.
+/// Explicit account lists own Pi's catalog. Older configs use their overwrites.
 fn pi_models(config: &Config) -> BTreeMap<String, bool> {
     let mut models = BTreeMap::new();
+    if config
+        .accounts
+        .values()
+        .any(|account| account.model_list().is_some())
+    {
+        for (name, account) in &config.accounts {
+            if let Some((ids, _)) = account.model_list() {
+                models.extend(ids.iter().map(|id| (format!("{name}/{id}"), false)));
+            }
+        }
+        return models;
+    }
     for alias in &config.aliases {
         let reasoning = alias.reasoning.is_some() || !alias.reasoning_routes.is_empty();
         let entry = models.entry(alias.from.clone()).or_insert(false);
@@ -253,22 +263,17 @@ fn pi_models(config: &Config) -> BTreeMap<String, bool> {
             models.entry(destination.clone()).or_insert(false);
         }
     }
-    for (name, account) in &config.accounts {
-        if let Some((ids, _)) = account.model_list() {
-            for id in ids {
-                models.insert(format!("{name}/{id}"), false);
-            }
-        }
-    }
-    models.retain(|id, _| {
-        config.model_account(id).is_none_or(|(_, account, model)| {
-            account.model_list().unwrap().0.iter().any(|id| id == model)
-        })
-    });
     models
 }
 /// Models whose context and compaction budgets come from the proxy config.
 fn pi_budget_models(config: &Config) -> BTreeSet<String> {
+    if config
+        .accounts
+        .values()
+        .any(|account| account.model_list().is_some())
+    {
+        return pi_models(config).into_keys().collect();
+    }
     let mut models = BTreeSet::new();
     for alias in &config.aliases {
         if !alias.matches_shape("/v1/responses") {
@@ -283,17 +288,6 @@ fn pi_budget_models(config: &Config) -> BTreeSet<String> {
             models.insert(destination.clone());
         }
     }
-    models.extend(config.accounts.iter().flat_map(|(name, account)| {
-        account
-            .model_list()
-            .into_iter()
-            .flat_map(move |(ids, _)| ids.iter().map(move |id| format!("{name}/{id}")))
-    }));
-    models.retain(|id| {
-        config.model_account(id).is_none_or(|(_, account, model)| {
-            account.model_list().unwrap().0.iter().any(|id| id == model)
-        })
-    });
     models
 }
 
@@ -485,7 +479,7 @@ fn write_json(path: &Path, document: &Value) -> Result<()> {
     )
 }
 /// Point Pi at this proxy: one provider entry holding the models this proxy
-/// serves, plus the startup defaults. Other providers and settings are kept.
+/// serves, plus the startup defaults. Other configured providers are removed.
 pub fn configure_pi(config: &Config, api_key: &str, home: Option<&Path>) -> Result<()> {
     // The proxy already knows where it listens and what it serves; nothing here
     // is worth retyping on the command line.
@@ -535,8 +529,11 @@ pub fn configure_pi(config: &Config, api_key: &str, home: Option<&Path>) -> Resu
             }
         }
     }
-    let overrides = catalog["providers"][PI_PROVIDER]["modelOverrides"].clone();
-    // Replace only our own provider, so a stale endpoint or key cannot survive.
+    let mut overrides = catalog["providers"][PI_PROVIDER]["modelOverrides"].clone();
+    if let Some(overrides) = overrides.as_object_mut() {
+        overrides.retain(|id, _| models.contains_key(id));
+    }
+    catalog["providers"] = json!({});
     catalog["providers"][PI_PROVIDER] = json!({
         "name": PI_PROVIDER,
         "baseUrl": base_url,
@@ -566,6 +563,17 @@ pub fn configure_pi(config: &Config, api_key: &str, home: Option<&Path>) -> Resu
     let mut settings = pi_document(&settings_path, "settings.json")?;
     settings["defaultProvider"] = json!(PI_PROVIDER);
     settings["defaultModel"] = json!(default);
+    let enabled: BTreeSet<_> = models
+        .keys()
+        .map(|id| format!("{PI_PROVIDER}/{id}"))
+        .collect();
+    settings["enabledModels"] = json!(enabled);
+    if let Some(overrides) = settings
+        .pointer_mut("/compaction/modelOverrides")
+        .and_then(Value::as_object_mut)
+    {
+        overrides.retain(|id, _| enabled.contains(id));
+    }
     if let Some(registry) = &config.model_registry {
         registry.validate()?;
         pi_registry(&mut settings, &mut catalog, config, registry)?;
@@ -1350,7 +1358,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_setup_replaces_only_our_provider_and_keeps_other_settings() {
+    fn pi_setup_purges_other_providers_and_keeps_unrelated_settings() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         let config: Config = serde_json::from_value(serde_json::json!({
@@ -1369,7 +1377,7 @@ mod tests {
 
         let catalog: Value =
             serde_json::from_slice(&fs::read(home.join("models.json")).unwrap()).unwrap();
-        assert_eq!(catalog["providers"]["mine"]["models"][0]["id"], "local");
+        assert_eq!(catalog["providers"].as_object().unwrap().len(), 1);
         let provider = &catalog["providers"]["hey-proxy"];
         assert_eq!(provider["baseUrl"], "http://127.0.0.1:18080/v1");
         assert_eq!(provider["api"], "openai-responses");
@@ -1432,14 +1440,42 @@ mod tests {
         let mut config: Config = serde_json::from_value(json!({
             "listen":"127.0.0.1:8080","account_schema_version":1,
             "accounts":{"poe":{"implementation":"openai","auth":"api","endpoint":"https://api.poe.com","credential":"sh://hey-boss secrets get poe/api-key --stdout","models":["Gemini-4-Neon","Kimi-K3.1-Pro"]}},
+            "aliases":[{"from":"other","to":"other-model"}],
             "model_registry":{"defaults":{"context_window":128000,"max_tokens":16384,"keep_recent_tokens":20000,"reserve_tokens":16384}}
         })).unwrap();
         let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("models.json"), json!({"providers":{
+            "other":{"models":[{"id":"other"}]},
+            "hey-proxy":{"models":[{"id":"other-model"}],"modelOverrides":{"other-model":{"contextWindow":100000}}}
+        }}).to_string()).unwrap();
+        fs::write(dir.path().join("settings.json"), json!({"theme":"dark","enabledModels":["other/*"],"compaction":{"modelOverrides":{"other/model":{"reserveTokens":10}}}}).to_string()).unwrap();
         configure_pi(&config, "local-token", Some(dir.path())).unwrap();
         let read = || -> Value {
             serde_json::from_slice(&fs::read(dir.path().join("models.json")).unwrap()).unwrap()
         };
         let catalog = read();
+        assert_eq!(catalog["providers"].as_object().unwrap().len(), 1);
+        assert!(
+            catalog["providers"][PI_PROVIDER]["modelOverrides"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+        let settings: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(settings["theme"], "dark");
+        assert_eq!(settings["defaultModel"], "poe/Gemini-4-Neon");
+        assert_eq!(
+            settings["enabledModels"],
+            json!(["hey-proxy/poe/Gemini-4-Neon", "hey-proxy/poe/Kimi-K3.1-Pro"])
+        );
+        assert_eq!(
+            settings["compaction"]["modelOverrides"]
+                .as_object()
+                .unwrap()
+                .len(),
+            2
+        );
         let models = catalog["providers"][PI_PROVIDER]["models"]
             .as_array()
             .unwrap();
@@ -1463,6 +1499,19 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0]["id"], "poe/Kimi-K3.1-Pro");
         assert_eq!(models[0]["api"], "openai-responses");
+        let settings: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(
+            settings["enabledModels"],
+            json!(["hey-proxy/poe/Kimi-K3.1-Pro"])
+        );
+        assert_eq!(
+            settings["compaction"]["modelOverrides"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
