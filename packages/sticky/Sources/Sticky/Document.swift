@@ -54,8 +54,31 @@ final class NoteStore {
     func save(_ note: Note) throws {
         _ = try RenderedDocument(note.markdown)
         let url = try url(note.id)
-        try Data(note.markdown.utf8).write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let files = FileManager.default
+        let history = directory.appendingPathComponent("History").appendingPathComponent(note.id)
+        try files.createDirectory(at: history, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let day = DateFormatter()
+        day.locale = Locale(identifier: "en_US_POSIX")
+        day.calendar = Calendar(identifier: .gregorian)
+        day.timeZone = .current
+        day.dateFormat = "yyyy-MM-dd"
+        let today = history.appendingPathComponent(day.string(from: Date()) + ".md")
+        if files.fileExists(atPath: url.path) {
+            let modified = try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            if let modified {
+                let previous = history.appendingPathComponent(day.string(from: modified) + ".md")
+                // Preserve notes saved before history was introduced, before replacing them.
+                if previous != today && !files.fileExists(atPath: previous.path) {
+                    try Data(read(note.id).markdown.utf8).write(to: previous, options: .atomic)
+                    try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: previous.path)
+                }
+            }
+        }
+        // Save history first so a failed archive cannot discard the existing note.
+        for destination in [today, url] {
+            try Data(note.markdown.utf8).write(to: destination, options: .atomic)
+            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+        }
     }
     func ensureDefault() throws {
         if try all().isEmpty { try save(Note(id: "focus", markdown: "# Daily Focus\n\n")) }

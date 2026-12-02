@@ -49,6 +49,11 @@ Notes are private UTF-8 Markdown files under
 `sticky get` returns the saved source. The CLI uses a user-only local socket.
 No account, network service, or AI prompt is involved.
 
+Daily versions are kept as private Markdown files in `Notes/History/<id>/YYYY-MM-DD.md`
+under the same Sticky folder. Each save updates that local calendar day's version;
+older days are retained indefinitely. Days without saves create no extra copies.
+On the first update, an existing note is also preserved under its last-modified day.
+
 Markdown includes lists, task lists, tables, quotes, code, images, footnotes,
 and clickable links. Mermaid fences render charts and diagrams from a bundled
 renderer, offline. Raw HTML displays as text. Remote images load from their URLs;
