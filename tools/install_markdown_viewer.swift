@@ -16,13 +16,13 @@ let app = staging.appendingPathComponent("Hey Boss Markdown.app"), contents = ap
 try files.createDirectory(at: contents.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
 try files.createDirectory(at: contents.appendingPathComponent("Resources"), withIntermediateDirectories: true)
 try run("/usr/bin/xcrun", ["swiftc", "-O", root.appendingPathComponent("assets/markdown-viewer.swift").path, "-o", contents.appendingPathComponent("MacOS/MarkdownViewer").path])
-try files.copyItem(at: root.appendingPathComponent("assets/hey-boss.icns"), to: contents.appendingPathComponent("Resources/Markdown.icns"))
+try files.copyItem(at: root.appendingPathComponent("assets/hey-boss.icns"), to: contents.appendingPathComponent("Resources/Document.icns"))
 let identifier = "local.hey-boss.markdown", extensions = ["md", "markdown", "mdown", "mkd"]
 let info: [String: Any] = [
     "CFBundleIdentifier": identifier, "CFBundleName": "Hey Boss Markdown", "CFBundleExecutable": "MarkdownViewer",
-    "CFBundlePackageType": "APPL", "CFBundleVersion": "2", "CFBundleIconFile": "Markdown.icns", "LSUIElement": true,
-    "CFBundleDocumentTypes": [["CFBundleTypeName": "Markdown", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Owner", "LSItemContentTypes": ["net.daringfireball.markdown"], "CFBundleTypeExtensions": extensions, "CFBundleTypeIconFile": "Markdown.icns"]],
-    "UTImportedTypeDeclarations": [["UTTypeIdentifier": "net.daringfireball.markdown", "UTTypeConformsTo": ["public.plain-text"], "UTTypeDescription": "Markdown", "UTTypeIconFile": "Markdown.icns", "UTTypeTagSpecification": ["public.filename-extension": extensions, "public.mime-type": "text/markdown"]]]
+    "CFBundlePackageType": "APPL", "CFBundleVersion": "3", "CFBundleIconFile": "Document.icns", "LSUIElement": true,
+    "CFBundleDocumentTypes": [["CFBundleTypeName": "Markdown", "CFBundleTypeRole": "Viewer", "LSHandlerRank": "Owner", "LSItemContentTypes": ["net.daringfireball.markdown"], "CFBundleTypeExtensions": extensions, "CFBundleTypeIconFile": "Document.icns"]],
+    "UTImportedTypeDeclarations": [["UTTypeIdentifier": "net.daringfireball.markdown", "UTTypeConformsTo": ["public.plain-text"], "UTTypeDescription": "Markdown", "UTTypeIconFile": "Document.icns", "UTTypeTagSpecification": ["public.filename-extension": extensions, "public.mime-type": "text/markdown"]]]
 ]
 try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: contents.appendingPathComponent("Info.plist"))
 let identity = try String(contentsOf: root.appendingPathComponent("assets/signing-identity.sha1"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
