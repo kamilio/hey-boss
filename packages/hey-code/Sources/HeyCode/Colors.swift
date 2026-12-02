@@ -11,11 +11,7 @@ enum CodeColor {
             ? NSColor(srgbRed: 81/255, green: 162/255, blue: 1, alpha: 1)
             : NSColor(srgbRed: 20/255, green: 71/255, blue: 230/255, alpha: 1)
     }
-    static let failed = NSColor(name: nil) { appearance in
-        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            ? NSColor(srgbRed: 1, green: 100/255, blue: 103/255, alpha: 1)
-            : NSColor(srgbRed: 193/255, green: 0, blue: 7/255, alpha: 1)
-    }
+    static let failed = mutedText
     static let commandSelection = NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.04)

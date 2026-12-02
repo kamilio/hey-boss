@@ -13,14 +13,13 @@ struct TranscriptWork {
             guard !segment.isEmpty else { return }
             let turn = segment.compactMap(\.turnId).first.flatMap { turnsByID[$0] }
             let active = last && working && !hasNewer
-            let failed = segment.contains { $0.status == "failed" } || turn?.status == "failed"
             let final = segment.lastIndex { $0.kind == "assistant" }
             let hidden = segment.enumerated().filter { index, item in
-                index != final && item.status != "failed" && ["assistant", "tool", "reasoning"].contains(item.kind)
+                index != final && ["assistant", "tool", "reasoning"].contains(item.kind)
             }.map(\.element)
             let start = [turn?.startedAt, boundary?.createdAt].compactMap { $0 }.max()
             let end = turn?.completedAt ?? segment.compactMap { $0.completedAt ?? $0.createdAt }.max()
-            if !active, !failed, !hidden.isEmpty, turn != nil || boundary != nil || hidden.contains(where: { $0.kind == "tool" || $0.kind == "reasoning" }) {
+            if !active, !hidden.isEmpty, turn != nil || boundary != nil || hidden.contains(where: { $0.kind == "tool" || $0.kind == "reasoning" }) {
                 let id = "work-turn:" + (boundary?.id ?? turn?.id ?? segment[0].id)
                 groups[id] = hidden
                 let stopped = turn?.status == "interrupted"
@@ -60,13 +59,13 @@ struct TranscriptWork {
             let id = "work-tools:" + first.id
             groups[id] = pending
             let running = active && pending.contains { ["running", "inProgress", "streaming"].contains($0.status) }
-            let label = running ? Self.toolLabel(pending.last { ["running", "inProgress"].contains($0.status) } ?? pending.last!) : Self.summary(pending)
+            let label = Self.summary(pending)
             items.append(Self.header(id: id, first: first, label: label, active: running))
             if expanded.contains(id) { items += pending }
             pending = []
         }
         for item in source {
-            if ["tool", "reasoning"].contains(item.kind) && item.status != "failed" { pending.append(item) }
+            if ["tool", "reasoning"].contains(item.kind) { pending.append(item) }
             else { flush(); items.append(item) }
         }
         flush()
@@ -102,7 +101,6 @@ struct TranscriptWork {
         return action + " " + detail.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(160)
     }
     static func summary(_ items: [TranscriptItem]) -> String {
-        if items.count == 1 { return toolLabel(items[0]) }
         var counts: [String: Int] = [:]
         for item in items { counts[category(item), default: 0] += 1 }
         let parts = [("read", "file read", "files read"), ("search", "search", "searches"), ("edit", "edit", "edits"), ("command", "command", "commands"), ("tool", "tool call", "tool calls")].compactMap { key, singular, plural -> String? in

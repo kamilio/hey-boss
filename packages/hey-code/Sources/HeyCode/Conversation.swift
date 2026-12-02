@@ -87,7 +87,7 @@ public struct ConversationView: View {
                     }
                     if let error = model.draftSaveError ?? model.error { Text(error).font(.system(size: 12)).foregroundStyle(.red).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
                     composer
-                }.frame(maxWidth: 736).padding(.horizontal, 48).padding(.bottom, 16).frame(maxWidth: .infinity)
+                }.frame(maxWidth: 1464).padding(.horizontal, 24).padding(.bottom, 16).frame(maxWidth: .infinity)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).foregroundStyle(Color(nsColor: CodeColor.text)).background(Color(nsColor: CodeColor.canvas)).sheet(isPresented: $editingGoal) {
             VStack(alignment: .leading, spacing: 16) {
@@ -1117,7 +1117,7 @@ private struct TranscriptTable: NSViewRepresentable {
         }
         func collapsed(_ item: TranscriptItem) -> Bool { ["work", "working"].contains(item.kind) || (["tool", "reasoning"].contains(item.kind) && !expanded.contains(item.id)) }
         func width(_ table: NSTableView, for item: TranscriptItem) -> CGFloat {
-            let content = max(100, min(736, (scroll?.bounds.width ?? table.bounds.width) - 96))
+            let content = max(100, min(1464, (scroll?.bounds.width ?? table.bounds.width) - 48))
             return item.kind == "user" ? content * 0.8 - 24 : content
         }
         func cachedHeight(_ item: TranscriptItem, width: CGFloat) -> CGFloat? {
@@ -1333,7 +1333,7 @@ private final class MessageCell: NSTableCellView {
         disclosure.isEnabled = item.kind != "working"
         disclosure.image = item.kind == "work" && item.status == "running" ? CodeIcon.working.copy() as? NSImage : nil
         disclosure.image?.size = NSSize(width: 12, height: 12); disclosure.imagePosition = .imageLeft
-        disclosure.contentTintColor = item.status == "failed" ? CodeColor.failed : CodeColor.mutedText
+        disclosure.contentTintColor = CodeColor.mutedText
         disclosure.title = (item.kind == "working" ? "" : "\(expanded ? "▾" : "▸") ") + label + (item.status == "failed" ? " · Failed" : "")
         if item.kind == "working" { updateElapsed(); startClock() }
         disclosure.setAccessibilityIdentifier("disclosure-\(item.id)")
@@ -1366,7 +1366,7 @@ private final class MessageCell: NSTableCellView {
     override func layout() {
         super.layout()
         let viewportWidth = enclosingScrollView?.bounds.width ?? bounds.width
-        let contentWidth = max(100, min(736, viewportWidth - 96)), inset: CGFloat = user ? 12 : 0
+        let contentWidth = max(100, min(1464, viewportWidth - 48)), inset: CGFloat = user ? 12 : 0
         let width = user ? min(contentWidth * 0.8, max(1, naturalWidth ?? contentWidth) + 24) : contentWidth
         let viewportX = enclosingScrollView.map { convert($0.bounds.origin, from: $0).x } ?? 0
         let x = viewportX + (viewportWidth - contentWidth) / 2 + (user ? contentWidth - width : 0) + inset

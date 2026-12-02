@@ -14,11 +14,14 @@ final class TranscriptWorkTests: XCTestCase {
         XCTAssertEqual(expanded.items.map(\.id), ["prompt", "work-turn:prompt", "comment", "work-tools:read", "read", "search", "final"])
         XCTAssertEqual(expanded.items[3].text, "1 file read, 1 search")
     }
-    func testLiveWorkGroupsConsecutiveToolsWithoutHidingCommentaryOrFailures() {
+    func testLiveWorkGroupsEveryToolAndKeepsFailuresAvailableInsideTheGroup() {
         let source = [item("prompt", "user", 100), item("comment", "assistant", 101), item("read", "tool", 102, name: "Read"), item("command", "tool", 105, status: "running", name: "exec_command"), item("failure", "tool", 106, status: "failed", name: "Read")]
         let work = TranscriptWork(items: source, turns: [], working: true, hasNewer: false, expanded: [])
-        XCTAssertEqual(work.items.map(\.id), ["prompt", "comment", "work-tools:read", "failure", "work-live:prompt"])
-        XCTAssertEqual(work.items[2].text, "Run")
+        XCTAssertEqual(work.items.map(\.id), ["prompt", "comment", "work-tools:read", "work-live:prompt"])
+        XCTAssertEqual(work.items[2].text, "2 files read, 1 command")
+        let expanded = TranscriptWork(items: source, turns: [], working: true, hasNewer: false, expanded: ["work-tools:read"])
+        XCTAssertEqual(expanded.items.map(\.id), ["prompt", "comment", "work-tools:read", "read", "command", "failure", "work-live:prompt"])
+        XCTAssertEqual(expanded.items.first { $0.id == "failure" }?.status, "failed")
         XCTAssertEqual(TranscriptWork.label(start: 100, end: nil, active: true, now: 700), "Working for 10 minutes")
     }
     func testMissingTimesAndPagedHistoryNeverInventDurations() {
@@ -29,9 +32,10 @@ final class TranscriptWorkTests: XCTestCase {
         XCTAssertEqual(work.items.last?.id, "final")
         XCTAssertEqual(TranscriptWork.label(start: 100, end: 99, active: false), "Worked")
     }
-    func testFailedTurnRemainsUnfoldedAndRunsDoNotMerge() {
+    func testFailedToolsFoldWhileTheFinalResponseAndTurnBoundariesRemain() {
         let source = [item("first", "user", 1), item("bad", "tool", 2, status: "failed"), item("error", "assistant", 3, status: "failed"), item("second", "user", 4), item("read", "tool", 5), item("final", "assistant", 6)]
         let work = TranscriptWork(items: source, turns: [], working: false, hasNewer: false, expanded: [])
-        XCTAssertEqual(work.items.map(\.id), ["first", "bad", "error", "second", "work-turn:second", "final"])
+        XCTAssertEqual(work.items.map(\.id), ["first", "work-turn:first", "error", "second", "work-turn:second", "final"])
+        XCTAssertEqual(work.groups["work-turn:first"]?.map(\.id), ["bad"])
     }
 }
