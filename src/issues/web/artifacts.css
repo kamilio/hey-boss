@@ -313,14 +313,7 @@
   contain-intrinsic-size: auto 66px;
 }
 
-.artifact-sharing { display: inline-flex; align-items: stretch; }
-.artifact-sharing > .button { border-radius: 0; }
-.artifact-sharing > .button:first-child { border-radius: var(--control-radius) 0 0 var(--control-radius); }
-.artifact-sharing > .button:last-child { border-radius: 0 var(--control-radius) var(--control-radius) 0; }
-.artifact-sharing > .button:only-child { border-radius: var(--control-radius); }
-.artifact-sharing > .button + .button { margin-left: -1px; }
-.artifact-sharing > .button:focus-visible { position: relative; z-index: 1; }
-.artifact-sharing .artifact-open { width: 36px; padding-inline: 0; text-decoration: none; font-size: 16px; }
+.artifact-open { text-decoration: none; }
 .artifact-publication-error { color: var(--danger); overflow-wrap: anywhere; }
 
 .artifact-share-dialog { width: min(480px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: auto; box-sizing: border-box; padding: 24px; border: 1px solid var(--line); border-radius: 18px; background: var(--solid); color: var(--text); box-shadow: var(--shadow); }
@@ -332,13 +325,12 @@
 .artifact-share-dialog .artifact-actions { justify-content: flex-end; margin-top: 24px; }
 .artifact-share-dialog [role="alert"] { overflow-wrap: anywhere; color: var(--danger); }
 @media (max-width: 600px) {
-  .artifact-document-heading .artifact-actions { flex-wrap: wrap; }
+  .artifact-document-heading .artifact-actions { flex-wrap: wrap; gap: 4px; }
+  .artifact-document-heading .button { padding-inline: 6px; font-size: 11px; }
+  .artifact-menu summary { width: 32px; }
 }
 @media (max-width: 380px) {
-  .artifact-document-heading .artifact-actions { gap: 4px; }
-  .artifact-document-heading .button { padding-inline: 6px; font-size: 11px; }
-  .artifact-sharing .artifact-open { width: 32px; padding-inline: 0; font-size: 16px; }
-  .artifact-menu summary { width: 32px; }
+  .artifact-comments-label { display: none; }
 }
 .artifact-share-dialog input:not([type="checkbox"]), .artifact-share-dialog select { border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: inherit; padding: 10px 12px; font: inherit; }
 .artifact-share-dialog .artifact-share-auto { min-height: 44px; }

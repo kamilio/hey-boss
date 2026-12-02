@@ -111,7 +111,8 @@ from a companion to work with shared documents. Phones use the same local web in
 
 Configure destinations in YAML, then choose **Share** in the reader to publish
 a new copy or link an existing document. After sharing, the button becomes
-**Sync**; the adjacent **↗** opens the saved copy. The native editor also has **Sync**.
+**Sync**; the separate **Notion ↗** button opens the saved copy. The native editor
+also has **Sync**.
 The Sync tooltip shows **Changes pending** after edits to a manual publication.
 Comments stay in Hey Boss. Deleting an artifact leaves its remote document intact.
 Private attachment links must be replaced with externally accessible URLs first.
