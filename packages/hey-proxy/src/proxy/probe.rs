@@ -207,7 +207,7 @@ pub(super) fn response(config: &Config, path: &str, input: &Value) -> Option<Res
         // Ordered routes answer only after the real provider/quota selection.
         if input["model"]
             .as_str()
-            .is_some_and(|model| config.route_index(model, path).is_some())
+            .is_some_and(|model| config.route_for(model, path).is_some())
         {
             return None;
         }

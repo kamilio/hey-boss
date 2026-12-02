@@ -43,6 +43,15 @@ fn destinations(config: &Config) -> BTreeSet<String> {
 
 fn models(config: &Config, path: &str, supports_gemini: bool) -> Vec<Model> {
     let mut names = destinations(config);
+    for (name, account) in &config.accounts {
+        if let Some((ids, _)) = account.model_list() {
+            names.extend(
+                ids.iter()
+                    .filter(|id| account.allows_model(id, path))
+                    .map(|id| format!("{name}/{id}")),
+            );
+        }
+    }
     names.extend(
         config
             .aliases
@@ -60,6 +69,15 @@ fn models(config: &Config, path: &str, supports_gemini: bool) -> Vec<Model> {
     names
         .into_iter()
         .filter_map(|id| {
+            if let Some((name, account, model)) = config.model_account(&id) {
+                return account.allows_model(model, path).then(|| Model {
+                    id: id.clone(),
+                    routes: vec![ModelRoute {
+                        target: model.into(),
+                        when: name.into(),
+                    }],
+                });
+            }
             let alias = config.alias_for(&id, path);
             let target = alias.and_then(|a| a.to.as_deref()).unwrap_or(&id);
             let mut routes = Vec::new();
@@ -163,6 +181,14 @@ fn claude_models(config: &Config) -> Vec<Model> {
 fn catalog(config: &Config) -> Value {
     let relay = config.mode == Mode::Client;
     let openai = !relay && !config.api_keys.is_empty();
+    let listed = |shape| {
+        !relay
+            && config.accounts.values().any(|account| {
+                account
+                    .model_list()
+                    .is_some_and(|(models, api)| !models.is_empty() && api == shape)
+            })
+    };
     let gemini = config.gemini.is_some();
     let mut apis = vec![
         Api {
@@ -196,7 +222,7 @@ fn catalog(config: &Config) -> Value {
                 ("POST", "/v1/responses", ""),
                 ("POST", "/v1/responses/compact", "OpenAI models only"),
             ],
-            configured: openai || gemini,
+            configured: openai || gemini || listed(config::ApiShape::Responses),
             models: models(config, "/v1/responses", true),
         },
         Api {
@@ -214,7 +240,7 @@ fn catalog(config: &Config) -> Value {
             description: "Chat Completions forwarded to the OpenAI upstream with your overwrite rules. The upstream model must support this API.",
             base_path: "/v1",
             routes: vec![("POST", "/v1/chat/completions", "")],
-            configured: openai,
+            configured: openai || listed(config::ApiShape::ChatCompletions),
             models: models(config, "/v1/chat/completions", false),
         },
         Api {
@@ -271,10 +297,13 @@ fn catalog(config: &Config) -> Value {
         });
     let account_routing: serde_json::Map<String, Value> = config
         .accounts
-        .keys()
-        .map(|name| {
+        .iter()
+        .map(|(name, account)| {
             let mut defaults = Vec::new();
             let mut models = BTreeSet::new();
+            if let Some((ids, _)) = account.model_list() {
+                models.extend(ids.iter().map(|id| format!("{name}/{id}")));
+            }
             let mut fallback = false;
             for route in &config.routes {
                 for (index, _) in route

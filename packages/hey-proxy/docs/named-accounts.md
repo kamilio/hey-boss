@@ -17,7 +17,12 @@ Agent runtimes (Codex, Claude Code, Pi) are clients. A connection selects a prov
 }
 ```
 
-Names use ASCII letters, digits, hyphens and underscores (1–128 characters). `default` is reserved for legacy usage clients. API endpoints are service roots. Subscription endpoints and the Codex OAuth issuer can be overridden with `endpoint` and `issuer`. Unknown schemas, implementations, authentication modes, names and fields fail validation. Named API connections require `op://` or an absolute `file://` reference; file credentials must be owner-only regular files, never symlinks.
+Names use ASCII letters, digits, hyphens and underscores (1–128 characters). `default` is reserved for legacy usage clients. API endpoints are service roots. Subscription endpoints and the Codex OAuth issuer can be overridden with `endpoint` and `issuer`. Unknown schemas, implementations, authentication modes, names and fields fail validation. Named API connections require `op://`, a trusted `sh://` command, or an absolute `file://` reference; file credentials must be owner-only regular files, never symlinks.
+
+An optional `models` list restricts an API account and exposes each entry as
+`account/model`, without catalog discovery or separate routes. `api_shape` defaults
+to `chat_completions` and also accepts `responses`. The list feeds `configure-pi`;
+see the [Poe example](../README.md#connect-poe-with-an-explicit-model-list).
 
 ## Connect on the credential-owning host
 

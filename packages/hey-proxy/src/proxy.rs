@@ -2589,7 +2589,8 @@ mod tests {
         wait_for("Bearer second").await;
         let stored = std::fs::read_to_string(&path).unwrap();
         assert!(!stored.contains("\"second\""));
-        assert!(stored.contains("\"encrypted\""));
+        let stored: Value = serde_yaml_ng::from_str(&stored).unwrap();
+        assert!(stored["providers"]["openai"]["api_keys"]["default"]["encrypted"].is_string());
         assert_eq!(
             crate::config::load(&path).unwrap().api_keys["default"],
             "second"

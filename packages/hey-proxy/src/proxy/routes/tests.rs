@@ -38,6 +38,9 @@ impl Fixture {
                 let bytes = axum::body::to_bytes(request.into_body(), 1024*1024).await.unwrap();
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
                 s.lock().unwrap().push(json!({"path":path,"auth":auth,"account":account,"body":body}));
+                if path == "/v1/chat/completions" && body["stream"] == true {
+                    return ([(header::CONTENT_TYPE, "text/event-stream")], "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}\n\ndata: [DONE]\n\n").into_response();
+                }
                 if path == "/v1/messages" { return axum::Json(json!({"id":"synthetic-message","type":"message","model":body["model"],"role":"assistant","content":[],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":0}})).into_response(); }
                 if account == "personal" && let Some((status, content_type, body)) = f.lock().unwrap().clone() {
                     let gate = gate.lock().unwrap().clone();
@@ -135,6 +138,72 @@ impl Fixture {
         config.accounts.insert("sonnet".into(),serde_json::from_value(json!({"implementation":"claude","auth":"subscription","credentials_file":path,"endpoint":endpoint})).unwrap());
         config.routes.push(serde_json::from_value(json!({"model":"claude-sonnet-5-5","legs":[{"provider":"sonnet"},{"provider":"ultima"}]})).unwrap());
         self.proxy = Arc::new(local_snapshot(config, self.proxy.service.source.clone()).unwrap());
+    }
+}
+
+#[tokio::test]
+async fn account_model_allowlist_covers_streams_shapes_routes_and_pins() {
+    let mut f = Fixture::new().await;
+    let mut config = (*f.proxy.config).clone();
+    let mut account = serde_json::to_value(&config.accounts["ultima"]).unwrap();
+    account["models"] = json!(["Gemini-4-Neon", "Kimi-K3.1-Pro"]);
+    config
+        .accounts
+        .insert("poe".into(), serde_json::from_value(account).unwrap());
+    config.routes = vec![
+        serde_json::from_value(
+            json!({"model":"bypass","legs":[{"provider":"poe","model":"unlisted"}]}),
+        )
+        .unwrap(),
+    ];
+    f.proxy = Arc::new(local_snapshot(config, f.proxy.service.source.clone()).unwrap());
+    for model in ["Gemini-4-Neon", "Kimi-K3.1-Pro"] {
+        let response = super::super::forward_api(f.proxy.clone(), Request::builder().method("POST").uri("/v1/chat/completions")
+            .header(header::AUTHORIZATION, "Bearer client-key")
+            .body(Body::from(json!({"model":format!("poe/{model}"),"stream":true,"messages":[{"role":"tool","tool_call_id":"old","content":"result"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]}).to_string())).unwrap()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-hey-proxy-provider"], "poe");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("tool_calls"));
+        assert!(body.ends_with(b"data: [DONE]\n\n"));
+    }
+    let pinned = Arc::new(f.proxy.select("poe").await.unwrap());
+    for (proxy, path, model) in [
+        (f.proxy.clone(), "/v1/chat/completions", "poe/unlisted"),
+        (f.proxy.clone(), "/v1/responses", "poe/Gemini-4-Neon"),
+        (
+            f.proxy.clone(),
+            "/v1/custom/chat/completions",
+            "poe/Gemini-4-Neon",
+        ),
+        (f.proxy.clone(), "/v1/chat/completions", "bypass"),
+        (pinned.clone(), "/v1/chat/completions", "unlisted"),
+        (pinned, "/v1/responses", "Gemini-4-Neon"),
+    ] {
+        let response = super::super::forward_api(
+            proxy,
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .body(Body::from(json!({"model":model,"messages":[]}).to_string()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path} {model}");
+    }
+    let seen = f.seen.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        2,
+        "Rejected models must never reach an upstream"
+    );
+    for (request, model) in seen.iter().zip(["Gemini-4-Neon", "Kimi-K3.1-Pro"]) {
+        assert_eq!(request["body"]["model"], model);
+        assert_eq!(request["auth"], "Bearer synthetic-paid-key");
+        assert_eq!(request["body"]["messages"][0]["tool_call_id"], "old");
+        assert_eq!(request["body"]["tools"][0]["function"]["name"], "read");
     }
 }
 

@@ -253,10 +253,22 @@ fn pi_models(config: &Config) -> BTreeMap<String, bool> {
             models.entry(destination.clone()).or_insert(false);
         }
     }
+    for (name, account) in &config.accounts {
+        if let Some((ids, _)) = account.model_list() {
+            for id in ids {
+                models.insert(format!("{name}/{id}"), false);
+            }
+        }
+    }
+    models.retain(|id, _| {
+        config.model_account(id).is_none_or(|(_, account, model)| {
+            account.model_list().unwrap().0.iter().any(|id| id == model)
+        })
+    });
     models
 }
-/// Names usable by Pi's Responses transport, including direct destinations.
-fn pi_response_models(config: &Config) -> BTreeSet<String> {
+/// Models whose context and compaction budgets come from the proxy config.
+fn pi_budget_models(config: &Config) -> BTreeSet<String> {
     let mut models = BTreeSet::new();
     for alias in &config.aliases {
         if !alias.matches_shape("/v1/responses") {
@@ -271,6 +283,17 @@ fn pi_response_models(config: &Config) -> BTreeSet<String> {
             models.insert(destination.clone());
         }
     }
+    models.extend(config.accounts.iter().flat_map(|(name, account)| {
+        account
+            .model_list()
+            .into_iter()
+            .flat_map(move |(ids, _)| ids.iter().map(move |id| format!("{name}/{id}")))
+    }));
+    models.retain(|id| {
+        config.model_account(id).is_none_or(|(_, account, model)| {
+            account.model_list().unwrap().0.iter().any(|id| id == model)
+        })
+    });
     models
 }
 
@@ -320,7 +343,7 @@ fn pi_registry(
         "modelOverrides",
         "settings.json compaction.modelOverrides",
     )?;
-    for id in pi_response_models(config) {
+    for id in pi_budget_models(config) {
         let budget = registry.resolve(config, &id);
         // Model definitions are the generated copy. Remove competing limit
         // overrides, but keep costs, compatibility and other user metadata.
@@ -359,7 +382,7 @@ fn pi_registry(
 }
 
 fn pi_compaction(settings: &mut Value, config: &Config, catalog: &Value) -> Result<()> {
-    for id in pi_response_models(config) {
+    for id in pi_budget_models(config) {
         pi_object(settings, "compaction", "settings.json compaction")?;
         let compaction = &mut settings["compaction"];
         let keep = pi_tokens(
@@ -467,12 +490,14 @@ pub fn configure_pi(config: &Config, api_key: &str, home: Option<&Path>) -> Resu
     // The proxy already knows where it listens and what it serves; nothing here
     // is worth retyping on the command line.
     let base_url = format!("http://{}/v1", config.local_address());
+    let models = pi_models(config);
     let default = config
         .aliases
-        .first()
+        .iter()
+        .find(|alias| models.contains_key(&alias.from))
         .map(|alias| alias.from.clone())
-        .context("Proxy config has no model overwrites; add one to `aliases` first")?;
-    let models = pi_models(config);
+        .or_else(|| models.keys().next().cloned())
+        .context("Proxy config has no models; add aliases or an account models list first")?;
     let home = match home {
         Some(path) => path.to_path_buf(),
         // Pi's own directory, and its own override for it.
@@ -523,6 +548,12 @@ pub fn configure_pi(config: &Config, api_key: &str, home: Option<&Path>) -> Resu
                 let mut model = existing.get(id).cloned().unwrap_or_else(|| json!({"id": id}));
                 if *reasoning && model.get("reasoning").is_none() {
                     model["reasoning"] = json!(true);
+                }
+                if let Some((_, account, _)) = config.model_account(id) {
+                    model["api"] = json!(match account.model_list().unwrap().1 {
+                        crate::config::ApiShape::ChatCompletions => "openai-completions",
+                        _ => "openai-responses",
+                    });
                 }
                 model
             })
@@ -1394,6 +1425,44 @@ mod tests {
         fs::write(home.join("models.json"), b"[]").unwrap();
         assert!(configure_pi(&config, "k", Some(home)).is_err());
         assert_eq!(fs::read(home.join("models.json")).unwrap(), b"[]");
+    }
+
+    #[test]
+    fn pi_account_models_use_their_api_and_remove_retired_models() {
+        let mut config: Config = serde_json::from_value(json!({
+            "listen":"127.0.0.1:8080","account_schema_version":1,
+            "accounts":{"poe":{"implementation":"openai","auth":"api","endpoint":"https://api.poe.com","credential":"sh://hey-boss secrets get poe/api-key --stdout","models":["Gemini-4-Neon","Kimi-K3.1-Pro"]}},
+            "model_registry":{"defaults":{"context_window":128000,"max_tokens":16384,"keep_recent_tokens":20000,"reserve_tokens":16384}}
+        })).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        configure_pi(&config, "local-token", Some(dir.path())).unwrap();
+        let read = || -> Value {
+            serde_json::from_slice(&fs::read(dir.path().join("models.json")).unwrap()).unwrap()
+        };
+        let catalog = read();
+        let models = catalog["providers"][PI_PROVIDER]["models"]
+            .as_array()
+            .unwrap();
+        assert_eq!(models.len(), 2);
+        for model in models {
+            assert!(model["id"].as_str().unwrap().starts_with("poe/"));
+            assert_eq!(model["api"], "openai-completions");
+            assert_eq!(model["contextWindow"], 128000);
+        }
+        let mut account = serde_json::to_value(&config.accounts["poe"]).unwrap();
+        account["models"] = json!(["Kimi-K3.1-Pro"]);
+        account["api_shape"] = json!("responses");
+        config
+            .accounts
+            .insert("poe".into(), serde_json::from_value(account).unwrap());
+        configure_pi(&config, "local-token", Some(dir.path())).unwrap();
+        let catalog = read();
+        let models = catalog["providers"][PI_PROVIDER]["models"]
+            .as_array()
+            .unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "poe/Kimi-K3.1-Pro");
+        assert_eq!(models[0]["api"], "openai-responses");
     }
 
     #[test]

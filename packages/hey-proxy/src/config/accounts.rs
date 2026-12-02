@@ -28,6 +28,10 @@ pub enum AccountConfig {
         auth: Api,
         endpoint: String,
         credential: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        models: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_shape: Option<ApiShape>,
     },
 }
 #[derive(Clone, Deserialize, Serialize)]
@@ -50,6 +54,31 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
 }
 impl AccountConfig {
+    pub fn model_list(&self) -> Option<(&[String], ApiShape)> {
+        match self {
+            Self::Openai {
+                models: Some(models),
+                api_shape,
+                ..
+            } => Some((models, api_shape.unwrap_or(ApiShape::ChatCompletions))),
+            _ => None,
+        }
+    }
+    pub fn allows_model(&self, model: &str, path: &str) -> bool {
+        self.model_list().is_none_or(|(models, shape)| {
+            models.iter().any(|id| id == model)
+                && match shape {
+                    ApiShape::ChatCompletions => matches!(
+                        path.trim_end_matches('/'),
+                        "/v1/chat/completions" | "/chat/completions"
+                    ),
+                    ApiShape::Responses => {
+                        matches!(path.trim_end_matches('/'), "/v1/responses" | "/responses")
+                    }
+                    _ => false,
+                }
+        })
+    }
     pub fn implementation(&self) -> &'static str {
         match self {
             Self::Codex { .. } => "codex",
@@ -137,6 +166,24 @@ impl AccountConfig {
         selected
     }
     pub fn validate(&self) -> Result<()> {
+        if let Some((models, shape)) = self.model_list() {
+            anyhow::ensure!(
+                matches!(shape, ApiShape::ChatCompletions | ApiShape::Responses),
+                "Model lists support chat_completions or responses"
+            );
+            let mut seen = HashSet::new();
+            anyhow::ensure!(
+                models.len() <= 1024
+                    && models.iter().all(|id| {
+                        !id.is_empty()
+                            && id.len() <= 256
+                            && id != "*"
+                            && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+                            && seen.insert(id)
+                    }),
+                "Invalid or duplicate account model"
+            );
+        }
         match self {
             Self::Openai {
                 endpoint,
@@ -153,7 +200,9 @@ impl AccountConfig {
                     "Account endpoint requires HTTPS"
                 );
                 anyhow::ensure!(
-                    credential.starts_with("op://") || credential.starts_with("file://"),
+                    credential.starts_with("op://")
+                        || credential.starts_with("file://")
+                        || credential.starts_with("sh://"),
                     "Named API accounts require a protected credential reference"
                 );
                 hey_proxy::credentials::validate_source(credential)?;

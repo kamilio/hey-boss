@@ -14,9 +14,19 @@ pub(super) fn failure(status: StatusCode, code: &str, message: &str) -> Response
 }
 
 pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
-    if proxy.binding.is_some()
-        || proxy.config.mode == Mode::Client
-        || proxy.config.routes.is_empty()
+    let restricted_binding = proxy
+        .binding
+        .as_ref()
+        .and_then(|binding| proxy.config.accounts.get(&binding.name))
+        .filter(|account| account.model_list().is_some());
+    if proxy.config.mode == Mode::Client
+        || (proxy.binding.is_some() && restricted_binding.is_none())
+        || (proxy.config.routes.is_empty()
+            && !proxy
+                .config
+                .accounts
+                .values()
+                .any(|a| a.model_list().is_some()))
     {
         return forward_selected(proxy, request).await;
     }
@@ -35,6 +45,13 @@ pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
     if request.method() != axum::http::Method::POST
         || config::ApiShape::from_route_path(path).is_none()
     {
+        if restricted_binding.is_some() {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                "model_not_allowed",
+                "This account only serves its configured models and API shape",
+            );
+        }
         return forward_selected(proxy, request).await;
     }
     if request
@@ -65,6 +82,30 @@ pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
             return forward_selected(proxy, Request::from_parts(parts, Body::from(bytes))).await;
         }
     };
+    if let Some(account) = restricted_binding {
+        if !input["model"]
+            .as_str()
+            .is_some_and(|model| account.allows_model(model, parts.uri.path()))
+        {
+            return failure(
+                StatusCode::BAD_REQUEST,
+                "model_not_allowed",
+                "Model or API shape is not allowed for this account",
+            );
+        }
+        return forward_selected(proxy, Request::from_parts(parts, Body::from(bytes))).await;
+    }
+    if let Some((_, account, id)) = input["model"]
+        .as_str()
+        .and_then(|model| proxy.config.model_account(model))
+        && !account.allows_model(id, parts.uri.path())
+    {
+        return failure(
+            StatusCode::BAD_REQUEST,
+            "model_not_allowed",
+            "Model or API shape is not allowed for this account",
+        );
+    }
     let Some(plan) = input["model"].as_str().and_then(|model| {
         proxy.config.route_plan(
             model,
@@ -89,6 +130,15 @@ pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
         let attempts = if replayable { plan.len() } else { 1 };
         for index in 0..attempts {
             let leg = plan.resolve(index).expect("validated route snapshot");
+            if !proxy.config.accounts[&leg.provider]
+                .allows_model(&leg.upstream_model, parts.uri.path())
+            {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    "model_not_allowed",
+                    "Model or API shape is not allowed for this account",
+                );
+            }
             // Capability failure is not quota exhaustion and must never choose paid billing.
             let mut attempt_parts = parts.clone();
             if let Err(message) = transport(&leg, &mut attempt_parts) {

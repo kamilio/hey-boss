@@ -36,8 +36,7 @@ pub(in crate::proxy) fn describe(config: &Config, path: &str, input: &Value) -> 
     let incoming = requested_effort(path, input);
     // Native Gemini bypasses ordered forwarding. Bound accounts have their
     // routes cleared, so their diagnostics continue through the legacy path.
-    if !native && let Some(index) = config.route_index(requested, path) {
-        let route = &config.routes[index];
+    if !native && let Some(route) = config.route_for(requested, path) {
         let mut lines = vec![
             format!("Route: {requested}"),
             format!("API: {path}"),

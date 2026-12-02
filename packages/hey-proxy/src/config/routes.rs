@@ -46,14 +46,14 @@ pub struct ResolvedLeg {
 /// later attempt selects a different leg after the watcher publishes a new config.
 pub struct Plan {
     config: Arc<Config>,
-    route: usize,
+    route: Route,
     source_model: String,
     effort: Option<String>,
 }
 
 impl Plan {
     pub fn len(&self) -> usize {
-        self.config.routes[self.route].legs.len()
+        self.route.legs.len()
     }
 
     /// Select the provider first, then run its explicitly referenced rewrite once.
@@ -67,7 +67,7 @@ impl Plan {
 
     /// Resolve safe route metadata without copying credentials or selecting a transport.
     pub fn resolve(&self, index: usize) -> Result<ResolvedLeg> {
-        self.config.routes[self.route].resolve(
+        self.route.resolve(
             &self.config,
             index,
             &self.source_model,
@@ -140,9 +140,30 @@ fn overlap(a: Option<ApiShape>, b: Option<ApiShape>) -> bool {
 }
 
 impl Config {
-    pub(crate) fn route_index(&self, model: &str, path: &str) -> Option<usize> {
+    pub(crate) fn model_account<'a>(
+        &self,
+        model: &'a str,
+    ) -> Option<(&str, &accounts::AccountConfig, &'a str)> {
+        let (name, id) = model.split_once('/')?;
+        let (name, account) = self.accounts.get_key_value(name)?;
+        account.model_list()?;
+        Some((name, account, id))
+    }
+
+    pub(crate) fn route_for(&self, model: &str, path: &str) -> Option<Route> {
         if self.mode == Mode::Client {
             return None;
+        }
+        if let Some((name, account, id)) = self.model_account(model) {
+            return account.allows_model(id, path).then(|| Route {
+                model: model.into(),
+                api_shape: Some(account.model_list().unwrap().1),
+                legs: vec![Leg {
+                    provider: name.into(),
+                    model: Some(id.into()),
+                    override_name: None,
+                }],
+            });
         }
         let matches_shape = |route: &Route| {
             route
@@ -151,7 +172,7 @@ impl Config {
         };
         self.routes
             .iter()
-            .position(|route| route.model == model && matches_shape(route))
+            .find(|route| route.model == model && matches_shape(route))
             .or_else(|| {
                 // OpenAI-prefixed models still use the default provider. Match
                 // explicit rules before stripping the prefix to bypass bare aliases.
@@ -162,8 +183,9 @@ impl Config {
                 }
                 self.routes
                     .iter()
-                    .position(|route| route.model == "*" && matches_shape(route))
+                    .find(|route| route.model == "*" && matches_shape(route))
             })
+            .cloned()
     }
 
     /// None delegates to the existing legacy alias/fallback path. A matching named
@@ -174,7 +196,7 @@ impl Config {
         path: &str,
         effort: Option<&str>,
     ) -> Option<Plan> {
-        self.route_index(model, path).map(|route| Plan {
+        self.route_for(model, path).map(|route| Plan {
             config: self.clone(),
             route,
             source_model: model.into(),

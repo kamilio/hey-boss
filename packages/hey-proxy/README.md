@@ -148,6 +148,38 @@ curl http://127.0.0.1:8080/v1/responses \
 
 The proxy supplies the upstream credential. A client that requires a local API key can use a placeholder in the default loopback-only mode.
 
+## Connect Poe with an explicit model list
+
+Merge this account into your proxy config:
+
+```yaml
+account_schema_version: 1
+accounts:
+  poe:
+    implementation: openai
+    auth: api
+    endpoint: https://api.poe.com
+    credential: 'sh://PATH=$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH hey-boss secrets get poe/api-key --stdout'
+    models:
+      - Gemini-4-Neon
+      - Kimi-K3.1-Pro
+```
+
+Request `poe/Gemini-4-Neon` or `poe/Kimi-K3.1-Pro` through `/v1/chat/completions`.
+Only listed IDs can reach this account, including through explicit routes and pinned
+connections. The prefix is removed before forwarding. No upstream model catalog is
+queried. Each host must have access to the secret through its own Hey Boss identity.
+
+Add another ID to `models`, then run `hey-proxy configure-pi`. Pi gets exactly those
+Poe models with Chat Completions selected; existing non-Poe models are preserved.
+Removing an ID also removes it from Pi on the next setup. Proxy routing reloads
+automatically. Context and compaction limits use the existing `model_registry`.
+
+The same pattern works for other OpenAI-compatible accounts. `api_shape` defaults
+to `chat_completions`; set it to `responses` for a Responses account. An omitted
+`models` field preserves unrestricted explicit account routing; `models: []`
+disables inference for that account.
+
 ## Set up model overwrites
 
 Overwrites live in the `aliases` list. Each rule matches an incoming model name exactly:
@@ -320,7 +352,7 @@ hey-proxy configure-pi
 pi
 ```
 
-Everything comes from your proxy config, so there is nothing to type. The command writes a `hey-proxy` provider to `~/.pi/agent/models.json` using the address the proxy listens on and the Responses API, and generates its model list from your overwrites: every overwrite name plus the model each one routes to. With the [overwrite example](examples/overwrites.config.yaml) above, Pi offers `coding`, `fast` and `reasoning` alongside `gpt-4.1`, `gpt-4.1-mini`, `gpt-5` and `gpt-5-mini`. An overwrite with `reasoning` or `reasoning_routes` is marked as a thinking model, so Pi sends the effort level your routes select on. It then points `defaultProvider` and `defaultModel` in `~/.pi/agent/settings.json` at the proxy and your first overwrite. Switch models inside Pi with Ctrl+P, and save a different startup model with `/model` and Ctrl+S.
+Everything comes from your proxy config, so there is nothing to type. The command writes a `hey-proxy` provider to `~/.pi/agent/models.json` using the address the proxy listens on. Explicit account model lists use their configured API shape; overwrites use Responses. The model list includes account entries as `account/model` and your overwrites: every overwrite name plus the model each one routes to. With the [overwrite example](examples/overwrites.config.yaml) above, Pi offers `coding`, `fast` and `reasoning` alongside `gpt-4.1`, `gpt-4.1-mini`, `gpt-5` and `gpt-5-mini`. An overwrite with `reasoning` or `reasoning_routes` is marked as a thinking model, so Pi sends the effort level your routes select on. It then points `defaultProvider` and `defaultModel` in `~/.pi/agent/settings.json` at the proxy and your first overwrite. Switch models inside Pi with Ctrl+P, and save a different startup model with `/model` and Ctrl+S.
 
 Put model limits and compaction budgets in the proxy config's [`model_registry`](docs/configuration.md#model-budget-registry). This is the authoritative source for `configure-pi`: define each backend once and every alias inherits it. For example:
 

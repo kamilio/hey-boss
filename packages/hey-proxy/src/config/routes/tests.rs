@@ -28,6 +28,47 @@ fn ordered_routes_roundtrip() {
 }
 
 #[test]
+fn account_model_lists_route_without_discovery_and_roundtrip() {
+    let mut raw = fixture();
+    raw["accounts"]["poe"] = json!({"implementation":"openai","auth":"api","endpoint":"https://api.poe.com","credential":"sh://hey-boss secrets get poe/api-key --stdout","models":["Gemini-4-Neon","Kimi-K3.1-Pro"]});
+    let c = Arc::new(config(raw.clone()).unwrap());
+    for model in ["Gemini-4-Neon", "Kimi-K3.1-Pro"] {
+        let plan = c
+            .route_plan(&format!("poe/{model}"), "/v1/chat/completions", None)
+            .unwrap();
+        let (selected, leg) = plan.select(0).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(leg.upstream_model, model);
+        assert_eq!(leg.provider, "poe");
+        assert_eq!(selected.upstream_url, "https://api.poe.com");
+        assert!(
+            c.route_plan(&format!("poe/{model}"), "/v1/responses", None)
+                .is_none()
+        );
+    }
+    assert!(
+        c.route_plan("poe/unlisted", "/v1/chat/completions", None)
+            .is_none()
+    );
+    let serialized = serde_json::to_value(&*c).unwrap();
+    assert_eq!(serialized["routes"], raw["routes"]);
+    assert_eq!(
+        serialized["accounts"]["poe"]["models"],
+        raw["accounts"]["poe"]["models"]
+    );
+    raw["accounts"]["poe"]["api_shape"] = json!("responses");
+    let c = Arc::new(config(raw.clone()).unwrap());
+    assert!(
+        c.route_plan("poe/Gemini-4-Neon", "/v1/responses", None)
+            .is_some()
+    );
+    for models in [json!(["duplicate", "duplicate"]), json!([""]), json!(["*"])] {
+        raw["accounts"]["poe"]["models"] = models;
+        assert!(config(raw.clone()).is_err());
+    }
+}
+
+#[test]
 fn default_route_preserves_models_and_explicit_exceptions() {
     let mut raw = fixture();
     raw["routes"].as_array_mut().unwrap().insert(
