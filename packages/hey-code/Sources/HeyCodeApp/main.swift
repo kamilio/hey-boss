@@ -11,6 +11,8 @@ import HeyCode
     var executionDiscovery: Task<Void, Never>?
     var rolloutTask: Task<Void, Never>?
     var rolloutRequested = false
+    var rolloutIdle = RolloutIdle()
+    var rolloutInputMonitor: Any?
     let updates = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Hey Code/Updates")
     let args = CommandLine.arguments
     func value(_ flag: String) -> String? { guard let i = args.firstIndex(of: flag), i + 1 < args.count else { return nil }; return args[i+1] }
@@ -100,17 +102,20 @@ import HeyCode
                 }
             }
             if value("--fixture") == nil {
+                rolloutInputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel, .leftMouseDown, .leftMouseDragged, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+                    _ = self?.rolloutIdle.ready(active: true, busy: false)
+                    return event
+                }
                 rolloutTask = Task { [weak self] in
-                    var idle = RolloutIdle()
                     while !Task.isCancelled {
                         try? await Task.sleep(for: .seconds(5))
-                        guard let self else { return }
-                        guard FileManager.default.fileExists(atPath: updates.appendingPathComponent("pending.app").path) else { idle = RolloutIdle(); continue }
+                        guard !Task.isCancelled, let self else { return }
+                        guard !rolloutRequested else { continue }
+                        guard FileManager.default.fileExists(atPath: updates.appendingPathComponent("pending.app").path) else { rolloutIdle = RolloutIdle(); continue }
                         let status: RolloutStatus? = try? await store.call(["op": "rolloutStatus"])
-                        if idle.ready(active: NSApp.isActive, busy: status?.busy != false || !conversation.pending.isEmpty || navigation.creatingThread) {
+                        if rolloutIdle.ready(active: NSApp.isActive, busy: status?.busy != false || !conversation.pending.isEmpty || navigation.creatingThread) {
                             rolloutRequested = true
                             NSApp.terminate(nil)
-                            idle = RolloutIdle()
                         }
                     }
                 }
@@ -138,6 +143,9 @@ import HeyCode
         showWindow(nil); return false
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        _ = rolloutIdle.ready(active: true, busy: false)
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let conversation else { return .terminateNow }
         Task {
@@ -146,7 +154,7 @@ import HeyCode
                 try await navigation?.flushProjectSelection()
                 if rolloutRequested {
                     let status: RolloutStatus = try await conversation.store.call(["op": "rolloutStatus"])
-                    guard !sender.isActive, !status.busy, conversation.pending.isEmpty, navigation?.creatingThread != true else {
+                    guard rolloutIdle.ready(active: sender.isActive, busy: status.busy || !conversation.pending.isEmpty || navigation?.creatingThread == true) else {
                         rolloutRequested = false; sender.reply(toApplicationShouldTerminate: false); return
                     }
                     UserDefaults.standard.set(navigation?.selectedThreadID, forKey: "rollout-thread")
@@ -166,6 +174,7 @@ import HeyCode
             catch {
                 if !rolloutRequested { window?.makeKeyAndOrderFront(nil) }
                 rolloutRequested = false
+                rolloutIdle = RolloutIdle()
                 sender.reply(toApplicationShouldTerminate: false)
             }
         }
