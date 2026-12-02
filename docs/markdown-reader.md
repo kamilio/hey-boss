@@ -5,6 +5,18 @@ selects its existing tab; switching tabs keeps edits, selection and rendered
 content in memory. Cmd-` and Cmd-Shift-` follow the visible tab order, and Cmd-W
 closes the current tab. The document library loads when its sidebar is opened.
 
+Run `hey-boss view "path/to/file.md"` (or `hb view`) for a sidebar-free quick
+viewer. Markdown and HTML use the document reader; other files use macOS Quick
+Look. Opening the same file again selects its existing window. Documents use a
+centered reading column, native scrolling, and cached syntax styling.
+
+Local files automatically refresh after in-place writes, atomic saves, and
+delete/recreate saves. Native text and HTML refresh in place, retaining scroll
+position; unchanged HTML embeds keep running. Edit mode preserves unsaved drafts
+and reports a conflict instead of overwriting them. Quick Look refreshes its
+preview when the file changes. A missing or unreadable file keeps the previous
+document visible.
+
 Document previews use a single AppKit `NSTextView`. The node model and syntax
 lexer adapt poe-code's terminal Markdown renderer; pulldown-cmark parses
 CommonMark/GFM in Rust. Attribution is retained in
@@ -46,6 +58,10 @@ nesting. `HEY_BOSS_AUDIT_NATIVE_READER=1` runs the native reader, selection/copy
 large-document, image and review-comment audits against `HEY_BOSS_CLI_PATH`.
 `HEY_BOSS_AUDIT_SNAPSHOT_DIR` optionally saves synthetic light/dark/loading
 snapshots without exposing production notifications.
+`HEY_BOSS_AUDIT_FILE_VIEWER=1` checks file watching, sidebar-free controls,
+selection/scroll retention, draft conflicts, and Quick Look. Set
+`HEY_BOSS_AUDIT_READER_SCROLL` to an output directory to measure scrolling and
+capture synthetic light/dark reader and editor screenshots.
 
 ## Complete upstream regression suite
 

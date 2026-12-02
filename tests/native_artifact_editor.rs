@@ -4,6 +4,56 @@ use std::os::unix::net::UnixListener;
 use std::process::{Command, Stdio};
 
 #[test]
+fn quick_view_resolves_local_files_without_creating_a_database() {
+    let root = std::env::current_dir()
+        .unwrap()
+        .join(format!(".view-test-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("Notes with spaces.md");
+    std::fs::write(&file, "# Local document\n").unwrap();
+    let socket = root.join("desktop.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let receiver = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).unwrap();
+        stream
+            .write_all(br#"{"status":"ok","result":"{\"ok\":true}"}"#)
+            .unwrap();
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_hey-boss"))
+        .args(["view", "Notes with spaces.md"])
+        .env("HEY_BOSS_INBOX_SOCKET", &socket)
+        .env("HEY_BOSS_ISSUE_DB", root.join("unused.db"))
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    let payload = receiver.join().unwrap();
+    assert_eq!(payload["command"], "file_preview");
+    assert_eq!(
+        payload["question"],
+        file.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert!(!root.join("unused.db").exists());
+    for path in ["missing.md", "."] {
+        let output = Command::new(env!("CARGO_BIN_EXE_hey-boss"))
+            .args(["view", path])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn native_open_routes_project_and_host_without_mutating_the_artifact() {
     let root = std::env::temp_dir().join(format!("hb-native-open-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

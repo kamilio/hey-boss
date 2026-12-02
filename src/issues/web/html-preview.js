@@ -3,6 +3,8 @@ const HeyBossHTML = (() => {
   const previews = new Set();
   const dark = matchMedia("(prefers-color-scheme: dark)");
   const channel = "hey-boss-html";
+  const originals = new WeakMap();
+  const sourceOf = node => node.outerHTML ?? node.textContent;
   let serial = 0;
   function theme(root) {
     const css = getComputedStyle(root), global = getComputedStyle(document.documentElement);
@@ -64,6 +66,18 @@ const HeyBossHTML = (() => {
     }
   }, {rootMargin:"300px"});
   function mount(root) {
+    const article = root.matches?.('article') ? root : root.querySelector('article');
+    if (article) for (const node of article.childNodes) if (!originals.has(node)) originals.set(node,sourceOf(node));
+    if (location.protocol === "hey-boss-preview:") {
+      for (const input of root.querySelectorAll('input[type="checkbox"][data-task-line]:not([data-native-task])')) {
+        input.dataset.nativeTask = ''; input.disabled = false;
+        input.addEventListener("change", () => window.webkit?.messageHandlers?.artifactTask?.postMessage({line:Number(input.dataset.taskLine),checked:input.checked}));
+      }
+      for (const image of root.querySelectorAll("article img[src]")) {
+        const source = image.getAttribute("src");
+        if (source && !/^(data:|hey-boss-preview:)/i.test(source)) image.src = new URL("/image?source=" + encodeURIComponent(source),document.baseURI).href;
+      }
+    }
     for (const frame of root.querySelectorAll('.markdown iframe:not([data-local-html])')) {
       if (frame.closest('.html-preview')) continue;
       const source = frame.getAttribute('src');
@@ -77,6 +91,7 @@ const HeyBossHTML = (() => {
         const link = document.createElement('a');
         link.href = source; link.textContent = 'Open local HTML file';
         link.title = 'Local HTML embeds render in the native reader.';
+        if (originals.has(frame)) originals.set(link,originals.get(frame));
         frame.replaceWith(link);
       }
     }
@@ -85,6 +100,7 @@ const HeyBossHTML = (() => {
       const pre = code.parentElement, figure = document.createElement("figure");
       figure.className = "html-preview"; figure.dataset.state = "waiting";
       figure.innerHTML = '<figcaption><span>HTML preview</span><div><button type="button" data-expand disabled>Expand</button></div></figcaption><dialog open class="html-preview-stage" role="presentation"><div class="html-preview-fullscreen-bar"><strong>HTML preview</strong><button type="button" data-close aria-label="Close HTML preview">Close <kbd>Esc</kbd></button></div></dialog><p class="html-preview-status" role="status">Preview loads when visible.</p><details class="html-preview-source"><summary>HTML source</summary></details>';
+      if (originals.has(pre)) originals.set(figure,originals.get(pre));
       pre.replaceWith(figure);
       const source = figure.querySelector("details"), stage = figure.querySelector("dialog"), expand = figure.querySelector("[data-expand]");
       source.append(pre);
@@ -157,18 +173,34 @@ const HeyBossHTML = (() => {
     queued = true; requestAnimationFrame(() => {queued=false;mount(document);});
   });
   function start() {
-    if (location.protocol === "hey-boss-preview:") {
-      for (const input of document.querySelectorAll('input[type="checkbox"][data-task-line]')) {
-        input.disabled = false;
-        input.addEventListener("change", () => window.webkit?.messageHandlers?.artifactTask?.postMessage({line:Number(input.dataset.taskLine),checked:input.checked}));
-      }
-      for (const image of document.querySelectorAll("article img[src]")) {
-        const source = image.getAttribute("src");
-        if (source && !source.startsWith("data:")) image.src = new URL("/image?source=" + encodeURIComponent(source),document.baseURI).href;
-      }
-    }
     mount(document);mutations.observe(document.body,{childList:true,subtree:true});
   }
+  function update(article, html) {
+    const next = document.createElement('template'); next.innerHTML = html;
+    const previous = new Map();
+    for (const node of article.childNodes) {
+      const key = originals.get(node) ?? sourceOf(node);
+      if (!previous.has(key)) previous.set(key,[]);
+      previous.get(key).push(node);
+    }
+    let cursor = article.firstChild;
+    for (const node of [...next.content.childNodes]) {
+      const keep = previous.get(sourceOf(node))?.shift();
+      if (keep?.parentNode === article) {
+        // Never detach retained frames: reparenting reloads their documents.
+        while (cursor && cursor !== keep) { const old = cursor; cursor = cursor.nextSibling; old.remove(); }
+        cursor = keep.nextSibling;
+      } else { article.insertBefore(node,cursor); }
+    }
+    while (cursor) { const old = cursor; cursor = cursor.nextSibling; old.remove(); }
+    mount(article);
+  }
+  function reload(html) {
+    const next = new DOMParser().parseFromString(html, 'text/html').querySelector('article');
+    const article = document.querySelector('article'), position = scrollY;
+    if (!next || !article) throw new Error('Missing document');
+    update(article,next.innerHTML); window.scrollTo(0, position);
+  }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded",start,{once:true}); else start();
-  return {mount,replaceContent};
+  return {mount,replaceContent,update,reload};
 })();

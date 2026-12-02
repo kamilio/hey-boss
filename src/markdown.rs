@@ -397,10 +397,10 @@ fn render(source: &str, source_map: bool) -> String {
 <style>
 :root {{ color-scheme: light dark; --bg:#fff; --fg:#202124; --muted:#63666b; --line:#e3e5e8; --code:#f4f5f7; --link:#0068d9; }}
 @media(prefers-color-scheme:dark) {{ :root {{ --bg:#1e1f22; --fg:#eceef1; --muted:#a6aab2; --line:#393b40; --code:#282a2f; --link:#78b5ff; }} }}
-* {{ box-sizing:border-box; }} body {{ margin:0; background:var(--bg); color:var(--fg); font:15px/1.65 -apple-system,BlinkMacSystemFont,sans-serif; overflow-wrap:anywhere; }}
-article {{ max-width:820px; margin:auto; padding:36px 40px 64px; }}
+* {{ box-sizing:border-box; }} body {{ margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 -apple-system,BlinkMacSystemFont,sans-serif; overflow-wrap:anywhere; }}
+article {{ max-width:800px; margin:auto; padding:40px 40px 64px; }}
 h1,h2,h3,h4,h5,h6 {{ line-height:1.25; letter-spacing:-.025em; margin:1.6em 0 .65em; font-weight:650; }}
-h1 {{ font-size:30px; }} h2 {{ font-size:23px; padding-bottom:.4em; border-bottom:1px solid var(--line); }} h3 {{ font-size:19px; }} h4,h5,h6 {{ font-size:16px; }} article>:first-child {{ margin-top:0; }}
+h1 {{ font-size:32px; }} h2 {{ font-size:24px; }} h3 {{ font-size:20px; }} h4,h5,h6 {{ font-size:16px; }} article>:first-child {{ margin-top:0; }}
 p,ul,ol,blockquote,pre,table {{ margin:0 0 1.15em; }} li>p {{ margin:.35em 0; }} ul,ol {{ padding-left:1.65em; }} li>ul,li>ol {{ margin:.3em 0; }} li+li {{ margin-top:.2em; }}
 a {{ color:var(--link); text-decoration:none; }} a:hover {{ text-decoration:underline; }} a:focus-visible {{ outline:2px solid var(--link); outline-offset:3px; border-radius:3px; }}
 code,pre {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; }} code {{ background:var(--code); padding:.15em .35em; border-radius:4px; }}

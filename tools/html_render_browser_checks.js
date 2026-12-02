@@ -58,6 +58,17 @@ async page => {
   assert(await local.locator('iframe').evaluate(node=>node.clientHeight)===360,'URL iframe keeps requested height');
   assert(await chart.locator('body').evaluate(()=>{try{return !!parent.document.body}catch{return false}})===false,'URL iframe cannot access the host');
   assert(await chart.locator('body').evaluate(()=>{try{return !!localStorage}catch{return false}})===false,'URL iframe has no origin storage');
+  await local.evaluate(node=>{
+    const frame=node.querySelector('iframe'),markup=frame.outerHTML;
+    HeyBossHTML.update(node,'<p>Before the chart.</p>'+markup+'<p>After the chart.</p>');
+    if(node.querySelector('iframe')!==frame)throw Error('Refresh replaced an unchanged frame');
+    const passage=node.querySelector('p'),range=document.createRange();range.selectNodeContents(passage);
+    getSelection().removeAllRanges();getSelection().addRange(range);
+    HeyBossHTML.update(node,'<p>Before the chart.</p>'+markup+'<p>Updated ending.</p>');
+    if(getSelection().toString()!=='Before the chart.')throw Error('Refresh lost an unchanged selection');
+    if(!node.textContent.includes('Updated ending.')||node.textContent.includes('After the chart.'))throw Error('Refresh did not replace changed content');
+  });
+  assert(await chart.locator('#chart-counter').innerText()==='1','Refresh preserves running iframe state');
   await local.evaluate(node=>node.remove());
   console.log('PASS HTML interaction, sandbox, resizing, theme, mobile widths, source, expansion, URL iframes and local iframe fallback');
 };

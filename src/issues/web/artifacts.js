@@ -120,7 +120,8 @@ const HeyBossArtifacts = (() => {
       html=template.innerHTML;
     }
     root.classList.toggle("artifact-large",html.length>=32000);
-    if(html.length<32000){root.innerHTML=html;externalLinks(root);}
+    if(root.hasChildNodes()){HeyBossHTML.update(root,html);externalLinks(root);}
+    else if(html.length<32000){root.innerHTML=html;externalLinks(root);}
     else{
       root.setAttribute("aria-busy","true");root.replaceChildren();
       if(!await appendMarkdown(root,html))return;
@@ -446,7 +447,7 @@ const HeyBossArtifacts = (() => {
       editing=false;anchor=null;status("");const v=doc.result;
       mode("reading");
       const content=doc.body_html||'<p class="artifact-muted">This document is empty. Choose Edit to start writing.</p>';
-      const previous=$("#artifact-reading"),reuse=previous&&previous.dataset.artifact===doc.id&&readingHTML===content;
+      const previous=$("#artifact-reading"),sameDocument=previous&&previous.dataset.artifact===doc.id,reuse=sameDocument&&readingHTML===content;
       const comment=c=>`<p class="artifact-comment-meta"><strong title="${esc(author(c.author))}">${esc(author(c.author))}</strong><time datetime="${esc(c.created_at)}" title="${esc(new Date(c.created_at).toLocaleString())}">${esc(date(c.created_at))}</time></p><div class="markdown">${c.body_html}</div>`;
       const replies=new Map();
       for(const c of v.comments)if(c.parent){if(!replies.has(c.parent))replies.set(c.parent,[]);replies.get(c.parent).push(c);}
@@ -462,7 +463,7 @@ const HeyBossArtifacts = (() => {
         <section class="artifact-publications" aria-label="External publications">${publicationRows()}${doc.publications?.length?'<button class="button" id="artifact-sync" type="button">Sync</button>':""}</section>
         <button class="button primary artifact-selection-action" id="artifact-selection-comment" type="button" aria-label="Comment on selection" hidden>${icon("comment")}Comment on selection</button>
         <div class="artifact-layout${commentsOpen?"":" comments-hidden"}"><div class="artifact-content"><article id="artifact-reading" class="markdown artifact-reading"></article><section id="artifact-attachments"></section>${HeyBossOrigin.card(doc.origin,context.project,author)}${backlinks?`<section class="artifact-backlinks"><h2>Linked from</h2><ul class="artifact-links">${backlinks}</ul></section>`:""}</div><aside id="artifact-comments" aria-label="Document comments" ${commentsOpen?"":"hidden"}><div class="artifact-comments-heading"><h2>Comments</h2><button class="artifact-text-button" type="button" id="artifact-comments-close" aria-label="Close comments">${icon("x")}</button></div><p class="artifact-muted artifact-comment-hint">Select a passage to comment on it.</p><form id="artifact-comment-form"><button class="artifact-text-button" id="artifact-comment-close" type="button" aria-label="Close comment editor" hidden>${icon("x")}</button><blockquote id="artifact-quote" class="artifact-quote" hidden></blockquote><button class="artifact-text-button" type="button" id="artifact-clear-quote" hidden>Clear selection</button><label class="artifact-sr-only" for="artifact-comment">Add a comment</label><textarea id="artifact-comment" required rows="3" placeholder="Add a comment…"></textarea><button class="button primary" type="submit">Comment</button><span class="artifact-muted artifact-comment-shortcut">Shift+Enter to send</span><p class="artifact-comment-error" role="alert" hidden></p></form><div id="artifact-threads">${threads}</div></aside></div>`;
-      HeyBossHTML.replaceContent($("#artifact-document"),markup,reuse?previous:null);
+      HeyBossHTML.replaceContent($("#artifact-document"),markup,sameDocument?previous:null);
       const reader=$("#artifact-reading");reader.dataset.artifact=doc.id;
       const rendered=reuse?Promise.resolve():renderMarkdown(reader,content,context);
       externalLinks($("#artifact-threads"));

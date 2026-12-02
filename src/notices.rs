@@ -82,6 +82,9 @@ pub enum Action {
     OpenLink {
         task_id: String,
     },
+    PreviewFile {
+        path: String,
+    },
     OpenArtifact {
         project: String,
         #[serde(default)]
@@ -116,12 +119,19 @@ impl Action {
             Self::Link { task_id, .. } => ("inbox_link", Some(task_id)),
             Self::OpenLink { task_id } => ("inbox_open_link", Some(task_id)),
             Self::OpenArtifact { .. } => ("artifact_editor", None),
+            Self::PreviewFile { .. } => ("file_preview", None),
         };
         if let Some(id) = id {
             crate::issues::identifier(id, "task ID", 256)?;
         }
         let mut value = json!({"command":command,"sync":false,"task_id":id});
         match self {
+            Self::PreviewFile { path } => {
+                if !std::path::Path::new(path).is_absolute() || path.contains('\0') {
+                    return Err(Error::invalid("Preview requires an absolute file path"));
+                }
+                value["question"] = json!(path);
+            }
             Self::MuteAgent { muted, .. } => value["muted"] = json!(muted),
             Self::Count => value["count_only"] = json!(true),
             Self::Related { issue } => {
@@ -386,6 +396,16 @@ fn project_response(action: &Action, mut result: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn file_preview_preserves_path_and_rejects_relative_or_nul_paths() {
+        let path = "/Users/example/Design notes/chart.html";
+        let payload = Action::PreviewFile { path: path.into() }.payload().unwrap();
+        assert_eq!(payload["command"], "file_preview");
+        assert_eq!(payload["question"], path);
+        for path in ["notes.md", "/notes\0.md"] {
+            assert!(Action::PreviewFile { path: path.into() }.payload().is_err());
+        }
+    }
     #[test]
     fn inbox_waits_before_transmission_and_never_replays_lost_reply() {
         let root = PathBuf::from("/tmp").join(format!("hb-inbox-recovery-{}", std::process::id()));

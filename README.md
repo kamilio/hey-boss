@@ -1296,6 +1296,8 @@ unchanged, and `\@poe-code` keeps literal `@poe-code` text in the title.
 
 Persistent project Markdown documents, revision-checked editing, comments and issue links are available through **Artifacts** in the web menu and `hey-boss artifact`. See [Project artifacts](docs/artifacts.md).
 
+Use `hey-boss view "path/to/file.md"` for a sidebar-free quick viewer. Markdown and HTML open in the document reader; other files use macOS Quick Look. Local files automatically refresh when saved. See [reader details](docs/markdown-reader.md).
+
 Issues and artifacts also support disk-backed files, drag-and-drop upload and remote CLI downloads through `hey-boss attachment`. See [File attachments](docs/attachments.md).
 
 ### PR status and automatic completion

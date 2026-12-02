@@ -15,6 +15,7 @@ import ImageIO
 import WebKit
 import Darwin
 import QuartzCore
+import Quartz
 import Carbon
 import CryptoKit
 
@@ -1683,6 +1684,7 @@ struct ArtifactHTMLDocument: Decodable {
 }
 struct NativeMarkdownToken: Decodable { let kind: String; let value: String }
 extension NSAttributedString.Key {
+    static let nativeHeading = NSAttributedString.Key("hey-boss.heading")
     static let sourceStart = NSAttributedString.Key("HeyBossSourceStart")
     static let sourceEnd = NSAttributedString.Key("HeyBossSourceEnd")
     static let nativeCode = NSAttributedString.Key("HeyBossCode")
@@ -1708,8 +1710,8 @@ final class NativeMarkdownRenderer {
     static func render(_ root: NativeMarkdownNode, localImages: Bool = false) -> NSAttributedString {
         let renderer = NativeMarkdownRenderer()
         renderer.localImages = localImages
-        let paragraph = NSMutableParagraphStyle(); paragraph.lineSpacing = 4; paragraph.paragraphSpacing = 12
-        renderer.node(root, [.font:NSFont.systemFont(ofSize:15), .foregroundColor:NSColor.textColor, .paragraphStyle:paragraph])
+        let paragraph = NSMutableParagraphStyle(); paragraph.lineSpacing = 6; paragraph.paragraphSpacing = 14
+        renderer.node(root, [.font:NSFont.systemFont(ofSize:16), .foregroundColor:NSColor.textColor, .paragraphStyle:paragraph])
         return renderer.output
     }
     func append(_ text: String, _ attributes: [NSAttributedString.Key:Any], _ source: NativeMarkdownNode) {
@@ -1732,9 +1734,10 @@ final class NativeMarkdownRenderer {
         case "root", "container": children(node,attributes)
         case "heading":
             newline(attributes,node)
-            let sizes: [CGFloat] = [30,24,20,17,16,15]
+            let sizes: [CGFloat] = [32,24,20,18,16,16]
             attributes[.font] = NSFont.systemFont(ofSize:sizes[min(5,max(0,(node.depth ?? 1)-1))],weight:.semibold)
-            paragraph.paragraphSpacingBefore = output.length == 0 ? 0 : 16; paragraph.paragraphSpacing = 10
+            attributes[.nativeHeading] = true
+            paragraph.paragraphSpacingBefore = output.length == 0 ? 0 : 28; paragraph.paragraphSpacing = 12
             children(node,attributes); newline(attributes,node)
         case "paragraph": children(node,attributes); newline(attributes,node)
         case "strong", "emphasis":
@@ -6567,6 +6570,83 @@ func applicationIcon() -> NSImage {
 
 // MARK: - Artifact and Markdown editor
 
+/// Watch the file and its directory: editors commonly save by replacing the inode.
+final class LocalFileWatch {
+    let url: URL
+    let changed: () -> Void
+    private var file: DispatchSourceFileSystemObject?
+    private var directory: DispatchSourceFileSystemObject?
+    private var pending: DispatchWorkItem?
+    init(_ url: URL, changed: @escaping () -> Void) {
+        self.url = url; self.changed = changed
+        let descriptor = Darwin.open(url.deletingLastPathComponent().path, O_EVTONLY)
+        if descriptor >= 0 {
+            let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: [.write, .rename, .delete], queue: .main)
+            source.setEventHandler { [weak self] in
+                guard let self, self.watchFile() else { return }
+                self.schedule()
+            }
+            source.setCancelHandler { Darwin.close(descriptor) }
+            directory = source; source.resume()
+        }
+        _ = watchFile()
+    }
+    @discardableResult private func watchFile() -> Bool {
+        let descriptor = Darwin.open(url.path, O_EVTONLY)
+        if descriptor >= 0, let file {
+            var previous = stat(), current = stat()
+            if fstat(file.handle, &previous) == 0, fstat(descriptor, &current) == 0,
+               previous.st_dev == current.st_dev, previous.st_ino == current.st_ino {
+                Darwin.close(descriptor); return false
+            }
+        }
+        let existed = file != nil
+        file?.cancel(); file = nil
+        guard descriptor >= 0 else { return existed }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: [.write, .extend, .rename, .delete, .revoke], queue: .main)
+        source.setEventHandler { [weak self] in self?.schedule() }
+        source.setCancelHandler { Darwin.close(descriptor) }
+        file = source; source.resume()
+        return true
+    }
+    private func schedule() {
+        pending?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.changed() }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
+    }
+    deinit { pending?.cancel(); file?.cancel(); directory?.cancel() }
+}
+
+final class QuickFilePreview: NSObject, NSWindowDelegate {
+    static var windows: [URL: QuickFilePreview] = [:]
+    let window: NSWindow
+    let preview: QLPreviewView
+    let url: URL
+    var watcher: LocalFileWatch?
+    static func open(_ url: URL) {
+        if let existing = windows[url] { existing.window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); return }
+        let viewer = QuickFilePreview(url); windows[url] = viewer
+        viewer.window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+    }
+    init(_ url: URL) {
+        self.url = url
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 740), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        preview = QLPreviewView(frame: .zero, style: .normal)!
+        super.init()
+        window.title = url.lastPathComponent; window.representedURL = url
+        window.isReleasedWhenClosed = false; window.delegate = self; window.center()
+        preview.autoresizingMask = [.width, .height]; preview.autostarts = true
+        window.contentView = preview; preview.previewItem = url as NSURL
+        watcher = LocalFileWatch(url) { [weak self] in
+            guard let self, FileManager.default.fileExists(atPath: self.url.path) else { return }
+            self.preview.refreshPreviewItem()
+        }
+    }
+    func windowDidBecomeKey(_ notification: Notification) { NativeArtifactEditor.installMenu() }
+    func windowWillClose(_ notification: Notification) { watcher = nil; preview.close(); Self.windows.removeValue(forKey: url) }
+}
+
 struct ArtifactLaunch: Codable {
     var project: String
     var id: String? = nil
@@ -6792,7 +6872,17 @@ struct ArtifactImageInput {
     }
 }
 
-final class ArtifactMarkdownText: NSTextView {
+class ArtifactDocumentText: NSTextView {
+    override func setFrameSize(_ newSize: NSSize) {
+        let widthChanged = abs(newSize.width - frame.width) > 0.5
+        super.setFrameSize(newSize)
+        guard widthChanged else { return }
+        let inset = NSSize(width: max(32, (newSize.width - 720) / 2), height: 40)
+        if textContainerInset != inset { textContainerInset = inset }
+    }
+}
+
+final class ArtifactMarkdownText: ArtifactDocumentText {
     var importImages: (([ArtifactImageInput], Int) -> Void)?
     static let taskPattern = try! NSRegularExpression(pattern: #"^[ \t]*(?:>[ \t]*)*(?:[-*+]|[0-9]+[.)])[ \t]+(\[[ xX]\])(?=[ \t\r\n]|$)"#)
     func taskMarker(at offset: Int) -> NSRange? {
@@ -7130,6 +7220,7 @@ final class ArtifactHTMLReader: NSObject, WKNavigationDelegate, WKUIDelegate, NS
     var previewFrame: WKFrameInfo?
     private var tasks = Set<ObjectIdentifier>()
     private var built = false
+    private var revision = 0
     lazy var view: WKWebView = {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
@@ -7142,7 +7233,17 @@ final class ArtifactHTMLReader: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         return view
     }()
     func load(_ document: ArtifactHTMLDocument) {
-        self.document = document; loaded = false; previewFrame = nil
+        let refresh = loaded && self.document != nil
+        self.document = document; revision += 1
+        if refresh {
+            let current = revision
+            view.callAsyncJavaScript("HeyBossHTML.reload(html)", arguments: ["html": document.document], in: nil, in: .page) { [weak self] result in
+                guard let self, current == self.revision else { return }
+                if case .failure = result { self.failed() }
+            }
+            return
+        }
+        loaded = false; previewFrame = nil
         if !built {
             built = true
             search.placeholderString = "Find in document"; search.delegate = self; search.target = self; search.action = #selector(findNext)
@@ -7165,7 +7266,7 @@ final class ArtifactHTMLReader: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         view.load(URLRequest(url: URL(string: "hey-boss-preview://reader/document?revision=" + UUID().uuidString)!))
     }
     func clear() {
-        document = nil; loaded = false; previewFrame = nil; container.isHidden = true
+        document = nil; loaded = false; previewFrame = nil; container.isHidden = true; revision += 1
         if built { view.stopLoading(); view.loadHTMLString("", baseURL: nil) }
     }
     func find(backwards: Bool = false, show: Bool = false) {
@@ -11329,7 +11430,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     let session: ArtifactEditingSession
     let backend: ArtifactBackend
     let text = ArtifactMarkdownText()
-    let reader = NSTextView()
+    let reader = ArtifactDocumentText()
     let scroll = NSScrollView()
     let readerScroll = NSScrollView()
     let htmlReader = ArtifactHTMLReader()
@@ -11394,12 +11495,17 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     var onClose: () -> Void = {}
     var onOpen: (ArtifactLaunch) -> Void = { _ in }
     var scrollObserver: NSObjectProtocol?
+    var highlightedCharacters = IndexSet()
+    var fileWatcher: LocalFileWatch?
+    var fileReloadGeneration = 0
+    let quickView: Bool
     let present: Bool
-    init(launch: ArtifactLaunch, journalRoot: URL, cli: String? = nil, present: Bool = true) {
+    init(launch: ArtifactLaunch, journalRoot: URL, cli: String? = nil, present: Bool = true, quickView: Bool = false) {
         session = ArtifactEditingSession(launch: launch, journalRoot: journalRoot)
         backend = ArtifactBackend(launch, cli: cli)
         libraryProject = launch.project
         self.present = present
+        self.quickView = quickView
         window = ArtifactEditorWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 740), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         super.init()
         htmlReader.imageLoader = { [weak self] source, reply in self?.loadHTMLImage(source, reply: reply) }
@@ -11420,7 +11526,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             self.reader.string = self.session.body; self.status.stringValue = "Preview unavailable · showing source"
         }
         window.title = "Markdown Editor"; window.titleVisibility = .hidden; window.toolbarStyle = .unified
-        window.tabbingIdentifier = "hey-boss-documents"; window.tabbingMode = .preferred
+        window.tabbingIdentifier = quickView ? "hey-boss-file-viewer" : "hey-boss-documents"; window.tabbingMode = .preferred
         window.titlebarSeparatorStyle = .none; window.backgroundColor = .textBackgroundColor
         window.isReleasedWhenClosed = false; window.minSize = NSSize(width: 720, height: 460)
         window.command = { [weak self] key, shift in self?.command(key, shift: shift) ?? false }
@@ -11480,20 +11586,15 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         reviewButton.toolTip = "Read aloud. Speak to pause and comment on the highlighted passage."
         commentsButton.target = self; commentsButton.action = #selector(showReviewComments)
         reviewButton.isHidden = true; commentsButton.isHidden = true
-        reviewButton.bezelStyle = .rounded; reviewButton.controlSize = .large; reviewButton.bezelColor = .controlAccentColor
-        reviewButton.font = .systemFont(ofSize: 14, weight: .semibold)
-        #if compiler(>=6.2)
-        if #available(macOS 26, *) {
-            reviewButton.bezelStyle = .glass; reviewButton.borderShape = .capsule; reviewButton.tintProminence = .primary
-        }
-        #endif
-        commentsButton.bezelStyle = .rounded; commentsButton.imagePosition = .imageLeading
+        reviewButton.bezelStyle = .accessoryBar; reviewButton.controlSize = .small
+        reviewButton.font = .systemFont(ofSize: 12, weight: .medium)
+        commentsButton.bezelStyle = .accessoryBar; commentsButton.controlSize = .small; commentsButton.imagePosition = .imageLeading
         commentsButton.image = NSImage(systemSymbolName: "text.bubble", accessibilityDescription: nil)
         commentsButton.toolTip = "Write a document or selection comment (⌘⇧M)"
         micLabel.font = .systemFont(ofSize: 12, weight: .medium); micLabel.lineBreakMode = .byTruncatingTail
         micLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         reviewBar.spacing = 8; reviewBar.alignment = .centerY
-        for control in [reviewButton, micIcon, micLabel, NSView(), commentsButton] { reviewBar.addArrangedSubview(control) }
+        for control in [NSView(), reviewButton, micIcon, micLabel, commentsButton] { reviewBar.addArrangedSubview(control) }
         commentPopover.behavior = .transient
         let footer = NSStackView(views: [status, NSView(), reload, recovery]); footer.spacing = 10
         status.font = .systemFont(ofSize: 11); status.textColor = .tertiaryLabelColor; status.lineBreakMode = .byTruncatingMiddle
@@ -11546,12 +11647,13 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         ])
         window.setContentSize(NSSize(width: 960, height: 740))
         window.contentView?.layoutSubtreeIfNeeded(); split.splitView.setPosition(240, ofDividerAt: 0)
-        toggleFocus()
+        if quickView { split.splitViewItems.first?.isCollapsed = true } else { toggleFocus() }
         scroll.contentView.postsBoundsChangedNotifications = true
         scrollObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in self?.highlightVisible() }
     }
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.init("library"), .sidebarTrackingSeparator, .init("document-title"), .flexibleSpace, .init("outline"), .init("format"), .init("sharing"), .init("reading")]
+        if quickView { return [.init("document-title"), .flexibleSpace, .init("outline"), .init("format"), .init("reading")] }
+        return [.init("library"), .sidebarTrackingSeparator, .init("document-title"), .flexibleSpace, .init("outline"), .init("format"), .init("sharing"), .init("reading")]
     }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { toolbarDefaultItemIdentifiers(toolbar) }
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
@@ -11625,11 +11727,13 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     }
     func configureText(_ view: NSTextView, scroll: NSScrollView) {
         scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.borderType = .noBorder
+        scroll.scrollerStyle = .overlay; scroll.verticalLineScroll = 32
+        scroll.wantsLayer = true
         view.frame = NSRect(x: 0, y: 0, width: 750, height: 600)
         view.isVerticallyResizable = true; view.isHorizontallyResizable = false; view.autoresizingMask = [.width]
         view.textContainer?.widthTracksTextView = true; view.textContainer?.containerSize = NSSize(width: 750, height: CGFloat.greatestFiniteMagnitude)
         view.layoutManager?.allowsNonContiguousLayout = true
-        view.textContainerInset = NSSize(width: 32, height: 44)
+        view.textContainerInset = NSSize(width: max(32, (view.frame.width - 720) / 2), height: 40)
         view.font = .systemFont(ofSize: 16)
         let paragraph = NSMutableParagraphStyle(); paragraph.lineSpacing = 6
         view.defaultParagraphStyle = paragraph
@@ -11669,6 +11773,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     func loaded(read: Bool = false) {
         gallery.isHidden = true; page.isHidden = false; setDocumentControls(true)
         loading = false; titleField.stringValue = session.title; titleField.isEditable = session.launch.file == nil
+        highlightedCharacters.removeAll()
         text.string = session.body; bodyByteCount = session.body.utf8.count; text.isEditable = true; text.undoManager?.removeAllActions()
         text.setSelectedRange(NSRange(location: 0, length: 0)); text.scrollRangeToVisible(NSRange(location: 0, length: 0))
         if session.launch.file == nil, !(session.launch.id ?? "").isEmpty, FileManager.default.fileExists(atPath: spokenDraft.path) {
@@ -11676,7 +11781,53 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         }
         if let file = session.launch.file { if originalFile == nil { originalFile = Data(session.savedBody.utf8) }; window.representedURL = URL(fileURLWithPath: file) }
         updateStatus(); updateOutline(); highlightVisible()
+        if let file = session.launch.file, fileWatcher == nil {
+            fileWatcher = LocalFileWatch(URL(fileURLWithPath: file)) { [weak self] in self?.refreshLocalFile() }
+        }
         if read { togglePreview() } else if present { window.makeFirstResponder(text) }
+    }
+    func refreshLocalFile() {
+        guard let file = session.launch.file, !closed else { return }
+        fileReloadGeneration += 1; let generation = fileReloadGeneration
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { () throws -> (Data, String) in
+                let url = URL(fileURLWithPath: file)
+                let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard values.isRegularFile == true, let size = values.fileSize, size <= 64 * 1024 * 1024 else { throw StorageError(description: "File is unavailable or exceeds 64 MiB") }
+                let data = try Data(contentsOf: url)
+                guard data.count <= 64 * 1024 * 1024 else { throw StorageError(description: "File exceeds 64 MiB") }
+                guard let body = String(data: data, encoding: .utf8) else { throw StorageError(description: "The changed file is not UTF-8 text. The previous version is still shown.") }
+                return (data, body)
+            }
+            onMain {
+                guard let self, !self.closed, generation == self.fileReloadGeneration else { return }
+                do {
+                    let (data, body) = try result.get()
+                    guard data != self.originalFile else {
+                        if !self.session.dirty && !self.session.saving { self.session.failure = nil; self.updateStatus() }
+                        return
+                    }
+                    guard !self.session.saving else {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.refreshLocalFile() }
+                        return
+                    }
+                    guard !self.session.dirty else {
+                        self.session.timer?.invalidate()
+                        throw StorageError(description: "This file changed elsewhere. Your draft is preserved. Save Copy or Reload.")
+                    }
+                    let selection = self.text.selectedRange(), position = self.scroll.contentView.bounds.origin
+                    self.originalFile = data
+                    self.session.adopt(ArtifactDocument(id: "", title: self.session.title, body: body, version: self.session.version + 1))
+                    self.text.string = body; self.bodyByteCount = data.count; self.text.undoManager?.removeAllActions()
+                    self.highlightedCharacters.removeAll()
+                    let location = min(selection.location, (body as NSString).length)
+                    self.text.setSelectedRange(NSRange(location: location, length: min(selection.length, (body as NSString).length - location)))
+                    self.scroll.contentView.scroll(to: position); self.scroll.reflectScrolledClipView(self.scroll.contentView)
+                    self.updateOutline()
+                    if self.previewing { self.renderPreview() } else { self.highlightVisible() }
+                } catch { self.showFailure(error) }
+            }
+        }
     }
     func show() {
         closed = false
@@ -11734,7 +11885,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     func updateReviewControls() {
         reviewButton.isHidden = !sharedReview || htmlReader.document != nil
         reviewBar.isHidden = !sharedReview
-        readerTop?.constant = sharedReview ? 56 : 0
+        readerTop?.constant = sharedReview ? 36 : 0
         commentsButton.isHidden = !sharedReview
         micIcon.isHidden = reviewButton.isHidden || review == nil; micLabel.isHidden = micIcon.isHidden
         reviewButton.isEnabled = review != nil || (!postingSpoken && !session.dirty && previewSource == text.string && !reader.string.isEmpty)
@@ -11898,6 +12049,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     func showFailure(_ error: Error) { session.failure = error.localizedDescription; updateStatus() }
     func textDidChange(_ notification: Notification) {
         guard notification.object as? NSTextView === text else { return }
+        highlightedCharacters.removeAll()
         if review != nil { endReview("Document changed. Restart review.") }
         session.change(title: titleField.stringValue, body: text.string)
         outlineGeneration += 1
@@ -11937,21 +12089,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             }
         }
     }
-    func highlightVisible() {
-        guard !loading, !highlighting, let manager = text.layoutManager, let container = text.textContainer, let storage = text.textStorage else { return }
-        highlighting = true; defer { highlighting = false }
-        var rect = text.visibleRect; rect.origin.x -= text.textContainerOrigin.x; rect.origin.y -= text.textContainerOrigin.y
-        let glyphs = manager.glyphRange(forBoundingRect: rect, in: container)
-        let visible = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-        let source = text.string as NSString
-        guard visible.location <= source.length else { return }
-        let range = source.paragraphRange(for: visible)
-        guard range.length <= 65536 else { return }
-        // Colors are temporary. Fonts must live in storage for TextKit to measure headings.
-        // Attribute-only edits never enter the plain-text undo or autosave stream.
-        manager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
-        manager.removeTemporaryAttribute(.strikethroughStyle, forCharacterRange: range)
-        let rules: [(String, NSColor, NSFont?)] = [
+    static let highlightRules: [(NSRegularExpression, NSColor, NSFont?)] = ([
             ("(?m)^# .+$", .labelColor, .systemFont(ofSize: 30, weight: .bold)),
             ("(?m)^## .+$", .labelColor, .systemFont(ofSize: 22, weight: .semibold)),
             ("(?m)^#{3,6} .+$", .labelColor, .systemFont(ofSize: 18, weight: .semibold)),
@@ -11960,7 +12098,23 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             ("\\[[^]\\n]+\\]\\([^)\\n]+\\)", .linkColor, nil),
             ("(?m)^#{1,6} ", .tertiaryLabelColor, .monospacedSystemFont(ofSize: 14, weight: .regular)),
             ("(?m)^[ \\t]*(?:[-*+] |[0-9]+\\. |>|```)|\\*{2}|\\|", .tertiaryLabelColor, nil)
-        ]
+    ] as [(String, NSColor, NSFont?)]).map { (try! NSRegularExpression(pattern: $0.0), $0.1, $0.2) }
+    func highlightVisible() {
+        guard !loading, !previewing, !highlighting, let manager = text.layoutManager, let container = text.textContainer, let storage = text.textStorage else { return }
+        highlighting = true; defer { highlighting = false }
+        var rect = text.visibleRect; rect.origin.x -= text.textContainerOrigin.x; rect.origin.y -= text.textContainerOrigin.y
+        let glyphs = manager.glyphRange(forBoundingRect: rect, in: container)
+        let visible = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        let source = text.string as NSString
+        guard visible.location <= source.length else { return }
+        let range = source.paragraphRange(for: visible)
+        guard range.length <= 65536 else { return }
+        let indices = range.location..<NSMaxRange(range)
+        guard !highlightedCharacters.contains(integersIn: indices) else { return }
+        // Colors are temporary. Fonts must live in storage for TextKit to measure headings.
+        // Attribute-only edits never enter the plain-text undo or autosave stream.
+        manager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
+        manager.removeTemporaryAttribute(.strikethroughStyle, forCharacterRange: range)
         let visibleSource = source.substring(with: range)
         let desired = NSMutableAttributedString(string: visibleSource, attributes: [.font: NSFont.systemFont(ofSize: 16), .paragraphStyle: text.defaultParagraphStyle ?? NSParagraphStyle.default])
         let strikes = try! NSRegularExpression(pattern: #"(?<![\\~])~~([^~\n]+)~~(?!~)"#)
@@ -11974,8 +12128,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
                 manager.addTemporaryAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor, forCharacterRange: NSRange(location: range.location + offset, length: 2))
             }
         }
-        for (pattern, color, font) in rules {
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+        for (regex, color, font) in Self.highlightRules {
             for match in regex.matches(in: visibleSource, range: NSRange(location: 0, length: (visibleSource as NSString).length)) {
                 let matchRange = NSRange(location: range.location + match.range.location, length: match.range.length)
                 manager.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: matchRange)
@@ -12007,6 +12160,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             for (key, run, value) in updates { storage.addAttribute(key, value: value, range: run) }
             storage.endEditing()
         }
+        highlightedCharacters.insert(integersIn: indices)
         text.typingAttributes = [.font: NSFont.systemFont(ofSize: 16), .foregroundColor: NSColor.textColor, .paragraphStyle: text.defaultParagraphStyle ?? NSParagraphStyle.default]
     }
     func updateOutline() {
@@ -12045,47 +12199,69 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         endReview(); updateStatus()
         modeControl.selectedSegment = previewing ? 1 : 0
         scroll.isHidden = previewing; readerScroll.isHidden = !previewing
-        if !previewing { htmlReader.clear() }
-        if previewing { renderPreview(); window.makeFirstResponder(reader) } else { window.makeFirstResponder(text); highlightVisible() }
+        if !previewing {
+            if htmlReader.document != nil { previewSource = nil }
+            htmlReader.clear()
+        }
+        if previewing {
+            if previewSource != text.string { renderPreview() }
+            window.makeFirstResponder(reader)
+        } else { window.makeFirstResponder(text); highlightVisible() }
     }
     func renderPreview() {
         endReview()
         renderGeneration += 1; let generation = renderGeneration, source = session.body, executable = backend.cli
-        let selection = reader.selectedRange(), position = readerScroll.contentView.bounds.origin
-        if previewSource == nil { reader.string = "Rendering…" }
-        previewSource = nil
+        if reader.string.isEmpty { reader.string = "Rendering…" }
         NativeMarkdownRenderer.queue.addOperation { [weak self] in
             let root = FileManager.default.temporaryDirectory.appendingPathComponent("hb-editor-preview-" + UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: root) }
             do {
-                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-                let input = root.appendingPathComponent("input.md"), output = root.appendingPathComponent("output.json")
-                try Data(source.utf8).write(to: input)
-                let process = Process(); process.executableURL = URL(fileURLWithPath: executable); process.arguments = ["render-markdown", input.path, output.path, "--native"]
-                process.standardError = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice
-                let done = DispatchSemaphore(value: 0); process.terminationHandler = { _ in done.signal() }; try process.run()
-                if done.wait(timeout: .now() + 15) != .success { process.terminate(); if done.wait(timeout: .now() + 2) != .success { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }; throw StorageError(description: "Preview timed out") }
-                guard process.terminationStatus == 0 else { throw StorageError(description: "Preview unavailable") }
-                let node = try JSONDecoder().decode(NativeMarkdownNode.self, from: Data(contentsOf: output))
+                let data: Data
+                if let cached = NativeMarkdownRenderer.cache.object(forKey: source as NSString) { data = cached as Data }
+                else {
+                    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                    let input = root.appendingPathComponent("input.md"), output = root.appendingPathComponent("output.json")
+                    try Data(source.utf8).write(to: input)
+                    let process = Process(); process.executableURL = URL(fileURLWithPath: executable); process.arguments = ["render-markdown", input.path, output.path, "--native"]
+                    process.standardError = FileHandle.nullDevice; process.standardOutput = FileHandle.nullDevice
+                    let done = DispatchSemaphore(value: 0); process.terminationHandler = { _ in done.signal() }; try process.run()
+                    if done.wait(timeout: .now() + 15) != .success { process.terminate(); if done.wait(timeout: .now() + 2) != .success { kill(process.processIdentifier, SIGKILL); process.waitUntilExit() }; throw StorageError(description: "Preview timed out") }
+                    guard process.terminationStatus == 0 else { throw StorageError(description: "Preview unavailable") }
+                    guard let size = try output.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 32 * 1024 * 1024 else { throw StorageError(description: "Preview exceeds 32 MiB") }
+                    data = try Data(contentsOf: output)
+                    NativeMarkdownRenderer.cache.setObject(data as NSData, forKey: source as NSString, cost: data.count)
+                }
+                let node = try JSONDecoder().decode(NativeMarkdownNode.self, from: data)
+                let rendered = node.web == nil ? NativeMarkdownRenderer.render(node, localImages: true) : nil
                 onMain {
-                    guard let self, generation == self.renderGeneration else { return }
-                    self.installPreview(node, source: source); self.loadPreviewImages(generation: generation)
-                    self.reader.setSelectedRange(NSRange(location: min(selection.location, (self.reader.string as NSString).length), length: 0))
+                    guard let self, !self.closed, generation == self.renderGeneration, source == self.session.body else { return }
+                    let selection = self.reader.selectedRange(), position = self.readerScroll.contentView.bounds.origin
+                    self.installPreview(node, source: source, rendered: rendered); self.loadPreviewImages(generation: generation)
+                    let length = (self.reader.string as NSString).length, location = min(selection.location, length)
+                    self.reader.setSelectedRange(NSRange(location: location, length: min(selection.length, length - location)))
+                    if let container = self.reader.textContainer {
+                        self.reader.layoutManager?.ensureLayout(forBoundingRect: NSRect(origin: position, size: self.readerScroll.contentSize), in: container)
+                    }
                     self.readerScroll.contentView.scroll(to: position); self.readerScroll.reflectScrolledClipView(self.readerScroll.contentView)
                 }
-            } catch { onMain { guard let self, generation == self.renderGeneration else { return }; self.reader.string = source; self.status.stringValue = "Preview unavailable · showing source" } }
+            } catch { onMain {
+                guard let self, !self.closed, generation == self.renderGeneration, source == self.session.body else { return }
+                if self.previewSource == nil { self.reader.string = source; self.status.stringValue = "Preview unavailable · showing source" }
+                else { self.status.stringValue = "Could not refresh preview · previous version shown" }
+            } }
         }
     }
-    func installPreview(_ node: NativeMarkdownNode, source: String) {
+    func installPreview(_ node: NativeMarkdownNode, source: String, rendered: NSAttributedString? = nil) {
         defer { updateReviewControls() }
         if let web = node.web {
+            guard previewing else { previewSource = nil; return }
             readerScroll.isHidden = true; htmlReader.container.isHidden = !previewing
             htmlReader.load(web); previewSource = source
             if previewing { window.makeFirstResponder(htmlReader.view) }
             return
         }
         htmlReader.clear(); readerScroll.isHidden = !previewing
-        let rendered = NSMutableAttributedString(attributedString: NativeMarkdownRenderer.render(node, localImages: true))
+        let rendered = NSMutableAttributedString(attributedString: rendered ?? NativeMarkdownRenderer.render(node, localImages: true))
         rendered.enumerateAttribute(.nativeTaskLine, in: NSRange(location: 0, length: rendered.length)) { value, range, _ in
             guard let line = value as? Int else { return }
             rendered.addAttributes([.link: "hey-boss-checklist:\(line)", .toolTip: "Check or uncheck (⌘Return)"], range: range)
@@ -12094,6 +12270,8 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         reader.textStorage?.setAttributedString(rendered); previewSource = source
     }
     private func updateReadTitle(in rendered: NSMutableAttributedString) {
+        previewTitleLength = 0
+        if rendered.length > 0, rendered.attribute(.nativeHeading, at: 0, effectiveRange: nil) != nil { return }
         let title = session.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let first = rendered.mutableString.substring(with: rendered.mutableString.lineRange(for: NSRange(location: 0, length: 0))).trimmingCharacters(in: .whitespacesAndNewlines)
         previewTitleLength = 0
@@ -12168,7 +12346,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     }
     func resizePreviewImages() {
         guard let storage = reader.textStorage else { return }
-        let width = max(80, readerScroll.contentSize.width - 64)
+        let width = max(80, readerScroll.contentSize.width - reader.textContainerInset.width * 2)
         storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
             guard let attachment = value as? NSTextAttachment, let image = attachment.image, image.size.width > 0 else { return }
             let scale = min(1, width / image.size.width)
@@ -12249,6 +12427,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         window.toolbar?.items.first { $0.itemIdentifier.rawValue == "format" }?.isEnabled = enabled
     }
     @objc func showLibrary() {
+        guard !quickView else { return }
         commentPopover.performClose(nil); endReview(); session.flush(); gallery.isHidden = false; page.isHidden = true
         titleField.stringValue = "Your writing space"; titleField.isEditable = false
         setDocumentControls(false)
@@ -12314,12 +12493,14 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         return false
     }
     @objc func toggleFocus() {
+        guard !quickView else { return }
         split.splitViewItems[0].isCollapsed.toggle()
         if !focusMode, !libraryStarted { libraryStarted = true; refreshLibrary(); refreshProjects() }
         if session.ready && gallery.isHidden { window.makeFirstResponder(previewing ? reader : text) }
         updateStatus()
     }
     @objc func newDocument() {
+        guard !quickView else { return }
         guard libraryProject != "global" else { showLibrary(); return }
         onOpen(ArtifactLaunch(project: libraryProject, host: session.launch.host, title: "Untitled artifact"))
     }
@@ -12387,7 +12568,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         switch (key, shift) {
         case ("n", false): newDocument()
         case ("o", false): openFile()
-        case ("p", false): if focusMode { toggleFocus() }; window.makeFirstResponder(search); search.selectText(nil)
+        case ("p", false): if quickView { return false }; if focusMode { toggleFocus() }; window.makeFirstResponder(search); search.selectText(nil)
         case ("f", true): toggleFocus()
         case ("m", true) where sharedReview: showReviewComments()
         case ("e", false): togglePreview()
@@ -12438,6 +12619,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             if editor == nil && ["Format", "View"].contains(title) { continue }
             let parent = NSMenuItem(); let menu = NSMenu(title: title); parent.submenu = menu; bar.addItem(parent)
             for (label, key, shift) in commands {
+                if editor?.quickView == true && ["New note", "Toggle Focus", "Quick Switch…"].contains(label) { continue }
                 let standard: Selector?
                 switch label {
                 case "Close": standard = #selector(NSWindow.performClose(_:))
@@ -12493,6 +12675,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     func windowWillClose(_ notification: Notification) {
         endReview(); window.saveFrame(usingName: "hey-boss-artifact-editor")
         closed = true
+        fileWatcher = nil; fileReloadGeneration += 1
         htmlReader.clear()
         if !session.dirty { session.timer?.invalidate() }
         searchTimer?.invalidate(); renderTimer?.invalidate(); renderGeneration += 1
@@ -12512,7 +12695,11 @@ final class ArtifactEditors: NSObject, NSApplicationDelegate {
         let state = ProcessInfo.processInfo.environment["HEY_BOSS_STATE_DIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/hey-boss")
         return state.appendingPathComponent("artifact-drafts")
     }
-    func open(_ launch: ArtifactLaunch) {
+    func open(_ launch: ArtifactLaunch, quickView: Bool = false) {
+        if quickView, let file = launch.file {
+            let url = URL(fileURLWithPath: file)
+            if !["md", "markdown", "mdown", "html", "htm"].contains(url.pathExtension.lowercased()) { QuickFilePreview.open(url); return }
+        }
         if launch.file == nil && launch.project != "global" {
             lastContext = launch
             UserDefaults.standard.set(launch.project, forKey: "artifact-last-project")
@@ -12521,7 +12708,7 @@ final class ArtifactEditors: NSObject, NSApplicationDelegate {
         let editor: NativeArtifactEditor
         if let existing = windows.first(where: { editor in
             let previous = editor.session.launch
-            return launch.file != nil ? previous.file == launch.file : launch.id != nil && previous.id == launch.id && previous.project == launch.project && previous.host == launch.host
+            return editor.quickView == quickView && (launch.file != nil ? previous.file == launch.file : launch.id != nil && previous.id == launch.id && previous.project == launch.project && previous.host == launch.host)
         }) {
             editor = existing
             if editor.closed {
@@ -12530,12 +12717,12 @@ final class ArtifactEditors: NSObject, NSApplicationDelegate {
             }
             editor.revealDocument()
         } else {
-            editor = NativeArtifactEditor(launch: launch, journalRoot: root)
-            editor.onOpen = { [weak self] launch in self?.open(launch) }
+            editor = NativeArtifactEditor(launch: launch, journalRoot: root, quickView: quickView)
+            editor.onOpen = { [weak self] launch in self?.open(launch, quickView: quickView) }
             editor.onClose = { [weak self, weak editor] in self?.windows.removeAll { $0 === editor && !$0.session.dirty } }
             windows.append(editor)
         }
-        if let sibling = windows.first(where: { $0 !== editor && !$0.closed }),
+        if let sibling = windows.first(where: { $0 !== editor && !$0.closed && $0.quickView == quickView }),
            sibling.window.tabGroup !== editor.window.tabGroup {
             sibling.window.addTabbedWindow(editor.window, ordered: .above)
         }
@@ -12556,6 +12743,14 @@ final class ArtifactEditors: NSObject, NSApplicationDelegate {
     }
     func handle(_ request: Request, _ reply: Reply) {
         do {
+            if request.command == "file_preview" {
+                guard let path = request.question, path.hasPrefix("/"), !path.contains("\0") else { throw StorageError(description: "Preview requires an absolute file path") }
+                let url = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+                guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { throw StorageError(description: "Preview requires a regular file") }
+                open(ArtifactLaunch(project: "global", file: url.path), quickView: true)
+                reply.send(["task_id": "file-preview", "status": "ok", "result": "{\"ok\":true}"])
+                return
+            }
             let launch = try JSONDecoder().decode(ArtifactLaunch.self, from: Data((request.question ?? "{}").utf8))
             guard !launch.project.isEmpty else { throw StorageError(description: "Select an artifact project") }
             open(launch)
@@ -12726,7 +12921,7 @@ struct Daemon {
                         onMain { secrets.handle(request, reply) }
                     } else if request.command == "action" {
                         actions.handle(request) { reply.send($0) }
-                    } else if request.command == "artifact_editor" {
+                    } else if request.command == "artifact_editor" || request.command == "file_preview" {
                         onMain { ArtifactEditors.shared.handle(request, reply) }
                     } else if request.command == "overview" {
                         onMain { overview.show() }

@@ -333,6 +333,8 @@ func audit() {
     if let id = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SPOKEN_REVIEW"] { auditSpokenReview(id); return }
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_DOCUMENT_TABS"] == "1" { app.finishLaunching(); auditDocumentTabs(); return }
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_ARTIFACT_EDITOR"] == "1" { auditArtifactEditor(); return }
+    if let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_READER_SCROLL"] { auditReaderScrolling(path); return }
+    if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_FILE_VIEWER"] == "1" { auditFileViewer(); return }
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_HTML_READER"] == "1" { auditHTMLReader(); return }
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_ARTIFACT_LIBRARY"] == "1" { auditArtifactLibrary(); return }
     if let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_NOVA_CORPUS"] { auditPoeMarkdownCorpus(path); return }
@@ -3990,7 +3992,7 @@ func auditArtifactEditor() {
     editor.imageFailure = nil
     wait { !editor.session.dirty && !editor.session.saving }
     precondition(editor.focusMode && editor.split.splitViewItems[0].isCollapsed)
-    precondition(editor.window.toolbar?.items.count == 7 && editor.titleField.isDescendant(of: editor.window.contentView!) == false, "Document controls belong to the native window toolbar")
+    precondition(editor.window.toolbar?.items.count == 8 && editor.titleField.isDescendant(of: editor.window.contentView!) == false, "Document controls belong to the native window toolbar")
     editor.window.makeFirstResponder(editor.text)
     editor.text.setSelectedRange(NSRange(location: 2, length: 6))
     precondition(editor.command("b", shift: false))
@@ -4634,6 +4636,148 @@ func previewSubscriptionQuota(_ state: String) {
     withExtendedLifetime((overview, window)) { app.run() }
 }
 
+func auditReaderScrolling(_ path: String) {
+    let root = URL(fileURLWithPath: path)
+    try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let section = """
+    ## Ownership and conversation files
+
+    People and agents work with durable files, edit together, and retain saved versions. Each file belongs to one organization. A scope has one durable root; reopening it returns the same root.
+
+    The host supplies and validates user, bot and conversation IDs. **Existing files keep their owners.** Access follows the current permissions, including on open handles and saved revisions.
+
+    | Access | Allowed actions |
+    | --- | --- |
+    | Read | Read content and history, browse granted directories, and share read access. |
+    | Write | Read, edit, create, move, and remove granted content. |
+
+    ```rust
+    fn read_file(path: &Path) -> Result<Document> {
+        let source = std::fs::read_to_string(path)?;
+        Ok(Document::parse(&source))
+    }
+    ```
+
+    """
+    let source = "# Shared, versioned filesystem\n\nA durable home for documents and conversations.\n\n" + String(repeating: section, count: 60)
+    let file = root.appendingPathComponent("Filesystem design.md")
+    try! Data(source.utf8).write(to: file)
+    let editor = NativeArtifactEditor(launch: ArtifactLaunch(project: "named:Reader audit", file: file.path), journalRoot: root.appendingPathComponent("drafts"), cli: ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"], present: false)
+    func wait(_ condition: () -> Bool) {
+        let end = Date().addingTimeInterval(30)
+        while !condition() && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(condition())
+    }
+    wait { editor.previewSource == source }
+    editor.window.setContentSize(NSSize(width: 1440, height: 900))
+    editor.window.makeKeyAndOrderFront(nil)
+    var results: [[String: Any]] = []
+    for mode in ["read", "edit"] {
+        if mode == "edit" { editor.writeMode() }
+        editor.window.contentView?.layoutSubtreeIfNeeded()
+        let view = mode == "read" ? editor.reader : editor.text
+        let scroll = mode == "read" ? editor.readerScroll : editor.scroll
+        view.setSelectedRange(NSRange(location: 0, length: 0))
+        var times: [Double] = []
+        for frame in 0..<180 {
+            let y = CGFloat(frame < 90 ? frame : 179 - frame) * 48
+            let start = ProcessInfo.processInfo.systemUptime
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: y)); scroll.reflectScrolledClipView(scroll.contentView)
+            editor.window.contentView?.displayIfNeeded()
+            times.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.001))
+        }
+        times.sort()
+        let result: [String: Any] = ["mode":mode,"p50_ms":times[times.count / 2],"p95_ms":times[Int(Double(times.count) * 0.95)],"max_ms":times.last!,"characters":view.string.utf16.count]
+        results.append(result)
+        precondition(editor.text.string == source && view.selectedRange() == NSRange(location: 0, length: 0), "Scrolling must preserve text and selection")
+        if let content = editor.window.contentView {
+            scroll.contentView.scroll(to: .zero)
+            for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", NSAppearance.Name.darkAqua)] {
+                editor.window.appearance = NSAppearance(named: appearance)
+                content.layoutSubtreeIfNeeded(); content.displayIfNeeded()
+                let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds)!
+                content.cacheDisplay(in: content.bounds, to: bitmap)
+                try! bitmap.representation(using: .png, properties: [:])!.write(to: root.appendingPathComponent("\(mode)-\(name).png"))
+            }
+        }
+    }
+    print(String(decoding: try! JSONSerialization.data(withJSONObject: results, options: [.sortedKeys]), as: UTF8.self))
+    editor.window.close()
+}
+
+func auditFileViewer() {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".file-viewer-" + UUID().uuidString)
+    try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let source = "# A quiet reading space\n\n" + String(repeating: "A paragraph with **emphasis**, a [link](https://example.com), and enough space to read.\n\n", count: 100)
+    let file = root.appendingPathComponent("Notes with spaces.md")
+    try! Data(source.utf8).write(to: file)
+    let editor = NativeArtifactEditor(launch: ArtifactLaunch(project: "global", file: file.path), journalRoot: root.appendingPathComponent("drafts"), cli: ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"], present: false, quickView: true)
+    defer { editor.session.timer?.invalidate(); editor.window.close() }
+    func wait(_ label: String, _ condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(20)
+        while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(condition(), label)
+    }
+    wait("Initial preview", { editor.previewSource == source })
+    editor.window.makeKeyAndOrderFront(nil)
+    precondition(editor.focusMode && !editor.window.toolbar!.items.contains { $0.itemIdentifier.rawValue == "library" })
+    editor.toggleFocus(); editor.showLibrary(); editor.newDocument()
+    precondition(editor.focusMode && editor.gallery.isHidden, "Quick viewer cannot expose the library")
+    editor.reader.setSelectedRange(NSRange(location: 40, length: 12))
+    editor.readerScroll.contentView.scroll(to: NSPoint(x: 0, y: 250))
+    let position = editor.readerScroll.contentView.bounds.origin
+    let first = source + "\nAn external append.\n"
+    let handle = try! FileHandle(forWritingTo: file)
+    try! handle.seekToEnd(); try! handle.write(contentsOf: Data("\nAn external append.\n".utf8)); try! handle.close()
+    wait("In-place write reloads", { editor.previewSource == first })
+    precondition(editor.reader.selectedRange() == NSRange(location: 40, length: 12))
+    precondition(abs(editor.readerScroll.contentView.bounds.origin.y - position.y) < 1, "Reload preserves scroll")
+    let generation = editor.renderGeneration
+    try! Data(first.utf8).write(to: file, options: .atomic)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    precondition(editor.renderGeneration == generation, "Identical saves do not rerender")
+    let second = first + "\nAn atomic save.\n"
+    try! Data(second.utf8).write(to: file, options: .atomic)
+    wait("Atomic replacement reloads", { editor.previewSource == second })
+    try! FileManager.default.removeItem(at: file)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    precondition(editor.previewSource == second && !editor.reader.string.contains("Rendering…"), "Missing files keep their last preview")
+    let third = second + "\nRecreated.\n"
+    try! Data(third.utf8).write(to: file)
+    wait("Recreated file reloads", { editor.previewSource == third })
+    editor.writeMode()
+    let fourth = third + "\nEdit mode refresh.\n"
+    editor.text.setSelectedRange(NSRange(location: 30, length: 5))
+    try! Data(fourth.utf8).write(to: file, options: .atomic)
+    wait("Edit mode reloads", { editor.text.string == fourth })
+    precondition(editor.text.selectedRange() == NSRange(location: 30, length: 5))
+    editor.text.insertText("My unsaved draft", replacementRange: NSRange(location: 0, length: 0))
+    editor.session.timer?.invalidate()
+    let draft = editor.text.string
+    try! Data("# Changed elsewhere\n".utf8).write(to: file, options: .atomic)
+    wait("Dirty draft detects conflict", { editor.session.failure != nil })
+    precondition(editor.text.string == draft && editor.session.dirty, "Reload must never overwrite a draft")
+    precondition((try! String(contentsOf: file, encoding: .utf8)) == "# Changed elsewhere\n")
+    // Quick Look uses the same inode-aware watcher for every other file type.
+    let image = root.appendingPathComponent("Preview.png")
+    let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 32, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    try! bitmap.representation(using: .png, properties: [:])!.write(to: image)
+    QuickFilePreview.open(image)
+    let quick = QuickFilePreview.windows[image]!
+    precondition(quick.preview.frame.width > 500 && quick.preview.frame.height > 500, "Quick Look fills its window")
+    QuickFilePreview.open(image)
+    precondition(QuickFilePreview.windows[image] === quick, "Opening the same file reuses its window")
+    try! bitmap.representation(using: .png, properties: [:])!.write(to: image, options: .atomic)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    quick.window.close()
+    precondition(QuickFilePreview.windows[image] == nil && quick.watcher == nil)
+    // Restore a clean session before closing the synthetic editor.
+    editor.session.adopt(ArtifactDocument(id: "", title: editor.session.title, body: draft, version: 0))
+    print("File viewer: sidebar-free, in-place/atomic/recreated reload, selection, scroll, draft protection, and Quick Look passed")
+}
+
 func auditHTMLReader() {
     let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".html-native-" + UUID().uuidString)
     try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -4686,6 +4830,15 @@ func auditHTMLReader() {
     editor.htmlReader.search.stringValue = "selectable"; editor.htmlReader.find()
     precondition(editor.text.string == source && (try! String(contentsOf: file, encoding: .utf8)) == source, "Rendering preserves the saved Markdown")
     wait("Local images still load", { js("document.querySelector('article img')?.naturalWidth") as? Int == 2 })
+    let navigation = editor.htmlReader.view.url
+    _ = js("window.reloadSentinel = 42")
+    let refreshed = source + "\nA live external update.\n"
+    try! Data(refreshed.utf8).write(to: file, options: .atomic)
+    wait("HTML file refreshes in place", { js("document.querySelector('article').textContent.includes('A live external update.')") as? Bool == true })
+    precondition(editor.htmlReader.view.url == navigation && js("window.reloadSentinel") as? Int == 42, "Refresh must not navigate the web view")
+    precondition(js("document.querySelector('#counter').textContent", frame: editor.htmlReader.previewFrame) as? String == "1", "Unchanged embeds retain their running state")
+    try! Data(source.utf8).write(to: file, options: .atomic)
+    wait("HTML refresh restores source", { editor.previewSource == source })
     let taskLine = source.components(separatedBy: "\n").firstIndex(of: "- [ ] Native checklist")! + 1
     _ = js("window.webkit.messageHandlers.artifactTask.postMessage({line:\(taskLine),checked:true}); true", frame: editor.htmlReader.previewFrame)
     RunLoop.main.run(until: Date().addingTimeInterval(0.1))
@@ -4869,12 +5022,11 @@ func auditSpokenReview(_ id: String) {
     let firstSentence = SpokenReview.passage(in: chapter as NSString, from: 3)!
     precondition((chapter as NSString).substring(with: firstSentence) == "Imagine you run a bakery.",
                  "A short heading must not wait for synthesis of an entire paragraph")
-    let title = editor.session.title
-    precondition(editor.reader.string.hasPrefix(title + "\nFirst heading"))
+    precondition(editor.reader.string.hasPrefix("First heading"))
     let opening = SpokenReview.passage(in: editor.reader.string as NSString, from: 0)!
-    precondition((editor.reader.string as NSString).substring(with: opening) == title)
+    precondition((editor.reader.string as NSString).substring(with: opening) == "First heading")
     editor.reader.setSelectedRange(opening)
-    precondition(editor.prepareComments()?.quote == nil, "The saved title is a document comment target, not a source line")
+    precondition(editor.prepareComments()?.quote != nil, "The opening source heading remains a source comment target")
     let range = (editor.reader.string as NSString).range(of: "Second passage")
     editor.reader.setSelectedRange(NSRange(location: range.location, length: 0))
     let review = SpokenReview(editor); editor.review = review; editor.updateReviewControls()

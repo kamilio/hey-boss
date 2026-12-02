@@ -234,6 +234,8 @@ enum Command {
     /// Persistent project Markdown artifacts, comments and resource links.
     #[command(visible_alias = "artifacts")]
     Artifact(artifact_cli::Options),
+    /// Quickly view a local file without the library sidebar; reloads saved changes.
+    View { file: std::path::PathBuf },
     /// Disk-backed files for issues and artifacts; SSH-aware downloads.
     #[command(visible_alias = "attachments")]
     Attachment(attachment_cli::Options),
@@ -539,6 +541,20 @@ fn run() -> std::io::Result<()> {
     let cli = Cli::parse_from(args).canonicalize();
     // Dispatch utilities and private review captures before database service setup.
     match &cli.command {
+        Command::View { file } => {
+            let file = file.canonicalize()?;
+            if !file.is_file() {
+                return Err(std::io::Error::other("View expects a regular file"));
+            }
+            let path = file
+                .to_str()
+                .ok_or_else(|| std::io::Error::other("File path must be valid UTF-8"))?;
+            hey_boss::notices::execute(&hey_boss::notices::Action::PreviewFile {
+                path: path.into(),
+            })
+            .map_err(std::io::Error::other)?;
+            return Ok(());
+        }
         Command::Agent(AgentAction::Icon { host }) => {
             use std::io::{IsTerminal, Read};
             if std::io::stdin().is_terminal() {
@@ -1086,6 +1102,23 @@ fn print_response(result: hey_boss::Response, json: bool) -> std::io::Result<()>
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn quick_view_accepts_paths_without_artifact_setup() {
+        for path in [
+            "notes.md",
+            "Design notes/chart.html",
+            "/Users/example/image.png",
+        ] {
+            let cli = Cli::try_parse_from(["hey-boss", "view", path])
+                .unwrap()
+                .canonicalize();
+            assert!(
+                matches!(cli.command, Command::View { file } if file == std::path::Path::new(path))
+            );
+        }
+        assert!(Cli::try_parse_from(["hey-boss", "view"]).is_err());
+    }
 
     #[test]
     fn pages_publish_accepts_global_json_and_explains_privacy() {
