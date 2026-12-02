@@ -4926,7 +4926,7 @@ func auditSkillEditor(_ path: String) {
     editor.textDidChange(Notification(name: NSText.didChangeNotification, object: editor.text))
     wait { !editor.session.dirty && !editor.session.saving }
     precondition(editor.session.failure == nil, editor.status.stringValue)
-    precondition(editor.status.stringValue.contains("Synced everywhere"))
+    precondition(editor.status.stringValue.isEmpty, "Successful autosave stays silent")
     if let output = ProcessInfo.processInfo.environment["SKILLS_SCREENSHOTS"], !output.isEmpty {
         for (name, width, appearance) in [("native-light", 1000.0, NSAppearance.Name.aqua), ("native-dark", 1000.0, .darkAqua), ("native-compact", 620.0, .aqua)] {
             editor.window.appearance = NSAppearance(named: appearance)
