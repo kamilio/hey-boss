@@ -31,9 +31,9 @@ final class StickyApp: NSObject, NSApplicationDelegate {
     private var shortcut: StickyShortcut?
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            store = try NoteStore()
             // Acquire the instance lock before reading or writing any notes.
             server = try CommandServer { [weak self] in self?.handle($0) ?? ["error":"Sticky is stopping."] }
+            store = try NoteStore()
             try store.ensureDefault()
             for note in try store.all() { try open(note).show() }
             installMenus()
