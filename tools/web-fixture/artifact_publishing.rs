@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 
 #[test]
 #[ignore = "requires Chrome and a built hey-boss CLI"]
-fn artifact_publishing_cli_links_and_one_sync_button() {
+fn artifact_publishing_share_open_and_sync() {
     let f = installed_fixture();
     f.init("Publishing QA").unwrap();
     let root = f.root.path();
@@ -29,25 +29,32 @@ fn artifact_publishing_cli_links_and_one_sync_button() {
         "{base}/artifacts#project=named%3APublishing+QA&artifact={id}"
     ));
     p.wait("document.querySelector('#artifact-reading')!==null");
-    assert_eq!(p.eval("document.querySelector('#artifact-share')===null && document.querySelector('#artifact-sync')===null").unwrap(), true);
-    run(f.command(&[
-        "artifact",
-        "share",
-        id,
-        "--project",
-        "Publishing QA",
-        "--provider",
-        "notion",
-        "--link",
-        "https://example.com/plan",
-        "--json",
-    ]))
-    .unwrap();
-    p.command("Page.reload", json!({})).unwrap();
+    assert_eq!(p.eval("document.querySelector('#artifact-share')!==null && document.querySelector('#artifact-sync')===null").unwrap(), true);
+    p.eval("document.querySelector('#artifact-share').click()")
+        .unwrap();
+    p.wait("document.querySelector('.artifact-share-dialog select')?.value==='notion' && !document.querySelector('.artifact-share-dialog [type=submit]').disabled");
+    for width in [1440, 390, 320] {
+        p.command(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width":width,"height":900,"deviceScaleFactor":1,"mobile":false}),
+        )
+        .unwrap();
+        assert_eq!(p.eval("document.documentElement.scrollWidth<=innerWidth+1 && document.querySelector('.artifact-share-dialog').getBoundingClientRect().right<=innerWidth").unwrap(), true);
+        screenshot(&mut p, ".artifact-share-check", &format!("dialog-{width}"));
+    }
+    p.eval("document.querySelector('.artifact-share-dialog [data-cancel]').click()")
+        .unwrap();
+    p.wait("!document.querySelector('.artifact-share-dialog')");
+    p.eval("document.querySelector('#artifact-share').click()")
+        .unwrap();
+    p.wait("document.querySelector('.artifact-share-dialog select')?.value==='notion' && !document.querySelector('.artifact-share-dialog [type=submit]').disabled");
+    p.eval("document.querySelector('.artifact-share-dialog form').requestSubmit()")
+        .unwrap();
     p.wait(
-        "document.querySelector('.artifact-publication a')?.textContent.includes('Open in notion')",
+        "document.querySelector('.artifact-open')?.getAttribute('aria-label')==='Open in Notion'",
     );
-    assert_eq!(p.eval("document.querySelector('.artifact-publication').textContent.includes('Manual · Up to date') && document.querySelectorAll('.artifact-publications button').length===1").unwrap(),true);
+    assert_eq!(p.eval("document.querySelector('.artifact-open').target==='_blank' && document.querySelector('.artifact-open').rel.includes('noopener')").unwrap(), true);
+    assert_eq!(p.eval("document.querySelector('#artifact-sync').title.includes('Manual · Up to date') && !document.querySelector('#artifact-share') && !document.querySelector('.artifact-publications') && document.querySelectorAll('.artifact-document-heading #artifact-sync').length===1").unwrap(),true);
     run(f.command(&[
         "artifact",
         "edit",
@@ -60,18 +67,20 @@ fn artifact_publishing_cli_links_and_one_sync_button() {
     ]))
     .unwrap();
     p.command("Page.reload", json!({})).unwrap();
-    p.wait(
-        "document.querySelector('.artifact-publication')?.textContent.includes('Changes pending')",
-    );
+    p.wait("document.querySelector('#artifact-sync')?.title.includes('Changes pending')");
     fs::write(root.join("fail"), "").unwrap();
     p.eval("document.querySelector('#artifact-sync').click()")
         .unwrap();
     p.wait("document.querySelector('.artifact-publication-error')?.textContent.includes('Notion unavailable')");
     assert_eq!(
-        p.eval("document.querySelector('.artifact-publication a').getAttribute('href')")
+        p.eval("document.querySelector('.artifact-open').getAttribute('href')")
             .unwrap(),
         "https://example.com/plan"
     );
+    fs::remove_file(root.join("fail")).unwrap();
+    p.eval("document.querySelector('#artifact-sync').click()")
+        .unwrap();
+    p.wait("document.querySelector('#artifact-sync').title.includes('Up to date') && !document.querySelector('.artifact-publication-error')");
     for width in [1440, 390, 320] {
         p.command(
             "Emulation.setDeviceMetricsOverride",
@@ -83,10 +92,6 @@ fn artifact_publishing_cli_links_and_one_sync_button() {
                 .unwrap(),
             true
         );
-        screenshot(&mut p, ".notion-sync-check", &format!("sync-{width}"));
+        screenshot(&mut p, ".artifact-share-check", &format!("sync-{width}"));
     }
-    fs::remove_file(root.join("fail")).unwrap();
-    p.eval("document.querySelector('#artifact-sync').click()")
-        .unwrap();
-    p.wait("document.querySelector('.artifact-publication').textContent.includes('Up to date') && !document.querySelector('.artifact-publication-error')");
 }

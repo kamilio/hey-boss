@@ -3,7 +3,7 @@ const HeyBossArtifacts = (() => {
   const $ = (s, root=document) => root.querySelector(s);
   const esc = s => String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
   const failure=(message,uncertain=false)=>Object.assign(Error(message),{uncertain});
-  const reads = new Set(["list","view","links","preview"]);
+  const reads = new Set(["list","view","links","preview","providers"]);
   const url = (project,id,extra={}) => `/artifacts#${new URLSearchParams({project,...(id?{artifact:id}:{}),...extra})}`;
   const resourceURL=(context,target)=>{
     const params=new URLSearchParams({project:context.project,issue:target,...(!mobile&&context.host?{host:context.host}:{})});
@@ -429,12 +429,44 @@ const HeyBossArtifacts = (() => {
       autosize((draft?.body??doc?.body??"").length);status(pending?"Recovered pending save · retry to confirm delivery":draft?"Draft restored":"Changes save as a browser draft");$("#artifact-title").focus();
     }
 
-    function publicationRows() {
-      return (doc.publications||[]).map(p=>{
-        const safeURL=/^https?:\/\//.test(p.url||"")?p.url:"";
-        return '<div class="artifact-publication"><div>'+(safeURL?'<a href="'+esc(safeURL)+'" target="_blank" rel="noopener noreferrer">Open in '+esc(p.provider)+' ↗</a>':'<strong>'+esc(p.provider)+'</strong>')+'<p class="artifact-muted">'+(p.auto_sync?'Automatic':'Manual')+' · '+(p.synced?'Up to date':p.error?'Sync failed':'Changes pending')+'</p>'+(p.error?'<p class="artifact-publication-error">'+esc(p.error)+'</p>':'')+'</div></div>';
+    function sharingControls() {
+      const publications=doc.publications||[];
+      if(!publications.some(p=>p.url))return '<button class="button" id="artifact-share" type="button">Share</button>';
+      const state=publications.map(p=>p.provider+': '+(p.auto_sync?'Automatic':'Manual')+' · '+(p.synced?'Up to date':p.error?'Sync failed':'Changes pending')).join('\n');
+      const links=publications.filter(p=>/^https?:\/\//.test(p.url||'')).map(p=>{
+        const label='Open in '+(p.provider==='notion'?'Notion':p.provider);
+        return '<a class="button artifact-open" href="'+esc(p.url)+'" target="_blank" rel="noopener noreferrer" title="'+esc(label)+'" aria-label="'+esc(label)+'"><span aria-hidden="true">↗</span></a>';
       }).join('');
+      return '<span class="artifact-sharing"><button class="button" id="artifact-sync" type="button" title="'+esc(state)+'">Sync</button>'+links+'</span>';
     }
+    async function shareArtifact() {
+      const artifactID=doc.id,shareContext={...context};
+      const dialog=document.createElement('dialog');dialog.className='artifact-share-dialog';dialog.setAttribute('aria-label','Share document');
+      dialog.innerHTML='<form><h2>Share document</h2><p class="artifact-muted">Publish a copy and keep it connected.</p><label>Destination<select name="provider" required></select></label><p data-audience class="artifact-muted"></p><label>Existing document URL <span class="artifact-muted">(optional)</span><input name="link" type="url" placeholder="https://www.notion.so/…"></label><p class="artifact-muted">Linking replaces that document’s content with this artifact.</p><label class="artifact-share-auto"><input name="auto" type="checkbox">Automatically sync saved edits</label><p data-error role="alert" hidden></p><div class="artifact-actions"><button class="button" type="button" data-cancel>Cancel</button><button class="button primary" type="submit" disabled>Share</button></div></form>';
+      document.body.append(dialog);dialog.showModal();
+      const form=$('form',dialog),select=form.elements.provider,submit=$('[type=submit]',dialog),alert=$('[data-error]',dialog);
+      let busy=false,providers=[];
+      dialog.oncancel=e=>{if(busy)e.preventDefault();};
+      dialog.onclose=()=>{dialog.remove();($('#artifact-share')||$('#artifact-sync'))?.focus();};
+      $('[data-cancel]',dialog).onclick=()=>dialog.close();
+      const changed=()=>{const saved=(doc.publications||[]).find(p=>p.provider===select.value),provider=providers.find(p=>p.name===select.value);form.elements.auto.checked=saved?saved.auto_sync:provider.auto_sync;$('[data-audience]',dialog).textContent=provider.audience+' access · '+(saved?.url?'Updates the saved link.':'Creates a new document on first sync.');};
+      try {
+        providers=(await api(shareContext,{command:'providers'})).providers;
+        if(!providers.length)throw Error('No artifact publishers configured. Add a Markdown provider to publishing.yaml.');
+        select.innerHTML=providers.map(p=>'<option value="'+esc(p.name)+'">'+esc(p.name)+'</option>').join('');
+        select.onchange=changed;changed();submit.disabled=false;select.focus();
+      } catch(e){alert.textContent=e.message;alert.hidden=false;}
+      form.onsubmit=async e=>{
+        e.preventDefault();if(busy)return;busy=true;alert.hidden=true;
+        const operation={command:'share',id:artifactID,provider:select.value,link:form.elements.link.value.trim()||null,auto_sync:form.elements.auto.checked};
+        for(const control of form.elements)control.disabled=true;
+        submit.textContent='Syncing…';
+        try {const result=await api(shareContext,operation);if(doc?.id===artifactID&&context.project===shareContext.project){doc=result.artifact;doc.result=result;reading();}dialog.close();}
+        catch(e){alert.textContent=e.message;alert.hidden=false;try{const result=await api(shareContext,{command:'view',id:artifactID});if(doc?.id===artifactID&&context.project===shareContext.project){doc=result.artifact;doc.result=result;reading();}}catch{}}
+        finally{busy=false;for(const control of form.elements)control.disabled=false;submit.textContent='Share';}
+      };
+    }
+
     function reading(preserve=false) {
       const active=preserve?document.activeElement:null;
       const focused=active?.matches("#artifact-comment, [data-reply] textarea")?{reply:active.closest("[data-reply]")?.dataset.reply,start:active.selectionStart,end:active.selectionEnd,direction:active.selectionDirection}:null;
@@ -461,8 +493,7 @@ const HeyBossArtifacts = (() => {
       const commentCount=v.comments.filter(c=>!c.parent&&!c.resolved).length;
       commentsOpen ??= false;
       const markup=`<a class="back-link" href="${esc(libraryURL())}">${icon("arrow-left")}All artifacts</a>
-        <header class="artifact-document-heading"><div><h1>${esc(doc.title)}</h1><p class="artifact-muted">Updated ${esc(date(doc.updated_at))} · Revision ${doc.version}${doc.archived?' <span class="artifact-badge">Archived</span>':""}</p></div><div class="artifact-actions"><button class="button" id="artifact-comments-toggle" aria-expanded="${commentsOpen}" aria-controls="artifact-comments">${icon("comment")}Comments${commentCount?` <span class="artifact-count">${commentCount}</span>`:""}</button><button class="button primary" id="artifact-edit">${icon("edit")}Edit</button><details class="artifact-menu"><summary class="button" aria-label="More actions"><span aria-hidden="true">•••</span><span class="artifact-sr-only">More actions</span></summary><div class="artifact-menu-panel">${mobile?"":`<button id="artifact-edit-browser" type="button">${icon("edit")}Edit in browser</button>`}<button id="artifact-export" type="button">${icon("docs")}Export Markdown</button><button id="artifact-archive" type="button">${icon(doc.archived?"refresh":"archive")}${doc.archived?"Restore":"Archive"}</button><button id="artifact-delete" class="artifact-danger" type="button">${icon("trash")}Delete permanently…</button></div></details></div></header>
-        <section class="artifact-publications" aria-label="External publications">${publicationRows()}${doc.publications?.length?'<button class="button" id="artifact-sync" type="button">Sync</button>':""}</section>
+        <header class="artifact-document-heading"><div><h1>${esc(doc.title)}</h1><p class="artifact-muted">Updated ${esc(date(doc.updated_at))} · Revision ${doc.version}${doc.archived?' <span class="artifact-badge">Archived</span>':""}</p>${(doc.publications||[]).filter(p=>p.error).map(p=>`<p class="artifact-publication-error" role="alert">${esc(p.provider)}: ${esc(p.error)}</p>`).join("")}</div><div class="artifact-actions"><button class="button" id="artifact-comments-toggle" aria-expanded="${commentsOpen}" aria-controls="artifact-comments">${icon("comment")}Comments${commentCount?` <span class="artifact-count">${commentCount}</span>`:""}</button>${sharingControls()}<button class="button primary" id="artifact-edit">${icon("edit")}Edit</button><details class="artifact-menu"><summary class="button" aria-label="More actions"><span aria-hidden="true">•••</span><span class="artifact-sr-only">More actions</span></summary><div class="artifact-menu-panel">${mobile?"":`<button id="artifact-edit-browser" type="button">${icon("edit")}Edit in browser</button>`}<button id="artifact-export" type="button">${icon("docs")}Export Markdown</button><button id="artifact-archive" type="button">${icon(doc.archived?"refresh":"archive")}${doc.archived?"Restore":"Archive"}</button><button id="artifact-delete" class="artifact-danger" type="button">${icon("trash")}Delete permanently…</button></div></details></div></header>
         <button class="button primary artifact-selection-action" id="artifact-selection-comment" type="button" aria-label="Comment on selection" hidden>${icon("comment")}Comment on selection</button>
         <div class="artifact-layout${commentsOpen?"":" comments-hidden"}"><div class="artifact-content"><article id="artifact-reading" class="markdown artifact-reading"></article><section id="artifact-attachments"></section>${HeyBossOrigin.card(doc.origin,context.project,author)}${backlinks?`<section class="artifact-backlinks"><h2>Linked from</h2><ul class="artifact-links">${backlinks}</ul></section>`:""}</div><aside id="artifact-comments" aria-label="Document comments" ${commentsOpen?"":"hidden"}><div class="artifact-comments-heading"><h2>Comments</h2><button class="artifact-text-button" type="button" id="artifact-comments-close" aria-label="Close comments">${icon("x")}</button></div><p class="artifact-muted artifact-comment-hint">Select a passage to comment on it.</p><form id="artifact-comment-form"><button class="artifact-text-button" id="artifact-comment-close" type="button" aria-label="Close comment editor" hidden>${icon("x")}</button><blockquote id="artifact-quote" class="artifact-quote" hidden></blockquote><button class="artifact-text-button" type="button" id="artifact-clear-quote" hidden>Clear selection</button><label class="artifact-sr-only" for="artifact-comment">Add a comment</label><textarea id="artifact-comment" required rows="3" placeholder="Add a comment…"></textarea><button class="button primary" type="submit">Comment</button><span class="artifact-muted artifact-comment-shortcut">Shift+Enter to send</span><p class="artifact-comment-error" role="alert" hidden></p></form><div id="artifact-threads">${threads}</div></aside></div>`;
       HeyBossHTML.replaceContent($("#artifact-document"),markup,sameDocument?previous:null);
@@ -483,6 +514,7 @@ const HeyBossArtifacts = (() => {
       document.title=`${doc.title} · Artifacts · Hey Boss`;
       if($("#artifact-edit-browser"))$("#artifact-edit-browser").onclick=editor;
       $("#artifact-edit").onclick=()=>browserEditor()?editor():triggerNativeEdit({id:doc.id});
+      if($("#artifact-share"))$("#artifact-share").onclick=()=>shareArtifact();
       if($("#artifact-sync"))$("#artifact-sync").onclick=async event=>{
         const button=event.currentTarget,id=doc.id,selected={...context};button.disabled=true;button.textContent="Syncing…";
         try {const result=await api(selected,{command:"sync",id});if(doc?.id===id&&context.project===selected.project){doc=result.artifact;doc.result=result;reading();}}

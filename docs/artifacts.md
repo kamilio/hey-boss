@@ -109,9 +109,10 @@ from a companion to work with shared documents. Phones use the same local web in
 
 ## Publish to Notion
 
-Configure destinations in YAML and link documents through the CLI. The reader
-shows their links and one **Sync** button; the native editor also has **Sync**.
-Manual publications show **Changes pending** after edits.
+Configure destinations in YAML, then choose **Share** in the reader to publish
+a new copy or link an existing document. After sharing, the button becomes
+**Sync**; the adjacent **↗** opens the saved copy. The native editor also has **Sync**.
+The Sync tooltip shows **Changes pending** after edits to a manual publication.
 Comments stay in Hey Boss. Deleting an artifact leaves its remote document intact.
 Private attachment links must be replaced with externally accessible URLs first.
 
