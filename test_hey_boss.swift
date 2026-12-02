@@ -3628,7 +3628,14 @@ func auditArtifactLibrary() {
     esac
     """.utf8).write(to: cli)
     try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+    let quickFile = root.appendingPathComponent("Quick.md")
+    try! Data("# Quick viewer".utf8).write(to: quickFile)
+    let quick = NativeArtifactEditor(launch: ArtifactLaunch(project: "global", file: quickFile.path), journalRoot: root, cli: cli.path, present: false, quickView: true)
+    quick.window.orderFront(nil)
+    defer { quick.window.close() }
     let editor = NativeArtifactEditor(launch: ArtifactLaunch(project: "named:Atlas", host: "test-host"), journalRoot: root, cli: cli.path, present: false)
+    precondition(quick.window.toolbar!.identifier != editor.window.toolbar!.identifier, "Dynamic library controls must not synchronize into CLI windows")
+    precondition(quick.window.toolbar!.items.contains { $0.itemIdentifier.rawValue == "catch-up" }, "Opening the library preserves the quick viewer toolbar")
     defer { editor.window.delegate = nil; editor.window.close() }
     func wait(_ condition: () -> Bool) {
         let deadline = Date().addingTimeInterval(5)

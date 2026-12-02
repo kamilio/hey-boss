@@ -11608,7 +11608,9 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         load()
     }
     func buildUI() {
-        let toolbar = NSToolbar(identifier: "artifact-writing")
+        // Library and reader windows have different items. AppKit synchronizes
+        // toolbars with the same identifier, including removals by index.
+        let toolbar = NSToolbar(identifier: "artifact-writing-" + UUID().uuidString)
         toolbar.delegate = self; toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
         let sideController = NSViewController(), main = NSViewController()
