@@ -12,7 +12,8 @@ centered reading column, native scrolling, and cached syntax styling.
 
 Local files automatically refresh after in-place writes, atomic saves, and
 delete/recreate saves. Native text and HTML refresh in place, retaining scroll
-position; unchanged HTML embeds keep running. Edit mode preserves unsaved drafts
+position; unchanged HTML embeds keep running. Refresh waits until scrolling settles,
+and HTML readers retain the visible passage when earlier content changes. Edit mode preserves unsaved drafts
 and reports a conflict instead of overwriting them. Quick Look refreshes its
 preview when the file changes. A missing or unreadable file keeps the previous
 document visible.
@@ -27,7 +28,8 @@ document with source line ranges and code tokens. Swift builds attributed text
 off the main thread. A native loading indicator remains visible until the whole
 document is installed once, so a later rendering pass cannot clear selection.
 The reader caches parsed documents within 24 MiB, permits two background renders,
-and uses noncontiguous text layout. Helper input is limited to 2 MiB, output to
+and uses stable text layout, switching to sparse layout above five million characters.
+AppKit prepares editor styling in its overdraw region before it enters view. Helper input is limited to 2 MiB, output to
 32 MiB, and execution to 20 seconds with bounded process cleanup. Failures retain
 the complete source as selectable native text. Excessive nesting also retains
 the source instead of recursively rendering it.
@@ -73,7 +75,11 @@ behavior from poe-code's parser without dropping cases. These regressions caught
 BOM handling, carriage-return frontmatter, empty frontmatter, and non-leading
 fences incorrectly hidden as metadata; the native builder now handles them.
 
-In a saved Markdown artifact, choose **Read → Play review**. Reading starts at
+The toolbar’s **Read Aloud** headphones icon uses Hey Talk’s Catch Up: hear a recap
+of the current document, then continue in Conversations. Local files, HTML previews,
+and current edits are supported.
+
+In a saved Markdown artifact, choose **Read → Spoken comments**. Reading starts at
 the selection and highlights each spoken word. Speak over it to leave a comment;
 after a short pause, the reader transcribes on this Mac, saves the quote and
 source line to the artifact's discussion, and continues. **Comments** shows

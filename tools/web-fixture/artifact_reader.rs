@@ -279,8 +279,16 @@ fn native_edits_refresh_the_reader_without_overwriting_a_browser_draft() {
     };
     edit("1", "Native save visible in reader.");
     p.wait("document.querySelector('#artifact-reading').innerText.trim()==='Native save visible in reader.'");
+    p.eval("window.scrollAuditTimer=setInterval(()=>dispatchEvent(new Event('scroll')),50)")
+        .unwrap();
+    edit("2", "Refresh after scrolling stops.");
+    p.eval("new Promise(resolve=>setTimeout(resolve,1800))")
+        .unwrap();
+    assert_eq!(p.eval("document.querySelector('#artifact-reading').innerText.trim()==='Native save visible in reader.'").unwrap(), true);
+    p.eval("clearInterval(window.scrollAuditTimer)").unwrap();
+    p.wait("document.querySelector('#artifact-reading').innerText.trim()==='Refresh after scrolling stops.'");
     p.eval("document.querySelector('.artifact-menu summary').click();document.querySelector('#artifact-edit-browser').click();const field=document.querySelector('#artifact-body');field.value='Unsent browser draft';field.dispatchEvent(new Event('input',{bubbles:true}))").unwrap();
-    edit("2", "Newer native edit.");
+    edit("3", "Newer native edit.");
     p.eval("dispatchEvent(new Event('focus')); new Promise(resolve=>setTimeout(resolve,1700))")
         .unwrap();
     assert_eq!(p.eval("field.isConnected && field.value==='Unsent browser draft' && !document.querySelector('#artifact-editor-native')").unwrap(),true);

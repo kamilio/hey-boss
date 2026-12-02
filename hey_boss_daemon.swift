@@ -6884,6 +6884,11 @@ class ArtifactDocumentText: NSTextView {
 
 final class ArtifactMarkdownText: ArtifactDocumentText {
     var importImages: (([ArtifactImageInput], Int) -> Void)?
+    var prepareMarkdown: ((NSRect) -> Void)?
+    override func prepareContent(in rect: NSRect) {
+        prepareMarkdown?(rect)
+        super.prepareContent(in: rect)
+    }
     static let taskPattern = try! NSRegularExpression(pattern: #"^[ \t]*(?:>[ \t]*)*(?:[-*+]|[0-9]+[.)])[ \t]+(\[[ xX]\])(?=[ \t\r\n]|$)"#)
     func taskMarker(at offset: Int) -> NSRange? {
         let source = string as NSString
@@ -7041,6 +7046,11 @@ final class ArtifactMarkdownText: ArtifactDocumentText {
 
 final class ArtifactEditorWindow: NSWindow {
     var command: ((String, Bool) -> Bool)?
+    var lastScroll: TimeInterval = 0
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .scrollWheel { lastScroll = ProcessInfo.processInfo.systemUptime }
+        super.sendEvent(event)
+    }
     override func newWindowForTab(_ sender: Any?) { _ = command?("n", false) }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -11493,10 +11503,10 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     var previewSource: String?
     var onClose: () -> Void = {}
     var onOpen: (ArtifactLaunch) -> Void = { _ in }
-    var scrollObserver: NSObjectProtocol?
     var highlightedCharacters = IndexSet()
     var fileWatcher: LocalFileWatch?
     var fileReloadGeneration = 0
+    var fileReloadTimer: Timer?
     let quickView: Bool
     let present: Bool
     init(launch: ArtifactLaunch, journalRoot: URL, cli: String? = nil, present: Bool = true, quickView: Bool = false) {
@@ -11649,8 +11659,9 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         window.setContentSize(NSSize(width: 960, height: 740))
         window.contentView?.layoutSubtreeIfNeeded(); split.splitView.setPosition(240, ofDividerAt: 0)
         if quickView { split.splitViewItems.first?.isCollapsed = true } else { toggleFocus() }
-        scroll.contentView.postsBoundsChangedNotifications = true
-        scrollObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in self?.highlightVisible() }
+        // AppKit prepares its overdraw region ahead of scrolling. Styling on
+        // every bounds notification changes line heights during the gesture.
+        text.prepareMarkdown = { [weak self] rect in self?.highlightVisible(rect) }
     }
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         if quickView { return [.init("document-title"), .flexibleSpace, .init("outline"), .init("format"), .init("catch-up"), .init("reading")] }
@@ -11740,7 +11751,6 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         view.frame = NSRect(x: 0, y: 0, width: 750, height: 600)
         view.isVerticallyResizable = true; view.isHorizontallyResizable = false; view.autoresizingMask = [.width]
         view.textContainer?.widthTracksTextView = true; view.textContainer?.containerSize = NSSize(width: 750, height: CGFloat.greatestFiniteMagnitude)
-        view.layoutManager?.allowsNonContiguousLayout = true
         view.textContainerInset = NSSize(width: max(32, (view.frame.width - 720) / 2), height: 40)
         view.font = .systemFont(ofSize: 16)
         let paragraph = NSMutableParagraphStyle(); paragraph.lineSpacing = 6
@@ -11782,6 +11792,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         gallery.isHidden = true; page.isHidden = false; setDocumentControls(true)
         loading = false; titleField.stringValue = session.title; titleField.isEditable = session.launch.file == nil
         highlightedCharacters.removeAll()
+        text.layoutManager?.allowsNonContiguousLayout = session.body.utf16.count > 5_000_000
         text.string = session.body; bodyByteCount = session.body.utf8.count; text.isEditable = true; text.undoManager?.removeAllActions()
         text.setSelectedRange(NSRange(location: 0, length: 0)); text.scrollRangeToVisible(NSRange(location: 0, length: 0))
         if session.launch.file == nil, !(session.launch.id ?? "").isEmpty, FileManager.default.fileExists(atPath: spokenDraft.path) {
@@ -11796,6 +11807,11 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     }
     func refreshLocalFile() {
         guard let file = session.launch.file, !closed else { return }
+        fileReloadTimer?.invalidate()
+        if ProcessInfo.processInfo.systemUptime - window.lastScroll < 0.2 {
+            fileReloadTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in self?.refreshLocalFile() }
+            return
+        }
         fileReloadGeneration += 1; let generation = fileReloadGeneration
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let result = Result { () throws -> (Data, String) in
@@ -11809,6 +11825,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             }
             onMain {
                 guard let self, !self.closed, generation == self.fileReloadGeneration else { return }
+                if ProcessInfo.processInfo.systemUptime - self.window.lastScroll < 0.2 { self.refreshLocalFile(); return }
                 do {
                     let (data, body) = try result.get()
                     guard data != self.originalFile else {
@@ -11826,6 +11843,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
                     let selection = self.text.selectedRange(), position = self.scroll.contentView.bounds.origin
                     self.originalFile = data
                     self.session.adopt(ArtifactDocument(id: "", title: self.session.title, body: body, version: self.session.version + 1))
+                    self.text.layoutManager?.allowsNonContiguousLayout = body.utf16.count > 5_000_000
                     self.text.string = body; self.bodyByteCount = data.count; self.text.undoManager?.removeAllActions()
                     self.highlightedCharacters.removeAll()
                     let location = min(selection.location, (body as NSString).length)
@@ -12106,6 +12124,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         let limit = session.launch.file == nil ? 1024 * 1024 : 64 * 1024 * 1024
         if bytes > limit { status.stringValue = "This document has reached its size limit."; NSSound.beep(); return false }
         let delta = (replacementString as NSString).length - affectedCharRange.length
+        text.layoutManager?.allowsNonContiguousLayout = (text.string as NSString).length + delta > 5_000_000
         func adjusted(_ offset: Int) -> Int {
             if offset >= NSMaxRange(affectedCharRange) { return offset + delta }
             return offset > affectedCharRange.location ? affectedCharRange.location + (replacementString as NSString).length : offset
@@ -12143,10 +12162,10 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             ("(?m)^#{1,6} ", .tertiaryLabelColor, .monospacedSystemFont(ofSize: 14, weight: .regular)),
             ("(?m)^[ \\t]*(?:[-*+] |[0-9]+\\. |>|```)|\\*{2}|\\|", .tertiaryLabelColor, nil)
     ] as [(String, NSColor, NSFont?)]).map { (try! NSRegularExpression(pattern: $0.0), $0.1, $0.2) }
-    func highlightVisible() {
+    func highlightVisible(_ preparedRect: NSRect? = nil) {
         guard !loading, !previewing, !highlighting, let manager = text.layoutManager, let container = text.textContainer, let storage = text.textStorage else { return }
         highlighting = true; defer { highlighting = false }
-        var rect = text.visibleRect; rect.origin.x -= text.textContainerOrigin.x; rect.origin.y -= text.textContainerOrigin.y
+        var rect = preparedRect ?? text.visibleRect; rect.origin.x -= text.textContainerOrigin.x; rect.origin.y -= text.textContainerOrigin.y
         let glyphs = manager.glyphRange(forBoundingRect: rect, in: container)
         let visible = manager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
         let source = text.string as NSString
@@ -12279,6 +12298,11 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
                 let rendered = node.web == nil ? NativeMarkdownRenderer.render(node, localImages: true) : nil
                 onMain {
                     guard let self, !self.closed, generation == self.renderGeneration, source == self.session.body else { return }
+                    if self.previewSource != nil, ProcessInfo.processInfo.systemUptime - self.window.lastScroll < 0.2 {
+                        self.renderTimer?.invalidate()
+                        self.renderTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in self?.renderPreview() }
+                        return
+                    }
                     let selection = self.reader.selectedRange(), position = self.readerScroll.contentView.bounds.origin
                     self.installPreview(node, source: source, rendered: rendered); self.loadPreviewImages(generation: generation)
                     let length = (self.reader.string as NSString).length, location = min(selection.location, length)
@@ -12311,6 +12335,9 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             rendered.addAttributes([.link: "hey-boss-checklist:\(line)", .toolTip: "Check or uncheck (⌘Return)"], range: range)
         }
         updateReadTitle(in: rendered)
+        // Estimated heights can move the viewport as TextKit fills layout gaps.
+        // Keep ordinary documents stable; use sparse layout only for huge files.
+        reader.layoutManager?.allowsNonContiguousLayout = rendered.length > 5_000_000
         reader.textStorage?.setAttributedString(rendered); previewSource = source
     }
     private func updateReadTitle(in rendered: NSMutableAttributedString) {
@@ -12732,12 +12759,12 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         endReview(); window.saveFrame(usingName: "hey-boss-artifact-editor")
         closed = true
         fileWatcher = nil; fileReloadGeneration += 1
+        fileReloadTimer?.invalidate()
         htmlReader.clear()
         if !session.dirty { session.timer?.invalidate() }
         searchTimer?.invalidate(); renderTimer?.invalidate(); renderGeneration += 1
         onClose()
     }
-    deinit { if let observer = scrollObserver { NotificationCenter.default.removeObserver(observer) } }
 }
 
 final class ArtifactEditors: NSObject, NSApplicationDelegate {

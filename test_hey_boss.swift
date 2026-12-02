@@ -335,6 +335,11 @@ func audit() {
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_ARTIFACT_EDITOR"] == "1" { auditArtifactEditor(); return }
     if let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_READER_SCROLL"] { auditReaderScrolling(path); return }
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_FILE_VIEWER"] == "1" { auditFileViewer(); return }
+    if let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_DOCUMENT_SCROLL"] {
+        app.setActivationPolicy(.regular)
+        Timer.scheduledTimer(withTimeInterval: 0.01, repeats: false) { _ in auditDocumentScroll(path); exit(0) }
+        app.run(); return
+    }
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_HTML_READER"] == "1" { auditHTMLReader(); return }
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_ARTIFACT_LIBRARY"] == "1" { auditArtifactLibrary(); return }
     if let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_NOVA_CORPUS"] { auditPoeMarkdownCorpus(path); return }
@@ -4709,6 +4714,51 @@ func auditReaderScrolling(_ path: String) {
     editor.window.close()
 }
 
+func auditDocumentScroll(_ path: String) {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".scroll-audit-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let editor = NativeArtifactEditor(launch: ArtifactLaunch(project: "global", file: path), journalRoot: root, cli: ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"], present: false, quickView: true)
+    defer { editor.window.close() }
+    func wait(_ label: String, _ condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(30)
+        while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+        precondition(condition(), label)
+    }
+    wait("Preview", { editor.previewSource != nil })
+    editor.window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
+    editor.window.contentView?.layoutSubtreeIfNeeded(); editor.window.displayIfNeeded()
+    if editor.htmlReader.document != nil {
+        wait("HTML loaded", { editor.htmlReader.loaded })
+        print("Web viewport: \(editor.htmlReader.view.frame), window \(editor.window.occlusionState), hidden \(editor.htmlReader.view.isHiddenOrHasHiddenAncestor)")
+        var finished = false
+        editor.htmlReader.view.callAsyncJavaScript("""
+        await new Promise(resolve => setTimeout(resolve,1000));
+        const deltas=[], steps=[]; let previous=performance.now(), position=scrollY;
+        for(let i=0;i<180;i++) {
+          await new Promise(requestAnimationFrame);
+          const now=performance.now(); deltas.push(now-previous); previous=now;
+          window.scrollBy(0,16); steps.push(scrollY-position); position=scrollY;
+        }
+        deltas.sort((a,b)=>a-b);
+        return {median_ms:deltas[90],p95_ms:deltas[171],max_ms:deltas[179],stalls:deltas.filter(x=>x>34).length,travel:steps.reduce((a,b)=>a+b,0),height:document.documentElement.scrollHeight,viewport:innerHeight,frames:document.querySelectorAll('iframe').length};
+        """, arguments: [:], in: nil, in: .page) { result in print("HTML scroll cadence: \(result)"); finished = true }
+        wait("Scroll benchmark", { finished })
+    } else {
+        var costs = [Double](), positions = [CGFloat]()
+        for i in 0..<180 {
+            let start = ProcessInfo.processInfo.systemUptime
+            editor.readerScroll.contentView.scroll(to: NSPoint(x: 0, y: CGFloat(i * 16)))
+            editor.readerScroll.reflectScrolledClipView(editor.readerScroll.contentView)
+            editor.window.displayIfNeeded()
+            costs.append((ProcessInfo.processInfo.systemUptime-start)*1000)
+            positions.append(editor.readerScroll.contentView.bounds.minY)
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0/120))
+        }
+        costs.sort()
+        print("Native scroll draw cost: median \(costs[90])ms p95 \(costs[171])ms max \(costs[179])ms final \(positions.last!)")
+    }
+}
+
 func auditFileViewer() {
     let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".file-viewer-" + UUID().uuidString)
     try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -4735,11 +4785,15 @@ func auditFileViewer() {
     editor.readerScroll.contentView.scroll(to: NSPoint(x: 0, y: 250))
     let position = editor.readerScroll.contentView.bounds.origin
     let first = source + "\nAn external append.\n"
+    editor.window.lastScroll = ProcessInfo.processInfo.systemUptime
     let handle = try! FileHandle(forWritingTo: file)
     try! handle.seekToEnd(); try! handle.write(contentsOf: Data("\nAn external append.\n".utf8)); try! handle.close()
+    editor.refreshLocalFile()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    precondition(editor.previewSource == source, "Live reload waits for the scroll gesture to settle")
     wait("In-place write reloads", { editor.previewSource == first })
     precondition(editor.reader.selectedRange() == NSRange(location: 40, length: 12))
-    precondition(abs(editor.readerScroll.contentView.bounds.origin.y - position.y) < 1, "Reload preserves scroll")
+    precondition(abs(editor.readerScroll.contentView.bounds.origin.y - position.y) < 1, "Reload preserves scroll: \(position) → \(editor.readerScroll.contentView.bounds.origin)")
     let generation = editor.renderGeneration
     try! Data(first.utf8).write(to: file, options: .atomic)
     RunLoop.main.run(until: Date().addingTimeInterval(0.3))
@@ -4911,6 +4965,23 @@ func auditHTMLReader() {
     precondition(js("document.querySelector('#counter')?.textContent", frame: editor.htmlReader.previewFrame) as? String == "1", "An embedded script cannot open another local file")
     _ = js("document.querySelector('iframe').src='/html-file?source=file%3A%2F%2F%2Fmissing-chart.html'; true")
     wait("Missing local HTML has a visible error", { (js("document.body.textContent", frame: editor.htmlReader.previewFrame) as? String)?.contains("unavailable") == true })
+    _ = js("""
+    window.scrollTo(0,0);
+    window.scrollFixture = height => '<div style="height:'+height+'px">Opening</div><p id="reading-anchor" style="height:500px">Keep this passage</p><div style="height:2000px">Ending</div>';
+    HeyBossHTML.update(document.querySelector('article'),scrollFixture(800));
+    window.scrollTo(0,950);
+    window.anchorTop=document.querySelector('#reading-anchor').getBoundingClientRect().top;
+    HeyBossHTML.update(document.querySelector('article'),scrollFixture(1200));
+    """)
+    precondition(js("Math.abs(document.querySelector('#reading-anchor').getBoundingClientRect().top-anchorTop)<1") as? Bool == true, "Refresh preserves the visible passage when earlier content grows")
+    _ = js("""
+    dispatchEvent(new Event('scroll'));
+    HeyBossHTML.reload('<article>'+scrollFixture(1200)+'<p id="revision">Old update</p></article>');
+    HeyBossHTML.reload('<article>'+scrollFixture(1200)+'<p id="revision">Latest update</p></article>');
+    """)
+    precondition(js("document.querySelector('#revision')===null") as? Bool == true, "Reload does not replace content during scrolling")
+    wait("Latest deferred reload appears", { js("document.querySelector('#revision')?.textContent") as? String == "Latest update" })
+    precondition(js("Math.abs(document.querySelector('#reading-anchor').getBoundingClientRect().top-anchorTop)<1") as? Bool == true, "Deferred reload keeps the reading position")
     print("PASS native HTML reader, local iframes, whole pages, uncapped height, sandbox, scripts, images, checklists, source fidelity, Find and teardown")
 }
 

@@ -6,6 +6,9 @@ const HeyBossHTML = (() => {
   const originals = new WeakMap();
   const sourceOf = node => node.outerHTML ?? node.textContent;
   let serial = 0;
+  let lastScroll = -Infinity, reloadTimer;
+  const scrolling = () => performance.now() - lastScroll < 200;
+  addEventListener('scroll', () => { lastScroll = performance.now(); }, {passive:true,capture:true});
   function theme(root) {
     const css = getComputedStyle(root), global = getComputedStyle(document.documentElement);
     const color = (name, fallback) => global.getPropertyValue(name).trim() || fallback;
@@ -176,6 +179,9 @@ const HeyBossHTML = (() => {
     mount(document);mutations.observe(document.body,{childList:true,subtree:true});
   }
   function update(article, html) {
+    const position = scrollY;
+    const anchor = position > 0 ? [...article.children].find(node => node.getBoundingClientRect().bottom > 0) : null;
+    const top = anchor?.getBoundingClientRect().top;
     const next = document.createElement('template'); next.innerHTML = html;
     const previous = new Map();
     for (const node of article.childNodes) {
@@ -194,13 +200,18 @@ const HeyBossHTML = (() => {
     }
     while (cursor) { const old = cursor; cursor = cursor.nextSibling; old.remove(); }
     mount(article);
+    if (anchor?.isConnected) window.scrollBy(0,anchor.getBoundingClientRect().top-top);
+    else window.scrollTo(0,position);
   }
   function reload(html) {
+    clearTimeout(reloadTimer);
+    // Let the compositor finish the gesture before replacing document content.
+    if (scrolling()) { reloadTimer=setTimeout(()=>reload(html),200); return; }
     const next = new DOMParser().parseFromString(html, 'text/html').querySelector('article');
-    const article = document.querySelector('article'), position = scrollY;
+    const article = document.querySelector('article');
     if (!next || !article) throw new Error('Missing document');
-    update(article,next.innerHTML); window.scrollTo(0, position);
+    update(article,next.innerHTML);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded",start,{once:true}); else start();
-  return {mount,replaceContent,update,reload};
+  return {mount,replaceContent,update,reload,scrolling};
 })();

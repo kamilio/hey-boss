@@ -232,12 +232,12 @@ const HeyBossArtifacts = (() => {
     const editorBody=()=>writingEditor?writingEditor.content():$("#artifact-body").value;
     let refreshing=false;
     async function refreshDocument() {
-      if(!doc?.id||!context||editing||document.hidden||refreshing||$("#artifact-document button[type=submit]:disabled"))return;
+      if(!doc?.id||!context||editing||document.hidden||refreshing||HeyBossHTML.scrolling()||$("#artifact-document button[type=submit]:disabled"))return;
       const current=doc,sequence=generation;
       refreshing=true;
       try {
         const latest=await api(context,{command:"view",id:current.id});
-        if(editing||sequence!==generation||doc!==current||$("#artifact-document button[type=submit]:disabled"))return;
+        if(editing||sequence!==generation||doc!==current||HeyBossHTML.scrolling()||$("#artifact-document button[type=submit]:disabled"))return;
         if(latest.artifact.version===doc.version&&latest.artifact.updated_at===doc.updated_at&&JSON.stringify([latest.artifact.publications,latest.comments,latest.backlinks])===JSON.stringify([doc.publications,doc.result.comments,doc.result.backlinks]))return;
         doc=latest.artifact;doc.result=latest;
         reading(true);status(`Updated · revision ${doc.version}`);
@@ -441,6 +441,8 @@ const HeyBossArtifacts = (() => {
       const inline=preserve?$(".artifact-inline-comment")?.getBoundingClientRect():null;
       const commentError=preserve?$(".artifact-comment-error:not([hidden])")?.textContent:null;
       const scroll=preserve?{left:scrollX,top:scrollY}:null;
+      const passage=scroll?.top>0?[...($("#artifact-reading")?.children||[])].find(node=>node.getBoundingClientRect().bottom>0):null;
+      const passageTop=passage?.getBoundingClientRect().top;
       const highlight=inline?CSS.highlights?.get("artifact-comment-selection")?.values().next().value:null;
       const selected=highlight?{text:highlight.toString(),range:highlight}:null;
       $("#artifact-reading #artifact-comment-form")?.remove();
@@ -622,6 +624,7 @@ const HeyBossArtifacts = (() => {
           const input=focused.reply?$(`[data-reply="${focused.reply}"] textarea`):field;
           if(input){if(focused.reply)input.closest("details").open=true;input.focus({preventScroll:true});input.setSelectionRange(focused.start,focused.end,focused.direction);}
         }
+        if(passage?.isConnected)scroll.top=scrollY+passage.getBoundingClientRect().top-passageTop;
         window.scrollTo(scroll);
       });
     }
