@@ -170,6 +170,11 @@ Only listed IDs can reach this account, including through explicit routes and pi
 connections. The prefix is removed before forwarding. No upstream model catalog is
 queried. Each host must have access to the secret through its own Hey Boss identity.
 
+For services without Keychain access, export the key on each host with
+`hey-boss secrets get poe/api-key --file ~/.hey-boss/proxy/poe-api-key` and use
+`credential: 'sh://cat "$HOME/.hey-boss/proxy/poe-api-key"'`. The export is owner-only;
+repeat it when rotating the key.
+
 Add another ID to `models`, then run `hey-proxy configure-pi`. Pi gets exactly those
 Poe models with Chat Completions selected; existing non-Poe models are preserved.
 Removing an ID also removes it from Pi on the next setup. Proxy routing reloads
