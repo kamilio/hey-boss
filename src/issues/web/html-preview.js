@@ -9,6 +9,39 @@ const HeyBossHTML = (() => {
   let lastScroll = -Infinity, reloadTimer;
   const scrolling = () => performance.now() - lastScroll < 200;
   addEventListener('scroll', () => { lastScroll = performance.now(); }, {passive:true,capture:true});
+  let wheelMotion;
+  function cancelWheel() {
+    if (wheelMotion) cancelAnimationFrame(wheelMotion.frame);
+    wheelMotion = null;
+  }
+  // Called only for coarse native wheel events; trackpad events stay in WebKit.
+  function wheel(delta, x, y) {
+    let target = document.elementFromPoint(x,y);
+    while (target && target !== document.scrollingElement) {
+      const style = getComputedStyle(target);
+      const canMove = delta < 0 ? target.scrollTop > 0 : target.scrollTop + target.clientHeight < target.scrollHeight - 1;
+      if (canMove && /^(auto|scroll)$/.test(style.overflowY)) break;
+      target = target.parentElement;
+    }
+    target ??= document.scrollingElement;
+    if (!target) return;
+    if (wheelMotion?.target !== target) cancelWheel();
+    if (!wheelMotion) wheelMotion = {target, destination:target.scrollTop, position:target.scrollTop, time:performance.now(), direction:Math.sign(delta), frame:0};
+    const motion = wheelMotion;
+    if (motion.direction !== Math.sign(delta)) motion.destination = motion.position = target.scrollTop;
+    motion.direction = Math.sign(delta);
+    motion.destination = Math.max(0,Math.min(target.scrollHeight-target.clientHeight,motion.destination+delta));
+    if (motion.frame) return;
+    function frame(now) {
+      const remaining = motion.destination-motion.position;
+      motion.position += Math.abs(remaining) < .25 ? remaining : remaining * (1-Math.exp(-(now-motion.time)/35));
+      motion.time = now; lastScroll = now;
+      target.scrollTop = motion.position;
+      if (Math.abs(motion.destination-motion.position) < .25) { target.scrollTop = motion.destination; wheelMotion = null; }
+      else motion.frame = requestAnimationFrame(frame);
+    }
+    motion.frame = requestAnimationFrame(frame);
+  }
   function theme(root) {
     const css = getComputedStyle(root), global = getComputedStyle(document.documentElement);
     const color = (name, fallback) => global.getPropertyValue(name).trim() || fallback;
@@ -223,5 +256,5 @@ const HeyBossHTML = (() => {
     update(article,next.innerHTML);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded",start,{once:true}); else start();
-  return {mount,replaceContent,update,reload,scrolling};
+  return {mount,replaceContent,update,reload,scrolling,wheel,cancelWheel};
 })();

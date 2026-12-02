@@ -7049,10 +7049,39 @@ final class ArtifactMarkdownText: ArtifactDocumentText {
 final class ArtifactEditorWindow: NSWindow {
     var command: ((String, Bool) -> Bool)?
     var lastScroll: TimeInterval = 0
+    weak var webScrollView: WKWebView?
+    private var smoothingWheel = false
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .scrollWheel { lastScroll = ProcessInfo.processInfo.systemUptime }
+        if event.type == .leftMouseDown || event.type == .keyDown { cancelWheel() }
+        if event.type == .scrollWheel {
+            lastScroll = ProcessInfo.processInfo.systemUptime
+            if let view = webScrollView, !view.isHiddenOrHasHiddenAncestor,
+               view.bounds.contains(view.convert(event.locationInWindow, from: nil)),
+               !event.hasPreciseScrollingDeltas, event.momentumPhase.isEmpty,
+               event.scrollingDeltaX == 0, event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty,
+               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let cg = event.cgEvent {
+                let pixels = cg.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+                if pixels != 0 {
+                    let point = view.convert(event.locationInWindow, from: nil)
+                    smoothingWheel = true
+                    view.callAsyncJavaScript("HeyBossHTML.wheel(delta, x, y)", arguments: ["delta": -Double(pixels), "x": point.x, "y": view.isFlipped ? point.y : view.bounds.height - point.y], in: nil, in: .page) { [weak self] result in
+                        if case .failure = result { self?.sendUnsmoothedWheel(event) }
+                    }
+                    return
+                }
+            }
+            cancelWheel()
+        }
         super.sendEvent(event)
     }
+    private func sendUnsmoothedWheel(_ event: NSEvent) { super.sendEvent(event) }
+    private func cancelWheel() {
+        guard smoothingWheel else { return }
+        smoothingWheel = false
+        webScrollView?.evaluateJavaScript("HeyBossHTML.cancelWheel()", completionHandler: nil)
+    }
+    override func orderOut(_ sender: Any?) { cancelWheel(); super.orderOut(sender) }
+    override func resignKey() { cancelWheel(); super.resignKey() }
     override func newWindowForTab(_ sender: Any?) { _ = command?("n", false) }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -12425,7 +12454,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         if let web = node.web {
             guard previewing else { previewSource = nil; return }
             readerScroll.isHidden = true; htmlReader.container.isHidden = !previewing
-            htmlReader.load(web); previewSource = source
+            htmlReader.load(web); window.webScrollView = htmlReader.view; previewSource = source
             if previewing { window.makeFirstResponder(htmlReader.view) }
             return
         }
