@@ -8415,6 +8415,7 @@ final class ConversationCaption: NSPanel {
         panel.title = "Reply image"; panel.level = level; panel.hidesOnDeactivate = false
         panel.collectionBehavior = collectionBehavior
         panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = true
+        panel.isMovableByWindowBackground = true
         panel.appearance = NSAppearance(named: .darkAqua); panel.contentView = media
         return panel
     }()
