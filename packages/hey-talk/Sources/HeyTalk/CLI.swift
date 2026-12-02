@@ -28,6 +28,7 @@ enum CLI {
     hey-talk speech [on|off|add BUNDLE_ID|remove BUNDLE_ID]  Hyper+T toggles mode
     hey-talk speech target [--json]           Inspect the selected/hovered paragraph
     hey-talk speech catch-up [THREAD_LINK]    Talk with T3, or hear a Slack/Obsidian recap
+    hey-talk speech catch-up --document      Recap stdin JSON: id, title, text; then talk
     hey-talk speech play|pause|stop           Read aloud · Hyper+S toggles playback
     hey-talk enter-exceptions [add|remove BUNDLE_ID]  Apps that never receive Enter
     hey-talk enter-exceptions sites [add|remove HOST]  Websites that never receive Enter
@@ -105,6 +106,20 @@ enum CLI {
             let values = Array(args.dropFirst())
             try SpeechSettings.validate(values)
             request["arguments"] = values
+            if values == ["catch-up", "--document"] {
+                var data = Data()
+                while data.count <= 1_000_000 {
+                    let chunk = try FileHandle.standardInput.read(upToCount: 1_000_001 - data.count) ?? Data()
+                    if chunk.isEmpty { break }
+                    data.append(chunk)
+                }
+                guard data.count <= 1_000_000,
+                      let document = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw TalkError("Provide document JSON up to 1 MB on stdin.")
+                }
+                _ = try CatchUpSource.document(document)
+                request["document"] = document
+            }
             if values == ["catch-up"], let thread = ProcessInfo.processInfo.environment["T3CODE_THREAD_ID"] {
                 let idFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".t3/userdata/environment-id")
                 let environment = try String(contentsOf: idFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)

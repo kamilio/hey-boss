@@ -153,6 +153,8 @@ In an open T3 thread or Slack conversation, tap **B** on the 8BitDo Micro or cho
 
 In Obsidian, tap **B** or choose **Catch Up** to hear a comprehensive spoken recap of the active Markdown note. Hey Talk sends that note, including current edits, to Hey Proxy. Tap **B** again on the same note to pause or resume; switch notes and tap **B** for a new recap. Enable **Settings → General → Command line interface** in Obsidian to use this feature.
 
+In the Hey Boss document viewer, the **Read Aloud** headphones icon uses the same Catch Up flow, including for local files and HTML previews. It sends the open document’s current text, then starts a conversation after the recap. Click again to pause or resume. CLI callers can pipe a JSON object with `id`, `title`, and `text` into `hey-talk speech catch-up --document`.
+
 In T3, hover over a paragraph for a faint glass outline and a small **Listen**
 capsule fixed beside the paragraph. The whole capsule is clickable and brightens
 under the pointer. A generous hover area bridges the paragraph and capsule, with

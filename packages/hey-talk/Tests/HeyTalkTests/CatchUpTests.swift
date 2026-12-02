@@ -2,6 +2,17 @@ import XCTest
 @testable import HeyTalk
 
 final class CatchUpTests: XCTestCase {
+    func testViewerDocumentUsesItsSnapshotAndKeepsPlaybackAcrossEdits() async throws {
+        try SpeechSettings.validate(["catch-up", "--document"])
+        let source = try CatchUpSource.document(["id": "file:///notes/Plan.md", "title": "Plan", "text": "# Current draft\n\n<iframe src=\"chart.html\"></iframe>"])
+        let passage = try await source.passage()
+        XCTAssertEqual(passage.note, "Plan\n\n# Current draft\n\n<iframe src=\"chart.html\"></iframe>")
+        XCTAssertTrue(source.sameLocation(as: .document(id: "file:///notes/Plan.md", title: "Renamed", text: "Edited")))
+        XCTAssertFalse(source.sameLocation(as: .document(id: "file:///archive/Plan.md", title: "Plan", text: "Edited")))
+        XCTAssertFalse(source.sameLocation(as: nil))
+        XCTAssertThrowsError(try CatchUpSource.document(["id": "note", "title": "Empty", "text": " \n"]))
+        XCTAssertThrowsError(try CatchUpSource.document(["title": "Missing identity", "text": "Draft"]))
+    }
     func testExplicitThreadKeepsEnvironmentAndRejectsOtherLinks() throws {
         let environment = "00000000-0000-0000-0000-000000000001"
         let link = "t3code://threads/\(environment)/voice-thread"

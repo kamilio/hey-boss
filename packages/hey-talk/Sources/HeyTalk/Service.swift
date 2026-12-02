@@ -240,9 +240,10 @@ final class TalkService: NSObject, NSApplicationDelegate {
             catch { speech.onNotice?(error.localizedDescription) }
         }
     }
-    @MainActor private func startCatchUp(link: String? = nil) async throws {
+    @MainActor private func startCatchUp(link: String? = nil, document: [String: Any]? = nil) async throws {
         let source: CatchUpSource
-        if let link { source = try CatchUpSource.thread(link) }
+        if let document { source = try CatchUpSource.document(document) }
+        else if let link { source = try CatchUpSource.thread(link) }
         else { source = try await CatchUpSource.current() }
         try await speech.catchUp(source: source) { [weak self] recap, update in
             let thread: String?
@@ -798,8 +799,14 @@ final class TalkService: NSObject, NSApplicationDelegate {
                     }
                     return
                 case "catch-up":
+                    let document: [String: Any]?
+                    if args == ["catch-up", "--document"] {
+                        guard let value = request["document"] as? [String: Any] else { throw TalkError("Missing Catch Up document.") }
+                        _ = try CatchUpSource.document(value)
+                        document = value
+                    } else { document = nil }
                     Task { @MainActor in
-                        do { try await startCatchUp(link: request["thread"] as? String ?? (args.count == 2 ? args[1] : nil)); reply(["ok": true, "speech": speech.status]) }
+                        do { try await startCatchUp(link: request["thread"] as? String ?? (args.count == 2 ? args[1] : nil), document: document); reply(["ok": true, "speech": speech.status]) }
                         catch { speech.onNotice?(error.localizedDescription); reply(failure(error.localizedDescription)) }
                     }
                     return

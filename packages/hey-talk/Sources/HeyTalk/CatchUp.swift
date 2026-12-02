@@ -4,6 +4,16 @@ import TalkCore
 
 enum CatchUpSource: Equatable {
     case t3(environment: String, thread: String), slack(URL), obsidian(ObsidianNote)
+    case document(id: String, title: String, text: String)
+
+    static func document(_ value: [String: Any]) throws -> Self {
+        guard let id = value["id"] as? String, !id.isEmpty,
+              let title = value["title"] as? String,
+              let text = value["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw TalkError("Catch Up needs a document with an id, title, and nonempty text.")
+        }
+        return .document(id: id, title: title, text: text)
+    }
 
     static func thread(_ value: String) throws -> Self {
         guard let prefix = ["t3code://threads/", "t3code://app/#/"].first(where: value.hasPrefix) else { throw TalkError("Expected a T3 thread link.") }
@@ -35,6 +45,7 @@ enum CatchUpSource: Equatable {
     }
 
     func sameLocation(as other: Self?) -> Bool {
+        if case let .document(id, _, _) = self, case let .document(previous, _, _) = other { return id == previous }
         if case let .obsidian(note) = self, case let .obsidian(previous) = other {
             return note.vault == previous.vault && note.path == previous.path
         }
@@ -46,6 +57,7 @@ enum CatchUpSource: Equatable {
         case let .t3(environment, thread): return try await T3Server.shared.catchUp(thread, environment: environment)
         case let .obsidian(note): return SpokenRecap(note: try note.recapText())
         case let .slack(route): return try await SlackTools.catchUp(route, call: SlackAPI().call)
+        case let .document(_, title, text): return SpokenRecap(note: title + "\n\n" + text)
         }
     }
 }

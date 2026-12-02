@@ -3630,7 +3630,7 @@ func auditArtifactLibrary() {
     wait { editor.documents.count == 2 && editor.projectPicker.numberOfItems == 2 }
     precondition(!editor.gallery.isHidden && editor.page.isHidden, "Home displays documents instead of a blank editor")
     precondition(editor.libraryScroll.isHidden && editor.libraryHeader.isHidden, "The library lists each document once")
-    precondition(editor.window.toolbar!.items.allSatisfy { !["outline", "format", "sharing", "reading"].contains($0.itemIdentifier.rawValue) }, "The library omits document-only controls")
+    precondition(editor.window.toolbar!.items.allSatisfy { !["outline", "format", "sharing", "catch-up", "reading"].contains($0.itemIdentifier.rawValue) }, "The library omits document-only controls")
     precondition(editor.documents[0].preview?.contains("calm space") == true, "List previews reach the native gallery without per-document reads")
     precondition(Calendar.current.component(.year, from: editor.documents[0].updatedDate!) == 2026, "Artifact timestamps use milliseconds")
     editor.moreDocuments()
@@ -3995,7 +3995,7 @@ func auditArtifactEditor() {
     editor.imageFailure = nil
     wait { !editor.session.dirty && !editor.session.saving }
     precondition(editor.focusMode && editor.split.splitViewItems[0].isCollapsed)
-    precondition(editor.window.toolbar?.items.count == 8 && editor.titleField.isDescendant(of: editor.window.contentView!) == false, "Document controls belong to the native window toolbar")
+    precondition(editor.window.toolbar?.items.count == 9 && editor.titleField.isDescendant(of: editor.window.contentView!) == false, "Document controls belong to the native window toolbar")
     editor.window.makeFirstResponder(editor.text)
     editor.text.setSelectedRange(NSRange(location: 2, length: 6))
     precondition(editor.command("b", shift: false))
@@ -4724,6 +4724,9 @@ func auditFileViewer() {
         precondition(condition(), label)
     }
     wait("Initial preview", { editor.previewSource == source })
+    precondition(editor.catchUpButton.isEnabled && editor.catchUpButton.action == #selector(NativeArtifactEditor.catchUp))
+    precondition(editor.window.toolbar!.items.contains { $0 === editor.catchUpButton })
+    precondition(editor.catchUpDocument == ["id": file.absoluteString, "title": "Notes with spaces", "text": source])
     editor.window.makeKeyAndOrderFront(nil)
     precondition(editor.focusMode && !editor.window.toolbar!.items.contains { $0.itemIdentifier.rawValue == "library" })
     editor.toggleFocus(); editor.showLibrary(); editor.newDocument()
@@ -4759,6 +4762,7 @@ func auditFileViewer() {
     editor.text.insertText("My unsaved draft", replacementRange: NSRange(location: 0, length: 0))
     editor.session.timer?.invalidate()
     let draft = editor.text.string
+    precondition(editor.catchUpDocument["text"] == draft && editor.catchUpButton.isEnabled, "Catch Up includes current edits")
     try! Data("# Changed elsewhere\n".utf8).write(to: file, options: .atomic)
     wait("Dirty draft detects conflict", { editor.session.failure != nil })
     precondition(editor.text.string == draft && editor.session.dirty, "Reload must never overwrite a draft")
@@ -4809,6 +4813,7 @@ func auditHTMLReader() {
     wait("Document opens", { editor.session.ready })
     editor.window.makeKeyAndOrderFront(nil); precondition(editor.previewing)
     wait("Web reader loads", { editor.htmlReader.loaded && editor.htmlReader.previewFrame != nil })
+    precondition(editor.catchUpButton.isEnabled && editor.catchUpDocument["text"] == source, "HTML preview keeps Catch Up available")
     var ready = false
     let deadline = Date().addingTimeInterval(20)
     while !ready && Date() < deadline {
@@ -4960,7 +4965,7 @@ func auditSpokenReview(_ id: String) {
         precondition(ready(), "\(label): \(editor.status.stringValue)")
     }
     wait("load") { editor.session.ready }
-    precondition(editor.previewing && editor.reviewButton.title == "Read Aloud")
+    precondition(editor.previewing && editor.reviewButton.title == "Spoken comments")
     wait("render") { !editor.reviewButton.isHidden && editor.reviewButton.isEnabled }
     precondition(editor.micIcon.isHidden && editor.micLabel.isHidden, "Idle reader has no microphone indicator")
     // Time the handoff from the end of one passage to the start of playback
@@ -5143,7 +5148,7 @@ func auditSpokenReview(_ id: String) {
     silent.position = (reopened.reader.string as NSString).length
     silent.readNext()
     wait("close microphone at silent ending") { reopened.review == nil }
-    precondition(reopened.reviewButton.title == "Read Aloud" && reopened.micIcon.isHidden && reopened.micLabel.isHidden)
+    precondition(reopened.reviewButton.title == "Spoken comments" && reopened.micIcon.isHidden && reopened.micLabel.isHidden)
     let passage = (reopened.reader.string as NSString).range(of: "First passage.")
     reopened.reader.setSelectedRange(passage)
     reopened.window.orderFront(nil); reopened.window.contentView?.layoutSubtreeIfNeeded()

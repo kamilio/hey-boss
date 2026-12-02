@@ -11429,7 +11429,9 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     let scroll = NSScrollView()
     let readerScroll = NSScrollView()
     let htmlReader = ArtifactHTMLReader()
-    let reviewButton = NSButton(title: "Read Aloud", target: nil, action: nil)
+    let reviewButton = NSButton(title: "Spoken comments", target: nil, action: nil)
+    let catchUpButton = NSToolbarItem(itemIdentifier: .init("catch-up"))
+    var startingCatchUp = false
     let commentsButton = NSButton(title: "Comments", target: nil, action: nil)
     let reviewBar = NSStackView()
     let micLabel = NSTextField(labelWithString: "")
@@ -11582,7 +11584,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         recovery.target = self; recovery.action = #selector(exportCopy); recovery.toolTip = "Export your current text as Markdown (⌘⇧S)"
         reload.target = self; reload.action = #selector(reloadDocument); reload.toolTip = "Load the latest saved revision; a recovery copy keeps unsent edits"
         reviewButton.target = self; reviewButton.action = #selector(playReview); reviewButton.imagePosition = .imageLeading
-        reviewButton.toolTip = "Read aloud. Speak to pause and comment on the highlighted passage."
+        reviewButton.toolTip = "Annotate aloud. Speak to pause and comment on the highlighted passage."
         commentsButton.target = self; commentsButton.action = #selector(showReviewComments)
         reviewButton.isHidden = true; commentsButton.isHidden = true
         reviewButton.bezelStyle = .accessoryBar; reviewButton.controlSize = .small
@@ -11651,8 +11653,8 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         scrollObserver = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in self?.highlightVisible() }
     }
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        if quickView { return [.init("document-title"), .flexibleSpace, .init("outline"), .init("format"), .init("reading")] }
-        return [.init("library"), .sidebarTrackingSeparator, .init("document-title"), .flexibleSpace, .init("outline"), .init("format"), .init("sharing"), .init("reading")]
+        if quickView { return [.init("document-title"), .flexibleSpace, .init("outline"), .init("format"), .init("catch-up"), .init("reading")] }
+        return [.init("library"), .sidebarTrackingSeparator, .init("document-title"), .flexibleSpace, .init("outline"), .init("format"), .init("sharing"), .init("catch-up"), .init("reading")]
     }
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { toolbarDefaultItemIdentifiers(toolbar) }
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
@@ -11675,6 +11677,13 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             outline.label = "Outline"; outline.image = NSImage(systemSymbolName: "list.bullet", accessibilityDescription: "Document outline")
             outline.showsIndicator = false; outline.toolTip = "Jump to a heading"; outline.menu = NSMenu(title: "Outline")
             return outline
+        case "catch-up":
+            catchUpButton.label = "Read Aloud"
+            catchUpButton.image = NSImage(systemSymbolName: "headphones", accessibilityDescription: "Read Aloud with Catch Up")
+            catchUpButton.target = self; catchUpButton.action = #selector(catchUp)
+            catchUpButton.toolTip = "Read Aloud with Catch Up, then talk about this document"
+            catchUpButton.autovalidates = false
+            return catchUpButton
         case "sharing":
             let item = NSToolbarItem(itemIdentifier: identifier); item.label = "Sync"
             item.image = NSImage(systemSymbolName: "arrow.triangle.2.circlepath", accessibilityDescription: "Sync artifact")
@@ -11875,6 +11884,41 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     var sharedReview: Bool {
         previewing && gallery.isHidden && session.launch.file == nil && !(session.launch.id ?? "").isEmpty
     }
+    var catchUpDocument: [String: String] {
+        let id = session.launch.file.map { URL(fileURLWithPath: $0).absoluteString } ?? session.journal.absoluteString
+        return ["id": id, "title": titleField.stringValue, "text": text.string]
+    }
+    @objc func catchUp() {
+        guard catchUpButton.isEnabled, gallery.isHidden, session.ready else { return }
+        let document = catchUpDocument
+        endReview()
+        startingCatchUp = true; updateStatus()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result<Void, Error> {
+                let data = try JSONSerialization.data(withJSONObject: document)
+                guard data.count <= 1_000_000 else { throw StorageError(description: "Catch Up supports documents up to 1 MB.") }
+                let process = Process(), input = Pipe(), output = Pipe()
+                process.executableURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/hey-talk")
+                process.arguments = ["speech", "catch-up", "--document", "--json"]
+                process.standardInput = input; process.standardOutput = output; process.standardError = output
+                defer {
+                    try? input.fileHandleForWriting.close(); try? output.fileHandleForReading.close()
+                }
+                try process.run()
+                try input.fileHandleForWriting.write(contentsOf: data); try input.fileHandleForWriting.close()
+                let response = try readScannerOutput(output.fileHandleForReading); process.waitUntilExit()
+                let value = (try? JSONSerialization.jsonObject(with: response)) as? [String: Any]
+                guard process.terminationStatus == 0, value?["ok"] as? Bool == true else {
+                    throw StorageError(description: value?["error"] as? String ?? "Couldn’t start Catch Up. Check that Hey Talk is installed and up to date.")
+                }
+            }
+            onMain {
+                guard let self else { return }
+                self.startingCatchUp = false; self.updateStatus()
+                if case .failure(let error) = result { self.status.stringValue = error.localizedDescription; self.status.textColor = .systemRed }
+            }
+        }
+    }
     var spokenDraft: URL {
         // Newly created notes can reopen with a different editor recovery ID.
         let key = [session.launch.project, session.launch.host ?? "", session.launch.id ?? ""].joined(separator: "\0")
@@ -11888,7 +11932,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         commentsButton.isHidden = !sharedReview
         micIcon.isHidden = reviewButton.isHidden || review == nil; micLabel.isHidden = micIcon.isHidden
         reviewButton.isEnabled = review != nil || (!postingSpoken && !session.dirty && previewSource == text.string && !reader.string.isEmpty)
-        reviewButton.title = review != nil ? "Stop" : pendingSpoken != nil ? "Retry comment" : "Read Aloud"
+        reviewButton.title = review != nil ? "Stop" : pendingSpoken != nil ? "Retry comment" : "Spoken comments"
         reviewButton.image = NSImage(systemSymbolName: review != nil ? "stop.fill" : pendingSpoken != nil ? "arrow.clockwise" : "play.fill", accessibilityDescription: nil)
     }
     func showMic(_ text: String, _ symbol: String, _ color: NSColor) {
@@ -11986,6 +12030,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         commentsButton.title = selectedBodyRange.length > 0 && htmlReader.document == nil ? "Comment on selection" : "Comments"
     }
     func updateStatus() {
+        catchUpButton.isEnabled = gallery.isHidden && session.ready && !startingCatchUp && bodyByteCount > 0
         window.toolbar?.items.first { $0.itemIdentifier.rawValue == "sharing" }?.isEnabled = gallery.isHidden && session.ready && !session.dirty && !syncingPublication && session.launch.file == nil && session.launch.id != nil
         updateReviewControls()
         window.title = session.title
@@ -12423,7 +12468,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
     func setDocumentControls(_ enabled: Bool) {
         libraryScroll.isHidden = !enabled; libraryHeader.isHidden = !enabled; librarySpacer.isHidden = enabled
         if let toolbar = window.toolbar {
-            let controls = ["outline", "format", "sharing", "reading"]
+            let controls = ["outline", "format", "sharing", "catch-up", "reading"]
             if enabled {
                 for identifier in toolbarDefaultItemIdentifiers(toolbar) where controls.contains(identifier.rawValue) && !toolbar.items.contains(where: { $0.itemIdentifier == identifier }) {
                     toolbar.insertItem(withItemIdentifier: identifier, at: toolbar.items.count)
@@ -12433,6 +12478,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             }
         }
         modeControl.isEnabled = enabled; outline.isEnabled = enabled
+        catchUpButton.isEnabled = enabled && session.ready && !startingCatchUp && bodyByteCount > 0
         window.toolbar?.items.first { $0.itemIdentifier.rawValue == "sharing" }?.isEnabled = enabled && !session.dirty && !syncingPublication && session.launch.file == nil && session.launch.id != nil
         window.toolbar?.items.first { $0.itemIdentifier.rawValue == "format" }?.isEnabled = enabled
     }
