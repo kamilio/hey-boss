@@ -20,15 +20,15 @@ fn configured_artifact_publishers_track_manual_automatic_failed_and_uncertain_up
 set -eu
 root=$(dirname "$0")
 printf '%s\n' "$1" >> "$root/calls"
-if test "$1" != read; then test -f "$2"; cp "$2" "$root/upload.md"; fi
+if test "$1" != read; then test -f "$2"; cp "$2" "$root/upload.md"; printf '%s' "$3" > "$root/audience"; fi
 if test -f "$root/fail"; then echo 'Notion unavailable' >&2; exit 1; fi
 printf '{"id":"remote","url":"https://example.com/document","version":"v1"}'
 "#,
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-    let provider = json!({"command":script,"audience":"private","content":"artifact","auto_sync":false,
-        "create":["create","{source}"],"read":["read","{id}"],"update":["update","{source}","{id}","{version}"],
+    let mut provider = json!({"command":script,"audience":"organization","content":"artifact","auto_sync":false,
+        "create":["create","{source}","{audience}"],"read":["read","{id}"],"update":["update","{source}","{audience}","{id}","{version}"],
         "fields":{"id":"/id","url":"/url","version":"/version"}});
     let mut page = provider.clone();
     page["content"] = json!("page");
@@ -90,12 +90,30 @@ printf '{"id":"remote","url":"https://example.com/document","version":"v1"}'
         fs::read_to_string(root.join("upload.md")).unwrap(),
         "First revision"
     );
+    assert_eq!(
+        fs::read_to_string(root.join("audience")).unwrap(),
+        "organization"
+    );
+    provider["audience"] = json!("private");
+    fs::write(
+        root.join("publishing.yaml"),
+        serde_json::to_vec(&json!({"notion":provider,"pages":page})).unwrap(),
+    )
+    .unwrap();
     let edited = run(json!({"command":"edit","id":id,"body":"Second revision","if_version":1}));
     assert_eq!(edited["artifact"]["publications"][0]["synced"], false);
     assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "create\n");
     assert_eq!(
         run(json!({"command":"sync","id":id}))["artifact"]["publications"][0]["synced"],
         true
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("audience")).unwrap(),
+        "organization"
+    );
+    assert_eq!(
+        call(json!({"command":"share","id":id,"provider":"notion","audience":"private"}))["ok"],
+        false
     );
     run(json!({"command":"share","id":id,"provider":"notion","auto_sync":true}));
     let automatic = run(json!({"command":"edit","id":id,"title":"Renamed","if_version":2}));
@@ -149,6 +167,26 @@ printf '{"id":"remote","url":"https://example.com/document","version":"v1"}'
             json!({"command":"share","id":other,"provider":"notion","link":"https://example.com/document"})
         )["artifact"]["publications"][0]["synced"],
         true
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("audience")).unwrap(),
+        "private"
+    );
+    let selected =
+        run(json!({"command":"create","title":"Organization","body":"Shared explicitly"}));
+    let selected = &selected["artifact"]["id"];
+    assert_eq!(
+        run(json!({"command":"share","id":selected,"provider":"notion","audience":"organization"}))
+            ["artifact"]["publications"][0]["audience"],
+        "organization"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("audience")).unwrap(),
+        "organization"
+    );
+    assert_eq!(
+        call(json!({"command":"share","id":selected,"provider":"notion","audience":"public"}))["ok"],
+        false
     );
     let private = run(
         json!({"command":"create","title":"Private","body":"![Private](/attachments/f-secret)"}),

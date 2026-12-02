@@ -124,14 +124,19 @@ notion:
   content: artifact
   auto_sync: false
   command: node /absolute/path/to/hey-boss/tools/notion-publisher.mjs
-  audience: private
-  create: [create, '{source}', '{name}']
+  audience: organization
+  create: [create, '{source}', '{name}', '{audience}']
   read: [read, '{id}']
-  update: [update, '{source}', '{name}', '{id}', '{version}']
+  update: [update, '{source}', '{name}', '{id}', '{version}', '{audience}']
   fields: {id: /id, url: /url, version: /version}
 ```
 
-The adapter uses the installed `wire` CLI and its Notion login. It uploads with
+The adapter uses the installed `wire` CLI and its Notion login, including Wire
+installed alongside its Node runtime when the service has a minimal PATH.
+**Access** defaults to organization sharing: workspace members can view the page.
+Choose private for a new page visible only to you. Linking an existing page keeps
+its access; organization sharing adds workspace access. Saved publications retain
+their access choice on later syncs. Change existing access in Notion. It uploads with
 `wire sync`, retains a stable URL, and rejects updates if the remote Markdown
 changed. Review remote edits before relinking with `--link` to replace them.
 A failed first upload is never created again automatically; recover its Notion

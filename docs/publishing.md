@@ -81,7 +81,7 @@ Replication reuses hey-boss's existing [cr-sqlite engine](../packages/hey-boss-s
 Providers run separately installed CLIs; no hosting SDK or credentials are bundled.
 Configure them in `~/.hey-boss/publishing.yaml` (a private fleet uses its state
 folder). Commands use the existing bounded utility runner. Arguments are passed
-literally; `{source}`, `{name}`, `{id}`, and `{version}` replace whole arguments.
+literally; `{source}`, `{name}`, `{id}`, `{version}`, and `{audience}` replace whole arguments.
 Response fields are JSON pointers into the CLI's JSON output.
 
 ```yaml

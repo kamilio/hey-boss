@@ -83,6 +83,9 @@ enum Action {
         /// Upload future saved edits automatically (defaults to provider config).
         #[arg(long, action = clap::ArgAction::Set)]
         auto_sync: Option<bool>,
+        /// Access for a new publication (defaults to provider config).
+        #[arg(long, value_parser = ["private", "organization"])]
+        audience: Option<String>,
     },
     /// Upload pending changes to saved external publications.
     Sync {
@@ -265,11 +268,13 @@ pub fn run(options: &Options) -> Result<()> {
             provider,
             link,
             auto_sync,
+            audience,
         } => Operation::Share {
             id: id.clone(),
             provider: provider.clone(),
             link: link.clone(),
             auto_sync: *auto_sync,
+            audience: audience.clone(),
         },
         Action::Sync { id } => Operation::Sync { id: id.clone() },
         Action::Rpc => {

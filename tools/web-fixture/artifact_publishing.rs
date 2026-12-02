@@ -10,7 +10,7 @@ fn artifact_publishing_share_open_and_sync() {
     let script = root.join("publisher.sh");
     fs::write(&script, "#!/bin/sh\nif test -f \"$(dirname \"$0\")/fail\"; then echo 'Notion unavailable' >&2; exit 1; fi\nprintf '{\"id\":\"remote\",\"url\":\"https://example.com/plan\",\"version\":\"1\"}'\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::write(root.join("publishing.yaml"),json!({"notion":{"content":"artifact","auto_sync":false,"audience":"private","command":script,"create":["create","{source}"],"read":["read","{id}"],"update":["update","{source}"],"fields":{"id":"/id","url":"/url","version":"/version"}}}).to_string()).unwrap();
+    fs::write(root.join("publishing.yaml"),json!({"notion":{"content":"artifact","auto_sync":false,"audience":"organization","command":script,"create":["create","{source}","{audience}"],"read":["read","{id}"],"update":["update","{source}","{audience}"],"fields":{"id":"/id","url":"/url","version":"/version"}}}).to_string()).unwrap();
     let created = run(f.command(&[
         "artifact",
         "create",
@@ -33,6 +33,7 @@ fn artifact_publishing_share_open_and_sync() {
     p.eval("document.querySelector('#artifact-share').click()")
         .unwrap();
     p.wait("document.querySelector('.artifact-share-dialog select')?.value==='notion' && !document.querySelector('.artifact-share-dialog [type=submit]').disabled");
+    assert_eq!(p.eval("!document.querySelector('[data-access]').hidden && document.querySelector('[name=audience]').value==='organization'").unwrap(), true);
     for width in [1440, 390, 320] {
         p.command(
             "Emulation.setDeviceMetricsOverride",

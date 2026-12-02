@@ -43,7 +43,7 @@ pub(super) fn execute(db: &Connection, project: &Project, operation: &Operation)
         Operation::Providers => {
             let providers: Vec<_> = publishing::providers()?.into_iter()
                 .filter(|(_,p)| p.content == Content::Artifact)
-                .map(|(name,p)| json!({"name":name,"audience":p.audience,"auto_sync":p.automatic()})).collect();
+                .map(|(name,p)| json!({"name":name,"audience":p.audience,"auto_sync":p.automatic(),"select_audience":p.selects_audience()})).collect();
             Ok(json!({"ok":true,"providers":providers,"config":publishing::config_path()?}))
         }
         Operation::Share {
@@ -51,6 +51,7 @@ pub(super) fn execute(db: &Connection, project: &Project, operation: &Operation)
             provider,
             link,
             auto_sync,
+            audience,
         } => {
             let configured = publishing::providers()?;
             let definition = configured
@@ -69,6 +70,7 @@ pub(super) fn execute(db: &Connection, project: &Project, operation: &Operation)
                 definition,
                 link.as_deref(),
                 *auto_sync,
+                audience.as_deref(),
             )?;
             artifacts::view(db, project, id)
         }
@@ -88,6 +90,7 @@ fn share(
     definition: &Provider,
     link: Option<&str>,
     auto_sync: Option<bool>,
+    audience: Option<&str>,
 ) -> Result<()> {
     definition.validate()?;
     if definition.content != Content::Artifact {
@@ -118,6 +121,23 @@ fn share(
         .unwrap()
         .iter()
         .find(|p| p["provider"] == provider);
+    if audience.is_some_and(|a| a != definition.audience) && !definition.selects_audience() {
+        return Err(Error::invalid(
+            "This publisher does not support choosing access",
+        ));
+    }
+    if let Some(saved) = existing.filter(|p| p["remote_id"] != "") {
+        if audience.is_some_and(|a| saved["audience"] != a) {
+            return Err(Error::invalid(
+                "Change access for an existing publication in the destination service",
+            ));
+        }
+    }
+    let mut definition = definition.clone();
+    definition.audience = audience
+        .or_else(|| existing.and_then(|p| p["audience"].as_str()))
+        .unwrap_or(&definition.audience)
+        .to_owned();
     let automatic = auto_sync
         .or_else(|| existing.and_then(|p| p["auto_sync"].as_bool()))
         .unwrap_or_else(|| definition.automatic());
@@ -141,7 +161,7 @@ fn share(
         let remote = definition.run(&definition.read, Path::new(""), title, link, "")?;
         db.execute("INSERT INTO artifact_exports(project_id,artifact_id,provider,audience,remote_id,url,version,auto_sync) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(project_id,artifact_id,provider) DO UPDATE SET remote_id=excluded.remote_id,url=excluded.url,version=excluded.version,content='',error=NULL,auto_sync=excluded.auto_sync,audience=excluded.audience",params![project.id,id,provider,definition.audience,remote.id,remote.url,remote.version,automatic])?;
     } else {
-        db.execute("INSERT INTO artifact_exports(project_id,artifact_id,provider,audience,auto_sync) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(project_id,artifact_id,provider) DO UPDATE SET auto_sync=excluded.auto_sync", params![project.id,id,provider,definition.audience,automatic])?;
+        db.execute("INSERT INTO artifact_exports(project_id,artifact_id,provider,audience,auto_sync) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(project_id,artifact_id,provider) DO UPDATE SET auto_sync=excluded.auto_sync,audience=excluded.audience", params![project.id,id,provider,definition.audience,automatic])?;
     }
     let publications = list(db, &project.id, id, &artifact)?;
     let publication = publications
@@ -209,7 +229,7 @@ pub(super) fn synchronize(
         let provider = publication["provider"].as_str().unwrap();
         let result = match &configured {
             Ok(providers) => match providers.get(provider) {
-                Some(definition) => share(db, project, id, provider, definition, None, None),
+                Some(definition) => share(db, project, id, provider, definition, None, None, None),
                 None => Err(Error::invalid(format!(
                     "Publisher {provider} is not configured on this machine"
                 ))),

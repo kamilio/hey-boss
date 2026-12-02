@@ -442,23 +442,23 @@ const HeyBossArtifacts = (() => {
     async function shareArtifact() {
       const artifactID=doc.id,shareContext={...context};
       const dialog=document.createElement('dialog');dialog.className='artifact-share-dialog';dialog.setAttribute('aria-label','Share document');
-      dialog.innerHTML='<form><h2>Share document</h2><p class="artifact-muted">Publish a copy and keep it connected.</p><label>Destination<select name="provider" required></select></label><p data-audience class="artifact-muted"></p><label>Existing document URL <span class="artifact-muted">(optional)</span><input name="link" type="url" placeholder="https://www.notion.so/…"></label><p class="artifact-muted">Linking replaces that document’s content with this artifact.</p><label class="artifact-share-auto"><input name="auto" type="checkbox">Automatically sync saved edits</label><p data-error role="alert" hidden></p><div class="artifact-actions"><button class="button" type="button" data-cancel>Cancel</button><button class="button primary" type="submit" disabled>Share</button></div></form>';
+      dialog.innerHTML='<form><h2>Share document</h2><p class="artifact-muted">Publish a copy and keep it connected.</p><label>Destination<select name="provider" required></select></label><p data-audience class="artifact-muted"></p><label data-access hidden>Access<select name="audience"><option value="organization">Organization</option><option value="private">Private (new documents)</option></select></label><label>Existing document URL <span class="artifact-muted">(optional)</span><input name="link" type="url" placeholder="https://www.notion.so/…"></label><p class="artifact-muted">Linking replaces the content. Existing access is kept; organization sharing adds workspace access.</p><label class="artifact-share-auto"><input name="auto" type="checkbox">Automatically sync saved edits</label><p data-error role="alert" hidden></p><div class="artifact-actions"><button class="button" type="button" data-cancel>Cancel</button><button class="button primary" type="submit" disabled>Share</button></div></form>';
       document.body.append(dialog);dialog.showModal();
       const form=$('form',dialog),select=form.elements.provider,submit=$('[type=submit]',dialog),alert=$('[data-error]',dialog);
       let busy=false,providers=[];
       dialog.oncancel=e=>{if(busy)e.preventDefault();};
       dialog.onclose=()=>{dialog.remove();($('#artifact-share')||$('#artifact-sync'))?.focus();};
       $('[data-cancel]',dialog).onclick=()=>dialog.close();
-      const changed=()=>{const saved=(doc.publications||[]).find(p=>p.provider===select.value),provider=providers.find(p=>p.name===select.value);form.elements.auto.checked=saved?saved.auto_sync:provider.auto_sync;$('[data-audience]',dialog).textContent=provider.audience+' access · '+(saved?.url?'Updates the saved link.':'Creates a new document on first sync.');};
+      const changed=()=>{const saved=(doc.publications||[]).find(p=>p.provider===select.value),provider=providers.find(p=>p.name===select.value);form.elements.auto.checked=saved?saved.auto_sync:provider.auto_sync;form.elements.audience.value=saved?.url?saved.audience:provider.audience;$('[data-access]',dialog).hidden=!provider.select_audience;$('[data-audience]',dialog).textContent=provider.select_audience?'Organization sharing gives workspace members view access.':provider.audience+' access';};
       try {
         providers=(await api(shareContext,{command:'providers'})).providers;
         if(!providers.length)throw Error('No artifact publishers configured. Add a Markdown provider to publishing.yaml.');
-        select.innerHTML=providers.map(p=>'<option value="'+esc(p.name)+'">'+esc(p.name)+'</option>').join('');
+        select.innerHTML=providers.map(p=>'<option value="'+esc(p.name)+'">'+esc(p.name==='notion'?'Notion':p.name)+'</option>').join('');
         select.onchange=changed;changed();submit.disabled=false;select.focus();
       } catch(e){alert.textContent=e.message;alert.hidden=false;}
       form.onsubmit=async e=>{
         e.preventDefault();if(busy)return;busy=true;alert.hidden=true;
-        const operation={command:'share',id:artifactID,provider:select.value,link:form.elements.link.value.trim()||null,auto_sync:form.elements.auto.checked};
+        const operation={command:'share',id:artifactID,provider:select.value,link:form.elements.link.value.trim()||null,auto_sync:form.elements.auto.checked,...(!$('[data-access]',dialog).hidden?{audience:form.elements.audience.value}:{})};
         for(const control of form.elements)control.disabled=true;
         submit.textContent='Syncing…';
         try {const result=await api(shareContext,operation);if(doc?.id===artifactID&&context.project===shareContext.project){doc=result.artifact;doc.result=result;reading();}dialog.close();}

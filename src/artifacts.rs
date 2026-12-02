@@ -16,6 +16,7 @@ pub enum Operation {
         provider: String,
         link: Option<String>,
         auto_sync: Option<bool>,
+        audience: Option<String>,
     },
     Sync {
         id: String,
@@ -149,10 +150,20 @@ impl Operation {
             }
             Self::Providers => {}
             Self::Share {
-                id, provider, link, ..
+                id,
+                provider,
+                link,
+                audience,
+                ..
             } => {
                 identifier(id, "artifact ID", 128)?;
                 crate::pages::valid_name(provider)?;
+                if audience
+                    .as_deref()
+                    .is_some_and(|a| !matches!(a, "private" | "organization"))
+                {
+                    return Err(Error::invalid("Audience must be private or organization"));
+                }
                 if let Some(link) = link {
                     identifier(link, "publication link", 4096)?;
                 }

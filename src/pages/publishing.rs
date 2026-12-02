@@ -58,6 +58,11 @@ impl Provider {
     pub fn automatic(&self) -> bool {
         self.auto_sync.unwrap_or(self.content == Content::Page)
     }
+    pub(crate) fn selects_audience(&self) -> bool {
+        [&self.create, &self.update]
+            .iter()
+            .all(|args| args.iter().any(|arg| arg == "{audience}"))
+    }
     pub(crate) fn validate(&self) -> Result<()> {
         if self.command.trim().is_empty()
             || !matches!(
@@ -94,6 +99,7 @@ impl Provider {
                     "{name}" => name.as_bytes(),
                     "{id}" => id.as_bytes(),
                     "{version}" => version.as_bytes(),
+                    "{audience}" => self.audience.as_bytes(),
                     _ => arg.as_bytes(),
                 })
             })
