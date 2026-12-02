@@ -4035,7 +4035,7 @@ func auditArtifactEditor() {
     print("PASS strikethrough, clickable checklists, native shortcuts, preview completion and undo")
     if let cli = ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"] {
         let checklistFile = root.appendingPathComponent("A calmer workday.md")
-        let checklistSource = "# A calmer workday\n\nKeep the important things in view.\n\n~~Move the meeting to Friday~~\n\n## Today\n\n- [ ] Review the new layout\n- [x] Share the first draft\n  - [ ] Collect feedback 🦀\n\nUse **⌘Return** to check an item, and **⌘⇧L** to start a checklist.\n"
+        let checklistSource = "# A calmer workday\n\nKeep the important things in view.\n\n---\n\n~~Move the meeting to Friday~~\n\n## Today\n\n- [ ] Review the new layout\n- [x] Share the first draft\n  - [ ] Collect feedback 🦀\n\nUse **⌘Return** to check an item, and **⌘⇧L** to start a checklist.\n"
         try! Data(checklistSource.utf8).write(to: checklistFile)
         let checklist = NativeArtifactEditor(launch: ArtifactLaunch(project: "named:Editor tests", file: checklistFile.path), journalRoot: root, cli: cli, present: false)
         wait { checklist.session.ready }
@@ -4139,6 +4139,27 @@ func auditArtifactEditor() {
     precondition((editor.text.textStorage?.attribute(.font, at: 3, effectiveRange: nil) as? NSFont)?.pointSize == 22, "Heading typography participates in native text layout")
     editor.text.undoManager?.undo()
     precondition(!editor.text.string.hasPrefix("## "), "Visual styling does not interrupt text undo")
+    let beforeRules = editor.text.string
+    let ruleSource = "Before\n\n---\n\n* * *\n\n___\n\nHeading\n---\n\n```md\n\n---\n```\n"
+    editor.text.replace(NSRange(location: 0, length: (beforeRules as NSString).length), with: ruleSource, selection: NSRange(location: 0, length: 0))
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    editor.highlightVisible(NSRect(x: 0, y: 0, width: 900, height: 2000))
+    for marker in ["---", "* * *", "___"] {
+        let offset = (ruleSource as NSString).range(of: marker).location
+        precondition(editor.text.layoutManager?.temporaryAttribute(ArtifactMarkdownText.ruleAttribute, atCharacterIndex: offset, effectiveRange: nil) as? Bool == true, "Thematic breaks draw a native horizontal line")
+        precondition(editor.text.layoutManager?.temporaryAttribute(.foregroundColor, atCharacterIndex: offset, effectiveRange: nil) as? NSColor == .clear)
+    }
+    for context in ["Heading\n", "```md\n\n"] {
+        let offset = NSMaxRange((ruleSource as NSString).range(of: context))
+        precondition(editor.text.layoutManager?.temporaryAttribute(ArtifactMarkdownText.ruleAttribute, atCharacterIndex: offset, effectiveRange: nil) == nil, "Headings and fenced code are not horizontal rules")
+    }
+    let ruleOffset = (ruleSource as NSString).range(of: "---").location
+    editor.text.replace(NSRange(location: ruleOffset, length: 1), with: "", selection: NSRange(location: ruleOffset, length: 0))
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    precondition(editor.text.layoutManager?.temporaryAttribute(ArtifactMarkdownText.ruleAttribute, atCharacterIndex: ruleOffset, effectiveRange: nil) == nil, "Removing a dash removes the rule styling")
+    editor.text.undoManager?.undo(); editor.text.undoManager?.undo()
+    precondition(editor.text.string == beforeRules, "Horizontal-rule styling preserves source and undo")
+    print("PASS editable horizontal rules preserve Markdown and exclude headings and code")
     let large = String(repeating: "A line of Markdown text.\n", count: 42000)
     editor.text.string = large; editor.bodyByteCount = large.utf8.count
     editor.text.setSelectedRange(NSRange(location: (large as NSString).length / 2, length: 0))

@@ -6928,6 +6928,22 @@ class ArtifactDocumentText: NSTextView {
 final class ArtifactMarkdownText: ArtifactDocumentText {
     var importImages: (([ArtifactImageInput], Int) -> Void)?
     var prepareMarkdown: ((NSRect) -> Void)?
+    static let ruleAttribute = NSAttributedString.Key("artifactHorizontalRule")
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let manager = layoutManager, let container = textContainer else { return }
+        let origin = textContainerOrigin
+        let glyphs = manager.glyphRange(forBoundingRect: dirtyRect.offsetBy(dx: -origin.x, dy: -origin.y), in: container)
+        NSColor.separatorColor.setStroke()
+        manager.enumerateLineFragments(forGlyphRange: glyphs) { rect, _, _, range, _ in
+            let offset = manager.characterIndexForGlyph(at: range.location)
+            guard manager.temporaryAttribute(Self.ruleAttribute, atCharacterIndex: offset, effectiveRange: nil) != nil else { return }
+            let path = NSBezierPath(); path.lineWidth = 1
+            path.move(to: NSPoint(x: origin.x + rect.minX + container.lineFragmentPadding, y: origin.y + rect.midY))
+            path.line(to: NSPoint(x: origin.x + rect.maxX - container.lineFragmentPadding, y: origin.y + rect.midY))
+            path.stroke()
+        }
+    }
     override func prepareContent(in rect: NSRect) {
         prepareMarkdown?(rect)
         super.prepareContent(in: rect)
@@ -6940,8 +6956,12 @@ final class ArtifactMarkdownText: ArtifactDocumentText {
         let value = source.substring(with: line)
         guard let match = Self.taskPattern.firstMatch(in: value, range: NSRange(location: 0, length: (value as NSString).length)) else { return nil }
         // A task-looking line inside a fenced code example is still plain text.
+        guard !insideCodeFence(at: line.location) else { return nil }
+        return NSRange(location: line.location + match.range(at: 1).location, length: 3)
+    }
+    func insideCodeFence(at offset: Int) -> Bool {
         var fence: (Character, Int)?
-        source.substring(to: line.location).enumerateLines { value, _ in
+        (string as NSString).substring(to: offset).enumerateLines { value, _ in
             let trimmed = value.trimmingCharacters(in: .whitespaces)
             guard let first = trimmed.first, first == "`" || first == "~" else { return }
             let count = trimmed.prefix(while: { $0 == first }).count
@@ -6950,8 +6970,7 @@ final class ArtifactMarkdownText: ArtifactDocumentText {
                 if first == current.0, count >= current.1, trimmed.dropFirst(count).trimmingCharacters(in: .whitespaces).isEmpty { fence = nil }
             } else { fence = (first, count) }
         }
-        guard fence == nil else { return nil }
-        return NSRange(location: line.location + match.range(at: 1).location, length: 3)
+        return fence != nil
     }
     @discardableResult func toggleTask(at offset: Int) -> Bool {
         guard isEditable, let marker = taskMarker(at: offset) else { return false }
@@ -12431,6 +12450,7 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
         // Attribute-only edits never enter the plain-text undo or autosave stream.
         manager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: range)
         manager.removeTemporaryAttribute(.strikethroughStyle, forCharacterRange: range)
+        manager.removeTemporaryAttribute(ArtifactMarkdownText.ruleAttribute, forCharacterRange: range)
         let visibleSource = source.substring(with: range)
         let desired = NSMutableAttributedString(string: visibleSource, attributes: [.font: NSFont.systemFont(ofSize: 16), .paragraphStyle: text.defaultParagraphStyle ?? NSParagraphStyle.default])
         let strikes = try! NSRegularExpression(pattern: #"(?<![\\~])~~([^~\n]+)~~(?!~)"#)
@@ -12450,6 +12470,18 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
                 manager.addTemporaryAttribute(.foregroundColor, value: color, forCharacterRange: matchRange)
                 if let font { desired.addAttribute(.font, value: font, range: match.range) }
             }
+        }
+        let rules = try! NSRegularExpression(pattern: #"(?m)^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"#)
+        for rule in rules.matches(in: visibleSource, range: NSRange(location: 0, length: desired.length)) {
+            let absolute = NSRange(location: range.location + rule.range.location, length: rule.range.length)
+            guard !text.insideCodeFence(at: absolute.location) else { continue }
+            // Dashes immediately below paragraph text are a Setext heading.
+            if source.substring(with: absolute).trimmingCharacters(in: .whitespaces).first == "-", absolute.location > 0 {
+                let previous = source.substring(with: source.lineRange(for: NSRange(location: absolute.location - 1, length: 0)))
+                if !previous.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            }
+            manager.addTemporaryAttribute(ArtifactMarkdownText.ruleAttribute, value: true, forCharacterRange: absolute)
+            manager.addTemporaryAttribute(.foregroundColor, value: NSColor.clear, forCharacterRange: absolute)
         }
         let tableRows = try! NSRegularExpression(pattern: "(?m)^\\|[^\\n]*\\|[ \\t]*$")
         for row in tableRows.matches(in: visibleSource, range: NSRange(location: 0, length: desired.length)) {
