@@ -3629,6 +3629,8 @@ func auditArtifactLibrary() {
     }
     wait { editor.documents.count == 2 && editor.projectPicker.numberOfItems == 2 }
     precondition(!editor.gallery.isHidden && editor.page.isHidden, "Home displays documents instead of a blank editor")
+    precondition(editor.libraryScroll.isHidden && editor.libraryHeader.isHidden, "The library lists each document once")
+    precondition(editor.window.toolbar!.items.allSatisfy { !["outline", "format", "sharing", "reading"].contains($0.itemIdentifier.rawValue) }, "The library omits document-only controls")
     precondition(editor.documents[0].preview?.contains("calm space") == true, "List previews reach the native gallery without per-document reads")
     precondition(Calendar.current.component(.year, from: editor.documents[0].updatedDate!) == 2026, "Artifact timestamps use milliseconds")
     editor.moreDocuments()
@@ -3636,7 +3638,7 @@ func auditArtifactLibrary() {
     precondition(editor.documents.last?.id == "page-two" && !editor.libraryMore, "Pagination keeps older documents reachable")
     var opened: [ArtifactLaunch] = []
     editor.onOpen = { opened.append($0) }
-    editor.gallery.cards[0].performClick(nil)
+    editor.gallery.rows[0].performClick(nil)
     precondition(opened.count == 1 && opened[0].id == "atlas" && opened[0].host == "test-host")
     editor.projectPicker.selectItem(at: 1); editor.selectProject()
     wait { editor.documents.first?.id == "studio" }
@@ -3690,11 +3692,12 @@ func auditArtifactLibrary() {
             let view = editor.window.contentView!, bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
             view.cacheDisplay(in: view.bounds, to: bitmap)
             try! bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"))
-            precondition(editor.gallery.cards.allSatisfy { $0.frame.maxX <= editor.gallery.scroll.contentView.bounds.width }, "Cards fit the actual viewport, including legacy scrollbars")
+            precondition(editor.gallery.rows.allSatisfy { $0.frame.maxX <= editor.gallery.scroll.contentView.bounds.width }, "Document rows fit the viewport")
         }
     }
     editor.session.adopt(ArtifactDocument(id: "atlas", title: "A thoughtful release", body: "Original", version: 1))
     editor.loaded()
+    precondition(!editor.libraryScroll.isHidden && editor.window.toolbar!.items.contains { $0.itemIdentifier.rawValue == "reading" }, "Opening a document restores navigation and reading controls")
     editor.session.writer = { _, _ in }
     editor.text.string = "Unsent changes"; editor.session.change(title: "A thoughtful release", body: editor.text.string)
     editor.showLibrary()
