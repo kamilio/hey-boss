@@ -3868,6 +3868,41 @@ func auditArtifactEditor() {
     precondition(text.string == "3. third\n", "Return exits an empty list item")
     print("PASS Markdown formatting preserves Unicode selections and toggles selected lines")
 
+    for marker in ["- ", "* ", "+ ", "1. ", "2. ", "12) ", "- [ ] ", "- [x] ", "2. [X] "] {
+        let original = marker + "parent\n" + marker + "child 🦀"
+        let nestedMarker = marker.replacingOccurrences(of: #"^[0-9]+"#, with: "1", options: .regularExpression)
+        let unindented = marker + "parent\n" + nestedMarker + "child 🦀"
+        text.string = original
+        let caret = NSRange(location: (original as NSString).length, length: 0)
+        text.setSelectedRange(caret); text.insertTab(nil)
+        precondition(text.string == marker + "parent\n    " + nestedMarker + "child 🦀", "Tab nests every list marker")
+        precondition(text.selectedRange().location == (text.string as NSString).length)
+        text.insertTab(nil); text.insertBacktab(nil); text.insertBacktab(nil)
+        precondition(text.string == unindented && text.selectedRange().location == (unindented as NSString).length, "Repeated nesting preserves Unicode and caret")
+        text.insertBacktab(nil)
+        precondition(text.string == unindented, "Outdenting a top-level item preserves its marker")
+    }
+    text.string = "- parent\n- child 🦀\n- sibling\n- untouched"
+    let selectedItems = (text.string as NSString).range(of: "- child 🦀\n- sibling\n")
+    text.setSelectedRange(selectedItems); text.insertTab(nil)
+    precondition(text.string == "- parent\n    - child 🦀\n    - sibling\n- untouched", "A selection ending at the next line excludes that line")
+    text.insertBacktab(nil)
+    precondition(text.string == "- parent\n- child 🦀\n- sibling\n- untouched" && text.selectedRange() == selectedItems)
+    for indent in ["  ", "    ", "\t"] {
+        text.string = indent + "- [x] task"; text.setSelectedRange(NSRange(location: 1, length: 0)); text.insertBacktab(nil)
+        precondition(text.string == "- [x] task" && text.selectedRange().location == 0, "Outdent clamps a caret inside removed indentation")
+    }
+    text.string = "> - parent\r\n> - [ ] child"; text.setSelectedRange(NSRange(location: (text.string as NSString).length, length: 0))
+    text.insertTab(nil)
+    precondition(text.string == "> - parent\r\n>     - [ ] child", "Quoted lists indent inside the quote and preserve line endings")
+    text.insertBacktab(nil)
+    precondition(text.string == "> - parent\r\n> - [ ] child")
+    let plain = NSTextView(); plain.isRichText = false; plain.string = "plain text"
+    plain.setSelectedRange(NSRange(location: 5, length: 0)); plain.insertTab(nil)
+    text.string = "plain text"; text.setSelectedRange(NSRange(location: 5, length: 0)); text.insertTab(nil)
+    precondition(text.string == plain.string, "Tab outside a list keeps native text insertion")
+    print("PASS Tab and Shift-Tab indent bullets, numbers, tasks and selected lines")
+
     text.string = "# Tasks 🦀\n  - [X] nested\n> - [ ] quoted\n7. [ ] numbered\n```md\n- [ ] example\n```\nordinary [ ] text"
     for word in ["nested", "quoted", "numbered"] {
         let offset = (text.string as NSString).range(of: word).location
@@ -3943,6 +3978,13 @@ func auditArtifactEditor() {
     RunLoop.main.run(until: Date().addingTimeInterval(0.01))
     precondition(editor.text.string == "- [ ] A native note 🦀\n")
     let taskCaret = editor.text.selectedRange()
+    let tabKey = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: editor.window.windowNumber, context: nil, characters: "\t", charactersIgnoringModifiers: "\t", isARepeat: false, keyCode: 48)!
+    editor.text.keyDown(with: tabKey)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    precondition(editor.text.string == "    - [ ] A native note 🦀\n", "Native Tab dispatch indents the whole list item")
+    editor.text.undoManager?.undo()
+    precondition(editor.text.string == "- [ ] A native note 🦀\n", "List indentation is one undoable edit")
+    editor.text.setSelectedRange(taskCaret)
     let markerGlyphs = editor.text.layoutManager!.glyphRange(forCharacterRange: NSRange(location: 2, length: 3), actualCharacterRange: nil)
     let markerRect = editor.text.layoutManager!.boundingRect(forGlyphRange: markerGlyphs, in: editor.text.textContainer!)
     let clickPoint = editor.text.convert(NSPoint(x: markerRect.midX + editor.text.textContainerOrigin.x, y: markerRect.midY + editor.text.textContainerOrigin.y), to: nil)

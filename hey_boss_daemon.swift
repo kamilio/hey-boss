@@ -7069,6 +7069,55 @@ final class ArtifactMarkdownText: ArtifactDocumentText {
         } else { nextSelection = NSRange(location: range.location, length: (result as NSString).length) }
         replace(range, with: result, selection: nextSelection)
     }
+    override func insertTab(_ sender: Any?) {
+        if !indentLines(outdent: false) { super.insertTab(sender) }
+    }
+    override func insertBacktab(_ sender: Any?) {
+        if !indentLines(outdent: true) { super.insertBacktab(sender) }
+    }
+    private func indentLines(outdent: Bool) -> Bool {
+        guard isEditable, !hasMarkedText() else { return false }
+        let source = string as NSString, selection = selectedRange()
+        let effective = NSRange(location: selection.location, length: max(0, selection.length - 1))
+        let range = source.lineRange(for: effective)
+        let prefix = try! NSRegularExpression(pattern: #"^((?:[ \t]*>[ \t]?)*)([ \t]*)"#)
+        let list = try! NSRegularExpression(pattern: #"^(?:[-*+]|([0-9]+)[.)])(?:[ \t]+|$)"#)
+        var edits: [(range: NSRange, value: String)] = []
+        var offset = range.location
+        repeat {
+            let lineRange = source.lineRange(for: NSRange(location: offset, length: 0))
+            let line = source.substring(with: lineRange) as NSString
+            let match = prefix.firstMatch(in: line as String, range: NSRange(location: 0, length: line.length))!
+            let whitespace = match.range(at: 2)
+            let marker = list.firstMatch(in: line.substring(from: NSMaxRange(whitespace)), range: NSRange(location: 0, length: line.length - NSMaxRange(whitespace)))
+            if !outdent, selection.length == 0, marker == nil { return false }
+            let indent = line.substring(with: whitespace)
+            let removed = outdent ? (indent.hasPrefix("\t") ? 1 : indent.prefix(while: { $0 == " " }).prefix(4).count) : 0
+            if !outdent || removed > 0 {
+                edits.append((NSRange(location: offset + whitespace.location, length: removed), outdent ? "" : "    "))
+            }
+            // CommonMark only allows a list starting at 1 to interrupt a paragraph.
+            if !outdent, let number = marker?.range(at: 1), number.location != NSNotFound {
+                let numberRange = NSRange(location: offset + NSMaxRange(whitespace) + number.location, length: number.length)
+                if source.substring(with: numberRange) != "1" { edits.append((numberRange, "1")) }
+            }
+            offset = NSMaxRange(lineRange)
+        } while offset < NSMaxRange(range)
+        guard !edits.isEmpty else { return true }
+        func mapped(_ position: Int) -> Int {
+            position + edits.reduce(0) { delta, edit in
+                guard edit.range.location <= position else { return delta }
+                return delta + (edit.value as NSString).length - min(edit.range.length, position - edit.range.location)
+            }
+        }
+        let replacement = NSMutableString(string: source.substring(with: range))
+        for edit in edits.reversed() {
+            replacement.replaceCharacters(in: NSRange(location: edit.range.location - range.location, length: edit.range.length), with: edit.value)
+        }
+        let start = mapped(selection.location), end = mapped(NSMaxRange(selection))
+        replace(range, with: replacement as String, selection: NSRange(location: start, length: end - start))
+        return true
+    }
     override func insertNewline(_ sender: Any?) {
         guard !hasMarkedText(), selectedRange().length == 0 else { super.insertNewline(sender); return }
         let source = string as NSString, selection = selectedRange()
