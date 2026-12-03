@@ -599,12 +599,13 @@ final class Store {
         }
     }
     var presentedPressure = Set<String>()
+    var pressureWarning: (Record) -> Void = { _ in }
     func synchronizePressure(_ notices: [HostPressureNotice]) throws {
         let current = Dictionary(notices.map { ($0.host, $0) }, uniquingKeysWith: { first, _ in first })
         let pending = try database.pending().filter { $0.pressureHost != nil }
         presentedPressure.formIntersection(pending.map(\.taskID))
         if pending.isEmpty && current.isEmpty { return }
-        var removed: [String] = [], shown: [Record] = [], changed = false
+        var removed: [String] = [], shown: [Record] = [], warnings: [Record] = [], changed = false
         try database.transaction {
             for var row in pending where current[row.pressureHost!]?.episode != row.pressureEpisode {
                 row.status = "ok"; row.completedAt = Date().timeIntervalSince1970
@@ -635,12 +636,14 @@ final class Store {
                     row = created
                 }
                 if row.status == "pending", row.quietHoursMuted != true, !presentedPressure.contains(row.taskID) { shown.append(row) }
+                warnings.append(row)
             }
         }
         presentedPressure.subtract(removed)
         // Commit the replacement first; remove the obsolete card before showing its successor.
         if !removed.isEmpty { removeMany(removed) }
         for row in shown { presentedPressure.insert(row.taskID); show(row) }
+        for row in warnings { pressureWarning(row) }
         if changed || !removed.isEmpty { refreshPendingCount() }
     }
     func process(_ request: Request, _ reply: Reply) throws {
@@ -2710,7 +2713,7 @@ final class Card {
     var contentHeight: CGFloat!
     var contentClick: NotificationClick!
     var grouped: Bool?
-    init(_ row: Record, open: @escaping () -> Void, openURL: @escaping (URL) -> Void, complete: @escaping (String, String?) -> Void) {
+    init(_ row: Record, open: @escaping () -> Void, openURL: @escaping (URL) -> Void, fixPressure: @escaping (@escaping (Bool) -> Void) -> Void = { _ in }, complete: @escaping (String, String?) -> Void) {
         self.row = row
         if row.kind == "update" {
             body = PlainTextField(wrappingLabelWithString: row.description)
@@ -2724,8 +2727,8 @@ final class Card {
             body = label(row.question, width: 312, size: 12, color: .secondaryLabelColor)
         }
         body.toolTip = row.kind == "update" ? row.description : row.question
-        let hasAction = row.kind == "update" || row.linkURL != nil
-        let actionTitle = row.kind == "update" ? (row.attachment == nil ? "Read update" : "View image") : (row.linkLabel ?? "")
+        let hasAction = row.pressureHost != nil || row.kind == "update" || row.linkURL != nil
+        let actionTitle = row.pressureHost != nil ? "Sending…" : row.kind == "update" ? (row.attachment == nil ? "Read update" : "View image") : (row.linkLabel ?? "")
         let actionWidth: CGFloat = min(260, max(126, ceil((actionTitle as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)]).width) + 32))
         let actionSpace: CGFloat = hasAction ? 34 : 0
         headerRight = 280
@@ -2806,7 +2809,7 @@ final class Card {
         contentClick = NotificationClick(view: view, action: activate)
         body.isSelectable = false
         if hasAction {
-            let button = ActionButton(actionTitle, frame: NSRect(x: 328 - actionWidth, y: 10, width: actionWidth, height: 28), style: .secondary, action: activate)
+            let button = ActionButton(actionTitle, frame: NSRect(x: 328 - actionWidth, y: 10, width: actionWidth, height: 28), style: row.pressureHost == nil ? .secondary : .link, action: activate)
             button.font = .systemFont(ofSize: 12, weight: .medium)
             button.controlSize = .regular
             button.frame = NSRect(x: 328 - actionWidth, y: 10, width: actionWidth, height: button.intrinsicContentSize.height)
@@ -2814,10 +2817,27 @@ final class Card {
             button.cell!.lineBreakMode = .byTruncatingTail
             button.toolTip = actionTitle
             button.setAccessibilityLabel("\(actionTitle) for \((row.project ?? "Notifications")): \((row.title ?? "Untitled"))")
+            if row.pressureHost != nil {
+                button.contentTintColor = .labelColor
+                button.isEnabled = false
+                button.invoke = { [weak self, weak button] in
+                    guard let button, button.isEnabled else { return }
+                    button.isEnabled = false; button.title = "Sending…"
+                    fixPressure { [weak self] success in self?.pressureDelivery(success) }
+                }
+            }
             view.content.addSubview(button)
             link = button
         }
         refreshAge()
+    }
+    func pressureDelivery(_ success: Bool) {
+        guard row.pressureHost != nil, let link else { return }
+        let title = success ? "Sent to agent" : "Retry fix"
+        if link.title != title { link.title = title }
+        link.isEnabled = !success
+        link.toolTip = success ? "The repair agent received this warning" : "Retry sending this warning to the repair agent"
+        link.setAccessibilityLabel(title + " for " + row.heading)
     }
     func refreshAge(now: Double = Date().timeIntervalSince1970) {
         let text = relativeTime(row.createdAt, now: now)
@@ -2932,6 +2952,7 @@ func notificationTimerInterval(autoclose: Double?, expiry: Double?, now: Double 
 }
 
 final class Interface {
+    var fixPressure: (Record, @escaping (Bool) -> Void) -> Void = { _, completion in completion(false) }
     var coalescesArrivalLayout = false
     var arrivalLayoutPending = false
     var layoutPasses = 0
@@ -3048,7 +3069,7 @@ final class Interface {
         guard pendingCompletions[row.taskID] == nil, !cards.contains(where: { $0.row.taskID == row.taskID }), !questions.contains(where: { $0.taskID == row.taskID }), current?.taskID != row.taskID else { return }
         stackHiddenByUser = false
         if row.kind == "alert" || row.kind == "update" {
-            let card = Card(row, open: { [weak self] in self?.openPreview(row) }, openURL: openURL) { [weak self] id, answer in
+            let card = Card(row, open: { [weak self] in self?.openPreview(row) }, openURL: openURL, fixPressure: { [weak self] completion in self?.fixPressure(row, completion) }) { [weak self] id, answer in
                 if row.commentsEnabled == true { self?.dismissNotifications([id]) }
                 else { self?.completeNotification(id, answer) }
             }
@@ -5363,6 +5384,40 @@ struct HostPressureNotice {
             default: return "Work is waiting for a free CPU, so agents and builds run slowly."
             }
         }.joined(separator: " ")
+    }
+}
+
+final class HostPressureRepair {
+    let queue = DispatchQueue(label: "hey-boss.pressure-repair", qos: .utility)
+    let cli: String
+    var forwarded = Set<String>()
+    init(cli: String) { self.cli = cli }
+    func send(_ row: Record, completion: @escaping (Bool) -> Void = { _ in }) {
+        queue.async { [self] in
+            guard let episode = row.pressureEpisode else { onMain { completion(false) }; return }
+            if forwarded.contains(episode) { onMain { completion(true) }; return }
+            do {
+                let process = Process(); process.executableURL = URL(fileURLWithPath: cli)
+                process.arguments = ["agent", "pressure-fix"]
+                process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+                let input = Pipe(), output = Pipe()
+                process.standardInput = input; process.standardOutput = output; process.standardError = output
+                defer { try? input.fileHandleForWriting.close(); try? output.fileHandleForReading.close() }
+                try process.run()
+                let timeout = DispatchWorkItem { if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) } }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15, execute: timeout)
+                defer { timeout.cancel() }
+                try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: ["request_id": episode, "heading": row.heading, "message": row.question]))
+                try input.fileHandleForWriting.close()
+                let bytes = try readScannerOutput(output.fileHandleForReading); process.waitUntilExit()
+                guard process.terminationStatus == 0 else { throw StorageError(description: String(decoding: bytes.prefix(1000), as: UTF8.self)) }
+                forwarded.insert(episode)
+                onMain { completion(true) }
+            } catch {
+                NSLog("Pressure repair: %@", String(describing: error))
+                onMain { completion(false) }
+            }
+        }
     }
 }
 
@@ -13408,7 +13463,14 @@ struct Daemon {
                 do { try store.synchronizePressure(notices) } catch { reportFailure(error) }
             }
         }
-        if let cli = ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"] { pressure.start(cli: cli) }
+        if let cli = ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"] {
+            let repair = HostPressureRepair(cli: cli)
+            ui.fixPressure = { row, completion in repair.send(row, completion: completion) }
+            store.pressureWarning = { row in repair.send(row) { success in
+                ui.cards.first(where: { $0.row.taskID == row.taskID })?.pressureDelivery(success)
+            } }
+            pressure.start(cli: cli)
+        }
         var sockets: UnsafeMutablePointer<Int32>?
         var count = 0
         guard launchActivateSocket("Listener", &sockets, &count) == 0, count == 1, let activated = sockets else {

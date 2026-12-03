@@ -19,6 +19,7 @@ mod issue_cli;
 mod job_cli;
 mod lookup_cli;
 mod notif_cli;
+mod pressure_fix_cli;
 mod project_cli;
 mod proxy_cli;
 mod publish_cli;
@@ -332,6 +333,8 @@ enum Command {
 
 #[derive(Subcommand)]
 enum AgentAction {
+    /// Fix a pressure warning supplied as JSON on stdin, reusing a running repair agent.
+    PressureFix,
     /// List configured local and remote chat checkouts as JSON.
     Targets,
     /// Read a configured project's icon candidate as JSON; request fields arrive on stdin.
@@ -785,6 +788,7 @@ fn run() -> std::io::Result<()> {
         Command::Health { args, host } => {
             return health_cli::run(host.as_deref(), args);
         }
+        Command::Agent(AgentAction::PressureFix) => return pressure_fix_cli::run(),
         Command::Agent(AgentAction::Models {
             host,
             cwd,

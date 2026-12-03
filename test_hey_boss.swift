@@ -2021,6 +2021,39 @@ func auditHostPressure() {
     let ui = Interface(present: false)
     ui.add(original)
     precondition(ui.cards.count == 1 && ui.cards[0].timer == nil)
+    var fixes = 0, dismissals = 0
+    var finishFix: ((Bool) -> Void)?
+    let fixCard = Card(original, open: {}, openURL: { _ in }, fixPressure: { completion in fixes += 1; finishFix = completion }, complete: { _, _ in dismissals += 1 })
+    precondition(fixCard.link?.title == "Sending…" && !fixCard.link!.isEnabled)
+    fixCard.pressureDelivery(false)
+    fixCard.link!.invoke(); fixCard.link!.invoke()
+    precondition(fixes == 1 && dismissals == 0 && !fixCard.link!.isEnabled)
+    finishFix!(false)
+    precondition(fixCard.link!.title == "Retry fix" && fixCard.link!.isEnabled)
+    fixCard.link!.invoke(); finishFix!(true)
+    precondition(fixes == 2 && dismissals == 0 && fixCard.link!.title == "Sent to agent")
+
+    let fakeCLI = root.appendingPathComponent("cli")
+    try! """
+    #!/bin/sh
+    cd "$(dirname "$0")"
+    printf '%s\\n' "$*" >> calls
+    cat > input.json
+    printf '{"ok":true,"status":"accepted"}\\n'
+    """.write(to: fakeCLI, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
+    let repair = HostPressureRepair(cli: fakeCLI.path)
+    var sent = false
+    repair.send(original) { sent = $0 }
+    let deadline = Date().addingTimeInterval(5)
+    while !sent && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+    precondition(sent, "Fix dispatch must complete without blocking the UI")
+    repair.send(original)
+    repair.queue.sync {}
+    let calls = try! String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8)
+    precondition(calls == "agent pressure-fix\n", "Repeated samples cannot submit duplicate follow-ups")
+    let input = try! JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("input.json"))) as! [String: String]
+    precondition(input == ["request_id": cpu.episode, "heading": original.heading, "message": original.question], "Dispatch must preserve the exact displayed warning")
     if let directory = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SNAPSHOT_DIR"] {
         for dark in [false, true] {
             let card = Card(original, open: {}, openURL: { _ in }, complete: { _, _ in })
@@ -2080,7 +2113,15 @@ func auditHostPressure() {
     receiver.receive(sample(["cpu"], at: 140), now: start + 40, wallTime: 140)
     receiver.receive(sample([], at: 145), now: start + 45, wallTime: 145)
     precondition(notices.isEmpty, "Confirmed recovery immediately dismisses")
-    print("PASS host pressure: deduplication, replacement, recovery, recurrence, restart, dismissal, stale samples, and persistent cards")
+    var automatic: [Record] = []
+    store.pressureWarning = { automatic.append($0) }
+    for kind in ["cpu", "memory", "io", "disk"] {
+        let notice = HostPressureNotice(host: "node-c", label: "devboxkjopek", kinds: [kind], since: 300)
+        try! store.synchronizePressure([notice])
+        precondition(automatic.last!.question == notice.message && automatic.last!.title == notice.title)
+    }
+    precondition(automatic.count == 4 && automatic.last!.title == "Low disk space", "All generated pressure warnings automatically reach the repair dispatcher")
+    print("PASS host pressure: automatic dispatch for all warning kinds, retry, exact prompt payload, follow-up deduplication, replacement, recovery, recurrence, restart, dismissal, stale samples, and persistent cards")
 }
 
 /// Exercise the native receiver, including its durable state and actual reply sockets.
