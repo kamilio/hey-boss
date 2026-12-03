@@ -1300,6 +1300,8 @@ fn route(request: &mut tiny_http::Request, app: &App) -> Result<(u16, &'static s
                 operation: super::commit_reviews::Operation::View
                     | super::commit_reviews::Operation::Message { .. },
                 ..
+            } | Operation::Shelf {
+                operation: super::shelf::Operation::Open { .. },
             }
         );
         let mut result = app.execute_at(

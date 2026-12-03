@@ -7,14 +7,21 @@ const {chromium, webkit} = await import(process.env.PLAYWRIGHT_MODULE || 'playwr
 const source = resolve('src/issues/web'), project = 'github.com/example/runtime';
 const rows = Array.from({length:105},(_,i) => ({sha:i.toString(16).padStart(40,'0'),task:i===0?42:0,
   title:i===0?'Keep saved work available when a companion reconnects and a long project name crosses the phone screen':i===1?'<img src=x onerror=alert(1)> & "quoted"':'Improve the runtime '+i,saved_at:Date.now()-i*3600000}));
-let failing = false, delayed = false, requests = 0;
+let failing = false, delayed = false, requests = 0, opened = 0;
 const server = createServer(async (req,res) => {
   res.setHeader('Content-Type','application/json');
+  if (req.url === '/') { res.setHeader('Content-Type','text/html'); return res.end('<h1>Review saved work</h1>'); }
   if (req.url === '/api/bootstrap') return res.end(JSON.stringify({ok:true,csrf:'fixture',actor:{id:'fixture'},project:{id:project,name:'Runtime'},projects:[{id:project,name:'Runtime',has_shelf:true},{id:'named:empty',name:'Empty project',has_shelf:false}]}));
   if (req.url === '/api/action') {
     let body = ''; for await (const part of req) body += part;
     const value = JSON.parse(body);
+    if (value.operation.action === 'view') return res.end(JSON.stringify({ok:true,issue:{number:42,title:'Review saved work',state:'open',assignee:null},comments:[]}));
     if (value.operation.action !== 'shelf') return res.end(JSON.stringify({ok:true,jobs:[],next_cursor:null,issues:[]}));
+    if (value.operation.operation.command === 'open') {
+      opened++;
+      const row = rows.find(row => row.sha === value.operation.operation.sha);
+      return res.end(JSON.stringify({ok:true,number:row.task,review:{sha:row.sha,message:row.title,author:'Test',authored_at:new Date(row.saved_at).toISOString(),patch:'diff --git a/src/example.rs b/src/example.rs\n--- a/src/example.rs\n+++ b/src/example.rs\n@@ -1 +1 @@\n-old\n+new\n'},message_body_html:'',comments:[]}));
+    }
     assert.equal(value.operation.operation.command,'list','Overview never fetches patches'); requests++;
     if (failing) { res.statusCode = 503; return res.end(JSON.stringify({ok:false,error:{message:'Connection interrupted. Retry.'}})); }
     if (delayed) await new Promise(done => setTimeout(done,350));
@@ -23,9 +30,9 @@ const server = createServer(async (req,res) => {
     return res.end(JSON.stringify({ok:true,project:{id:value.project,name:data.length?'Runtime':'Empty project'},has_shelf:data.length>0,entries:data.slice(offset,offset+100),next_offset:offset+100<data.length?offset+100:null}));
   }
   const name = req.url.split('?')[0].slice(1) || 'shelf';
-  if (!/^[\w.-]+$/.test(name)) { res.statusCode = 404; return res.end(); }
+  if (!/^(?:git-review\/)?[\w.-]+$/.test(name)) { res.statusCode = 404; return res.end(); }
   try {
-    let bytes = readFileSync(resolve(source,name === 'shelf' ? 'shelf.html' : name));
+    let bytes = readFileSync(resolve(source,['shelf','commit-review'].includes(name) ? name+'.html' : name));
     if (name === 'shelf') bytes = Buffer.from(bytes.toString().replace('<!--app-shell-->',readFileSync(resolve(source,'app-shell.html'),'utf8').replace(/<!--[^]*?-->/g,'')));
     res.setHeader('Content-Type',name.endsWith('.css')?'text/css':name.endsWith('.js')?'text/javascript':name.endsWith('.png')?'image/png':'text/html'); res.end(bytes);
   } catch { res.statusCode = 404; res.end(); }
@@ -100,6 +107,30 @@ try {
       await page.evaluate(() => { window.fixtureHidden = false; document.dispatchEvent(new Event('visibilitychange')); });
       await page.waitForFunction(() => !document.querySelector('#shelf-more').disabled);
       assert.ok(requests > before,'Returning refreshes synced data');
+      await page.evaluate(() => { window.fixtureHidden = true; });
+      const shelfUrl = `${origin}/shelf#${new URLSearchParams({project,host:'connected-mac'})}`;
+      const beforeOpen = opened;
+      await page.goto(shelfUrl); await page.locator('.shelf-title a').first().waitFor();
+      assert.equal(opened,beforeOpen,'The list does not fetch patches');
+      await page.locator('.shelf-title a').first().click();
+      await page.locator('#review:not([hidden]) .file').waitFor();
+      assert.equal(opened,beforeOpen+1);
+      assert.match(await page.locator('.unified-view .addition').innerText(),/new/);
+      assert.match(await page.locator('#task-title').innerText(),/#42.*Review saved work/);
+      assert.match(await page.locator('#task-title').getAttribute('href'),/issue=42.*host=connected-mac/);
+      await page.locator('#task-title').click();
+      await page.getByRole('heading',{name:'Review saved work',exact:true}).waitFor();
+      assert.equal(new URL(page.url()).pathname,'/');
+      assert.match(new URL(page.url()).hash,/issue=42/);
+      await page.goto(shelfUrl); await page.locator('.shelf-title a').nth(1).click();
+      await page.locator('#review:not([hidden]) .file').waitFor();
+      assert.equal(await page.locator('#message-reader h1').innerText(),rows[1].title);
+      assert.equal(await page.locator('#message-reader h1 img').count(),0);
+      assert.equal(await page.locator('.task-strip').isVisible(),false,'Unlinked commits do not invent a task');
+      assert.equal(await page.locator('#edit-message').isVisible(),false);
+      assert.equal(await page.locator('.add-comment').first().isVisible(),false);
+      await page.locator('#task-title').click();
+      await page.locator('.shelf-title a').first().waitFor();
       assert.deepEqual(errors,[]);
       console.log(`Passed ${engine.name()}: bounded summaries, project navigation, copy/fallback/failure, pagination, escaping, refresh recovery, stale responses, hidden-tab suspension, phone/tablet/desktop light and dark layouts.`);
     } finally { await browser.close(); }

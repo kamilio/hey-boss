@@ -8,11 +8,12 @@ import { mountGitLayout } from './git-review/git-layout.js';
 const taskStrip = document.querySelector(".task-strip");
 const $ = selector => taskStrip.querySelector(selector) || document.querySelector(selector);
 const params = new URLSearchParams(location.search);
-const project = params.get('project'), number = Number(params.get('issue')), commit = params.get('commit');
+const project = params.get('project'), commit = params.get('commit'), shelf = params.get('shelf') === '1';
+let number = Number(params.get('issue'));
 const host = document.documentElement.dataset.issueMobile === 'true' ? null : params.get('host');
 let boot, issue, readyGuard, snapshot, busy = false;
 const request = operation => {
-  const read = operation.action === 'view' || (operation.action === 'commit_review' && ['view','patch','comments'].includes(operation.operation.command));
+  const read = operation.action === 'view' || (operation.action === 'shelf' && operation.operation.command === 'open') || (operation.action === 'commit_review' && ['view','patch','comments'].includes(operation.operation.command));
   return HeyBossUI.post('/api/action', {project, operation, ...(!read ? {request_id:HeyBossUI.requestId()} : {}), ...(host ? {host} : {})}, boot, {mobile:document.documentElement.dataset.issueMobile === 'true', fallback:'Could not save review'});
 };
 const review = operation => request({action:'commit_review',number,commit,operation});
@@ -47,14 +48,19 @@ function renderMessage(bodyHtml) {
   $('#message-body').innerHTML = bodyHtml; $('#full-message').hidden = !bodyHtml.trim();
 }
 async function start() {
-  if (!project || !Number.isSafeInteger(number) || number < 1 || !commit) throw new Error('Open a commit from its task to review it.');
+  if (!project || (!shelf && (!Number.isSafeInteger(number) || number < 1)) || !commit) throw new Error('Open a commit from its task or shelf to review it.');
   $('.brand').href = `/#${new URLSearchParams({project,...(host?{host}:{})})}`;
   const response = await fetch('/api/bootstrap'); boot = await response.json();
   if (!response.ok || !boot.ok) throw new Error(boot.error?.message || 'Could not connect to Hey Boss');
-  const [result, task] = await Promise.all([review({command:'view'}), request({action:'view',number})]);
-  snapshot = result.review; issue = task.issue; readyGuard = task.ready_guard;
+  let result, task;
+  if (shelf) {
+    result = await request({action:'shelf',operation:{command:'open',sha:commit}});
+    number = result.number;
+    if (number > 0) task = await request({action:'view',number});
+  } else [result, task] = await Promise.all([review({command:'view'}), request({action:'view',number})]);
+  snapshot = result.review; issue = task?.issue; readyGuard = task?.ready_guard;
   const files = parseUnifiedDiff(snapshot.patch);
-  $('#task-title').href = `/#${new URLSearchParams({project,issue:number,...(host?{host}:{})})}`;
+  $('#task-title').href = task ? `/#${new URLSearchParams({project,issue:number,...(host?{host}:{})})}` : `/shelf#${new URLSearchParams({project,...(host?{host}:{})})}`;
   $('#commit-sha').textContent = snapshot.sha.slice(0,7);
   $('#commit-sha').title = snapshot.sha;
   $('#author').textContent = snapshot.author;
@@ -67,9 +73,16 @@ async function start() {
   HeyBossUI.icons($('#review')); HeyBossUI.icons(taskStrip);
   renderMessage(result.message_body_html);
   if (window !== window.top) $('#full-message').open = true;
-  if (window === window.top && task.comments.length) $('#files').after(HeyBossUI.reviewDiscussion(task, project, host));
+  if (window === window.top && task?.comments.length) $('#files').after(HeyBossUI.reviewDiscussion(task, project, host));
   $('#loading').remove(); $('#review').hidden = false;
-  taskBar(); taskStrip.hidden = false; mountGitFiles(); mountGitComments({comments:result.comments,request:review}); mountGitLayout();
+  mountGitFiles(); mountGitLayout();
+  if (!task) {
+    $('#task-title span:last-child').textContent = 'Git shelf';
+    $('#edit-message').hidden = $('#download-patch').hidden = true;
+    for (const button of $('#files').querySelectorAll('.add-comment')) button.style.visibility = 'hidden';
+    return;
+  }
+  taskBar(); taskStrip.hidden = false; mountGitComments({comments:result.comments,request:review});
   const reopenDialog = $('#reopen-dialog'), reopenForm = $('#reopen-form'), comment = $('#reopen-comment');
   $('#rework').onclick = () => {
     $('#reopen-title').textContent = $('#rework').textContent;
@@ -148,4 +161,4 @@ async function start() {
   // Comments revise the task version too; refresh guards without rebuilding editors.
   document.addEventListener('git-comment-activity', event => { if (event.detail.state === 'success') refreshTask().catch(showError); });
 }
-start().catch(error => { const main = $('#review-main'); const heading = document.createElement('h1'); heading.textContent = 'Could not open this review'; const message = document.createElement('p'); message.textContent = error.message; const link = document.createElement('a'); link.href = `/#${new URLSearchParams({project:project||'',issue:number||'',...(host?{host}:{})})}`; link.textContent = 'Back to task'; main.replaceChildren(heading,message,link); });
+start().catch(error => { const main = $('#review-main'); const heading = document.createElement('h1'); heading.textContent = 'Could not open this review'; const message = document.createElement('p'); message.textContent = error.message; const link = document.createElement('a'); link.href = shelf ? `/shelf#${new URLSearchParams({project:project||'',...(host?{host}:{})})}` : `/#${new URLSearchParams({project:project||'',issue:number||'',...(host?{host}:{})})}`; link.textContent = shelf ? 'Back to shelf' : 'Back to task'; main.replaceChildren(heading,message,link); });

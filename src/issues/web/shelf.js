@@ -19,7 +19,8 @@
       const day = new Date(entries[0].saved_at);
       return `<section class="shelf-group"><h2><time datetime="${day.toISOString()}">${esc(day.toLocaleDateString(undefined,{month:'short',day:'numeric',...(day.getFullYear() !== new Date().getFullYear() ? {year:'numeric'} : {})}))}</time></h2>${entries.map(entry => {
         const task = entry.task > 0 ? `<a href="/#${esc(new URLSearchParams({project:context.project,issue:entry.task,...(context.host ? {host:context.host} : {})}))}">#${entry.task}</a>` : '';
-        return `<article class="shelf-row"><div class="shelf-info"><h3 class="shelf-title">${esc(entry.title || 'Untitled commit')}</h3><div class="shelf-meta"><code title="${esc(entry.sha)}">${esc(entry.sha.slice(0,8))}</code>${task}</div></div><button class="shelf-copy" type="button" data-sha="${esc(entry.sha)}" title="${esc('g pop ' + entry.sha)}" aria-label="${esc('Copy restore command for ' + (entry.title || entry.sha))}"><span data-icon="copy"></span><span>Copy command</span></button></article>`;
+        const patch = `/commit-review?${new URLSearchParams({project:context.project,commit:entry.sha,shelf:1,...(context.host ? {host:context.host} : {})})}`;
+        return `<article class="shelf-row"><div class="shelf-info"><h3 class="shelf-title"><a href="${esc(patch)}">${esc(entry.title || 'Untitled commit')}</a></h3><div class="shelf-meta"><code title="${esc(entry.sha)}">${esc(entry.sha.slice(0,8))}</code>${task}</div></div><button class="shelf-copy" type="button" data-sha="${esc(entry.sha)}" title="${esc('g pop ' + entry.sha)}" aria-label="${esc('Copy restore command for ' + (entry.title || entry.sha))}"><span data-icon="copy"></span><span>Copy command</span></button></article>`;
       }).join('')}</section>`;
     }).join('');
     HeyBossUI.icons($('#shelf-list'));
