@@ -50,6 +50,7 @@ fn diagrams_keep_readable_labels_safe_source_and_working_zoom() {
             .unwrap();
             p.eval("fig(0).scrollIntoView({block:'center'})").unwrap();
             p.wait("fig(0).dataset.state==='ready' && document.documentElement.scrollWidth<=innerWidth+1");
+            assert_eq!(p.eval("[...fig(0).querySelectorAll('.edgeLabel rect')].every(n=>getComputedStyle(n).opacity==='1')").unwrap(),true,"Edge label backgrounds must hide connectors behind text");
             let size = p.command("Page.getLayoutMetrics", json!({})).unwrap();
             capture(
                 &mut p,

@@ -13,10 +13,17 @@ new MutationObserver(()=>{
 }).observe(document.body,{childList:true,subtree:true});
 
 function configure(){
+  const style=getComputedStyle(document.documentElement);
+  const color=name=>style.getPropertyValue(name).trim();
   mermaid.initialize({startOnLoad:false,securityLevel:'strict',suppressErrorRendering:true,
     maxTextSize:50000,maxEdges:500,htmlLabels:false,
     secure:['securityLevel','startOnLoad','suppressErrorRendering','maxTextSize','maxEdges','htmlLabels','flowchart','theme','themeVariables','themeCSS'],
-    theme:dark.matches?'dark':'default',fontFamily:'system-ui, sans-serif',
+    theme:'base',fontFamily:'system-ui, sans-serif',
+    themeVariables:{darkMode:dark.matches,background:color('--solid'),primaryColor:color('--solid'),
+      primaryTextColor:color('--text'),primaryBorderColor:color('--faint'),lineColor:color('--muted'),
+      secondaryColor:color('--bg'),tertiaryColor:color('--bg'),textColor:color('--text'),
+      edgeLabelBackground:color('--solid')},
+    themeCSS:'.edgeLabel rect { opacity: 1; } .node rect { rx: 8px; ry: 8px; }',
     flowchart:{htmlLabels:false,useMaxWidth:false}});
 }
 function schedule(figure){
