@@ -166,6 +166,7 @@ fn definition() -> Definition {
     Definition {
         on_demand: false,
         debounce_seconds: None,
+        auto_pull: false,
         directory: None,
         name: "Schedule fixture".into(),
         cron: "0 * * * *".into(),
@@ -1231,6 +1232,7 @@ fn calendar_keeps_history_snapshots_and_actual_times_after_edit_pause_delete() {
             definition: Definition {
                 on_demand: false,
                 debounce_seconds: None,
+                auto_pull: false,
                 name: "Changed".into(),
                 cron: "0 8 * * *".into(),
                 ..definition()
@@ -1792,9 +1794,13 @@ fn watch_debounce_setting_is_validated_and_revisioned() {
             .get("debounce_seconds")
             .is_none()
     );
+    d.auto_pull = true;
+    assert!(d.validate().is_err());
+    d.auto_pull = false;
     d.debounce_seconds = Some(420);
     assert!(d.validate().is_err(), "Debounce belongs to watch jobs");
     d.on_demand = true;
+    d.auto_pull = true;
     d.cron.clear();
     d.validate().unwrap();
     f.op(
@@ -1810,6 +1816,7 @@ fn watch_debounce_setting_is_validated_and_revisioned() {
     d.debounce_seconds = Some(0);
     assert!(d.validate().is_err());
     d.debounce_seconds = Some(600);
+    d.auto_pull = false;
     f.op(
         JobOperation::Edit {
             id: "saved-debounce".into(),
@@ -1833,6 +1840,11 @@ fn watch_debounce_setting_is_validated_and_revisioned() {
         current["job"]["snapshot"]["definition"]["debounce_seconds"],
         600
     );
+    assert!(
+        current["job"]["snapshot"]["definition"]
+            .get("auto_pull")
+            .is_none()
+    );
     let original = f
         .op(
             JobOperation::Revision {
@@ -1843,4 +1855,5 @@ fn watch_debounce_setting_is_validated_and_revisioned() {
         )
         .unwrap();
     assert_eq!(original["snapshot"]["definition"]["debounce_seconds"], 420);
+    assert_eq!(original["snapshot"]["definition"]["auto_pull"], true);
 }

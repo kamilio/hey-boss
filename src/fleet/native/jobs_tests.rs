@@ -316,6 +316,7 @@ impl Fixture {
             definition: Definition {
                 on_demand: false,
                 debounce_seconds: None,
+                auto_pull: false,
                 directory: None,
                 name: id.into(),
                 cron: "* * * * *".into(),

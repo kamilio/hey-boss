@@ -1297,6 +1297,7 @@ fn check_job_history_replication(script: bool) {
         definition: Definition {
             on_demand: false,
             debounce_seconds: None,
+            auto_pull: false,
             directory: None,
             name: "Schedule fixture".into(),
             cron: "0 * * * *".into(),

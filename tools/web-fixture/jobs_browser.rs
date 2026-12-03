@@ -274,6 +274,11 @@ fn watch_job_editor_retains_on_demand_trigger_when_saving_prompt() {
             .unwrap(),
         "60"
     );
+    assert_eq!(
+        page.eval("document.querySelector('#job-auto-pull').checked")
+            .unwrap(),
+        false
+    );
     page.eval("document.querySelector('#job-debounce').value='0'")
         .unwrap();
     assert_eq!(
@@ -281,7 +286,7 @@ fn watch_job_editor_retains_on_demand_trigger_when_saving_prompt() {
             .unwrap(),
         false
     );
-    page.eval("document.querySelector('#job-name').value='Publish notes';document.querySelector('#job-debounce').value='10';document.querySelector('#job-save').click()").unwrap();
+    page.eval("document.querySelector('#job-name').value='Publish notes';document.querySelector('#job-debounce').value='10';document.querySelector('#job-auto-pull').checked=true;document.querySelector('#job-save').click()").unwrap();
     page.wait(
         "document.querySelector('.job-panel-subtitle')?.textContent.startsWith('Revision 2')",
     );
@@ -304,6 +309,11 @@ fn watch_job_editor_retains_on_demand_trigger_when_saving_prompt() {
         page.eval("document.querySelector('#job-trigger input:checked').value")
             .unwrap(),
         "watch"
+    );
+    assert_eq!(
+        page.eval("document.querySelector('#job-auto-pull').checked")
+            .unwrap(),
+        true
     );
     for (width, label) in [(1280, "desktop"), (390, "phone")] {
         page.command(
@@ -331,6 +341,7 @@ fn watch_job_editor_retains_on_demand_trigger_when_saving_prompt() {
     assert_eq!(value["job"]["snapshot"]["definition"]["on_demand"], true);
     assert_eq!(value["job"]["snapshot"]["definition"]["cron"], "");
     assert_eq!(value["job"]["revision"], 2);
+    assert_eq!(value["job"]["snapshot"]["definition"]["auto_pull"], true);
     assert_eq!(
         value["job"]["snapshot"]["definition"]["debounce_seconds"],
         600
@@ -384,6 +395,7 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
     assert!(!absent.status.success());
     let prompt = root.join("publish.md");
     fs::write(&prompt, include_str!("../../src/jobs/watch.md")).unwrap();
+    fs::write(root.join("docs/a.md"), "existing edit\n").unwrap();
     let log = root.join("watch.log");
 
     let mut child = f
@@ -397,6 +409,7 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
             prompt.to_str().unwrap(),
             "--debounce",
             "10m",
+            "--auto-pull",
         ])
         .current_dir(root.join("docs"))
         .stderr(fs::File::create(&log).unwrap())
@@ -405,7 +418,7 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while !fs::read_to_string(&log)
         .unwrap()
-        .contains("Watching publish-docs")
+        .contains("Auto-pull enabled")
     {
         assert!(
             child.try_wait().unwrap().is_none(),
@@ -422,6 +435,11 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
         fs::read_to_string(&log)
             .unwrap()
             .contains("600 quiet seconds")
+    );
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("Auto-pull enabled")
     );
     let duplicate = f
         .command(&["job", "watch", "publish-docs", "--project", project])
@@ -465,6 +483,11 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
             .is_none(),
         "A one-run override must not become the saved setting"
     );
+    assert!(
+        value["job"]["snapshot"]["definition"]
+            .get("auto_pull")
+            .is_none()
+    );
     let saved = f
         .command(&[
             "job",
@@ -481,6 +504,7 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
             "codex",
             "--debounce",
             "7m",
+            "--auto-pull",
         ])
         .output()
         .unwrap();
@@ -503,7 +527,7 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while !fs::read_to_string(&log)
             .unwrap()
-            .contains("Watching publish-docs")
+            .contains("Auto-pull enabled")
         {
             assert!(
                 child.try_wait().unwrap().is_none(),
@@ -520,6 +544,11 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
             fs::read_to_string(&log)
                 .unwrap()
                 .contains(&format!("{seconds} quiet seconds"))
+        );
+        assert!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("Auto-pull enabled")
         );
         unsafe {
             libc::kill(child.id() as i32, libc::SIGINT);
@@ -542,4 +571,5 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
         value["job"]["snapshot"]["definition"]["debounce_seconds"],
         420
     );
+    assert_eq!(value["job"]["snapshot"]["definition"]["auto_pull"], true);
 }

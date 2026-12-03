@@ -1,4 +1,4 @@
-//! Local, immutable Git batches. The source worktree is never checked out or reset.
+//! Immutable Git batches and clean, idle rebased pulls under one checkout lock.
 use crate::issues::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -158,6 +158,55 @@ pub struct Session {
     _lock: fs::File,
 }
 impl Session {
+    /// Session owns the checkout lock. A submitted batch keeps this disabled
+    /// until the agent and publication have finished and the source is reconciled.
+    pub fn auto_pull(&self) -> Result<bool> {
+        if self.pending.is_some()
+            || !git(
+                &self.root,
+                &["status", "--porcelain", "--untracked-files=normal"],
+            )?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+        for operation in [
+            "rebase-merge",
+            "rebase-apply",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+        ] {
+            let path = git(
+                &self.root,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    operation,
+                ],
+            )?;
+            if Path::new(&path).exists() {
+                return Err(Error::conflict(
+                    "Auto-pull stopped: finish the existing Git operation before restarting the watcher",
+                ));
+            }
+        }
+        let before = git(&self.root, &["rev-parse", "HEAD"])?;
+        let out = Command::new("git")
+            .current_dir(&self.root)
+            .args(["pull", "--rebase", "--no-autostash"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            return Err(Error::conflict(format!(
+                "Auto-pull stopped: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(git(&self.root, &["rev-parse", "HEAD"])? != before)
+    }
     pub fn open(cwd: &Path) -> Result<Self> {
         let root = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?).canonicalize()?;
         let cwd = cwd.canonicalize()?;
@@ -576,6 +625,134 @@ mod tests {
             git(root.path(), &["status", "--porcelain"])
                 .unwrap()
                 .is_empty()
+        );
+    }
+    fn pull_pair() -> (tempfile::TempDir, tempfile::TempDir) {
+        let upstream = repo();
+        let checkout = tempfile::Builder::new()
+            .prefix(".pull-test-")
+            .tempdir_in(".")
+            .unwrap();
+        git(
+            checkout.path(),
+            &[
+                "clone",
+                "--origin",
+                "elsewhere",
+                utf8(&upstream.path().canonicalize().unwrap()).unwrap(),
+                ".",
+            ],
+        )
+        .unwrap();
+        for (key, value) in [
+            ("user.email", "fixture@example.com"),
+            ("user.name", "Fixture"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(checkout.path(), &["config", key, value]).unwrap();
+        }
+        (upstream, checkout)
+    }
+    #[test]
+    fn auto_pull_rebases_local_commits_and_keeps_upstream_changes_out_of_batches() {
+        let (upstream, checkout) = pull_pair();
+        fs::write(upstream.path().join("docs/a.md"), "upstream update\n").unwrap();
+        git(upstream.path(), &["commit", "-am", "Upstream update"]).unwrap();
+        let upstream_head = git(upstream.path(), &["rev-parse", "HEAD"]).unwrap();
+        fs::write(checkout.path().join("other"), "local commit\n").unwrap();
+        git(checkout.path(), &["commit", "-am", "Local commit"]).unwrap();
+        git(checkout.path(), &["config", "pull.ff", "only"]).unwrap();
+        let session = Session::open(&checkout.path().join("docs")).unwrap();
+        assert!(session.auto_pull().unwrap());
+        assert_eq!(
+            git(checkout.path(), &["rev-parse", "HEAD^"]).unwrap(),
+            upstream_head
+        );
+        assert!(
+            git(
+                checkout.path(),
+                &["rev-list", "--merges", &format!("{upstream_head}..HEAD")]
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.path().join("other")).unwrap(),
+            "local commit\n"
+        );
+        assert!(!session.dirty(&session.capture("machine").unwrap()).unwrap());
+        assert!(!session.auto_pull().unwrap());
+    }
+    #[test]
+    fn auto_pull_waits_for_all_edits_and_persisted_publishing_batches() {
+        let (upstream, checkout) = pull_pair();
+        fs::write(upstream.path().join("docs/a.md"), "upstream update\n").unwrap();
+        git(upstream.path(), &["commit", "-am", "Upstream update"]).unwrap();
+        let head = git(checkout.path(), &["rev-parse", "HEAD"]).unwrap();
+        let mut session = Session::open(&checkout.path().join("docs")).unwrap();
+        git(checkout.path(), &["config", "rebase.autoStash", "true"]).unwrap();
+        fs::write(checkout.path().join("other"), "outside watched scope\n").unwrap();
+        assert!(!session.auto_pull().unwrap());
+        git(checkout.path(), &["add", "other"]).unwrap();
+        assert!(!session.auto_pull().unwrap());
+        git(
+            checkout.path(),
+            &["restore", "--staged", "--worktree", "other"],
+        )
+        .unwrap();
+        fs::write(checkout.path().join("new-file"), "untracked\n").unwrap();
+        assert!(!session.auto_pull().unwrap());
+        fs::remove_file(checkout.path().join("new-file")).unwrap();
+        session
+            .begin("docs", session.capture("machine").unwrap())
+            .unwrap();
+        assert!(!session.auto_pull().unwrap());
+        drop(session);
+        let session = Session::open(&checkout.path().join("docs")).unwrap();
+        assert!(!session.auto_pull().unwrap());
+        assert_eq!(git(checkout.path(), &["rev-parse", "HEAD"]).unwrap(), head);
+        assert!(git(checkout.path(), &["stash", "list"]).unwrap().is_empty());
+    }
+    #[test]
+    fn auto_pull_reports_conflicts_without_discarding_the_rebase() {
+        let (upstream, checkout) = pull_pair();
+        fs::write(upstream.path().join("docs/a.md"), "upstream version\n").unwrap();
+        git(upstream.path(), &["commit", "-am", "Upstream update"]).unwrap();
+        fs::write(checkout.path().join("docs/a.md"), "local version\n").unwrap();
+        git(checkout.path(), &["commit", "-am", "Local update"]).unwrap();
+        let head = git(checkout.path(), &["rev-parse", "HEAD"]).unwrap();
+        let session = Session::open(checkout.path()).unwrap();
+        assert!(
+            session
+                .auto_pull()
+                .unwrap_err()
+                .message
+                .contains("Auto-pull stopped")
+        );
+        assert!(
+            !git(checkout.path(), &["ls-files", "--unmerged"])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            git(checkout.path(), &["rev-parse", "ORIG_HEAD"]).unwrap(),
+            head
+        );
+        assert!(
+            Path::new(
+                &git(
+                    checkout.path(),
+                    &[
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--git-path",
+                        "rebase-merge"
+                    ]
+                )
+                .unwrap()
+            )
+            .exists()
         );
     }
 }

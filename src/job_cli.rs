@@ -33,6 +33,9 @@ struct Fields {
     /// Saved quiet interval for an on-demand job, e.g. 30s, 5m, or 1h.
     #[arg(long, help_heading = "When", value_parser = watch::debounce)]
     debounce: Option<std::time::Duration>,
+    /// Save automatic rebased pulls while this watch job is clean and idle.
+    #[arg(long, help_heading = "When")]
+    auto_pull: bool,
     #[arg(long)]
     name: String,
     /// Quoted five-field schedule, e.g. '0 9 * * *'. Pair with --timezone.
@@ -120,6 +123,7 @@ impl Fields {
         Ok(Definition {
             on_demand: self.on_demand,
             debounce_seconds: self.debounce.map(|duration| duration.as_secs()),
+            auto_pull: self.auto_pull,
             name: self.name.clone(),
             directory: self
                 .directory
@@ -183,6 +187,9 @@ enum Action {
         /// Override this job's saved debounce for this run, e.g. 30s, 5m, or 1h.
         #[arg(long, value_parser = watch::debounce)]
         debounce: Option<std::time::Duration>,
+        /// Enable automatic rebased pulls for this session without changing the saved setting.
+        #[arg(long)]
+        auto_pull: bool,
         /// Prompt for a new job; existing jobs retain their saved instructions.
         #[arg(long)]
         instructions: Option<PathBuf>,
@@ -292,9 +299,16 @@ pub fn run(options: &Options) -> Result<()> {
         Action::Watch {
             name,
             debounce,
+            auto_pull,
             instructions,
         } => {
-            return watch::run(options, name, *debounce, instructions.as_deref());
+            return watch::run(
+                options,
+                name,
+                *debounce,
+                *auto_pull,
+                instructions.as_deref(),
+            );
         }
         Action::Create {
             id,
@@ -559,6 +573,14 @@ fn print_job(job: &Value) {
         }
     );
     if d["on_demand"] == true {
+        println!(
+            "  Auto-pull: {}",
+            if d["auto_pull"] == true {
+                "enabled · rebase while clean and idle"
+            } else {
+                "disabled"
+            }
+        );
         println!(
             "  Debounce: {} seconds",
             d["debounce_seconds"].as_u64().unwrap_or(300)

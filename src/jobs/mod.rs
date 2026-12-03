@@ -46,6 +46,8 @@ pub struct Definition {
     /// Quiet interval for watch jobs. Omitted definitions retain the five-minute default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debounce_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_pull: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<Directory>,
     pub name: String,
@@ -80,6 +82,11 @@ impl Definition {
     }
     pub fn validate(&self) -> Result<()> {
         identifier(&self.name, "job name", 256)?;
+        if self.auto_pull && !self.on_demand {
+            return Err(Error::invalid(
+                "Auto-pull is available on on-demand watch jobs",
+            ));
+        }
         if let Some(seconds) = self.debounce_seconds {
             if !self.on_demand || seconds == 0 || seconds > 9_007_199_254_740_991 {
                 return Err(Error::invalid(

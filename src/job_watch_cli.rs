@@ -73,6 +73,7 @@ pub(super) fn run(
     options: &Options,
     name: &str,
     quiet_override: Option<Duration>,
+    auto_pull_override: bool,
     instructions: Option<&Path>,
 ) -> Result<()> {
     if options.request_id.is_some() {
@@ -145,6 +146,8 @@ pub(super) fn run(
                 .unwrap_or(300),
         )
     });
+    let mut auto_pull =
+        auto_pull_override || definition["job"]["snapshot"]["definition"]["auto_pull"] == true;
     if let Some(pending) = session.pending.clone() {
         if let Some(run) = &pending.run {
             let v = call(
@@ -224,6 +227,10 @@ pub(super) fn run(
     let mut observed = session.capture(&machine)?.tree;
     let mut status = String::new();
     let mut events_since_scan = false;
+    let mut last_pull = Instant::now() - Duration::from_secs(60);
+    if auto_pull {
+        eprintln!("Auto-pull enabled: rebase every minute while clean and idle.");
+    }
     while !stop.load(Ordering::Relaxed) {
         let mut changed = overflow.swap(false, Ordering::Relaxed);
         match rx.recv_timeout(Duration::from_secs(1)) {
@@ -304,7 +311,10 @@ pub(super) fn run(
             }
             continue;
         }
-        if check.elapsed() >= Duration::from_secs(60) || quiet_since.elapsed() >= quiet {
+        if check.elapsed() >= Duration::from_secs(60)
+            || quiet_since.elapsed() >= quiet
+            || (auto_pull && last_pull.elapsed() >= Duration::from_secs(60))
+        {
             check = Instant::now();
             let saved = call(options, Operation::View { id: name.into() }, None)?;
             if saved["job"]["enabled"] != true || !saved["job"]["deleted_at"].is_null() {
@@ -319,6 +329,16 @@ pub(super) fn run(
                         .unwrap_or(300),
                 )
             });
+            auto_pull =
+                auto_pull_override || saved["job"]["snapshot"]["definition"]["auto_pull"] == true;
+            if auto_pull && last_pull.elapsed() >= Duration::from_secs(60) {
+                last_pull = Instant::now();
+                if session.auto_pull()? {
+                    observed = session.capture(&machine)?.tree;
+                    quiet_since = Instant::now();
+                    eprintln!("Updated from upstream with git pull --rebase.");
+                }
+            }
             let batch = session.capture(&machine)?;
             if batch.tree != observed {
                 observed = batch.tree.clone();
