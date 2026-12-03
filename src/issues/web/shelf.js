@@ -8,6 +8,14 @@
     location.hash = new URLSearchParams({project,...(context.host ? {host:context.host} : {})});
   }});
   const error = message => { $('#shelf-error').textContent = message; $('#shelf-error').hidden = !message; };
+  const relative = new Intl.RelativeTimeFormat(undefined,{numeric:'always'});
+  function savedTime(at) {
+    const minutes = Math.max(0,Math.floor((Date.now() - at) / 60000));
+    if (minutes < 1) return 'just now';
+    if (minutes < 60) return relative.format(-minutes,'minute');
+    if (minutes < 1440) return relative.format(-Math.floor(minutes / 60),'hour');
+    return relative.format(-Math.floor(minutes / 1440),'day');
+  }
   function render() {
     const groups = new Map();
     for (const entry of rows) {
@@ -20,7 +28,8 @@
       return `<section class="shelf-group"><h2><time datetime="${day.toISOString()}">${esc(day.toLocaleDateString(undefined,{month:'short',day:'numeric',...(day.getFullYear() !== new Date().getFullYear() ? {year:'numeric'} : {})}))}</time></h2>${entries.map(entry => {
         const task = entry.task > 0 ? `<a href="/#${esc(new URLSearchParams({project:context.project,issue:entry.task,...(context.host ? {host:context.host} : {})}))}">#${entry.task}</a>` : '';
         const patch = `/commit-review?${new URLSearchParams({project:context.project,commit:entry.sha,shelf:1,...(context.host ? {host:context.host} : {})})}`;
-        return `<article class="shelf-row"><div class="shelf-info"><h3 class="shelf-title"><a href="${esc(patch)}">${esc(entry.title || 'Untitled commit')}</a></h3><div class="shelf-meta"><code title="${esc(entry.sha)}">${esc(entry.sha.slice(0,8))}</code>${task}</div></div><button class="shelf-copy" type="button" data-sha="${esc(entry.sha)}" title="${esc('g pop ' + entry.sha)}" aria-label="${esc('Copy restore command for ' + (entry.title || entry.sha))}"><span data-icon="copy"></span><span>Copy command</span></button></article>`;
+        const date = new Date(entry.saved_at);
+        return `<article class="shelf-row"><div class="shelf-info"><h3 class="shelf-title"><a href="${esc(patch)}">${esc(entry.title || 'Untitled commit')}</a></h3><div class="shelf-meta"><a href="${esc(patch)}" title="${esc(entry.sha)}" aria-label="Open patch ${esc(entry.sha.slice(0,8))}"><code>${esc(entry.sha.slice(0,8))}</code></a>${task}<time datetime="${date.toISOString()}" title="${esc(date.toLocaleString())}">${esc(savedTime(entry.saved_at))}</time></div></div><div class="shelf-actions"><button class="shelf-copy" type="button" data-sha="${esc(entry.sha)}" title="${esc('g pop ' + entry.sha)}" aria-label="${esc('Copy restore command for ' + (entry.title || entry.sha))}"><span data-icon="copy"></span></button><button class="shelf-delete" type="button" data-sha="${esc(entry.sha)}" title="Remove from shelf" aria-label="${esc('Remove from shelf: ' + (entry.title || entry.sha))}"><span data-icon="trash"></span></button></div></article>`;
       }).join('')}</section>`;
     }).join('');
     HeyBossUI.icons($('#shelf-list'));
@@ -83,10 +92,8 @@
       await navigate();
     } catch (e) { error(e.message); $('#shelf-status').textContent = ''; schedule(); }
   }
-  $('#shelf-list').onclick = async event => {
-    const button = event.target.closest('[data-sha]');
-    if (!button) return;
-    const command = `g pop ${button.dataset.sha}`, seq = generation;
+  async function copyCommand(button, command) {
+    const seq = generation;
     try {
       if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(command);
       else {
@@ -96,12 +103,33 @@
         finally { field.remove(); focus?.focus({preventScroll:true}); }
       }
       if (seq !== generation) return;
-      button.classList.add('copied'); button.lastElementChild.textContent = 'Copied';
+      button.classList.add('copied');
       $('#shelf-copy-status').textContent = 'Command copied';
-      setTimeout(() => { if (button.isConnected) { button.classList.remove('copied'); button.lastElementChild.textContent = 'Copy command'; } },2000);
+      setTimeout(() => { button.classList.remove('copied'); if (seq === generation) $('#shelf-copy-status').textContent = ''; },2000);
     } catch {
       if (seq === generation) $('#shelf-copy-status').textContent = `Could not access the clipboard. Copy this command: ${command}`;
     }
+  }
+  $('#shelf-copy-list').onclick = event => copyCommand(event.currentTarget,'g list');
+  $('#shelf-list').onclick = async event => {
+    const button = event.target.closest('button[data-sha]');
+    if (!button) return;
+    if (button.classList.contains('shelf-copy')) return copyCommand(button,`g pop ${button.dataset.sha}`);
+    const entry = rows.find(row => row.sha === button.dataset.sha);
+    if (!entry || !confirm(`Remove “${entry.title || entry.sha}” from the shelf?`)) return;
+    const seq = ++generation;
+    busy = true; clearTimeout(timer); button.disabled = true; error('');
+    try {
+      await HeyBossUI.post('/api/action',{
+        project:context.project,...(context.host ? {host:context.host} : {}),request_id:HeyBossUI.requestId(),
+        operation:{action:'shelf',operation:{command:'drop',sha:entry.sha}},
+      },boot,{mobile,fallback:'Could not remove the shelf item'});
+      if (seq !== generation) return;
+      rows = rows.filter(row => row.sha !== entry.sha); render();
+      busy = false;
+      await load(true);
+    } catch (e) { if (seq === generation) error(e.message); }
+    finally { button.disabled = false; if (seq === generation) { busy = false; schedule(); } }
   };
   $('#shelf-more').onclick = () => load();
   window.addEventListener('hashchange',() => { if (boot?.ok) navigate(); });

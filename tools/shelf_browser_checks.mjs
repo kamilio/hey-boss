@@ -7,7 +7,7 @@ const {chromium, webkit} = await import(process.env.PLAYWRIGHT_MODULE || 'playwr
 const source = resolve('src/issues/web'), project = 'github.com/example/runtime';
 const rows = Array.from({length:105},(_,i) => ({sha:i.toString(16).padStart(40,'0'),task:i===0?42:0,
   title:i===0?'Keep saved work available when a companion reconnects and a long project name crosses the phone screen':i===1?'<img src=x onerror=alert(1)> & "quoted"':'Improve the runtime '+i,saved_at:Date.now()-i*3600000}));
-let failing = false, delayed = false, requests = 0, opened = 0;
+let failing = false, delayed = false, requests = 0, opened = 0, dropFail = false, removed = new Set();
 const server = createServer(async (req,res) => {
   res.setHeader('Content-Type','application/json');
   if (req.url === '/') { res.setHeader('Content-Type','text/html'); return res.end('<h1>Review saved work</h1>'); }
@@ -17,6 +17,11 @@ const server = createServer(async (req,res) => {
     const value = JSON.parse(body);
     if (value.operation.action === 'view') return res.end(JSON.stringify({ok:true,issue:{number:42,title:'Review saved work',state:'open',assignee:null},comments:[]}));
     if (value.operation.action !== 'shelf') return res.end(JSON.stringify({ok:true,jobs:[],next_cursor:null,issues:[]}));
+    if (value.operation.operation.command === 'drop') {
+      assert.equal(value.project,project); assert.equal(value.host,'connected-mac'); assert.ok(value.request_id);
+      if (dropFail) { res.statusCode=503; return res.end(JSON.stringify({ok:false,error:{message:'Could not remove shelf item'}})); }
+      removed.add(value.operation.operation.sha); return res.end(JSON.stringify({ok:true}));
+    }
     if (value.operation.operation.command === 'open') {
       opened++;
       const row = rows.find(row => row.sha === value.operation.operation.sha);
@@ -25,7 +30,7 @@ const server = createServer(async (req,res) => {
     assert.equal(value.operation.operation.command,'list','Overview never fetches patches'); requests++;
     if (failing) { res.statusCode = 503; return res.end(JSON.stringify({ok:false,error:{message:'Connection interrupted. Retry.'}})); }
     if (delayed) await new Promise(done => setTimeout(done,350));
-    const data = value.project === project ? rows : [], offset = value.operation.operation.offset;
+    const data = value.project === project ? rows.filter(row => !removed.has(row.sha)) : [], offset = value.operation.operation.offset;
     assert.equal(typeof offset,'number','Website always requests bounded pages');
     return res.end(JSON.stringify({ok:true,project:{id:value.project,name:data.length?'Runtime':'Empty project'},has_shelf:data.length>0,entries:data.slice(offset,offset+100),next_offset:offset+100<data.length?offset+100:null}));
   }
@@ -41,6 +46,7 @@ await new Promise(done => server.listen(0,'127.0.0.1',done));
 const origin = `http://127.0.0.1:${server.address().port}`;
 try {
   for (const engine of [chromium,webkit]) {
+    removed = new Set();
     const browser = await engine.launch(engine === chromium ? {channel:'chrome',headless:true} : {headless:true});
     try {
       const context = await browser.newContext(), page = await context.newPage(), errors = [];
@@ -54,13 +60,20 @@ try {
       await page.waitForFunction(() => document.querySelectorAll('.shelf-row').length === 100);
       assert.equal(await page.locator('#nav-shelf').getAttribute('aria-current'),'page');
       assert.equal(await page.locator('#nav-shelf').getAttribute('hidden'),null);
-      assert.match(await page.locator('.shelf-meta a').first().getAttribute('href'),/issue=42.*host=connected-mac/);
+      assert.match(await page.locator('.shelf-meta a[href^="/#"]').first().getAttribute('href'),/issue=42.*host=connected-mac/);
+      assert.equal(await page.locator('.shelf-meta a[href^="/commit-review"]').first().getAttribute('href'),await page.locator('.shelf-title a').first().getAttribute('href'));
+      assert.equal(await page.locator('.shelf-meta time').first().innerText(),'just now');
+      assert.match(await page.locator('.shelf-meta time').nth(1).innerText(),/1 hour ago/);
+      assert.ok(await page.locator('.shelf-meta time').first().getAttribute('title'));
       assert.match(await page.locator('#nav-issues').getAttribute('href'),/host=connected-mac/);
       assert.equal(await page.locator('.shelf-title img').count(),0,'Titles are escaped');
-      const copy = page.locator('.shelf-copy').first();
+      const copy = page.locator('.shelf-row .shelf-copy').first();
       await copy.focus(); await page.keyboard.press('Enter');
       assert.deepEqual(await page.evaluate(() => window.copied),[`g pop ${rows[0].sha}`]);
-      assert.equal(await copy.innerText(),'Copied');
+      assert.equal(await copy.innerText(),'');
+      assert.equal(await page.locator('#shelf-copy-status').innerText(),'Command copied');
+      await page.locator('#shelf-copy-list').click();
+      assert.equal(await page.evaluate(() => window.copied.at(-1)),'g list');
       await page.evaluate(() => {
         Object.defineProperty(navigator,'clipboard',{configurable:true,value:undefined});
         document.execCommand = command => { if (command === 'copy') window.copied.push(document.activeElement.value); return true; };
@@ -112,7 +125,7 @@ try {
       const beforeOpen = opened;
       await page.goto(shelfUrl); await page.locator('.shelf-title a').first().waitFor();
       assert.equal(opened,beforeOpen,'The list does not fetch patches');
-      await page.locator('.shelf-title a').first().click();
+      await page.locator('.shelf-meta a[href^="/commit-review"]').first().click();
       await page.locator('#review:not([hidden]) .file').waitFor();
       assert.equal(opened,beforeOpen+1);
       assert.match(await page.locator('.unified-view .addition').innerText(),/new/);
@@ -131,6 +144,17 @@ try {
       assert.equal(await page.locator('.add-comment').first().isVisible(),false);
       await page.locator('#task-title').click();
       await page.locator('.shelf-title a').first().waitFor();
+      const remove = page.locator('.shelf-delete').first();
+      page.once('dialog',dialog => dialog.dismiss()); await remove.click();
+      assert.equal(removed.size,0,'Cancelling keeps the shelf item');
+      dropFail = true;
+      page.once('dialog',dialog => dialog.accept()); await remove.click();
+      await page.locator('#shelf-error').waitFor({state:'visible'});
+      assert.equal(removed.size,0,'Failed removal keeps the shelf item');
+      dropFail = false;
+      page.once('dialog',dialog => dialog.accept()); await remove.click();
+      await page.waitForFunction(sha => !document.querySelector(`.shelf-delete[data-sha="${sha}"]`),rows[0].sha);
+      assert.equal(removed.has(rows[0].sha),true);
       assert.deepEqual(errors,[]);
       console.log(`Passed ${engine.name()}: bounded summaries, project navigation, copy/fallback/failure, pagination, escaping, refresh recovery, stale responses, hidden-tab suspension, phone/tablet/desktop light and dark layouts.`);
     } finally { await browser.close(); }
