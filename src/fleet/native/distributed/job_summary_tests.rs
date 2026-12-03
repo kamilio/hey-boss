@@ -27,6 +27,7 @@ fn check_non_target_observations(observation_state: &str) {
             id: "mac-only".into(),
             definition: Definition {
                 on_demand: false,
+                debounce_seconds: None,
                 directory: None,
                 name: "Mac schedule".into(),
                 cron: "0 * * * *".into(),

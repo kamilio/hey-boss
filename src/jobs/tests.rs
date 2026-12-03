@@ -165,6 +165,7 @@ impl Drop for Fixture {
 fn definition() -> Definition {
     Definition {
         on_demand: false,
+        debounce_seconds: None,
         directory: None,
         name: "Schedule fixture".into(),
         cron: "0 * * * *".into(),
@@ -1229,6 +1230,7 @@ fn calendar_keeps_history_snapshots_and_actual_times_after_edit_pause_delete() {
             if_revision: 1,
             definition: Definition {
                 on_demand: false,
+                debounce_seconds: None,
                 name: "Changed".into(),
                 cron: "0 8 * * *".into(),
                 ..definition()
@@ -1778,4 +1780,67 @@ fn watch_batches_wait_for_the_previous_execution_to_finish() {
         .unwrap();
     assert_eq!(second["run"]["state"], "pending");
     assert_ne!(second["run"]["id"], run);
+}
+
+#[test]
+fn watch_debounce_setting_is_validated_and_revisioned() {
+    let mut f = Fixture::new();
+    let mut d = definition();
+    assert!(
+        serde_json::to_value(&d)
+            .unwrap()
+            .get("debounce_seconds")
+            .is_none()
+    );
+    d.debounce_seconds = Some(420);
+    assert!(d.validate().is_err(), "Debounce belongs to watch jobs");
+    d.on_demand = true;
+    d.cron.clear();
+    d.validate().unwrap();
+    f.op(
+        JobOperation::Create {
+            id: "saved-debounce".into(),
+            definition: d.clone(),
+            markdown: crate::jobs::watch::PROMPT.into(),
+            enabled: true,
+        },
+        1000,
+    )
+    .unwrap();
+    d.debounce_seconds = Some(0);
+    assert!(d.validate().is_err());
+    d.debounce_seconds = Some(600);
+    f.op(
+        JobOperation::Edit {
+            id: "saved-debounce".into(),
+            if_revision: 1,
+            definition: d,
+            markdown: None,
+        },
+        1001,
+    )
+    .unwrap();
+    f.reopen();
+    let current = f
+        .op(
+            JobOperation::View {
+                id: "saved-debounce".into(),
+            },
+            1002,
+        )
+        .unwrap();
+    assert_eq!(
+        current["job"]["snapshot"]["definition"]["debounce_seconds"],
+        600
+    );
+    let original = f
+        .op(
+            JobOperation::Revision {
+                id: "saved-debounce".into(),
+                revision: 1,
+            },
+            1003,
+        )
+        .unwrap();
+    assert_eq!(original["snapshot"]["definition"]["debounce_seconds"], 420);
 }

@@ -72,7 +72,7 @@ fn read_prompt(mut input: impl BufRead, mut output: impl Write) -> Result<String
 pub(super) fn run(
     options: &Options,
     name: &str,
-    quiet: Duration,
+    quiet_override: Option<Duration>,
     instructions: Option<&Path>,
 ) -> Result<()> {
     if options.request_id.is_some() {
@@ -138,6 +138,13 @@ pub(super) fn run(
             "This job is paused; resume it before watching",
         ));
     }
+    let mut quiet = quiet_override.unwrap_or_else(|| {
+        Duration::from_secs(
+            definition["job"]["snapshot"]["definition"]["debounce_seconds"]
+                .as_u64()
+                .unwrap_or(300),
+        )
+    });
     if let Some(pending) = session.pending.clone() {
         if let Some(run) = &pending.run {
             let v = call(
@@ -299,6 +306,19 @@ pub(super) fn run(
         }
         if check.elapsed() >= Duration::from_secs(60) || quiet_since.elapsed() >= quiet {
             check = Instant::now();
+            let saved = call(options, Operation::View { id: name.into() }, None)?;
+            if saved["job"]["enabled"] != true || !saved["job"]["deleted_at"].is_null() {
+                return Err(Error::conflict(
+                    "Job was paused or deleted; watching stopped",
+                ));
+            }
+            quiet = quiet_override.unwrap_or_else(|| {
+                Duration::from_secs(
+                    saved["job"]["snapshot"]["definition"]["debounce_seconds"]
+                        .as_u64()
+                        .unwrap_or(300),
+                )
+            });
             let batch = session.capture(&machine)?;
             if batch.tree != observed {
                 observed = batch.tree.clone();
@@ -313,12 +333,6 @@ pub(super) fn run(
                 if verify != batch {
                     quiet_since = Instant::now();
                     continue;
-                }
-                let saved = call(options, Operation::View { id: name.into() }, None)?;
-                if saved["job"]["enabled"] != true || !saved["job"]["deleted_at"].is_null() {
-                    return Err(Error::conflict(
-                        "Job was paused or deleted; watching stopped",
-                    ));
                 }
                 session.begin(name, batch)?;
             } else if quiet_since.elapsed() >= quiet {

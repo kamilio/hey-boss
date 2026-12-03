@@ -565,6 +565,7 @@ impl Store {
                 }
                 let definition = crate::jobs::Definition {
                     on_demand: false,
+                    debounce_seconds: None,
                     directory: None,
                     name: id.clone(),
                     cron: String::new(),

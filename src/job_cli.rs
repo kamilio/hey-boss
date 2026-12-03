@@ -30,6 +30,9 @@ struct Fields {
     /// Save an on-demand job, started locally with job watch NAME.
     #[arg(long, help_heading = "When")]
     on_demand: bool,
+    /// Saved quiet interval for an on-demand job, e.g. 30s, 5m, or 1h.
+    #[arg(long, help_heading = "When", value_parser = watch::debounce)]
+    debounce: Option<std::time::Duration>,
     #[arg(long)]
     name: String,
     /// Quoted five-field schedule, e.g. '0 9 * * *'. Pair with --timezone.
@@ -116,6 +119,7 @@ impl Fields {
         }
         Ok(Definition {
             on_demand: self.on_demand,
+            debounce_seconds: self.debounce.map(|duration| duration.as_secs()),
             name: self.name.clone(),
             directory: self
                 .directory
@@ -176,9 +180,9 @@ enum Action {
     /// Watch this directory until Ctrl-C. On first use, choose a prompt for the named job.
     Watch {
         name: String,
-        /// Quiet interval before publishing, e.g. 30s, 5m, or 1h.
-        #[arg(long, default_value = "5m", value_parser = watch::debounce)]
-        debounce: std::time::Duration,
+        /// Override this job's saved debounce for this run, e.g. 30s, 5m, or 1h.
+        #[arg(long, value_parser = watch::debounce)]
+        debounce: Option<std::time::Duration>,
         /// Prompt for a new job; existing jobs retain their saved instructions.
         #[arg(long)]
         instructions: Option<PathBuf>,
@@ -555,6 +559,10 @@ fn print_job(job: &Value) {
         }
     );
     if d["on_demand"] == true {
+        println!(
+            "  Debounce: {} seconds",
+            d["debounce_seconds"].as_u64().unwrap_or(300)
+        );
         println!(
             "  When: on demand · hey-boss job watch {}",
             job["id"].as_str().unwrap_or("")

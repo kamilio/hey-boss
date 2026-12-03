@@ -264,17 +264,58 @@ fn watch_job_editor_retains_on_demand_trigger_when_saving_prompt() {
     ));
     page.wait("!!document.querySelector('#job-markdown')");
     assert_eq!(page.eval("document.querySelector('#job-clock-fields').disabled && document.querySelector('#job-run').hidden && document.querySelector('#job-trigger input:checked').value==='watch'").unwrap(),true);
-    page.eval("document.querySelector('#job-name').value='Publish notes';document.querySelector('#job-save').click()").unwrap();
+    assert_eq!(
+        page.eval("document.querySelector('#job-debounce').value")
+            .unwrap(),
+        "5"
+    );
+    assert_eq!(
+        page.eval("document.querySelector('#job-debounce-unit').value")
+            .unwrap(),
+        "60"
+    );
+    page.eval("document.querySelector('#job-debounce').value='0'")
+        .unwrap();
+    assert_eq!(
+        page.eval("document.querySelector('#job-form').checkValidity()")
+            .unwrap(),
+        false
+    );
+    page.eval("document.querySelector('#job-name').value='Publish notes';document.querySelector('#job-debounce').value='10';document.querySelector('#job-save').click()").unwrap();
     page.wait(
         "document.querySelector('.job-panel-subtitle')?.textContent.startsWith('Revision 2')",
     );
+    page.eval("window.beforeWatchReload=true").unwrap();
     page.command("Page.reload", json!({})).unwrap();
-    page.wait("document.querySelector('#job-name')?.value==='Publish notes'");
+    page.wait(
+        "!window.beforeWatchReload && document.querySelector('#job-name')?.value==='Publish notes'",
+    );
+    assert_eq!(
+        page.eval("document.querySelector('#job-debounce').value")
+            .unwrap(),
+        "10"
+    );
+    assert_eq!(
+        page.eval("document.querySelector('#job-debounce-unit').value")
+            .unwrap(),
+        "60"
+    );
     assert_eq!(
         page.eval("document.querySelector('#job-trigger input:checked').value")
             .unwrap(),
         "watch"
     );
+    for (width, label) in [(1280, "desktop"), (390, "phone")] {
+        page.command(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width":width,"height":900,"mobile":false,"deviceScaleFactor":1}),
+        )
+        .unwrap();
+        page.eval("document.querySelector('#job-watch-fields').scrollIntoView({block:'center'})")
+            .unwrap();
+        page.wait("document.documentElement.scrollWidth<=innerWidth && document.querySelector('#job-dialog').scrollWidth<=innerWidth");
+        screenshot(&mut page, "out/watch-setting", label);
+    }
     let output = f
         .command(&[
             "job",
@@ -290,6 +331,10 @@ fn watch_job_editor_retains_on_demand_trigger_when_saving_prompt() {
     assert_eq!(value["job"]["snapshot"]["definition"]["on_demand"], true);
     assert_eq!(value["job"]["snapshot"]["definition"]["cron"], "");
     assert_eq!(value["job"]["revision"], 2);
+    assert_eq!(
+        value["job"]["snapshot"]["definition"]["debounce_seconds"],
+        600
+    );
 }
 
 #[test]
@@ -413,5 +458,88 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
     assert_eq!(
         fs::read_to_string(root.join("docs/a.md")).unwrap(),
         "new edit\n"
+    );
+    assert!(
+        value["job"]["snapshot"]["definition"]
+            .get("debounce_seconds")
+            .is_none(),
+        "A one-run override must not become the saved setting"
+    );
+    let saved = f
+        .command(&[
+            "job",
+            "edit",
+            "publish-docs",
+            "--project",
+            project,
+            "--if-revision",
+            "1",
+            "--name",
+            "Publish docs",
+            "--on-demand",
+            "--harness",
+            "codex",
+            "--debounce",
+            "7m",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    for (override_value, seconds) in [(None, 420), (Some("10m"), 600)] {
+        let mut command = f.command(&["job", "watch", "publish-docs", "--project", project]);
+        if let Some(value) = override_value {
+            command.args(["--debounce", value]);
+        }
+        let mut child = command
+            .current_dir(root.join("docs"))
+            .stdin(std::process::Stdio::null())
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !fs::read_to_string(&log)
+            .unwrap()
+            .contains("Watching publish-docs")
+        {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "{}",
+                fs::read_to_string(&log).unwrap()
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Watcher never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains(&format!("{seconds} quiet seconds"))
+        );
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGINT);
+        }
+        assert!(child.wait().unwrap().success());
+    }
+    let output = f
+        .command(&[
+            "job",
+            "view",
+            "publish-docs",
+            "--project",
+            project,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        value["job"]["snapshot"]["definition"]["debounce_seconds"],
+        420
     );
 }

@@ -43,6 +43,9 @@ pub struct Arrival {
 pub struct Definition {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub on_demand: bool,
+    /// Quiet interval for watch jobs. Omitted definitions retain the five-minute default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debounce_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<Directory>,
     pub name: String,
@@ -77,6 +80,13 @@ impl Definition {
     }
     pub fn validate(&self) -> Result<()> {
         identifier(&self.name, "job name", 256)?;
+        if let Some(seconds) = self.debounce_seconds {
+            if !self.on_demand || seconds == 0 || seconds > 9_007_199_254_740_991 {
+                return Err(Error::invalid(
+                    "Debounce must be a positive whole number of seconds on an on-demand job",
+                ));
+            }
+        }
         if self.on_demand {
             jiff::tz::db()
                 .get(&self.timezone)
