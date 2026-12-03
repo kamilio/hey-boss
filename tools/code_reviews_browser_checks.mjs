@@ -216,9 +216,40 @@ try {
     id: saved.id,
     version: edited.version,
     digest: edited.digest,
+    head: edited.head,
   });
   assert.equal(op({ command: "view", id: saved.id }).review.stage, "outdated");
-  assert.equal(await page.getByRole("button",{name:"Publish requested changes"}).count(), 0);
+  await page.getByRole("button", {name:"Publish requested changes"}).waitFor();
+  // Existing outdated reviews recover in place, including another push while reading.
+  let recoveryHead = "b".repeat(40);
+  await page.route("**/api/code-reviews/diff", route => route.fulfill({json:{ok:true,patch,truncated:false,
+    head:recoveryHead,changed:true,since_review:true}}));
+  await page.locator("#reviews-refresh").click();
+  const recover = page.getByRole("button", {name:"Request changes on latest commit"});
+  await recover.waitFor();
+  await page.getByRole("heading", {name:"Changes since this review"}).waitFor();
+  assert.equal(await page.locator(".review-file .review-comment").count(), 0, "Old anchors stay out of the new diff");
+  assert.equal(await page.locator(".review-comment").count(), 1, "Saved feedback remains visible");
+  await page.unroute("**/api/code-reviews/publish");
+  await page.route("**/api/code-reviews/publish", route => {
+    requested = route.request().postDataJSON();
+    recoveryHead = "c".repeat(40);
+    return route.fulfill({json:{ok:true,head_changed:true}});
+  });
+  await recover.click();
+  await page.getByText(/PR updated: aaaaaaaa → cccccccc/).waitFor();
+  assert.equal(requested.head, "b".repeat(40));
+  assert.equal(op({command:"view",id:saved.id}).review.stage, "outdated");
+  await page.unroute("**/api/code-reviews/publish");
+  await page.route("**/api/code-reviews/publish", route => {
+    requested = route.request().postDataJSON();
+    return route.fulfill({status:422,json:{ok:false,error:{message:"GitHub rejected this fixture"}}});
+  });
+  await recover.click();
+  await page.getByRole("alert").getByText("GitHub rejected this fixture").waitFor();
+  assert.equal(requested.head, recoveryHead);
+  assert.equal(requested.digest, op({command:"view",id:saved.id}).review.digest);
+  await page.unroute("**/api/code-reviews/diff");
   const archive = page.getByRole("button", {name:"Archive", exact:true});
   const pending = page.getByRole("button", {name:"Pending", exact:true});
   assert.equal(await archive.isVisible(), false);
@@ -251,7 +282,7 @@ try {
   });
   await approve.click();
   await page.getByText("Published to GitHub.", {exact:true}).waitFor();
-  assert.deepEqual(requested, {project, id:latest.id, version:latest.version, digest:latest.digest});
+  assert.deepEqual(requested, {project, id:latest.id, version:latest.version, digest:latest.digest, head:latest.head});
   assert.equal(await page.locator("#reviews-detail").count(), 0);
   assert.equal(page.url(), url);
   assert.equal(await pending.getAttribute("aria-pressed"), "true");
@@ -276,7 +307,7 @@ try {
     const links = page.getByRole("link", {name:/^Open pending review for PR/});
     await links.first().waitFor();
     assert.equal(await links.count(), 1, "Only the matching, unpublished PR has a review link");
-    assert.equal(await links.innerText(), "Pending review");
+    assert.equal(await links.textContent(), "Pending review");
     const row = address === issueUrl ? page.locator(".pr-link").filter({has:links}) : page.locator(".issue-row").filter({has:links});
     assert.equal(await row.locator('a[href="https://github.com/example/time/pull/73"]').count(), 1);
     await links.click();
@@ -495,6 +526,29 @@ try {
   await page.getByRole("link", {name:"Back to reviews"}).click();
   await pending.waitFor();
   assert.equal(await pending.getAttribute("aria-pressed"), "true");
+  // A queue publication that races a push opens the updated review and can finish.
+  const moved = op({...first, number:95, verdict:"APPROVE", comments:[], body:"Looks good."}).review;
+  await page.locator("#reviews-refresh").click();
+  await page.context().unroute("**/api/code-reviews/diff");
+  await page.context().route("**/api/code-reviews/diff", route => route.fulfill({json:{ok:true,patch,truncated:false,
+    head:"d".repeat(40),changed:true,since_review:false}}));
+  await page.unroute("**/api/code-reviews/publish");
+  await page.route("**/api/code-reviews/publish", route => {
+    requested = route.request().postDataJSON();
+    if (requested.head === moved.head) return route.fulfill({json:{ok:true,head_changed:true}});
+    const {id,version,digest} = requested;
+    const claim = op({command:"claim_publication",id,version,digest}).review;
+    op({command:"finish_publication",id,version:claim.version,
+      receipt:"https://github.com/example/time/pull/95#review-3",author:"qa"});
+    return route.fulfill({json:{ok:true}});
+  });
+  await page.getByRole("button",{name:"Approve and publish",exact:true}).click();
+  await page.getByRole("heading",{name:"Current PR changes"}).waitFor();
+  assert.equal(op({command:"view",id:moved.id}).review.stage,"submitted");
+  await page.getByRole("button",{name:"Approve latest commit and publish"}).click();
+  await page.getByRole("link",{name:"View published review ↗"}).waitFor();
+  assert.equal(requested.head,"d".repeat(40));
+  assert.equal(op({command:"view",id:moved.id}).review.stage,"published");
   assert.deepEqual(errors, []);
   console.log(
     "Code Reviews: disabled, empty, approval, changes requested, both edits, diff anchors, stale publication and 8 visual variants passed.",

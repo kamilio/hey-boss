@@ -13,34 +13,24 @@ struct Publish {
     id: i64,
     version: i64,
     digest: String,
+    head: Option<String>,
 }
 
 pub(super) fn publish(app: &App, bytes: &[u8]) -> Result<Value> {
-    let Publish {
-        project,
-        host,
-        id,
-        version,
-        digest,
-    } = serde_json::from_slice(bytes)?;
-    let repo = github_repo(&project)?;
+    let request: Publish = serde_json::from_slice(bytes)?;
     let op = |operation| {
         app.execute_at(
-            Some(project.clone()),
+            Some(request.project.clone()),
             Operation::CodeReview { operation },
             None,
-            host.as_deref(),
+            request.host.as_deref(),
         )
     };
-    let token = personal_token()?;
     publish_with(
         &op,
-        repo,
-        id,
-        version,
-        &digest,
+        &request,
         "https://api.github.com",
-        token.trim(),
+        personal_token()?.trim(),
     )
 }
 fn github_repo(project: &str) -> Result<&str> {
@@ -113,15 +103,21 @@ pub(super) fn diff(app: &App, bytes: &[u8]) -> Result<Value> {
         host.as_deref(),
     )?;
     let r = &value["review"];
-    if !matches!(r["stage"].as_str(), Some("draft" | "submitted")) {
+    diff_with(r, repo, "https://api.github.com", personal_token()?.trim())
+}
+
+fn diff_with(r: &Value, repo: &str, api: &str, token: &str) -> Result<Value> {
+    if !matches!(
+        r["stage"].as_str(),
+        Some("draft" | "submitted" | "outdated")
+    ) {
         return Err(Error::invalid(
             "Code is available for pending reviews only.",
         ));
     }
-    let token = personal_token()?;
     let client =
         github_client().map_err(|_| Error::invalid("Cannot initialize GitHub transport"))?;
-    let root = format!("https://api.github.com/repos/{repo}");
+    let root = format!("{api}/repos/{repo}");
     let get = |url: String, accept: &str| {
         let mut client = client.clone();
         for attempt in 0..2 {
@@ -157,21 +153,39 @@ pub(super) fn diff(app: &App, bytes: &[u8]) -> Result<Value> {
     )?
     .json()
     .map_err(|_| Error::invalid("Invalid GitHub PR metadata."))?;
-    let head = r["head"].as_str().unwrap_or_default();
-    if pr["head"]["sha"].as_str() != Some(head) {
-        return Err(Error::conflict(
-            "This PR has changed since the review was written.",
-        ));
-    }
+    let head = pr["head"]["sha"]
+        .as_str()
+        .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| Error::invalid("Missing PR head commit."))?;
+    let changed = r["head"] != head;
     let base = pr["base"]["sha"]
         .as_str()
         .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| Error::invalid("Missing PR base commit."))?;
+    let mut comparison_base = base;
+    let mut since_review = false;
+    if changed {
+        let previous = r["head"].as_str().unwrap_or_default();
+        let comparison = get(
+            format!("{root}/compare/{previous}...{head}"),
+            "application/vnd.github+json",
+        )
+        .and_then(|response| {
+            response
+                .json::<Value>()
+                .map_err(|_| Error::invalid("Invalid GitHub comparison."))
+        });
+        // A rewritten history needs the full current PR diff, not a merge-base delta.
+        if comparison.is_ok_and(|v| v["merge_base_commit"]["sha"] == previous) {
+            comparison_base = previous;
+            since_review = true;
+        }
+    }
     // Immutable comparison: a force-push between these reads cannot move the displayed lines.
     let mut bytes = Vec::new();
     const LIMIT: usize = 256 * 1024;
     get(
-        format!("{root}/compare/{base}...{head}"),
+        format!("{root}/compare/{comparison_base}...{head}"),
         "application/vnd.github.diff",
     )?
     .take((LIMIT + 1) as u64)
@@ -185,7 +199,9 @@ pub(super) fn diff(app: &App, bytes: &[u8]) -> Result<Value> {
                 .unwrap_or(0),
         );
     }
-    Ok(json!({"ok": true, "patch": String::from_utf8_lossy(&bytes), "truncated": truncated, "author": pr["user"]["login"]}))
+    Ok(
+        json!({"ok": true, "patch": String::from_utf8_lossy(&bytes), "truncated": truncated, "author": pr["user"]["login"], "head": head, "changed": changed, "since_review": since_review}),
+    )
 }
 
 fn github_client() -> reqwest::Result<Client> {
@@ -256,19 +272,21 @@ fn github_json(
 
 fn publish_with(
     op: &impl Fn(Review) -> Result<Value>,
-    repo: &str,
-    id: i64,
-    version: i64,
-    digest: &str,
+    request: &Publish,
     api: &str,
     token: &str,
 ) -> Result<Value> {
+    let repo = github_repo(&request.project)?;
+    let (id, version, digest) = (request.id, request.version, request.digest.as_str());
+    let acknowledged_head = request.head.as_deref();
     let value = op(Review::View { id })?;
     let review = &value["review"];
     if review["stage"] == "published" {
         return Ok(value);
     }
-    if review["digest"] != digest || review["version"] != version || review["stage"] != "submitted"
+    if review["digest"] != digest
+        || review["version"] != version
+        || !matches!(review["stage"].as_str(), Some("submitted" | "outdated"))
     {
         return Err(Error::conflict(
             "Reload the submitted review before publishing",
@@ -298,18 +316,20 @@ fn publish_with(
     let head = pr["head"]["sha"].as_str().ok_or_else(|| {
         Error::invalid("GitHub did not return a PR head. Try again before publishing.")
     })?;
-    if review["head"] != head {
-        op(Review::MarkOutdated { id, version })?;
-        return Err(Error::conflict(
-            "The PR head changed. Nothing was published. Review the new commit before submitting again.",
-        ));
+    if acknowledged_head.unwrap_or_else(|| review["head"].as_str().unwrap_or_default()) != head {
+        if acknowledged_head.is_none() {
+            return Err(Error::conflict(
+                "PR updated. Refresh this page to see the changes and approve the latest commit.",
+            ));
+        }
+        return Ok(json!({"ok":true,"head_changed":true}));
     }
     if user["id"] == pr["user"]["id"] && review["verdict"] != "COMMENT" {
         return Err(Error::invalid(
             "GitHub does not allow approving or requesting changes on your own PR",
         ));
     }
-    let comments = review["comments"]
+    let mut comments = review["comments"]
         .as_array()
         .unwrap()
         .iter()
@@ -319,7 +339,25 @@ fn publish_with(
             anchor
         })
         .collect::<Vec<_>>();
-    let payload = json!({"commit_id":review["head"],"body":review["body"],"event":review["verdict"],"comments":comments});
+    let mut body = review["body"].as_str().unwrap_or_default().to_owned();
+    if review["head"] != head && !comments.is_empty() {
+        body.push_str(&format!(
+            "\n\nInline feedback from commit {} (original locations):",
+            review["head"].as_str().unwrap_or_default()
+        ));
+        for c in &comments {
+            body.push_str(&format!(
+                "\n\n{}:{} ({})\n\n{}",
+                c["path"].as_str().unwrap_or_default(),
+                c["line"],
+                c["side"].as_str().unwrap_or_default(),
+                c["body"].as_str().unwrap_or_default()
+            ));
+        }
+        comments.clear();
+    }
+    let payload =
+        json!({"commit_id":head,"body":body,"event":review["verdict"],"comments":comments});
     op(Review::ClaimPublication {
         id,
         version,
@@ -367,6 +405,78 @@ fn publish_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn changed_head_shows_delta_or_current_diff_when_history_was_rewritten() {
+        for (changed, rewritten, missing) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let server = Server::http(("127.0.0.1", 0)).unwrap();
+            let origin = format!("http://{}", server.server_addr());
+            let previous = "a".repeat(40);
+            let head = if changed {
+                "b".repeat(40)
+            } else {
+                previous.clone()
+            };
+            let review = json!({"stage":if changed {"outdated"} else {"submitted"},"number":7,"head":previous});
+            let expected_head = head.clone();
+            let t = std::thread::spawn(move || {
+                let base = "c".repeat(40);
+                let mut responses = vec![(
+                    "/repos/o/r/pulls/7".to_owned(),
+                    200,
+                    json!({"head":{"sha":head},"base":{"sha":base},"user":{"login":"author"}})
+                        .to_string(),
+                )];
+                if changed {
+                    responses.push((
+                        format!("/repos/o/r/compare/{previous}...{head}"),
+                        if missing { 404 } else { 200 },
+                        json!({"merge_base_commit":{"sha":if rewritten {&base} else {&previous}}})
+                            .to_string(),
+                    ));
+                }
+                let comparison_base = if changed && !rewritten && !missing {
+                    &previous
+                } else {
+                    &base
+                };
+                responses.push((
+                    format!("/repos/o/r/compare/{comparison_base}...{head}"),
+                    200,
+                    "diff fixture".into(),
+                ));
+                let count = responses.len();
+                for (index, (path, status, body)) in responses.into_iter().enumerate() {
+                    let req = server
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(req.url(), path);
+                    assert_eq!(req.method(), &Method::Get);
+                    assert_eq!(
+                        header(&req, "authorization"),
+                        Some("Bearer fixture-personal")
+                    );
+                    if index == count - 1 {
+                        assert_eq!(header(&req, "accept"), Some("application/vnd.github.diff"));
+                    }
+                    req.respond(Response::from_string(body).with_status_code(StatusCode(status)))
+                        .unwrap();
+                }
+            });
+            let diff = diff_with(&review, "o/r", &origin, "fixture-personal").unwrap();
+            assert_eq!(diff["head"], expected_head);
+            assert_eq!(diff["changed"], changed);
+            assert_eq!(diff["since_review"], changed && !rewritten && !missing);
+            assert_eq!(diff["patch"], "diff fixture");
+            t.join().unwrap();
+        }
+    }
+
     #[test]
     fn github_retries_only_repaired_rejections_and_only_once() {
         for method in [reqwest::Method::GET, reqwest::Method::POST] {
@@ -470,14 +580,22 @@ mod tests {
 
     #[test]
     fn publish_uses_personal_identity_and_exact_edits_and_never_retries_an_unknown_result() {
-        for (state, own, head, status) in [
-            ("open", false, "abc", 201),
-            ("open", false, "new", 0),
-            ("closed", false, "abc", 201),
-            ("closed", false, "new", 0),
-            ("open", true, "abc", 0),
-            ("open", false, "abc", 422),
-            ("open", false, "abc", 500),
+        for (state, own, head, acknowledged, initial_stage, status) in [
+            ("open", false, "abc", None, "submitted", 201),
+            ("open", false, "new", None, "submitted", 0),
+            ("open", false, "new", Some("abc"), "submitted", 0),
+            ("closed", false, "abc", None, "submitted", 201),
+            ("closed", false, "new", None, "submitted", 0),
+            ("open", true, "abc", None, "submitted", 0),
+            ("open", false, "abc", None, "submitted", 422),
+            ("open", false, "abc", None, "submitted", 500),
+            ("open", false, "new", Some("new"), "submitted", 201),
+            ("open", false, "new", Some("new"), "outdated", 201),
+            ("open", false, "newer", Some("new"), "outdated", 0),
+            ("open", false, "new", None, "outdated", 0),
+            ("open", false, "new", Some("new"), "outdated", 422),
+            ("open", false, "new", Some("new"), "outdated", 500),
+            ("open", true, "new", Some("new"), "outdated", 0),
         ] {
             let server = Server::http(("127.0.0.1", 0)).unwrap();
             let origin = format!("http://{}", server.server_addr());
@@ -507,10 +625,20 @@ mod tests {
                         _ => {
                             assert_eq!(req.method(), &Method::Post);
                             let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-                            assert_eq!(
-                                body,
-                                json!({"commit_id":"abc","event":"REQUEST_CHANGES","body":"Edited summary","comments":[{"path":"a.rs","line":4,"side":"RIGHT","body":"Edited inline"}]})
-                            );
+                            if head == "abc" {
+                                assert_eq!(
+                                    body,
+                                    json!({"commit_id":"abc","event":"REQUEST_CHANGES","body":"Edited summary","comments":[{"path":"a.rs","line":4,"side":"RIGHT","body":"Edited inline"}]})
+                                );
+                            } else {
+                                assert_eq!(body["commit_id"], head);
+                                assert_eq!(body["event"], "REQUEST_CHANGES");
+                                assert_eq!(body["comments"], json!([]));
+                                assert_eq!(
+                                    body["body"],
+                                    "Edited summary\n\nInline feedback from commit abc (original locations):\n\na.rs:4 (RIGHT)\n\nEdited inline"
+                                );
+                            }
                             code = status;
                             if status == 422 {
                                 json!({"message":"Review is not permitted"})
@@ -525,17 +653,13 @@ mod tests {
                     .unwrap()
                 }
             });
-            let stage = std::cell::Cell::new("submitted");
+            let stage = std::cell::Cell::new(initial_stage);
             let call = |op: Review| match op {
                 Review::View { .. } => Ok(
                     json!({"review":{"stage":stage.get(),"digest":"fixture","version":2,"number":7,"head":"abc","verdict":"REQUEST_CHANGES","body":"Edited summary","comments":[{"anchor":{"path":"a.rs","line":4,"side":"RIGHT"},"body":"Edited inline"}]}}),
                 ),
-                Review::MarkOutdated { .. } => {
-                    stage.set("outdated");
-                    Ok(json!({}))
-                }
                 Review::ClaimPublication { .. } => {
-                    assert_eq!(stage.replace("publishing"), "submitted");
+                    assert_eq!(stage.replace("publishing"), initial_stage);
                     Ok(json!({}))
                 }
                 Review::RejectedPublication { .. } => {
@@ -552,15 +676,27 @@ mod tests {
                 }
                 _ => unreachable!(),
             };
-            let r = publish_with(&call, "o/r", 9, 2, "fixture", &origin, "fixture-personal");
-            assert_eq!(r.is_ok(), status == 201);
+            let request = Publish {
+                project: "github.com/o/r".into(),
+                host: None,
+                id: 9,
+                version: 2,
+                digest: "fixture".into(),
+                head: acknowledged.map(str::to_owned),
+            };
+            let r = publish_with(&call, &request, &origin, "fixture-personal");
+            let moved = head != acknowledged.unwrap_or("abc");
+            assert_eq!(r.is_ok(), status == 201 || moved && acknowledged.is_some());
+            if moved && acknowledged.is_some() {
+                assert_eq!(r.as_ref().unwrap()["head_changed"], true);
+            }
             assert_eq!(
                 stage.get(),
                 match status {
                     201 => "published",
                     500 => "publishing",
-                    _ if head != "abc" => "outdated",
-                    _ => "submitted",
+                    422 => "submitted",
+                    _ => initial_stage,
                 }
             );
             if status == 422 {
@@ -571,16 +707,10 @@ mod tests {
                 );
             }
             if status == 201 {
-                assert!(
-                    publish_with(&call, "o/r", 9, 2, "fixture", &origin, "fixture-personal")
-                        .is_ok()
-                )
+                assert!(publish_with(&call, &request, &origin, "fixture-personal").is_ok())
             }
             if status == 500 {
-                assert!(
-                    publish_with(&call, "o/r", 9, 2, "fixture", &origin, "fixture-personal")
-                        .is_err()
-                )
+                assert!(publish_with(&call, &request, &origin, "fixture-personal").is_err())
             }
             t.join().unwrap();
         }

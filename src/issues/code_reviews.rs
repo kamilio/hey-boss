@@ -326,7 +326,7 @@ pub(super) fn execute(db: &Connection, p: &Project, op: &Operation, now: i64) ->
             )? {
                 return Err(Error::invalid("Publish from the controller's review queue"));
             }
-            if db.execute("UPDATE pr_code_reviews SET stage='publishing',version=version+1,updated_at=?4 WHERE project_id=?1 AND id=?2 AND version=?3 AND stage='submitted'",params![p.id,id,version,now])?!=1{return Err(stale())}
+            if db.execute("UPDATE pr_code_reviews SET stage='publishing',version=version+1,updated_at=?4 WHERE project_id=?1 AND id=?2 AND version=?3 AND stage IN ('submitted','outdated')",params![p.id,id,version,now])?!=1{return Err(stale())}
             *id
         }
         Operation::RejectedPublication { id, version } => {

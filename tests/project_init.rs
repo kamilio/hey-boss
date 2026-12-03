@@ -625,6 +625,14 @@ fn review_queue_pins_edits_and_publication_to_the_submitted_revision() {
     assert_eq!(next["review"]["comments"], json!([]));
     let old = call(json!({"command":"view","id":id}));
     assert_eq!(old["review"]["stage"], "outdated");
+    let recovery = json!({"command":"claim_publication","id":id,"version":old["review"]["version"],"digest":old["review"]["digest"]});
+    let claimed = call(recovery.clone());
+    assert_eq!(claimed["review"]["stage"], "publishing");
+    assert_eq!(claimed["review"]["comments"], old["review"]["comments"]);
+    assert_eq!(call(recovery)["ok"], false);
+    let old = call(
+        json!({"command":"rejected_publication","id":id,"version":claimed["review"]["version"]}),
+    );
     assert_eq!(
         call(json!({"command":"discard","id":id,"version":3}))["ok"],
         false

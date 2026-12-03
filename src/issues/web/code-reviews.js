@@ -194,16 +194,28 @@
   }
   async function showDiff(section, r, cards, fallback, url) {
     const status = e("p", "Loading changed code…", "review-empty");
-    section.append(e("h2", "Changed code"), status);
+    const heading = e("h2", "Changed code");
+    section.append(heading, status);
     try {
       diff ??= HeyBossUI.post("/api/code-reviews/diff", {project, ...(host ? {host} : {}), id:r.id}, boot);
-      const [{patch, truncated, author}, {parseUnifiedDiff}] = await Promise.all([diff, import("/git-review/diff.js")]);
+      const [{patch, truncated, author, head, changed, since_review}, {parseUnifiedDiff}] = await Promise.all([diff, import("/git-review/diff.js")]);
       if (!section.isConnected) return;
       if (author) section.closest("#reviews-detail").querySelector(".review-author").textContent = "Author: " + author;
+      if (changed || r.stage === "outdated") {
+        const controls = section.closest("#reviews-detail").querySelector(".review-publish");
+        controls?.replaceChildren(publishButton(r, head));
+        if (changed) {
+          heading.textContent = since_review ? "Changes since this review" : "Current PR changes";
+          const notice = e("p", "PR updated: " + r.head.slice(0, 8) + " → " + head.slice(0, 8) + ". Your review is saved. ");
+          notice.append(link("Compare commits ↗", "https://" + project + "/compare/" + r.head + ".." + head));
+          if (r.comments.length) notice.append(" Inline comments will be included in the review text with their original locations.");
+          heading.before(notice);
+        }
+      }
       const files = parseUnifiedDiff(patch);
       status.remove();
       for (const file of files) {
-        const notes = r.comments.filter(c => c.anchor.path === file.path || (c.anchor.side === "LEFT" && c.anchor.path === file.oldPath));
+        const notes = changed ? [] : r.comments.filter(c => c.anchor.path === file.path || (c.anchor.side === "LEFT" && c.anchor.path === file.oldPath));
         const details = e("details", undefined, "review-file");
         details.append(e("summary", file.path + "  +" + file.additions + " −" + file.deletions));
         function draw() {
@@ -248,8 +260,12 @@
       status.append(link("View files on GitHub ↗", url + "/files"));
     }
   }
-  function publishButton(r) {
-    const label = {
+  function publishButton(r, head) {
+    const label = head && head !== r.head ? {
+      APPROVE: "Approve latest commit and publish",
+      COMMENT: "Publish comments on latest commit",
+      REQUEST_CHANGES: "Request changes on latest commit",
+    }[r.verdict] : {
       APPROVE: "Approve and publish",
       COMMENT: "Publish comments",
       REQUEST_CHANGES: "Publish requested changes",
@@ -266,9 +282,9 @@
       try {
         const current = r.digest ? r : (await action({ command: "view", id: r.id })).review;
         if (seq !== serial) return;
-        if (current.version !== r.version || current.stage !== "submitted")
+        if (current.version !== r.version || !["submitted", "outdated"].includes(current.stage))
           throw Error("This review changed. Refresh the queue before publishing.");
-        await HeyBossUI.post(
+        const result = await HeyBossUI.post(
           "/api/code-reviews/publish",
           {
             project,
@@ -276,11 +292,23 @@
             id: r.id,
             version: r.version,
             digest: current.digest,
+            head: head || current.head,
           },
           boot,
           { fallback: "Publication failed" },
         );
         if (seq !== serial) return;
+        if (result.head_changed) {
+          if (!detailPage) {
+            const hash = new URLSearchParams(location.hash.slice(1));
+            hash.set("review", r.id);
+            location.href = "/code-review#" + hash;
+            return;
+          }
+          await load();
+          $("#reviews-status").textContent = "PR updated. Review the changes below, then publish.";
+          return;
+        }
         const dialog = window.frameElement?.closest("#review-preview");
         if (r.verdict === "APPROVE" && dialog?.open) {
           dialog.close();
@@ -417,11 +445,13 @@
       fallback.append(card);
       cards.set(c.id, card);
     }
-    if (url && ["submitted", "draft"].includes(r.stage)) showDiff(changes, r, cards, fallback, url);
+    if (url && ["submitted", "draft", "outdated"].includes(r.stage)) showDiff(changes, r, cards, fallback, url);
     const actions = e("div", undefined, "review-actions");
-    if (r.stage === "submitted") {
+    if (["submitted", "outdated"].includes(r.stage)) {
+      const controls = e("span", undefined, "review-publish");
+      controls.append(r.stage === "outdated" ? e("small", "Loading latest changes…") : publishButton(r));
       actions.append(
-        publishButton(r),
+        controls,
         e("small", "Publishes under your GitHub account."),
       );
     } else if (
@@ -437,8 +467,6 @@
       actions.append(
         e("p", "Check GitHub for the publication receipt before retrying."),
       );
-    if (r.stage === "outdated")
-      actions.append(e("small", "Review the new commit before publishing."));
     if (["draft", "submitted", "outdated"].includes(r.stage)) {
       const discard = btn("Discard review", async () => {
         if (busy || !confirm("Discard this review? It will be removed from the queue without publishing.")) return;
