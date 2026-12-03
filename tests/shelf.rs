@@ -77,6 +77,47 @@ fn shelf_only_project_is_discoverable_without_loading_commit_contents() {
 }
 
 #[test]
+fn dropping_a_shelf_entry_preserves_its_review_and_allows_reshelving() {
+    let mut f = Fixture::new();
+    let sha = "abcdef0123456789abcdef0123456789abcdef01";
+    let save = json!({"command":"save","sha":sha,"raw_commit":"raw commit payload","snapshot":{
+        "repository":"github.com/example/shelf","parent":"1111111111111111111111111111111111111111",
+        "message":"Saved commit", "author":"Test","email":"test@example.invalid",
+        "authored_at":"2026-12-03T12:00:00Z","patch":""
+    }});
+    f.shelf(save.clone());
+    f.call(
+        "github.com/example/empty",
+        json!({"action":"shelf","operation":{"command":"drop","sha":sha}}),
+    );
+    assert_eq!(
+        f.shelf(json!({"command":"list"}))["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    f.shelf(json!({"command":"drop","sha":sha}));
+    assert_eq!(f.shelf(json!({"command":"list"}))["entries"], json!([]));
+    // Retrying a removal after a lost acknowledgement is safe.
+    f.shelf(json!({"command":"drop","sha":sha}));
+    let db = rusqlite::Connection::open(f.root.path().join("issues.db")).unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM commit_reviews WHERE sha=?1",
+            [sha],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    f.shelf(save);
+    assert_eq!(
+        f.shelf(json!({"command":"open","sha":sha}))["review"]["message"],
+        "Saved commit"
+    );
+}
+
+#[test]
 fn shelf_pages_use_stable_order_and_keep_legacy_clients_complete() {
     let mut f = Fixture::new();
     let path = f.root.path().join("issues.db");

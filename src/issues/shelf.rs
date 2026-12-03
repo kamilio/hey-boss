@@ -22,6 +22,9 @@ pub enum Operation {
     Open {
         sha: String,
     },
+    Drop {
+        sha: String,
+    },
     Link {
         sha: String,
         task: i64,
@@ -135,7 +138,7 @@ pub(super) fn execute(
             let inserted=db.execute("INSERT INTO commit_shelf(project_id,sha,raw_commit,saved_at) VALUES(?1,?2,?3,?4) ON CONFLICT(project_id,sha) DO NOTHING",params![p.id,sha,raw_commit,now])?;
             if inserted != 0 {
                 db.execute(
-                    "INSERT INTO commit_reviews VALUES(?1,0,?2,?3,?4)",
+                    "INSERT INTO commit_reviews VALUES(?1,0,?2,?3,?4) ON CONFLICT DO NOTHING",
                     params![
                         p.id,
                         sha,
@@ -154,6 +157,17 @@ pub(super) fn execute(
             let (sha, scope) = find(db, p, sha)?;
             link(db, p, &sha, scope, *task, actor.unwrap(), now)?;
             Ok(json!({"ok":true,"sha":sha,"task":task}))
+        }
+        Operation::Drop { sha } => {
+            if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err(Error::invalid("Use the full SHA of the restored commit"));
+            }
+            // Keep reviews and comments, including unlinked ones if this commit is shelved again.
+            db.execute(
+                "DELETE FROM commit_shelf WHERE project_id=?1 AND sha=?2",
+                params![p.id, sha.to_ascii_lowercase()],
+            )?;
+            Ok(json!({"ok":true,"sha":sha}))
         }
         Operation::Open { sha } => {
             let (sha, scope) = find(db, p, sha)?;

@@ -256,7 +256,7 @@ impl View {
                     },
                 )?
             }
-            Prompt::Restore => checkout::unstash(&self.sha)?,
+            Prompt::Restore => checkout::unstash(&self.sha, false)?,
             Prompt::Link => {
                 let n: i64 = text.parse()?;
                 rpc(json!({"command":"link","sha":self.sha,"task":n}))?;

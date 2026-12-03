@@ -250,7 +250,7 @@ pub fn stash_selected(sha: &str, expected_head: &str, task: Option<i64>) -> Resu
     ))
 }
 
-pub fn unstash(prefix: &str) -> Result<String> {
+pub fn unstash(prefix: &str, pop: bool) -> Result<String> {
     ready()?;
     let sha = materialize(&open(prefix)?, false)?;
     protect_loose(&format!("{sha}^"), &sha)?;
@@ -273,6 +273,15 @@ pub fn unstash(prefix: &str) -> Result<String> {
             String::from_utf8_lossy(&out.stderr).trim()
         )
         .into());
+    }
+    if pop {
+        rpc(json!({"command":"drop","sha":sha})).map_err(|e| {
+            format!("Restored {} but could not remove it from the shelf: {e}. Do not cherry-pick it again.", &sha[..10])
+        })?;
+        return Ok(format!(
+            "Restored {} and removed it from the shelf.",
+            &sha[..10]
+        ));
     }
     Ok(format!(
         "Restored {}. The shelf and review are still available.",

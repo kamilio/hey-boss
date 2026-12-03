@@ -40,6 +40,8 @@ enum Action {
     /// Cherry-pick a shelf entry into this checkout; keep the saved review.
     #[command(alias = "unstash")]
     ApplyCommit { sha: String },
+    /// Restore a shelf entry and remove it from the shelf after a successful cherry-pick.
+    Pop { sha: String },
     /// Attach an existing shelf entry and its discussion to a task.
     Link {
         sha: String,
@@ -205,7 +207,8 @@ fn run() -> Result<()> {
         Some(Action::StashCommit { sha, task }) => {
             println!("{}", checkout::stash(sha.as_deref(), task)?)
         }
-        Some(Action::ApplyCommit { sha }) => println!("{}", checkout::unstash(&sha)?),
+        Some(Action::ApplyCommit { sha }) => println!("{}", checkout::unstash(&sha, false)?),
+        Some(Action::Pop { sha }) => println!("{}", checkout::unstash(&sha, true)?),
         Some(Action::Link { sha, task }) => {
             rpc(json!({"command":"link","sha":sha,"task":task}))?;
             println!("Linked to task #{task}");

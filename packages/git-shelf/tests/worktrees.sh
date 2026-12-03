@@ -56,8 +56,9 @@ cd "$fixture/b"
 "$g" open "$tip" | grep 'Try pears'
 echo pears > fruit && git commit -qam Pears
 other=$(git rev-parse HEAD)
-if "$g" apply-commit "$tip"; then exit 1; fi
+if "$g" pop "$tip"; then exit 1; fi
 test -n "$(git ls-files -u)"
+"$g" open "$tip" | grep 'Try pears'
 git cherry-pick --abort
 test "$(git rev-parse HEAD)" = "$other"
 test "$(cat fruit)" = pears
@@ -70,6 +71,13 @@ cd "$fixture/clone"
 test "$(cat fruit)" = apple
 "$g" list | grep Apples
 cd "$fixture/a"
+# Pop consumes the shared shelf entry only after restoring it, keeping task reviews.
+git switch -q -c pop-success
+"$g" pop "${tip:0:10}"
+test "$(cat fruit)" = apple
+printf '{"command":"list"}' | "$hb" issue shelf --json | jq -e --arg sha "$tip" 'all(.entries[]; .sha != $sha)' >/dev/null
+"$hb" issue commit comments 1 "$tip" --json | jq -e '.comments[0].body=="Try pears"' >/dev/null
+git switch -q main
 # Dirty index and worktree both survive a refused stash.
 echo 'proposal' > notes && git add notes && git commit -qm Notes
 notes=$(git rev-parse HEAD)
@@ -84,8 +92,9 @@ if "$g" stash-commit "$base"; then exit 1; fi
 # Ignored as well as ordinary untracked files are protected.
 echo notes >> .git/info/exclude
 echo 'private scratch' > notes
-if "$g" apply-commit "$notes"; then exit 1; fi
+if "$g" pop "$notes"; then exit 1; fi
 test "$(cat notes)" = 'private scratch'
+"$g" open "$notes" | grep 'proposal'
 test "$(git rev-parse HEAD)" = "$base"
 rm notes
 echo 'keep this' > scratch

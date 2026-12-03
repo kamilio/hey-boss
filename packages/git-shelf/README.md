@@ -32,6 +32,8 @@ use the arrows to select a line and Ctrl+C to comment.
 - `g apply-commit SHA`: cherry-pick into the current worktree. Conflicts use normal
   Git resolution: stage the fixes and run `git cherry-pick --continue`, or use
   `git cherry-pick --abort`. The saved commit and comments stay on the shelf.
+- `g pop SHA`: restore and remove the shelf entry after a successful cherry-pick.
+  Failures and conflicts keep it on the shelf; review comments are preserved.
 
 On the website, **More project destinations → Git shelf** appears after the
 project's first saved commit, even if it has no tasks. Copy an unshelve command
