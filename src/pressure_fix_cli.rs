@@ -108,11 +108,7 @@ fn submit(
         &format!("{}\n\n{}", warning.heading, warning.message),
     );
     let delivery = if let Some(saved) = state.deliveries.get(&id) {
-        if saved.text != text {
-            return Err(io::Error::other(
-                "Warning identity already has different text",
-            ));
-        }
+        // Prompt edits must not resend an episode or change an interrupted request's payload.
         saved.clone()
     } else {
         // Retry interrupted deliveries with their original IDs before considering another agent.
@@ -233,6 +229,13 @@ mod tests {
         );
         submit(&path, root.path(), warning("one"), |_| {
             panic!("Duplicate dispatch")
+        })
+        .unwrap();
+        let mut saved: State = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        saved.deliveries.get_mut("one").unwrap().text = "Earlier prompt wording".into();
+        save(&path, &saved).unwrap();
+        submit(&path, root.path(), warning("one"), |_| {
+            panic!("Prompt edits must not resend warnings")
         })
         .unwrap();
         calls.clear();
