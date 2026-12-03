@@ -357,6 +357,70 @@ fn spawn(dir: &Path, state: &Path, binary: &Path, db: &Connection, id: &str) -> 
 pub fn request(state: &Path, binary: &Path, request: &Value) -> io::Result<Value> {
     request_inner(state, binary, request).map_err(io::Error::other)
 }
+
+/// Read an owned conversation without starting or resuming its provider.
+pub(crate) fn conversation(
+    state: &Path,
+    id: &str,
+    window: &crate::agent_conversations::Window,
+) -> io::Result<Value> {
+    let read = || -> Result<Value> {
+        key(id)?;
+        let db = database(&directory(state)?)?;
+        let tx = db.unchecked_transaction()?;
+        let mut result = snapshot(&tx, id)?;
+        let backwards = window.latest || window.before.is_some();
+        if window.at.is_some() {
+            return Err(invalid("Owned conversations do not use transcript byte offsets").into());
+        }
+        let boundary = if backwards {
+            window.before.unwrap_or(i64::MAX as u64)
+        } else {
+            window.cursor
+        };
+        if boundary > i64::MAX as u64 {
+            return Err(invalid("Invalid conversation cursor").into());
+        }
+        let sql = if backwards {
+            "SELECT sequence,event,created_at FROM events WHERE session=?1 AND sequence<?2 ORDER BY sequence DESC LIMIT 201"
+        } else {
+            "SELECT sequence,event,created_at FROM events WHERE session=?1 AND sequence>?2 ORDER BY sequence LIMIT 201"
+        };
+        let mut query = tx.prepare(sql)?;
+        let mut rows = query.query(params![id, boundary])?;
+        let mut events = Vec::new();
+        let mut bytes = 0;
+        let mut more = false;
+        while let Some(row) = rows.next()? {
+            let encoded: String = row.get(1)?;
+            if events.len() == 200 || (!events.is_empty() && bytes + encoded.len() > PAGE_BYTES) {
+                more = true;
+                break;
+            }
+            bytes += encoded.len();
+            events.push(json!({"sequence":row.get::<_,u64>(0)?,"event":serde_json::from_str::<Value>(&encoded)?,"timestamp":row.get::<_,Option<i64>>(2)?}));
+        }
+        if backwards {
+            events.reverse();
+        }
+        let first = events
+            .first()
+            .and_then(|e| e["sequence"].as_u64())
+            .unwrap_or(0);
+        result["cursor"] = json!(
+            events
+                .last()
+                .and_then(|e| e["sequence"].as_u64())
+                .unwrap_or(window.cursor)
+        );
+        result["older_cursor"] = json!(first);
+        result["has_earlier"] = json!(backwards && more);
+        result["has_more"] = json!(!backwards && more);
+        result["events"] = json!(events);
+        Ok(result)
+    };
+    read().map_err(io::Error::other)
+}
 fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> {
     let id = field(request, "session")?;
     key(id)?;

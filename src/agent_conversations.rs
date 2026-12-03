@@ -169,6 +169,12 @@ pub(crate) fn compact_run(run: &Value) -> Value {
 }
 
 pub fn conversation(host: &str, run: &str, window: &Window) -> Result<Value> {
+    if host == "local"
+        && let Some(id) = run.strip_prefix("native:")
+    {
+        let socket = crate::fleet::socket_path()?;
+        return owned_conversation(socket.parent().unwrap(), id, window);
+    }
     let status = overview()?;
     let machine = status["machines"]
         .as_array()
@@ -217,6 +223,43 @@ pub fn conversation(host: &str, run: &str, window: &Window) -> Result<Value> {
     // the response. Fresh SSH processes can fail from the web service's environment
     // even while that device's heartbeat and saved history are available.
     remote_history(host, run, window, crate::fleet::call)
+}
+
+fn owned_conversation(state: &Path, id: &str, window: &Window) -> Result<Value> {
+    let page = crate::agent_sessions::conversation(state, id, window)?;
+    let provider = page["state"]["provider"].as_str().unwrap_or("codex");
+    let ended = page["owner"]["alive"] != true;
+    let phase = if page["state"]["outcome_uncertain"] == true || !page["error"].is_null() {
+        "failed"
+    } else if page["phase"] == "stopped" {
+        "stopped"
+    } else if ended {
+        "completed"
+    } else if page["state"]["pending_requests"]
+        .as_array()
+        .is_some_and(|p| !p.is_empty())
+    {
+        "needs_input"
+    } else {
+        "running"
+    };
+    let messages: Vec<_> = page["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            item(
+                &json!({"type":"agent_event","provider":provider,"event":entry["event"]}),
+                entry["sequence"].as_u64()?,
+            )
+        })
+        .collect();
+    Ok(
+        json!({"ok":true,"availability":"available","messages":messages,
+        "cursor":page["cursor"],"older_cursor":page["older_cursor"],"has_earlier":page["has_earlier"],"has_more":page["has_more"],
+        "run":{"id":format!("native:{id}"),"title":"Machine pressure repair","project_name":"Machine health","standalone":true,
+        "state":phase,"session_id":page["state"]["session"]["id"],"finished_at":if ended { Some(0) } else { None }}}),
+    )
 }
 
 fn remote_history(
@@ -651,6 +694,7 @@ fn item(record: &Value, offset: u64) -> Option<Value> {
                     match record["provider"].as_str()? {
                         "claude" => "Claude",
                         "pi" => "Pi",
+                        "codex" => "Codex",
                         _ => return None,
                     }
                 };
@@ -720,6 +764,91 @@ fn text(value: Option<&Value>) -> String {
 mod tests {
     use super::*;
     use std::io::Write;
+    #[test]
+    fn owned_conversation_pages_live_and_finished_events_without_launching() {
+        let root = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let id = "pressure-fix-test";
+        assert!(
+            crate::agent_sessions::request(
+                root.path(),
+                Path::new("/cannot-launch"),
+                &json!({"session":id,"action":"inspect"})
+            )
+            .is_err()
+        );
+        let db =
+            rusqlite::Connection::open(root.path().join("agent-sessions/sessions.db")).unwrap();
+        db.execute(
+            "INSERT INTO sessions(id,launch,state,phase) VALUES(?1,'{}',?2,'idle')",
+            rusqlite::params![
+                id,
+                json!({"provider":"codex","session":{"id":"provider-session","provider":"codex"}})
+                    .to_string()
+            ],
+        )
+        .unwrap();
+        for sequence in 1..=205 {
+            let message = json!({"Message":{"role":if sequence % 2 == 1 {"user"} else {"assistant"},"text":format!("Message {sequence}")}});
+            db.execute(
+                "INSERT INTO events(session,sequence,event,created_at) VALUES(?1,?2,?3,1)",
+                rusqlite::params![id, sequence, message.to_string()],
+            )
+            .unwrap();
+        }
+        let latest = owned_conversation(
+            root.path(),
+            id,
+            &Window {
+                latest: true,
+                ..Window::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(latest["messages"].as_array().unwrap().len(), 200);
+        assert_eq!(latest["messages"][0]["text"], "Message 6");
+        assert_eq!(latest["messages"][0]["label"], "Codex");
+        assert_eq!(latest["run"]["state"], "completed");
+        assert_eq!(latest["run"]["id"], format!("native:{id}"));
+        assert_eq!(latest["has_earlier"], true);
+        let older = owned_conversation(
+            root.path(),
+            id,
+            &Window {
+                before: Some(6),
+                ..Window::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(older["messages"].as_array().unwrap().len(), 5);
+        assert_eq!(older["has_earlier"], false);
+        db.execute(
+            "UPDATE sessions SET phase='ready',pid=?1,process_start=?2",
+            rusqlite::params![
+                std::process::id(),
+                crate::agents::process_identity(std::process::id()).unwrap()
+            ],
+        )
+        .unwrap();
+        db.execute("INSERT INTO events(session,sequence,event) VALUES(?1,206,?2)",rusqlite::params![id,json!({"ToolStarted":{"id":"tool","name":"Disk inspection","input":{"command":"df -h"}}}).to_string()]).unwrap();
+        let live = owned_conversation(
+            root.path(),
+            id,
+            &Window {
+                cursor: 205,
+                ..Window::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(live["run"]["state"], "running");
+        assert_eq!(live["messages"][0]["label"], "Disk inspection");
+        assert_eq!(live["cursor"], 206);
+        assert!(owned_conversation(root.path(), "unknown", &Window::default()).is_err());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM commands", [], |r| r.get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+    }
     #[test]
     fn remote_history_uses_the_authenticated_fleet_and_preserves_paging() {
         let window = Window {

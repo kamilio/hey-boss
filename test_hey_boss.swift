@@ -2022,16 +2022,20 @@ func auditHostPressure() {
     ui.add(original)
     precondition(ui.cards.count == 1 && ui.cards[0].timer == nil)
     var fixes = 0, dismissals = 0
-    var finishFix: ((Bool) -> Void)?
-    let fixCard = Card(original, open: {}, openURL: { _ in }, fixPressure: { completion in fixes += 1; finishFix = completion }, complete: { _, _ in dismissals += 1 })
+    var finishFix: ((URL?) -> Void)?
+    let conversation = URL(string: "http://hey-boss.test/agents/session#host=local&run=native:repair-session")!
+    var opened: [URL] = []
+    let fixCard = Card(original, open: {}, openURL: { opened.append($0) }, fixPressure: { completion in fixes += 1; finishFix = completion }, complete: { _, _ in dismissals += 1 })
     precondition(fixCard.link?.title == "Sending…" && !fixCard.link!.isEnabled)
-    fixCard.pressureDelivery(false)
+    fixCard.pressureDelivery(nil)
     fixCard.link!.invoke(); fixCard.link!.invoke()
     precondition(fixes == 1 && dismissals == 0 && !fixCard.link!.isEnabled)
-    finishFix!(false)
+    finishFix!(nil)
     precondition(fixCard.link!.title == "Retry fix" && fixCard.link!.isEnabled)
-    fixCard.link!.invoke(); finishFix!(true)
-    precondition(fixes == 2 && dismissals == 0 && fixCard.link!.title == "Sent to agent")
+    fixCard.link!.invoke(); finishFix!(conversation)
+    precondition(fixes == 2 && dismissals == 0 && fixCard.link!.title == "View conversation")
+    fixCard.link!.invoke()
+    precondition(opened == [conversation] && fixes == 2 && dismissals == 0, "Opening the conversation neither dismisses the warning nor launches another agent")
 
     let fakeCLI = root.appendingPathComponent("cli")
     try! """
@@ -2039,12 +2043,12 @@ func auditHostPressure() {
     cd "$(dirname "$0")"
     printf '%s\\n' "$*" >> calls
     cat > input.json
-    printf '{"ok":true,"status":"accepted"}\\n'
+    printf '{"ok":true,"status":"accepted","session":"repair-session"}\\n'
     """.write(to: fakeCLI, atomically: true, encoding: .utf8)
     try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
     let repair = HostPressureRepair(cli: fakeCLI.path)
     var sent = false
-    repair.send(original) { sent = $0 }
+    repair.send(original) { sent = $0 == conversation }
     let deadline = Date().addingTimeInterval(5)
     while !sent && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
     precondition(sent, "Fix dispatch must complete without blocking the UI")
@@ -2057,6 +2061,7 @@ func auditHostPressure() {
     if let directory = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SNAPSHOT_DIR"] {
         for dark in [false, true] {
             let card = Card(original, open: {}, openURL: { _ in }, complete: { _, _ in })
+            card.pressureDelivery(conversation)
             card.configure(grouped: false)
             let canvas = AuditCanvas(frame: NSRect(x: 0, y: 0, width: card.view.frame.width + 32, height: card.view.frame.height + 32))
             card.view.frame.origin = NSPoint(x: 16, y: 16); card.view.drawsSurface = false; canvas.addSubview(card.view)

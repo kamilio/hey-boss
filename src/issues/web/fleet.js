@@ -424,8 +424,9 @@ if (typeof document !== 'undefined') (() => {
     }
     const resource=HeyBossRoutes.resolve();
     selected=projectView(data).flatMap(p=>[...p.active,...p.history]).find(e=>resource?.entity==='agent'&&(e.machine.host===resource.host||e.machine.hostname===resource.host)&&e.run.id===resource.id);
-    if(!selected&&resource?.entity==='agent'&&resource.project){
-      selected=historical||{machine:(data.machines||[]).find(m=>m.host===resource.host||m.hostname===resource.host)||{host:resource.host,state:'disconnected'},run:{id:resource.id,project_id:resource.project,title:'Saved creator conversation',finished_at:1,state:'completed',standalone:true},online:false};
+    const owned=resource?.host==='local'&&resource?.id?.startsWith('native:');
+    if(!selected&&resource?.entity==='agent'&&(resource.project||owned)){
+      selected=historical||{machine:(data.machines||[]).find(m=>m.host===resource.host||m.hostname===resource.host)||{host:resource.host,state:owned?'connected':'disconnected'},run:{id:resource.id,project_id:resource.project,title:owned?'Machine pressure repair':'Saved creator conversation',finished_at:owned?null:1,state:owned?'starting':'completed',standalone:true},online:owned};
     }
     if(!selected){const issueNum=Number(route().get('issue')),proj=route().get('project');if(issueNum>0&&proj){$('session-issue').hidden=false;$('session-issue').href=(mobile?'/project-resource#':'/#')+new URLSearchParams({project:proj,issue:issueNum});$('session-issue').textContent='Issue #'+issueNum+' ↗';}$('session-title').textContent='Conversation unavailable';$('session-status').textContent=assignment?'No recorded conversation for this assignment is in recent activity. Return to the issue to see its activity.':'This agent is no longer in recent activity.';$('conversation-empty').textContent='The saved session could not be loaded.';$('takeover-open').hidden=true;$('broadcast-updates').hidden=true;$('resume-panel').hidden=true;$('takeover-note').hidden=true;return;}
     selected=jobConversation(selected,data);

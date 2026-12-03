@@ -2713,7 +2713,8 @@ final class Card {
     var contentHeight: CGFloat!
     var contentClick: NotificationClick!
     var grouped: Bool?
-    init(_ row: Record, open: @escaping () -> Void, openURL: @escaping (URL) -> Void, fixPressure: @escaping (@escaping (Bool) -> Void) -> Void = { _ in }, complete: @escaping (String, String?) -> Void) {
+    var pressureConversation: URL?
+    init(_ row: Record, open: @escaping () -> Void, openURL: @escaping (URL) -> Void, fixPressure: @escaping (@escaping (URL?) -> Void) -> Void = { _ in }, complete: @escaping (String, String?) -> Void) {
         self.row = row
         if row.kind == "update" {
             body = PlainTextField(wrappingLabelWithString: row.description)
@@ -2729,7 +2730,7 @@ final class Card {
         body.toolTip = row.kind == "update" ? row.description : row.question
         let hasAction = row.pressureHost != nil || row.kind == "update" || row.linkURL != nil
         let actionTitle = row.pressureHost != nil ? "Sending…" : row.kind == "update" ? (row.attachment == nil ? "Read update" : "View image") : (row.linkLabel ?? "")
-        let actionWidth: CGFloat = min(260, max(126, ceil((actionTitle as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)]).width) + 32))
+        let actionWidth: CGFloat = min(260, max(126, ceil(((row.pressureHost != nil ? "View conversation" : actionTitle) as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .medium)]).width) + 32))
         let actionSpace: CGFloat = hasAction ? 34 : 0
         headerRight = 280
         let imageSpace: CGFloat = row.attachment == nil ? 0 : 168
@@ -2822,6 +2823,7 @@ final class Card {
                 button.isEnabled = false
                 button.invoke = { [weak self, weak button] in
                     guard let button, button.isEnabled else { return }
+                    if let url = self?.pressureConversation { openURL(url); return }
                     button.isEnabled = false; button.title = "Sending…"
                     fixPressure { [weak self] success in self?.pressureDelivery(success) }
                 }
@@ -2831,12 +2833,13 @@ final class Card {
         }
         refreshAge()
     }
-    func pressureDelivery(_ success: Bool) {
+    func pressureDelivery(_ conversation: URL?) {
         guard row.pressureHost != nil, let link else { return }
-        let title = success ? "Sent to agent" : "Retry fix"
+        pressureConversation = conversation
+        let title = conversation != nil ? "View conversation" : "Retry fix"
         if link.title != title { link.title = title }
-        link.isEnabled = !success
-        link.toolTip = success ? "The repair agent received this warning" : "Retry sending this warning to the repair agent"
+        link.isEnabled = true
+        link.toolTip = conversation != nil ? "Follow the repair agent’s progress" : "Retry sending this warning to the repair agent"
         link.setAccessibilityLabel(title + " for " + row.heading)
     }
     func refreshAge(now: Double = Date().timeIntervalSince1970) {
@@ -2952,7 +2955,7 @@ func notificationTimerInterval(autoclose: Double?, expiry: Double?, now: Double 
 }
 
 final class Interface {
-    var fixPressure: (Record, @escaping (Bool) -> Void) -> Void = { _, completion in completion(false) }
+    var fixPressure: (Record, @escaping (URL?) -> Void) -> Void = { _, completion in completion(nil) }
     var coalescesArrivalLayout = false
     var arrivalLayoutPending = false
     var layoutPasses = 0
@@ -5390,12 +5393,12 @@ struct HostPressureNotice {
 final class HostPressureRepair {
     let queue = DispatchQueue(label: "hey-boss.pressure-repair", qos: .utility)
     let cli: String
-    var forwarded = Set<String>()
+    var forwarded: [String: URL] = [:]
     init(cli: String) { self.cli = cli }
-    func send(_ row: Record, completion: @escaping (Bool) -> Void = { _ in }) {
+    func send(_ row: Record, completion: @escaping (URL?) -> Void = { _ in }) {
         queue.async { [self] in
-            guard let episode = row.pressureEpisode else { onMain { completion(false) }; return }
-            if forwarded.contains(episode) { onMain { completion(true) }; return }
+            guard let episode = row.pressureEpisode else { onMain { completion(nil) }; return }
+            if let url = forwarded[episode] { onMain { completion(url) }; return }
             do {
                 let process = Process(); process.executableURL = URL(fileURLWithPath: cli)
                 process.arguments = ["agent", "pressure-fix"]
@@ -5411,11 +5414,18 @@ final class HostPressureRepair {
                 try input.fileHandleForWriting.close()
                 let bytes = try readScannerOutput(output.fileHandleForReading); process.waitUntilExit()
                 guard process.terminationStatus == 0 else { throw StorageError(description: String(decoding: bytes.prefix(1000), as: UTF8.self)) }
-                forwarded.insert(episode)
-                onMain { completion(true) }
+                let result = try JSONSerialization.jsonObject(with: bytes) as? [String: Any]
+                guard result?["ok"] as? Bool == true, let session = result?["session"] as? String, !session.isEmpty else { throw StorageError(description: "Repair conversation is missing") }
+                var params = URLComponents()
+                params.queryItems = [URLQueryItem(name: "host", value: "local"), URLQueryItem(name: "run", value: "native:" + session)]
+                var url = URLComponents(string: "http://hey-boss.test/agents/session")!
+                url.percentEncodedFragment = params.percentEncodedQuery
+                let conversation = url.url!
+                forwarded[episode] = conversation
+                onMain { completion(conversation) }
             } catch {
                 NSLog("Pressure repair: %@", String(describing: error))
-                onMain { completion(false) }
+                onMain { completion(nil) }
             }
         }
     }
