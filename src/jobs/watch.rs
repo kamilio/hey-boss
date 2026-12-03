@@ -158,18 +158,7 @@ pub struct Session {
     _lock: fs::File,
 }
 impl Session {
-    /// Session owns the checkout lock. A submitted batch keeps this disabled
-    /// until the agent and publication have finished and the source is reconciled.
-    pub fn auto_pull(&self) -> Result<bool> {
-        if self.pending.is_some()
-            || !git(
-                &self.root,
-                &["status", "--porcelain", "--untracked-files=normal"],
-            )?
-            .is_empty()
-        {
-            return Ok(false);
-        }
+    fn check_git_operation(&self) -> Result<()> {
         for operation in [
             "rebase-merge",
             "rebase-apply",
@@ -192,6 +181,23 @@ impl Session {
                 ));
             }
         }
+        Ok(())
+    }
+    /// Session owns the checkout lock. A submitted batch keeps this disabled
+    /// until the agent and publication have finished and the source is reconciled.
+    pub fn auto_pull(&self) -> Result<bool> {
+        if self.pending.is_some() {
+            return Ok(false);
+        }
+        self.check_git_operation()?;
+        if !git(
+            &self.root,
+            &["status", "--porcelain", "--untracked-files=normal"],
+        )?
+        .is_empty()
+        {
+            return Ok(false);
+        }
         let before = git(&self.root, &["rev-parse", "HEAD"])?;
         let out = Command::new("git")
             .current_dir(&self.root)
@@ -200,6 +206,22 @@ impl Session {
             .stdin(std::process::Stdio::null())
             .output()?;
         if !out.status.success() {
+            // Transport failures leave the checkout intact. Keep watching and let
+            // the caller's normal one-minute interval retry the pull.
+            if self.check_git_operation().is_ok()
+                && git(&self.root, &["rev-parse", "HEAD"])? == before
+                && git(
+                    &self.root,
+                    &["status", "--porcelain", "--untracked-files=normal"],
+                )?
+                .is_empty()
+            {
+                eprintln!(
+                    "Auto-pull failed; still watching, retrying in one minute: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+                return Ok(false);
+            }
             return Err(Error::conflict(format!(
                 "Auto-pull stopped: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
@@ -715,6 +737,53 @@ mod tests {
         assert!(git(checkout.path(), &["stash", "list"]).unwrap().is_empty());
     }
     #[test]
+    fn auto_pull_survives_ssh_failure_and_retries_without_changing_the_checkout() {
+        let (upstream, checkout) = pull_pair();
+        fs::write(upstream.path().join("docs/a.md"), "upstream update\n").unwrap();
+        git(upstream.path(), &["commit", "-am", "Upstream update"]).unwrap();
+        let session = Session::open(checkout.path()).unwrap();
+        let before = session.capture("machine").unwrap();
+        git(
+            checkout.path(),
+            &[
+                "remote",
+                "set-url",
+                "elsewhere",
+                "ssh://git@unreachable/repo",
+            ],
+        )
+        .unwrap();
+        git(
+            checkout.path(),
+            &[
+                "config",
+                "core.sshCommand",
+                "sh -c 'echo \"kex_exchange_identification: read: Connection reset by peer\" >&2; exit 255'",
+            ],
+        )
+        .unwrap();
+        assert!(!session.auto_pull().unwrap());
+        assert_eq!(session.capture("machine").unwrap(), before);
+        assert!(!session.dirty(&before).unwrap());
+        assert!(session.pending.is_none());
+        git(
+            checkout.path(),
+            &[
+                "remote",
+                "set-url",
+                "elsewhere",
+                utf8(&upstream.path().canonicalize().unwrap()).unwrap(),
+            ],
+        )
+        .unwrap();
+        assert!(session.auto_pull().unwrap());
+        assert_eq!(
+            git(checkout.path(), &["rev-parse", "HEAD"]).unwrap(),
+            git(upstream.path(), &["rev-parse", "HEAD"]).unwrap()
+        );
+        assert!(!session.dirty(&session.capture("machine").unwrap()).unwrap());
+    }
+    #[test]
     fn auto_pull_reports_conflicts_without_discarding_the_rebase() {
         let (upstream, checkout) = pull_pair();
         fs::write(upstream.path().join("docs/a.md"), "upstream version\n").unwrap();
@@ -735,6 +804,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        assert!(session.auto_pull().is_err());
         assert_eq!(
             git(checkout.path(), &["rev-parse", "ORIG_HEAD"]).unwrap(),
             head
