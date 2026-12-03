@@ -572,4 +572,80 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
         420
     );
     assert_eq!(value["job"]["snapshot"]["definition"]["auto_pull"], true);
+
+    // Force a transport failure in a real watcher, independent of GitHub access.
+    fs::write(root.join(".git/info/exclude"), "*\n").unwrap();
+    git(&["commit", "-am", "Save edits"]);
+    git(&["clone", ".", "upstream"]);
+    fs::write(root.join("upstream/docs/a.md"), "upstream update\n").unwrap();
+    git(&[
+        "-C",
+        "upstream",
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "-am",
+        "Upstream update",
+    ]);
+    git(&["remote", "add", "elsewhere", "ssh://git@unreachable/repo"]);
+    git(&["config", "branch.main.remote", "elsewhere"]);
+    git(&["config", "branch.main.merge", "refs/heads/main"]);
+    git(&[
+        "config",
+        "core.sshCommand",
+        "sh -c 'echo \"kex_exchange_identification: read: Connection reset by peer\" >&2; exit 255'",
+    ]);
+    let mut watcher = Service(
+        f.command(&["job", "watch", "publish-docs", "--project", project])
+            .current_dir(root.join("docs"))
+            .stdin(std::process::Stdio::null())
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    for message in [
+        "Auto-pull failed; still watching, retrying in one minute",
+        "Updated from upstream with git pull --rebase.",
+    ] {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(80);
+        while !fs::read_to_string(&log).unwrap().contains(message) {
+            assert!(
+                watcher.0.try_wait().unwrap().is_none(),
+                "{}",
+                fs::read_to_string(&log).unwrap()
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{}",
+                fs::read_to_string(&log).unwrap()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(watcher.0.try_wait().unwrap().is_none());
+        git(&[
+            "remote",
+            "set-url",
+            "elsewhere",
+            root.join("upstream").to_str().unwrap(),
+        ]);
+    }
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("Connection reset by peer")
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("docs/a.md")).unwrap(),
+        "upstream update\n"
+    );
+    unsafe {
+        libc::kill(watcher.0.id() as i32, libc::SIGINT);
+    }
+    assert!(watcher.0.wait().unwrap().success());
 }
