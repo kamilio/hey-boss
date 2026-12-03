@@ -1705,3 +1705,77 @@ fn watch_jobs_are_named_unscheduled_pinned_and_content_bound() {
     definition.cron = "* * * * *".into();
     assert!(definition.validate().is_err());
 }
+
+#[test]
+fn watch_batches_wait_for_the_previous_execution_to_finish() {
+    let mut f = Fixture::new();
+    let mut definition = definition();
+    definition.on_demand = true;
+    definition.cron.clear();
+    for id in ["first-watch", "second-watch"] {
+        f.op(
+            JobOperation::Create {
+                id: id.into(),
+                definition: definition.clone(),
+                markdown: crate::jobs::watch::PROMPT.into(),
+                enabled: true,
+            },
+            1000,
+        )
+        .unwrap();
+    }
+    let batch = crate::jobs::watch::Batch {
+        machine: "this-machine".into(),
+        checkout: "/checkout".into(),
+        scope: "docs".into(),
+        branch: "refs/heads/main".into(),
+        head: "a".repeat(40),
+        tree: "b".repeat(40),
+        index: "c".repeat(64),
+    };
+    let first = f
+        .op(
+            JobOperation::WatchRun {
+                id: "first-watch".into(),
+                batch: batch.clone(),
+            },
+            1001,
+        )
+        .unwrap();
+    let run = first["run"]["id"].as_str().unwrap();
+    let mut next = batch;
+    next.tree = "d".repeat(40);
+    for at in [1002, 1004] {
+        for id in ["first-watch", "second-watch"] {
+            assert!(
+                f.op(
+                    JobOperation::WatchRun {
+                        id: id.into(),
+                        batch: next.clone()
+                    },
+                    at
+                )
+                .is_err()
+            );
+        }
+        if at == 1002 {
+            f.store
+                .start_job_run(run, "this-machine", "session", 1003)
+                .unwrap();
+        }
+    }
+    f.store
+        .finish_job_run(run, "succeeded", None, 1005)
+        .unwrap();
+    let second = f
+        .op(
+            JobOperation::WatchRun {
+                id: "second-watch".into(),
+                batch: next,
+            },
+            1006,
+        )
+        .unwrap();
+    assert_eq!(second["run"]["state"], "pending");
+    assert_ne!(second["run"]["id"], run);
+}

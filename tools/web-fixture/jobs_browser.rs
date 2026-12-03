@@ -324,9 +324,35 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
     fs::write(root.join("docs/a.md"), "original\n").unwrap();
     git(&["add", "docs"]);
     git(&["commit", "-m", "Initial"]);
-    let log = root.join("watch.log");
-    let mut child = f
+    let missing = f
         .command(&["job", "watch", "publish-docs", "--project", project])
+        .current_dir(root.join("docs"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("needs a prompt"));
+    let absent = f
+        .command(&["job", "view", "publish-docs", "--project", project])
+        .output()
+        .unwrap();
+    assert!(!absent.status.success());
+    let prompt = root.join("publish.md");
+    fs::write(&prompt, include_str!("../../src/jobs/watch.md")).unwrap();
+    let log = root.join("watch.log");
+
+    let mut child = f
+        .command(&[
+            "job",
+            "watch",
+            "publish-docs",
+            "--project",
+            project,
+            "--instructions",
+            prompt.to_str().unwrap(),
+            "--debounce",
+            "10m",
+        ])
         .current_dir(root.join("docs"))
         .stderr(fs::File::create(&log).unwrap())
         .spawn()
@@ -347,6 +373,11 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("600 quiet seconds")
+    );
     let duplicate = f
         .command(&["job", "watch", "publish-docs", "--project", project])
         .current_dir(root.join("docs"))

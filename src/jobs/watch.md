@@ -1,3 +1,1 @@
-Publish the staged batch without changing its contents. This worktree is a snapshot; never touch another checkout or switch branches.
-
-Read repository instructions and run appropriate checks. Commit and publish using the project's HEY_BOSS_JOB_DELIVERY setting: pr means push this branch, create or reuse its ready-for-review PR, and enable auto-merge without bypassing requirements; main means push the commit directly to the default branch. Do not force-push, pull, or rebase; report a moved base or other blocker. Leave the published commit checked out. The job verifies publication and waits for the PR to merge.
+Commit the changes, create a PR, and get it auto-merged.

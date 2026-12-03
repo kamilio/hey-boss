@@ -173,9 +173,12 @@ impl Window {
 }
 #[derive(Subcommand)]
 enum Action {
-    /// Watch this directory until Ctrl-C; publish after three quiet minutes. Creates a named job on first use.
+    /// Watch this directory until Ctrl-C. On first use, choose a prompt for the named job.
     Watch {
         name: String,
+        /// Quiet interval before publishing, e.g. 30s, 5m, or 1h.
+        #[arg(long, default_value = "5m", value_parser = watch::debounce)]
+        debounce: std::time::Duration,
         /// Prompt for a new job; existing jobs retain their saved instructions.
         #[arg(long)]
         instructions: Option<PathBuf>,
@@ -282,8 +285,12 @@ fn markdown(path: &Path) -> Result<String> {
 }
 pub fn run(options: &Options) -> Result<()> {
     let operation = match &options.action {
-        Action::Watch { name, instructions } => {
-            return watch::run(options, name, instructions.as_deref());
+        Action::Watch {
+            name,
+            debounce,
+            instructions,
+        } => {
+            return watch::run(options, name, *debounce, instructions.as_deref());
         }
         Action::Create {
             id,

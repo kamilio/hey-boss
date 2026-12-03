@@ -1,7 +1,8 @@
 use super::*;
-use hey_boss::jobs::watch::{PROMPT, QUIET, Session};
+use hey_boss::jobs::watch::{PROMPT, Session};
 use notify::{RecursiveMode, Watcher};
 use std::{
+    io::{self, BufRead, IsTerminal, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -34,7 +35,46 @@ fn call(options: &Options, operation: Operation, key: Option<&str>) -> Result<Va
     )
 }
 
-pub(super) fn run(options: &Options, name: &str, instructions: Option<&Path>) -> Result<()> {
+pub(super) fn debounce(value: &str) -> std::result::Result<Duration, String> {
+    let (number, multiplier) = if let Some(n) = value.strip_suffix('s') {
+        (n, 1)
+    } else if let Some(n) = value.strip_suffix('m') {
+        (n, 60)
+    } else if let Some(n) = value.strip_suffix('h') {
+        (n, 3600)
+    } else {
+        return Err("Use a positive duration such as 30s, 5m, or 1h".into());
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(multiplier))
+        .filter(|n| *n > 0)
+        .map(Duration::from_secs)
+        .ok_or_else(|| "Use a positive duration such as 30s, 5m, or 1h".into())
+}
+
+fn read_prompt(mut input: impl BufRead, mut output: impl Write) -> Result<String> {
+    writeln!(output, "Default prompt: {}", PROMPT.trim_end())?;
+    write!(output, "Prompt (Enter to use default): ")?;
+    output.flush()?;
+    let mut text = String::new();
+    if input.read_line(&mut text)? == 0 {
+        return Err(Error::invalid("Cancelled; job was not created"));
+    }
+    Ok(if text.trim().is_empty() {
+        PROMPT.into()
+    } else {
+        text.trim().into()
+    })
+}
+
+pub(super) fn run(
+    options: &Options,
+    name: &str,
+    quiet: Duration,
+    instructions: Option<&Path>,
+) -> Result<()> {
     if options.request_id.is_some() {
         return Err(Error::invalid("Watch manages its own batch retry keys"));
     }
@@ -60,6 +100,16 @@ pub(super) fn run(options: &Options, name: &str, instructions: Option<&Path>) ->
             v
         }
         Err(e) if e.code == "not_found" => {
+            let markdown = if let Some(path) = instructions {
+                markdown(path)?
+            } else {
+                if !io::stdin().is_terminal() {
+                    return Err(Error::invalid(
+                        "A new job needs a prompt: run interactively or pass --instructions FILE.md",
+                    ));
+                }
+                read_prompt(io::stdin().lock(), io::stderr().lock())?
+            };
             let definition: Definition = serde_json::from_value(json!({
                 "on_demand":true,"name":name,"timezone":"UTC","harness":"codex"
             }))?;
@@ -68,10 +118,7 @@ pub(super) fn run(options: &Options, name: &str, instructions: Option<&Path>) ->
                 Operation::Create {
                     id: name.into(),
                     definition,
-                    markdown: instructions
-                        .map(markdown)
-                        .transpose()?
-                        .unwrap_or_else(|| PROMPT.into()),
+                    markdown,
                     enabled: true,
                 },
                 Some(&format!("watch-create-{name}")),
@@ -161,8 +208,9 @@ pub(super) fn run(options: &Options, name: &str, instructions: Option<&Path>) ->
         .watch(&cwd, RecursiveMode::Recursive)
         .map_err(|e| Error::invalid(e.to_string()))?;
     eprintln!(
-        "Watching {name} in {} · publishes after 3 quiet minutes · Ctrl-C stops watching",
-        cwd.display()
+        "Watching {name} in {} · publishes after {} quiet seconds · one batch at a time · Ctrl-C stops watching",
+        cwd.display(),
+        quiet.as_secs()
     );
     let mut quiet_since = Instant::now();
     let mut check = Instant::now() - Duration::from_secs(60);
@@ -249,7 +297,7 @@ pub(super) fn run(options: &Options, name: &str, instructions: Option<&Path>) ->
             }
             continue;
         }
-        if check.elapsed() >= Duration::from_secs(60) || quiet_since.elapsed() >= QUIET {
+        if check.elapsed() >= Duration::from_secs(60) || quiet_since.elapsed() >= quiet {
             check = Instant::now();
             let batch = session.capture(&machine)?;
             if batch.tree != observed {
@@ -260,7 +308,7 @@ pub(super) fn run(options: &Options, name: &str, instructions: Option<&Path>) ->
                 }
             }
             events_since_scan = false;
-            if quiet_since.elapsed() >= QUIET && session.dirty(&batch)? {
+            if quiet_since.elapsed() >= quiet && session.dirty(&batch)? {
                 let verify = session.capture(&machine)?;
                 if verify != batch {
                     quiet_since = Instant::now();
@@ -273,11 +321,46 @@ pub(super) fn run(options: &Options, name: &str, instructions: Option<&Path>) ->
                     ));
                 }
                 session.begin(name, batch)?;
-            } else if quiet_since.elapsed() >= QUIET {
+            } else if quiet_since.elapsed() >= quiet {
                 quiet_since = Instant::now();
             }
         }
     }
     eprintln!("Stopped watching. Any submitted batch can finish; job history retains its status.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debounce_accepts_units_and_rejects_zero_or_overflow() {
+        for (text, seconds) in [("30s", 30), ("5m", 300), ("1h", 3600)] {
+            assert_eq!(debounce(text).unwrap(), Duration::from_secs(seconds));
+        }
+        for text in ["0m", "-1s", "5", "1.5m", "18446744073709551615h"] {
+            assert!(debounce(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn new_job_prompt_accepts_default_custom_text_and_cancellation() {
+        let mut output = Vec::new();
+        assert_eq!(read_prompt(&b"\n"[..], &mut output).unwrap(), PROMPT);
+        assert!(
+            String::from_utf8(output)
+                .unwrap()
+                .contains(PROMPT.trim_end())
+        );
+        let custom = include_str!("jobs/fixtures/revised.md")
+            .lines()
+            .next()
+            .unwrap();
+        assert_eq!(
+            read_prompt(format!("{custom}\n").as_bytes(), Vec::new()).unwrap(),
+            custom
+        );
+        assert!(read_prompt(&b""[..], Vec::new()).is_err());
+    }
 }

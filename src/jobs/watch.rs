@@ -11,7 +11,6 @@ use std::{
 };
 
 pub const PROMPT: &str = include_str!("watch.md");
-pub const QUIET: std::time::Duration = std::time::Duration::from_secs(180);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
