@@ -69,6 +69,21 @@ fn has_column(db: &Connection, table: &str, column: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// Exact durable run identity, independent of the worker's recent activity window.
+pub(crate) fn saved_attempt(db: &Connection, machine: &str, run: &str) -> Result<Option<Value>> {
+    if !has_table(db, "distributed_attempts") {
+        return Ok(None);
+    }
+    Ok(db.query_row("SELECT d.id,d.project_id,p.name,d.issue_number,i.title,d.state,d.started_at,d.finished_at,d.payload
+        FROM distributed_attempts d JOIN projects p ON p.id=d.project_id
+        LEFT JOIN issues i ON i.project_id=d.project_id AND i.number=d.issue_number
+        WHERE d.id=?1 AND d.machine=?2 AND p.hidden_at IS NULL", params![run,machine], |r| {
+        let payload: String = r.get(8)?;
+        let payload: Value = serde_json::from_str(&payload).map_err(|e| rusqlite::Error::FromSqlConversionFailure(8,rusqlite::types::Type::Text,Box::new(e)))?;
+        Ok(json!({"id":r.get::<_,String>(0)?,"project_id":r.get::<_,String>(1)?,"project_name":r.get::<_,String>(2)?,"number":r.get::<_,i64>(3)?,"title":r.get::<_,Option<String>>(4)?,"state":r.get::<_,String>(5)?,"started_at":r.get::<_,i64>(6)?,"finished_at":r.get::<_,Option<i64>>(7)?,"session_id":payload["session_id"],"actor_id":payload["actor_id"],"model":payload["model"]}))
+    }).optional()?)
+}
+
 /// Authorize a historical reference against persisted, visible resources.
 pub(crate) fn referenced(db: &Connection, host: &str, run: &str) -> Result<Option<Value>> {
     let (field, key) = run
@@ -104,6 +119,30 @@ pub(crate) fn referenced(db: &Connection, host: &str, run: &str) -> Result<Optio
         return Ok(Some(assigned));
     }
     Ok(None)
+}
+
+/// The task shortcut follows its current or most recent saved conversation.
+pub(crate) fn latest_run(db: &Connection, project: &str, number: i64) -> Result<Option<Value>> {
+    let latest = db.query_row("SELECT r.id,r.machine,coalesce(json_extract(a.metadata,'$.host'),r.machine) FROM (
+        SELECT id,machine,actor_id,started_at,finished_at FROM worker_runs WHERE project_id=?1 AND issue_number=?2 AND session_id IS NOT NULL
+        UNION ALL
+        SELECT id,machine,json_extract(payload,'$.actor_id'),started_at,finished_at FROM distributed_attempts WHERE project_id=?1 AND issue_number=?2 AND json_extract(payload,'$.session_id') IS NOT NULL
+        ) r JOIN projects p ON p.id=?1 AND p.hidden_at IS NULL
+        JOIN issues i ON i.project_id=?1 AND i.number=?2 AND i.deleted_at IS NULL
+        LEFT JOIN agents a ON a.id=r.actor_id
+        ORDER BY r.finished_at IS NULL DESC,r.started_at DESC,r.id DESC LIMIT 1",params![project,number],|r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional()?;
+    let Some((id, machine, host)) = latest else {
+        return Ok(None);
+    };
+    let saved = match saved_attempt(db, &machine, &id)? {
+        Some(saved) => Some(saved),
+        None => saved_run(db, &id)?,
+    };
+    Ok(saved.map(|mut run| {
+        run["machine"] = json!(machine);
+        run["host"] = json!(host);
+        run
+    }))
 }
 
 /// Resolve only the exact current assignment, independently of recent activity.

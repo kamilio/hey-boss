@@ -1,4 +1,6 @@
 //! Read-only, bounded Codex history. Scheduler snapshots are never chat history.
+#[path = "agent_history_items.rs"]
+mod history;
 use crate::database::Connection;
 use crate::issues::{Error, Result};
 use rusqlite::{OpenFlags, OptionalExtension};
@@ -189,8 +191,7 @@ pub fn conversation(host: &str, run: &str, window: &Window) -> Result<Value> {
         })
         .any(|r| r["id"] == run);
     let db = database(&crate::issues::database_path()?)?;
-    let referenced = referenced_device(&db, machine, run)?;
-    if !known && !referenced {
+    if !known && historical_run(&db, machine, run)?.is_none() {
         return Err(Error::invalid("This agent is no longer available"));
     }
     let host = machine["host"].as_str().unwrap_or("");
@@ -228,32 +229,51 @@ fn remote_history(
         "cursor":window.cursor,"before":window.before,"latest":window.latest,"at":window.at}))
 }
 
-fn referenced_device(db: &Connection, machine: &Value, run: &str) -> Result<bool> {
+pub(crate) fn historical_run(db: &Connection, machine: &Value, run: &str) -> Result<Option<Value>> {
+    if let Some(node) = machine["node"].as_str()
+        && let Some(saved) = crate::issues::provenance::saved_attempt(db, node, run)?
+    {
+        return Ok(Some(saved));
+    }
     if run.starts_with("job:") {
         return Ok(crate::jobs::conversation::saved(db, run)?
-            .is_some_and(|r| r["machine"].is_string() && r["machine"] == machine["node"]));
+            .filter(|r| r["machine"].is_string() && r["machine"] == machine["node"]));
     }
     for host in [machine["host"].as_str(), machine["hostname"].as_str()]
         .into_iter()
         .flatten()
     {
-        if crate::issues::provenance::referenced(db, host, run)?.is_some() {
-            return Ok(true);
+        if let Some(origin) = crate::issues::provenance::referenced(db, host, run)? {
+            return if run.starts_with("session:") {
+                crate::issues::provenance::saved_run(db, run)
+            } else {
+                Ok(Some(if origin["run"].is_object() {
+                    origin["run"].clone()
+                } else {
+                    origin
+                }))
+            };
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 pub fn assignment(project: &str, number: i64, agent: &str) -> Result<Value> {
-    let run = crate::issues::provenance::assigned_run(
-        &database(&crate::issues::database_path()?)?,
-        project,
-        number,
-        agent,
-    )?
+    let db = database(&crate::issues::database_path()?)?;
+    let run = if agent.is_empty() {
+        crate::issues::provenance::latest_run(&db, project, number)?
+    } else {
+        crate::issues::provenance::assigned_run(&db, project, number, agent)?
+    }
     .ok_or_else(|| Error::invalid("This assignment no longer has a saved Codex session"))?;
+    let actor = run["actor_id"].as_str().unwrap_or(agent).to_owned();
     let status = overview()?;
-    assignment_entry(run, &status, agent, &crate::issues::identity::machine()?)
+    assignment_entry(
+        run,
+        &status,
+        if agent.is_empty() { &actor } else { agent },
+        &crate::issues::identity::machine()?,
+    )
 }
 
 fn assignment_entry(
@@ -650,61 +670,32 @@ fn item(record: &Value, offset: u64) -> Option<Value> {
         }
         return Some(message);
     }
-    if record["type"] != "response_item" {
-        return None;
-    }
+    let (kind, mut text) = history::items("codex", record).into_iter().next()?;
     let value = &record["payload"];
-    let kind = value["type"].as_str()?;
-    let (role, label, text) = match kind {
+    let role = if kind == "reasoning" {
+        "activity"
+    } else {
+        kind
+    };
+    let label = match value["type"].as_str()? {
         "message" => {
-            let role = value["role"].as_str()?;
-            if !matches!(role, "user" | "assistant") {
-                return None;
+            if role == "user" {
+                "You"
+            } else {
+                "Codex"
             }
-            let text = value["content"]
-                .as_array()?
-                .iter()
-                .filter_map(|p| {
-                    p["text"].as_str().map(str::to_owned).or_else(|| {
-                        (p["type"] == "input_image").then(|| "[Image attachment]".into())
-                    })
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            (
-                role,
-                if role == "user" { "You" } else { "Codex" }.to_owned(),
-                text,
-            )
         }
-        "function_call" | "custom_tool_call" => (
-            "tool",
-            value["name"].as_str().unwrap_or("Tool").to_owned(),
-            text(value.get("arguments").or_else(|| value.get("input"))),
-        ),
-        "function_call_output" | "custom_tool_call_output" => {
-            ("tool", "Result".into(), text(value.get("output")))
+        "reasoning" => "Thinking",
+        "function_call" | "custom_tool_call" => {
+            let label = value["name"].as_str().unwrap_or("Tool");
+            text = text
+                .strip_prefix(&format!("{label}\n"))
+                .unwrap_or(&text)
+                .to_owned();
+            label
         }
-        "reasoning" => (
-            "activity",
-            "Thinking".into(),
-            value["summary"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        ),
-        "web_search_call" => ("tool", "Search".into(), text(value.get("action"))),
-        _ => {
-            let mut public = value.clone();
-            if let Some(obj) = public.as_object_mut() {
-                obj.remove("encrypted_content");
-                obj.remove("content");
-            }
-            ("tool", kind.into(), public.to_string())
-        }
+        "web_search_call" => "Search",
+        _ => "Result",
     };
     if text.is_empty() {
         return None;
@@ -786,6 +777,69 @@ mod tests {
         }
     }
     #[test]
+    fn completed_remote_attempt_resolves_without_recent_workers_or_creation_origins() {
+        let f = Fixture::new();
+        f.db.execute_batch("CREATE TABLE issues(project_id TEXT,number INTEGER,title TEXT,origin TEXT); CREATE TABLE artifacts(project_id TEXT,title TEXT,origin TEXT); CREATE TABLE distributed_attempts(id TEXT,machine TEXT,project_id TEXT,issue_number INTEGER,state TEXT,started_at INTEGER,finished_at INTEGER,payload TEXT); INSERT INTO issues VALUES('Atlas',1,'Saved task',NULL); INSERT INTO distributed_attempts VALUES('remote-run','node-1','Atlas',1,'completed',1,2,'{\"session_id\":\"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\",\"actor_id\":\"codex:saved\"}');").unwrap();
+        let machine =
+            json!({"host":"ssh-alias","hostname":"actual-host","node":"node-1","workers":[]});
+        let run = historical_run(&f.db, &machine, "remote-run")
+            .unwrap()
+            .unwrap();
+        assert_eq!(run["id"], "remote-run");
+        assert_eq!(run["session_id"], "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        assert_eq!(run["title"], "Saved task");
+        assert!(
+            historical_run(
+                &f.db,
+                &json!({"host":"other","node":"node-2"}),
+                "remote-run"
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            historical_run(&f.db, &machine, "unknown")
+                .unwrap()
+                .is_none()
+        );
+        f.db.execute("UPDATE projects SET hidden_at=3", []).unwrap();
+        assert!(
+            historical_run(&f.db, &machine, "remote-run")
+                .unwrap()
+                .is_none()
+        );
+    }
+    #[test]
+    fn issue_conversation_follows_new_runs_after_they_finish() {
+        let f = Fixture::new();
+        f.db.execute_batch("ALTER TABLE worker_runs ADD COLUMN machine TEXT DEFAULT 'local-node'; CREATE TABLE issues(project_id TEXT,number INTEGER,title TEXT,deleted_at INTEGER); INSERT INTO issues VALUES('Atlas',1,'Task',NULL); CREATE TABLE distributed_attempts(id TEXT,machine TEXT,project_id TEXT,issue_number INTEGER,state TEXT,started_at INTEGER,finished_at INTEGER,payload TEXT); INSERT INTO distributed_attempts VALUES('new-run','remote-node','Atlas',1,'running',10,NULL,'{\"session_id\":\"new-session\",\"actor_id\":\"codex:new\"}');").unwrap();
+        let latest = || {
+            crate::issues::provenance::latest_run(&f.db, "Atlas", 1)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(latest()["id"], "new-run");
+        assert_eq!(latest()["machine"], "remote-node");
+        f.db.execute(
+            "UPDATE distributed_attempts SET state='completed',finished_at=20",
+            [],
+        )
+        .unwrap();
+        assert_eq!(latest()["id"], "new-run");
+        assert!(
+            crate::issues::provenance::latest_run(&f.db, "Atlas", 2)
+                .unwrap()
+                .is_none()
+        );
+        f.db.execute("UPDATE projects SET hidden_at=30", [])
+            .unwrap();
+        assert!(
+            crate::issues::provenance::latest_run(&f.db, "Atlas", 1)
+                .unwrap()
+                .is_none()
+        );
+    }
+    #[test]
     fn assigned_standalone_session_reads_saved_messages_without_worker_history() {
         let f = Fixture::new();
         f.db.execute_batch("CREATE TABLE issues(project_id TEXT,number INTEGER,title TEXT,assignee TEXT,deleted_at INTEGER,origin TEXT); CREATE TABLE artifacts(project_id TEXT,title TEXT,origin TEXT); DELETE FROM worker_runs; INSERT INTO issues VALUES('Atlas',4,'Repair','codex:exact',NULL,NULL);").unwrap();
@@ -796,20 +850,22 @@ mod tests {
         )
         .unwrap();
         assert!(
-            referenced_device(
+            historical_run(
                 &f.db,
                 &json!({"host":"ssh-mac","hostname":"mac.local"}),
                 "session:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
             )
             .unwrap()
+            .is_some()
         );
         assert!(
-            !referenced_device(
+            historical_run(
                 &f.db,
                 &json!({"host":"other","hostname":"other.local"}),
                 "session:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
             )
             .unwrap()
+            .is_none()
         );
         std::fs::write(
             &f.path,

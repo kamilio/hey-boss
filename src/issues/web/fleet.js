@@ -82,7 +82,7 @@ function assignedAgentEntry(data, query) {
 async function resolveAssignedAgent(data, query, read) {
   const recent=assignedAgentEntry(data,query);
   if(recent)return recent;
-  return read('/api/fleet/assignment?'+new URLSearchParams({project:query.get('project'),issue:query.get('issue'),agent:query.get('agent')}));
+  return read('/api/fleet/assignment?'+new URLSearchParams({project:query.get('project'),issue:query.get('issue'),agent:query.get('agent')||''}));
 }
 function managedFleet(data) {return {...data,machines:(data.machines||[]).map(m=>({...m,workers:(m.workers||[]).filter(w=>w.managed!==false&&(!w.retiring||w.pid>0))}))};}
 function deviceView(data, project, now = Date.now()) {
@@ -411,7 +411,7 @@ if (typeof document !== 'undefined') (() => {
   function renderDetail(data) {
     taskNavigation();
     const assignment = route().get('agent');
-    if (assignment) {
+    if (assignment || (route().has('issue') && !route().has('run'))) {
       const entry = assignedAgentEntry(data, route());
       if (entry) history.replaceState(null, '', link(entry));
       else {
@@ -432,7 +432,7 @@ if (typeof document !== 'undefined') (() => {
     const {run,machine}=selected;
     taskNavigation(run);
     document.title=(run.title||'Conversation')+' · Hey Boss';
-    $('session-title').textContent=run.title||'Preparing your task';
+    $('session-title').textContent=run.title||(run.finished_at!=null?'Saved conversation':'Preparing your task');
     $('session-context').textContent=runLabel(run)+' · '+(run.project_name||'Project')+' · '+(machine.hostname||machine.host);
     $('session-state').replaceChildren(stateBadge(selected));
     $('session-issue').hidden=!run.number;
@@ -500,17 +500,64 @@ if (typeof document !== 'undefined') (() => {
     refreshing=true;
     try{render(await read('/api/fleet/status'));}catch(e){fail(e);if(last)render(last);}finally{lastRefreshAt=Date.now();refreshing=false;if(refreshQueued){refreshQueued=false;setTimeout(()=>refresh(),400);}}
   }
+  // Match Hey Code's TranscriptWork: keep the answer visible and fold intermediate work.
+  let transcript = [];
   function message(item) {
-    const row=element(item.role==='tool'||item.role==='activity'?'details':'article','chat-message '+item.role);row.dataset.message=item.id;
-    if(item.role==='tool'||item.role==='activity'){
-      const summary=element('summary','',({'Result':'Tool result','Thinking':'Thinking','exec_command':'Run a command','functions.exec':'Use tools','functions.apply_patch':'Edit files','apply_patch':'Edit files','write_stdin':'Check a command','Search':'Search the web'})[item.label]||'Tool activity');
-      const pre=element('pre','',item.label+'\n\n'+item.text);pre.tabIndex=0;row.append(summary,pre);
-    }else{
-      const label=element('div','message-author',item.role==='user'?'You':item.label||runLabel(selected?.run||{}));const body=element('div','message-body');
-      if(item.html&&item.role==='assistant')body.innerHTML=item.html;else body.textContent=item.text;
-      row.append(label,body);
+    const activity = item.role === 'tool' || item.role === 'activity';
+    const row = element(activity ? 'details' : 'article', 'chat-message ' + item.role);
+    row.dataset.message = item.id;
+    if (activity) {
+      const names = {Result:'Tool result',Thinking:'Thinking',exec_command:'Run command','functions.exec':'Use tools','functions.apply_patch':'Edit files',apply_patch:'Edit files',write_stdin:'Check command',Search:'Search the web'};
+      const summary = element('summary', '', names[item.label] || item.label || 'Tool activity');
+      const pre = element('pre', '', item.text); pre.tabIndex = 0;
+      row.append(summary, pre);
+    } else {
+      row.setAttribute('aria-label', item.role === 'user' ? 'You' : item.label || 'Assistant');
+      const body = element('div', 'message-body');
+      if (item.html && item.role === 'assistant') body.innerHTML = item.html; else body.textContent = item.text;
+      row.append(body);
     }
     return row;
+  }
+  function renderConversation() {
+    const root = $('conversation');
+    const existing = new Map([...root.querySelectorAll('[data-message]')].map(row => [row.dataset.message, row]));
+    const expanded = new Set([...root.querySelectorAll('[data-work][open]')].map(row => row.dataset.work));
+    const fragment = document.createDocumentFragment();
+    const row = item => existing.get(item.id) || message(item);
+    const work = (items, label) => {
+      const group = element('details', 'conversation-work'); group.dataset.work = items[0].id;
+      group.open = expanded.has(group.dataset.work);
+      group.append(element('summary', '', label), ...items.map(row));
+      fragment.append(group);
+    };
+    let segment = [], boundary;
+    const flush = last => {
+      if (!segment.length) return;
+      const active = last && !runEnded();
+      const final = segment.findLastIndex(item => item.role === 'assistant');
+      const hidden = segment.filter((item, index) => index !== final && ['assistant','tool','activity'].includes(item.role));
+      if (!active && hidden.length) {
+        const start = Date.parse(boundary?.at || segment[0].at), end = Date.parse(segment.at(-1).at);
+        work(hidden, Number.isFinite(start) && Number.isFinite(end) ? 'Worked for ' + elapsed({started_at:start,finished_at:end}) : 'Worked');
+        if (final >= 0) fragment.append(row(segment[final]));
+      } else {
+        let tools = [];
+        const flushTools = () => { if (tools.length) { work(tools, tools.every(item => item.role === 'activity') ? 'Thinking' : 'Tool activity · ' + tools.length); tools = []; } };
+        for (const item of segment) {
+          if (['tool','activity'].includes(item.role)) tools.push(item);
+          else { flushTools(); fragment.append(row(item)); }
+        }
+        flushTools();
+      }
+      segment = [];
+    };
+    for (const item of transcript) {
+      if (item.role === 'user') { flush(false); fragment.append(row(item)); boundary = item; }
+      else segment.push(item);
+    }
+    flush(true);
+    root.replaceChildren(fragment);
   }
   async function loadConversation(earlier=false) {
     if(loading||!selected)return;
@@ -546,12 +593,15 @@ if (typeof document !== 'undefined') (() => {
         }));
       }
       const entries=data.messages.filter(m=>!seen.has(m.id));
-      const fragment=document.createDocumentFragment();
-      for(const item of entries){seen.add(item.id);fragment.append(message(item));}
-      if(earlier)$('conversation').prepend(fragment);else $('conversation').append(fragment);
+      for (const item of entries) seen.add(item.id);
+      if (entries.length) {
+        transcript = earlier ? [...entries, ...transcript] : [...transcript, ...entries];
+        renderConversation();
+      }
+      $('error').hidden = true;
       if(initial&&route().has('at')){
-        const target=[...$('conversation').children].find(e=>e.dataset.message===route().get('at'));
-        if(target){target.classList.add('is-origin');if(target.tagName==='DETAILS')target.open=true;target.prepend(element('div','origin-invocation-label','Creating invocation'));requestAnimationFrame(()=>target.scrollIntoView({block:'center'}));}
+        const target=[...$('conversation').querySelectorAll('[data-message]')].find(e=>e.dataset.message===route().get('at'));
+        if(target){for(let parent=target.parentElement;parent&&parent!==$('conversation');parent=parent.parentElement)if(parent.tagName==='DETAILS')parent.open=true;target.classList.add('is-origin');if(target.tagName==='DETAILS')target.open=true;target.prepend(element('div','origin-invocation-label','Creating invocation'));requestAnimationFrame(()=>target.scrollIntoView({block:'center'}));}
       }
       if(!earlier)cursor=data.cursor;loaded=true;
       if(initial||earlier){olderCursor=data.older_cursor||0;$('load-earlier').hidden=!data.has_earlier;}
@@ -561,10 +611,10 @@ if (typeof document !== 'undefined') (() => {
       if(!earlier&&follow&&entries.length){$('conversation-end').scrollIntoView({behavior:'instant',block:'end'});}
       $('jump-live').hidden=follow||!seen.size;
       if(data.has_more&&!earlier&&!route().has('at'))setTimeout(()=>loadConversation(),0);
-    }catch(e){fail(e);}finally{if(token===generation){loading=false;$('load-earlier').disabled=false;$('conversation').setAttribute('aria-busy','false');}}
+    }catch(e){if(token===generation&&!disposed){fail(e);if(!seen.size){$('conversation-empty').textContent=e.message;$('session-status').textContent='Conversation could not be loaded.';}}}finally{if(token===generation){loading=false;$('load-earlier').disabled=false;$('conversation').setAttribute('aria-busy','false');}}
   }
   $('overview-page').hidden=detail;$('session-page').hidden=!detail;
-  if(detail){document.body.classList.add('conversation-page');$('load-earlier').onclick=()=>{follow=false;loadConversation(true);};$('jump-live').onclick=()=>{if(route().has('at')){const params=route();params.delete('at');history.replaceState(null,'','#'+params);loaded=false;cursor=0;seen.clear();$('conversation').replaceChildren();loadConversation();}follow=true;$('conversation-end').scrollIntoView({behavior:'smooth',block:'end'});$('jump-live').hidden=true;};addEventListener('scroll',()=>{follow=!route().has('at')&&$('conversation-end').getBoundingClientRect().bottom<=innerHeight+160;$('jump-live').hidden=follow||!seen.size;},{passive:true});}
+  if(detail){document.body.classList.add('conversation-page');$('load-earlier').onclick=()=>{follow=false;loadConversation(true);};$('jump-live').onclick=()=>{if(route().has('at')){const params=route();params.delete('at');history.replaceState(null,'','#'+params);loaded=false;cursor=0;seen.clear();transcript=[];$('conversation').replaceChildren();loadConversation();}follow=true;$('conversation-end').scrollIntoView({behavior:'smooth',block:'end'});$('jump-live').hidden=true;};addEventListener('scroll',()=>{follow=!route().has('at')&&$('conversation-end').getBoundingClientRect().bottom<=innerHeight+160;$('jump-live').hidden=follow||!seen.size;},{passive:true});}
   $('takeover-open').onclick=()=>{
     if(!selected)return;
     if(savedTakeover(selected)?.pending){takeOver(selected);return;}
@@ -748,7 +798,7 @@ if (typeof document !== 'undefined') (() => {
   };
 
   addEventListener('beforeunload',event=>{if(workerEdit&&editFingerprint()!==workerEditOriginal){event.preventDefault();event.returnValue='';}});
-  addEventListener('hashchange',()=>{if(route().has('find')){workerSearch=route().get('find');$('worker-search').value=workerSearch;}if(detail){$('broadcast-updates').hidden=true;$('broadcast-list').replaceChildren();historical=null;$('session-resources').hidden=true;follow=!route().has('at');$('takeover-dialog').close();$('copy-status').textContent='';generation++;cursor=0;olderCursor=0;loading=false;loaded=false;seen.clear();$('conversation').replaceChildren();}context();});
+  addEventListener('hashchange',()=>{if(route().has('find')){workerSearch=route().get('find');$('worker-search').value=workerSearch;}if(detail){$('broadcast-updates').hidden=true;$('broadcast-list').replaceChildren();historical=null;$('session-resources').hidden=true;follow=!route().has('at');$('takeover-dialog').close();$('copy-status').textContent='';generation++;cursor=0;olderCursor=0;loading=false;loaded=false;seen.clear();transcript=[];$('conversation').replaceChildren();}context();});
   addEventListener('pagehide',()=>{disposed=true;generation++;});
   addEventListener('pageshow',event=>{if(event.persisted){disposed=false;loading=false;refresh();if(detail)loadConversation();}});
   (async()=>{try{

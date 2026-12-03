@@ -842,15 +842,17 @@ function pendingReviewLinks(url, issue) {
   return HeyBossUI.pendingReviewLinks(url, model.project.id, model.route.host, model.pendingReviews, issue);
 }
 function listPullRequests(issue) {
-  return (issue.pull_requests || [])
-    .filter(pr => !["prerequisite", "supporting-evidence"].includes(pr.purpose))
-    .map((pr) => {
+  const links = (issue.pull_requests || []).filter(pr => !["prerequisite", "supporting-evidence"].includes(pr.purpose));
+  const asana = links.filter(pr => /^https?:\/\/app\.asana\.com(?:[/:?#]|$)/i.test(pr.url));
+  return links.map((pr) => {
       let title = pr.url;
       try {
         const url = new URL(pr.url),
           match = url.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/);
         if (url.hostname === "app.asana.com") {
-          return `<a class="issue-pr-link" href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer" title="${esc(pr.url)}" aria-label="Open in Asana"><span class="pr-link-title">Asana</span></a>`;
+          if (pr !== asana[0]) return "";
+          const tasks = asana.map((task, index) => `<a href="${esc(task.url)}" target="_blank" rel="noopener noreferrer" title="${esc(task.url)}" aria-label="Open ${asana.length > 1 ? `task ${index + 1} in ` : "in "}Asana">${asana.length > 1 ? index + 1 : "Asana"}</a>`).join(" ");
+          return `<span class="issue-pr-link">${asana.length > 1 ? "Asana " : ""}${tasks}</span>`;
         }
         title = match
           ? `#${match[3]}`
@@ -876,9 +878,8 @@ function listCommits(issue) {
   const short = c.short_sha || (c.sha || "").slice(0, 7);
   const label = c.title ? `${short} · ${c.title}` : short;
   const review = commitReviewUrl(c, issue);
-  const trace = traceLinkForOrigin(c.origin, issue.number, c.added_by);
   const more = commits.length > 1 ? `<a class="issue-pr-link issue-commits-more" data-issue="${issue.number}" href="${esc(routeHash({ ...model.route, issue: issue.number }))}" aria-label="View all ${commits.length} commits for issue #${issue.number}">+${commits.length - 1} more</a>` : "";
-  return `<span class="issue-commits-summary"><span class="issue-commit-chip"><a class="issue-pr-link issue-commit-link" href="${esc(review || c.url)}" ${review ? 'data-review-preview aria-haspopup="dialog"' : 'target="_blank" rel="noopener noreferrer"'} title="${esc(label)}" aria-label="Open commit ${esc(label)}">${icon("code")}<span class="pr-link-title">${esc(short)}</span></a>${trace ? `<a class="list-agent-trace issue-commit-trace" href="${esc(trace)}" title="Open agent trace for commit ${esc(short)}" aria-label="Open agent trace for commit ${esc(short)}">${icon("comment")}</a>` : ""}</span>${more}</span>`;
+  return `<span class="issue-commits-summary"><span class="issue-commit-chip"><a class="issue-pr-link issue-commit-link" href="${esc(review || c.url)}" ${review ? 'data-review-preview aria-haspopup="dialog"' : 'target="_blank" rel="noopener noreferrer"'} title="${esc(label)}" aria-label="Open commit ${esc(label)}">${icon("code")}<span class="pr-link-title">${esc(short)}</span></a></span>${more}</span>`;
 }
 function renderList(result) {
   if (model.orderDragging) return;
@@ -1385,7 +1386,7 @@ function agentLaunchCount(issue, showZero = false) {
   if (!count && !showZero) return "";
   const label = `${count} agent ${count === 1 ? "launch" : "launches"}`;
   const help = "Worker runs that reached model activity, including retries and resumed sessions. Reservations and failed starts are excluded; failures after model activity still count. This is a count, not a limit.";
-  return `<span class="agent-launch-count" tabindex="0" aria-label="${label}. ${help}">${icon("refresh")}<span>${label}</span><span class="agent-launch-help" aria-hidden="true">${help}</span></span>`;
+  return `<span class="agent-launch-count" tabindex="0" aria-label="${label}. ${help}">${icon("refresh")}<span>${label}</span><span class="agent-launch-help" aria-hidden="true">${help}</span></span>${count ? `<a class="list-agent-trace" href="/agents/session#${esc(new URLSearchParams({project:model.project.id,issue:issue.number}).toString())}" title="Open latest agent conversation" aria-label="Open latest agent conversation for issue #${issue.number}">${icon("comment")}</a>` : ""}`;
 }
 
 function positionLaunchHelp(badge) {

@@ -588,20 +588,9 @@ impl Supervisor {
             .cloned();
         let run = if let Some(run) = run {
             run
-        } else if !mutation && run_id.starts_with("job:") {
-            crate::jobs::conversation::saved(&self.ctx.db()?, run_id)?
-                .filter(|r| r["machine"].is_string() && r["machine"] == machine["node"])
-                .ok_or_else(|| invalid("This job execution is not available on this device"))?
         } else if !mutation {
-            let db = self.ctx.db()?;
-            let origin = crate::issues::provenance::referenced(&db, host, run_id)?
-                .ok_or_else(|| invalid("This agent is no longer available"))?;
-            if run_id.starts_with("session:") {
-                crate::issues::provenance::saved_run(&db, run_id)?
-                    .ok_or_else(|| invalid("This conversation is no longer available"))?
-            } else {
-                origin["run"].clone()
-            }
+            crate::agent_conversations::historical_run(&self.ctx.db()?, machine, run_id)?
+                .ok_or_else(|| invalid("This agent is no longer available"))?
         } else {
             return Err(invalid("This agent is no longer available"));
         };
@@ -632,6 +621,9 @@ impl Supervisor {
             json!({"kind":request["kind"],"run":run_id,"cursor":cursor}),
         )?;
         if !mutation && result["ok"] == true {
+            if result["run"]["title"].is_null() && result["run"].is_object() {
+                result["run"]["title"] = run["title"].clone();
+            }
             crate::issues::provenance::enrich_conversation(&self.ctx.db()?, run_id, &mut result)?;
         }
         if taking_over && result["ok"] != false && result["stopped"] == true {
