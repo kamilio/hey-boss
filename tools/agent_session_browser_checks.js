@@ -60,6 +60,12 @@ const message = (id,role,text,label=role) => ({id,role,text,label,at:new Date(Nu
       await page.locator('[data-message="5"].is-origin').waitFor();
       assert(await page.locator('[data-message="5"] pre').isVisible());
       assert(await page.locator('[data-work="4"]').evaluate(el=>el.open));
+      run.finished_at=null; run.state='running'; await page.goto(url);
+      await page.getByText('I will inspect the history.',{exact:true}).waitFor();
+      run.finished_at=60000; run.state='completed';
+      await page.getByRole('button',{name:'Refresh',exact:true}).click();
+      await page.locator('.conversation-work>summary').filter({hasText:'Worked for'}).waitFor();
+      assert.equal(await page.getByText('I will inspect the history.',{exact:true}).isVisible(),false);
       fail=true; await page.reload();
       await page.locator('#conversation-empty').filter({hasText:'Device disconnected'}).waitFor();
       fail=false; await page.getByRole('button',{name:'Refresh',exact:true}).click();

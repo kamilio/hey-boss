@@ -501,7 +501,7 @@ if (typeof document !== 'undefined') (() => {
     try{render(await read('/api/fleet/status'));}catch(e){fail(e);if(last)render(last);}finally{lastRefreshAt=Date.now();refreshing=false;if(refreshQueued){refreshQueued=false;setTimeout(()=>refresh(),400);}}
   }
   // Match Hey Code's TranscriptWork: keep the answer visible and fold intermediate work.
-  let transcript = [];
+  let transcript = [], renderedEnded;
   function message(item) {
     const activity = item.role === 'tool' || item.role === 'activity';
     const row = element(activity ? 'details' : 'article', 'chat-message ' + item.role);
@@ -558,6 +558,7 @@ if (typeof document !== 'undefined') (() => {
     }
     flush(true);
     root.replaceChildren(fragment);
+    renderedEnded = runEnded();
   }
   async function loadConversation(earlier=false) {
     if(loading||!selected)return;
@@ -594,7 +595,7 @@ if (typeof document !== 'undefined') (() => {
       }
       const entries=data.messages.filter(m=>!seen.has(m.id));
       for (const item of entries) seen.add(item.id);
-      if (entries.length) {
+      if (entries.length || renderedEnded !== runEnded()) {
         transcript = earlier ? [...entries, ...transcript] : [...transcript, ...entries];
         renderConversation();
       }
