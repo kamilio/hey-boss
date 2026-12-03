@@ -77,6 +77,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
     let exists: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='issue_commits' AND type='table')
          AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='commit_shelf')
+         AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='commit_shelf_saved')
          AND EXISTS(SELECT 1 FROM sqlite_master WHERE name='issue_commits_event_sync_insert' AND type='trigger' AND instr(sql,'syncing')>0)",
         [],
         |r| r.get(0),

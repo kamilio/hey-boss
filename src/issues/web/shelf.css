@@ -1,0 +1,21 @@
+#shelf-main{max-width:1120px;margin:0 auto;padding:36px 28px 80px}
+.shelf-heading{display:flex;justify-content:space-between;align-items:center;gap:20px}
+.shelf-heading h1{margin:0;font-size:28px;letter-spacing:-.6px}
+.shelf-heading p{margin:8px 0 0;color:var(--muted);font-size:14px}
+.shelf-heading button{flex-shrink:0}
+.shelf-hint{display:flex;align-items:center;gap:12px;margin:26px 0;padding:14px 16px;border:1px solid var(--line);border-radius:10px;color:var(--muted);font-size:13px;line-height:1.6}
+.shelf-hint>span{flex:0 0 18px;color:var(--accent)}
+.shelf-hint p{margin:0}.shelf-hint strong{color:var(--text);overflow-wrap:anywhere}
+#shelf-status{font-size:12px;color:var(--muted);min-height:18px}
+#shelf-error{padding:12px 16px;border:1px solid currentColor;border-radius:10px;color:var(--danger);font-size:13px}
+#shelf-list:not(:empty){border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.shelf-row{display:flex;align-items:center;gap:24px;padding:20px}
+.shelf-row+.shelf-row{border-top:1px solid var(--line)}
+.shelf-info{flex:1;min-width:0}.shelf-title{margin:0;font-size:15px;font-weight:600;line-height:1.5;overflow-wrap:anywhere}
+.shelf-meta{display:flex;flex-wrap:wrap;gap:8px 16px;margin-top:8px;font-size:12px;color:var(--muted)}
+.shelf-meta code{font-size:12px}.shelf-meta a{color:var(--muted);text-decoration:none}.shelf-meta a:hover{text-decoration:underline;color:var(--text)}
+.shelf-copy{flex-shrink:0;min-height:40px}.shelf-copy.copied{color:var(--accent)}
+#shelf-empty{text-align:center;padding:48px 20px;border:1px dashed var(--line);border-radius:12px;color:var(--muted)}
+#shelf-empty>span{display:inline-flex;width:32px;height:32px}#shelf-empty h2{font-size:17px;color:var(--text)}#shelf-empty p{font-size:13px;line-height:1.6}#shelf-empty code{display:inline-block;color:var(--text);padding:10px 16px;background:var(--surface);border:1px solid var(--line);border-radius:8px}
+#shelf-more{margin-top:24px}#shelf-copy-status{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+@media(max-width:600px){#shelf-main{padding:24px 16px 90px}.shelf-heading{align-items:flex-start}.shelf-heading h1{font-size:25px}.shelf-heading p{font-size:13px;line-height:1.5}.shelf-hint{align-items:flex-start;margin:20px 0}.shelf-row{padding:16px;gap:14px;flex-wrap:wrap}.shelf-info{flex-basis:100%}.shelf-copy{min-height:44px}.shelf-meta{gap:8px 12px}}

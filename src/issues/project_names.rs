@@ -8,6 +8,7 @@ fn empty_git_metadata(db: &Connection, id: &str) -> Result<bool> {
     Ok(!db.query_row(
         "SELECT EXISTS(SELECT 1 FROM issues WHERE project_id=?1)
         OR EXISTS(SELECT 1 FROM artifacts WHERE project_id=?1)
+        OR EXISTS(SELECT 1 FROM commit_shelf WHERE project_id=?1)
         OR EXISTS(SELECT 1 FROM project_settings WHERE project_id=?1)
         OR EXISTS(SELECT 1 FROM project_workers WHERE project_id=?1)",
         [id],
@@ -200,6 +201,7 @@ pub(in crate::issues) fn saved_work(db: &Connection, projects: &[&str]) -> Resul
         "SELECT selected.value FROM json_each(?1) selected WHERE
         EXISTS(SELECT 1 FROM issues WHERE project_id=selected.value)
         OR EXISTS(SELECT 1 FROM artifacts WHERE project_id=selected.value)
+        OR EXISTS(SELECT 1 FROM commit_shelf WHERE project_id=selected.value)
         OR EXISTS(SELECT 1 FROM project_settings WHERE project_id=selected.value)
         OR EXISTS(SELECT 1 FROM project_workers WHERE project_id=selected.value)
         OR selected.value IN (SELECT assigned.value FROM issue_workers w,json_each(w.config,'$.projects') assigned)",

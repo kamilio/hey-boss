@@ -9,8 +9,10 @@ and restore the previous binary if publication fails. Machines without that file
 skip the client. Remove the marker to stop updating it.
 
 Run `g` or `g list` to see active commits in this checkout and saved commits
-shared by the project's worktrees. Active commits are listed oldest first,
-starting after the remote base. In the TUI, select an active commit and press
+shared by the project's worktrees and connected machines through Hey Boss CRDT
+sync. Clones with the same Git origin use the same project shelf; custom project
+bindings must use the same project ID on each machine. Active commits are listed
+oldest first, starting after the remote base. In the TUI, select an active commit and press
 Ctrl+S to shelve it. Newer commits are replayed in order; if that conflicts,
 the branch stays unchanged. Enter opens the selected diff. On a saved commit,
 use the arrows to select a line and Ctrl+C to comment.
@@ -30,6 +32,11 @@ use the arrows to select a line and Ctrl+C to comment.
 - `g apply-commit SHA`: cherry-pick into the current worktree. Conflicts use normal
   Git resolution: stage the fixes and run `git cherry-pick --continue`, or use
   `git cherry-pick --abort`. The saved commit and comments stay on the shelf.
+
+On the website, **More project destinations → Git shelf** appears after the
+project's first saved commit, even if it has no tasks. Copy an unshelve command
+to hand to an agent in that project's checkout. The overview loads 100 summaries
+at a time and never downloads patches just to list the shelf.
 
 Shelving and restoring require a clean index and tracked files. Unrelated
 untracked files stay in place. Another clone can restore the exact commit if it

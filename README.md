@@ -746,7 +746,7 @@ saved locally before finalization; reconnection reconciles the atomic transactio
 so a lost commit reply cannot duplicate a handoff. Explicit approval decisions,
 manual blocks and human ownership remain respected. Retrying grants no permissions.
 
-The optional [Rust commit shelf](packages/git-shelf/README.md) shares saved commits and task reviews across a project's worktrees. Run `g` to browse.
+The optional [Rust commit shelf](packages/git-shelf/README.md) shares saved commits and task reviews across a project's worktrees and connected machines through CRDT sync. Run `g` to browse, or open **Git shelf** in the website's project menu to copy an unshelve command for an agent.
 
 ## Initializing a project
 

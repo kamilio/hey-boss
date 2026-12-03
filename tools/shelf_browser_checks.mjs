@@ -1,0 +1,104 @@
+// PLAYWRIGHT_MODULE=/path/to/playwright/index.mjs node tools/shelf_browser_checks.mjs
+import {createServer} from 'node:http';
+import {readFileSync, mkdirSync} from 'node:fs';
+import {resolve} from 'node:path';
+import assert from 'node:assert/strict';
+const {chromium, webkit} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const source = resolve('src/issues/web'), project = 'github.com/example/runtime';
+const rows = Array.from({length:105},(_,i) => ({sha:i.toString(16).padStart(40,'0'),task:i===0?42:0,
+  title:i===0?'Keep saved work available when a companion reconnects and a long project name crosses the phone screen':i===1?'<img src=x onerror=alert(1)> & "quoted"':'Improve the runtime '+i,saved_at:Date.now()-i*3600000}));
+let failing = false, delayed = false, requests = 0;
+const server = createServer(async (req,res) => {
+  res.setHeader('Content-Type','application/json');
+  if (req.url === '/api/bootstrap') return res.end(JSON.stringify({ok:true,csrf:'fixture',actor:{id:'fixture'},project:{id:project,name:'Runtime'},projects:[{id:project,name:'Runtime',has_shelf:true},{id:'named:empty',name:'Empty project',has_shelf:false}]}));
+  if (req.url === '/api/action') {
+    let body = ''; for await (const part of req) body += part;
+    const value = JSON.parse(body);
+    if (value.operation.action !== 'shelf') return res.end(JSON.stringify({ok:true,jobs:[],next_cursor:null,issues:[]}));
+    assert.equal(value.operation.operation.command,'list','Overview never fetches patches'); requests++;
+    if (failing) { res.statusCode = 503; return res.end(JSON.stringify({ok:false,error:{message:'Connection interrupted. Retry.'}})); }
+    if (delayed) await new Promise(done => setTimeout(done,350));
+    const data = value.project === project ? rows : [], offset = value.operation.operation.offset;
+    assert.equal(typeof offset,'number','Website always requests bounded pages');
+    return res.end(JSON.stringify({ok:true,project:{id:value.project,name:data.length?'Runtime':'Empty project'},has_shelf:data.length>0,entries:data.slice(offset,offset+100),next_offset:offset+100<data.length?offset+100:null}));
+  }
+  const name = req.url.split('?')[0].slice(1) || 'shelf';
+  if (!/^[\w.-]+$/.test(name)) { res.statusCode = 404; return res.end(); }
+  try {
+    let bytes = readFileSync(resolve(source,name === 'shelf' ? 'shelf.html' : name));
+    if (name === 'shelf') bytes = Buffer.from(bytes.toString().replace('<!--app-shell-->',readFileSync(resolve(source,'app-shell.html'),'utf8').replace(/<!--[^]*?-->/g,'')));
+    res.setHeader('Content-Type',name.endsWith('.css')?'text/css':name.endsWith('.js')?'text/javascript':name.endsWith('.png')?'image/png':'text/html'); res.end(bytes);
+  } catch { res.statusCode = 404; res.end(); }
+});
+await new Promise(done => server.listen(0,'127.0.0.1',done));
+const origin = `http://127.0.0.1:${server.address().port}`;
+try {
+  for (const engine of [chromium,webkit]) {
+    const browser = await engine.launch(engine === chromium ? {channel:'chrome',headless:true} : {headless:true});
+    try {
+      const context = await browser.newContext(), page = await context.newPage(), errors = [];
+      page.on('pageerror',e => errors.push(e.message));
+      await page.addInitScript(() => {
+        window.copied = [];
+        Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text => { window.copied.push(text); }}});
+      });
+      await page.goto(`${origin}/shelf#${new URLSearchParams({project,host:'connected-mac'})}`);
+      await page.waitForFunction(() => document.querySelectorAll('.shelf-row').length === 100);
+      assert.equal(await page.locator('#nav-shelf').getAttribute('aria-current'),'page');
+      assert.equal(await page.locator('#nav-shelf').getAttribute('hidden'),null);
+      assert.match(await page.locator('.shelf-meta a').first().getAttribute('href'),/issue=42.*host=connected-mac/);
+      assert.match(await page.locator('#nav-issues').getAttribute('href'),/host=connected-mac/);
+      assert.equal(await page.locator('.shelf-title img').count(),0,'Titles are escaped');
+      const copy = page.locator('.shelf-copy').first();
+      await copy.focus(); await page.keyboard.press('Enter');
+      assert.deepEqual(await page.evaluate(() => window.copied),[`g apply-commit ${rows[0].sha}`]);
+      assert.equal(await copy.innerText(),'Copied');
+      await page.evaluate(() => {
+        Object.defineProperty(navigator,'clipboard',{configurable:true,value:undefined});
+        document.execCommand = command => { if (command === 'copy') window.copied.push(document.activeElement.value); return true; };
+      });
+      await copy.click();
+      assert.equal(await page.evaluate(() => window.copied.at(-1)),`g apply-commit ${rows[0].sha}`,'HTTP clipboard fallback copies the full SHA');
+      assert.equal(await page.locator('textarea').count(),0,'Fallback field is cleaned up');
+      await page.evaluate(() => { document.execCommand = () => false; });
+      await copy.click();
+      assert.match(await page.locator('#shelf-copy-status').innerText(),new RegExp(rows[0].sha),'Clipboard failure leaves a selectable command');
+      assert.equal(await page.locator('textarea').count(),0);
+      const output = process.env.SHELF_SCREENSHOTS;
+      if (output) mkdirSync(output,{recursive:true});
+      for (const [width,height] of [[1440,1000],[768,1000],[390,844],[320,760]]) for (const colorScheme of ['light','dark']) {
+        await page.setViewportSize({width,height}); await page.emulateMedia({colorScheme});
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),`${engine.name()} ${width} ${colorScheme}: no horizontal overflow`);
+        assert.ok(await copy.isVisible());
+        if (output) await page.screenshot({path:resolve(output,`${engine.name()}-${width}-${colorScheme}.png`)});
+      }
+      await page.locator('#shelf-more').click();
+      await page.waitForFunction(() => document.querySelectorAll('.shelf-row').length === 105);
+      assert.equal(await page.locator('#shelf-more').isVisible(),false);
+      failing = true; await page.locator('#shelf-refresh').click(); await page.locator('#shelf-error').waitFor({state:'visible'});
+      assert.equal(await page.locator('.shelf-row').count(),105,'Errors preserve loaded shelf');
+      failing = false; await page.locator('#shelf-refresh').click(); await page.locator('#shelf-error').waitFor({state:'hidden'});
+      await page.waitForFunction(() => !document.querySelector('#shelf-refresh').disabled);
+      assert.equal(await page.locator('.shelf-row').count(),105,'Refresh preserves expanded pages');
+      await page.locator('#project-trigger').click(); await page.locator('[data-project="named:empty"]').click();
+      await page.locator('#shelf-empty').waitFor({state:'visible'});
+      assert.equal(await page.locator('#nav-shelf').getAttribute('hidden'),'');
+      assert.equal(await page.locator('.shelf-row').count(),0);
+      delayed = true;
+      await page.evaluate(project => { location.hash = new URLSearchParams({project}); },project);
+      await page.waitForTimeout(75);
+      await page.evaluate(() => { location.hash = 'project=named%3Aempty'; });
+      await page.waitForTimeout(500);
+      assert.equal(await page.locator('.shelf-row').count(),0,'Stale response cannot show another project’s shelf'); delayed = false;
+      await page.clock.install();
+      await page.evaluate(() => { window.fixtureHidden = true; Object.defineProperty(document,'hidden',{get:() => window.fixtureHidden}); document.dispatchEvent(new Event('visibilitychange')); });
+      const before = requests; await page.clock.fastForward(90000);
+      assert.equal(requests,before,'Hidden pages stop polling');
+      await page.evaluate(() => { window.fixtureHidden = false; document.dispatchEvent(new Event('visibilitychange')); });
+      await page.waitForFunction(() => !document.querySelector('#shelf-refresh').disabled);
+      assert.ok(requests > before,'Returning refreshes synced data');
+      assert.deepEqual(errors,[]);
+      console.log(`Passed ${engine.name()}: bounded summaries, project navigation, copy/fallback/failure, pagination, escaping, refresh recovery, stale responses, hidden-tab suspension, phone/tablet/desktop light and dark layouts.`);
+    } finally { await browser.close(); }
+  }
+} finally { await new Promise(done => server.close(done)); }

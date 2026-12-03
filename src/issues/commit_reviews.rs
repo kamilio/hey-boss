@@ -10,6 +10,7 @@ pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS commit_shelf(
  project_id TEXT NOT NULL, sha TEXT NOT NULL, raw_commit TEXT NOT NULL, issue_number INTEGER NOT NULL DEFAULT 0, saved_at INTEGER NOT NULL, PRIMARY KEY(project_id,sha)
 );
+CREATE INDEX IF NOT EXISTS commit_shelf_saved ON commit_shelf(project_id,saved_at DESC,sha);
 CREATE TABLE IF NOT EXISTS commit_reviews(
  project_id TEXT NOT NULL, issue_number INTEGER NOT NULL, sha TEXT NOT NULL,
  snapshot TEXT NOT NULL CHECK(json_valid(snapshot)), message TEXT NOT NULL,

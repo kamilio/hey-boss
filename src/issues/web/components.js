@@ -326,6 +326,7 @@ function date(at) {
         ["nav-artifacts", project && settings.artifacts_enabled !== false],
         ["nav-code-reviews", project && settings.code_reviews_enabled === true],
         ["nav-merged-prs", project && settings.prs_enabled === true],
+        ["nav-shelf", project && settings.has_shelf === true],
       ]) {
         const link = $("#" + id);
         if (link) link.hidden = !enabled;

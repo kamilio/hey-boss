@@ -788,6 +788,9 @@ fn route(request: &mut tiny_http::Request, app: &App) -> Result<(u16, &'static s
                 "application/javascript",
                 include_bytes!("web/code-reviews.js"),
             )),
+            "/shelf" => Some(("text/html; charset=utf-8", include_bytes!("web/shelf.html"))),
+            "/shelf.js" => Some(("text/javascript; charset=utf-8", include_bytes!("web/shelf.js"))),
+            "/shelf.css" => Some(("text/css; charset=utf-8", include_bytes!("web/shelf.css"))),
             "/merged-prs" => Some((
                 "text/html; charset=utf-8",
                 include_bytes!("web/merged-prs.html"),
@@ -957,6 +960,7 @@ fn route(request: &mut tiny_http::Request, app: &App) -> Result<(u16, &'static s
                     | "/code-reviews"
                     | "/code-review"
                     | "/merged-prs"
+                    | "/shelf"
                     | "/jobs"
                     | "/runs"
                     | "/artifacts"

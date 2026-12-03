@@ -8,7 +8,11 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
-    List,
+    List {
+        // Omit for the terminal client's complete shelf; the website pages 100 at a time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u32>,
+    },
     Save {
         sha: String,
         raw_commit: String,
@@ -31,7 +35,7 @@ pub enum Operation {
 
 impl Operation {
     pub fn writes(&self) -> bool {
-        !matches!(self, Self::List | Self::Open { .. })
+        !matches!(self, Self::List { .. } | Self::Open { .. })
     }
 }
 
@@ -94,9 +98,21 @@ pub(super) fn execute(
     now: i64,
 ) -> Result<Value> {
     match op {
-        Operation::List => {
-            let entries=db.query_collect("SELECT s.sha,s.issue_number,substr(r.message,1,instr(r.message||char(10),char(10))-1) FROM commit_shelf s JOIN commit_reviews r USING(project_id,issue_number,sha) WHERE s.project_id=?1 ORDER BY s.saved_at DESC,s.sha", [&p.id], |r|Ok::<_,rusqlite::Error>(json!({"sha":r.get::<_,String>(0)?,"task":r.get::<_,i64>(1)?,"title":r.get::<_,String>(2)?})))?;
-            Ok(json!({"ok":true,"project":p,"entries":entries}))
+        Operation::List { offset } => {
+            let mut entries = db.query_collect(
+                "SELECT s.sha,s.issue_number,substr(r.message,1,instr(r.message||char(10),char(10))-1),s.saved_at
+                 FROM commit_shelf s INDEXED BY commit_shelf_saved JOIN commit_reviews r USING(project_id,issue_number,sha)
+                 WHERE s.project_id=?1 ORDER BY s.saved_at DESC,s.sha LIMIT ?2 OFFSET ?3",
+                params![p.id, if offset.is_some() { 101 } else { -1 }, offset.unwrap_or(0)],
+                |r| Ok::<_, rusqlite::Error>(json!({"sha":r.get::<_,String>(0)?,"task":r.get::<_,i64>(1)?,"title":r.get::<_,String>(2)?,"saved_at":r.get::<_,i64>(3)?})),
+            )?;
+            let next = offset
+                .filter(|_| entries.len() > 100)
+                .map(|n| u64::from(n) + 100);
+            if offset.is_some() {
+                entries.truncate(100);
+            }
+            Ok(json!({"ok":true,"project":p,"entries":entries,"next_offset":next}))
         }
         Operation::Save {
             sha,

@@ -2328,14 +2328,15 @@ impl Store {
                     coalesce((SELECT s.drafts_enabled FROM project_settings s WHERE s.project_id=p.id),1),
                     coalesce((SELECT s.paused FROM project_settings s WHERE s.project_id=p.id),0),
                     coalesce((SELECT s.pause_reason FROM project_settings s WHERE s.project_id=p.id),''),
-                    coalesce((SELECT s.code_reviews_enabled FROM project_settings s WHERE s.project_id=p.id),0)
+                    coalesce((SELECT s.code_reviews_enabled FROM project_settings s WHERE s.project_id=p.id),0),
+                    EXISTS(SELECT 1 FROM commit_shelf s WHERE s.project_id=p.id)
                     FROM projects p LEFT JOIN issues i ON i.project_id=p.id AND NOT (i.deleted_at IS NOT NULL AND EXISTS(SELECT 1 FROM events e WHERE e.project_id=i.project_id AND e.issue_number=i.number AND e.action='moved_to'))
                     WHERE EXISTS(SELECT 1 FROM project_name_keys k WHERE k.project_id=p.id) AND (?1 OR p.hidden_at IS NULL) GROUP BY p.id ORDER BY p.activity_at DESC,lower(p.name),p.id")?;
                 let projects = query.query_map([include_hidden], |row| Ok(json!({
                     "id":row.get::<_,String>(0)?,"name":row.get::<_,String>(1)?,
                     "open":row.get::<_,i64>(2)?,"closed":row.get::<_,i64>(3)?,"deleted":row.get::<_,i64>(4)?,"unassigned":row.get::<_,i64>(5)?,
                     "activity_at":row.get::<_,i64>(6)?,"hidden_at":row.get::<_,Option<i64>>(7)?,"created_at":row.get::<_,i64>(8)?,"blocked":row.get::<_,i64>(9)?,"ready":row.get::<_,i64>(10)?,"prs_enabled":row.get::<_,bool>(11)?,
-                    "artifacts_enabled":row.get::<_,bool>(12)?,"drafts_enabled":row.get::<_,bool>(13)?,"paused":row.get::<_,bool>(14)?,"pause_reason":row.get::<_,String>(15)?,"code_reviews_enabled":row.get::<_,bool>(16)?
+                    "artifacts_enabled":row.get::<_,bool>(12)?,"drafts_enabled":row.get::<_,bool>(13)?,"paused":row.get::<_,bool>(14)?,"pause_reason":row.get::<_,String>(15)?,"code_reviews_enabled":row.get::<_,bool>(16)?,"has_shelf":row.get::<_,bool>(17)?
                 })))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 // Discovery and read-only commands do not enroll a project in
                 // Builder. Explicit settings or saved work do, without deleting
@@ -2829,6 +2830,11 @@ impl Store {
                 super::code_reviews::pending_links(&tx, &response_project.id)?;
         }
         result["artifacts_enabled"] = project_settings["artifacts_enabled"].clone();
+        result["has_shelf"] = json!(tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM commit_shelf WHERE project_id=?1)",
+            [&response_project.id],
+            |r| r.get::<_, bool>(0),
+        )?);
         result["paused"] = project_settings["paused"].clone();
         result["pause_reason"] = project_settings["pause_reason"].clone();
         let settings = super::global_settings::read(&tx)?;
