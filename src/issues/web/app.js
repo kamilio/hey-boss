@@ -849,6 +849,9 @@ function listPullRequests(issue) {
       try {
         const url = new URL(pr.url),
           match = url.pathname.match(/^\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/);
+        if (url.hostname === "app.asana.com") {
+          return `<a class="issue-pr-link" href="${esc(pr.url)}" target="_blank" rel="noopener noreferrer" title="${esc(pr.url)}" aria-label="Open in Asana"><span class="pr-link-title">Asana</span></a>`;
+        }
         title = match
           ? `#${match[3]}`
           : `${url.host}${url.pathname}${url.search}`;
@@ -875,7 +878,7 @@ function listCommits(issue) {
   const review = commitReviewUrl(c, issue);
   const trace = traceLinkForOrigin(c.origin, issue.number, c.added_by);
   const more = commits.length > 1 ? `<a class="issue-pr-link issue-commits-more" data-issue="${issue.number}" href="${esc(routeHash({ ...model.route, issue: issue.number }))}" aria-label="View all ${commits.length} commits for issue #${issue.number}">+${commits.length - 1} more</a>` : "";
-  return `<span class="issue-commits-summary"><span class="issue-commit-chip"><a class="issue-pr-link issue-commit-link" href="${esc(review || c.url)}" ${review ? 'data-review-preview aria-haspopup="dialog"' : 'target="_blank" rel="noopener noreferrer"'} title="${esc(label)}" aria-label="Open commit ${esc(label)}">${icon("code")}<span class="pr-link-title">${esc(short)}</span></a>${trace ? `<a class="list-agent-trace issue-commit-trace" href="${esc(trace)}" title="Open agent trace for commit ${esc(short)}" aria-label="Open agent trace for commit ${esc(short)}">${icon("arrow-right")}</a>` : ""}</span>${more}</span>`;
+  return `<span class="issue-commits-summary"><span class="issue-commit-chip"><a class="issue-pr-link issue-commit-link" href="${esc(review || c.url)}" ${review ? 'data-review-preview aria-haspopup="dialog"' : 'target="_blank" rel="noopener noreferrer"'} title="${esc(label)}" aria-label="Open commit ${esc(label)}">${icon("code")}<span class="pr-link-title">${esc(short)}</span></a>${trace ? `<a class="list-agent-trace issue-commit-trace" href="${esc(trace)}" title="Open agent trace for commit ${esc(short)}" aria-label="Open agent trace for commit ${esc(short)}">${icon("comment")}</a>` : ""}</span>${more}</span>`;
 }
 function renderList(result) {
   if (model.orderDragging) return;
