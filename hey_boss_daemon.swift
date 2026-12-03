@@ -7166,9 +7166,9 @@ final class ArtifactMarkdownText: ArtifactDocumentText {
             let marker = list.firstMatch(in: line.substring(from: NSMaxRange(whitespace)), range: NSRange(location: 0, length: line.length - NSMaxRange(whitespace)))
             if !outdent, selection.length == 0, marker == nil { return false }
             let indent = line.substring(with: whitespace)
-            let removed = outdent ? (indent.hasPrefix("\t") ? 1 : indent.prefix(while: { $0 == " " }).prefix(4).count) : 0
+            let removed = outdent ? (indent.hasPrefix("\t") ? 1 : indent.prefix(while: { $0 == " " }).prefix(2).count) : 0
             if !outdent || removed > 0 {
-                edits.append((NSRange(location: offset + whitespace.location, length: removed), outdent ? "" : "    "))
+                edits.append((NSRange(location: offset + whitespace.location, length: removed), outdent ? "" : "  "))
             }
             // CommonMark only allows a list starting at 1 to interrupt a paragraph.
             if !outdent, let number = marker?.range(at: 1), number.location != NSNotFound {

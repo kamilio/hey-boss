@@ -167,6 +167,38 @@ fn nested_blockquotes_remain_nested() {
     assert_eq!(html.matches("<blockquote>").count(), 3);
 }
 #[test]
+fn two_space_four_space_and_tab_bullets_share_reader_semantics() {
+    let mut expected = None;
+    for indent in ["  ", "    ", "\t", " \t"] {
+        let source = format!(
+            "- parent\n{indent}- child\n{indent}{indent}- grandchild\n{indent}- sibling\n- next\n\n```text\n    code\n\tmore\n```\n"
+        );
+        let html = body(&source);
+        assert_eq!(html.matches("<ul>").count(), 3, "{html}");
+        let native: serde_json::Value =
+            serde_json::from_str(&hey_boss::markdown::render_native_document(&source)).unwrap();
+        let child = &native["children"][0]["children"][0]["children"][1];
+        assert_eq!(child["type"], "list");
+        assert_eq!(child["children"][0]["children"][0]["value"], "child");
+        assert_eq!(child["children"][0]["children"][1]["type"], "list");
+        assert_eq!(
+            child["children"][0]["children"][1]["children"][0]["children"][0]["value"],
+            "grandchild"
+        );
+        assert_eq!(child["children"][1]["children"][0]["value"], "sibling");
+        assert_eq!(
+            native["children"][0]["children"][1]["children"][0]["value"],
+            "next"
+        );
+        assert_eq!(native["children"][1]["value"], "    code\n\tmore\n");
+        if let Some(expected_html) = &expected {
+            assert_eq!(&html, expected_html);
+        } else {
+            expected = Some(html);
+        }
+    }
+}
+#[test]
 fn alerts_all_have_distinct_semantics() {
     for (name, class) in [
         ("NOTE", "note"),
