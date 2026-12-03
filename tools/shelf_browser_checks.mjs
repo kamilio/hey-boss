@@ -37,6 +37,7 @@ try {
     const browser = await engine.launch(engine === chromium ? {channel:'chrome',headless:true} : {headless:true});
     try {
       const context = await browser.newContext(), page = await context.newPage(), errors = [];
+      await page.clock.install();
       page.on('pageerror',e => errors.push(e.message));
       await page.addInitScript(() => {
         window.copied = [];
@@ -51,14 +52,14 @@ try {
       assert.equal(await page.locator('.shelf-title img').count(),0,'Titles are escaped');
       const copy = page.locator('.shelf-copy').first();
       await copy.focus(); await page.keyboard.press('Enter');
-      assert.deepEqual(await page.evaluate(() => window.copied),[`g apply-commit ${rows[0].sha}`]);
+      assert.deepEqual(await page.evaluate(() => window.copied),[`g pop ${rows[0].sha}`]);
       assert.equal(await copy.innerText(),'Copied');
       await page.evaluate(() => {
         Object.defineProperty(navigator,'clipboard',{configurable:true,value:undefined});
         document.execCommand = command => { if (command === 'copy') window.copied.push(document.activeElement.value); return true; };
       });
       await copy.click();
-      assert.equal(await page.evaluate(() => window.copied.at(-1)),`g apply-commit ${rows[0].sha}`,'HTTP clipboard fallback copies the full SHA');
+      assert.equal(await page.evaluate(() => window.copied.at(-1)),`g pop ${rows[0].sha}`,'HTTP clipboard fallback copies the full SHA');
       assert.equal(await page.locator('textarea').count(),0,'Fallback field is cleaned up');
       await page.evaluate(() => { document.execCommand = () => false; });
       await copy.click();
@@ -75,10 +76,13 @@ try {
       await page.locator('#shelf-more').click();
       await page.waitForFunction(() => document.querySelectorAll('.shelf-row').length === 105);
       assert.equal(await page.locator('#shelf-more').isVisible(),false);
-      failing = true; await page.locator('#shelf-refresh').click(); await page.locator('#shelf-error').waitFor({state:'visible'});
+      assert.equal(await page.locator('#shelf-refresh, .shelf-hint').count(),0);
+      assert.ok(await page.locator('.shelf-group').count() > 1,'Commits are grouped by date');
+      assert.equal(await page.locator('#shelf-status').innerText(),'105');
+      failing = true; await page.clock.fastForward(30000); await page.locator('#shelf-error').waitFor({state:'visible'});
       assert.equal(await page.locator('.shelf-row').count(),105,'Errors preserve loaded shelf');
-      failing = false; await page.locator('#shelf-refresh').click(); await page.locator('#shelf-error').waitFor({state:'hidden'});
-      await page.waitForFunction(() => !document.querySelector('#shelf-refresh').disabled);
+      failing = false; await page.clock.fastForward(30000); await page.locator('#shelf-error').waitFor({state:'hidden'});
+      await page.waitForFunction(() => !document.querySelector('#shelf-more').disabled);
       assert.equal(await page.locator('.shelf-row').count(),105,'Refresh preserves expanded pages');
       await page.locator('#project-trigger').click(); await page.locator('[data-project="named:empty"]').click();
       await page.locator('#shelf-empty').waitFor({state:'visible'});
@@ -90,12 +94,11 @@ try {
       await page.evaluate(() => { location.hash = 'project=named%3Aempty'; });
       await page.waitForTimeout(500);
       assert.equal(await page.locator('.shelf-row').count(),0,'Stale response cannot show another project’s shelf'); delayed = false;
-      await page.clock.install();
       await page.evaluate(() => { window.fixtureHidden = true; Object.defineProperty(document,'hidden',{get:() => window.fixtureHidden}); document.dispatchEvent(new Event('visibilitychange')); });
       const before = requests; await page.clock.fastForward(90000);
       assert.equal(requests,before,'Hidden pages stop polling');
       await page.evaluate(() => { window.fixtureHidden = false; document.dispatchEvent(new Event('visibilitychange')); });
-      await page.waitForFunction(() => !document.querySelector('#shelf-refresh').disabled);
+      await page.waitForFunction(() => !document.querySelector('#shelf-more').disabled);
       assert.ok(requests > before,'Returning refreshes synced data');
       assert.deepEqual(errors,[]);
       console.log(`Passed ${engine.name()}: bounded summaries, project navigation, copy/fallback/failure, pagination, escaping, refresh recovery, stale responses, hidden-tab suspension, phone/tablet/desktop light and dark layouts.`);

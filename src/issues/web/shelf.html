@@ -19,14 +19,11 @@
   <!--app-shell-->
   <main id="shelf-main" tabindex="-1">
     <header class="shelf-heading">
-      <div><h1>Git shelf</h1><p>Saved commits, shared across this project’s machines.</p></div>
-      <button id="shelf-refresh" class="button" type="button"><span data-icon="refresh"></span>Refresh</button>
+      <h1>Git shelf</h1><span id="shelf-status" role="status" aria-live="polite">…</span>
     </header>
-    <div class="shelf-hint"><span data-icon="code"></span><p>Copy an unshelve command for your agent. Run it from a checkout of <strong id="shelf-project">this project</strong>. The saved commit stays on the shelf.</p></div>
     <p id="shelf-error" role="alert" hidden></p>
-    <p id="shelf-status" role="status" aria-live="polite">Loading saved commits…</p>
     <div id="shelf-list"></div>
-    <div id="shelf-empty" hidden><span data-icon="code"></span><h2>No saved commits yet</h2><p>Shelve a committed change from this project’s checkout:</p><code>g stash-commit SHA</code><p>It will appear here after the machines sync.</p></div>
+    <div id="shelf-empty" hidden><span data-icon="code"></span><h2>Shelf is empty</h2></div>
     <button id="shelf-more" class="button" type="button" hidden>Show more</button>
     <p id="shelf-copy-status" role="status" aria-live="polite"></p>
   </main>

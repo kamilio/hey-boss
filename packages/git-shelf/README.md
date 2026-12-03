@@ -1,5 +1,7 @@
 # Project shelf
 
+Roll out Git Shelf changes to all configured devboxes and Macs, enrolling any missing machines.
+
 Run `packages/git-shelf/install.sh` on a machine that uses the shelf. Put
 `~/.local/bin` on PATH ahead of any older npm installation of `g`. The client
 uses the installed Hey Boss CLI and its configured issue store. Enrollment is
@@ -36,7 +38,7 @@ use the arrows to select a line and Ctrl+C to comment.
   Failures and conflicts keep it on the shelf; review comments are preserved.
 
 On the website, **More project destinations → Git shelf** appears after the
-project's first saved commit, even if it has no tasks. Copy an unshelve command
+project's first saved commit, even if it has no tasks. Copy a `g pop` command
 to hand to an agent in that project's checkout. The overview loads 100 summaries
 at a time and never downloads patches just to list the shelf.
 

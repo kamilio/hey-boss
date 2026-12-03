@@ -9,19 +9,28 @@
   }});
   const error = message => { $('#shelf-error').textContent = message; $('#shelf-error').hidden = !message; };
   function render() {
-    $('#shelf-list').innerHTML = rows.map(entry => {
-      const date = new Date(entry.saved_at);
-      const task = entry.task > 0 ? `<a href="/#${esc(new URLSearchParams({project:context.project,issue:entry.task,...(context.host ? {host:context.host} : {})}))}">Task #${entry.task}</a>` : '<span>No linked task</span>';
-      return `<article class="shelf-row"><div class="shelf-info"><h2 class="shelf-title">${esc(entry.title || 'Untitled commit')}</h2><div class="shelf-meta"><code title="${esc(entry.sha)}">${esc(entry.sha.slice(0,10))}</code>${task}<time datetime="${date.toISOString()}" title="${esc(date.toLocaleString())}">Saved ${esc(date.toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'}))}</time></div></div><button class="button shelf-copy" type="button" data-sha="${esc(entry.sha)}" title="${esc('g apply-commit ' + entry.sha)}" aria-label="${esc('Copy unshelve command for ' + (entry.title || entry.sha))}"><span data-icon="copy"></span><span>Copy unshelve command</span></button></article>`;
+    const groups = new Map();
+    for (const entry of rows) {
+      const day = new Date(entry.saved_at).toDateString();
+      if (!groups.has(day)) groups.set(day,[]);
+      groups.get(day).push(entry);
+    }
+    $('#shelf-list').innerHTML = [...groups.values()].map(entries => {
+      const day = new Date(entries[0].saved_at);
+      return `<section class="shelf-group"><h2><time datetime="${day.toISOString()}">${esc(day.toLocaleDateString(undefined,{month:'short',day:'numeric',...(day.getFullYear() !== new Date().getFullYear() ? {year:'numeric'} : {})}))}</time></h2>${entries.map(entry => {
+        const task = entry.task > 0 ? `<a href="/#${esc(new URLSearchParams({project:context.project,issue:entry.task,...(context.host ? {host:context.host} : {})}))}">#${entry.task}</a>` : '';
+        return `<article class="shelf-row"><div class="shelf-info"><h3 class="shelf-title">${esc(entry.title || 'Untitled commit')}</h3><div class="shelf-meta"><code title="${esc(entry.sha)}">${esc(entry.sha.slice(0,8))}</code>${task}</div></div><button class="shelf-copy" type="button" data-sha="${esc(entry.sha)}" title="${esc('g pop ' + entry.sha)}" aria-label="${esc('Copy restore command for ' + (entry.title || entry.sha))}"><span data-icon="copy"></span><span>Copy command</span></button></article>`;
+      }).join('')}</section>`;
     }).join('');
     HeyBossUI.icons($('#shelf-list'));
     $('#shelf-empty').hidden = rows.length !== 0;
-    $('#shelf-status').textContent = rows.length ? `${rows.length}${next !== null ? '+' : ''} saved ${rows.length === 1 ? 'commit' : 'commits'}` : '';
+    $('#shelf-status').textContent = rows.length ? `${rows.length}${next !== null ? '+' : ''}` : '';
+    $('#shelf-status').setAttribute('aria-label',`${rows.length}${next !== null ? '+' : ''} saved commits`);
     $('#shelf-more').hidden = next === null;
   }
   function schedule() {
     clearTimeout(timer);
-    if (!document.hidden && context?.project) timer = setTimeout(() => load(true),30000);
+    if (!document.hidden && (!boot?.ok || context?.project)) timer = setTimeout(() => boot?.ok ? load(true) : bootstrap(),30000);
   }
   async function load(reset = false) {
     if (busy) return;
@@ -29,8 +38,8 @@
     const seq = ++generation, current = {...context};
     const pages = reset ? Math.max(1,Math.ceil(rows.length / 100)) : 1;
     busy = true; error('');
-    $('#shelf-refresh').disabled = true; $('#shelf-more').disabled = true;
-    if (!rows.length) $('#shelf-status').textContent = 'Loading saved commits…';
+    $('#shelf-more').disabled = true;
+    if (!rows.length) $('#shelf-status').textContent = '…';
     try {
       let offset = reset ? 0 : next, collected = [], value;
       for (let page = 0; page < pages; page++) {
@@ -45,12 +54,12 @@
       rows = [...new Map([...(reset ? [] : rows),...collected].map(row => [row.sha,row])).values()];
       next = offset;
       const project = {...boot.projects.find(p => p.id === current.project),...value.project,has_shelf:value.has_shelf ?? rows.length > 0};
-      picker.update(boot.projects,project); $('#shelf-project').textContent = project.name;
+      picker.update(boot.projects,project);
       render();
     } catch (e) {
       if (seq === generation) { error(e.message); if (!rows.length) $('#shelf-status').textContent = ''; }
     } finally {
-      if (seq === generation) { busy = false; $('#shelf-refresh').disabled = false; $('#shelf-more').disabled = false; schedule(); }
+      if (seq === generation) { busy = false; $('#shelf-more').disabled = false; schedule(); }
     }
   }
   async function navigate() {
@@ -59,7 +68,7 @@
     const project = HeyBossUI.projectId(boot.project?.id || boot.projects[0]?.id);
     context = {project,host:mobile ? null : params.get('host') || boot.backend_host || null};
     const selected = boot.projects.find(p => p.id === project) || {id:project,name:project};
-    picker.update(boot.projects,selected); $('#shelf-project').textContent = selected.name;
+    picker.update(boot.projects,selected);
     $('#nav-shelf').setAttribute('aria-current','page');
     rows = []; next = null; $('#shelf-list').innerHTML = ''; $('#shelf-empty').hidden = true;
     $('#shelf-more').hidden = true; $('#shelf-copy-status').textContent = ''; error('');
@@ -71,12 +80,12 @@
       const response = await fetch('/api/bootstrap',{signal:AbortSignal.timeout(30000)}); boot = await response.json();
       if (!response.ok || !boot.ok) throw Error(boot.error?.message || 'Could not connect to Hey Boss');
       await navigate();
-    } catch (e) { error(e.message); $('#shelf-status').textContent = ''; }
+    } catch (e) { error(e.message); $('#shelf-status').textContent = ''; schedule(); }
   }
   $('#shelf-list').onclick = async event => {
     const button = event.target.closest('[data-sha]');
     if (!button) return;
-    const command = `g apply-commit ${button.dataset.sha}`, seq = generation;
+    const command = `g pop ${button.dataset.sha}`, seq = generation;
     try {
       if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(command);
       else {
@@ -87,16 +96,15 @@
       }
       if (seq !== generation) return;
       button.classList.add('copied'); button.lastElementChild.textContent = 'Copied';
-      $('#shelf-copy-status').textContent = `Command copied. Paste it into your agent in a ${$('#shelf-project').textContent} checkout.`;
-      setTimeout(() => { if (button.isConnected) { button.classList.remove('copied'); button.lastElementChild.textContent = 'Copy unshelve command'; } },2000);
+      $('#shelf-copy-status').textContent = 'Command copied';
+      setTimeout(() => { if (button.isConnected) { button.classList.remove('copied'); button.lastElementChild.textContent = 'Copy command'; } },2000);
     } catch {
       if (seq === generation) $('#shelf-copy-status').textContent = `Could not access the clipboard. Copy this command: ${command}`;
     }
   };
   $('#shelf-more').onclick = () => load();
-  $('#shelf-refresh').onclick = () => boot?.ok ? load(true) : bootstrap();
   window.addEventListener('hashchange',() => { if (boot?.ok) navigate(); });
-  document.addEventListener('visibilitychange',() => { clearTimeout(timer); if (!document.hidden && context?.project && !busy) load(true); });
+  document.addEventListener('visibilitychange',() => { clearTimeout(timer); if (!document.hidden && !busy) { if (!boot?.ok) bootstrap(); else if (context?.project) load(true); } });
   HeyBossUI.icons();
   await bootstrap();
 })();
