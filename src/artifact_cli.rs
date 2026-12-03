@@ -88,10 +88,11 @@ enum Action {
         audience: Option<String>,
     },
     /// Upload pending changes to saved external publications.
-    Sync {
-        id: String,
-    },
+    Sync { id: String },
     List {
+        /// Hey Boss web origin for copyable links.
+        #[arg(long, value_parser = web_origin, default_value = "http://127.0.0.1:4781")]
+        web_base: reqwest::Url,
         #[arg(long)]
         query: Option<String>,
         #[arg(long)]
@@ -100,6 +101,9 @@ enum Action {
         offset: usize,
     },
     View {
+        /// Hey Boss web origin for copyable links.
+        #[arg(long, value_parser = web_origin, default_value = "http://127.0.0.1:4781")]
+        web_base: reqwest::Url,
         id: String,
     },
     /// Export saved Markdown to stdout or a new file.
@@ -193,6 +197,36 @@ enum Action {
         #[command(flatten)]
         target: Target,
     },
+}
+fn web_origin(input: &str) -> std::result::Result<reqwest::Url, &'static str> {
+    let invalid = "Expected an HTTP or HTTPS origin without credentials, path, query, or fragment";
+    let url = reqwest::Url::parse(input).map_err(|_| invalid)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid);
+    }
+    Ok(url)
+}
+
+fn add_web_url(doc: &mut Value, base: &reqwest::Url, project: &str, host: Option<&str>) {
+    let Some(id) = doc["id"].as_str() else { return };
+    let mut url = base.clone();
+    url.set_path("/artifacts");
+    url.query_pairs_mut()
+        .append_pair("project", project)
+        .append_pair("artifact", id);
+    if let Some(host) = host {
+        url.query_pairs_mut().append_pair("host", host);
+    }
+    let fragment = url.query().unwrap().to_owned();
+    url.set_query(None);
+    url.set_fragment(Some(&fragment));
+    doc["url"] = Value::String(url.into());
 }
 pub fn run(options: &Options) -> Result<()> {
     let open_native = match &options.action {
@@ -293,12 +327,13 @@ pub fn run(options: &Options) -> Result<()> {
             query,
             archived,
             offset,
+            ..
         } => Operation::List {
             query: query.clone(),
             archived: *archived,
             offset: *offset,
         },
-        Action::View { id } | Action::Export { id, .. } => Operation::View { id: id.clone() },
+        Action::View { id, .. } | Action::Export { id, .. } => Operation::View { id: id.clone() },
         Action::Create {
             title,
             text,
@@ -433,7 +468,18 @@ pub fn run(options: &Options) -> Result<()> {
             .ok()
             .filter(|h| !h.is_empty())
     });
-    let value = crate::cli_request::execute(&request, host.as_deref(), false)?;
+    let mut value = crate::cli_request::execute(&request, host.as_deref(), false)?;
+    if let Action::List { web_base, .. } | Action::View { web_base, .. } = &options.action {
+        if let Some(project) = value["project"]["id"].as_str().map(str::to_owned) {
+            if let Some(doc) = value.get_mut("artifact") {
+                add_web_url(doc, web_base, &project, host.as_deref());
+            } else if let Some(docs) = value["artifacts"].as_array_mut() {
+                for doc in docs {
+                    add_web_url(doc, web_base, &project, host.as_deref());
+                }
+            }
+        }
+    }
     if matches!(options.action, Action::Sync { .. }) {
         if let Some(publication) = value["artifact"]["publications"]
             .as_array()
@@ -481,7 +527,7 @@ pub fn run(options: &Options) -> Result<()> {
         println!("Permanently deleted {id}");
     } else if let Some(doc) = value.get("artifact") {
         println!(
-            "{} · {} · revision {}{}\n\n{}",
+            "{} · {} · revision {}{}{}\n\n{}",
             doc["id"].as_str().unwrap(),
             doc["title"].as_str().unwrap(),
             doc["version"],
@@ -490,6 +536,9 @@ pub fn run(options: &Options) -> Result<()> {
             } else {
                 ""
             },
+            doc["url"]
+                .as_str()
+                .map_or_else(String::new, |url| format!("\n{url}")),
             doc["body"].as_str().unwrap()
         );
         for p in doc["publications"].as_array().into_iter().flatten() {
@@ -524,10 +573,29 @@ pub fn run(options: &Options) -> Result<()> {
                     ""
                 }
             );
+            if let Some(url) = doc["url"].as_str() {
+                println!("{url}");
+            }
         }
         if value["more"] == Value::Bool(true) {
             println!("More results: use --offset for the next page");
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_url_encodes_project_and_ssh_host_in_fragment() {
+        let mut doc = serde_json::json!({"id":"a-example"});
+        let base = web_origin("http://hey-boss.test").unwrap();
+        add_web_url(&mut doc, &base, "named:Design & QA", Some("user@remote"));
+        assert_eq!(
+            doc["url"],
+            "http://hey-boss.test/artifacts#project=named%3ADesign+%26+QA&artifact=a-example&host=user%40remote"
+        );
+    }
 }

@@ -478,3 +478,44 @@ fn lookup_remote_host_uses_existing_rpc_and_never_falls_back() {
     );
     assert!(!f.db.exists());
 }
+
+#[test]
+fn artifact_list_and_view_emit_copyable_web_links() {
+    let f = Fixture::new("artifact-cli-links");
+    let artifact = f.execute(json!({"action":"artifact","operation":{"command":"create","title":"Design","body":"Document contents"}}));
+    let id = artifact["artifact"]["id"].as_str().unwrap();
+    let fragment = format!("project=github.com%2Fpoe-platform%2Fpoe-code&artifact={id}");
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_hey-boss"))
+            .arg("artifact")
+            .args(args)
+            .env("HEY_BOSS_ISSUE_DB", &f.db)
+            .env("HEY_BOSS_ISSUE_PROJECT", "poe-code")
+            .env_remove("HEY_BOSS_ISSUE_HOST")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let local = format!("http://127.0.0.1:4781/artifacts#{fragment}");
+    let custom = format!("https://mac.example.ts.net:8443/artifacts#{fragment}");
+    let list: Value = serde_json::from_str(&run(&["list", "--json"])).unwrap();
+    assert_eq!(list["artifacts"][0]["url"], local);
+    assert!(run(&["list"]).lines().any(|line| line == local));
+    let view: Value = serde_json::from_str(&run(&[
+        "view",
+        id,
+        "--web-base",
+        "https://mac.example.ts.net:8443/",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(view["artifact"]["url"], custom);
+    assert!(run(&["view", id]).lines().any(|line| line == local));
+    assert_eq!(f.value(&custom)["artifact"]["id"], id);
+    assert_eq!(run(&["export", id]), "Document contents");
+}
