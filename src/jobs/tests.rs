@@ -164,6 +164,7 @@ impl Drop for Fixture {
 }
 fn definition() -> Definition {
     Definition {
+        on_demand: false,
         directory: None,
         name: "Schedule fixture".into(),
         cron: "0 * * * *".into(),
@@ -266,7 +267,7 @@ fn old_job_history_and_ownership_survive_migration_without_new_tasks() {
     f.store.assign_job(&run.id, "remote", Some("pool")).unwrap();
     let columns = RUN_COLUMNS
         .replace(",worker_id", "")
-        .replace(",parent_run_id,target_machine,arrival", "");
+        .replace(",parent_run_id,target_machine,arrival,watch", "");
     // Recreate the pre-change table, including its issue-required CHECK.
     f.store.db.execute_batch("DROP TABLE directory_job_seen; DROP TABLE directory_job_status; DROP INDEX directory_jobs_enabled; CREATE TEMP TABLE old_runs AS SELECT * FROM scheduled_job_runs; CREATE TEMP TABLE old_owners AS SELECT * FROM scheduled_job_owners; DROP TABLE scheduled_job_owners; DROP TABLE scheduled_job_runs;").unwrap();
     let old_schema = SCHEMA.replace(",worker_id TEXT", "").replace("CHECK(state<>'skipped' OR (task_number IS NULL AND finished_at IS NOT NULL))", "CHECK((state='skipped' AND task_number IS NULL AND finished_at IS NOT NULL) OR (state<>'skipped' AND task_number IS NOT NULL))");
@@ -1227,6 +1228,7 @@ fn calendar_keeps_history_snapshots_and_actual_times_after_edit_pause_delete() {
             id: "job".into(),
             if_revision: 1,
             definition: Definition {
+                on_demand: false,
                 name: "Changed".into(),
                 cron: "0 8 * * *".into(),
                 ..definition()
@@ -1618,4 +1620,88 @@ fn runs_include_commands_and_schedules_but_only_schedules_appear_in_jobs_and_cal
             .unwrap();
         assert!(!calendar.to_string().contains("probe"), "{calendar}");
     }
+}
+
+#[test]
+fn watch_jobs_are_named_unscheduled_pinned_and_content_bound() {
+    let mut f = Fixture::new();
+    let mut definition = definition();
+    definition.on_demand = true;
+    definition.cron.clear();
+    f.op(
+        JobOperation::Create {
+            id: "watch-docs".into(),
+            definition: definition.clone(),
+            markdown: crate::jobs::watch::PROMPT.into(),
+            enabled: true,
+        },
+        1000,
+    )
+    .unwrap();
+    assert!(f.store.due_jobs(H, 100).unwrap().is_empty());
+    let next = f
+        .op(
+            JobOperation::Next {
+                id: "watch-docs".into(),
+                after: 1000,
+                through: H,
+                limit: 10,
+            },
+            1001,
+        )
+        .unwrap();
+    assert_eq!(next["occurrences"], json!([]));
+    assert!(
+        f.op(
+            JobOperation::RunNow {
+                id: "watch-docs".into()
+            },
+            1002
+        )
+        .is_err()
+    );
+    let batch = crate::jobs::watch::Batch {
+        machine: "this-machine".into(),
+        checkout: "/checkout".into(),
+        scope: "docs".into(),
+        branch: "refs/heads/main".into(),
+        head: "a".repeat(40),
+        tree: "b".repeat(40),
+        index: "c".repeat(64),
+    };
+    let first = f
+        .op(
+            JobOperation::WatchRun {
+                id: "watch-docs".into(),
+                batch: batch.clone(),
+            },
+            1003,
+        )
+        .unwrap();
+    let again = f
+        .op(
+            JobOperation::WatchRun {
+                id: "watch-docs".into(),
+                batch: batch.clone(),
+            },
+            1004,
+        )
+        .unwrap();
+    assert_eq!(first["run"]["id"], again["run"]["id"]);
+    assert_eq!(first["run"]["target_machine"], "this-machine");
+    assert_eq!(first["run"]["watch"]["scope"], "docs");
+    let mut changed = batch;
+    changed.tree = "d".repeat(40);
+    let mut req = request(JobOperation::WatchRun {
+        id: "watch-docs".into(),
+        batch: changed,
+    });
+    req.request_id = request(JobOperation::WatchRun {
+        id: "watch-docs".into(),
+        batch: serde_json::from_value(first["run"]["watch"].clone()).unwrap(),
+    })
+    .request_id;
+    assert!(f.store.execute_job_at(&req, 1005).is_err());
+    definition.cron = "* * * * *".into();
+    assert!(definition.validate().is_err());
 }

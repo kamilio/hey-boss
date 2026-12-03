@@ -1295,6 +1295,7 @@ fn check_job_history_replication(script: bool) {
     sa.execute(&request(Job::Create {
         id: "test-job".into(),
         definition: Definition {
+            on_demand: false,
             directory: None,
             name: "Schedule fixture".into(),
             cron: "0 * * * *".into(),
@@ -3042,6 +3043,8 @@ fn upgrading_job_history_view_refreshes_machine_metadata_capture() {
     assert!(trigger.contains("target_machine"));
     assert!(columns.iter().any(|c| c["name"] == "arrival"));
     assert!(trigger.contains("arrival"));
+    assert!(columns.iter().any(|c| c["name"] == "watch"));
+    assert!(trigger.contains("watch"));
 }
 
 #[test]

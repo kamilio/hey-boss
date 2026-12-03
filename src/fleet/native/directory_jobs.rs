@@ -160,6 +160,7 @@ impl Monitor {
                     );
                     let now = crate::issues::worker::now();
                     store.enqueue_job(&Occurrence {
+                        watch: None,
                         snapshot: s.clone(),
                         scheduled_at: now,
                         observed_at: now,

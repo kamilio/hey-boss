@@ -76,6 +76,13 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
     }
     runner::migrate(db)?;
     if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('scheduled_job_runs') WHERE name='watch')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        db.execute_batch("ALTER TABLE scheduled_job_runs ADD COLUMN watch TEXT")?;
+    }
+    if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='local_job_workers')",
         [],
         |r| r.get::<_, bool>(0),
@@ -210,9 +217,20 @@ fn get_job(db: &Connection, project: &str, id: &str) -> Result<Job> {
     .optional()?
     .ok_or_else(|| Error::new("not_found", "Job not found in this project"))
 }
-const RUN_COLUMNS: &str = "sequence,id,snapshot,scheduled_at,trigger,request_key,state,reason,task_number,machine,session_id,created_at,started_at,finished_at,worker_id,parent_run_id,target_machine,arrival";
+const RUN_COLUMNS: &str = "sequence,id,snapshot,scheduled_at,trigger,request_key,state,reason,task_number,machine,session_id,created_at,started_at,finished_at,worker_id,parent_run_id,target_machine,arrival,watch";
 fn run_row(r: &crate::database::Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
+        watch: r
+            .get::<_, Option<String>>(18)?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    18,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
         arrival: r
             .get::<_, Option<String>>(17)?
             .map(|s| serde_json::from_str(&s))
@@ -503,6 +521,19 @@ impl Store {
         let project = request_project(&self.db, request)?;
         let root = self.job_root()?;
         match operation {
+            JobOperation::WatchRun { id, batch } => {
+                let key = request
+                    .request_id
+                    .as_deref()
+                    .ok_or_else(|| Error::invalid("Watch submission requires request_id"))?;
+                let mut occurrence = self.manual_job(&project.id, id, key, now)?;
+                if !occurrence.snapshot.definition.on_demand {
+                    return Err(Error::invalid("Use an on-demand job with job watch"));
+                }
+                occurrence.watch = Some(batch.clone());
+                let run = self.enqueue_job(&occurrence)?;
+                return Ok(with_project(json!({"run":run}), &project));
+            }
             JobOperation::FilePut { blob, offset, data } => {
                 return Ok(with_project(
                     crate::jobs::command::put(&root, &project.id, blob, *offset, data)?,
@@ -533,6 +564,7 @@ impl Store {
                     }
                 }
                 let definition = crate::jobs::Definition {
+                    on_demand: false,
                     directory: None,
                     name: id.clone(),
                     cron: String::new(),
@@ -608,6 +640,11 @@ impl Store {
                 .as_deref()
                 .ok_or_else(|| Error::invalid("Run now requires a stable request_id"))?;
             let occurrence = self.manual_job(&project.id, id, key, now)?;
+            if occurrence.snapshot.definition.on_demand {
+                return Err(Error::invalid(
+                    "Start this job in a checkout with hey-boss job watch NAME",
+                ));
+            }
             let run = self.enqueue_job(&occurrence)?;
             return Ok(with_project(json!({"run":run}), &project));
         }
@@ -662,6 +699,7 @@ impl Store {
                     let job = get_job(&tx, &project.id, id)?;
                     let after = (*after).max(job.schedule_from);
                     let dates = if job.snapshot.definition.directory.is_none()
+                        && !job.snapshot.definition.on_demand
                         && job.enabled
                         && after <= *through
                     {
@@ -794,7 +832,7 @@ impl Store {
             return Err(Error::invalid("One-shot commands cannot be scheduled"));
         }
         // The legacy table requires a non-null cursor for every enabled definition.
-        let next_at = if enabled && definition.directory.is_some() {
+        let next_at = if enabled && (definition.directory.is_some() || definition.on_demand) {
             Some(i64::MAX)
         } else if enabled {
             Some(Schedule::parse(&definition.cron, &definition.timezone)?.next(now)?)
@@ -862,7 +900,9 @@ impl Store {
         } else {
             let changed=tx.execute("INSERT INTO scheduled_jobs(id,project_id,revision,enabled,schedule_from,next_at,snapshot,created_at,updated_at) VALUES(?1,?2,1,?3,?4,?5,?6,?4,?4) ON CONFLICT(id) DO NOTHING",params![id,project.id,enabled,now,next_at,encoded])?;
             if changed != 1 {
-                return Err(Error::conflict("Job ID already exists; choose a new --id or use hey-boss job edit to change the existing job"));
+                return Err(Error::conflict(
+                    "Job ID already exists; choose a new --id or use hey-boss job edit to change the existing job",
+                ));
             }
         }
         tx.execute(
@@ -906,6 +946,7 @@ impl Store {
                     .latest(after, now)?
                     .ok_or_else(|| Error::invalid("Due cursor has no occurrence"))?;
                 Ok(Occurrence {
+                    watch: None,
                     arrival: None,
                     snapshot: job.snapshot,
                     scheduled_at,
@@ -935,6 +976,7 @@ impl Store {
             return Err(Error::invalid("This job requires an arriving file"));
         }
         Ok(Occurrence {
+            watch: None,
             arrival: None,
             snapshot,
             scheduled_at: now,
@@ -948,6 +990,11 @@ impl Store {
     pub fn enqueue_job(&mut self, o: &Occurrence) -> Result<Run> {
         authority(&self.db)?;
         if let Some(saved) = existing(&self.db, o)? {
+            if saved.watch != o.watch {
+                return Err(Error::conflict(
+                    "Watch request was reused with a different batch",
+                ));
+            }
             return Ok(saved);
         }
         // Verify runtime instructions before acquiring the writer.
@@ -956,9 +1003,30 @@ impl Store {
         let tx =
             crate::database::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         if let Some(saved) = existing(&tx, o)? {
+            if saved.watch != o.watch {
+                return Err(Error::conflict(
+                    "Watch request was reused with a different batch",
+                ));
+            }
             return Ok(saved);
         }
         let job = get_job(&tx, &o.snapshot.project_id, &o.snapshot.job_id)?;
+        if o.snapshot.definition.on_demand != o.watch.is_some() {
+            return Err(Error::invalid(
+                "On-demand jobs require a captured watch batch",
+            ));
+        }
+        if let Some(batch) = &o.watch {
+            if !job.enabled {
+                return Err(Error::conflict("Watch job is paused"));
+            }
+            let busy: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduled_job_runs WHERE state IN ('pending','running') AND json_extract(watch,'$.machine')=?1 AND json_extract(watch,'$.checkout')=?2)", params![batch.machine,batch.checkout.to_string_lossy()], |r| r.get(0))?;
+            if busy {
+                return Err(Error::conflict(
+                    "This checkout already has an active publishing batch",
+                ));
+            }
+        }
         if job.deleted_at.is_some()
             || (o.arrival.is_some() && !job.enabled)
             || job.snapshot != o.snapshot
@@ -969,8 +1037,19 @@ impl Store {
             ));
         }
         let overlap:bool=o.arrival.is_none() && tx.query_row("SELECT EXISTS(SELECT 1 FROM scheduled_job_runs WHERE job_id=?1 AND state IN('pending','running'))",[&o.snapshot.job_id],|r|r.get(0))?;
+        if o.watch.is_some() && overlap {
+            return Err(Error::conflict(
+                "This watch job already has an active batch",
+            ));
+        }
         let state = if overlap { "skipped" } else { "pending" };
         tx.execute("INSERT INTO scheduled_job_runs(id,job_id,job_revision,project_id,scheduled_at,trigger,request_key,state,reason,created_at,finished_at,snapshot,arrival) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",params![id,o.snapshot.job_id,o.snapshot.revision,o.snapshot.project_id,o.scheduled_at,if o.request_key.is_some(){"manual"}else{"scheduled"},o.request_key,state,overlap.then_some("overlap"),o.observed_at,overlap.then_some(o.observed_at),serde_json::to_string(&o.snapshot)?,o.arrival.as_ref().map(serde_json::to_string).transpose()?])?;
+        if let Some(batch) = &o.watch {
+            tx.execute(
+                "UPDATE scheduled_job_runs SET watch=?2,target_machine=?3 WHERE id=?1",
+                params![id, serde_json::to_string(batch)?, batch.machine],
+            )?;
+        }
         if !overlap {
             tx.execute(
                 "INSERT INTO scheduled_job_owners(run_id,generation) VALUES(?1,1)",

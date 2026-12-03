@@ -255,6 +255,7 @@ impl Store {
             if let Some(log) = &report.log {
                 if run.snapshot.definition.executable.is_none()
                     && run.snapshot.definition.harness != "hey-boss"
+                    && run.watch.is_none()
                 {
                     return Err(Error::invalid("Unexpected job log"));
                 }
@@ -285,6 +286,11 @@ impl Store {
                     state,
                     report.reason.as_deref(),
                     report.finished_at.unwrap(),
+                )?;
+            } else if report.reason != run.reason {
+                tx.execute(
+                    "UPDATE scheduled_job_runs SET reason=?2 WHERE id=?1",
+                    params![run.id, report.reason],
                 )?;
             }
         }

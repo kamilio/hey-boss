@@ -26,6 +26,7 @@ fn check_non_target_observations(observation_state: &str) {
         .execute(&request(Job::Create {
             id: "mac-only".into(),
             definition: Definition {
+                on_demand: false,
                 directory: None,
                 name: "Mac schedule".into(),
                 cron: "0 * * * *".into(),

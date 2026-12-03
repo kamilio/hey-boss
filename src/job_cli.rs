@@ -27,6 +27,9 @@ pub struct Options {
 }
 #[derive(Args)]
 struct Fields {
+    /// Save an on-demand job, started locally with job watch NAME.
+    #[arg(long, help_heading = "When")]
+    on_demand: bool,
     #[arg(long)]
     name: String,
     /// Quoted five-field schedule, e.g. '0 9 * * *'. Pair with --timezone.
@@ -79,7 +82,7 @@ impl Fields {
                     "Choose one trigger: keep --cron and --timezone for a schedule, or keep --directory for file arrivals. Create two jobs if you need both.",
                 ));
             }
-            (None, None) => {
+            (None, None) if !self.on_demand => {
                 return Err(Error::invalid(
                     "Missing trigger: supply --directory /absolute/folder for file arrivals, or --cron '0 9 * * *' with --timezone UTC for a schedule.",
                 ));
@@ -112,6 +115,7 @@ impl Fields {
             ));
         }
         Ok(Definition {
+            on_demand: self.on_demand,
             name: self.name.clone(),
             directory: self
                 .directory
@@ -169,6 +173,13 @@ impl Window {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Watch this directory until Ctrl-C; publish after three quiet minutes. Creates a named job on first use.
+    Watch {
+        name: String,
+        /// Prompt for a new job; existing jobs retain their saved instructions.
+        #[arg(long)]
+        instructions: Option<PathBuf>,
+    },
     /// Choose one trigger (When) and one action (Do). Retry uncertain saves with the same IDs.
     Create {
         #[arg(long)]
@@ -271,6 +282,9 @@ fn markdown(path: &Path) -> Result<String> {
 }
 pub fn run(options: &Options) -> Result<()> {
     let operation = match &options.action {
+        Action::Watch { name, instructions } => {
+            return watch::run(options, name, instructions.as_deref());
+        }
         Action::Create {
             id,
             fields,
@@ -533,7 +547,12 @@ fn print_job(job: &Value) {
             "paused"
         }
     );
-    if let Some(folder) = d["directory"]["path"].as_str() {
+    if d["on_demand"] == true {
+        println!(
+            "  When: on demand · hey-boss job watch {}",
+            job["id"].as_str().unwrap_or("")
+        );
+    } else if let Some(folder) = d["directory"]["path"].as_str() {
         let patterns = d["directory"]["patterns"]
             .as_array()
             .into_iter()
@@ -601,3 +620,6 @@ fn print_job(job: &Value) {
         println!("  Next: {next}");
     }
 }
+
+#[path = "job_watch_cli.rs"]
+mod watch;

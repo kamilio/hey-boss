@@ -225,3 +225,162 @@ fn directory_job_editor_saves_reopens_and_switches_triggers() {
     p.eval("el('job-save').click()").unwrap();
     p.wait("el('job-harness')?.value==='hey-boss' && el('job-model').value==='' && document.querySelector('.job-panel-subtitle')?.textContent.startsWith('Revision 2')");
 }
+
+#[test]
+#[ignore = "requires Chrome and a built hey-boss CLI"]
+fn watch_job_editor_retains_on_demand_trigger_when_saving_prompt() {
+    let f = fixture();
+    let project = "Watch UI QA";
+    f.init(project).unwrap();
+    let prompt = f.root.path().join("publish.md");
+    fs::write(&prompt, include_str!("../../src/jobs/watch.md")).unwrap();
+    let output = f
+        .command(&[
+            "job",
+            "create",
+            "--project",
+            project,
+            "--id",
+            "publish-docs",
+            "--name",
+            "Publish documents",
+            "--on-demand",
+            "--harness",
+            "codex",
+            "--instructions",
+            prompt.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_web, base) = web(&f, project);
+    let mut page = Page::open(&format!(
+        "{base}/jobs#project=named%3AWatch%20UI%20QA&job=publish-docs"
+    ));
+    page.wait("!!document.querySelector('#job-markdown')");
+    assert_eq!(page.eval("document.querySelector('#job-clock-fields').disabled && document.querySelector('#job-run').hidden && document.querySelector('#job-trigger input:checked').value==='watch'").unwrap(),true);
+    page.eval("document.querySelector('#job-name').value='Publish notes';document.querySelector('#job-save').click()").unwrap();
+    page.wait(
+        "document.querySelector('.job-panel-subtitle')?.textContent.startsWith('Revision 2')",
+    );
+    page.command("Page.reload", json!({})).unwrap();
+    page.wait("document.querySelector('#job-name')?.value==='Publish notes'");
+    assert_eq!(
+        page.eval("document.querySelector('#job-trigger input:checked').value")
+            .unwrap(),
+        "watch"
+    );
+    let output = f
+        .command(&[
+            "job",
+            "view",
+            "publish-docs",
+            "--project",
+            project,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["job"]["snapshot"]["definition"]["on_demand"], true);
+    assert_eq!(value["job"]["snapshot"]["definition"]["cron"], "");
+    assert_eq!(value["job"]["revision"], 2);
+}
+
+#[test]
+#[ignore = "requires a built hey-boss CLI"]
+fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
+    let f = fixture();
+    let project = "Watch CLI QA";
+    f.init(project).unwrap();
+    let root = f.root.path();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    for (key, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.com"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        git(&["config", key, value]);
+    }
+    fs::create_dir(root.join("docs")).unwrap();
+    fs::write(root.join("docs/a.md"), "original\n").unwrap();
+    git(&["add", "docs"]);
+    git(&["commit", "-m", "Initial"]);
+    let log = root.join("watch.log");
+    let mut child = f
+        .command(&["job", "watch", "publish-docs", "--project", project])
+        .current_dir(root.join("docs"))
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !fs::read_to_string(&log)
+        .unwrap()
+        .contains("Watching publish-docs")
+    {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "{}",
+            fs::read_to_string(&log).unwrap()
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Watcher never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let duplicate = f
+        .command(&["job", "watch", "publish-docs", "--project", project])
+        .current_dir(root.join("docs"))
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+    assert!(String::from_utf8_lossy(&duplicate.stderr).contains("running watch session"));
+    fs::write(root.join("docs/a.md"), "new edit\n").unwrap();
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGINT);
+    }
+    assert!(child.wait().unwrap().success());
+    let output = f
+        .command(&[
+            "job",
+            "view",
+            "publish-docs",
+            "--project",
+            project,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["job"]["snapshot"]["definition"]["on_demand"], true);
+    assert!(value["job"]["last_run"].is_null());
+    assert!(
+        !value["job"]["snapshot"]["instruction_digest"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("docs/a.md")).unwrap(),
+        "new edit\n"
+    );
+}

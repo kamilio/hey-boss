@@ -53,7 +53,7 @@ pub(super) fn capability(ctx: &Context) -> Result<Value> {
         .collect();
     runtimes.insert(
         "hey-boss",
-        json!({"available":workers.iter().any(|w| w["readiness"]["hey_boss_job"] == true)}),
+        json!({"available":hey_boss_agent::binary().is_ok()}),
     );
     let checkouts = super::projects::resolved(ctx)?;
     let script_projects = checkouts
@@ -62,7 +62,7 @@ pub(super) fn capability(ctx: &Context) -> Result<Value> {
         .flat_map(|o| o.keys())
         .collect::<Vec<_>>();
     Ok(
-        json!({"directory_jobs":true,"script_projects":script_projects,"available":true,"workers":workers,"runtimes":runtimes}),
+        json!({"watch_jobs":true,"directory_jobs":true,"script_projects":script_projects,"available":true,"workers":workers,"runtimes":runtimes}),
     )
 }
 
@@ -101,6 +101,7 @@ pub(super) fn receive(ctx: &Context, dispatch: &Dispatch, markdown: &str) -> Res
         if generation > dispatch.generation
             || (generation == dispatch.generation
                 && saved.run.arrival == dispatch.run.arrival
+                && saved.run.watch == dispatch.run.watch
                 && saved.run.snapshot == dispatch.run.snapshot
                 && (saved.revoke || !dispatch.revoke))
         {
@@ -124,7 +125,9 @@ pub(super) fn receive(ctx: &Context, dispatch: &Dispatch, markdown: &str) -> Res
             return Ok(());
         };
         if generation == dispatch.generation {
-            if old.run.arrival != dispatch.run.arrival || old.run.snapshot != dispatch.run.snapshot
+            if old.run.arrival != dispatch.run.arrival
+                || old.run.watch != dispatch.run.watch
+                || old.run.snapshot != dispatch.run.snapshot
             {
                 return Err(replica::invalid(
                     "Job snapshot changed within its generation",
@@ -186,6 +189,7 @@ fn finish(
     report.reason = reason.map(|r| r.chars().take(4096).collect());
     if d.run.snapshot.definition.executable.is_some()
         || d.run.snapshot.definition.harness == "hey-boss"
+        || d.run.watch.is_some()
     {
         report.log = script::read_log(ctx, report, 0)?;
     }
@@ -312,7 +316,8 @@ pub(super) fn reconcile(ctx: &Context) -> Result<()> {
         if owner.is_none()
             && !dispatch.revoke
             && !(dispatch.run.worker_id.is_none()
-                && dispatch.run.snapshot.definition.executable.is_some())
+                && (dispatch.run.snapshot.definition.executable.is_some()
+                    || dispatch.run.watch.is_some()))
         {
             continue;
         }
@@ -497,7 +502,33 @@ fn run_session(
     report: &mut Report,
 ) -> Result<(String, Option<String>)> {
     let project = &d.run.snapshot.project_id;
-    let config = if let Some(worker) = &d.run.worker_id {
+    let config = if let Some(batch) = &d.run.watch {
+        batch.validate()?;
+        if batch.machine != ctx.node
+            || !crate::issues::worker::checkout_matches_project(&batch.checkout, project)?
+        {
+            return Err(replica::invalid(
+                "Watch batch does not match this machine and project checkout",
+            ));
+        }
+        let execution: Option<String> = ctx
+            .db()?
+            .query_row(
+                "SELECT worker_execution FROM project_settings WHERE project_id=?1",
+                [project],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        crate::issues::worker::ProjectConfig {
+            cwd: batch.checkout.to_string_lossy().into_owned(),
+            execution: execution
+                .map(|s| serde_json::from_str(&s))
+                .transpose()?
+                .unwrap_or_default(),
+            ..Default::default()
+        }
+    } else if let Some(worker) = &d.run.worker_id {
         Store::open(&ctx.path)?
             .job_worker_projects(worker)?
             .remove(project)
@@ -573,17 +604,33 @@ fn run_session(
             script::Program::Job(executable),
         );
     }
-    let cwd = job_workspace(&config, &d.run.id)?;
+    let cwd = if let Some(batch) = &d.run.watch {
+        watch::check_base(batch)?;
+        let path = ctx
+            .state
+            .join("job-worktrees")
+            .join(watch::branch(d).replace('/', "-"));
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        batch.prepare(&path, &watch::branch(d))?;
+        path
+    } else {
+        job_workspace(&config, &d.run.id)?
+    };
     report.cwd = Some(cwd.to_string_lossy().into_owned());
     if d.run.snapshot.definition.harness == "hey-boss" {
-        return hey_boss_agent::run(
+        let outcome = hey_boss_agent::run(
             ctx,
             d,
             report,
             &cwd,
             input.as_deref(),
             &hey_boss_agent::binary()?,
-        );
+        )?;
+        return if d.run.watch.is_some() && outcome.0 == "succeeded" {
+            watch::published(ctx, d, report, &cwd)
+        } else {
+            Ok(outcome)
+        };
     }
     let provider: Provider = serde_json::from_value(json!(d.run.snapshot.definition.harness))?;
     let model = &d.run.snapshot.definition.model;
@@ -611,6 +658,12 @@ fn run_session(
     let instructions = Store::open(&ctx.path)?.job_instructions(&d.run.snapshot)?;
     let mut env = BTreeMap::new();
     env.insert("HEY_BOSS_JOB_RUN".into(), d.run.id.clone().into());
+    if d.run.watch.is_some() {
+        env.insert(
+            "HEY_BOSS_JOB_DELIVERY".into(),
+            watch::delivery(ctx, d)?.into(),
+        );
+    }
     env.insert(
         "HEY_BOSS_ISSUE_PROJECT".into(),
         d.run.snapshot.project_id.clone().into(),
@@ -623,7 +676,7 @@ fn run_session(
         provider,
         model: model.clone(),
         binary: None,
-        cwd,
+        cwd: cwd.clone(),
         // A changed model starts fresh; permission/reasoning changes can resume.
         resume: previous_thread(ctx, d, provider)?.filter(|saved| saved.model == model),
         env,
@@ -675,6 +728,16 @@ fn run_session(
             ));
         }
         match agent.receive(Duration::from_millis(250))? {
+            Some(Event::Message { role, text }) if d.run.watch.is_some() && role == "assistant" => {
+                use std::io::Write;
+                let path = script::log_path(ctx, report);
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                let mut log = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)?;
+                writeln!(log, "{text}")?;
+            }
             Some(Event::Session(session)) => {
                 remember_thread(ctx, d, &session)?;
                 report.session_id = Some(session.id);
@@ -691,6 +754,9 @@ fn run_session(
                     .map(|s| s.id)
                     .or(report.session_id.take());
                 stop_agent(&mut agent)?;
+                if status == TurnStatus::Completed && d.run.watch.is_some() {
+                    return watch::published(ctx, d, report, &cwd);
+                }
                 return Ok(match status {
                     TurnStatus::Completed => ("succeeded".into(), None),
                     TurnStatus::Interrupted => (
@@ -781,7 +847,7 @@ pub(super) fn schedule(ctx: &Context, machines: &[Value]) -> Result<()> {
                 && run.started_at.is_none()
                 && let Some(machine) = machines.iter().find(|m| m["node"] == node && connected(m))
                 && !run.worker_id.as_deref().map_or_else(
-                    || machine_script(machine, &run),
+                    || machine_script(machine, &run) || machine_watch(machine, &run),
                     |worker| eligible_workers(machine, &run).any(|id| id == worker),
                 )
             {
@@ -808,10 +874,12 @@ pub(super) fn schedule(ctx: &Context, machines: &[Value]) -> Result<()> {
             (!peer
                 || run.arrival.is_some()
                 || run.snapshot.definition.execution.is_some()
+                || run.watch.is_some()
                 || m["node"] == ctx.node)
                 && connected(m)
                 && (run.arrival.is_none() || m["jobs"]["directory_jobs"] == true)
-                && (machine_script(m, &run)
+                && (machine_watch(m, &run)
+                    || machine_script(m, &run)
                     || eligible_workers(m, &run).any(|id| worker_fits(m, id)))
         };
         let targets = &run.snapshot.definition.machines;
@@ -825,7 +893,7 @@ pub(super) fn schedule(ctx: &Context, machines: &[Value]) -> Result<()> {
                 .find_map(|node| machines.iter().find(|m| m["node"] == *node && eligible(*m)))
         };
         if let Some(machine) = machine {
-            let worker = if machine_script(machine, &run) {
+            let worker = if machine_watch(machine, &run) || machine_script(machine, &run) {
                 None
             } else {
                 eligible_workers(machine, &run).find(|id| worker_fits(machine, id))
@@ -844,7 +912,12 @@ pub(super) fn schedule(ctx: &Context, machines: &[Value]) -> Result<()> {
                 *occupied.entry(worker.to_owned()).or_default() += 1;
             }
         } else {
-            let reason = if run.snapshot.definition.executable.is_some()
+            let reason = if let Some(batch) = &run.watch {
+                format!(
+                    "Waiting for machine {} with watch jobs and the {} harness. Update Hey Boss there if needed.",
+                    batch.machine, run.snapshot.definition.harness
+                )
+            } else if run.snapshot.definition.executable.is_some()
                 && run.snapshot.definition.execution.is_none()
             {
                 let placement = run
@@ -886,6 +959,13 @@ fn connected(machine: &Value) -> bool {
         && super::context::now() - machine["heartbeat"].as_f64().unwrap_or(0.0) < 15.0
         && machine["jobs"]["available"] == true
 }
+fn machine_watch(machine: &Value, run: &crate::jobs::Run) -> bool {
+    run.watch
+        .as_ref()
+        .is_some_and(|batch| machine["node"] == batch.machine)
+        && machine["jobs"]["watch_jobs"] == true
+        && machine["jobs"]["runtimes"][&run.snapshot.definition.harness]["available"] == true
+}
 fn machine_script(machine: &Value, run: &crate::jobs::Run) -> bool {
     run.snapshot.definition.executable.is_some()
         && run.snapshot.definition.execution.is_none()
@@ -902,7 +982,8 @@ fn eligible_workers<'a>(
         .into_iter()
         .flatten()
         .filter(move |w| {
-            (run.arrival.is_none() || w["directory_jobs"] == true)
+            run.watch.is_none()
+                && (run.arrival.is_none() || w["directory_jobs"] == true)
                 && (run.snapshot.definition.harness != "hey-boss"
                     || w["readiness"]["hey_boss_job"] == true)
                 && run
@@ -957,8 +1038,11 @@ fn job_workspace(config: &crate::issues::worker::ProjectConfig, run: &str) -> Re
 
 #[path = "job_command.rs"]
 mod command;
+
 #[path = "job_hey_boss.rs"]
 mod hey_boss_agent;
+#[path = "job_watch.rs"]
+mod watch;
 
 #[path = "job_script.rs"]
 mod script;

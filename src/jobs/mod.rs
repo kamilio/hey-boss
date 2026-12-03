@@ -6,6 +6,7 @@ pub(crate) mod execution;
 pub(crate) mod files;
 pub mod ready;
 pub mod schedule;
+pub mod watch;
 pub(crate) mod web;
 
 use crate::issues::{Error, Result, identifier};
@@ -40,6 +41,8 @@ pub struct Arrival {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_demand: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<Directory>,
     pub name: String,
@@ -74,6 +77,25 @@ impl Definition {
     }
     pub fn validate(&self) -> Result<()> {
         identifier(&self.name, "job name", 256)?;
+        if self.on_demand {
+            jiff::tz::db()
+                .get(&self.timezone)
+                .map_err(|_| Error::invalid("Use an IANA display timezone such as UTC"))?;
+        }
+        if self.on_demand
+            && (self.directory.is_some()
+                || !self.cron.is_empty()
+                || self.execution.is_some()
+                || self.executable.is_some()
+                || self.condition.is_some()
+                || !self.machines.is_empty()
+                || self.fans_out()
+                || self.thread_mode != ThreadMode::New)
+        {
+            return Err(Error::invalid(
+                "On-demand watch jobs use a fresh local agent, without schedules, scripts, conditions or machine placement",
+            ));
+        }
         if let Some(condition) = &self.condition {
             identifier(condition, "condition executable", 4096)?;
             if self.execution.is_some() {
@@ -177,7 +199,7 @@ impl Definition {
             jiff::tz::db().get(&self.timezone).map_err(|_| {
                 Error::invalid("Use an IANA display timezone such as UTC or America/Chicago")
             })?;
-        } else {
+        } else if !self.on_demand {
             schedule::Schedule::parse(&self.cron, &self.timezone)?;
         }
         Ok(())
@@ -199,6 +221,10 @@ pub struct Snapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    WatchRun {
+        id: String,
+        batch: watch::Batch,
+    },
     Submit {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,6 +335,7 @@ impl Operation {
         matches!(
             self,
             Self::Submit { .. }
+                | Self::WatchRun { .. }
                 | Self::FilePut { .. }
                 | Self::CancelExecution { .. }
                 | Self::Create { .. }
@@ -321,6 +348,10 @@ impl Operation {
     }
     pub fn validate(&self) -> Result<()> {
         match self {
+            Self::WatchRun { id, batch } => {
+                validate_id(id)?;
+                batch.validate()?;
+            }
             Self::Submit { id, execution, .. } => {
                 validate_id(id)?;
                 execution.validate()?;
@@ -470,6 +501,7 @@ pub(crate) fn validate_id(id: &str) -> Result<()> {
 /// Prepared outside the writer; the commit checks the revision and cursor again.
 #[derive(Debug, Clone)]
 pub struct Occurrence {
+    pub(crate) watch: Option<watch::Batch>,
     pub(crate) arrival: Option<Arrival>,
     pub snapshot: Snapshot,
     pub scheduled_at: i64,
@@ -481,6 +513,8 @@ pub struct Occurrence {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Run {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<watch::Batch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arrival: Option<Arrival>,
     pub sequence: i64,

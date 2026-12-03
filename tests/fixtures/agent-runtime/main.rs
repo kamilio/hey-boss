@@ -124,6 +124,16 @@ impl Agent {
             send(json!({"type":"agent_start"}))
         }
         self.delta(text);
+        if let Some(program) = setting("JOB_PUBLISH") {
+            assert!(
+                Command::new(program)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
         if enabled("JOB_HOLD") {
             if enabled("JOB_RELEASE") {
                 self.later(50)
