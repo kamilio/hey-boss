@@ -455,7 +455,7 @@ impl View {
         }
     }
 }
-fn session(t: &mut DefaultTerminal, initial: Option<&str>) -> Result<()> {
+fn session(t: &mut DefaultTerminal) -> Result<()> {
     let mut v = View {
         entries: vec![],
         index: 0,
@@ -466,7 +466,7 @@ fn session(t: &mut DefaultTerminal, initial: Option<&str>) -> Result<()> {
         rows: vec![],
         cursor: 0,
         horizontal: 0,
-        detail: initial.is_some(),
+        detail: false,
         message: String::new(),
         prompt: None,
         input: String::new(),
@@ -477,9 +477,6 @@ fn session(t: &mut DefaultTerminal, initial: Option<&str>) -> Result<()> {
             f.area(),
         )
     })?;
-    if let Some(sha) = initial {
-        v.sha = field(&open(sha)?, "sha")?.into();
-    }
     v.refresh()?;
     loop {
         t.draw(|f| v.draw(f))?;
@@ -511,7 +508,7 @@ fn session(t: &mut DefaultTerminal, initial: Option<&str>) -> Result<()> {
         }
         let active = v.entries.get(v.index).is_some_and(|e| e["active"] == true);
         let result = match (k.code, k.modifiers.contains(M::CONTROL)) {
-            (K::Esc, _) if v.detail && initial.is_none() => {
+            (K::Esc, _) if v.detail => {
                 v.detail = false;
                 Ok(())
             }
@@ -563,15 +560,9 @@ fn session(t: &mut DefaultTerminal, initial: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
-fn run(initial: Option<&str>) -> Result<()> {
+pub fn browse() -> Result<()> {
     let mut term = ratatui::init();
-    let result = session(&mut term, initial);
+    let result = session(&mut term);
     ratatui::restore();
     result
-}
-pub fn browse() -> Result<()> {
-    run(None)
-}
-pub fn inspect(sha: &str) -> Result<()> {
-    run(Some(sha))
 }

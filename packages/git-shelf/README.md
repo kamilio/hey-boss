@@ -24,9 +24,11 @@ use the arrows to select a line and Ctrl+C to comment.
   Omit the task to shelve without one; use `g link SHA --task 123` later.
   Capture the SHA with `git rev-parse HEAD` after committing. Passing it
   guards against shelving a different tip; omitting it selects the current tip.
-- `g open SHA`: read the saved diff and review comments. Local commits that
-  haven't been shelved open in the connected Mac's browser, including when run
-  by an agent on devbox. The private local viewer expires after 30 idle minutes;
+- `g open SHA`: open any shelved or local commit in the connected Mac's browser,
+  including when run by an agent on devbox or without a terminal. Shelved reviews
+  show their saved patch and comments even without the local Git object.
+  Use `g` for the terminal shelf browser or `git show SHA` to print a local diff.
+  The private local viewer expires after 30 idle minutes;
   opening it does not shelve, publish, or change the commit.
   Use **Edit commit message** to rewrite an unpublished commit and its descendants
   on the owning branch. Saving preserves their trees and authors, leaves local

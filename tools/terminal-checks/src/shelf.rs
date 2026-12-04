@@ -84,7 +84,7 @@ pub fn check(f: &Fixture, g: &Path) {
         git(&["rev-parse", "origin/main"])
     );
     assert_eq!(git(&["show", "HEAD:notes"]), "keep this");
-    assert!(run(f.cmd(g, &["open", &selected_commit])).contains("250;"));
+    assert!(run(f.cli(&["issue", "commit", "patch", "1", &selected_commit, "--json"])).contains("250;"));
     // The newly saved review stays selected after the active stack changes.
     t.wait("250;");
     t.key("\r");

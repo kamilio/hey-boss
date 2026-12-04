@@ -25,7 +25,7 @@ struct Cli {
 enum Action {
     /// Browse the project shelf without opening the terminal UI.
     List,
-    /// Inspect a saved review, or open a local commit on the connected Mac.
+    /// Open a shelved or local commit in the connected Mac's browser.
     Open { sha: String },
     #[command(hide = true)]
     ServeReview,
@@ -120,28 +120,6 @@ fn entries() -> Result<Vec<Value>> {
 fn open(sha: &str) -> Result<Value> {
     rpc(json!({"command":"open","sha":sha}))
 }
-fn review(v: &Value) -> Result<String> {
-    let r = &v["review"];
-    let mut text = format!(
-        "{}\n{}  ·  {}\n\n{}",
-        field(r, "message")?,
-        field(r, "author")?,
-        field(v, "sha")?,
-        field(r, "patch")?
-    );
-    for c in v["comments"].as_array().into_iter().flatten() {
-        let loc = &c["location"];
-        text += &format!(
-            "\n{}:{} ({})  {}\n  {}\n",
-            field(loc, "file")?,
-            loc["line"],
-            field(loc, "side")?,
-            field(c, "author")?,
-            field(c, "body")?
-        );
-    }
-    Ok(clean(&text))
-}
 fn run() -> Result<()> {
     let cli = Cli::parse();
     if matches!(cli.command, Some(Action::ServeReview)) {
@@ -189,19 +167,7 @@ fn run() -> Result<()> {
             if sha != "HEAD" && !(sha.len() >= 4 && sha.bytes().all(|c| c.is_ascii_hexdigit())) {
                 return Err("Use HEAD or a commit SHA".into());
             }
-            let prefix = sha.to_ascii_lowercase();
-            if entries()?
-                .iter()
-                .any(|e| e["sha"].as_str().is_some_and(|s| s.starts_with(&prefix)))
-            {
-                if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
-                    tui::inspect(&sha)?;
-                } else {
-                    println!("{}", review(&open(&sha)?)?);
-                }
-            } else {
-                browser::open(&sha)?;
-            }
+            browser::open(&sha)?;
         }
         Some(Action::ServeReview) => unreachable!(),
         Some(Action::StashCommit { sha, task }) => {

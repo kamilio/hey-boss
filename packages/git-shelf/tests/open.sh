@@ -14,8 +14,19 @@ cat > "$fixture/bin/hey-boss" <<'SH'
 #!/bin/bash
 set -eu
 if [[ "$1 $2" == 'issue shelf' ]]; then
-    cat >/dev/null
-    printf '%s\n' '{"ok":true,"entries":[]}'
+    input=$(cat)
+    if [[ ${SHELF_RESULT:-ok} == fail ]]; then
+        printf '%s\n' '{"ok":false,"error":{"message":"Project is not initialized"}}'
+        exit 1
+    elif [[ -n ${SHELF_REVIEW:-} ]]; then
+        if [[ $(printf '%s' "$input" | jq -r .command) == list ]]; then
+            jq '{ok:true,entries:[{sha:.sha}]}' "$SHELF_REVIEW"
+        else
+            cat "$SHELF_REVIEW"
+        fi
+    else
+        printf '%s\n' '{"ok":true,"entries":[]}'
+    fi
 elif [[ "$1 $2" == 'browser open' ]]; then
     printf '%s' "$3" > "$fixture/url"
     pgrep -P "$PPID" -f serve-review > "$fixture/viewer.pid"
@@ -122,10 +133,47 @@ git config gpg.ssh.allowedSignersFile "$fixture/signers"
 curl -fsS -H "X-Git-Shelf-Review: $token" --data-binary @"$fixture/edit.json" "${url}message" > /dev/null
 git verify-commit HEAD > "$fixture/signature" 2>&1
 kill "$(cat "$fixture/viewer.pid")"
+# Local commits open even when the checkout has no registered shelf project.
+SHELF_RESULT=fail "$g" open HEAD > "$fixture/output"
+grep -q 'Opened commit HEAD' "$fixture/output"
+kill "$(cat "$fixture/viewer.pid")"
+# Saved reviews work without a local Git object and keep their comments/message.
+export SHELF_REVIEW="$fixture/shelf.json"
+node - "$SHELF_REVIEW" <<'JS'
+const fs = require('fs');
+const sha = '1234567890abcdef1234567890abcdef12345678';
+fs.writeFileSync(process.argv[2], JSON.stringify({ok:true, sha, raw_commit:'private stored commit', review:{sha, message:'Saved subject\n\nUpdated review body <script>', author:'Reviewer', email:'review@example.invalid', authored_at:'2026-12-04T12:00:00Z', patch:'diff --git a/saved.rs b/saved.rs\n--- a/saved.rs\n+++ b/saved.rs\n@@ -1 +1 @@\n-old\n+saved\n'}, comments:[{id:'comment', author:'Sam', body:'Keep <script> as text', location:{file:'saved.rs',side:'new',line:1}}]}));
+JS
+if git cat-file -e 12345678 2>/dev/null; then exit 1; fi
+before=$(git rev-parse HEAD)
+for terminal in no yes; do
+    if [[ $terminal == yes ]]; then
+        if [[ $(uname) == Darwin ]]; then
+            script -q /dev/null "$g" open 12345678 > "$fixture/output"
+        else
+            script -qec "'$g' open 12345678" /dev/null > "$fixture/output"
+        fi
+    else
+        "$g" open 12345678 > "$fixture/output"
+    fi
+    grep -q 'Opened commit 12345678' "$fixture/output"
+    url=$(cat "$fixture/url")
+    curl -fsS "${url}commit.json" > "$fixture/commit.json"
+    jq -e '.review.message=="Saved subject\n\nUpdated review body <script>" and (.review.patch | contains("+saved")) and .comments[0].body=="Keep <script> as text" and .edit_error!=null and (has("raw_commit") | not)' "$fixture/commit.json" >/dev/null
+    token=/${url#http://*/}
+    test "$(curl -s -H "X-Git-Shelf-Review: $token" --data-binary @"$fixture/edit.json" -o "$fixture/error" -w '%{http_code}' "${url}message")" = 409
+    grep -q 'saved on the shelf' "$fixture/error"
+    test "$(git rev-parse HEAD)" = "$before"
+    kill "$(cat "$fixture/viewer.pid")"
+done
+if OPENER_RESULT=fail "$g" open 12345678 > "$fixture/output" 2>&1; then exit 1; fi
+grep -q 'Could not open the commit' "$fixture/output"
+if kill -0 "$(cat "$fixture/viewer.pid")" 2>/dev/null; then exit 1; fi
+unset SHELF_REVIEW
 for result in fail missing; do
     if OPENER_RESULT=$result "$g" open HEAD > "$fixture/output" 2>&1; then exit 1; fi
     grep -q 'Could not open the commit' "$fixture/output"
     if kill -0 "$(cat "$fixture/viewer.pid")" 2>/dev/null; then exit 1; fi
 done
 if "$g" open deadbeef > "$fixture/output" 2>&1; then exit 1; fi
-echo 'PASS: browser handoff, commit editing, dirty files, descendants, owning worktree, stale saves, and failed-open cleanup'
+echo 'PASS: local/shelved browser handoff with and without a terminal, saved comments, commit editing, dirty files, descendants, owning worktree, stale saves, and failed-open cleanup'

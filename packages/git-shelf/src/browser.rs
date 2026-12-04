@@ -33,7 +33,23 @@ fn snapshot(sha: &str) -> Result<String> {
 }
 
 pub fn open(sha: &str) -> Result<()> {
-    let data = serde_json::to_vec(&snapshot(sha)?)?;
+    let local = snapshot(sha);
+    let prefix = sha.to_ascii_lowercase();
+    let shelved = match entries() {
+        Ok(rows) => rows
+            .iter()
+            .any(|e| e["sha"].as_str().is_some_and(|s| s.starts_with(&prefix))),
+        Err(error) if local.is_err() => return Err(error),
+        Err(_) => false,
+    };
+    let review = if shelved {
+        let mut review = crate::open(sha)?;
+        review.as_object_mut().unwrap().remove("raw_commit");
+        review
+    } else {
+        json!({"raw":local?})
+    };
+    let data = serde_json::to_vec(&review)?;
     if data.len() as u64 > LIMIT {
         return Err("Commit review exceeds 12 MiB".into());
     }
@@ -82,20 +98,33 @@ pub fn serve() -> Result<()> {
     if data.len() as u64 > LIMIT {
         return Err("Commit review exceeds 12 MiB".into());
     }
-    let mut raw = serde_json::from_slice::<String>(&data)?;
-    let mut sha = raw
-        .split('\0')
-        .next()
-        .ok_or("Missing commit ID")?
-        .to_owned();
-    let target = crate::edit::target(&sha);
+    let review: Value = serde_json::from_slice(&data)?;
+    let shelved = review["review"].is_object();
+    let mut raw = review["raw"].as_str().unwrap_or_default().to_owned();
+    let mut sha = if shelved {
+        field(&review, "sha")?
+    } else {
+        raw.split('\0').next().ok_or("Missing commit ID")?
+    }
+    .to_owned();
+    let target = if shelved {
+        Err("This commit is saved on the shelf.".into())
+    } else {
+        crate::edit::target(&sha)
+    };
     let (branch, mut head, edit_error) = match target {
         Ok((branch, head)) => (branch, head, None),
         Err(error) => (String::new(), String::new(), Some(error.to_string())),
     };
-    data = serde_json::to_vec(
-        &json!({"raw":raw,"message":crate::edit::body(&sha)?,"branch":branch,"edit_error":edit_error}),
-    )?;
+    let mut review = review;
+    review["branch"] = json!(branch);
+    review["edit_error"] = json!(edit_error);
+    review["message"] = if shelved {
+        review["review"]["message"].clone()
+    } else {
+        json!(crate::edit::body(&sha)?)
+    };
+    data = serde_json::to_vec(&review)?;
     let mut random = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
     let prefix = format!(

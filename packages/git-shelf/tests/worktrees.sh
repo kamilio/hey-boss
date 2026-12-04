@@ -53,12 +53,12 @@ cd "$fixture/b"
 "$g" comment "$tip" --file fruit --line 1 --body 'Try pears'
 "$g" link "$tip" --task 1
 "$hb" issue commit comments 1 "$tip" --json | jq -e '.comments[0].body=="Try pears"' >/dev/null
-"$g" open "$tip" | grep 'Try pears'
+printf '{"command":"open","sha":"%s"}' "$tip" | "$hb" issue shelf --json | jq -e '.comments[0].body=="Try pears"' >/dev/null
 echo pears > fruit && git commit -qam Pears
 other=$(git rev-parse HEAD)
 if "$g" pop "$tip"; then exit 1; fi
 test -n "$(git ls-files -u)"
-"$g" open "$tip" | grep 'Try pears'
+printf '{"command":"open","sha":"%s"}' "$tip" | "$hb" issue shelf --json | jq -e '.comments[0].body=="Try pears"' >/dev/null
 git cherry-pick --abort
 test "$(git rev-parse HEAD)" = "$other"
 test "$(cat fruit)" = pears
@@ -94,14 +94,14 @@ echo notes >> .git/info/exclude
 echo 'private scratch' > notes
 if "$g" pop "$notes"; then exit 1; fi
 test "$(cat notes)" = 'private scratch'
-"$g" open "$notes" | grep 'proposal'
+printf '{"command":"open","sha":"%s"}' "$notes" | "$hb" issue shelf --json | jq -e '.review.patch | contains("proposal")' >/dev/null
 test "$(git rev-parse HEAD)" = "$base"
 rm notes
 echo 'keep this' > scratch
 "$g" apply-commit "$notes"
 test "$(cat scratch)" = 'keep this'
 "$hb" issue commit remove 1 "$notes" >/dev/null
-"$g" open "$notes" | grep 'proposal'
+printf '{"command":"open","sha":"%s"}' "$notes" | "$hb" issue shelf --json | jq -e '.review.patch | contains("proposal")' >/dev/null
 # Git handles rename/rename, modify/delete and binary conflicts; abort must
 # restore exactly the clean divergent branch and leave unrelated files alone.
 for kind in rename delete binary; do
