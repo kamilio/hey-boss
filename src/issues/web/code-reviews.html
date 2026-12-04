@@ -24,14 +24,27 @@
         <h1><span id="reviews-title">Code Reviews</span> <span class="heading-count" id="reviews-count"></span></h1>
         <button id="reviews-refresh" class="button" type="button">Refresh</button>
       </header>
+      <div class="review-actions task-strip"></div>
       <div class="review-views" role="group" aria-label="Review queue">
         <button id="reviews-pending" type="button" aria-pressed="true">Pending</button>
         <button id="reviews-archive" type="button" aria-pressed="false">Archive</button>
       </div>
-      <div id="reviews-error" role="alert" hidden></div>
       <div id="reviews-list" aria-label="Review queue"></div>
       <button type="button" id="reviews-more" class="button" hidden>Show more reviews</button>
       <p id="reviews-status" role="status" aria-live="polite"></p>
     </main>
+    <div id="reviews-error" role="alert" popover="manual" hidden></div>
+    <dialog id="approve-dialog" aria-labelledby="approve-title">
+      <form id="approve-form">
+        <h2 id="approve-title">Approve with Comment</h2>
+        <label class="field-label" for="approve-comment">Approval comment</label>
+        <input id="approve-comment" class="text-input" required maxlength="65536" autocomplete="off" />
+        <p>Publishes only this comment as an approval under your GitHub account.</p>
+        <div class="review-controls">
+          <button type="button" class="button" id="approve-cancel">Cancel</button>
+          <button type="submit" class="button primary">Approve</button>
+        </div>
+      </form>
+    </dialog>
   </body>
 </html>

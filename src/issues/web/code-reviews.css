@@ -44,8 +44,24 @@
 .rv-code-line { display: block; min-width: max-content; padding: 0 10px; }
 .rv-code-line.marked { background: var(--accent-soft); box-shadow: inset 2px 0 var(--accent); }
 .rv-line-number { display: inline-block; min-width: 3ch; margin-right: 1em; text-align: right; user-select: none; color: var(--muted); }
-.review-actions:not(:empty) { padding-block: 12px; border-bottom: 1px solid var(--line); }
-#reviews-error { color: var(--danger); margin-bottom: 12px; }
+#reviews-main > .review-actions:not(:empty) { position: sticky; top: 0; z-index: 2; padding-block: 12px; background: var(--bg); border-bottom: 1px solid var(--line); }
+#approve-dialog { width: min(440px, calc(100vw - 32px)); }
+#approve-form { padding: 20px; }
+#approve-dialog h2 { margin-top: 0; }
+#approve-dialog input { width: 100%; }
+#approve-dialog p { color: var(--muted); font-size: 12px; }
+#approve-dialog .review-controls { justify-content: flex-end; }
+#reviews-error {
+  position: fixed; inset: auto 16px 20px auto; margin: 0;
+  display: flex; align-items: center; gap: 10px;
+  width: max-content; max-width: min(560px, calc(100vw - 32px));
+  padding: 12px 16px; border: 1px solid var(--line); border-radius: 11px;
+  background: var(--solid); color: var(--danger); box-shadow: 0 8px 32px #12295125;
+  font-size: 13px;
+}
+#reviews-error span { min-width: 0; overflow-wrap: anywhere; }
+#reviews-error button { flex-shrink: 0; }
+#reviews-error .icon-button { width: 28px; height: 28px; }
 
 .review-index-row { display: flex; align-items: center; }
 .review-index-row + .review-index-row { border-top: 1px solid var(--line); }

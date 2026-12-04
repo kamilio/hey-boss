@@ -14,6 +14,7 @@ struct Publish {
     version: i64,
     digest: String,
     head: Option<String>,
+    approval_comment: Option<String>,
 }
 
 pub(super) fn publish(app: &App, bytes: &[u8]) -> Result<Value> {
@@ -279,6 +280,12 @@ fn publish_with(
     let repo = github_repo(&request.project)?;
     let (id, version, digest) = (request.id, request.version, request.digest.as_str());
     let acknowledged_head = request.head.as_deref();
+    let approval_comment = request.approval_comment.as_deref();
+    if approval_comment.is_some_and(|body| body.trim().is_empty() || body.len() > 65536) {
+        return Err(Error::invalid(
+            "Approval comment must contain 1–65536 bytes",
+        ));
+    }
     let value = op(Review::View { id })?;
     let review = &value["review"];
     if review["stage"] == "published" {
@@ -324,7 +331,9 @@ fn publish_with(
         }
         return Ok(json!({"ok":true,"head_changed":true}));
     }
-    if user["id"] == pr["user"]["id"] && review["verdict"] != "COMMENT" {
+    if user["id"] == pr["user"]["id"]
+        && (approval_comment.is_some() || review["verdict"] != "COMMENT")
+    {
         return Err(Error::invalid(
             "GitHub does not allow approving or requesting changes on your own PR",
         ));
@@ -356,8 +365,11 @@ fn publish_with(
         }
         comments.clear();
     }
-    let payload =
-        json!({"commit_id":head,"body":body,"event":review["verdict"],"comments":comments});
+    let payload = if let Some(comment) = approval_comment {
+        json!({"commit_id":head,"body":comment,"event":"APPROVE","comments":[]})
+    } else {
+        json!({"commit_id":head,"body":body,"event":review["verdict"],"comments":comments})
+    };
     op(Review::ClaimPublication {
         id,
         version,
@@ -391,6 +403,7 @@ fn publish_with(
     op(Review::FinishPublication {
         id,
         version: version + 1,
+        approval_comment: request.approval_comment.clone(),
         author: user["login"]
             .as_str()
             .ok_or_else(|| Error::invalid("Missing personal GitHub login"))?
@@ -580,139 +593,153 @@ mod tests {
 
     #[test]
     fn publish_uses_personal_identity_and_exact_edits_and_never_retries_an_unknown_result() {
-        for (state, own, head, acknowledged, initial_stage, status) in [
-            ("open", false, "abc", None, "submitted", 201),
-            ("open", false, "new", None, "submitted", 0),
-            ("open", false, "new", Some("abc"), "submitted", 0),
-            ("closed", false, "abc", None, "submitted", 201),
-            ("closed", false, "new", None, "submitted", 0),
-            ("open", true, "abc", None, "submitted", 0),
-            ("open", false, "abc", None, "submitted", 422),
-            ("open", false, "abc", None, "submitted", 500),
-            ("open", false, "new", Some("new"), "submitted", 201),
-            ("open", false, "new", Some("new"), "outdated", 201),
-            ("open", false, "newer", Some("new"), "outdated", 0),
-            ("open", false, "new", None, "outdated", 0),
-            ("open", false, "new", Some("new"), "outdated", 422),
-            ("open", false, "new", Some("new"), "outdated", 500),
-            ("open", true, "new", Some("new"), "outdated", 0),
-        ] {
-            let server = Server::http(("127.0.0.1", 0)).unwrap();
-            let origin = format!("http://{}", server.server_addr());
-            let t = std::thread::spawn(move || {
-                for (i, expected) in ["/user", "/repos/o/r/pulls/7", "/repos/o/r/pulls/7/reviews"]
-                    .iter()
-                    .enumerate()
-                {
-                    if i == 2 && status == 0 {
-                        break;
-                    }
-                    let mut req = server
-                        .recv_timeout(Duration::from_secs(5))
+        for approval in [false, true] {
+            for (state, own, head, acknowledged, initial_stage, status) in [
+                ("open", false, "abc", None, "submitted", 201),
+                ("open", false, "new", None, "submitted", 0),
+                ("open", false, "new", Some("abc"), "submitted", 0),
+                ("closed", false, "abc", None, "submitted", 201),
+                ("closed", false, "new", None, "submitted", 0),
+                ("open", true, "abc", None, "submitted", 0),
+                ("open", false, "abc", None, "submitted", 422),
+                ("open", false, "abc", None, "submitted", 500),
+                ("open", false, "new", Some("new"), "submitted", 201),
+                ("open", false, "new", Some("new"), "outdated", 201),
+                ("open", false, "newer", Some("new"), "outdated", 0),
+                ("open", false, "new", None, "outdated", 0),
+                ("open", false, "new", Some("new"), "outdated", 422),
+                ("open", false, "new", Some("new"), "outdated", 500),
+                ("open", true, "new", Some("new"), "outdated", 0),
+            ] {
+                let server = Server::http(("127.0.0.1", 0)).unwrap();
+                let origin = format!("http://{}", server.server_addr());
+                let t = std::thread::spawn(move || {
+                    for (i, expected) in
+                        ["/user", "/repos/o/r/pulls/7", "/repos/o/r/pulls/7/reviews"]
+                            .iter()
+                            .enumerate()
+                    {
+                        if i == 2 && status == 0 {
+                            break;
+                        }
+                        let mut req = server
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(req.url(), *expected);
+                        assert_eq!(
+                            header(&req, "authorization"),
+                            Some("Bearer fixture-personal")
+                        );
+                        let mut code = 200;
+                        let data = match i {
+                            0 => json!({"type":"User","id":1,"login":"reviewer"}),
+                            1 => {
+                                json!({"head":{"sha":head},"state":state,"user":{"id":if own{1}else{2}}})
+                            }
+                            _ => {
+                                assert_eq!(req.method(), &Method::Post);
+                                let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                                if approval {
+                                    assert_eq!(
+                                        body,
+                                        json!({"commit_id":head,"event":"APPROVE","body":"LGTM","comments":[]})
+                                    );
+                                } else if head == "abc" {
+                                    assert_eq!(
+                                        body,
+                                        json!({"commit_id":"abc","event":"REQUEST_CHANGES","body":"Edited summary","comments":[{"path":"a.rs","line":4,"side":"RIGHT","body":"Edited inline"}]})
+                                    );
+                                } else {
+                                    assert_eq!(body["commit_id"], head);
+                                    assert_eq!(body["event"], "REQUEST_CHANGES");
+                                    assert_eq!(body["comments"], json!([]));
+                                    assert_eq!(
+                                        body["body"],
+                                        "Edited summary\n\nInline feedback from commit abc (original locations):\n\na.rs:4 (RIGHT)\n\nEdited inline"
+                                    );
+                                }
+                                code = status;
+                                if status == 422 {
+                                    json!({"message":"Review is not permitted"})
+                                } else {
+                                    json!({"html_url":"https://github.com/o/r/pull/7#pullrequestreview-11"})
+                                }
+                            }
+                        };
+                        req.respond(
+                            Response::from_string(data.to_string())
+                                .with_status_code(StatusCode(code)),
+                        )
                         .unwrap()
-                        .unwrap();
-                    assert_eq!(req.url(), *expected);
-                    assert_eq!(
-                        header(&req, "authorization"),
-                        Some("Bearer fixture-personal")
-                    );
-                    let mut code = 200;
-                    let data = match i {
-                        0 => json!({"type":"User","id":1,"login":"reviewer"}),
-                        1 => {
-                            json!({"head":{"sha":head},"state":state,"user":{"id":if own{1}else{2}}})
-                        }
-                        _ => {
-                            assert_eq!(req.method(), &Method::Post);
-                            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
-                            if head == "abc" {
-                                assert_eq!(
-                                    body,
-                                    json!({"commit_id":"abc","event":"REQUEST_CHANGES","body":"Edited summary","comments":[{"path":"a.rs","line":4,"side":"RIGHT","body":"Edited inline"}]})
-                                );
-                            } else {
-                                assert_eq!(body["commit_id"], head);
-                                assert_eq!(body["event"], "REQUEST_CHANGES");
-                                assert_eq!(body["comments"], json!([]));
-                                assert_eq!(
-                                    body["body"],
-                                    "Edited summary\n\nInline feedback from commit abc (original locations):\n\na.rs:4 (RIGHT)\n\nEdited inline"
-                                );
-                            }
-                            code = status;
-                            if status == 422 {
-                                json!({"message":"Review is not permitted"})
-                            } else {
-                                json!({"html_url":"https://github.com/o/r/pull/7#pullrequestreview-11"})
-                            }
-                        }
-                    };
-                    req.respond(
-                        Response::from_string(data.to_string()).with_status_code(StatusCode(code)),
-                    )
-                    .unwrap()
+                    }
+                });
+                let stage = std::cell::Cell::new(initial_stage);
+                let call = |op: Review| match op {
+                    Review::View { .. } => Ok(
+                        json!({"review":{"stage":stage.get(),"digest":"fixture","version":2,"number":7,"head":"abc","verdict":"REQUEST_CHANGES","body":"Edited summary","comments":[{"anchor":{"path":"a.rs","line":4,"side":"RIGHT"},"body":"Edited inline"}]}}),
+                    ),
+                    Review::ClaimPublication { .. } => {
+                        assert_eq!(stage.replace("publishing"), initial_stage);
+                        Ok(json!({}))
+                    }
+                    Review::RejectedPublication { .. } => {
+                        stage.set("submitted");
+                        Ok(json!({}))
+                    }
+                    Review::FinishPublication {
+                        receipt,
+                        author,
+                        approval_comment,
+                        ..
+                    } => {
+                        assert_eq!(author, "reviewer");
+                        assert_eq!(approval_comment.as_deref(), approval.then_some("LGTM"));
+                        assert!(receipt.ends_with("-11"));
+                        stage.set("published");
+                        Ok(json!({}))
+                    }
+                    _ => unreachable!(),
+                };
+                let request = Publish {
+                    project: "github.com/o/r".into(),
+                    host: None,
+                    id: 9,
+                    version: 2,
+                    digest: "fixture".into(),
+                    head: acknowledged.map(str::to_owned),
+                    approval_comment: approval.then(|| "LGTM".into()),
+                };
+                let r = publish_with(&call, &request, &origin, "fixture-personal");
+                let moved = head != acknowledged.unwrap_or("abc");
+                assert_eq!(r.is_ok(), status == 201 || moved && acknowledged.is_some());
+                if moved && acknowledged.is_some() {
+                    assert_eq!(r.as_ref().unwrap()["head_changed"], true);
                 }
-            });
-            let stage = std::cell::Cell::new(initial_stage);
-            let call = |op: Review| match op {
-                Review::View { .. } => Ok(
-                    json!({"review":{"stage":stage.get(),"digest":"fixture","version":2,"number":7,"head":"abc","verdict":"REQUEST_CHANGES","body":"Edited summary","comments":[{"anchor":{"path":"a.rs","line":4,"side":"RIGHT"},"body":"Edited inline"}]}}),
-                ),
-                Review::ClaimPublication { .. } => {
-                    assert_eq!(stage.replace("publishing"), initial_stage);
-                    Ok(json!({}))
-                }
-                Review::RejectedPublication { .. } => {
-                    stage.set("submitted");
-                    Ok(json!({}))
-                }
-                Review::FinishPublication {
-                    receipt, author, ..
-                } => {
-                    assert_eq!(author, "reviewer");
-                    assert!(receipt.ends_with("-11"));
-                    stage.set("published");
-                    Ok(json!({}))
-                }
-                _ => unreachable!(),
-            };
-            let request = Publish {
-                project: "github.com/o/r".into(),
-                host: None,
-                id: 9,
-                version: 2,
-                digest: "fixture".into(),
-                head: acknowledged.map(str::to_owned),
-            };
-            let r = publish_with(&call, &request, &origin, "fixture-personal");
-            let moved = head != acknowledged.unwrap_or("abc");
-            assert_eq!(r.is_ok(), status == 201 || moved && acknowledged.is_some());
-            if moved && acknowledged.is_some() {
-                assert_eq!(r.as_ref().unwrap()["head_changed"], true);
-            }
-            assert_eq!(
-                stage.get(),
-                match status {
-                    201 => "published",
-                    500 => "publishing",
-                    422 => "submitted",
-                    _ => initial_stage,
-                }
-            );
-            if status == 422 {
-                assert!(
-                    r.unwrap_err()
-                        .to_string()
-                        .contains("Review is not permitted")
+                assert_eq!(
+                    stage.get(),
+                    match status {
+                        201 => "published",
+                        500 => "publishing",
+                        422 => "submitted",
+                        _ => initial_stage,
+                    }
                 );
+                if status == 422 {
+                    assert!(
+                        r.unwrap_err()
+                            .to_string()
+                            .contains("Review is not permitted")
+                    );
+                }
+                if status == 201 {
+                    assert!(publish_with(&call, &request, &origin, "fixture-personal").is_ok())
+                }
+                if status == 500 {
+                    assert!(publish_with(&call, &request, &origin, "fixture-personal").is_err())
+                }
+                t.join().unwrap();
             }
-            if status == 201 {
-                assert!(publish_with(&call, &request, &origin, "fixture-personal").is_ok())
-            }
-            if status == 500 {
-                assert!(publish_with(&call, &request, &origin, "fixture-personal").is_err())
-            }
-            t.join().unwrap();
         }
     }
 }

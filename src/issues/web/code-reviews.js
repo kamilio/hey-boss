@@ -21,6 +21,20 @@
     return a;
   };
   const detailPage = location.pathname === "/code-review";
+  // The preview moves this node into its fixed header.
+  const actions = $(".review-actions");
+  const approvalComments = [
+    "LG", "LGTM", "Looks good.", "Looks good to me.", "Looks good, thanks!",
+    "Looks good to me, thanks!", "Looks good. thanks for the update.",
+    "Looks good. thanks for the fix.", "Looks good. Thanks for taking care of this.",
+    "Looks good. Nice work!", "Looks good. Ready to merge.", "Looks good. Ship it!",
+    "LGTM, thanks!", "LGTM. nice work.", "LGTM. ready to merge.",
+    "LGTM. Ship it!", "Approved.", "Approved, thanks!", "Approved. nice work.",
+    "Approved. Ready to merge.", "Good to go.", "Good to go, thanks!",
+    "Good to go. nice work.", "Ready to merge.", "Ready to merge, thanks!",
+    "Ship it!", "Ship it, thanks!", "All good.", "All good, thanks!",
+    "This looks good.", "This looks good to me.", "Happy with this. Thanks!",
+  ];
   const stage = HeyBossUI.codeReviewStage;
   const verdict = {
     COMMENT: "Comment",
@@ -39,10 +53,23 @@
     archived = false,
     nextOffset = null,
     rows = [];
-  const error = (m) => {
+  const error = (message, retry) => {
     const box = $("#reviews-error");
-    box.hidden = !m;
-    box.textContent = m || "";
+    box.hidePopover();
+    box.hidden = !message;
+    box.replaceChildren();
+    if (!message) return;
+    if (/Failed to fetch|Load failed|NetworkError|timed out|signal is aborted/i.test(message))
+      message = "Connection lost. Your review and edits are still here. Try again.";
+    box.append(e("span", message));
+    if (retry) box.append(btn("Retry", () => { error(""); retry(); }));
+    const dismiss = btn("", () => error(""));
+    dismiss.className = "icon-button";
+    dismiss.setAttribute("aria-label", "Dismiss notification");
+    dismiss.innerHTML = HeyBossUI.icon("x");
+    box.append(dismiss);
+    ($("#approve-dialog").open ? $("#approve-dialog") : document.body).append(box);
+    box.showPopover();
   };
   const request = (operation) =>
     HeyBossUI.post(
@@ -100,7 +127,7 @@
       editing = false;
       render();
     } catch (err) {
-      if (seq === serial) error(err.message);
+      if (seq === serial) error(err.message, () => load(append));
     }
   }
   async function mutate(op) {
@@ -115,7 +142,7 @@
       render();
       $("#reviews-status").textContent = "Saved to Code Reviews.";
     } catch (err) {
-      if (seq === serial) error(err.message);
+      if (seq === serial) error(err.message, () => mutate(op));
     } finally {
       busy = false;
     }
@@ -202,8 +229,8 @@
       if (!section.isConnected) return;
       if (author) section.closest("#reviews-detail").querySelector(".review-author").textContent = "Author: " + author;
       if (changed || r.stage === "outdated") {
-        const controls = section.closest("#reviews-detail").querySelector(".review-publish");
-        controls?.replaceChildren(publishButton(r, head));
+        const controls = actions.querySelector(".review-publish");
+        controls?.replaceChildren(publishButton(r, head), approveButton(r, head));
         if (changed) {
           heading.textContent = since_review ? "Changes since this review" : "Current PR changes";
           const notice = e("p", "PR updated: " + r.head.slice(0, 8) + " → " + head.slice(0, 8) + ". Your review is saved. ");
@@ -256,9 +283,45 @@
         section.append(status);
       }
     } catch (err) {
-      status.textContent = err.message + " ";
+      const retry = () => {
+        diff = null;
+        section.replaceChildren();
+        showDiff(section, r, cards, fallback, url);
+      };
+      status.textContent = "Changed code could not be loaded. ";
+      status.append(btn("Retry", retry));
       status.append(link("View files on GitHub ↗", url + "/files"));
+      error(err.message, retry);
     }
+  }
+  function approveButton(r, head) {
+    return btn("Approve with Comment", () => {
+      if (busy || editing) {
+        error("Save or cancel your edit before publishing.");
+        return;
+      }
+      const dialog = $("#approve-dialog"), input = $("#approve-comment");
+      input.value = approvalComments[Math.floor(Math.random() * approvalComments.length)];
+      error("");
+      $("#approve-cancel").onclick = () => dialog.close();
+      $("#approve-form").onsubmit = async event => {
+        event.preventDefault();
+        if (busy) return;
+        if (!input.value.trim()) { input.focus(); return; }
+        const submit = $("#approve-form button[type=submit]");
+        submit.disabled = true;
+        const published = await publishReview(r, head, input.value.trim());
+        submit.disabled = review?.stage === "publishing";
+        if (published) dialog.close();
+        else input.focus();
+      };
+      dialog.onkeydown = event => {
+        if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dialog.close(); }
+      };
+      dialog.showModal();
+      input.focus();
+      input.select();
+    });
   }
   function publishButton(r, head) {
     const label = head && head !== r.head ? {
@@ -271,65 +334,83 @@
       REQUEST_CHANGES: "Publish requested changes",
     }[r.verdict];
     const publish = btn(label, async () => {
-      if (busy || editing) {
-        error("Save or cancel your edit before publishing.");
-        return;
-      }
-      busy = true;
-      const seq = serial;
       publish.disabled = true;
-      error("");
-      try {
-        const current = r.digest ? r : (await action({ command: "view", id: r.id })).review;
-        if (seq !== serial) return;
-        if (current.version !== r.version || !["submitted", "outdated"].includes(current.stage))
-          throw Error("This review changed. Refresh the queue before publishing.");
-        const result = await HeyBossUI.post(
-          "/api/code-reviews/publish",
-          {
-            project,
-            ...(host ? { host } : {}),
-            id: r.id,
-            version: r.version,
-            digest: current.digest,
-            head: head || current.head,
-          },
-          boot,
-          { fallback: "Publication failed" },
-        );
-        if (seq !== serial) return;
-        if (result.head_changed) {
-          if (!detailPage) {
-            const hash = new URLSearchParams(location.hash.slice(1));
-            hash.set("review", r.id);
-            location.href = "/code-review#" + hash;
-            return;
-          }
-          await load();
-          $("#reviews-status").textContent = "PR updated. Review the changes below, then publish.";
-          return;
-        }
-        const dialog = window.frameElement?.closest("#review-preview");
-        if (r.verdict === "APPROVE" && dialog?.open) {
-          dialog.close();
-          return;
-        }
-        await load();
-        $("#reviews-status").textContent = "Published to GitHub.";
-      } catch (err) {
-        if (seq === serial) {
-          await load();
-          error(err.message);
-        }
-      } finally {
-        busy = false;
-        publish.disabled = false;
-      }
+      try { await publishReview(r, head); }
+      finally { publish.disabled = false; }
     });
     publish.classList.add("primary");
     return publish;
   }
+  async function publishReview(r, head, approvalComment) {
+    if (busy || editing) {
+      error("Save or cancel your edit before publishing.");
+      return;
+    }
+    busy = true;
+    const seq = serial;
+    error("");
+    try {
+      const current = r.digest ? r : (await action({ command: "view", id: r.id })).review;
+      if (seq !== serial) return;
+      if (current.version !== r.version || !["submitted", "outdated"].includes(current.stage))
+        throw Error("This review changed. Refresh the queue before publishing.");
+      const result = await HeyBossUI.post(
+        "/api/code-reviews/publish",
+        {
+          project,
+          ...(host ? { host } : {}),
+          id: r.id,
+          version: r.version,
+          digest: current.digest,
+          head: head || current.head,
+          ...(approvalComment !== undefined ? {approval_comment: approvalComment} : {}),
+        },
+        boot,
+        { fallback: "Publication failed" },
+      );
+      if (seq !== serial) return;
+      if (result.head_changed) {
+        if (!detailPage) {
+          const hash = new URLSearchParams(location.hash.slice(1));
+          hash.set("review", r.id);
+          location.href = "/code-review#" + hash;
+          return;
+        }
+        await load();
+        $("#approve-dialog").close();
+        error("PR updated. Review the changes below, then publish.");
+        return true;
+      }
+      $("#approve-dialog").close();
+      const dialog = window.frameElement?.closest("#review-preview");
+      if ((approvalComment !== undefined || r.verdict === "APPROVE") && dialog?.open) {
+        dialog.close();
+        return true;
+      }
+      await load();
+      $("#reviews-status").textContent = "Published to GitHub.";
+      return true;
+    } catch (err) {
+      if (seq === serial) {
+        await load();
+        // A declined publication advances the version, but the reviewed text must match before retrying.
+        if (detailPage && review?.id === r.id && ["submitted", "outdated"].includes(review.stage)
+            && ["head", "verdict", "body", "comments"].every(key => JSON.stringify(review[key]) === JSON.stringify(r[key]))) {
+          Object.assign(r, review);
+          error(err.message, () => approvalComment !== undefined && $("#approve-dialog").open
+            ? $("#approve-form").requestSubmit() : publishReview(r, head, approvalComment));
+        } else {
+          error(err.message);
+          if (review?.stage === "publishing")
+            $("#reviews-error").append(link("Check GitHub ↗", "https://" + project + "/pull/" + r.number));
+        }
+      }
+    } finally {
+      busy = false;
+    }
+  }
   function render() {
+    actions.replaceChildren();
     const list = $("#reviews-list");
     list.setAttribute("aria-label", detailPage ? "Code review" : "Review queue");
     list.replaceChildren();
@@ -446,14 +527,11 @@
       cards.set(c.id, card);
     }
     if (url && ["submitted", "draft", "outdated"].includes(r.stage)) showDiff(changes, r, cards, fallback, url);
-    const actions = e("div", undefined, "review-actions");
     if (["submitted", "outdated"].includes(r.stage)) {
       const controls = e("span", undefined, "review-publish");
-      controls.append(r.stage === "outdated" ? e("small", "Loading latest changes…") : publishButton(r));
-      actions.append(
-        controls,
-        e("small", "Publishes under your GitHub account."),
-      );
+      if (r.stage === "outdated") controls.append(e("small", "Loading latest changes…"));
+      else controls.append(publishButton(r), approveButton(r));
+      actions.append(controls);
     } else if (
       r.stage === "published" &&
       url &&
@@ -484,7 +562,6 @@
       discard.classList.add("review-discard");
       actions.append(discard);
     }
-    meta.after(actions);
     if (task) pane.append(HeyBossUI.reviewDiscussion(task, project, host));
   }
   async function navigate() {

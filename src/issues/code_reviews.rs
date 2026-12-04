@@ -89,6 +89,8 @@ pub enum Operation {
         version: i64,
         receipt: String,
         author: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        approval_comment: Option<String>,
     },
 }
 impl Operation {
@@ -338,11 +340,27 @@ pub(super) fn execute(db: &Connection, p: &Project, op: &Operation, now: i64) ->
             version,
             receipt,
             author,
+            approval_comment,
         } => {
             if !receipt.starts_with(&format!("https://{}/pull/", p.id)) || receipt.len() > 2048 {
                 return Err(Error::invalid("Invalid review receipt"));
             }
+            if approval_comment
+                .as_ref()
+                .is_some_and(|body| body.trim().is_empty() || body.len() > 65536)
+            {
+                return Err(Error::invalid(
+                    "Approval comment must contain 1–65536 bytes",
+                ));
+            }
             if db.execute("UPDATE pr_code_reviews SET stage='published',receipt=?4,published_by=?6,version=version+1,updated_at=?5 WHERE project_id=?1 AND id=?2 AND version=?3 AND stage='publishing'",params![p.id,id,version,receipt,now,author])?!=1{return Err(stale())}
+            if let Some(body) = approval_comment {
+                db.execute("UPDATE pr_code_reviews SET verdict='APPROVE',body=?3 WHERE project_id=?1 AND id=?2", params![p.id,id,body])?;
+                db.execute(
+                    "DELETE FROM pr_code_comments WHERE project_id=?1 AND review_id=?2",
+                    params![p.id, id],
+                )?;
+            }
             db.execute("UPDATE pr_code_comments SET snippet='' WHERE project_id=?1 AND review_id=?2 AND snippet!=''", params![p.id,id])?;
             *id
         }

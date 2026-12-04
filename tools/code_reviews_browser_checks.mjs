@@ -348,7 +348,7 @@ try {
   await receipt.waitFor({state:"detached"});
   assert.equal(op({command:"view",id:approval.id}).review.stage, "published");
   run([...issue,"pr","add",String(issueNumber),"https://github.com/example/time/pull/74"]);
-  const quick = op({...first,number:74,title:"Fix the reminder boundary",verdict:"APPROVE"}).review;
+  const quick = op({...first,number:74,title:"Fix the reminder boundary",verdict:"REQUEST_CHANGES"}).review;
   await page.goto(info.url + "#" + new URLSearchParams({project,state:"all"}));
   await page.getByRole("link",{name:"Open pending review for PR #74"}).click();
   const modal = page.locator("#review-preview");
@@ -356,32 +356,61 @@ try {
   await full.getByRole("heading",{name:quick.title}).waitFor();
   await page.unroute("**/api/code-reviews/publish");
   await page.route("**/api/code-reviews/publish", route => {
-    const {id,version,digest} = route.request().postDataJSON();
-    assert.deepEqual({id,version,digest},{id:quick.id,version:quick.version,digest:quick.digest});
+    const {id,version,digest,approval_comment} = route.request().postDataJSON();
+    const expected = op({command:"view",id:quick.id}).review;
+    assert.deepEqual({id,version,digest},{id:expected.id,version:expected.version,digest:expected.digest});
+    assert.equal(approval_comment,"LGTM, thanks!");
     const claim = op({command:"claim_publication",id,version,digest}).review;
-    op({command:"finish_publication",id,version:claim.version,receipt:"https://github.com/example/time/pull/74#review-3",author:"qa"});
+    op({command:"finish_publication",id,version:claim.version,receipt:"https://github.com/example/time/pull/74#review-3",author:"qa",approval_comment});
     return route.fulfill({json:{ok:true}});
   });
   await page.route("**/api/code-reviews/publish", route => route.fulfill({status:409,json:{ok:false,error:{message:"Could not publish approval"}}}), {times:1});
-  await full.getByRole("button",{name:"Approve and publish"}).click();
+  await modal.getByRole("button",{name:"Publish requested changes"}).click();
   await full.getByText("Could not publish approval", {exact:true}).waitFor();
   assert.ok(await modal.isVisible());
   assert.equal(op({command:"view",id:quick.id}).review.comments[0].snippet, first.comments[0].snippet);
   for (const [width,scheme] of [[320,"dark"],[1280,"light"]]) {
     await page.setViewportSize({width,height:768});
     await page.emulateMedia({colorScheme:scheme});
-    const action = full.getByRole("button",{name:"Approve and publish"});
+    const action = modal.getByRole("button",{name:"Publish requested changes"});
     await action.scrollIntoViewIfNeeded();
     assert.ok(await modal.evaluate(el => el.clientWidth >= innerWidth * .94));
     assert.ok(await action.evaluate(el => el.getBoundingClientRect().right <= innerWidth));
+    assert.ok(await action.evaluate(el => !!el.closest(".dialog-heading")), "PR actions stay in the modal header");
     if (snap) await modal.screenshot({path:join(snap,"preview-"+scheme+".png")});
   }
-  await full.getByRole("button",{name:"Approve and publish"}).click();
+  assert.equal(await full.locator(".review-actions").count(), 0, "PR actions leave the scrolling review");
+  await modal.getByRole("button",{name:"Approve with Comment",exact:true}).click();
+  const approvalComment = full.getByRole("textbox",{name:"Approval comment"});
+  assert.ok((await approvalComment.inputValue()).trim());
+  await approvalComment.press("Escape");
+  assert.ok(await modal.isVisible(), "Escape closes only the approval dialog");
+  await modal.getByRole("button",{name:"Approve with Comment",exact:true}).click();
+  await approvalComment.fill("   ");
+  await approvalComment.press("Enter");
+  assert.ok(await full.locator("#approve-dialog").isVisible(), "Whitespace cannot publish an approval");
+  await approvalComment.fill("LGTM, thanks!");
+  if (snap) await modal.screenshot({path:join(snap,"approve-comment.png")});
+  await page.route("**/api/code-reviews/publish", route => {
+    const {id,version,digest} = route.request().postDataJSON();
+    const claim = op({command:"claim_publication",id,version,digest}).review;
+    op({command:"rejected_publication",id,version:claim.version});
+    return route.fulfill({status:422,json:{ok:false,error:{message:"Approval temporarily unavailable"}}});
+  }, {times:1});
+  await approvalComment.press("Enter");
+  await full.locator("#reviews-error").getByText("Approval temporarily unavailable",{exact:true}).waitFor();
+  assert.equal(await approvalComment.inputValue(),"LGTM, thanks!");
+  assert.equal(op({command:"view",id:quick.id}).review.verdict,"REQUEST_CHANGES");
+  assert.ok(await full.locator("#reviews-error").evaluate(el => el.matches(":popover-open")));
+  if (snap) await modal.screenshot({path:join(snap,"approval-error-toast.png")});
+  await full.locator("#reviews-error").getByRole("button",{name:"Retry",exact:true}).click();
   await modal.waitFor({state:"hidden"});
   await page.getByRole("link",{name:"Open pending review for PR #74"}).waitFor({state:"detached"});
   const published = op({command:"view",id:quick.id}).review;
   assert.equal(published.stage,"published");
-  assert.deepEqual(published.comments, quick.comments.map(c => ({...c,snippet:""})));
+  assert.equal(published.verdict,"APPROVE");
+  assert.equal(published.body,"LGTM, thanks!");
+  assert.deepEqual(published.comments, []);
   const sha = "c".repeat(40), message = "Keep reminder labels when the timezone changes";
   await page.evaluate(async ({project,issueNumber,sha,message}) => {
     await mutate({action:"add_commit",number:issueNumber,commit:sha,review:{
@@ -549,6 +578,24 @@ try {
   await page.getByRole("link",{name:"View published review ↗"}).waitFor();
   assert.equal(requested.head,"d".repeat(40));
   assert.equal(op({command:"view",id:moved.id}).review.stage,"published");
+  // An ambiguous GitHub response must not offer to submit the approval again.
+  const uncertain = op({...first,number:96,title:"Approval with an unknown receipt"}).review;
+  await page.goto(info.url + "code-review#" + new URLSearchParams({project,review:uncertain.id}));
+  await page.getByRole("button",{name:"Approve with Comment",exact:true}).click();
+  let uncertainPosts = 0;
+  await page.unroute("**/api/code-reviews/publish");
+  await page.route("**/api/code-reviews/publish", route => {
+    uncertainPosts++;
+    const {id,version,digest} = route.request().postDataJSON();
+    op({command:"claim_publication",id,version,digest});
+    return route.fulfill({status:409,json:{ok:false,error:{message:"GitHub did not confirm publication. Check the PR before retrying."}}});
+  });
+  await page.getByRole("textbox",{name:"Approval comment"}).press("Enter");
+  await page.locator("#reviews-error").getByRole("link",{name:"Check GitHub ↗"}).waitFor();
+  assert.equal(await page.locator("#reviews-error").getByRole("button",{name:"Retry",exact:true}).count(),0);
+  assert.ok(await page.locator('#approve-form button[type="submit"]').isDisabled());
+  await page.getByRole("textbox",{name:"Approval comment"}).press("Enter");
+  assert.equal(uncertainPosts,1);
   assert.deepEqual(errors, []);
   console.log(
     "Code Reviews: disabled, empty, approval, changes requested, both edits, diff anchors, stale publication and 8 visual variants passed.",

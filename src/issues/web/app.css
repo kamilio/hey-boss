@@ -2949,6 +2949,7 @@ button.avatar.self:hover {
 .task-strip { min-width: 0; }
 .task-strip strong { font-size: 13px; }
 .task-strip #task-owner { color: var(--muted); font-size: 12px; }
+.review-actions, .review-publish { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 @media (max-width: 900px) {
   #review-preview .task-strip { order: 1; flex-basis: 100%; }
 }
