@@ -393,7 +393,15 @@ impl Session {
                     &saved.message,
                 ],
             )?;
-            saved.oid = Some(git(&self.root, &["rev-parse", "refs/stash"])?);
+            saved.oid = git(&self.root, &["stash", "list", "--format=%H %gs"])?
+                .lines()
+                .find(|line| line.ends_with(&saved.message))
+                .and_then(|line| line.split_once(' ').map(|(oid, _)| oid.to_owned()));
+            if saved.oid.is_none() {
+                return Err(Error::conflict(
+                    "Could not locate the saved local edits; branch update stopped",
+                ));
+            }
             self.write_saved_edits(&saved)?;
             eprintln!("Saved local edits temporarily while updating {branch}.");
         }
