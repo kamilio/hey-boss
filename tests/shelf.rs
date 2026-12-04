@@ -165,3 +165,44 @@ fn shelf_pages_use_stable_order_and_keep_legacy_clients_complete() {
     assert_eq!(legacy["entries"].as_array().unwrap().len(), 205);
     assert!(legacy["next_offset"].is_null());
 }
+
+#[test]
+fn local_reviews_use_shared_urls_without_shelving_and_keep_all_comments() {
+    let mut f = Fixture::new();
+    let sha = "abcdef0123456789abcdef0123456789abcdef01";
+    let snapshot = json!({"repository":"github.com/example/shelf","parent":"1111111111111111111111111111111111111111",
+        "message":"Local commit", "author":"Test","email":"test@example.invalid",
+        "authored_at":"2026-12-03T12:00:00Z","patch":""});
+    let opened = f.shelf(json!({"command":"review","sha":sha,"snapshot":snapshot}));
+    let url = reqwest::Url::parse(opened["url"].as_str().unwrap()).unwrap();
+    assert_eq!(url.host_str(), Some("hey-boss.test"));
+    assert_eq!(url.path(), "/commit-review");
+    assert!(
+        url.query_pairs()
+            .any(|(k, v)| k == "project" && v == "github.com/example/shelf")
+    );
+    assert_eq!(f.shelf(json!({"command":"list"}))["entries"], json!([]));
+    assert!(opened["raw_commit"].is_null());
+    f.shelf(json!({"command":"comment","sha":sha,"body":"Global note"}));
+    let comments = f.call("github.com/example/shelf", json!({"action":"commit_review","number":0,"commit":sha,"operation":{"command":"comments"}}));
+    assert_eq!(comments["comments"][0]["body"], "Global note");
+    f.call("github.com/example/shelf", json!({"action":"commit_review","number":0,"commit":sha,"operation":{"command":"message","message":"Edited review","previous_message":"Local commit"}}));
+    let reopened = f.shelf(json!({"command":"review","sha":sha,"snapshot":snapshot}));
+    assert_eq!(reopened["review"]["message"], "Edited review");
+    assert_eq!(reopened["comments"][0]["body"], "Global note");
+    f.shelf(json!({"command":"save","sha":sha,"raw_commit":"raw","snapshot":snapshot}));
+    f.call(
+        "github.com/example/shelf",
+        json!({"action":"create","title":"Review","body":"","labels":[]}),
+    );
+    f.shelf(json!({"command":"link","sha":sha,"task":1}));
+    let linked = f.shelf(json!({"command":"review","sha":sha}));
+    assert_eq!(linked["number"], 1);
+    assert_eq!(linked["comments"][0]["body"], "Global note");
+    let listed = f.call("github.com/example/shelf", json!({"action":"commit_review","number":1,"commit":sha,"operation":{"command":"comments"}}));
+    assert_eq!(listed["comments"][0]["body"], "Global note");
+    f.shelf(json!({"command":"drop","sha":sha}));
+    let reopened = f.shelf(json!({"command":"review","sha":sha,"snapshot":snapshot}));
+    assert_eq!(reopened["number"], 1);
+    assert_eq!(reopened["comments"][0]["body"], "Global note");
+}

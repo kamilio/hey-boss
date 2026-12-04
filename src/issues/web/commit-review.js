@@ -34,7 +34,7 @@ function taskBar() {
   $('#make-ready').hidden = issue.state === 'ready'; $('#make-ready').disabled = busy;
   $('#refresh-task').disabled = busy;
 }
-async function refreshTask() { const task = await request({action:'view',number}); issue = task.issue; readyGuard = task.ready_guard; taskBar(); }
+async function refreshTask() { if (!number) return; const task = await request({action:'view',number}); issue = task.issue; readyGuard = task.ready_guard; taskBar(); }
 async function action(operation) {
   if (busy) return;
   busy = true; showError(null); taskBar();
@@ -78,11 +78,9 @@ async function start() {
   mountGitFiles(); mountGitLayout();
   if (!task) {
     $('#task-title span:last-child').textContent = 'Git shelf';
-    $('#edit-message').hidden = $('#download-patch').hidden = true;
-    for (const button of $('#files').querySelectorAll('.add-comment')) button.style.visibility = 'hidden';
-    return;
   }
-  taskBar(); taskStrip.hidden = false; mountGitComments({comments:result.comments,request:review});
+  if (task) { taskBar(); taskStrip.hidden = false; }
+  mountGitComments({comments:result.comments,request:review});
   const reopenDialog = $('#reopen-dialog'), reopenForm = $('#reopen-form'), comment = $('#reopen-comment');
   $('#rework').onclick = () => {
     $('#reopen-title').textContent = $('#rework').textContent;

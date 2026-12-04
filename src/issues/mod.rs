@@ -857,6 +857,7 @@ impl Operation {
     }
     pub fn number(&self) -> Option<i64> {
         match self {
+            Self::CommitReview { number: 0, .. } => None,
             Self::CodeReview { .. }
             | Self::Shelf { .. }
             | Self::Attachment { .. }

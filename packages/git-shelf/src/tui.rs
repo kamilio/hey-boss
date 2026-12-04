@@ -60,12 +60,7 @@ fn lines(v: &Value) -> Result<Vec<Row>> {
     ));
     for c in comments {
         rows.push(row(
-            &format!(
-                "  {}:{}  ·  {}",
-                field(&c["location"], "file")?,
-                c["location"]["line"],
-                field(c, "author")?
-            ),
+            &format!("  {}  ·  {}", comment_location(c), field(c, "author")?),
             MUTED,
         ));
         for s in field(c, "body")?.lines() {

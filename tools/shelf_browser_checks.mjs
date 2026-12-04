@@ -8,6 +8,7 @@ const source = resolve('src/issues/web'), project = 'github.com/example/runtime'
 const rows = Array.from({length:105},(_,i) => ({sha:i.toString(16).padStart(40,'0'),task:i===0?42:0,
   title:i===0?'Keep saved work available when a companion reconnects and a long project name crosses the phone screen':i===1?'<img src=x onerror=alert(1)> & "quoted"':'Improve the runtime '+i,saved_at:Date.now()-i*3600000}));
 let failing = false, delayed = false, requests = 0, opened = 0, dropFail = false, removed = new Set();
+let comments = [];
 const server = createServer(async (req,res) => {
   res.setHeader('Content-Type','application/json');
   if (req.url === '/') { res.setHeader('Content-Type','text/html'); return res.end('<h1>Review saved work</h1>'); }
@@ -15,6 +16,19 @@ const server = createServer(async (req,res) => {
   if (req.url === '/api/action') {
     let body = ''; for await (const part of req) body += part;
     const value = JSON.parse(body);
+    if (value.operation.action === 'commit_review') {
+      const operation = value.operation.operation;
+      if (operation.command === 'comment') {
+        const comment = {id:String(comments.length+1),location:operation.location ?? null,body:operation.body,author:'Test',createdAt:Date.now(),updatedAt:Date.now()};
+        comments.push(comment); return res.end(JSON.stringify({ok:true,comment}));
+      }
+      if (operation.command === 'edit_comment') {
+        const comment = comments.find(c => c.id === operation.id); comment.body=operation.body;
+        return res.end(JSON.stringify({ok:true,comment}));
+      }
+      if (operation.command === 'delete_comment') comments = comments.filter(c => c.id !== operation.id);
+      return res.end(JSON.stringify({ok:true,comments}));
+    }
     if (value.operation.action === 'view') return res.end(JSON.stringify({ok:true,issue:{number:42,title:'Review saved work',state:'open',assignee:null},comments:[]}));
     if (value.operation.action !== 'shelf') return res.end(JSON.stringify({ok:true,jobs:[],next_cursor:null,issues:[]}));
     if (value.operation.operation.command === 'drop') {
@@ -25,7 +39,7 @@ const server = createServer(async (req,res) => {
     if (value.operation.operation.command === 'open') {
       opened++;
       const row = rows.find(row => row.sha === value.operation.operation.sha);
-      return res.end(JSON.stringify({ok:true,number:row.task,review:{sha:row.sha,message:row.title,author:'Test',authored_at:new Date(row.saved_at).toISOString(),patch:'diff --git a/src/example.rs b/src/example.rs\n--- a/src/example.rs\n+++ b/src/example.rs\n@@ -1 +1 @@\n-old\n+new\n'},message_body_html:'',comments:[]}));
+      return res.end(JSON.stringify({ok:true,number:row.task,review:{sha:row.sha,message:row.title,author:'Test',authored_at:new Date(row.saved_at).toISOString(),patch:'diff --git a/src/example.rs b/src/example.rs\n--- a/src/example.rs\n+++ b/src/example.rs\n@@ -1 +1 @@\n-old\n+new\n'},message_body_html:'',comments}));
     }
     assert.equal(value.operation.operation.command,'list','Overview never fetches patches'); requests++;
     if (failing) { res.statusCode = 503; return res.end(JSON.stringify({ok:false,error:{message:'Connection interrupted. Retry.'}})); }
@@ -46,7 +60,7 @@ await new Promise(done => server.listen(0,'127.0.0.1',done));
 const origin = `http://127.0.0.1:${server.address().port}`;
 try {
   for (const engine of [chromium,webkit]) {
-    removed = new Set();
+    removed = new Set(); comments = [];
     const browser = await engine.launch(engine === chromium ? {channel:'chrome',headless:true} : {headless:true});
     try {
       const context = await browser.newContext(), page = await context.newPage(), errors = [];
@@ -140,8 +154,33 @@ try {
       assert.equal(await page.locator('#message-reader h1').innerText(),rows[1].title);
       assert.equal(await page.locator('#message-reader h1 img').count(),0);
       assert.equal(await page.locator('.task-strip').isVisible(),false,'Unlinked commits do not invent a task');
-      assert.equal(await page.locator('#edit-message').isVisible(),false);
-      assert.equal(await page.locator('.add-comment').first().isVisible(),false);
+      assert.equal(await page.locator('#edit-message').isVisible(),true);
+      assert.equal(await page.locator('.add-comment').first().isVisible(),true);
+      await page.getByRole('button',{name:'Comment on commit',exact:true}).click();
+      await page.locator('#global-comments textarea').fill('Global <script> note');
+      await page.locator('#global-comments .submit-comment').click();
+      await page.locator('#global-comments .comment-body').waitFor();
+      assert.equal(comments[0].location,null);
+      assert.equal(await page.locator('#global-comments script').count(),0);
+      await page.locator('.unified-view .addition .add-comment').click();
+      await page.locator('.file textarea').fill('Inline note');
+      await page.locator('.file .submit-comment').click();
+      await page.locator('.file .comment-body').first().waitFor();
+      assert.equal(comments.length,2);
+      await page.reload();
+      await page.locator('#global-comments .comment-body').waitFor();
+      assert.equal(await page.locator('#count').innerText(),'2 comments');
+      await page.getByRole('button',{name:'Split',exact:true}).click();
+      assert.equal(await page.locator('#global-comments .comment-body').innerText(),'Global <script> note');
+      await page.locator('#global-comments .edit-comment').click();
+      await page.locator('#global-comments textarea').fill('Edited global note');
+      await page.getByRole('button',{name:'Unified',exact:true}).click();
+      await page.locator('#global-comments .submit-comment').click();
+      await page.waitForFunction(() => document.querySelector('#global-comments .comment-body')?.textContent === 'Edited global note');
+      await page.locator('#global-comments .delete-comment').click();
+      await page.locator('#global-comments .confirm-delete').click();
+      await page.waitForFunction(() => !document.querySelector('#global-comments .comment-body'));
+      assert.equal(comments.length,1);
       await page.locator('#task-title').click();
       await page.locator('.shelf-title a').first().waitFor();
       const remove = page.locator('.shelf-delete').first();

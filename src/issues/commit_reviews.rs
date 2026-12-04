@@ -49,7 +49,7 @@ pub enum Operation {
     Patch,
     Comments,
     Comment {
-        location: Location,
+        location: Option<Location>,
         body: String,
     },
     EditComment {
@@ -199,6 +199,23 @@ fn resolve(db: &Connection, project: &str, number: i64, commit: &str) -> Result<
     let target = super::commits::parse_url_commit(commit)
         .map(|(_, sha)| sha)
         .unwrap_or_else(|| commit.to_ascii_lowercase());
+    if number == 0 {
+        if target.len() < 4 || !target.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(Error::invalid(
+                "Use at least four hexadecimal digits of the commit",
+            ));
+        }
+        let rows = db.query_collect(
+            "SELECT sha FROM commit_reviews WHERE project_id=?1 AND issue_number=0 AND sha GLOB ?2 LIMIT 2",
+            params![project, format!("{target}*")], |r| r.get::<_, String>(0),
+        )?;
+        return match rows.as_slice() {
+            [sha] => Ok(sha.clone()),
+            _ => Err(Error::invalid(
+                "Commit must identify exactly one saved review",
+            )),
+        };
+    }
     let rows = super::commits::list(db, project, number)?;
     let matches: Vec<_> = rows
         .iter()
@@ -430,7 +447,7 @@ pub(super) fn execute_sha(
             result["message"]=json!(next);
         },
         Operation::Comment { location, body: text } => {
-            body(text)?; let source=source(&snapshot.patch,location)?; let id=super::worker::random_id()?;
+            body(text)?; let source=location.as_ref().map(|location| source(&snapshot.patch,location)).transpose()?.unwrap_or_default(); let id=super::worker::random_id()?;
             db.execute("INSERT INTO commit_review_comments VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",params![id,project.id,number,sha,serde_json::to_string(location)?,source,text,actor.unwrap().id,now])?;
             result["comment"]=comments(db,&project.id,number,&sha)?.into_iter().find(|c|c["id"]==id).unwrap();
         },

@@ -25,14 +25,15 @@ use the arrows to select a line and Ctrl+C to comment.
   Capture the SHA with `git rev-parse HEAD` after committing. Passing it
   guards against shelving a different tip; omitting it selects the current tip.
 - `g open SHA`: open any shelved or local commit in the connected Mac's browser,
-  including when run by an agent on devbox or without a terminal. Shelved reviews
-  show their saved patch and comments even without the local Git object.
+  using the existing `http://hey-boss.test/commit-review` page. Local commits get
+  a shared review snapshot; opening never shelves or changes the Git commit.
+  Reviews and comments remain available without the original checkout or devbox.
   Use `g` for the terminal shelf browser or `git show SHA` to print a local diff.
-  The private local viewer expires after 30 idle minutes;
-  opening it does not shelve, publish, or change the commit.
-  Use **Edit commit message** to rewrite an unpublished commit and its descendants
-  on the owning branch. Saving preserves their trees and authors, leaves local
-  files and the index untouched, and refuses a branch that changed since opening.
+  **Edit commit message** edits the saved review and patch export, not Git history.
+- `g comment SHA --body 'Ready for review'`: leave a commit-wide comment.
+  Add `--file src/main.rs --line 42` for an inline note, or `--old` for a removed line.
+- `g comments SHA`: list every commit-wide and inline comment. Both appear on
+  the web review, where **Comment on commit** adds a commit-wide note.
 - `g apply-commit SHA`: cherry-pick into the current worktree. Conflicts use normal
   Git resolution: stage the fixes and run `git cherry-pick --continue`, or use
   `git cherry-pick --abort`. The saved commit and comments stay on the shelf.

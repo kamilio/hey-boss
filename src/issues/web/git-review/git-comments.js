@@ -4,13 +4,13 @@ import { createGitActivity } from "./git-activity.js";
 export function mountGitComments({ legacy = false, comments: initialComments = [], createActivity = createGitActivity, request } = {}) {
   const root = document.querySelector("#files") ?? document.querySelector("main"), count = document.querySelector("#count");
   const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
-  const pointOf = (comment) => comment.location ?? comment;
+  const pointOf = (comment) => Object.hasOwn(comment, 'location') ? comment.location : comment;
   const groupKey = (point) => JSON.stringify([point.file, point.side, point.commit ?? "", point.section ?? ""]);
-  const label = (point) => `${point.file}:${point.line}${point.endLine && point.endLine !== point.line ? `–${point.endLine}` : ""} · ${point.side} side`;
+  const label = (point) => point ? `${point.file}:${point.line}${point.endLine && point.endLine !== point.line ? `–${point.endLine}` : ""} · ${point.side} side` : 'Entire commit';
   const groups = new Map(), rowEntries = new WeakMap(), editors = new Map(), deleting = new Map(), pendingIds = new Set();
   const activityFiles = new WeakMap(), fileComments = new Map();
   const activity = (owner, state, action = "save") => {
-    const file = activityFiles.get(owner) ?? owner.closest(".file,.outside-comments"); if (!file) return;
+    const file = activityFiles.get(owner) ?? owner.closest(".file,.outside-comments,#global-comments"); if (!file) return;
     activityFiles.set(owner, file); file.dispatchEvent(new CustomEvent("git-comment-activity", { bubbles: true, detail: { owner, state, action } }));
   };
   const entries = [...root.querySelectorAll(".file")].flatMap((file) => {
@@ -57,6 +57,9 @@ export function mountGitComments({ legacy = false, comments: initialComments = [
   root.addEventListener("git-comment-activity", event => { if (event.target === outside) { const { owner, state, action } = event.detail; outsideActivity.update(owner, state, action); } });
   root.addEventListener("click", event => { if (event.target.closest(".git-outside-activity button")) outsideActivity.show(); });
   entries.push(outsideEntry);
+  const global = document.querySelector('#global-comments');
+  const globalEntry = global && { row: global.querySelector('.changes-heading'), points: [], button: global.querySelector('.add-global-comment'), views: new Map(), thread: null, variant: 'global' };
+  if (globalEntry) { root.prepend(global); entries.push(globalEntry); }
   const entryLabel = (entry, point) => label(point) + (entry === outsideEntry ? `${point.commit ? ` · commit ${point.commit}` : ""}${point.section ? ` · ${point.section} section` : ""}` : "");
   const focusEntry = (entry, id) => {
     const target = id ? entry.views.get(id)?.querySelector(".edit-comment") : null;
@@ -94,9 +97,11 @@ export function mountGitComments({ legacy = false, comments: initialComments = [
   function draw() {
     if (count) count.textContent = `${comments.length} comment${comments.length === 1 ? "" : "s"}`;
     for (const record of fileComments.values()) { record.ids.clear(); record.targets.length = 0; }
-    const covering = new Map(), endpoints = new Map(), missing = [];
+    const covering = new Map(), endpoints = new Map(), missing = [], globalComments = [];
     for (const comment of comments) {
-      const point = pointOf(comment), group = groups.get(groupKey(point)) ?? [], first = Number(point.line), end = Number(point.endLine ?? point.line);
+      const point = pointOf(comment);
+      if (point === null) { globalComments.push(comment); continue; }
+      const group = groups.get(groupKey(point)) ?? [], first = Number(point.line), end = Number(point.endLine ?? point.line);
       if (!Number.isSafeInteger(first) || !Number.isSafeInteger(end) || first < 1 || end < first) { missing.push(comment); continue; }
       const start = lineStart(group, first); let stop = start, covered = 0, previous;
       while (stop < group.length && group[stop].point.line <= end) { const line = group[stop].point.line; if (line !== previous) covered++; previous = line; stop++; }
@@ -110,9 +115,10 @@ export function mountGitComments({ legacy = false, comments: initialComments = [
     if (outside.hidden && outside.contains(document.activeElement)) (outsideActivity.control?.getClientRects().length ? outsideActivity.control : outsideFocus())?.focus({ preventScroll: true });
     const missingLabel = `(${missing.length})`; if (outsideCount.textContent !== missingLabel) outsideCount.textContent = missingLabel;
     endpoints.set(outsideEntry, missing);
+    if (globalEntry) endpoints.set(globalEntry, globalComments);
     for (const entry of entries) {
       const total = covering.get(entry) ?? 0;
-      if (entry !== outsideEntry && entry.count !== total) { entry.button.classList.toggle("has-comments", total > 0); entry.button.textContent = total || "+"; entry.count = total; }
+      if (entry !== outsideEntry && entry !== globalEntry && entry.count !== total) { entry.button.classList.toggle("has-comments", total > 0); entry.button.textContent = total || "+"; entry.count = total; }
       const found = endpoints.get(entry) ?? [], ids = new Set(found.map((comment) => comment.id));
       const record = fileComments.get(entry.file);
       if (record && found.length) { record.targets.push(entry); for (const id of ids) record.ids.add(id); }
@@ -154,7 +160,7 @@ export function mountGitComments({ legacy = false, comments: initialComments = [
     }
     form = document.createElement("form"); form.className = "comment-form"; form.dataset.location = JSON.stringify(point);
     if (comment) { form.dataset.id = comment.id; form.dataset.commentId = comment.id; editors.set(comment.id, form); }
-    form.innerHTML = `<div class="comment-location">${escape(entryLabel(entry, point))} · ${entry === outsideEntry ? "Original location kept" : "Shift-click another + to select a range"}</div><textarea required maxlength="10000" aria-label="Comment text" placeholder="Leave a clear, actionable comment…">${escape(comment?.body ?? "")}</textarea><div class="comment-actions actions"><span class="comment-error form-error" role="alert"></span><span class="comment-shortcut">Ctrl+Enter to save</span><button type="button" class="button small cancel-comment cancel">Cancel</button><button class="button small primary submit-comment save-comment" aria-busy="false">${comment ? "Save changes" : "Add comment"}</button></div>`;
+    form.innerHTML = `<div class="comment-location">${escape(entryLabel(entry, point))}${entry === globalEntry ? '' : ' · ' + (entry === outsideEntry ? "Original location kept" : "Shift-click another + to select a range")}</div><textarea required maxlength="10000" aria-label="Comment text" placeholder="Leave a clear, actionable comment…">${escape(comment?.body ?? "")}</textarea><div class="comment-actions actions"><span class="comment-error form-error" role="alert"></span><span class="comment-shortcut">Ctrl+Enter to save</span><button type="button" class="button small cancel-comment cancel">Cancel</button><button class="button small primary submit-comment save-comment" aria-busy="false">${comment ? "Save changes" : "Add comment"}</button></div>`;
     formEntry.set(form, entry);
     if (comment && entry === outsideEntry) entry.views.get(comment.id).after(form); else threadFor(entry).append(form);
     draw(); form.querySelector("textarea").focus(); return form;
@@ -162,7 +168,7 @@ export function mountGitComments({ legacy = false, comments: initialComments = [
   document.addEventListener("click", (event) => {
     if (!event.target.closest("[data-layout]")) return;
     const variant = document.body.classList.contains("split") ? "split" : "unified", focused = document.activeElement;
-    const active = entries.filter((entry) => entry !== outsideEntry && entry.variant !== variant && entry.thread && (entry.thread.querySelector(".comment-form") || [...entry.views.values()].some((view) => deleting.get(view.dataset.id) === view)));
+    const active = entries.filter((entry) => entry !== outsideEntry && entry !== globalEntry && entry.variant !== variant && entry.thread && (entry.thread.querySelector(".comment-form") || [...entry.views.values()].some((view) => deleting.get(view.dataset.id) === view)));
     const moveView = (entry, destination, id) => {
       const view = entry.views.get(id); if (!view) return;
       const counterpart = destination.views.get(id);
@@ -194,6 +200,7 @@ export function mountGitComments({ legacy = false, comments: initialComments = [
     const button = form.querySelector(".submit-comment"); button.textContent = pending ? "Saving…" : form.dataset.id ? "Save changes" : "Add comment"; button.setAttribute("aria-busy", String(pending));
   };
   root.addEventListener("click", (event) => {
+    if (event.target.closest('.add-global-comment') && globalEntry) { openForm(globalEntry, null); return; }
     const add = event.target.closest(".add-comment");
     if (add) {
       const entry = rowEntries.get(add.closest(legacy ? ".row" : ".diff-row"));

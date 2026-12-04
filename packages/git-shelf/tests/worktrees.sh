@@ -24,7 +24,17 @@ for ((i=0;i<200;i++)); do
 done
 test -S "$socket.sock"
 mkdir "$fixture/bin"
-ln -s "$hb" "$fixture/bin/hey-boss"
+export hb fixture
+cat > "$fixture/bin/hey-boss" <<'SH'
+#!/bin/bash
+if [[ "$1 $2" == 'browser open' ]]; then
+    printf '%s' "$3" > "$fixture/url"
+    echo '{"result":{"session":"fixture"}}'
+else
+    exec "$hb" "$@"
+fi
+SH
+chmod +x "$fixture/bin/hey-boss"
 export PATH="$fixture/bin:$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 git init -qb main "$fixture/a"
 cd "$fixture/a"
@@ -44,6 +54,11 @@ git -C "$fixture/clone" config user.email test@example.invalid
 echo apple > fruit
 git commit -qam Apples
 tip=$(git rev-parse HEAD)
+"$g" open HEAD | grep 'http://hey-boss.test/commit-review'
+test "$(git rev-parse HEAD)" = "$tip"
+printf '{"command":"list"}' | "$hb" issue shelf --json | jq -e '.entries==[]' >/dev/null
+"$g" comment "$tip" --body 'Review the whole commit'
+"$g" comments "$tip" | grep 'Review the whole commit'
 if "$g" stash-commit --task 999; then exit 1; fi
 test "$(git rev-parse HEAD)" = "$tip"
 "$g" stash-commit
@@ -52,13 +67,14 @@ cd "$fixture/b"
 "$g" list | grep Apples
 "$g" comment "$tip" --file fruit --line 1 --body 'Try pears'
 "$g" link "$tip" --task 1
-"$hb" issue commit comments 1 "$tip" --json | jq -e '.comments[0].body=="Try pears"' >/dev/null
-printf '{"command":"open","sha":"%s"}' "$tip" | "$hb" issue shelf --json | jq -e '.comments[0].body=="Try pears"' >/dev/null
+"$hb" issue commit comments 1 "$tip" | grep 'Review the whole commit'
+"$hb" issue commit comments 1 "$tip" --json | jq -e 'any(.comments[]; .body=="Try pears")' >/dev/null
+printf '{"command":"open","sha":"%s"}' "$tip" | "$hb" issue shelf --json | jq -e 'any(.comments[]; .body=="Try pears")' >/dev/null
 echo pears > fruit && git commit -qam Pears
 other=$(git rev-parse HEAD)
 if "$g" pop "$tip"; then exit 1; fi
 test -n "$(git ls-files -u)"
-printf '{"command":"open","sha":"%s"}' "$tip" | "$hb" issue shelf --json | jq -e '.comments[0].body=="Try pears"' >/dev/null
+printf '{"command":"open","sha":"%s"}' "$tip" | "$hb" issue shelf --json | jq -e 'any(.comments[]; .body=="Try pears")' >/dev/null
 git cherry-pick --abort
 test "$(git rev-parse HEAD)" = "$other"
 test "$(cat fruit)" = pears
@@ -76,7 +92,7 @@ git switch -q -c pop-success
 "$g" pop "${tip:0:10}"
 test "$(cat fruit)" = apple
 printf '{"command":"list"}' | "$hb" issue shelf --json | jq -e --arg sha "$tip" 'all(.entries[]; .sha != $sha)' >/dev/null
-"$hb" issue commit comments 1 "$tip" --json | jq -e '.comments[0].body=="Try pears"' >/dev/null
+"$hb" issue commit comments 1 "$tip" --json | jq -e 'any(.comments[]; .body=="Try pears")' >/dev/null
 git switch -q main
 # Dirty index and worktree both survive a refused stash.
 echo 'proposal' > notes && git add notes && git commit -qm Notes

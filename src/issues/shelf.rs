@@ -22,6 +22,10 @@ pub enum Operation {
     Open {
         sha: String,
     },
+    Review {
+        sha: String,
+        snapshot: Option<commit_reviews::Snapshot>,
+    },
     Drop {
         sha: String,
     },
@@ -31,7 +35,7 @@ pub enum Operation {
     },
     Comment {
         sha: String,
-        location: commit_reviews::Location,
+        location: Option<commit_reviews::Location>,
         body: String,
     },
 }
@@ -57,6 +61,27 @@ fn find(db: &Connection, project: &Project, prefix: &str) -> Result<(String, i64
         [entry] => Ok(entry.clone()),
         [] => Err(Error::invalid("Commit not found on this project shelf")),
         _ => Err(Error::invalid("Ambiguous shelf SHA; use more digits")),
+    }
+}
+
+fn find_review(db: &Connection, project: &Project, prefix: &str) -> Result<(String, i64)> {
+    if prefix.len() < 4 || !prefix.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(Error::invalid(
+            "Use at least four hexadecimal digits of the commit",
+        ));
+    }
+    let rows = db.query_collect(
+        "SELECT r.sha,coalesce(s.issue_number,min(r.issue_number)) FROM commit_reviews r LEFT JOIN commit_shelf s ON s.project_id=r.project_id AND s.sha=r.sha
+         WHERE r.project_id=?1 AND r.sha GLOB ?2 GROUP BY r.sha,s.issue_number LIMIT 2",
+        params![project.id, format!("{}*", prefix.to_ascii_lowercase())],
+        |r| Ok::<_, rusqlite::Error>((r.get(0)?, r.get(1)?)),
+    )?;
+    match rows.as_slice() {
+        [entry] => Ok(entry.clone()),
+        [] => Err(Error::invalid(
+            "No saved review; open this commit from its Git checkout first",
+        )),
+        _ => Err(Error::invalid("Ambiguous review SHA; use more digits")),
     }
 }
 
@@ -101,6 +126,34 @@ pub(super) fn execute(
     now: i64,
 ) -> Result<Value> {
     match op {
+        Operation::Review { sha, snapshot } => {
+            if let Some(snapshot) = snapshot {
+                commit_reviews::validate(snapshot)?;
+                if !matches!(sha.len(), 40 | 64) || !sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(Error::invalid("Use the full commit SHA"));
+                }
+                let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM commit_reviews WHERE project_id=?1 AND sha=?2)", params![p.id,sha], |r| r.get(0))?;
+                if !exists {
+                    db.execute(
+                        "INSERT INTO commit_reviews VALUES(?1,0,?2,?3,?4) ON CONFLICT DO NOTHING",
+                        params![
+                            p.id,
+                            sha,
+                            serde_json::to_string(snapshot)?,
+                            snapshot.message
+                        ],
+                    )?;
+                }
+            }
+            let mut data = execute(db, p, &Operation::Open { sha: sha.clone() }, actor, now)?;
+            let mut url = reqwest::Url::parse("http://hey-boss.test/commit-review").unwrap();
+            url.query_pairs_mut()
+                .append_pair("project", &p.id)
+                .append_pair("commit", data["sha"].as_str().unwrap())
+                .append_pair("shelf", "1");
+            data["url"] = json!(url.as_str());
+            Ok(data)
+        }
         Operation::List { offset } => {
             let mut entries = db.query_collect(
                 "SELECT s.sha,s.issue_number,substr(r.message,1,instr(r.message||char(10),char(10))-1),s.saved_at
@@ -170,7 +223,7 @@ pub(super) fn execute(
             Ok(json!({"ok":true,"sha":sha}))
         }
         Operation::Open { sha } => {
-            let (sha, scope) = find(db, p, sha)?;
+            let (sha, scope) = find_review(db, p, sha)?;
             let mut data = commit_reviews::execute_sha(
                 db,
                 p,
@@ -180,11 +233,14 @@ pub(super) fn execute(
                 None,
                 now,
             )?;
-            data["raw_commit"] = json!(db.query_row(
-                "SELECT raw_commit FROM commit_shelf WHERE project_id=?1 AND sha=?2",
-                params![p.id, sha],
-                |r| r.get::<_, String>(0)
-            )?);
+            data["raw_commit"] = json!(
+                db.query_row(
+                    "SELECT raw_commit FROM commit_shelf WHERE project_id=?1 AND sha=?2",
+                    params![p.id, sha],
+                    |r| r.get::<_, String>(0)
+                )
+                .optional()?
+            );
             Ok(data)
         }
         Operation::Comment {
@@ -192,7 +248,7 @@ pub(super) fn execute(
             location,
             body,
         } => {
-            let (sha, scope) = find(db, p, sha)?;
+            let (sha, scope) = find_review(db, p, sha)?;
             commit_reviews::execute_sha(
                 db,
                 p,

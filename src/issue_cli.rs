@@ -1864,6 +1864,20 @@ pub fn run(options: &Options) -> Result<()> {
         {
             *snapshot = issues::commit_reviews::capture(&cwd, sha, &project.id)?;
         }
+        if let Operation::Shelf {
+            operation: issues::shelf::Operation::Review { sha, snapshot },
+        } = &mut operation
+        {
+            let resolved = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cwd)
+                .args(["rev-parse", "--verify", &format!("{sha}^{{commit}}")])
+                .output()?;
+            if resolved.status.success() {
+                *sha = String::from_utf8_lossy(&resolved.stdout).trim().into();
+                *snapshot = issues::commit_reviews::capture(&cwd, sha, &project.id)?;
+            }
+        }
         let request = Request {
             version: 1,
             project,
@@ -2033,6 +2047,14 @@ pub(crate) fn print_text(value: &Value) {
         if let Some(comments) = value["comments"].as_array() {
             for comment in comments {
                 let at = &comment["location"];
+                if at.is_null() {
+                    println!(
+                        "Entire commit · {}\n{}\n",
+                        text(&comment["id"]),
+                        text(&comment["body"])
+                    );
+                    continue;
+                }
                 println!(
                     "{}:{}–{} ({}) · {}\n{}\n\n{}\n",
                     text(&at["file"]),

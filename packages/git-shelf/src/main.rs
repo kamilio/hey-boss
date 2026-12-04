@@ -1,6 +1,5 @@
 mod browser;
 mod checkout;
-mod edit;
 mod tui;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::{Parser, Subcommand};
@@ -27,8 +26,6 @@ enum Action {
     List,
     /// Open a shelved or local commit in the connected Mac's browser.
     Open { sha: String },
-    #[command(hide = true)]
-    ServeReview,
     /// Shelve the current branch tip. Linking its task is recommended.
     #[command(alias = "stash")]
     StashCommit {
@@ -48,14 +45,19 @@ enum Action {
         #[arg(long)]
         task: i64,
     },
-    /// Leave an inline review comment (use --old for a removed line).
+    /// List all commit-wide and inline review comments.
+    Comments { sha: String },
+    /// Comment on the whole commit, or use --file and --line for an inline note.
+    #[command(
+        after_help = "Examples:\n  g comment SHA --body 'Ready for review'\n  g comment SHA --file src/main.rs --line 42 --body 'Handle empty input'\nAdd --old for a removed line. Read all notes with g comments SHA."
+    )]
     Comment {
         sha: String,
-        #[arg(long)]
-        file: String,
-        #[arg(long)]
-        line: u32,
-        #[arg(long)]
+        #[arg(long, requires = "line")]
+        file: Option<String>,
+        #[arg(long, requires = "file")]
+        line: Option<u32>,
+        #[arg(long, requires = "file")]
         old: bool,
         #[arg(long)]
         body: String,
@@ -120,11 +122,21 @@ fn entries() -> Result<Vec<Value>> {
 fn open(sha: &str) -> Result<Value> {
     rpc(json!({"command":"open","sha":sha}))
 }
+fn comment_location(comment: &Value) -> String {
+    let location = &comment["location"];
+    if location.is_null() {
+        "Entire commit".into()
+    } else {
+        format!(
+            "{}:{} ({})",
+            location["file"].as_str().unwrap_or_default(),
+            location["line"],
+            location["side"].as_str().unwrap_or_default()
+        )
+    }
+}
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    if matches!(cli.command, Some(Action::ServeReview)) {
-        return browser::serve();
-    }
     checkout::to_root()?;
     match cli.command {
         None if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() => tui::browse()?,
@@ -169,7 +181,19 @@ fn run() -> Result<()> {
             }
             browser::open(&sha)?;
         }
-        Some(Action::ServeReview) => unreachable!(),
+        Some(Action::Comments { sha }) => {
+            for comment in open(&sha)?["comments"]
+                .as_array()
+                .ok_or("Missing review comments")?
+            {
+                println!(
+                    "{} · {}\n{}\n",
+                    clean(&comment_location(comment)),
+                    clean(field(comment, "author")?),
+                    clean(field(comment, "body")?)
+                );
+            }
+        }
         Some(Action::StashCommit { sha, task }) => {
             println!("{}", checkout::stash(sha.as_deref(), task)?)
         }
@@ -186,9 +210,9 @@ fn run() -> Result<()> {
             old,
             body,
         }) => {
-            rpc(
-                json!({"command":"comment","sha":sha,"location":{"file":file,"side":if old {"old"}else{"new"},"line":line},"body":body}),
-            )?;
+            let location =
+                file.map(|file| json!({"file":file,"side":if old {"old"}else{"new"},"line":line}));
+            rpc(json!({"command":"comment","sha":sha,"location":location,"body":body}))?;
             println!("Comment saved");
         }
     }

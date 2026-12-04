@@ -12,7 +12,7 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
+        let root = std::env::current_dir().unwrap().join(format!(
             "hb-review-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -74,6 +74,37 @@ fn stored_review_survives_without_git_and_comments_keep_exact_source() {
     assert_eq!(
         f.review(json!({"command":"comments"}))["comments"],
         json!([])
+    );
+}
+
+#[test]
+fn global_comments_are_listed_with_inline_comments_and_can_be_edited() {
+    let mut f = Fixture::new();
+    let saved = f.review(json!({"command":"comment","body":"Ready for review"}));
+    assert!(saved["comment"]["location"].is_null());
+    assert_eq!(saved["comment"]["source"], "");
+    f.review(json!({"command":"comment","location":{"file":"example.rs","side":"new","line":2},"body":"Inline note"}));
+    for command in ["view", "comments"] {
+        let comments = f.review(json!({"command":command}))["comments"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(comments.len(), 2);
+        assert!(
+            comments
+                .iter()
+                .any(|c| c["location"].is_null() && c["body"] == "Ready for review")
+        );
+    }
+    let id = &saved["comment"]["id"];
+    f.review(json!({"command":"edit_comment","id":id,"body":"Approved","previous_body":"Ready for review"}));
+    f.review(json!({"command":"delete_comment","id":id,"previous_body":"Approved"}));
+    assert_eq!(
+        f.review(json!({"command":"comments"}))["comments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
     );
 }
 

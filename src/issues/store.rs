@@ -2237,7 +2237,9 @@ impl Store {
                 commit,
                 operation,
             } => {
-                get_issue(&tx, &project.id, *number, false)?;
+                if *number != 0 {
+                    get_issue(&tx, &project.id, *number, false)?;
+                }
                 super::commit_reviews::execute(
                     &tx, &project, *number, commit, operation, actor, now,
                 )?

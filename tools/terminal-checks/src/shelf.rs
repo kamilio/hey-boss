@@ -38,7 +38,14 @@ pub fn check(f: &Fixture, g: &Path) {
         fs::write(&file, format!("const TIMEOUT_MS: u32 = {ms};\n")).unwrap();
         git(&["commit", "-qam", name]);
         if ms == 200 {
-            run(f.cmd(g, &["stash-commit", &git(&["rev-parse", "HEAD"])]));
+            let sha = git(&["rev-parse", "HEAD"]);
+            run(f.cmd(g, &["stash-commit", &sha]));
+            run(f.cmd(g, &["comment", &sha, "--body", "Review the whole commit."]));
+            let mut notes = open();
+            notes.wait("Entire commit");
+            notes.wait("Review the whole commit.");
+            notes.key("\x1b");
+            assert_eq!(notes.exit(), 0);
         }
     }
     // A newer change to the same line cannot be replayed without the selection.
@@ -84,7 +91,9 @@ pub fn check(f: &Fixture, g: &Path) {
         git(&["rev-parse", "origin/main"])
     );
     assert_eq!(git(&["show", "HEAD:notes"]), "keep this");
-    assert!(run(f.cli(&["issue", "commit", "patch", "1", &selected_commit, "--json"])).contains("250;"));
+    assert!(
+        run(f.cli(&["issue", "commit", "patch", "1", &selected_commit, "--json"])).contains("250;")
+    );
     // The newly saved review stays selected after the active stack changes.
     t.wait("250;");
     t.key("\r");
