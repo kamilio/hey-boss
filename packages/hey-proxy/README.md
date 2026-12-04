@@ -390,7 +390,7 @@ These settings require Pi's per-model compaction support (verified with Pi 0.87.
 
 With Pi installed, run `cargo test -p hey-proxy --test pi_compaction -- --ignored`. The Rust test runs Pi against a loopback server and measures its output budget before and after compaction. Set `PI_COMPACTION_SESSION` to replay length errors from a saved JSONL session. The test copies each branch into a temporary session; it does not modify the original or contact a model provider.
 
-Proxy startup (including a restart during rollout) repeats setup when Pi already has a `hey-proxy` provider, automatically purging stale configuration. Unconfigured Pi installations, client relays, `--init`, and credential checks are left alone.
+Proxy startup (including a restart during rollout) repeats setup when Pi's `hey-proxy` provider points to this proxy, automatically purging stale configuration. Unconfigured Pi installations, client relays, `--init`, and credential checks are left alone.
 
 ## Fall back when a model fails
 

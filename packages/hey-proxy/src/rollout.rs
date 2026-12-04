@@ -494,7 +494,9 @@ pub fn refresh_managed_pi(config: &Config, api_key: &str) -> Result<()> {
     }
     let home = pi_home()?;
     let catalog = pi_document(&home.join("models.json"), "models.json")?;
-    if catalog["providers"].get(PI_PROVIDER).is_some() {
+    // A second proxy on another port must not take over this Pi installation.
+    let base_url = format!("http://{}/v1", config.local_address());
+    if catalog["providers"][PI_PROVIDER]["baseUrl"].as_str() == Some(base_url.as_str()) {
         configure_pi(config, api_key, Some(&home))?;
     }
     Ok(())

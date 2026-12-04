@@ -152,12 +152,17 @@ fn yaml_comments_can_disable_the_egress_proxy_without_rewriting_the_file() {
 
 #[tokio::test]
 async fn startup_purges_only_proxy_managed_pi_configuration() {
-    for managed in [false, true] {
+    for base_url in [
+        None,
+        Some("http://127.0.0.1:8080/v1"),
+        Some("http://127.0.0.1:9090/v1"),
+    ] {
+        let managed = base_url == Some("http://127.0.0.1:8080/v1");
         let dir = tempfile::tempdir().unwrap();
         let agent = dir.path().join("pi");
         std::fs::create_dir(&agent).unwrap();
-        let catalog = if managed {
-            json!({"providers":{"hey-proxy":{"models":[]},"other":{}}})
+        let catalog = if let Some(base_url) = base_url {
+            json!({"providers":{"hey-proxy":{"baseUrl":base_url,"models":[]},"other":{}}})
         } else {
             json!({"providers":{"other":{}}})
         };
