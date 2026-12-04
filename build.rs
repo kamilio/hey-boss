@@ -26,6 +26,7 @@ fn main() {
         "packages/hey-boss-secrets",
         "packages/hey-proxy",
         "packages/hey-code/rust",
+        "packages/hey-model",
         "tools/upgrade_hey_boss.py",
         "tools/drain_github_issues.py",
         "hey_boss_daemon.swift",
