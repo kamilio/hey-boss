@@ -36,7 +36,7 @@ struct Fields {
     /// Save automatic rebased pulls while this watch job is clean and idle.
     #[arg(long, help_heading = "When")]
     auto_pull: bool,
-    /// Checkout and publication branch for watch jobs (default: main).
+    /// Checkout branch for watch jobs (default: main).
     #[arg(long, help_heading = "When")]
     branch: Option<String>,
     #[arg(long)]

@@ -160,34 +160,8 @@ pub(super) fn run(
                 None,
             )?;
             if matches!(v["run"]["state"].as_str(), Some("failed" | "cancelled")) {
-                let branch = format!("refs/heads/{}", pending.batch.branch_name());
-                if hey_boss::jobs::watch::git(&session.root, &["rev-parse", "--verify", &branch])
-                    .is_ok()
-                {
-                    if hey_boss::jobs::watch::git(&session.root, &["rev-parse", "HEAD"])?
-                        != pending.batch.head
-                    {
-                        return Err(Error::conflict(
-                            "Checkout HEAD changed since the failed batch. Finish or reconcile its publication before retrying.",
-                        ));
-                    }
-                    session.begin(name, pending.batch)?;
-                    eprintln!("Retrying the saved batch using its existing publishing branch.");
-                } else {
-                    std::fs::remove_file(session.state.join("pending.json"))?;
-                    session.pending = None;
-                    hey_boss::jobs::watch::git(
-                        &session.root,
-                        &[
-                            "update-ref",
-                            "-d",
-                            &format!("refs/hey-boss/watch/{}", pending.batch.tree),
-                        ],
-                    )?;
-                    eprintln!(
-                        "Previous attempt stopped before publication; updating the branch before capturing the current edits."
-                    );
-                }
+                session.complete()?;
+                eprintln!("Previous attempt stopped; watching the current edits.");
             }
         }
     }
@@ -215,7 +189,7 @@ pub(super) fn run(
         .watch(&cwd, RecursiveMode::Recursive)
         .map_err(|e| Error::invalid(e.to_string()))?;
     eprintln!(
-        "Watching {name} in {} · publishes after {} quiet seconds · one batch at a time · Ctrl-C stops watching",
+        "Watching {name} in {} · runs after {} quiet seconds · one batch at a time · Ctrl-C stops watching",
         cwd.display(),
         quiet.as_secs()
     );
@@ -291,13 +265,10 @@ pub(super) fn run(
                 }
                 match state {
                     "succeeded" => {
-                        let merged = v["result"]["commit"].as_str().ok_or_else(|| {
-                            Error::invalid("Published run has no verified commit")
-                        })?;
-                        session.reconcile(merged)?;
+                        session.complete()?;
                         observed = session.capture(&machine)?.tree;
                         quiet_since = Instant::now();
-                        eprintln!("Published. Watching for the next batch.");
+                        eprintln!("Finished. Watching for the next batch.");
                     }
                     "pending" | "running" => {}
                     _ => {
@@ -349,7 +320,7 @@ pub(super) fn run(
             let batch = session.capture(&machine)?;
             if batch.tree != observed {
                 observed = batch.tree.clone();
-                // Rescans recover missed events without publishing immediately.
+                // Rescans recover missed events without running immediately.
                 if !events_since_scan {
                     quiet_since = Instant::now();
                 }

@@ -605,32 +605,25 @@ fn run_session(
         );
     }
     let cwd = if let Some(batch) = &d.run.watch {
-        watch::check_base(batch)?;
-        let path = ctx
-            .state
-            .join("job-worktrees")
-            .join(watch::branch(d).replace('/', "-"));
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        batch.prepare(&path, &watch::branch(d))?;
-        path
+        if crate::jobs::watch::git(&batch.checkout, &["symbolic-ref", "HEAD"])? != batch.branch {
+            return Err(replica::invalid(
+                "Watch checkout changed branches before the job started",
+            ));
+        }
+        batch.checkout.join(&batch.scope)
     } else {
         job_workspace(&config, &d.run.id)?
     };
     report.cwd = Some(cwd.to_string_lossy().into_owned());
     if d.run.snapshot.definition.harness == "hey-boss" {
-        let outcome = hey_boss_agent::run(
+        return hey_boss_agent::run(
             ctx,
             d,
             report,
             &cwd,
             input.as_deref(),
             &hey_boss_agent::binary()?,
-        )?;
-        return if d.run.watch.is_some() && outcome.0 == "succeeded" {
-            watch::published(ctx, d, report, &cwd)
-        } else {
-            Ok(outcome)
-        };
+        );
     }
     let provider: Provider = serde_json::from_value(json!(d.run.snapshot.definition.harness))?;
     let model = &d.run.snapshot.definition.model;
@@ -658,16 +651,6 @@ fn run_session(
     let instructions = Store::open(&ctx.path)?.job_instructions(&d.run.snapshot)?;
     let mut env = BTreeMap::new();
     env.insert("HEY_BOSS_JOB_RUN".into(), d.run.id.clone().into());
-    if let Some(batch) = &d.run.watch {
-        env.insert(
-            "HEY_BOSS_JOB_BASE".into(),
-            batch.branch.trim_start_matches("refs/heads/").into(),
-        );
-        env.insert(
-            "HEY_BOSS_JOB_DELIVERY".into(),
-            watch::delivery(ctx, d)?.into(),
-        );
-    }
     env.insert(
         "HEY_BOSS_ISSUE_PROJECT".into(),
         d.run.snapshot.project_id.clone().into(),
@@ -758,9 +741,6 @@ fn run_session(
                     .map(|s| s.id)
                     .or(report.session_id.take());
                 stop_agent(&mut agent)?;
-                if status == TurnStatus::Completed && d.run.watch.is_some() {
-                    return watch::published(ctx, d, report, &cwd);
-                }
                 return Ok(match status {
                     TurnStatus::Completed => ("succeeded".into(), None),
                     TurnStatus::Interrupted => (
@@ -1045,8 +1025,6 @@ mod command;
 
 #[path = "job_hey_boss.rs"]
 mod hey_boss_agent;
-#[path = "job_watch.rs"]
-mod watch;
 
 #[path = "job_script.rs"]
 mod script;

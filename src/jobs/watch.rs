@@ -1,4 +1,4 @@
-//! Immutable Git batches and recoverable branch updates under one checkout lock.
+//! Debounced Git changes and recoverable branch updates under one checkout lock.
 use crate::issues::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -41,9 +41,6 @@ pub struct Batch {
     pub index: String,
 }
 impl Batch {
-    pub fn branch_name(&self) -> String {
-        format!("publish/{}-{}", &self.head[..12], &self.tree[..12])
-    }
     pub fn validate(&self) -> Result<()> {
         for oid in [&self.head, &self.tree, &self.index] {
             if ![40, 64].contains(&oid.len()) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -60,58 +57,6 @@ impl Batch {
         {
             return Err(Error::invalid("Invalid watch checkout, scope or branch"));
         }
-        Ok(())
-    }
-    pub fn prepare(&self, path: &Path, branch: &str) -> Result<()> {
-        self.validate()?;
-        git(
-            &self.checkout,
-            &[
-                "config",
-                &format!("branch.{branch}.gh-merge-base"),
-                self.branch
-                    .strip_prefix("refs/heads/")
-                    .ok_or_else(|| Error::invalid("Invalid watch branch"))?,
-            ],
-        )?;
-        if path.exists() {
-            if git(
-                path,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )? != git(
-                &self.checkout,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )? {
-                return Err(Error::conflict(
-                    "Publishing worktree belongs to another repository",
-                ));
-            }
-            if git(path, &["symbolic-ref", "HEAD"])? != format!("refs/heads/{branch}") {
-                return Err(Error::conflict(
-                    "Publishing worktree changed branches; inspect it before retrying",
-                ));
-            }
-            git(path, &["merge-base", "--is-ancestor", &self.head, "HEAD"])?;
-            return Ok(());
-        }
-        git(
-            &self.checkout,
-            &["cat-file", "-e", &format!("{}^{{commit}}", self.head)],
-        )?;
-        if git(
-            &self.checkout,
-            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-        )
-        .is_ok()
-        {
-            git(&self.checkout, &["worktree", "add", utf8(path)?, branch])?;
-            return Ok(());
-        }
-        git(
-            &self.checkout,
-            &["worktree", "add", "-b", branch, utf8(path)?, &self.head],
-        )?;
-        git(path, &["read-tree", "--reset", "-u", &self.tree])?;
         Ok(())
     }
 }
@@ -147,13 +92,6 @@ fn staged_digest(root: &Path) -> Result<String> {
     }
     Ok(digest(&out.stdout))
 }
-fn index_bytes(path: &Path) -> Result<Vec<u8>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e.into()),
-    }
-}
 fn index_git(root: &Path, index: &Path, args: &[&str]) -> Result<()> {
     let out = Command::new("git")
         .current_dir(root)
@@ -172,9 +110,6 @@ pub struct Pending {
     pub key: String,
     pub batch: Batch,
     pub run: Option<String>,
-    // Journal the exact index before advancing HEAD, so interruption is recoverable.
-    pub merged: Option<String>,
-    pub next_index: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct SavedEdits {
@@ -188,7 +123,6 @@ pub struct Session {
     pub scope: String,
     pub state: PathBuf,
     pub pending: Option<Pending>,
-    index: PathBuf,
     _lock: fs::File,
 }
 impl Session {
@@ -282,7 +216,7 @@ impl Session {
         eprintln!("Restored local edits, staging, and untracked files.");
         Ok(())
     }
-    /// Fetch before moving files. Publishing owns this checkout until reconciliation.
+    /// Fetch before moving files. Leave the checkout alone while a job is pending.
     pub fn sync_branch(&self, branch: &str, pull: bool) -> Result<bool> {
         validate_branch(branch)?;
         if self.pending.is_some() {
@@ -311,7 +245,7 @@ impl Session {
                 .stdin(std::process::Stdio::null())
                 .output()?;
             if !out.status.success() {
-                // Do not publish a batch on the wrong branch after a failed fetch.
+                // Do not run a job on the wrong branch after a failed fetch.
                 if previous != branch {
                     return Err(Error::conflict(format!(
                         "Could not fetch {branch}; checkout remains on {previous}. Local edits are unchanged: {}",
@@ -497,16 +431,11 @@ impl Session {
                 ));
             }
         }
-        let index = PathBuf::from(git(
-            &root,
-            &["rev-parse", "--path-format=absolute", "--git-path", "index"],
-        )?);
         Ok(Self {
             root,
             scope,
             state,
             pending,
-            index,
             _lock: lock,
         })
     }
@@ -610,8 +539,6 @@ impl Session {
             key,
             batch,
             run: None,
-            merged: None,
-            next_index: None,
         })?;
         if let Some(tree) = previous_tree {
             git(
@@ -621,68 +548,11 @@ impl Session {
         }
         Ok(())
     }
-    pub fn reconcile(&mut self, merged: &str) -> Result<()> {
-        let mut pending = self
+    pub fn complete(&mut self) -> Result<()> {
+        let pending = self
             .pending
-            .clone()
+            .as_ref()
             .ok_or_else(|| Error::invalid("No pending batch"))?;
-        let b = &pending.batch;
-        if git(&self.root, &["rev-parse", &format!("{merged}^{{tree}}")])? != b.tree {
-            return Err(Error::conflict(
-                "Published changes include upstream edits; reconcile this checkout before starting another batch",
-            ));
-        }
-        if git(&self.root, &["symbolic-ref", "HEAD"])? != b.branch {
-            return Err(Error::conflict(
-                "Checkout branch changed while publishing; source files were preserved",
-            ));
-        }
-        let head = git(&self.root, &["rev-parse", "HEAD"])?;
-        let current = index_bytes(&self.index)?;
-        // If HEAD advanced but the process died before installing the index, finish its journal.
-        if head == merged && pending.merged.as_deref() == Some(merged) {
-            if staged_digest(&self.root)? == b.index {
-                let next = fs::read(self.state.join("next-index"))?;
-                if pending.next_index.as_deref() != Some(&digest(&next)) {
-                    return Err(Error::conflict("Watch index journal changed"));
-                }
-                self.install_index(&current, &next, None)?;
-            } else if pending.next_index.as_deref() != Some(&digest(&current)) {
-                return Err(Error::conflict(
-                    "Index changed during interrupted reconciliation; source files were preserved",
-                ));
-            }
-        } else {
-            if head != b.head || staged_digest(&self.root)? != b.index {
-                return Err(Error::conflict(
-                    "HEAD or staging changed while publishing; source files were preserved",
-                ));
-            }
-            let next = self.state.join("next-index");
-            if current.is_empty() {
-                let _ = fs::remove_file(&next);
-            } else {
-                fs::write(&next, &current)?;
-            }
-            index_git(
-                &self.root,
-                &next,
-                &["reset", merged, "--", &self.pathspec()],
-            )?;
-            let bytes = fs::read(&next)?;
-            fs::File::open(&next)?.sync_all()?;
-            pending.merged = Some(merged.into());
-            pending.next_index = Some(digest(&bytes));
-            self.save(pending.clone())?;
-            self.install_index(
-                &current,
-                &bytes,
-                Some((&pending.batch.branch, merged, &pending.batch.head)),
-            )?;
-        }
-        fs::remove_file(self.state.join("pending.json"))?;
-        self.pending = None;
-        let _ = fs::remove_file(self.state.join("next-index"));
         git(
             &self.root,
             &[
@@ -691,54 +561,9 @@ impl Session {
                 &format!("refs/hey-boss/watch/{}", pending.batch.tree),
             ],
         )?;
-        let published = format!("refs/heads/{}", pending.batch.branch_name());
-        if let Ok(commit) = git(&self.root, &["rev-parse", "--verify", &published]) {
-            if git(&self.root, &["rev-parse", &format!("{commit}^{{tree}}")])? == pending.batch.tree
-            {
-                git(&self.root, &["update-ref", "-d", &published, &commit])?;
-                let _ = git(
-                    &self.root,
-                    &[
-                        "config",
-                        "--remove-section",
-                        &format!("branch.{}", pending.batch.branch_name()),
-                    ],
-                );
-            }
-        }
+        fs::remove_file(self.state.join("pending.json"))?;
+        self.pending = None;
         Ok(())
-    }
-    fn install_index(
-        &self,
-        expected: &[u8],
-        next: &[u8],
-        advance: Option<(&str, &str, &str)>,
-    ) -> Result<()> {
-        let path = self.index.with_extension("lock");
-        let mut lock = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-            .map_err(|e| Error::conflict(format!("Cannot lock Git index: {e}")))?;
-        let result = (|| -> Result<()> {
-            if index_bytes(&self.index)? != expected {
-                return Err(Error::conflict(
-                    "Git index changed; source files were preserved",
-                ));
-            }
-            lock.write_all(next)?;
-            lock.sync_all()?;
-            if let Some((branch, merged, old)) = advance {
-                git(&self.root, &["update-ref", branch, merged, old])?;
-            }
-            fs::rename(&path, &self.index)?;
-            fs::File::open(self.index.parent().unwrap())?.sync_all()?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(path);
-        }
-        result
     }
     pub fn relevant(&self, paths: &[PathBuf]) -> bool {
         paths.iter().any(|p| {
@@ -780,15 +605,8 @@ mod tests {
         git(root.path(), &["commit", "-m", "Initial"]).unwrap();
         root
     }
-    fn commit_tree(root: &Path, tree: &str, parent: &str) -> String {
-        git(
-            root,
-            &["commit-tree", tree, "-p", parent, "-m", "Published"],
-        )
-        .unwrap()
-    }
     #[test]
-    fn scoped_batch_preserves_new_edits_and_outside_staging_after_squash_merge() {
+    fn completion_preserves_new_edits_and_outside_staging() {
         let root = repo();
         fs::write(root.path().join("other"), "staged outside\n").unwrap();
         git(root.path(), &["add", "other"]).unwrap();
@@ -801,10 +619,15 @@ mod tests {
             git(root.path(), &["show", &format!("{}:other", b.tree)]).unwrap(),
             "outside"
         );
-        let merged = commit_tree(root.path(), &b.tree, &b.head);
         session.begin("docs", b.clone()).unwrap();
+        git(root.path(), &["add", "docs"]).unwrap();
+        git(
+            root.path(),
+            &["commit", "--only", "-m", "Docs", "--", "docs"],
+        )
+        .unwrap();
         fs::write(root.path().join("docs/a.md"), "newer edit\n").unwrap();
-        session.reconcile(&merged).unwrap();
+        session.complete().unwrap();
         assert_eq!(
             fs::read_to_string(root.path().join("docs/a.md")).unwrap(),
             "newer edit\n"
@@ -832,64 +655,37 @@ mod tests {
         assert!(files.contains("docs/b.md"));
         assert!(!files.contains("docs/a.md"));
         assert!(!files.contains("ignored/build"));
-        let work = root
-            .path()
-            .parent()
-            .unwrap()
-            .join(format!(".watch-tree-{}", &b.tree[..12]));
-        b.prepare(&work, "publish-fixture").unwrap();
-        assert!(work.join("docs/b.md").exists());
-        assert!(!work.join("docs/a.md").exists());
-        git(
-            root.path(),
-            &["worktree", "remove", "--force", utf8(&work).unwrap()],
-        )
-        .unwrap();
     }
     #[test]
-    fn staging_changes_and_second_watchers_are_rejected_without_touching_files() {
+    fn pending_batch_survives_restart_and_completion_leaves_staging_alone() {
         let root = repo();
         let mut session = Session::open(root.path()).unwrap();
         assert!(Session::open(&root.path().join("docs")).is_err());
         fs::write(root.path().join("docs/a.md"), "batch\n").unwrap();
-        let b = session.capture("machine").unwrap();
-        let merged = commit_tree(root.path(), &b.tree, &b.head);
-        session.begin("docs", b.clone()).unwrap();
-        git(root.path(), &["add", "docs/a.md"]).unwrap();
-        let before = fs::read(&session.index).unwrap();
-        assert!(session.reconcile(&merged).is_err());
-        assert_eq!(git(root.path(), &["rev-parse", "HEAD"]).unwrap(), b.head);
-        assert_eq!(before, fs::read(&session.index).unwrap());
-    }
-    #[test]
-    fn pending_batch_survives_restart_and_reconciliation_is_recoverable() {
-        let root = repo();
-        fs::write(root.path().join("docs/a.md"), "batch\n").unwrap();
-        let mut session = Session::open(root.path()).unwrap();
-        let b = session.capture("machine").unwrap();
-        session.begin("docs", b.clone()).unwrap();
+        let batch = session.capture("machine").unwrap();
+        session.begin("docs", batch.clone()).unwrap();
         drop(session);
         let mut session = Session::open(root.path()).unwrap();
-        let merged = commit_tree(root.path(), &b.tree, &b.head);
-        let next = session.state.join("next-index");
-        fs::copy(&session.index, &next).unwrap();
-        index_git(
-            &session.root,
-            &next,
-            &["reset", &merged, "--", &session.pathspec()],
-        )
-        .unwrap();
-        let mut p = session.pending.clone().unwrap();
-        p.merged = Some(merged.clone());
-        p.next_index = Some(digest(&fs::read(next).unwrap()));
-        session.save(p).unwrap();
-        git(root.path(), &["update-ref", &b.branch, &merged, &b.head]).unwrap();
-        session.reconcile(&merged).unwrap();
-        assert!(
-            git(root.path(), &["status", "--porcelain"])
-                .unwrap()
-                .is_empty()
+        assert_eq!(session.pending.as_ref().unwrap().batch, batch);
+        git(root.path(), &["add", "docs/a.md"]).unwrap();
+        let staged = staged_digest(root.path()).unwrap();
+        session.complete().unwrap();
+        assert_eq!(staged_digest(root.path()).unwrap(), staged);
+        assert_eq!(
+            git(root.path(), &["rev-parse", "HEAD"]).unwrap(),
+            batch.head
         );
+        assert_eq!(
+            fs::read_to_string(root.path().join("docs/a.md")).unwrap(),
+            "batch\n"
+        );
+        drop(session);
+        let mut session = Session::open(root.path()).unwrap();
+        assert!(session.pending.is_none());
+        let next = session.capture("machine").unwrap();
+        assert!(session.dirty(&next).unwrap());
+        session.begin("docs", next).unwrap();
+        assert!(session.pending.is_some());
     }
     fn pull_pair() -> (tempfile::TempDir, tempfile::TempDir) {
         let upstream = repo();
@@ -949,7 +745,7 @@ mod tests {
         assert!(!session.sync_branch("main", true).unwrap());
     }
     #[test]
-    fn auto_pull_preserves_edits_and_waits_for_persisted_publishing_batches() {
+    fn auto_pull_preserves_edits_and_waits_for_persisted_batches() {
         let (upstream, checkout) = pull_pair();
         fs::write(upstream.path().join("docs/a.md"), "upstream update\n").unwrap();
         git(upstream.path(), &["commit", "-am", "Upstream update"]).unwrap();

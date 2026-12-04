@@ -124,7 +124,7 @@ impl Agent {
             send(json!({"type":"agent_start"}))
         }
         self.delta(text);
-        if let Some(program) = setting("JOB_PUBLISH") {
+        if let Some(program) = setting("JOB_ACTION") {
             assert!(
                 Command::new(program)
                     .stdout(Stdio::null())

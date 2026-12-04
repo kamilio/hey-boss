@@ -117,6 +117,10 @@ For a live log in scripts, use `hey-boss workers watch --json --count 3` for thr
 
 Native macOS notifications and questions for coding agents. Short updates stack by project; Read update opens a Markdown preview. Rust library and CLI, Swift/AppKit daemon, SQLite history. No Python or Electron.
 
+`hey-boss job watch NAME` runs the saved prompt in the watched directory after
+five quiet minutes, one job at a time. The default prompt commits changes in place.
+Auto-pull runs between jobs; publishing and PRs depend on the saved prompt.
+
 Notification commands (`alert`, `update`, `ask`, `prompt`, and `approval`) infer the
 project from the Git repository or current directory, just like issue commands.
 `--title` is required; `--project` optionally selects a full project ID or an

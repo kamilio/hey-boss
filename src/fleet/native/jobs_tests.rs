@@ -2003,9 +2003,9 @@ fn watch_batches_dispatch_without_workers_only_to_the_initiating_capable_machine
 }
 
 #[test]
-fn watch_agent_publishes_snapshot_and_acknowledges_squash_merge_without_touching_new_edits() {
+fn watch_agent_commits_in_place_and_keeps_new_edits_for_the_next_batch() {
     if isolated(
-        "watch_agent_publishes_snapshot_and_acknowledges_squash_merge_without_touching_new_edits",
+        "watch_agent_commits_in_place_and_keeps_new_edits_for_the_next_batch",
         &[],
     ) {
         return;
@@ -2026,40 +2026,24 @@ fn watch_agent_publishes_snapshot_and_acknowledges_squash_merge_without_touching
     fs::write(f.root.join("docs/note.md"), "initial\n").unwrap();
     git(&f.root, &["add", "docs"]).unwrap();
     git(&f.root, &["commit", "-m", "Initial"]).unwrap();
-    let remote = f.root.join("remote.git");
-    git(&f.root, &["init", "--bare", remote.to_str().unwrap()]).unwrap();
-    git(
-        &f.root,
-        &["remote", "add", "origin", remote.to_str().unwrap()],
+    let program = f.root.join("commit-fixture");
+    fs::write(
+        &program,
+        r#"#!/bin/sh
+set -eu
+test "$PWD" = "$WATCH_SOURCE/docs"
+git add note.md
+git commit --only -m 'Commit documents' -- note.md
+printf 'newer edit\n' >> note.md
+"#,
     )
     .unwrap();
-    git(&f.root, &["push", "origin", "HEAD:release/docs"]).unwrap();
-    let bin = f.root.join("bin");
-    fs::create_dir(&bin).unwrap();
-    fs::write(bin.join("gh"),"#!/bin/sh\nif [ \"$1 $2\" = 'repo view' ]; then printf '%s' '{\"defaultBranchRef\":{\"name\":\"main\"}}'; else cat \"$WATCH_REPLY\"; fi\n").unwrap();
-    fs::set_permissions(bin.join("gh"), fs::Permissions::from_mode(0o755)).unwrap();
-    let publisher = f.root.join("publish-fixture");
-    fs::write(&publisher,r#"#!/bin/sh
-set -eu
-git commit -m 'Publish captured documents'
-head=$(git rev-parse HEAD)
-git push origin HEAD
-merged=$(git commit-tree HEAD^{tree} -p HEAD^ -m 'Squash documents')
-git push origin "$merged:refs/heads/release/docs"
-printf '[{"url":"https://github.com/example/docs/pull/1","state":"MERGED","headRefOid":"%s","mergeCommit":{"oid":"%s"},"baseRefName":"release/docs"}]' "$head" "$merged" > "$WATCH_REPLY"
-printf 'newer edit\n' > "$WATCH_SOURCE/docs/note.md"
-"#).unwrap();
-    fs::set_permissions(&publisher, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
     unsafe {
-        std::env::set_var(
-            "PATH",
-            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
-        );
-        std::env::set_var("WATCH_REPLY", f.root.join("reply.json"));
         std::env::set_var("WATCH_SOURCE", &f.root);
-        std::env::set_var("HEY_BOSS_FIXTURE_JOB_PUBLISH", &publisher);
+        std::env::set_var("HEY_BOSS_FIXTURE_JOB_ACTION", &program);
     }
-    let definition:Definition=serde_json::from_value(json!({"on_demand":true,"name":"Publish docs","timezone":"UTC","harness":"codex","model":"exact-model"})).unwrap();
+    let definition:Definition=serde_json::from_value(json!({"on_demand":true,"name":"Commit docs","timezone":"UTC","harness":"codex","model":"exact-model"})).unwrap();
     f.op(Operation::Create {
         id: "docs".into(),
         definition,
@@ -2068,39 +2052,58 @@ printf 'newer edit\n' > "$WATCH_SOURCE/docs/note.md"
     });
     fs::write(f.root.join("docs/note.md"), "captured batch\n").unwrap();
     let mut source = Session::open(&f.root.join("docs")).unwrap();
-    let batch = source.capture(&f.ctx.node).unwrap();
-    source.begin("docs", batch.clone()).unwrap();
-    let run = f.op(Operation::WatchRun {
-        id: "docs".into(),
-        batch,
-    })["run"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    f.store.assign_job(&run, &f.ctx.node, None).unwrap();
-    let d = f.store.job_dispatches(&f.ctx.node).unwrap().pop().unwrap();
-    receive(&f.ctx, &d, crate::jobs::watch::PROMPT).unwrap();
-    execute(&f.ctx, &d).unwrap();
-    let report = f.report(&d);
-    assert_eq!(report.state, "succeeded", "{report:?}");
-    assert!(report.reason.as_ref().unwrap().starts_with("Merged"));
-    assert!(!PathBuf::from(report.cwd.as_ref().unwrap()).exists());
-    f.store.accept_job_report(&f.ctx.node, &report).unwrap();
-    let result = report.result.unwrap();
-    source
-        .reconcile(result["commit"].as_str().unwrap())
-        .unwrap();
-    assert_eq!(
-        fs::read_to_string(f.root.join("docs/note.md")).unwrap(),
-        "newer edit\n"
-    );
-    assert_eq!(
-        git(&f.root, &["diff", "--name-only"]).unwrap(),
-        "docs/note.md"
-    );
-    assert!(
-        git(&f.root, &["diff", "--cached", "--name-only"])
+    let mut batch = source.capture(&f.ctx.node).unwrap();
+    for _ in 0..2 {
+        source.begin("docs", batch.clone()).unwrap();
+        let run = f.op(Operation::WatchRun {
+            id: "docs".into(),
+            batch,
+        })["run"]["id"]
+            .as_str()
             .unwrap()
-            .is_empty()
-    );
+            .to_owned();
+        f.store.assign_job(&run, &f.ctx.node, None).unwrap();
+        let d = f.store.job_dispatches(&f.ctx.node).unwrap().pop().unwrap();
+        receive(&f.ctx, &d, crate::jobs::watch::PROMPT).unwrap();
+        execute(&f.ctx, &d).unwrap();
+        let report = f.report(&d);
+        assert_eq!(report.state, "succeeded", "{report:?}");
+        assert_eq!(
+            PathBuf::from(report.cwd.as_ref().unwrap()),
+            f.root.join("docs")
+        );
+        assert_eq!(
+            git(&f.root, &["symbolic-ref", "--short", "HEAD"]).unwrap(),
+            "release/docs"
+        );
+        assert_eq!(
+            git(&f.root, &["worktree", "list", "--porcelain"])
+                .unwrap()
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1
+        );
+        f.store.accept_job_report(&f.ctx.node, &report).unwrap();
+        source.complete().unwrap();
+        assert_eq!(
+            fs::read_to_string(f.root.join("docs/note.md")).unwrap(),
+            format!(
+                "{}\nnewer edit\n",
+                git(&f.root, &["show", "HEAD:docs/note.md"]).unwrap()
+            )
+        );
+        assert_eq!(
+            git(&f.root, &["diff", "--name-only"]).unwrap(),
+            "docs/note.md"
+        );
+        assert!(
+            git(&f.root, &["diff", "--cached", "--name-only"])
+                .unwrap()
+                .is_empty()
+        );
+        let next = source.capture(&f.ctx.node).unwrap();
+        assert!(source.dirty(&next).unwrap());
+        batch = next;
+    }
 }

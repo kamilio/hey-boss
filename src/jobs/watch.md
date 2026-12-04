@@ -1,1 +1,1 @@
-Commit the changes, create a PR, and get it auto-merged.
+Commit the changes in place.
