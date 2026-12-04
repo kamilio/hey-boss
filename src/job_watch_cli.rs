@@ -74,6 +74,7 @@ pub(super) fn run(
     name: &str,
     quiet_override: Option<Duration>,
     auto_pull_override: bool,
+    branch_override: Option<&str>,
     instructions: Option<&Path>,
 ) -> Result<()> {
     if options.request_id.is_some() {
@@ -159,45 +160,41 @@ pub(super) fn run(
                 None,
             )?;
             if matches!(v["run"]["state"].as_str(), Some("failed" | "cancelled")) {
-                if hey_boss::jobs::watch::git(&session.root, &["rev-parse", "HEAD"])?
-                    != pending.batch.head
-                {
-                    let branch = format!("refs/heads/{}", pending.batch.branch_name());
-                    if hey_boss::jobs::watch::git(
-                        &session.root,
-                        &["rev-parse", "--verify", &branch],
-                    )
+                let branch = format!("refs/heads/{}", pending.batch.branch_name());
+                if hey_boss::jobs::watch::git(&session.root, &["rev-parse", "--verify", &branch])
                     .is_ok()
+                {
+                    if hey_boss::jobs::watch::git(&session.root, &["rev-parse", "HEAD"])?
+                        != pending.batch.head
                     {
                         return Err(Error::conflict(
                             "Checkout HEAD changed since the failed batch. Finish or reconcile its publication before retrying.",
                         ));
                     }
-                    let batch = session.capture(&machine)?;
-                    if session.dirty(&batch)? {
-                        session.begin(name, batch)?;
-                    } else {
-                        std::fs::remove_file(session.state.join("pending.json"))?;
-                        session.pending = None;
-                        hey_boss::jobs::watch::git(
-                            &session.root,
-                            &[
-                                "update-ref",
-                                "-d",
-                                &format!("refs/hey-boss/watch/{}", pending.batch.tree),
-                            ],
-                        )?;
-                    }
-                    eprintln!(
-                        "Capturing the current directory against its updated base; the previous attempt stopped before creating a publishing branch."
-                    );
-                } else {
                     session.begin(name, pending.batch)?;
                     eprintln!("Retrying the saved batch using its existing publishing branch.");
+                } else {
+                    std::fs::remove_file(session.state.join("pending.json"))?;
+                    session.pending = None;
+                    hey_boss::jobs::watch::git(
+                        &session.root,
+                        &[
+                            "update-ref",
+                            "-d",
+                            &format!("refs/hey-boss/watch/{}", pending.batch.tree),
+                        ],
+                    )?;
+                    eprintln!(
+                        "Previous attempt stopped before publication; updating the branch before capturing the current edits."
+                    );
                 }
             }
         }
     }
+    let branch = branch_override
+        .or_else(|| definition["job"]["snapshot"]["definition"]["branch"].as_str())
+        .unwrap_or("main");
+    session.sync_branch(branch, auto_pull)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     ctrlc::set_handler(move || stopped.store(true, Ordering::Relaxed))
@@ -227,9 +224,11 @@ pub(super) fn run(
     let mut observed = session.capture(&machine)?.tree;
     let mut status = String::new();
     let mut events_since_scan = false;
-    let mut last_pull = Instant::now() - Duration::from_secs(60);
+    let mut last_pull = Instant::now();
     if auto_pull {
-        eprintln!("Auto-pull enabled: rebase every minute while clean and idle.");
+        eprintln!(
+            "Auto-pull enabled: rebase {branch} every minute between batches, preserving local edits."
+        );
     }
     while !stop.load(Ordering::Relaxed) {
         let mut changed = overflow.swap(false, Ordering::Relaxed);
@@ -331,13 +330,21 @@ pub(super) fn run(
             });
             auto_pull =
                 auto_pull_override || saved["job"]["snapshot"]["definition"]["auto_pull"] == true;
-            if auto_pull && last_pull.elapsed() >= Duration::from_secs(60) {
+            let branch = branch_override
+                .or_else(|| saved["job"]["snapshot"]["definition"]["branch"].as_str())
+                .unwrap_or("main");
+            let pull = auto_pull
+                && (last_pull.elapsed() >= Duration::from_secs(60)
+                    || hey_boss::jobs::watch::git(
+                        &session.root,
+                        &["symbolic-ref", "--short", "HEAD"],
+                    )? != branch);
+            if pull {
                 last_pull = Instant::now();
-                if session.auto_pull()? {
-                    observed = session.capture(&machine)?.tree;
-                    quiet_since = Instant::now();
-                    eprintln!("Updated from upstream with git pull --rebase.");
-                }
+            }
+            if session.sync_branch(branch, pull)? {
+                observed = session.capture(&machine)?.tree;
+                quiet_since = Instant::now();
             }
             let batch = session.capture(&machine)?;
             if batch.tree != observed {

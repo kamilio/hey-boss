@@ -658,7 +658,11 @@ fn run_session(
     let instructions = Store::open(&ctx.path)?.job_instructions(&d.run.snapshot)?;
     let mut env = BTreeMap::new();
     env.insert("HEY_BOSS_JOB_RUN".into(), d.run.id.clone().into());
-    if d.run.watch.is_some() {
+    if let Some(batch) = &d.run.watch {
+        env.insert(
+            "HEY_BOSS_JOB_BASE".into(),
+            batch.branch.trim_start_matches("refs/heads/").into(),
+        );
         env.insert(
             "HEY_BOSS_JOB_DELIVERY".into(),
             watch::delivery(ctx, d)?.into(),

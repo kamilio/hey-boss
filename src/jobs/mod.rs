@@ -48,6 +48,9 @@ pub struct Definition {
     pub debounce_seconds: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_pull: bool,
+    /// Checkout and publication branch for watch jobs; defaults to main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<Directory>,
     pub name: String,
@@ -82,6 +85,14 @@ impl Definition {
     }
     pub fn validate(&self) -> Result<()> {
         identifier(&self.name, "job name", 256)?;
+        if let Some(branch) = &self.branch {
+            if !self.on_demand {
+                return Err(Error::invalid(
+                    "Branch is available on on-demand watch jobs",
+                ));
+            }
+            watch::validate_branch(branch)?;
+        }
         if self.auto_pull && !self.on_demand {
             return Err(Error::invalid(
                 "Auto-pull is available on on-demand watch jobs",

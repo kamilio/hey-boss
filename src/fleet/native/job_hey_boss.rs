@@ -47,7 +47,11 @@ pub(super) fn run(
         .env("HEY_BOSS_CLI_PATH", std::env::current_exe()?)
         .env("HEY_BOSS_JOB_RUN", &d.run.id)
         .env("HEY_BOSS_ISSUE_PROJECT", &d.run.snapshot.project_id);
-    if d.run.watch.is_some() {
+    if let Some(batch) = &d.run.watch {
+        cmd.env(
+            "HEY_BOSS_JOB_BASE",
+            batch.branch.trim_start_matches("refs/heads/"),
+        );
         cmd.env("HEY_BOSS_JOB_DELIVERY", super::watch::delivery(ctx, d)?);
     }
     if let Some(path) = input {

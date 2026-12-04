@@ -279,6 +279,11 @@ fn watch_job_editor_retains_on_demand_trigger_when_saving_prompt() {
             .unwrap(),
         false
     );
+    assert_eq!(
+        page.eval("document.querySelector('#job-branch').value")
+            .unwrap(),
+        "main"
+    );
     page.eval("document.querySelector('#job-debounce').value='0'")
         .unwrap();
     assert_eq!(
@@ -286,7 +291,7 @@ fn watch_job_editor_retains_on_demand_trigger_when_saving_prompt() {
             .unwrap(),
         false
     );
-    page.eval("document.querySelector('#job-name').value='Publish notes';document.querySelector('#job-debounce').value='10';document.querySelector('#job-auto-pull').checked=true;document.querySelector('#job-save').click()").unwrap();
+    page.eval("document.querySelector('#job-branch').value='release/docs';document.querySelector('#job-name').value='Publish notes';document.querySelector('#job-debounce').value='10';document.querySelector('#job-auto-pull').checked=true;document.querySelector('#job-save').click()").unwrap();
     page.wait(
         "document.querySelector('.job-panel-subtitle')?.textContent.startsWith('Revision 2')",
     );
@@ -314,6 +319,11 @@ fn watch_job_editor_retains_on_demand_trigger_when_saving_prompt() {
         page.eval("document.querySelector('#job-auto-pull').checked")
             .unwrap(),
         true
+    );
+    assert_eq!(
+        page.eval("document.querySelector('#job-branch').value")
+            .unwrap(),
+        "release/docs"
     );
     for (width, label) in [(1280, "desktop"), (390, "phone")] {
         page.command(
@@ -504,6 +514,8 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
             "codex",
             "--debounce",
             "7m",
+            "--branch",
+            "main",
             "--auto-pull",
         ])
         .output()
@@ -611,7 +623,7 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
     );
     for message in [
         "Auto-pull failed; still watching, retrying in one minute",
-        "Updated from upstream with git pull --rebase.",
+        "Updated main from upstream with rebase.",
     ] {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(80);
         while !fs::read_to_string(&log).unwrap().contains(message) {
@@ -648,4 +660,106 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
         libc::kill(watcher.0.id() as i32, libc::SIGINT);
     }
     assert!(watcher.0.wait().unwrap().success());
+}
+
+#[test]
+#[ignore = "requires a built hey-boss CLI"]
+fn watch_cli_switches_and_announces_session_branch_without_changing_saved_branch() {
+    let f = fixture();
+    let project = "Watch branch QA";
+    f.init(project).unwrap();
+    let root = f.root.path().join("checkout");
+    fs::create_dir(&root).unwrap();
+    let git = |args: &[&str]| hey_boss::jobs::watch::git(&root, args).unwrap();
+    git(&["init", "-b", "main"]);
+    for (key, value) in [
+        ("user.name", "Fixture"),
+        ("user.email", "fixture@example.com"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", "/dev/null"),
+    ] {
+        git(&["config", key, value]);
+    }
+    fs::write(root.join("note.md"), "initial\n").unwrap();
+    git(&["add", "note.md"]);
+    git(&["commit", "-m", "Initial"]);
+    git(&["branch", "release/docs"]);
+    fs::write(root.join("note.md"), "local edit\n").unwrap();
+    let prompt = f.root.path().join("prompt.md");
+    fs::write(&prompt, include_str!("../../src/jobs/watch.md")).unwrap();
+    let output = f
+        .command(&[
+            "job",
+            "create",
+            "--id",
+            "docs",
+            "--project",
+            project,
+            "--name",
+            "Docs",
+            "--on-demand",
+            "--branch",
+            "main",
+            "--harness",
+            "codex",
+            "--instructions",
+            prompt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = f.root.path().join("watch.log");
+    let mut watcher = Service(
+        f.command(&[
+            "job",
+            "watch",
+            "docs",
+            "--project",
+            project,
+            "--branch",
+            "release/docs",
+        ])
+        .current_dir(&root)
+        .stdin(std::process::Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap(),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !fs::read_to_string(&log).unwrap().contains("Watching docs") {
+        assert!(
+            watcher.0.try_wait().unwrap().is_none(),
+            "{}",
+            fs::read_to_string(&log).unwrap()
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Watcher never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("Switched from main to release/docs.")
+    );
+    assert_eq!(git(&["symbolic-ref", "--short", "HEAD"]), "release/docs");
+    assert_eq!(
+        fs::read_to_string(root.join("note.md")).unwrap(),
+        "local edit\n"
+    );
+    unsafe {
+        libc::kill(watcher.0.id() as i32, libc::SIGINT);
+    }
+    assert!(watcher.0.wait().unwrap().success());
+    let output = f
+        .command(&["job", "view", "docs", "--project", project, "--json"])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["job"]["snapshot"]["definition"]["branch"], "main");
 }

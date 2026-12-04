@@ -1,4 +1,4 @@
-//! Immutable Git batches and clean, idle rebased pulls under one checkout lock.
+//! Immutable Git batches and recoverable branch updates under one checkout lock.
 use crate::issues::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -9,6 +9,23 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+
+pub fn validate_branch(branch: &str) -> Result<()> {
+    if branch.starts_with('-') || branch == "HEAD" || branch.starts_with("refs/") {
+        return Err(Error::invalid(
+            "Use a branch name such as main or release/docs",
+        ));
+    }
+    let out = Command::new("git")
+        .args(["check-ref-format", &format!("refs/heads/{branch}")])
+        .output()?;
+    if !out.status.success() {
+        return Err(Error::invalid(
+            "Use a branch name such as main or release/docs",
+        ));
+    }
+    Ok(())
+}
 
 pub const PROMPT: &str = include_str!("watch.md");
 
@@ -47,6 +64,16 @@ impl Batch {
     }
     pub fn prepare(&self, path: &Path, branch: &str) -> Result<()> {
         self.validate()?;
+        git(
+            &self.checkout,
+            &[
+                "config",
+                &format!("branch.{branch}.gh-merge-base"),
+                self.branch
+                    .strip_prefix("refs/heads/")
+                    .ok_or_else(|| Error::invalid("Invalid watch branch"))?,
+            ],
+        )?;
         if path.exists() {
             if git(
                 path,
@@ -149,6 +176,13 @@ pub struct Pending {
     pub merged: Option<String>,
     pub next_index: Option<String>,
 }
+#[derive(Serialize, Deserialize)]
+struct SavedEdits {
+    message: String,
+    oid: Option<String>,
+    restoring: bool,
+}
+
 pub struct Session {
     pub root: PathBuf,
     pub scope: String,
@@ -183,51 +217,243 @@ impl Session {
         }
         Ok(())
     }
-    /// Session owns the checkout lock. A submitted batch keeps this disabled
-    /// until the agent and publication have finished and the source is reconciled.
-    pub fn auto_pull(&self) -> Result<bool> {
+    fn write_saved_edits(&self, saved: &SavedEdits) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&self.state)?;
+        file.write_all(&serde_json::to_vec(saved)?)?;
+        file.as_file().sync_all()?;
+        file.persist(self.state.join("saved-edits.json"))
+            .map_err(|e| e.error)?;
+        fs::File::open(&self.state)?.sync_all()?;
+        Ok(())
+    }
+    fn restore_edits(&self) -> Result<()> {
+        let path = self.state.join("saved-edits.json");
+        let mut saved: SavedEdits = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        // The message is journaled before stash push, so a crash between saving
+        // the stash and recording its object ID still leaves a discoverable copy.
+        if saved.oid.is_none() {
+            saved.oid = git(&self.root, &["stash", "list", "--format=%H %gs"])?
+                .lines()
+                .find(|line| line.ends_with(&saved.message))
+                .and_then(|line| line.split_once(' ').map(|(oid, _)| oid.to_owned()));
+        }
+        let Some(oid) = saved.oid.clone() else {
+            fs::remove_file(path)?;
+            return Ok(());
+        };
+        let recovery = || {
+            Error::conflict(format!(
+                "Local edits are preserved in Git stash {oid}. Inspect Git status and resolve the interrupted update or restore conflict before restarting. Recovery record: {}. Remove that record only after the edits are restored; the backup is retained.",
+                path.display()
+            ))
+        };
+        if saved.restoring
+            || self.check_git_operation().is_err()
+            || !git(
+                &self.root,
+                &["status", "--porcelain", "--untracked-files=normal"],
+            )?
+            .is_empty()
+        {
+            return Err(recovery());
+        }
+        saved.restoring = true;
+        self.write_saved_edits(&saved)?;
+        if let Err(error) = git(&self.root, &["stash", "apply", "--index", &oid]) {
+            return Err(Error::conflict(format!(
+                "{}\n{}",
+                error.message,
+                recovery().message
+            )));
+        }
+        fs::remove_file(path)?;
+        // Never pop someone else's stash, including one created during the update.
+        let stashes = git(&self.root, &["stash", "list", "--format=%H %gd"])?;
+        if let Some(reference) = stashes.lines().find_map(|line| {
+            let (head, reference) = line.split_once(' ')?;
+            (head == oid).then_some(reference)
+        }) {
+            git(&self.root, &["stash", "drop", reference])?;
+        }
+        eprintln!("Restored local edits, staging, and untracked files.");
+        Ok(())
+    }
+    /// Fetch before moving files. Publishing owns this checkout until reconciliation.
+    pub fn sync_branch(&self, branch: &str, pull: bool) -> Result<bool> {
+        validate_branch(branch)?;
         if self.pending.is_some() {
             return Ok(false);
         }
+        self.restore_edits()?;
         self.check_git_operation()?;
-        if !git(
-            &self.root,
-            &["status", "--porcelain", "--untracked-files=normal"],
-        )?
-        .is_empty()
-        {
-            return Ok(false);
-        }
         let before = git(&self.root, &["rev-parse", "HEAD"])?;
-        let out = Command::new("git")
-            .current_dir(&self.root)
-            .args(["pull", "--rebase", "--no-autostash"])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .stdin(std::process::Stdio::null())
-            .output()?;
-        if !out.status.success() {
-            // Transport failures leave the checkout intact. Keep watching and let
-            // the caller's normal one-minute interval retry the pull.
-            if self.check_git_operation().is_ok()
-                && git(&self.root, &["rev-parse", "HEAD"])? == before
-                && git(
-                    &self.root,
-                    &["status", "--porcelain", "--untracked-files=normal"],
-                )?
-                .is_empty()
-            {
+        let previous = git(&self.root, &["symbolic-ref", "--short", "HEAD"])?;
+        let target = if pull {
+            let remote = git(
+                &self.root,
+                &["config", "--get", &format!("branch.{branch}.remote")],
+            )
+            .unwrap_or_else(|_| "origin".into());
+            let out = Command::new("git")
+                .current_dir(&self.root)
+                .args([
+                    "fetch",
+                    "--no-tags",
+                    "--",
+                    &remote,
+                    &format!("refs/heads/{branch}"),
+                ])
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(std::process::Stdio::null())
+                .output()?;
+            if !out.status.success() {
+                // Do not publish a batch on the wrong branch after a failed fetch.
+                if previous != branch {
+                    return Err(Error::conflict(format!(
+                        "Could not fetch {branch}; checkout remains on {previous}. Local edits are unchanged: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
+                }
                 eprintln!(
                     "Auto-pull failed; still watching, retrying in one minute: {}",
                     String::from_utf8_lossy(&out.stderr).trim()
                 );
                 return Ok(false);
             }
+            Some(git(&self.root, &["rev-parse", "FETCH_HEAD"])?)
+        } else {
+            None
+        };
+        if previous == branch
+            && target.as_ref().is_none_or(|head| {
+                git(&self.root, &["merge-base", "--is-ancestor", head, "HEAD"]).is_ok()
+            })
+        {
+            return Ok(false);
+        }
+        // Ignored files are intentionally outside the backup. Refuse an update
+        // that would replace one (including a whole ignored directory).
+        let destination = target.clone().unwrap_or_else(|| {
+            let local = format!("refs/heads/{branch}");
+            if git(&self.root, &["show-ref", "--verify", &local]).is_ok() {
+                local
+            } else {
+                format!("refs/remotes/origin/{branch}")
+            }
+        });
+        let ignored = git(
+            &self.root,
+            &[
+                "ls-files",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+                "-z",
+            ],
+        )?;
+        let tracked = git(
+            &self.root,
+            &["ls-tree", "-r", "--name-only", "-z", &destination],
+        )?;
+        if let Some(path) = ignored.split('\0').filter(|p| !p.is_empty()).find(|path| {
+            tracked.split('\0').any(|file| {
+                file == *path
+                    || (path.ends_with('/') && file.starts_with(path))
+                    || path.starts_with(&format!("{file}/"))
+            })
+        }) {
             return Err(Error::conflict(format!(
-                "Auto-pull stopped: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                "Branch update would overwrite ignored path {path}; local files were left unchanged."
             )));
         }
-        Ok(git(&self.root, &["rev-parse", "HEAD"])? != before)
+        if !git(
+            &self.root,
+            &["status", "--porcelain", "--untracked-files=normal"],
+        )?
+        .is_empty()
+        {
+            let mut saved = SavedEdits {
+                message: format!("hey-boss watch {}", crate::issues::worker::random_id()?),
+                oid: None,
+                restoring: false,
+            };
+            self.write_saved_edits(&saved)?;
+            git(
+                &self.root,
+                &[
+                    "stash",
+                    "push",
+                    "--include-untracked",
+                    "--message",
+                    &saved.message,
+                ],
+            )?;
+            saved.oid = Some(git(&self.root, &["rev-parse", "refs/stash"])?);
+            self.write_saved_edits(&saved)?;
+            eprintln!("Saved local edits temporarily while updating {branch}.");
+        }
+        let update = (|| -> Result<()> {
+            if previous != branch {
+                eprintln!("Switching from {previous} to {branch}.");
+                if git(
+                    &self.root,
+                    &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+                )
+                .is_err()
+                    && let Some(head) = &target
+                {
+                    git(
+                        &self.root,
+                        &["switch", "--no-overwrite-ignore", "-c", branch, head],
+                    )?;
+                } else {
+                    git(
+                        &self.root,
+                        &["switch", "--no-overwrite-ignore", "--", branch],
+                    )?;
+                }
+                eprintln!("Switched from {previous} to {branch}.");
+            }
+            if let Some(head) = &target {
+                git(
+                    &self.root,
+                    &[
+                        "-c",
+                        "rebase.updateRefs=false",
+                        "rebase",
+                        "--no-autostash",
+                        head,
+                    ],
+                )?;
+                eprintln!("Updated {branch} from upstream with rebase.");
+            }
+            Ok(())
+        })();
+        if let Err(error) = update {
+            // A failed rebase must not strand the user's edits behind the backup.
+            if self.check_git_operation().is_err() {
+                git(&self.root, &["rebase", "--abort"])?;
+            }
+            if git(&self.root, &["symbolic-ref", "--short", "HEAD"])? != previous {
+                git(
+                    &self.root,
+                    &["switch", "--no-overwrite-ignore", "--", &previous],
+                )?;
+                eprintln!("Returned to {previous} after the failed update.");
+            }
+            self.restore_edits()?;
+            return Err(Error::conflict(format!(
+                "Branch update stopped; local edits were preserved: {}",
+                error.message
+            )));
+        }
+        self.restore_edits()?;
+        Ok(previous != branch || git(&self.root, &["rev-parse", "HEAD"])? != before)
     }
     pub fn open(cwd: &Path) -> Result<Self> {
         let root = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?).canonicalize()?;
@@ -686,7 +912,7 @@ mod tests {
         git(checkout.path(), &["commit", "-am", "Local commit"]).unwrap();
         git(checkout.path(), &["config", "pull.ff", "only"]).unwrap();
         let session = Session::open(&checkout.path().join("docs")).unwrap();
-        assert!(session.auto_pull().unwrap());
+        assert!(session.sync_branch("main", true).unwrap());
         assert_eq!(
             git(checkout.path(), &["rev-parse", "HEAD^"]).unwrap(),
             upstream_head
@@ -704,37 +930,43 @@ mod tests {
             "local commit\n"
         );
         assert!(!session.dirty(&session.capture("machine").unwrap()).unwrap());
-        assert!(!session.auto_pull().unwrap());
+        assert!(!session.sync_branch("main", true).unwrap());
     }
     #[test]
-    fn auto_pull_waits_for_all_edits_and_persisted_publishing_batches() {
+    fn auto_pull_preserves_edits_and_waits_for_persisted_publishing_batches() {
         let (upstream, checkout) = pull_pair();
         fs::write(upstream.path().join("docs/a.md"), "upstream update\n").unwrap();
         git(upstream.path(), &["commit", "-am", "Upstream update"]).unwrap();
-        let head = git(checkout.path(), &["rev-parse", "HEAD"]).unwrap();
         let mut session = Session::open(&checkout.path().join("docs")).unwrap();
-        git(checkout.path(), &["config", "rebase.autoStash", "true"]).unwrap();
-        fs::write(checkout.path().join("other"), "outside watched scope\n").unwrap();
-        assert!(!session.auto_pull().unwrap());
+        fs::write(checkout.path().join("other"), "staged edit\n").unwrap();
         git(checkout.path(), &["add", "other"]).unwrap();
-        assert!(!session.auto_pull().unwrap());
-        git(
-            checkout.path(),
-            &["restore", "--staged", "--worktree", "other"],
-        )
-        .unwrap();
+        fs::write(checkout.path().join("other"), "staged and unstaged edit\n").unwrap();
         fs::write(checkout.path().join("new-file"), "untracked\n").unwrap();
-        assert!(!session.auto_pull().unwrap());
-        fs::remove_file(checkout.path().join("new-file")).unwrap();
+        let staged = git(checkout.path(), &["diff", "--cached"]).unwrap();
+        let unstaged = git(checkout.path(), &["diff"]).unwrap();
+        assert!(session.sync_branch("main", true).unwrap());
+        assert_eq!(git(checkout.path(), &["diff", "--cached"]).unwrap(), staged);
+        assert_eq!(git(checkout.path(), &["diff"]).unwrap(), unstaged);
+        assert_eq!(
+            fs::read_to_string(checkout.path().join("new-file")).unwrap(),
+            "untracked\n"
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.path().join("docs/a.md")).unwrap(),
+            "upstream update\n"
+        );
+        assert!(git(checkout.path(), &["stash", "list"]).unwrap().is_empty());
         session
             .begin("docs", session.capture("machine").unwrap())
             .unwrap();
-        assert!(!session.auto_pull().unwrap());
+        fs::write(upstream.path().join("docs/a.md"), "next update\n").unwrap();
+        git(upstream.path(), &["commit", "-am", "Next update"]).unwrap();
+        let head = git(checkout.path(), &["rev-parse", "HEAD"]).unwrap();
+        assert!(!session.sync_branch("main", true).unwrap());
         drop(session);
         let session = Session::open(&checkout.path().join("docs")).unwrap();
-        assert!(!session.auto_pull().unwrap());
+        assert!(!session.sync_branch("main", true).unwrap());
         assert_eq!(git(checkout.path(), &["rev-parse", "HEAD"]).unwrap(), head);
-        assert!(git(checkout.path(), &["stash", "list"]).unwrap().is_empty());
     }
     #[test]
     fn auto_pull_survives_ssh_failure_and_retries_without_changing_the_checkout() {
@@ -762,7 +994,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(!session.auto_pull().unwrap());
+        assert!(!session.sync_branch("main", true).unwrap());
         assert_eq!(session.capture("machine").unwrap(), before);
         assert!(!session.dirty(&before).unwrap());
         assert!(session.pending.is_none());
@@ -776,7 +1008,7 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(session.auto_pull().unwrap());
+        assert!(session.sync_branch("main", true).unwrap());
         assert_eq!(
             git(checkout.path(), &["rev-parse", "HEAD"]).unwrap(),
             git(upstream.path(), &["rev-parse", "HEAD"]).unwrap()
@@ -784,45 +1016,231 @@ mod tests {
         assert!(!session.dirty(&session.capture("machine").unwrap()).unwrap());
     }
     #[test]
-    fn auto_pull_reports_conflicts_without_discarding_the_rebase() {
+    fn failed_rebase_restores_local_edits_and_original_commit() {
         let (upstream, checkout) = pull_pair();
         fs::write(upstream.path().join("docs/a.md"), "upstream version\n").unwrap();
         git(upstream.path(), &["commit", "-am", "Upstream update"]).unwrap();
         fs::write(checkout.path().join("docs/a.md"), "local version\n").unwrap();
         git(checkout.path(), &["commit", "-am", "Local update"]).unwrap();
-        let head = git(checkout.path(), &["rev-parse", "HEAD"]).unwrap();
+        fs::write(checkout.path().join("other"), "unsaved edit\n").unwrap();
+        let session = Session::open(checkout.path()).unwrap();
+        let before = session.capture("machine").unwrap();
+        assert!(
+            session
+                .sync_branch("main", true)
+                .unwrap_err()
+                .message
+                .contains("local edits were preserved")
+        );
+        assert_eq!(session.capture("machine").unwrap(), before);
+        session.check_git_operation().unwrap();
+        assert!(git(checkout.path(), &["stash", "list"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn switching_branch_keeps_old_commits_and_restores_edits_on_updated_main() {
+        let (upstream, checkout) = pull_pair();
+        git(checkout.path(), &["switch", "-c", "old-topic"]).unwrap();
+        fs::write(checkout.path().join("topic"), "old commit\n").unwrap();
+        git(checkout.path(), &["add", "topic"]).unwrap();
+        git(checkout.path(), &["commit", "-m", "Topic commit"]).unwrap();
+        let topic = git(checkout.path(), &["rev-parse", "HEAD"]).unwrap();
+        fs::write(checkout.path().join("other"), "local edit\n").unwrap();
+        git(checkout.path(), &["add", "other"]).unwrap();
+        fs::write(checkout.path().join("new-file"), "untracked\n").unwrap();
+        fs::write(upstream.path().join("docs/a.md"), "new main\n").unwrap();
+        git(upstream.path(), &["commit", "-am", "Main update"]).unwrap();
+        let session = Session::open(checkout.path()).unwrap();
+        assert!(session.sync_branch("main", true).unwrap());
+        assert_eq!(
+            git(checkout.path(), &["symbolic-ref", "--short", "HEAD"]).unwrap(),
+            "main"
+        );
+        assert_eq!(
+            git(checkout.path(), &["rev-parse", "old-topic"]).unwrap(),
+            topic
+        );
+        assert!(!checkout.path().join("topic").exists());
+        assert_eq!(
+            git(checkout.path(), &["diff", "--cached", "--name-only"]).unwrap(),
+            "other"
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.path().join("new-file")).unwrap(),
+            "untracked\n"
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.path().join("docs/a.md")).unwrap(),
+            "new main\n"
+        );
+    }
+
+    #[test]
+    fn restore_conflict_keeps_backup_and_prevents_a_second_application() {
+        let (upstream, checkout) = pull_pair();
+        fs::write(upstream.path().join("docs/a.md"), "upstream version\n").unwrap();
+        git(upstream.path(), &["commit", "-am", "Upstream update"]).unwrap();
+        fs::write(checkout.path().join("docs/a.md"), "uncommitted version\n").unwrap();
+        fs::write(checkout.path().join("new-file"), "untracked\n").unwrap();
         let session = Session::open(checkout.path()).unwrap();
         assert!(
             session
-                .auto_pull()
+                .sync_branch("main", true)
                 .unwrap_err()
                 .message
-                .contains("Auto-pull stopped")
+                .contains("preserved in Git stash")
         );
-        assert!(
-            !git(checkout.path(), &["ls-files", "--unmerged"])
-                .unwrap()
-                .is_empty()
-        );
-        assert!(session.auto_pull().is_err());
+        let saved: SavedEdits =
+            serde_json::from_slice(&fs::read(session.state.join("saved-edits.json")).unwrap())
+                .unwrap();
         assert_eq!(
-            git(checkout.path(), &["rev-parse", "ORIG_HEAD"]).unwrap(),
-            head
-        );
-        assert!(
-            Path::new(
-                &git(
-                    checkout.path(),
-                    &[
-                        "rev-parse",
-                        "--path-format=absolute",
-                        "--git-path",
-                        "rebase-merge"
-                    ]
-                )
-                .unwrap()
+            git(
+                checkout.path(),
+                &["show", &format!("{}:docs/a.md", saved.oid.unwrap())]
             )
-            .exists()
+            .unwrap(),
+            "uncommitted version"
         );
+        let status = git(checkout.path(), &["status", "--porcelain"]).unwrap();
+        drop(session);
+        let session = Session::open(checkout.path()).unwrap();
+        assert!(session.sync_branch("main", true).is_err());
+        assert_eq!(
+            git(checkout.path(), &["status", "--porcelain"]).unwrap(),
+            status
+        );
+    }
+
+    #[test]
+    fn interrupted_stash_is_found_and_restored_without_touching_existing_stashes() {
+        let (_upstream, checkout) = pull_pair();
+        fs::write(checkout.path().join("other"), "older stash\n").unwrap();
+        git(checkout.path(), &["stash", "push", "-m", "user stash"]).unwrap();
+        let older = git(checkout.path(), &["rev-parse", "refs/stash"]).unwrap();
+        fs::write(checkout.path().join("other"), "interrupted edit\n").unwrap();
+        let session = Session::open(checkout.path()).unwrap();
+        let saved = SavedEdits {
+            message: "hey-boss test interruption".into(),
+            oid: None,
+            restoring: false,
+        };
+        session.write_saved_edits(&saved).unwrap();
+        git(
+            checkout.path(),
+            &["stash", "push", "-u", "-m", &saved.message],
+        )
+        .unwrap();
+        drop(session);
+        let session = Session::open(checkout.path()).unwrap();
+        assert!(!session.sync_branch("main", true).unwrap());
+        assert_eq!(
+            fs::read_to_string(checkout.path().join("other")).unwrap(),
+            "interrupted edit\n"
+        );
+        assert_eq!(
+            git(checkout.path(), &["rev-parse", "refs/stash"]).unwrap(),
+            older
+        );
+        assert!(!session.state.join("saved-edits.json").exists());
+    }
+
+    #[test]
+    fn branch_override_is_fetched_even_with_a_single_branch_clone() {
+        let (upstream, checkout) = pull_pair();
+        git(upstream.path(), &["switch", "-c", "release/docs"]).unwrap();
+        fs::write(upstream.path().join("docs/a.md"), "release\n").unwrap();
+        git(upstream.path(), &["commit", "-am", "Release"]).unwrap();
+        git(
+            checkout.path(),
+            &["remote", "rename", "elsewhere", "origin"],
+        )
+        .unwrap();
+        git(
+            checkout.path(),
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/main:refs/remotes/origin/main",
+            ],
+        )
+        .unwrap();
+        let session = Session::open(checkout.path()).unwrap();
+        assert!(session.sync_branch("release/docs", true).unwrap());
+        assert_eq!(
+            git(checkout.path(), &["symbolic-ref", "--short", "HEAD"]).unwrap(),
+            "release/docs"
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.path().join("docs/a.md")).unwrap(),
+            "release\n"
+        );
+    }
+    #[test]
+    fn ignored_collision_stops_before_saving_or_overwriting_files() {
+        let (upstream, checkout) = pull_pair();
+        fs::write(checkout.path().join(".git/info/exclude"), "private\n").unwrap();
+        fs::write(checkout.path().join("private"), "local ignored data\n").unwrap();
+        fs::write(checkout.path().join("other"), "local edit\n").unwrap();
+        fs::write(upstream.path().join("private"), "remote tracked file\n").unwrap();
+        git(upstream.path(), &["add", "private"]).unwrap();
+        git(upstream.path(), &["commit", "-m", "Track file"]).unwrap();
+        let session = Session::open(checkout.path()).unwrap();
+        let before = session.capture("machine").unwrap();
+        assert!(
+            session
+                .sync_branch("main", true)
+                .unwrap_err()
+                .message
+                .contains("ignored path")
+        );
+        assert_eq!(session.capture("machine").unwrap(), before);
+        assert_eq!(
+            fs::read_to_string(checkout.path().join("private")).unwrap(),
+            "local ignored data\n"
+        );
+        assert!(git(checkout.path(), &["stash", "list"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_switch_restores_edits_and_missing_remote_branch_never_moves_them() {
+        let (upstream, checkout) = pull_pair();
+        git(checkout.path(), &["switch", "-c", "topic"]).unwrap();
+        let linked = tempfile::Builder::new()
+            .prefix(".watch-linked-")
+            .tempdir_in(".")
+            .unwrap();
+        git(
+            checkout.path(),
+            &["worktree", "add", utf8(linked.path()).unwrap(), "main"],
+        )
+        .unwrap();
+        fs::write(checkout.path().join("other"), "local edit\n").unwrap();
+        let session = Session::open(checkout.path()).unwrap();
+        let before = session.capture("machine").unwrap();
+        assert!(session.sync_branch("main", true).is_err());
+        assert_eq!(session.capture("machine").unwrap(), before);
+        assert!(git(checkout.path(), &["stash", "list"]).unwrap().is_empty());
+        assert!(session.sync_branch("missing", true).is_err());
+        assert_eq!(session.capture("machine").unwrap(), before);
+        drop(upstream);
+    }
+    #[test]
+    fn untracked_collision_keeps_both_versions_instead_of_overwriting() {
+        let (upstream, checkout) = pull_pair();
+        fs::write(upstream.path().join("new-file"), "remote data\n").unwrap();
+        git(upstream.path(), &["add", "new-file"]).unwrap();
+        git(upstream.path(), &["commit", "-m", "New file"]).unwrap();
+        fs::write(checkout.path().join("new-file"), "local data\n").unwrap();
+        let session = Session::open(checkout.path()).unwrap();
+        assert!(session.sync_branch("main", true).is_err());
+        assert_eq!(
+            fs::read_to_string(checkout.path().join("new-file")).unwrap(),
+            "remote data\n"
+        );
+        assert_eq!(
+            git(checkout.path(), &["show", "stash@{0}^3:new-file"]).unwrap(),
+            "local data"
+        );
+        assert!(session.state.join("saved-edits.json").is_file());
     }
 }

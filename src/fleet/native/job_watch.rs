@@ -27,19 +27,15 @@ fn gh(cwd: &Path, args: &[&str]) -> Result<Value> {
     }
     Ok(serde_json::from_slice(&output.stdout)?)
 }
-fn default_branch(cwd: &Path) -> Result<String> {
-    let value = gh(cwd, &["repo", "view", "--json", "defaultBranchRef"])?;
-    value["defaultBranchRef"]["name"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| replica::invalid("Repository has no default branch"))
-}
 fn fetched(cwd: &Path, reference: &str) -> Result<String> {
     git(cwd, &["fetch", "--no-tags", "origin", reference])?;
     Ok(git(cwd, &["rev-parse", "FETCH_HEAD"])?)
 }
 pub(super) fn check_base(batch: &crate::jobs::watch::Batch) -> Result<()> {
-    let default = default_branch(&batch.checkout)?;
+    let default = batch
+        .branch
+        .strip_prefix("refs/heads/")
+        .ok_or_else(|| replica::invalid("Invalid watch branch"))?;
     let remote = fetched(&batch.checkout, &format!("refs/heads/{default}"))?;
     if remote != batch.head
         && git(
@@ -48,7 +44,7 @@ pub(super) fn check_base(batch: &crate::jobs::watch::Batch) -> Result<()> {
         )? != batch.tree
     {
         return Err(replica::invalid(
-            "Watch checkout must start at the current remote default branch. Integrate upstream changes before publishing; source files were preserved.",
+            "Watch checkout must start at the current remote watch branch. Integrate upstream changes before publishing; source files were preserved.",
         ));
     }
     Ok(())
@@ -72,7 +68,10 @@ pub(super) fn published(
         ));
     }
     git(cwd, &["merge-base", "--is-ancestor", &batch.head, &commit])?;
-    let default = default_branch(cwd)?;
+    let default = batch
+        .branch
+        .strip_prefix("refs/heads/")
+        .ok_or_else(|| replica::invalid("Invalid watch branch"))?;
     let remote = fetched(cwd, &format!("refs/heads/{default}"))?;
     let prs = gh(
         cwd,
@@ -95,15 +94,15 @@ pub(super) fn published(
         cleanup(batch, cwd)?;
         return Ok((
             "succeeded".into(),
-            Some("Published to the default branch".into()),
+            Some("Published to the watch branch".into()),
         ));
     }
     let pr = pr.ok_or_else(|| {
-        replica::invalid("No PR or default-branch publication found for this batch")
+        replica::invalid("No PR or watch-branch publication found for this batch")
     })?;
     if pr["headRefOid"] != commit || pr["baseRefName"] != default {
         return Err(replica::invalid(
-            "PR does not contain this batch on the default base",
+            "PR does not contain this batch on the watch branch",
         ));
     }
     let url = pr["url"]

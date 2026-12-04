@@ -167,6 +167,7 @@ fn definition() -> Definition {
         on_demand: false,
         debounce_seconds: None,
         auto_pull: false,
+        branch: None,
         directory: None,
         name: "Schedule fixture".into(),
         cron: "0 * * * *".into(),
@@ -1233,6 +1234,7 @@ fn calendar_keeps_history_snapshots_and_actual_times_after_edit_pause_delete() {
                 on_demand: false,
                 debounce_seconds: None,
                 auto_pull: false,
+                branch: None,
                 name: "Changed".into(),
                 cron: "0 8 * * *".into(),
                 ..definition()
@@ -1794,6 +1796,9 @@ fn watch_debounce_setting_is_validated_and_revisioned() {
             .get("debounce_seconds")
             .is_none()
     );
+    d.branch = Some("main".into());
+    assert!(d.validate().is_err());
+    d.branch = None;
     d.auto_pull = true;
     assert!(d.validate().is_err());
     d.auto_pull = false;
@@ -1802,6 +1807,18 @@ fn watch_debounce_setting_is_validated_and_revisioned() {
     d.on_demand = true;
     d.auto_pull = true;
     d.cron.clear();
+    for branch in [
+        "",
+        "--detach",
+        "HEAD",
+        "../main",
+        "bad branch",
+        "refs/heads/main",
+    ] {
+        d.branch = Some(branch.into());
+        assert!(d.validate().is_err(), "{branch}");
+    }
+    d.branch = Some("main".into());
     d.validate().unwrap();
     f.op(
         JobOperation::Create {
@@ -1816,6 +1833,7 @@ fn watch_debounce_setting_is_validated_and_revisioned() {
     d.debounce_seconds = Some(0);
     assert!(d.validate().is_err());
     d.debounce_seconds = Some(600);
+    d.branch = Some("release/docs".into());
     d.auto_pull = false;
     f.op(
         JobOperation::Edit {
@@ -1856,4 +1874,9 @@ fn watch_debounce_setting_is_validated_and_revisioned() {
         .unwrap();
     assert_eq!(original["snapshot"]["definition"]["debounce_seconds"], 420);
     assert_eq!(original["snapshot"]["definition"]["auto_pull"], true);
+    assert_eq!(original["snapshot"]["definition"]["branch"], "main");
+    assert_eq!(
+        current["job"]["snapshot"]["definition"]["branch"],
+        "release/docs"
+    );
 }

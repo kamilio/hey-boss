@@ -36,6 +36,9 @@ struct Fields {
     /// Save automatic rebased pulls while this watch job is clean and idle.
     #[arg(long, help_heading = "When")]
     auto_pull: bool,
+    /// Checkout and publication branch for watch jobs (default: main).
+    #[arg(long, help_heading = "When")]
+    branch: Option<String>,
     #[arg(long)]
     name: String,
     /// Quoted five-field schedule, e.g. '0 9 * * *'. Pair with --timezone.
@@ -124,6 +127,7 @@ impl Fields {
             on_demand: self.on_demand,
             debounce_seconds: self.debounce.map(|duration| duration.as_secs()),
             auto_pull: self.auto_pull,
+            branch: self.branch.clone(),
             name: self.name.clone(),
             directory: self
                 .directory
@@ -190,6 +194,9 @@ enum Action {
         /// Enable automatic rebased pulls for this session without changing the saved setting.
         #[arg(long)]
         auto_pull: bool,
+        /// Override the saved watch branch for this session (default: main).
+        #[arg(long)]
+        branch: Option<String>,
         /// Prompt for a new job; existing jobs retain their saved instructions.
         #[arg(long)]
         instructions: Option<PathBuf>,
@@ -300,6 +307,7 @@ pub fn run(options: &Options) -> Result<()> {
             name,
             debounce,
             auto_pull,
+            branch,
             instructions,
         } => {
             return watch::run(
@@ -307,6 +315,7 @@ pub fn run(options: &Options) -> Result<()> {
                 name,
                 *debounce,
                 *auto_pull,
+                branch.as_deref(),
                 instructions.as_deref(),
             );
         }
@@ -573,10 +582,11 @@ fn print_job(job: &Value) {
         }
     );
     if d["on_demand"] == true {
+        println!("  Branch: {}", d["branch"].as_str().unwrap_or("main"));
         println!(
             "  Auto-pull: {}",
             if d["auto_pull"] == true {
-                "enabled · rebase while clean and idle"
+                "enabled · rebase and restore local edits"
             } else {
                 "disabled"
             }

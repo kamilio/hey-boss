@@ -29,6 +29,7 @@ fn check_non_target_observations(observation_state: &str) {
                 on_demand: false,
                 debounce_seconds: None,
                 auto_pull: false,
+                branch: None,
                 directory: None,
                 name: "Mac schedule".into(),
                 cron: "0 * * * *".into(),

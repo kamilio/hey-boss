@@ -317,6 +317,7 @@ impl Fixture {
                 on_demand: false,
                 debounce_seconds: None,
                 auto_pull: false,
+                branch: None,
                 directory: None,
                 name: id.into(),
                 cron: "* * * * *".into(),
@@ -2012,7 +2013,7 @@ fn watch_agent_publishes_snapshot_and_acknowledges_squash_merge_without_touching
     use crate::jobs::watch::{Session, git};
     use std::os::unix::fs::PermissionsExt;
     let mut f = Fixture::new();
-    git(&f.root, &["init", "-b", "main"]).unwrap();
+    git(&f.root, &["init", "-b", "release/docs"]).unwrap();
     for (key, value) in [
         ("user.name", "Fixture"),
         ("user.email", "fixture@example.com"),
@@ -2032,7 +2033,7 @@ fn watch_agent_publishes_snapshot_and_acknowledges_squash_merge_without_touching
         &["remote", "add", "origin", remote.to_str().unwrap()],
     )
     .unwrap();
-    git(&f.root, &["push", "origin", "HEAD:main"]).unwrap();
+    git(&f.root, &["push", "origin", "HEAD:release/docs"]).unwrap();
     let bin = f.root.join("bin");
     fs::create_dir(&bin).unwrap();
     fs::write(bin.join("gh"),"#!/bin/sh\nif [ \"$1 $2\" = 'repo view' ]; then printf '%s' '{\"defaultBranchRef\":{\"name\":\"main\"}}'; else cat \"$WATCH_REPLY\"; fi\n").unwrap();
@@ -2044,8 +2045,8 @@ git commit -m 'Publish captured documents'
 head=$(git rev-parse HEAD)
 git push origin HEAD
 merged=$(git commit-tree HEAD^{tree} -p HEAD^ -m 'Squash documents')
-git push origin "$merged:refs/heads/main"
-printf '[{"url":"https://github.com/example/docs/pull/1","state":"MERGED","headRefOid":"%s","mergeCommit":{"oid":"%s"},"baseRefName":"main"}]' "$head" "$merged" > "$WATCH_REPLY"
+git push origin "$merged:refs/heads/release/docs"
+printf '[{"url":"https://github.com/example/docs/pull/1","state":"MERGED","headRefOid":"%s","mergeCommit":{"oid":"%s"},"baseRefName":"release/docs"}]' "$head" "$merged" > "$WATCH_REPLY"
 printf 'newer edit\n' > "$WATCH_SOURCE/docs/note.md"
 "#).unwrap();
     fs::set_permissions(&publisher, fs::Permissions::from_mode(0o755)).unwrap();

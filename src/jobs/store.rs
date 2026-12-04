@@ -567,6 +567,7 @@ impl Store {
                     on_demand: false,
                     debounce_seconds: None,
                     auto_pull: false,
+                    branch: None,
                     directory: None,
                     name: id.clone(),
                     cron: String::new(),
