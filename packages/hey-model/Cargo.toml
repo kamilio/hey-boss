@@ -1,0 +1,17 @@
+[package]
+name = "hey-model"
+version = "0.1.0"
+edition = "2024"
+description = "Small local open-weight classification API"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+llama-cpp-2 = { version = "0.1.161", default-features = false }
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync"] }
