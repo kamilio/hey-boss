@@ -150,6 +150,82 @@ fn yaml_comments_can_disable_the_egress_proxy_without_rewriting_the_file() {
     );
 }
 
+#[tokio::test]
+async fn startup_purges_only_proxy_managed_pi_configuration() {
+    for managed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("pi");
+        std::fs::create_dir(&agent).unwrap();
+        let catalog = if managed {
+            json!({"providers":{"hey-proxy":{"models":[]},"other":{}}})
+        } else {
+            json!({"providers":{"other":{}}})
+        };
+        let auth = json!({"vercel-ai-gateway":{"type":"api_key","key":"synthetic"}});
+        std::fs::write(agent.join("models.json"), catalog.to_string()).unwrap();
+        std::fs::write(agent.join("auth.json"), auth.to_string()).unwrap();
+        let config = dir.path().join("proxy.json");
+        std::fs::write(
+            &config,
+            json!({
+                "listen":"127.0.0.1:8080", "aliases":[{"from":"coding"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut child = cli(dir.path())
+            .env("PI_CODING_AGENT_DIR", &agent)
+            .arg("--config")
+            .arg(&config)
+            .args(["--listen", "127.0.0.1:0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        struct Stop(std::process::Child);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let _stop = Stop(child);
+        let first = lines.next().unwrap().unwrap();
+        let url = first.strip_prefix("hey-proxy listening on ").unwrap();
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+        assert!(
+            client
+                .get(format!("{url}/logs/api?local=true"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let read = |name| -> Value {
+            serde_json::from_slice(&std::fs::read(agent.join(name)).unwrap()).unwrap()
+        };
+        if managed {
+            assert_eq!(read("auth.json"), json!({}));
+            assert_eq!(
+                read("models.json")["providers"].as_object().unwrap().len(),
+                1
+            );
+            assert_eq!(
+                read("settings.json")["enabledModels"],
+                json!(["hey-proxy/coding"])
+            );
+        } else {
+            assert_eq!(read("auth.json"), auth);
+            assert_eq!(read("models.json"), catalog);
+            assert!(!agent.join("settings.json").exists());
+        }
+    }
+}
+
 #[test]
 fn help_shows_default_path_without_migrating_legacy_config() {
     let dir = tempfile::tempdir().unwrap();
@@ -296,10 +372,7 @@ fn configure_pi_preserves_tuning_and_repairs_unsafe_compaction_for_all_responses
         provider["modelOverrides"],
         original_models["providers"]["hey-proxy"]["modelOverrides"]
     );
-    assert_eq!(
-        models["providers"]["other"],
-        original_models["providers"]["other"]
-    );
+    assert!(models["providers"].get("other").is_none());
     let entries = provider["models"].as_array().unwrap();
     assert_eq!(
         entries.iter().find(|m| m["id"] == "gemini-test").unwrap(),
@@ -345,10 +418,7 @@ fn configure_pi_preserves_tuning_and_repairs_unsafe_compaction_for_all_responses
         overrides["hey-proxy/gemini/other"],
         json!({"keepRecentTokens":20000,"reserveTokens":8000})
     );
-    assert_eq!(
-        overrides["other/gemini-test"],
-        original_settings["compaction"]["modelOverrides"]["other/gemini-test"]
-    );
+    assert!(overrides.get("other/gemini-test").is_none());
     for id in ["chat-only", "gemini/chat"] {
         assert!(overrides.get(format!("hey-proxy/{id}")).is_none());
     }
@@ -586,14 +656,12 @@ fn configure_pi_registry_updates_aliases_routes_fallbacks_and_removes_competing_
             json!({"reasoning":true})
         );
         assert!(provider["modelOverrides"].get("second-alias").is_none());
-        assert_eq!(
-            catalog["providers"]["other"]["models"][0]["contextWindow"],
-            42
-        );
+        assert!(catalog["providers"].get("other").is_none());
         assert_eq!(settings["theme"], "light");
-        assert_eq!(
-            settings["compaction"]["modelOverrides"]["other/model"]["reserveTokens"],
-            8
+        assert!(
+            settings["compaction"]["modelOverrides"]
+                .get("other/model")
+                .is_none()
         );
         assert_eq!(settings["compaction"]["reserveTokens"], 200000);
         let before: Vec<_> = ["models.json", "settings.json"]

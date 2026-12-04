@@ -431,8 +431,13 @@ async fn main() -> Result<()> {
     println!("hey-proxy listening on http://{}", listener.local_addr()?);
     println!("Request overview: http://{}/logs", listener.local_addr()?);
     println!("Config: {} (changes apply to new requests)", path.display());
-    if config.mode == config::Mode::Host {
-        access::ensure(&path, &[])?;
+    let pi_key = if config.mode == config::Mode::Host {
+        access::ensure(&path, &[])?.local
+    } else {
+        "hey-proxy".to_owned()
+    };
+    if let Err(error) = rollout::refresh_managed_pi(&config, &pi_key) {
+        eprintln!("Could not refresh managed Pi configuration: {error:#}");
     }
     #[cfg(target_os = "macos")]
     let mut keep_awake = if config.mode == config::Mode::Host {

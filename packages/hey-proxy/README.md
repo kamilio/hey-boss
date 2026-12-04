@@ -357,7 +357,7 @@ hey-proxy configure-pi
 pi
 ```
 
-Setup replaces Pi's configured providers with `hey-proxy`. When accounts have explicit `models` lists, only those entries are included, using their configured API shape. Otherwise, older configs use overwrite names and destinations with Responses. Retired model overrides and compaction budgets are removed, and `enabledModels` is reset to the generated list. Setup chooses the first overwrite still in the list, or the first listed model, as the startup default. Restart Pi after setup.
+Setup replaces Pi's configured providers with `hey-proxy`, removes other providers' saved Pi credentials, and clears downloaded model catalogs. When accounts have explicit `models` lists, only those entries are included, using their configured API shape. Otherwise, older configs use overwrite names and destinations with Responses. Retired model overrides and compaction budgets are removed, and `enabledModels` is reset to the generated list. Setup chooses the first overwrite still in the list, or the first listed model, as the startup default. Restart Pi after setup.
 
 Put model limits and compaction budgets in the proxy config's [`model_registry`](docs/configuration.md#model-budget-registry). This is the authoritative source for `configure-pi`: define each backend once and every alias inherits it. For example:
 
@@ -390,7 +390,7 @@ These settings require Pi's per-model compaction support (verified with Pi 0.87.
 
 With Pi installed, run `cargo test -p hey-proxy --test pi_compaction -- --ignored`. The Rust test runs Pi against a loopback server and measures its output budget before and after compaction. Set `PI_COMPACTION_SESSION` to replay length errors from a saved JSONL session. The test copies each branch into a temporary session; it does not modify the original or contact a model provider.
 
-Normal startup, `--init`, credential checks, and remote rollout do not create or modify Pi files.
+Proxy startup (including a restart during rollout) repeats setup when Pi already has a `hey-proxy` provider, automatically purging stale configuration. Unconfigured Pi installations, client relays, `--init`, and credential checks are left alone.
 
 ## Fall back when a model fails
 

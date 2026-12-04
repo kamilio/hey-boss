@@ -478,6 +478,28 @@ fn write_json(path: &Path, document: &Value) -> Result<()> {
         true,
     )
 }
+fn pi_home() -> Result<std::path::PathBuf> {
+    Ok(std::env::var_os("PI_CODING_AGENT_DIR")
+        .map(Into::into)
+        .unwrap_or(
+            std::path::PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+                .join(".pi/agent"),
+        ))
+}
+
+pub fn refresh_managed_pi(config: &Config, api_key: &str) -> Result<()> {
+    // Client relays have no local model catalog to generate.
+    if config.mode == Mode::Client {
+        return Ok(());
+    }
+    let home = pi_home()?;
+    let catalog = pi_document(&home.join("models.json"), "models.json")?;
+    if catalog["providers"].get(PI_PROVIDER).is_some() {
+        configure_pi(config, api_key, Some(&home))?;
+    }
+    Ok(())
+}
+
 /// Point Pi at this proxy: one provider entry holding the models this proxy
 /// serves, plus the startup defaults. Other configured providers are removed.
 pub fn configure_pi(config: &Config, api_key: &str, home: Option<&Path>) -> Result<()> {
@@ -494,13 +516,7 @@ pub fn configure_pi(config: &Config, api_key: &str, home: Option<&Path>) -> Resu
         .context("Proxy config has no models; add aliases or an account models list first")?;
     let home = match home {
         Some(path) => path.to_path_buf(),
-        // Pi's own directory, and its own override for it.
-        None => std::env::var_os("PI_CODING_AGENT_DIR")
-            .map(Into::into)
-            .unwrap_or(
-                std::path::PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
-                    .join(".pi/agent"),
-            ),
+        None => pi_home()?,
     };
     let models_path = home.join("models.json");
     let mut catalog = pi_document(&models_path, "models.json")?;
@@ -580,9 +596,27 @@ pub fn configure_pi(config: &Config, api_key: &str, home: Option<&Path>) -> Resu
     } else {
         pi_compaction(&mut settings, config, &catalog)?;
     }
-    // Both documents parse and validate before either file is changed.
+    // Built-in providers can remain available through saved credentials even
+    // after their models.json entries are removed. Their downloaded catalogs
+    // are derived state and must not survive switching to the proxy either.
+    let mut cleanup = Vec::new();
+    for name in ["auth.json", "models-store.json"] {
+        let path = home.join(name);
+        if path.exists() {
+            let mut document = pi_document(&path, name)?;
+            document
+                .as_object_mut()
+                .unwrap()
+                .retain(|provider, _| name == "auth.json" && provider == PI_PROVIDER);
+            cleanup.push((path, document));
+        }
+    }
+    // Parse and validate every document before changing any file.
     write_json(&models_path, &catalog)?;
     write_json(&settings_path, &settings)?;
+    for (path, document) in cleanup {
+        write_json(&path, &document)?;
+    }
     if config.model_registry.is_some() {
         println!("Model limits and compaction generated from proxy config model_registry.");
     }
@@ -1373,6 +1407,16 @@ mod tests {
         )
         .unwrap();
         fs::write(home.join("settings.json"), r#"{"theme":"light"}"#).unwrap();
+        fs::write(
+            home.join("auth.json"),
+            r#"{"vercel-ai-gateway":{"type":"api_key","key":"old"},"hey-proxy":{"type":"api_key","key":"local-token"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join("models-store.json"),
+            r#"{"vercel-ai-gateway":{"models":[{"id":"neon"}]},"hey-proxy":{"models":[{"id":"retired"}]}}"#,
+        )
+        .unwrap();
         configure_pi(&config, "local-token", Some(home)).unwrap();
 
         let catalog: Value =
@@ -1402,10 +1446,40 @@ mod tests {
         assert_eq!(settings["defaultProvider"], "hey-proxy");
         // The first overwrite in the config is where Pi starts.
         assert_eq!(settings["defaultModel"], "coding");
+        let auth: Value =
+            serde_json::from_slice(&fs::read(home.join("auth.json")).unwrap()).unwrap();
+        assert_eq!(
+            auth,
+            json!({"hey-proxy":{"type":"api_key","key":"local-token"}})
+        );
+        let cache: Value =
+            serde_json::from_slice(&fs::read(home.join("models-store.json")).unwrap()).unwrap();
+        assert_eq!(cache, json!({}));
 
         let written = fs::read(home.join("models.json")).unwrap();
+        let files = fs::read_dir(home).unwrap().count();
         configure_pi(&config, "local-token", Some(home)).unwrap();
         assert_eq!(fs::read(home.join("models.json")).unwrap(), written);
+        assert_eq!(fs::read_dir(home).unwrap().count(), files);
+    }
+
+    #[test]
+    fn pi_setup_validates_credentials_and_cache_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: Config = serde_json::from_value(json!({
+            "listen":"127.0.0.1:8080",
+            "aliases": [{"from":"coding", "to":"gpt-4.1"}]
+        }))
+        .unwrap();
+        for name in ["auth.json", "models-store.json"] {
+            let path = dir.path().join(name);
+            fs::write(&path, "[]").unwrap();
+            assert!(configure_pi(&config, "key", Some(dir.path())).is_err());
+            assert!(!dir.path().join("models.json").exists());
+            assert!(!dir.path().join("settings.json").exists());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "[]");
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
