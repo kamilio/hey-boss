@@ -696,6 +696,14 @@ impl Session {
             if git(&self.root, &["rev-parse", &format!("{commit}^{{tree}}")])? == pending.batch.tree
             {
                 git(&self.root, &["update-ref", "-d", &published, &commit])?;
+                let _ = git(
+                    &self.root,
+                    &[
+                        "config",
+                        "--remove-section",
+                        &format!("branch.{}", pending.batch.branch_name()),
+                    ],
+                );
             }
         }
         Ok(())
