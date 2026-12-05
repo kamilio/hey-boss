@@ -480,11 +480,8 @@ fn lookup_remote_host_uses_existing_rpc_and_never_falls_back() {
 }
 
 #[test]
-fn artifact_list_and_view_emit_copyable_web_links() {
+fn artifact_commands_emit_copyable_web_links() {
     let f = Fixture::new("artifact-cli-links");
-    let artifact = f.execute(json!({"action":"artifact","operation":{"command":"create","title":"Design","body":"Document contents"}}));
-    let id = artifact["artifact"]["id"].as_str().unwrap();
-    let fragment = format!("project=github.com%2Fpoe-platform%2Fpoe-code&artifact={id}");
     let run = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_hey-boss"))
             .arg("artifact")
@@ -492,6 +489,7 @@ fn artifact_list_and_view_emit_copyable_web_links() {
             .env("HEY_BOSS_ISSUE_DB", &f.db)
             .env("HEY_BOSS_ISSUE_PROJECT", "poe-code")
             .env_remove("HEY_BOSS_ISSUE_HOST")
+            .args(["--agent", "human:fixture"])
             .output()
             .unwrap();
         assert!(
@@ -501,7 +499,26 @@ fn artifact_list_and_view_emit_copyable_web_links() {
         );
         String::from_utf8(output.stdout).unwrap()
     };
-    let local = format!("http://127.0.0.1:4781/artifacts#{fragment}");
+    let create = [
+        "create",
+        "--title",
+        "Design",
+        "--body",
+        "Document contents",
+        "--request-id",
+        "artifact-url",
+        "--json",
+    ];
+    let created: Value = serde_json::from_str(&run(&create)).unwrap();
+    let id = created["artifact"]["id"].as_str().unwrap();
+    let fragment = format!("project=github.com%2Fpoe-platform%2Fpoe-code&artifact={id}");
+    let local = format!("http://hey-boss.test/artifacts#{fragment}");
+    assert_eq!(created["artifact"]["url"], local);
+    assert!(
+        run(&create[..create.len() - 1])
+            .lines()
+            .any(|line| line == local)
+    );
     let custom = format!("https://mac.example.ts.net:8443/artifacts#{fragment}");
     let list: Value = serde_json::from_str(&run(&["list", "--json"])).unwrap();
     assert_eq!(list["artifacts"][0]["url"], local);
@@ -516,6 +533,25 @@ fn artifact_list_and_view_emit_copyable_web_links() {
     .unwrap();
     assert_eq!(view["artifact"]["url"], custom);
     assert!(run(&["view", id]).lines().any(|line| line == local));
+    let edited: Value =
+        serde_json::from_str(&run(&["edit", id, "--title", "Renamed", "--json"])).unwrap();
+    assert_eq!(edited["artifact"]["url"], local);
+    assert!(
+        run(&["edit", id, "--title", "Renamed again"])
+            .lines()
+            .any(|line| line == local)
+    );
+    let edited: Value = serde_json::from_str(&run(&[
+        "edit",
+        id,
+        "--title",
+        "Custom origin",
+        "--web-base",
+        "https://mac.example.ts.net:8443",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(edited["artifact"]["url"], custom);
     assert_eq!(f.value(&custom)["artifact"]["id"], id);
     assert_eq!(run(&["export", id]), "Document contents");
 }

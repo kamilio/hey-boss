@@ -18,6 +18,9 @@ pub struct Options {
     pub json: bool,
     #[arg(long, global = true)]
     request_id: Option<String>,
+    /// Hey Boss web origin for copyable links.
+    #[arg(long, global = true, value_parser = web_origin, default_value = "http://hey-boss.test")]
+    web_base: reqwest::Url,
     #[command(subcommand)]
     action: Action,
 }
@@ -88,11 +91,10 @@ enum Action {
         audience: Option<String>,
     },
     /// Upload pending changes to saved external publications.
-    Sync { id: String },
+    Sync {
+        id: String,
+    },
     List {
-        /// Hey Boss web origin for copyable links.
-        #[arg(long, value_parser = web_origin, default_value = "http://127.0.0.1:4781")]
-        web_base: reqwest::Url,
         #[arg(long)]
         query: Option<String>,
         #[arg(long)]
@@ -101,9 +103,6 @@ enum Action {
         offset: usize,
     },
     View {
-        /// Hey Boss web origin for copyable links.
-        #[arg(long, value_parser = web_origin, default_value = "http://127.0.0.1:4781")]
-        web_base: reqwest::Url,
         id: String,
     },
     /// Export saved Markdown to stdout or a new file.
@@ -469,13 +468,13 @@ pub fn run(options: &Options) -> Result<()> {
             .filter(|h| !h.is_empty())
     });
     let mut value = crate::cli_request::execute(&request, host.as_deref(), false)?;
-    if let Action::List { web_base, .. } | Action::View { web_base, .. } = &options.action {
+    if !matches!(options.action, Action::Rpc | Action::Export { .. }) {
         if let Some(project) = value["project"]["id"].as_str().map(str::to_owned) {
             if let Some(doc) = value.get_mut("artifact") {
-                add_web_url(doc, web_base, &project, host.as_deref());
+                add_web_url(doc, &options.web_base, &project, host.as_deref());
             } else if let Some(docs) = value["artifacts"].as_array_mut() {
                 for doc in docs {
-                    add_web_url(doc, web_base, &project, host.as_deref());
+                    add_web_url(doc, &options.web_base, &project, host.as_deref());
                 }
             }
         }

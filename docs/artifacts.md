@@ -95,9 +95,10 @@ hey-boss artifact delete a-ID
 `--project`, `--host`, `--agent`, `--request-id` and `--json` follow issue CLI
 conventions. Mutation retries must retain the identical request ID and payload.
 
-List and view include copyable web links (`url` on each artifact in JSON). They
-use `http://127.0.0.1:4781` by default. Pass `--web-base https://mac.tailnet.ts.net`
-to either command for a different Hey Boss web origin. SSH routing is retained
+Artifact commands, including create and edit, print copyable web links (`url` on
+each artifact in JSON). They use `http://hey-boss.test` by default. Pass
+`--web-base https://mac.tailnet.ts.net` for a different Hey Boss web origin.
+Export remains plain Markdown. SSH routing is retained
 in the link, not used as the web origin. Copying a link does not publish the artifact.
 
 The CLI captures the current revision for edits, archive/restore, and deletion.
