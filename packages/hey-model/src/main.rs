@@ -21,8 +21,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const MODEL: &str = "Qwen3.5-0.8B-Q4_K_M";
-const CONTEXT: usize = 2048;
+const MODEL: &str = "Qwen3.5-0.8B-Q4_K_M/non-thinking-json-4k";
+const CONTEXT: usize = 4096;
 const FILES: &[(&str, &str, &str)] = &[(
     "model.gguf",
     "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf",
@@ -131,8 +131,9 @@ impl Model {
             ids.push(tokens[0].0 as usize);
         }
         let clean = |s: &str| s.replace("<|", "< | ");
+        // Qwen3.5-0.8B defaults to non-thinking mode in its upstream chat template.
         let prompt = format!(
-            "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n",
+            "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n{{\"label\":\"",
             clean(&request.prompt),
             clean(&request.input)
         );
@@ -153,37 +154,6 @@ impl Model {
         let mut batch = LlamaBatch::new(tokens.len(), 1);
         batch.add_sequence(&tokens, 0, false)?;
         context.decode(&mut batch)?;
-        let mut finished_thinking = false;
-        let mut next_position = tokens.len();
-        for position in tokens.len()..tokens.len() + 256 {
-            let logits = context.get_logits();
-            let id = logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .context("missing logits")?
-                .0;
-            let token = llama_cpp_2::token::LlamaToken::new(id as i32);
-            let piece = vocab.token_to_piece(token, true, None);
-            if finished_thinking && !piece.iter().all(u8::is_ascii_whitespace) {
-                break;
-            }
-            if piece == b"</think>" {
-                finished_thinking = true;
-            }
-            batch.clear();
-            batch.add(token, position as i32, &[0], true)?;
-            context.decode(&mut batch)?;
-            next_position = position + 1;
-        }
-        if !finished_thinking {
-            for token in vocab.tokenize(b"\n</think>\n\n", false, true) {
-                batch.clear();
-                batch.add(token, next_position as i32, &[0], true)?;
-                context.decode(&mut batch)?;
-                next_position += 1;
-            }
-        }
         let logits = context.get_logits();
         let best = ids
             .iter()
@@ -303,6 +273,18 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(result.label, expected);
+        }
+        for background in [String::new(), "Background. ".repeat(200)] {
+            for (color, expected) in [("red", "A"), ("blue", "B"), ("green", "C")] {
+                let result = model
+                    .classify(&Classify {
+                        prompt: include_str!("../tests/colors.md").into(),
+                        input: format!("{background}The color is {color}"),
+                        labels: vec!["A".into(), "B".into(), "C".into()],
+                    })
+                    .unwrap();
+                assert_eq!(result.label, expected);
+            }
         }
         let request = || Classify {
             prompt: include_str!("../tests/sentiment.md").into(),
