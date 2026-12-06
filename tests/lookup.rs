@@ -8,6 +8,81 @@ struct Fixture {
     directory: std::path::PathBuf,
     db: std::path::PathBuf,
 }
+
+#[test]
+fn web_url_preserves_the_service_and_target_without_reading_or_mutating() {
+    for source in [
+        "http://hey-boss.test/#project=named%3ADesign+%26+QA&issue=17&host=devbox",
+        "https://mac.tailnet.ts.net:8443/artifacts#project=named%3ADesign&artifact=a-123",
+        "http://127.0.0.1:4781/pages/report/charts/a%2Bb.html?theme=dark#section-2",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_hey-boss"))
+            .args(["web-url", source, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let url = reqwest::Url::parse(value["url"].as_str().unwrap()).unwrap();
+        assert_eq!(url.origin(), reqwest::Url::parse(source).unwrap().origin());
+        assert_eq!(url.path(), "/viewer");
+        let params =
+            reqwest::Url::parse(&format!("http://localhost/?{}", url.fragment().unwrap())).unwrap();
+        assert_eq!(
+            params
+                .query_pairs()
+                .find(|(key, _)| key == "url")
+                .unwrap()
+                .1,
+            source
+        );
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_hey-boss"))
+        .args(["web-url", "http://hey-boss.test/pages/report/"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .starts_with("http://hey-boss.test/viewer#url=")
+    );
+}
+
+#[test]
+fn web_url_rejects_unsupported_and_ambiguous_targets() {
+    for source in [
+        "file:///report.html",
+        "https://user:password@localhost/pages/report/",
+        "http://localhost/",
+        "http://localhost/artifacts#project=named%3AA",
+        "http://localhost/#issue=1",
+        "http://localhost/#project=named%3AA&issue=0",
+        "http://localhost/#project=named%3AA&issue=1&view=settings",
+        "http://localhost/artifacts#project=named%3AA&artifact=a-1&new=1",
+        "http://localhost/secrets",
+        "http://localhost/jobs#job=1",
+        "http://localhost/api/bootstrap",
+        "http://localhost/pages",
+        "http://localhost/pages/INVALID/",
+        "http://localhost/pages/report/%2Fetc",
+        "http://localhost/pages/report/%FF",
+        "http://localhost/pages/report/.env",
+        "http://localhost/pages/report/file%00.html",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_hey-boss"))
+            .args(["web-url", source, "--json"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{source}");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["ok"], false, "{source}");
+        assert_eq!(value["error"]["code"], "invalid_input");
+    }
+}
 impl Fixture {
     fn new(name: &str) -> Self {
         let f = Self::empty(name);

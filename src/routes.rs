@@ -69,7 +69,7 @@ fn parameters(value: &str) -> Result<HashMap<String, String>> {
     }
     Ok(params)
 }
-pub fn resolve(input: &str) -> Result<Route> {
+fn parse(input: &str) -> Result<reqwest::Url> {
     if input.len() > 8192 || input.chars().any(char::is_control) {
         return Err(Error::invalid(
             "URL must be at most 8192 bytes without control characters",
@@ -84,6 +84,71 @@ pub fn resolve(input: &str) -> Result<Route> {
     {
         return Err(Error::invalid("Use an HTTP(S) URL without credentials"));
     }
+    Ok(url)
+}
+
+/// Individual resources supported by the read-only web viewer.
+pub fn viewer(input: &str) -> Result<(reqwest::Url, Route)> {
+    let url = parse(input)?;
+    if let Some(path) = url.path().strip_prefix("/pages/") {
+        let (name, file) = path.split_once('/').unwrap_or((path, ""));
+        crate::pages::valid_name(name)?;
+        let file = parameters(&format!(
+            "path={}",
+            file.replace('+', "%2B").replace('&', "%26")
+        ))?
+        .remove("path")
+        .unwrap_or_default();
+        let file = if file.is_empty() || file.ends_with('/') {
+            format!("{file}index.html")
+        } else {
+            file
+        };
+        if !crate::pages::valid_path(&file) {
+            return Err(Error::invalid("Invalid published page path"));
+        }
+        let route = Route {
+            entity: "page".into(),
+            id: name.into(),
+            project: None,
+            host: None,
+            params: HashMap::from([("path".into(), file)]),
+        };
+        return Ok((url, route));
+    }
+    let route = resolve(input)?;
+    if !matches!(route.entity.as_str(), "issue" | "artifact")
+        || route.project.is_none()
+        || route.params.contains_key("new")
+        || route.params.contains_key("quick-issue")
+        || route.params.contains_key("edit")
+        || route
+            .params
+            .get("view")
+            .is_some_and(|view| view != "issues")
+    {
+        return Err(Error::invalid(
+            "Viewer supports individual issues and artifacts with an explicit project, and /pages/NAME links",
+        ));
+    }
+    Ok((url, route))
+}
+
+pub fn viewer_url(input: &str) -> Result<String> {
+    let (mut url, _) = viewer(input)?;
+    let source = url.to_string();
+    url.set_path("/viewer");
+    url.set_query(None);
+    url.set_fragment(None);
+    url.query_pairs_mut().append_pair("url", &source);
+    let fragment = url.query().unwrap().to_owned();
+    url.set_query(None);
+    url.set_fragment(Some(&fragment));
+    Ok(url.into())
+}
+
+pub fn resolve(input: &str) -> Result<Route> {
+    let url = parse(input)?;
     let params = parameters(url.fragment().unwrap_or(""))?;
     let query = parameters(url.query().unwrap_or(""))?;
     static RULES: OnceLock<Vec<Rule>> = OnceLock::new();

@@ -645,6 +645,13 @@ Unconfirmed requests can be retried safely; conflicting edits preserve your draf
 
 ## URL lookup
 
+`hey-boss web-url 'URL'` prints a direct read-only viewer link for an individual
+issue or artifact (with an explicit project), or a published `/pages/NAME` page.
+Use `--json` for `{ "ok": true, "url": "…" }`. Unsupported routes, collections,
+and editor links fail with a nonzero exit status. The viewer uses the same private
+web service and origin as the input URL; it does not publish content externally.
+It shows the saved content and comments without editing or sharing controls.
+
 Issue-store reads, store opening, and transaction acquisition retry transient
 SQLite contention within a six-second window (an in-progress SQLite wait may
 take up to two additional seconds). Exhaustion returns `database_busy`, including

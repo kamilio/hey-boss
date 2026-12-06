@@ -773,5 +773,5 @@ const HeyBossArtifacts = (() => {
   if($("#resource-main"))window.addEventListener("hashchange",startResource);
   startResource();
   start();
-  return {mount,url,rpc,openNative};
+  return {mount,url,rpc,openNative,renderMarkdown};
 })();

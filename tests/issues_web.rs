@@ -2,6 +2,8 @@
 mod projects;
 #[path = "support/worker_fixtures.rs"]
 mod worker_fixtures;
+#[path = "support/web_viewer.rs"]
+mod web_viewer;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};

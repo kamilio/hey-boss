@@ -215,6 +215,13 @@ enum Command {
     Skill(admin_cli::SkillOptions),
     /// Resolve a web URL and read its issue, document, topic, notice or conversation.
     Lookup(lookup_cli::Options),
+    /// Print a direct read-only viewer URL for an issue, artifact, or published page.
+    WebUrl {
+        /// Complete internal HTTP(S) URL, quoted to protect '&' from the shell.
+        url: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Fleet supervisor, machine companions, durable replicas, and worker controls.
     Fleet {
         #[command(subcommand)]
@@ -627,6 +634,21 @@ fn run() -> std::io::Result<()> {
                     eprintln!("hey-boss config: {error}");
                 }
                 std::process::exit(error.exit_code());
+            }
+            return Ok(());
+        }
+        Command::WebUrl { url, json } => {
+            match hey_boss::routes::viewer_url(url) {
+                Ok(url) if *json => println!("{}", serde_json::json!({"ok":true,"url":url})),
+                Ok(url) => println!("{url}"),
+                Err(error) => {
+                    if *json {
+                        println!("{}", serde_json::json!({"ok":false,"error":error}));
+                    } else {
+                        eprintln!("hey-boss web-url: {error}");
+                    }
+                    std::process::exit(error.exit_code());
+                }
             }
             return Ok(());
         }

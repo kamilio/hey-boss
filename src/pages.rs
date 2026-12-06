@@ -78,7 +78,7 @@ pub(crate) fn valid_name(name: &str) -> Result<()> {
     }
     Ok(())
 }
-fn valid_path(path: &str) -> bool {
+pub(crate) fn valid_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 1024
         && !path.contains(['\\', '\0'])

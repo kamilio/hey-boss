@@ -15,6 +15,8 @@ mod lan;
 mod listener_tests;
 #[path = "web/pages.rs"]
 mod pages;
+#[path = "web/viewer.rs"]
+mod viewer;
 mod local_http;
 
 fn parse_query(url: &str) -> Result<std::collections::HashMap<String, String>> {
@@ -584,7 +586,7 @@ fn respond(mut request: tiny_http::Request, app: &App) {
     let start = std::time::Instant::now();
     // Mermaid's sanitized SVG includes scoped styles. Only its document page
     // permits those styles; script execution remains restricted to local assets.
-    let artifact_page = request.url().split('?').next() == Some("/artifacts");
+    let artifact_page = matches!(request.url().split('?').next(), Some("/artifacts" | "/viewer"));
     let html_preview = request.url().split('?').next() == Some("/html-preview");
     let review_page = matches!(request.url().split('?').next(), Some("/code-review" | "/commit-review"));
     let reply = route(&mut request, app);
@@ -649,7 +651,7 @@ fn route(request: &mut tiny_http::Request, app: &App) -> Result<(u16, &'static s
     let path = request.url().split('?').next().unwrap_or("/").to_owned();
     // External links may open the reader shell; its data still requires same-origin requests.
     let artifact_navigation = request.method() == &Method::Get
-        && path == "/artifacts"
+        && matches!(path.as_str(), "/artifacts" | "/viewer")
         && header(request, "sec-fetch-mode") == Some("navigate")
         && header(request, "sec-fetch-dest") == Some("document");
     if !allowed(request, app, artifact_navigation) {
@@ -673,6 +675,9 @@ fn route(request: &mut tiny_http::Request, app: &App) -> Result<(u16, &'static s
         ));
     }
     if request.method() == &Method::Get {
+        if path == "/api/viewer" {
+            return json_response(viewer::read(app, request.url())?);
+        }
         if path == "/api/pages" { return json_response(pages::api(app, request.url())?); }
         if path == "/api/pages/providers" { return json_response(pages::providers()?); }
         if path == "/api/secrets" {
@@ -708,6 +713,9 @@ fn route(request: &mut tiny_http::Request, app: &App) -> Result<(u16, &'static s
             ));
         }
         let asset: Option<(&str, &[u8])> = match path.as_str() {
+            "/viewer" => Some(("text/html; charset=utf-8", include_bytes!("web/viewer.html"))),
+            "/viewer.js" => Some(("text/javascript; charset=utf-8", include_bytes!("web/viewer.js"))),
+            "/viewer.css" => Some(("text/css; charset=utf-8", include_bytes!("web/viewer.css"))),
             "/commit-review" => Some((
                 "text/html; charset=utf-8",
                 include_bytes!("web/commit-review.html"),

@@ -2,7 +2,7 @@ use super::*;
 use crate::pages;
 use std::path::PathBuf;
 
-fn database(app: &App) -> Result<PathBuf> {
+pub(super) fn database(app: &App) -> Result<PathBuf> {
     // Published files are always served by this machine, even while browsing a remote project.
     match &app.backend {
         Backend::Local(path) => Ok(path.clone()),
@@ -12,7 +12,7 @@ fn database(app: &App) -> Result<PathBuf> {
 fn content_key(app: &App, name: &str, revision: &str) -> String {
     hey_boss_sync::digest(format!("{}:{name}:{revision}", app.token).as_bytes())
 }
-fn content_url(app: &App, page: &pages::Page) -> Option<String> {
+pub(super) fn content_url(app: &App, page: &pages::Page) -> Option<String> {
     let name = &page.name;
     (!page.deployment.is_empty()).then(|| {
         format!(
