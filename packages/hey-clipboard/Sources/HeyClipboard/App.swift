@@ -24,6 +24,7 @@ final class ClipboardApp: NSObject, NSApplicationDelegate, ObservableObject {
     private(set) var hotkeyRegistered = false
     private var picker: PickerPanel?
     private var target: NSRunningApplication?
+    private var pasteContext: String?
     private var pasting = false
 
     init(history: History) {
@@ -104,7 +105,15 @@ final class ClipboardApp: NSObject, NSApplicationDelegate, ObservableObject {
         let sameMode = self.browsing == browsing
         self.browsing = browsing
         if sameMode, picker?.isKeyWindow == true, NSApp.isActive { return }
-        if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() { target = app }
+        if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(),
+           picker?.isVisible != true || target?.processIdentifier != app.processIdentifier {
+            target = app
+            pasteContext = nil
+            if app.bundleIdentifier == "com.tinyspeck.slackmacgap" {
+                // Capture formatting while Slack still owns the selection, before the panel takes focus.
+                pasteContext = (try? ControlSocket.request(["command": "prepare_clipboard", "pid": app.processIdentifier], timeout: 0.25))?["context"] as? String
+            }
+        }
         query = ""; pinsOnly = false; selected = history.clips.first?.id; message = nil
         if picker == nil { picker = PickerPanel(model: self) }
         // The nonactivating quick picker must stay above the destination's windows.
@@ -115,7 +124,7 @@ final class ClipboardApp: NSObject, NSApplicationDelegate, ObservableObject {
         picker?.makeKeyAndOrderFront(nil)
         if browsing { NSApp.activate(ignoringOtherApps: true) }
     }
-    func dismiss() { cycling = false; picker?.orderOut(nil); target?.activate() }
+    func dismiss() { cycling = false; pasteContext = nil; picker?.orderOut(nil); target?.activate() }
     func move(_ delta: Int) {
         let rows = visible
         guard !rows.isEmpty else { selected = nil; return }
@@ -135,14 +144,16 @@ final class ClipboardApp: NSObject, NSApplicationDelegate, ObservableObject {
     func pasteSelection() {
         cycling = false
         guard let clip = selection, let target else { message = "Choose a destination app, then open the picker again."; return }
-        paste(clip, into: target) { result in
+        let context = pasteContext
+        pasteContext = nil
+        paste(clip, into: target, context: context) { result in
             if let error = result["error"] as? String {
                 self.message = error
                 self.picker?.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true)
             }
         }
     }
-    private func paste(_ clip: Clip, into target: NSRunningApplication, reply: @escaping ([String: Any]) -> Void) {
+    private func paste(_ clip: Clip, into target: NSRunningApplication, context: String?, reply: @escaping ([String: Any]) -> Void) {
         guard !pasting, !target.isTerminated, target.processIdentifier != getpid() else { reply(["ok": false, "error": "The destination is unavailable or a paste is already in progress."]); return }
         guard monitor.copy(clip) else { reply(["ok": false, "error": "Couldn’t write to the clipboard."]); return }
         pasting = true
@@ -163,7 +174,9 @@ final class ClipboardApp: NSObject, NSApplicationDelegate, ObservableObject {
             DispatchQueue.global(qos: .userInitiated).async {
                 let result: [String: Any]
                 do {
-                    result = try ControlSocket.request(["command": "paste_clipboard", "pid": target.processIdentifier, "change_count": count], timeout: 3)
+                    var request: [String: Any] = ["command": "paste_clipboard", "pid": target.processIdentifier, "change_count": count]
+                    if let context { request["context"] = context }
+                    result = try ControlSocket.request(request, timeout: 3)
                 } catch { result = ["ok": false, "error": "Copied. Open Hey Talk to enable pasting, or press Command-V."] }
                 DispatchQueue.main.async { self.pasting = false; reply(result) }
             }
@@ -201,7 +214,7 @@ final class ClipboardApp: NSObject, NSApplicationDelegate, ObservableObject {
             let rows = history.matching(request["query"] as? String ?? "").filter { request["pinned"] as? Bool != true || $0.pinned }
             success(["entries": rows.map(\.summary)])
         case "show": openPicker(); success()
-        case "hide": cycling = false; picker?.orderOut(nil); success()
+        case "hide": cycling = false; pasteContext = nil; picker?.orderOut(nil); success()
         case "pause", "resume":
             if paused != (command == "pause") { togglePause() }; success(["paused": paused])
         case "clear": history.clear(); success()
@@ -236,7 +249,7 @@ final class ClipboardApp: NSObject, NSApplicationDelegate, ObservableObject {
             case "pin", "unpin": history.pin(id, command == "pin"); success()
             default:
                 guard let bundle = request["app"] as? String, let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first else { reply(["ok": false, "error": "Destination app is not running"]); return }
-                paste(clip, into: app, reply: reply)
+                paste(clip, into: app, context: nil, reply: reply)
             }
         default: reply(["ok": false, "error": "Unknown command"])
         }

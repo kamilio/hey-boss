@@ -47,6 +47,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
     private var overlay: Overlay?
     private var conversation: [String: Any]?
     private var conversationFocus: ConversationFocus?
+    private var clipboardQuote: (context: String, input: FocusedInput)?
     private var conversationLevel = 0.0
     private var conversationRevision = 0
     private var openingConversation = false
@@ -732,38 +733,75 @@ final class TalkService: NSObject, NSApplicationDelegate {
     func command(_ request: [String: Any], reply: @escaping ([String: Any]) -> Void) {
         let command = request["command"] as? String ?? ""
         switch command {
+        case "prepare_clipboard":
+            clipboardQuote = nil
+            guard AXIsProcessTrusted(), let pid = request["pid"] as? Int32,
+                  let target = NSWorkspace.shared.frontmostApplication,
+                  target.processIdentifier == pid,
+                  let field = SlackPaste.quotedInput(in: target) else {
+                Paste.log.notice("Clipboard quote: not active before picker")
+                reply(["ok": true]); return
+            }
+            let context = UUID().uuidString
+            clipboardQuote = (context, field)
+            Paste.log.notice("Clipboard quote: captured before picker")
+            reply(["ok": true, "context": context])
         case "paste_clipboard":
-            guard AXIsProcessTrusted() else { reply(failure(ConversationFocus.permission)); return }
-            guard let pid = request["pid"] as? Int32, let count = request["change_count"] as? Int,
-                  // Electron can leave AXFocusedApplication unavailable. The key
-                  // is sent directly to this PID; an unavailable AX reply must
-                  // not veto the explicitly requested, still-active app.
-                  let target = FocusedInput.keyboardApp ?? NSWorkspace.shared.frontmostApplication,
-                  target.processIdentifier == pid, pid != getpid(),
-                  NSPasteboard.general.changeCount == count else {
-                reply(failure("Focus or clipboard changed before pasting. Nothing was pasted.")); return
-            }
-            if let field = SlackPaste.quotedInput(in: target),
-               NSPasteboard.general.availableType(from: [.png, .tiff, .fileURL, .html, .rtf]) == nil,
-               let text = NSPasteboard.general.string(forType: .string), !text.isEmpty {
-                guard NSPasteboard.general.changeCount == count else {
-                    reply(failure("Clipboard changed before pasting. Nothing was pasted.")); return
+            let preparedInput: FocusedInput?
+            if let context = request["context"] as? String {
+                let saved = clipboardQuote
+                clipboardQuote = nil
+                guard let saved, saved.context == context,
+                      saved.input.app.processIdentifier == request["pid"] as? Int32 else {
+                    reply(failure("The original Slack input changed. Nothing was pasted.")); return
                 }
-                Paste.send(SlackPaste.quoted(text), shouldPressEnter: { false },
-                           check: { field.isFocused() ? nil : .focusChanged }, isCurrent: { true },
-                           post: { Paste.post($0, flags: $1, to: pid) },
-                           afterPaste: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: $0) }) { delivery, reason in
-                    if let reason { reply(self.failure(reason.message())); return }
-                    reply(["ok": true, "delivery": delivery])
+                preparedInput = saved.input
+            } else { preparedInput = nil }
+            Task { @MainActor in
+                // The quick panel can close before Accessibility reports focus back in Slack.
+                if let field = preparedInput {
+                    for _ in 0..<25 {
+                        if field.isFocused() { break }
+                        guard field.app.isActive, NSPasteboard.general.changeCount == request["change_count"] as? Int else { break }
+                        try? await Task.sleep(for: .milliseconds(10))
+                    }
+                    guard field.isFocused() else {
+                        reply(self.failure("The original Slack input changed. Nothing was pasted.")); return
+                    }
+                    Paste.log.notice("Clipboard quote: restored after picker")
                 }
-                return
+                guard AXIsProcessTrusted() else { reply(self.failure(ConversationFocus.permission)); return }
+                guard let pid = request["pid"] as? Int32, let count = request["change_count"] as? Int,
+                      // Electron can leave AXFocusedApplication unavailable. The key
+                      // is sent directly to this PID; an unavailable AX reply must
+                      // not veto the explicitly requested, still-active app.
+                      let target = FocusedInput.keyboardApp ?? NSWorkspace.shared.frontmostApplication,
+                      target.processIdentifier == pid, pid != getpid(),
+                      NSPasteboard.general.changeCount == count else {
+                    reply(self.failure("Focus or clipboard changed before pasting. Nothing was pasted.")); return
+                }
+                if let field = preparedInput ?? SlackPaste.quotedInput(in: target),
+                   NSPasteboard.general.availableType(from: [.png, .tiff, .fileURL, .html, .rtf]) == nil,
+                   let text = NSPasteboard.general.string(forType: .string), !text.isEmpty {
+                    guard NSPasteboard.general.changeCount == count else {
+                        reply(self.failure("Clipboard changed before pasting. Nothing was pasted.")); return
+                    }
+                    Paste.send(SlackPaste.quoted(text), shouldPressEnter: { false },
+                               check: { field.isFocused() ? nil : .focusChanged }, isCurrent: { true },
+                               post: { Paste.post($0, flags: $1, to: pid) },
+                               afterPaste: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: $0) }) { delivery, reason in
+                        if let reason { reply(self.failure(reason.message())); return }
+                        reply(["ok": true, "delivery": delivery])
+                    }
+                    return
+                }
+                guard NSPasteboard.general.changeCount == count,
+                      (FocusedInput.keyboardApp ?? NSWorkspace.shared.frontmostApplication)?.processIdentifier == pid else {
+                    reply(self.failure("Focus or clipboard changed before pasting. Nothing was pasted.")); return
+                }
+                guard Paste.post(9, flags: .maskCommand, to: pid) else { reply(self.failure("Couldn’t send Command-V.")); return }
+                reply(["ok": true, "delivery": "paste_posted"])
             }
-            guard NSPasteboard.general.changeCount == count,
-                  (FocusedInput.keyboardApp ?? NSWorkspace.shared.frontmostApplication)?.processIdentifier == pid else {
-                reply(failure("Focus or clipboard changed before pasting. Nothing was pasted.")); return
-            }
-            guard Paste.post(9, flags: .maskCommand, to: pid) else { reply(failure("Couldn’t send Command-V.")); return }
-            reply(["ok": true, "delivery": "paste_posted"])
         case "deck": deck(request["action"] as? String, reply: reply)
         case "remember_focus":
             if conversation == nil || conversationFocus == nil { conversationFocus = ConversationFocus() }
