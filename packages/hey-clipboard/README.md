@@ -4,6 +4,8 @@ A native Liquid Glass clipboard picker, using the same teal accents and rounded 
 
 **Press ⌘⇧V and release** to paste the newest entry. Keep holding the modifiers and tap only V to move down through older entries, including images; release both Command and Shift to paste the selection. Releasing just one modifier keeps the picker open, and V still advances. Escape cancels without pasting. Click the menu-bar icon for search, or use ↑/↓ and Enter. Double-click also pastes. Escape dismisses; Command+Delete removes the selected entry. The menu-bar icon opens the picker; right-click it to pause capture or quit. **Hyper+V** still recovers the last Hey Talk dictation.
 
+Pasting text into an active Slack blockquote keeps the quote and Markdown formatting. The original clip stays unchanged.
+
 ```sh
 packages/hey-clipboard/install.sh
 hey-clipboard --help

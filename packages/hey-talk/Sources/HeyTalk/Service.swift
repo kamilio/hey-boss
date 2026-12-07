@@ -743,6 +743,25 @@ final class TalkService: NSObject, NSApplicationDelegate {
                   NSPasteboard.general.changeCount == count else {
                 reply(failure("Focus or clipboard changed before pasting. Nothing was pasted.")); return
             }
+            if let field = SlackPaste.quotedInput(in: target),
+               NSPasteboard.general.availableType(from: [.png, .tiff, .fileURL, .html, .rtf]) == nil,
+               let text = NSPasteboard.general.string(forType: .string), !text.isEmpty {
+                guard NSPasteboard.general.changeCount == count else {
+                    reply(failure("Clipboard changed before pasting. Nothing was pasted.")); return
+                }
+                Paste.send(SlackPaste.quoted(text), shouldPressEnter: { false },
+                           check: { field.isFocused() ? nil : .focusChanged }, isCurrent: { true },
+                           post: { Paste.post($0, flags: $1, to: pid) },
+                           afterPaste: { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: $0) }) { delivery, reason in
+                    if let reason { reply(self.failure(reason.message())); return }
+                    reply(["ok": true, "delivery": delivery])
+                }
+                return
+            }
+            guard NSPasteboard.general.changeCount == count,
+                  (FocusedInput.keyboardApp ?? NSWorkspace.shared.frontmostApplication)?.processIdentifier == pid else {
+                reply(failure("Focus or clipboard changed before pasting. Nothing was pasted.")); return
+            }
             guard Paste.post(9, flags: .maskCommand, to: pid) else { reply(failure("Couldn’t send Command-V.")); return }
             reply(["ok": true, "delivery": "paste_posted"])
         case "deck": deck(request["action"] as? String, reply: reply)
