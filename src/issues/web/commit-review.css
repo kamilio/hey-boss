@@ -21,6 +21,11 @@ textarea { color: var(--text); background: var(--solid); border: 1px solid var(-
 .changes-heading { margin: 28px 0 12px; gap: 10px; }
 .changes-heading h2 { margin: 0 auto 0 0; font-size: 22px; font-weight: 650; letter-spacing: -.4px; }
 .heading-count { font-size: 12px; padding: 2px 7px; }
+.diff-totals {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 13px; font-weight: 600; letter-spacing: 0;
+  font-variant-numeric: tabular-nums; white-space: nowrap;
+}
 .git-layout { display: inline-flex; padding: 3px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--control-radius); }
 .git-layout button { padding: 5px 10px; font-size: 12px; border-radius: 6px; background: transparent; color: var(--muted); }
 .git-layout button.active { background: var(--primary-bg); color: var(--primary-text); font-weight: 600; }

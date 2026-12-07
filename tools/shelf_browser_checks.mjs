@@ -142,6 +142,9 @@ try {
       await page.locator('.shelf-meta a[href^="/commit-review"]').first().click();
       await page.locator('#review:not([hidden]) .file').waitFor();
       assert.equal(opened,beforeOpen+1);
+      assert.equal(await page.locator('#total-additions').innerText(),'+1');
+      assert.equal(await page.locator('#total-deletions').innerText(),'−1');
+      assert.equal(await page.locator('#diff-stats').getAttribute('aria-label'),'1 additions, 1 deletions');
       assert.match(await page.locator('.unified-view .addition').innerText(),/new/);
       assert.match(await page.locator('#task-title').innerText(),/#42.*Review saved work/);
       assert.match(await page.locator('#task-title').getAttribute('href'),/issue=42.*host=connected-mac/);

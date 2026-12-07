@@ -70,6 +70,11 @@ async function start() {
   $('#authored').title = snapshot.authored_at;
   $('#files').innerHTML = renderGitFiles({files});
   $('#file-count').textContent = files.length;
+  const totalAdditions = files.reduce((sum, file) => sum + file.additions, 0);
+  const totalDeletions = files.reduce((sum, file) => sum + file.deletions, 0);
+  $('#total-additions').textContent = `+${totalAdditions}`;
+  $('#total-deletions').textContent = `−${totalDeletions}`;
+  $('#diff-stats').setAttribute('aria-label', `${totalAdditions} additions, ${totalDeletions} deletions`);
   HeyBossUI.icons($('#review')); HeyBossUI.icons(taskStrip);
   renderMessage(result.message_body_html);
   if (window !== window.top) $('#full-message').open = true;
