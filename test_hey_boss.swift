@@ -7223,7 +7223,7 @@ func auditConversationAgent(_ root: String) {
 func auditSolChat(_ root: String) {
     let saved = URL(fileURLWithPath: root).appendingPathComponent("stream/current.json")
     let chat = VoiceConversation(cli: ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"]!, saveURL: saved)
-    precondition(chat.settings.menu.items.compactMap(\.submenu).flatMap(\.items).contains(where: { $0.representedObject as? String == "gpt-6.2-sol" && $0.state == .on }), "Ordinary chats must default to Sol in the model picker")
+    precondition(chat.settings.menu.items.compactMap(\.submenu).flatMap(\.items).contains(where: { $0.representedObject as? String == "poe/Gemini-4-Neon" && $0.state == .on }), "Ordinary chats must default to Neon in the model picker")
     let audio = ReviewAudio()
     audio.engine.attach(audio.player); audio.engine.connect(audio.player, to: audio.engine.mainMixerNode, format: nil)
     audio.engine.mainMixerNode.outputVolume = 0; try! audio.engine.start()
@@ -7462,17 +7462,17 @@ func auditConversationModels(_ path: String) throws {
     }
     let chat = VoiceConversation(cli:"/usr/bin/false",saveURL:saved)
     let state = try chat.phone(request("state")), id = state["chat"] as! String
-    precondition(state["model"] as? String == "gpt-6.2-sol")
-    precondition((state["models"] as! [[String:String]]).contains { $0["id"] == "poe/Gemini-4-Neon" })
-    _ = try chat.phone(request("model",["chat":id,"text":"poe/Gemini-4-Neon"]))
+    precondition(state["model"] as? String == "poe/Gemini-4-Neon")
+    precondition((state["models"] as! [[String:String]]).contains { $0["id"] == "gpt-6.2-sol" })
+    _ = try chat.phone(request("model",["chat":id,"text":"gpt-6.2-sol"]))
     let restored = VoiceConversation(cli:chat.cli,saveURL:saved)
-    precondition(try! restored.phone(request("state"))["model"] as? String == "poe/Gemini-4-Neon", "An empty chat must retain its model after relaunch")
+    precondition(try! restored.phone(request("state"))["model"] as? String == "gpt-6.2-sol", "An empty chat must retain its model after relaunch")
     let choices = restored.settings.menu.items.first { $0.submenu != nil }!.submenu!
-    precondition(choices.items.first { $0.state == .on }?.representedObject as? String == "poe/Gemini-4-Neon")
+    precondition(choices.items.first { $0.state == .on }?.representedObject as? String == "gpt-6.2-sol")
     precondition((try? restored.phone(request("model",["chat":id,"text":"invalid"]))) == nil)
     restored.state(.thinking,"Thinking…")
     precondition(choices.items.allSatisfy { !$0.isEnabled })
-    precondition((try? restored.phone(request("model",["chat":id,"text":"gpt-6.2-sol"]))) == nil)
+    precondition((try? restored.phone(request("model",["chat":id,"text":"poe/Gemini-4-Neon"]))) == nil)
     restored.state(.idle,"Ready")
     let wire = Pipe(); restored.writer = wire.fileHandleForWriting; restored.process = Process()
     restored.respond("Continue this chat.")
@@ -7481,7 +7481,7 @@ func auditConversationModels(_ path: String) throws {
     while poll(&ready,1,0) == 0, Date() < deadline { RunLoop.main.run(until:Date().addingTimeInterval(0.02)) }
     precondition(ready.revents & Int16(POLLIN) != 0)
     let payload = try JSONSerialization.jsonObject(with:wire.fileHandleForReading.availableData) as! [String:Any]
-    precondition(payload["model"] as? String == "poe/Gemini-4-Neon")
+    precondition(payload["model"] as? String == "gpt-6.2-sol")
     restored.process = nil; restored.writer = nil; restored.state(.idle,"Ready")
     let reopened = VoiceConversation(cli:chat.cli,saveURL:saved)
     precondition(reopened.conversationHistory.count == 1)
@@ -7501,13 +7501,13 @@ func auditConversationModels(_ path: String) throws {
     reopened.window.orderOut(nil)
     let sessions = VoiceConversation.Sessions(reopened)
     let fresh = try sessions.select(nil)
-    precondition(try! fresh.phone(request("state"))["model"] as? String == "gpt-6.2-sol")
+    precondition(try! fresh.phone(request("state"))["model"] as? String == "poe/Gemini-4-Neon")
     let previous = try sessions.select(UUID(uuidString:id)!)
-    precondition(try! previous.phone(request("state"))["model"] as? String == "poe/Gemini-4-Neon")
+    precondition(try! previous.phone(request("state"))["model"] as? String == "gpt-6.2-sol")
     precondition(previous.conversationHistory.count == 1)
     let folder = try sessions.select(nil,folder:root)
     precondition((try! folder.phone(request("state"))["models"] as! [[String:String]]).isEmpty)
-    precondition((try? folder.phone(request("model",["chat":try folder.phone(request("state"))["chat"]!,"text":"poe/Gemini-4-Neon"]))) == nil)
+    precondition((try? folder.phone(request("model",["chat":try folder.phone(request("state"))["chat"]!,"text":"gpt-6.2-sol"]))) == nil)
     print("PASS model settings: default, saved empty chat, native menu, invalid/busy guards, inference payload, history, chat isolation and folder mode")
 }
 

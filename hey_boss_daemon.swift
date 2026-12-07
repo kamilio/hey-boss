@@ -8757,7 +8757,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private struct Visual: Codable, Equatable { let id: UUID; let afterMessage: Int; let title: String; let kind: String; var cardHeight: CGFloat? = nil }
     private var phoneRevision = Int.random(in: 0..<Int(Int32.max))
     private static let models = [(id: "gpt-6.2-sol", name: "GPT-6.2 Sol"), (id: "poe/Gemini-4-Neon", name: "Gemini 4 Neon")]
-    private var model = "gpt-6.2-sol"
+    private var model = "poe/Gemini-4-Neon"
     private var modelName: String { Self.models.first { $0.id == model }?.name ?? model }
     private var visuals: [Visual] = [] { didSet { phoneRevision += 1 } }
     private var pendingVisuals: [ConversationMediaView] = []
@@ -9972,7 +9972,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return save()
     }
     func clearTurns() {
-        model = "gpt-6.2-sol"
+        model = "poe/Gemini-4-Neon"
         t3Thread = nil; t3LastUpdate = nil; t3Pending = nil; t3Processing = nil
         firstRendered = 0
         for row in turns.arrangedSubviews { row.removeFromSuperview() }
@@ -11348,7 +11348,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         } catch { status.isHidden = false; status.stringValue = "Couldn’t save this conversation: " + error.localizedDescription; return false }
     }
     private func apply(_ saved: Saved) {
-        model = saved.model ?? "gpt-6.2-sol"
+        model = saved.model ?? "poe/Gemini-4-Neon"
         cancelledMessages = saved.cancelledMessages ?? []
         queuedMessages = saved.queuedMessages ?? []; queuePaused = !queuedMessages.isEmpty || (saved.queuePaused ?? false)
         t3Thread = saved.t3Thread; t3LastUpdate = saved.t3LastUpdate
