@@ -12,6 +12,11 @@ and excludes temporary Hey Talk dictations from history.
 Read and follow distributed operational events with `hey-boss events`. See the
 [event log contract, producers, and CLI](docs/events.md).
 
+Run detached agent assignments locally or on a configured host with
+`hey-boss agent start --request-id KEY --harness codex --target HOST --cwd /path --task TEXT`.
+It returns a durable task handle for `agent status`, `agent wait`,
+`agent events --follow`, and `agent cancel`. See the [agent task API](docs/agent-runtime.md#agent-task-api).
+
 For direct SSH synchronization while the main laptop is offline, add `sync_address`
 to the participating remote machines in `~/.hey-boss/fleet.yaml`:
 

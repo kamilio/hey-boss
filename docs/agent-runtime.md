@@ -216,3 +216,77 @@ Protocol verification: [Codex app-server](https://learn.chatgpt.com/docs/app-ser
 initialize `models[].resolvedModel`, system-init `model`), and Pi 0.87.1's bundled
 RPC reference (`get_available_models`, `set_model`, `get_state`). Pi's RPC model
 change persists in its transcript without changing global model defaults.
+
+## Agent task API
+
+`hey_boss::agent_tasks` and `hey-boss agent` expose one assignment per detached
+session. No worker, issue, or desktop application is required. Commands return
+JSON; `events --follow` returns one JSON page per line.
+
+```sh
+hey-boss agent start --request-id auth-review-1 --harness codex \
+  --target local --cwd /absolute/checkout --task 'Review the authentication changes.'
+hey-boss agent status NODE/task-HASH
+hey-boss agent wait NODE/task-HASH --timeout 30
+hey-boss agent events NODE/task-HASH --after 0 --follow
+hey-boss agent cancel NODE/task-HASH
+```
+
+Use `--task -` to read the assignment from stdin. `target` is an existing fleet
+host alias or node ID; it defaults to this machine. The working directory must
+exist on that host. Keep the complete returned `task` string: it contains the
+stable owning node ID and task ID, so changing a host alias cannot redirect it.
+Both the calling CLI and the target must run a version supporting task actions.
+Older targets reject the action without launching anything.
+
+`request_id` is required and scoped to the target host. Repeat it with identical
+input to recover a lost reply; different input is rejected. Start commits both
+the launch and first prompt before returning. A receipt acknowledges acceptance,
+not execution or success. Caller exit and wait timeout do not cancel the task.
+An owner crash is `uncertain`, never automatic prompt replay. Explicit cancel
+verifies termination of the recorded provider process group. Completed results
+remain readable after their owner exits, and another assignment requires a new key.
+
+Model precedence is explicit `--model`, the resolved model of a Hey Boss task
+parent using the same harness, then the target harness's configured default.
+Managed task processes receive `HEY_BOSS_TASK` for this inheritance; ordinary
+sessions do not inherit that identity. External callers such as T3 do not supply
+a known parent model automatically; pass `--model` to use theirs. Pi requires
+`--route` with an explicit model. `requested_model` records the selection and
+`model` reports the resolved selection once confirmed. Existing harness permission
+policies apply, including Hey Boss's Codex Auto policy.
+
+Status is `starting`, `running`, `waiting`, `cancelling`, `completed`, `failed`,
+`cancelled`, or `uncertain`. `result` contains the native `TurnCompleted` payload,
+including output and usage. Only `completed` means successful execution.
+`pending_requests` contains the current input/approval events. `agent respond`
+and `agent decide` use the existing request-scoped controls; see their help for
+arguments. Responses preserve the harness's native answer format. Reads never
+approve requests or acknowledge notifications.
+
+Event pages contain `events`, `cursor`, `has_more`, and a task snapshot from the
+same database transaction. Drain `has_more` before concluding a stream ended.
+Resume with the last cursor to replay missed events without duplicate positions.
+Each read is bounded to 200 events and approximately 1 MiB (one larger event can
+occupy a page). `events --wait SECONDS` waits up to 30 seconds for changes.
+`wait --timeout SECONDS` returns `wait_reason` of `settled`, `input_required`,
+`uncertain`, or `timeout`. Network errors remain errors, not task outcomes.
+Waits poll at most four times per second and leave the fleet control queue free
+between reads. Individual transport calls retain their own deadlines.
+
+Rust callers use `start(&Start)`, `get(task)`, `events(task, after, limit, wait)`,
+`wait(task, timeout)`, `follow(task, after, callback)`, and `cancel(task)`.
+`Start.model` is the existing `Option<ModelSelection>` (`id` and Pi's `route`).
+Returning false from the follow callback unsubscribes without stopping execution.
+The local CLI owns child processes; Rust embeddings need `hey-boss` on PATH.
+
+This interface provides execution and observation. It does not register these
+tasks as T3-native delegates, wake a finished T3 turn, copy parent history, or
+manage a cross-host parent/child cancellation tree. Those require the parent
+orchestrator's delivery integration; T3 agents can use the CLI's wait and event
+commands now. Each returned task handle remains independently cancellable.
+
+`cargo test --locked -p hey-boss --test agent_tasks --test agent_sessions` verifies
+the task lifecycle and existing interactive sessions with synthetic harnesses.
+`cargo test --locked -p hey-boss --test agent_sessions_fleet remote_tasks` covers
+remote submission and owner-local recovery through the real fleet transport.

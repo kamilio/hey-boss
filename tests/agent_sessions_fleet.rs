@@ -693,6 +693,56 @@ fn configured_project_icons_match_local_and_remote_owner_checkouts_without_sessi
 }
 
 #[test]
+fn remote_tasks_submit_once_and_remain_readable_on_the_owner_after_disconnect() {
+    let mut f = Fixture::new("codex");
+    let cwd = f.fleet.root.join("peer");
+    let args = [
+        "agent",
+        "start",
+        "--request-id",
+        "remote-task",
+        "--target",
+        "fixture.invalid",
+        "--harness",
+        "codex",
+        "--cwd",
+        cwd.to_str().unwrap(),
+        "--task",
+        "hold",
+    ];
+    let started = f.fleet.cli("main", &args, 0);
+    let task = started["task"].as_str().unwrap();
+    // These two simulated hosts share the OS node ID. Read through the owning
+    // side's CLI, and exercise the real relay separately for remote event reads.
+    let running = f
+        .fleet
+        .cli("peer", &["agent", "wait", task, "--timeout", "1"], 0);
+    assert_eq!(running["status"], "running", "{running}");
+    assert_eq!(f.fleet.cli("main", &args, 0)["task"], task);
+    assert!(f.audit("main").is_empty());
+    assert_eq!(f.audit("peer").len(), 1);
+    let id = task.split_once('/').unwrap().1;
+    let mut transport = UnixStream::connect(f.fleet.root.join("main/fleet.sock")).unwrap();
+    transport
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    writeln!(transport,"{}",json!({"kind":"agent_session","host":"fixture.invalid","session":id,"action":"task_events","after":0})).unwrap();
+    transport.shutdown(std::net::Shutdown::Write).unwrap();
+    let remote: Value = serde_json::from_reader(transport).unwrap();
+    assert_eq!(remote["task"], task);
+    assert!(!remote["events"].as_array().unwrap().is_empty());
+    f.disconnect();
+    let offline = f.fleet.cli("peer", &["agent", "status", task], 0);
+    assert_eq!(offline["status"], "running");
+    f.fleet.cli("peer", &["agent", "cancel", task], 0);
+    assert_eq!(
+        f.fleet.cli("peer", &["agent", "wait", task], 0)["status"],
+        "cancelled"
+    );
+    assert_eq!(f.audit("peer").len(), 1);
+}
+
+#[test]
 fn rejected_start_receipts_survive_local_and_remote_reconnect_without_launching() {
     let mut f = Fixture::new("codex");
     let workers = f.worker_rows();

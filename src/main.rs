@@ -2,6 +2,7 @@ mod admin_cli;
 mod agent_history_cli;
 mod agent_permissions;
 mod agent_session_cli;
+mod agent_task_cli;
 mod agent_title_cli;
 mod artifact_cli;
 mod attachment_cli;
@@ -340,6 +341,8 @@ enum Command {
 
 #[derive(Subcommand)]
 enum AgentAction {
+    #[command(flatten)]
+    Tasks(agent_task_cli::Action),
     /// Fix a pressure warning supplied as JSON on stdin, reusing a running repair agent.
     PressureFix,
     /// List configured local and remote chat checkouts as JSON.
@@ -591,6 +594,7 @@ fn run() -> std::io::Result<()> {
             );
             return Ok(());
         }
+        Command::Agent(AgentAction::Tasks(action)) => return action.run(),
         Command::Agent(AgentAction::Session(options)) => return options.run(),
         Command::Agent(AgentAction::Title(options)) => return options.run(),
         Command::Agent(AgentAction::History(options)) => return options.run(),

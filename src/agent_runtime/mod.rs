@@ -371,6 +371,7 @@ impl AgentSession {
         ));
         for key in [
             "HEY_BOSS_AGENT_ID",
+            "HEY_BOSS_TASK",
             "HEY_BOSS_WORKER_RUN",
             "HEY_BOSS_JOB_RUN",
             "CODEX_THREAD_ID",

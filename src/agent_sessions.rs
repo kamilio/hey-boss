@@ -1,5 +1,7 @@
 //! Durable interactive sessions, independent of workers and job capacity.
 //! SQLite is the local command transport; the detached owner alone touches the provider.
+#[path = "agent_tasks.rs"]
+pub mod tasks;
 use crate::agent_runtime::{AgentSession, Event, Launch, ModelSelection, Provider, SessionRef};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Deserialize;
@@ -143,6 +145,7 @@ fn database(dir: &Path) -> Result<Connection> {
     migration.execute_batch("CREATE TRIGGER IF NOT EXISTS event_created_at AFTER INSERT ON events WHEN new.created_at IS NULL BEGIN
         UPDATE events SET created_at=unixepoch() WHERE session=new.session AND sequence=new.sequence;
         END;")?;
+    migration.execute_batch("CREATE INDEX IF NOT EXISTS task_completions ON events(session,sequence) WHERE json_type(event,'$.TurnCompleted') IS NOT NULL;")?;
     migration.commit()?;
     Ok(db)
 }
@@ -428,6 +431,9 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
     if serde_json::to_vec(request)?.len() > REQUEST_BYTES {
         return Err(invalid("Session request exceeds 8 MiB").into());
     }
+    if action.starts_with("task_") {
+        return tasks::request(state, binary, request);
+    }
     if action == "conversation" {
         return Ok(crate::agent_conversations::owned_conversation(
             state,
@@ -452,35 +458,7 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
             result["receipt"] = receipt(&tx, id, request)?.unwrap_or(Value::Null);
         }
         if action == "events" {
-            let after = request["after"].as_u64().unwrap_or(0);
-            let limit = request["limit"].as_u64().unwrap_or(100);
-            if after > i64::MAX as u64 || !(1..=200).contains(&limit) {
-                return Err(invalid("Invalid event cursor or page limit").into());
-            }
-            let mut query = tx.prepare("SELECT sequence,event,created_at FROM events WHERE session=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3")?;
-            let mut rows = query.query(params![id, after, limit + 1])?;
-            let mut items = vec![];
-            let mut cursor = after;
-            let mut bytes = 0;
-            let mut more = false;
-            while let Some(row) = rows.next()? {
-                let sequence: u64 = row.get(0)?;
-                let event: String = row.get(1)?;
-                if items.len() == limit as usize
-                    || (!items.is_empty() && bytes + event.len() > PAGE_BYTES)
-                {
-                    more = true;
-                    break;
-                }
-                bytes += event.len();
-                cursor = sequence;
-                items.push(
-                    json!({"sequence":sequence,"timestamp":row.get::<_,Option<i64>>(2)?,"event":serde_json::from_str::<Value>(&event)?}),
-                );
-            }
-            result["events"] = json!(items);
-            result["cursor"] = json!(cursor);
-            result["has_more"] = json!(more);
+            read_events(&tx, id, request, &mut result)?;
         }
         tx.commit()?;
         return Ok(result);
@@ -538,6 +516,29 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
         })
         .optional()?;
     let live = existing.is_some() && owner(&tx, id)?["alive"] == true;
+    if matches!(action, "start" | "prompt" | "queue" | "steer" | "goal") && tasks::exists(&tx, id)?
+    {
+        return reject_command(
+            tx,
+            id,
+            request_id,
+            &payload,
+            "A task owns one assignment; start a new task instead of reusing its session",
+        );
+    }
+    if request.get("task").is_some() {
+        if action != "start" || existing.is_some() || !request["launch"]["resume"].is_null() {
+            return reject_command(
+                tx,
+                id,
+                request_id,
+                &payload,
+                "A task requires a new session",
+            );
+        }
+        field(request, "task")?;
+        field(&request["launch"], "cwd")?;
+    }
     let start = if action == "start" {
         let mut spec = request["launch"].clone();
         // Machine-level sessions resolve their home on the execution host.
@@ -652,6 +653,17 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
         "INSERT INTO commands(session,request_id,payload,status) VALUES(?1,?2,?3,'queued')",
         params![id, request_id, payload],
     )?;
+    if let Some(text) = request["task"].as_str() {
+        // Launch and the first prompt commit together. A caller disappearing at
+        // either acknowledgment boundary cannot lose or duplicate the assignment.
+        tx.execute("INSERT INTO commands(session,request_id,payload,status) VALUES(?1,'__task_prompt',?2,'queued')",
+            params![id,json!({"action":"queue","text":text}).to_string()])?;
+        event(
+            &tx,
+            id,
+            &json!({"Message":{"role":"user","text":text,"request_id":"__task_prompt","status":"queued"}}),
+        )?;
+    }
     if matches!(action, "prompt" | "steer" | "queue") {
         event(
             &tx,
@@ -683,6 +695,36 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
     let mut result = snapshot(&db, id)?;
     result["receipt"] = receipt(&db, id, request_id)?.unwrap();
     Ok(result)
+}
+
+fn read_events(db: &Connection, id: &str, request: &Value, result: &mut Value) -> Result<()> {
+    let after = request["after"].as_u64().unwrap_or(0);
+    let limit = request["limit"].as_u64().unwrap_or(100);
+    if after > i64::MAX as u64 || !(1..=200).contains(&limit) {
+        return Err(invalid("Invalid event cursor or page limit").into());
+    }
+    let mut query = db.prepare("SELECT sequence,event,created_at FROM events WHERE session=?1 AND sequence>?2 ORDER BY sequence LIMIT ?3")?;
+    let mut rows = query.query(params![id, after, limit + 1])?;
+    let mut items = vec![];
+    let mut cursor = after;
+    let mut bytes = 0;
+    let mut more = false;
+    while let Some(row) = rows.next()? {
+        let sequence: u64 = row.get(0)?;
+        let event: String = row.get(1)?;
+        if items.len() == limit as usize || (!items.is_empty() && bytes + event.len() > PAGE_BYTES)
+        {
+            more = true;
+            break;
+        }
+        bytes += event.len();
+        cursor = sequence;
+        items.push(json!({"sequence":sequence,"timestamp":row.get::<_,Option<i64>>(2)?,"event":serde_json::from_str::<Value>(&event)?}));
+    }
+    result["events"] = json!(items);
+    result["cursor"] = json!(cursor);
+    result["has_more"] = json!(more);
+    Ok(())
 }
 
 fn recover_provider(db: &Connection, id: &str) -> Result<()> {
@@ -740,7 +782,13 @@ fn launch(
     let selection: Selection = serde_json::from_value(value)?;
     claim_provider(db, dir, id, selection.resume.as_ref(), ownership)?;
     recover_provider(db, id)?;
-    let agent = AgentSession::launch_recorded(selection.launch()?, |pid| {
+    let mut execution = selection.launch()?;
+    if tasks::exists(db, id)? {
+        execution
+            .env
+            .insert("HEY_BOSS_TASK".into(), tasks::handle(id)?.into());
+    }
+    let agent = AgentSession::launch_recorded(execution, |pid| {
         let start = crate::agents::process_identity(pid)
             .ok_or_else(|| invalid("Cannot verify provider identity"))?;
         db.execute(
@@ -838,6 +886,7 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
     // Wait for the spawning client to finish recording this process identity.
     let startup = lock(&dir, id, "launch", true)?;
     let db = database(&dir)?;
+    let task = tasks::exists(&db, id)?;
     let identity = crate::agents::process_identity(std::process::id())
         .ok_or_else(|| invalid("Cannot verify owner identity"))?;
     db.execute(
@@ -972,6 +1021,7 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
         if let Some(agent) = agent.as_mut() {
             let mut events = vec![];
             let mut event_bytes = 0;
+            let mut task_finished = false;
             for n in 0..64 {
                 match agent.receive(if n == 0 {
                     Duration::from_millis(20)
@@ -980,6 +1030,7 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
                 }) {
                     Ok(Some(Event::Other(_))) => {}
                     Ok(Some(event)) => {
+                        task_finished |= task && matches!(event, Event::TurnCompleted { .. });
                         if let Event::Goal(value) = &event {
                             goal = value.clone();
                         }
@@ -1000,6 +1051,9 @@ fn serve_inner(state: &Path, id: &str) -> Result<()> {
                         break;
                     }
                 }
+            }
+            if task_finished {
+                agent.stop()?;
             }
             let state = agent.state();
             stop |= state.stopped;

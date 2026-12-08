@@ -7,6 +7,7 @@ pub mod agent_models;
 pub(crate) mod agent_process;
 pub mod agent_runtime;
 pub mod agent_sessions;
+pub use agent_sessions::tasks as agent_tasks;
 pub mod agent_titles;
 mod agent_transcript;
 pub mod agents;
