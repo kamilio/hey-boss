@@ -1132,3 +1132,78 @@ fn configured_remote_sessions_match_local_controls_and_survive_transport_reconne
         assert_eq!(f.worker_rows(), initial_workers);
     }
 }
+
+#[test]
+fn supervisor_client_routes_sessions_to_main() {
+    const INPUT: &str = "HEY_BOSS_TEST_SUPERVISOR_REQUEST";
+    const OUTPUT: &str = "HEY_BOSS_TEST_SUPERVISOR_RESULT";
+    // Isolate library configuration in a child process, like a dependent CLI.
+    if let Ok(input) = std::env::var(INPUT) {
+        let request = serde_json::from_str(&input).unwrap();
+        let result = match hey_boss::fleet::call_supervisor(&request) {
+            Ok(value) => value,
+            Err(error) => json!({"ok":false,"error":error}),
+        };
+        fs::write(std::env::var(OUTPUT).unwrap(), result.to_string()).unwrap();
+        return;
+    }
+    let mut f = Fixture::new("codex");
+    let call = |f: &Fixture, side: &str, request: Value| -> Value {
+        let output = f.fleet.root.join(side).join("client-result.json");
+        let environment = f.fleet.command(side, &[]);
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        for (key, value) in environment.get_envs() {
+            match value {
+                Some(value) => {
+                    child.env(key, value);
+                }
+                None => {
+                    child.env_remove(key);
+                }
+            }
+        }
+        let result = child
+            .args(["--exact", "supervisor_client_routes_sessions_to_main"])
+            .env(INPUT, request.to_string())
+            .env(OUTPUT, &output)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice(&fs::read(output).unwrap()).unwrap()
+    };
+    for side in ["main", "peer"] {
+        let started = call(
+            &f,
+            side,
+            json!({"kind":"agent_session","host":"local",
+            "session":"feedback","action":"start","request_id":"start","launch":{"provider":"codex"}}),
+        );
+        assert_eq!(started["ok"], true, "{started}");
+        f.settled("local", "feedback", "start");
+        let queued = call(
+            &f,
+            side,
+            json!({"kind":"agent_session","host":"local",
+            "session":"feedback","action":"queue","request_id":side,"text":"feedback from companion"}),
+        );
+        assert_eq!(queued["ok"], true, "{queued}");
+        f.settled("local", "feedback", side);
+    }
+    assert!(!f.audit("main").is_empty());
+    assert!(f.audit("peer").is_empty());
+    assert!(!f.fleet.root.join("peer/agent-sessions").exists());
+    f.disconnect();
+    let offline = call(
+        &f,
+        "peer",
+        json!({"kind":"agent_session","host":"local",
+        "session":"offline","action":"start","request_id":"start","launch":{"provider":"codex"}}),
+    );
+    assert_eq!(offline["ok"], false, "{offline}");
+    assert_eq!(offline["error"]["code"], "fleet_unavailable");
+    assert!(!f.fleet.root.join("peer/agent-sessions").exists());
+}

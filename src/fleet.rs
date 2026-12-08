@@ -211,10 +211,28 @@ pub(crate) fn worker_connection_path(role: &str, database: Option<&str>) -> Valu
 pub fn call(value: &Value) -> crate::issues::Result<Value> {
     // Keep the supervisor's frequently polled path free of database discovery.
     // Companions have no supervisor socket; resolve their authority route there.
-    let mut stream = match UnixStream::connect(socket_path()?) {
+    let stream = match UnixStream::connect(socket_path()?) {
         Ok(stream) => stream,
         Err(_) => return native::request(value.clone()),
     };
+    supervisor_request(stream, value)
+}
+
+/// Send to the main machine through its socket or the authenticated companion relay.
+/// A disconnected main machine never falls back to local execution.
+pub fn call_supervisor(value: &Value) -> crate::issues::Result<Value> {
+    let socket = socket_path()?;
+    match UnixStream::connect(&socket) {
+        Ok(stream) => supervisor_request(stream, value),
+        Err(_) => native::authority_call(
+            socket.parent().unwrap(),
+            &crate::issues::database_path()?,
+            value.clone(),
+        ),
+    }
+}
+
+fn supervisor_request(mut stream: UnixStream, value: &Value) -> crate::issues::Result<Value> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(15)))?;
     serde_json::to_writer(&mut stream, value)?;

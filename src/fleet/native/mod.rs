@@ -38,6 +38,7 @@ pub(super) fn rollout_workers(build: &str, apply: bool) -> std::io::Result<Value
 }
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(super) use authority::call as authority_call;
 pub(super) use authority::metadata;
 pub(super) use authority::numbers;
 pub(super) use authority::resource;
