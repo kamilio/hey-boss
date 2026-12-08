@@ -214,6 +214,7 @@
 .project-worker-identity {min-width:0}
 .project-worker-label {font-size:10px;color:var(--muted);font-weight:600;letter-spacing:.06em;text-transform:uppercase}
 .project-worker h3 {font-size:17px;line-height:1.5;letter-spacing:-.02em;margin:5px 0 0;overflow-wrap:anywhere}
+.project-worker-directory {margin-top:5px;color:var(--muted);font:12px/1.5 ui-monospace,SFMono-Regular,monospace;overflow-wrap:anywhere}
 .project-worker .capacity-controls {flex-shrink:0}
 .project-worker-status {display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:13px;color:var(--muted);font-size:12px}
 .project-worker-status .worker-state {font-size:11px}
