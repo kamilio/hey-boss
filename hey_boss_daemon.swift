@@ -9313,7 +9313,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             meter.topAnchor.constraint(equalTo: input.bottomAnchor, constant: 8), meter.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -10), voiceStatus.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -12)
         ])
         caption.media.close.target = self; caption.media.close.action = #selector(hideMedia)
-        refreshScope(); state(.idle, "Voice off"); window.initialFirstResponder = input; window.center(); restore(); refreshHistory()
+        refreshScope(); state(.idle, "Voice off"); window.initialFirstResponder = input; window.center(); restore()
+        // Sessions selects the visible sidebar page; don't render the first page before replacing it.
+        if chat == nil { refreshHistory() }
     }
     func show() {
         if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(), app.bundleIdentifier != "local.hey-boss.chats" {
