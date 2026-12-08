@@ -6861,6 +6861,7 @@ func auditConversation(_ root: String) {
     let library = VoiceConversation(cli: cli, saveURL: saved); library.show()
     precondition(library.input.stringValue == "First line\nSecond line")
     library.historyList.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+    while let earlier = library.turns.arrangedSubviews.first as? NSButton { earlier.performClick(nil) }
     precondition(library.rows.map(\.stringValue) == originalHistory && library.input.stringValue.isEmpty)
     library.input.stringValue = "Which fruit did I mention earlier? Answer in one word."
     library.sendTyped(); wait("recalled from sidebar") { library.phase == .idle }
@@ -6873,6 +6874,7 @@ func auditConversation(_ root: String) {
     let partial = library.rows.last!.stringValue
     library.window.sendEvent(escape)
     let stopped = VoiceConversation(cli: cli, saveURL: saved)
+    while let earlier = stopped.turns.arrangedSubviews.first as? NSButton { earlier.performClick(nil) }
     precondition(stopped.rows.suffix(2).map(\.stringValue) == [partial, "Reply stopped before it finished."])
     precondition(stopped.rows.dropLast(3).map(\.stringValue) == prior)
     let history = stopped.conversationHistory
