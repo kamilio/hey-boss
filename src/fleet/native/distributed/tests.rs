@@ -1265,6 +1265,92 @@ fn cutover_requires_caught_up_membership_and_keeps_offline_number_namespaces() {
 }
 
 #[test]
+fn on_demand_jobs_replicate_without_a_cron_schedule() {
+    use crate::jobs::{Definition, Operation as Job};
+    use serde_json::json;
+    let fa = Fixture::new();
+    let a = fa.db();
+    install(&a, "a").unwrap();
+    seed(&a);
+    let fb = Fixture::new();
+    let b = fb.db();
+    install(&b, "b").unwrap();
+    for (db, node, slot) in [(&a, "a", 0), (&b, "b", 1)] {
+        db.execute("UPDATE fleet_meta SET role='peer',node=?1", [node])
+            .unwrap();
+        db.execute("UPDATE distributed_meta SET active=1,slot=?1", [slot])
+            .unwrap();
+    }
+    let mut store = crate::issues::Store::open(&fa.0.join("issues.db")).unwrap();
+    let mut ea = hey_boss_sync::Engine::open(&fa.0.join("sync.db")).unwrap();
+    let mut eb = hey_boss_sync::Engine::open(&fb.0.join("sync.db")).unwrap();
+    let definition: Definition = serde_json::from_value(json!({
+        "name":"On-demand docs", "on_demand":true, "auto_pull":true,
+        "timezone":"UTC", "harness":"codex"
+    }))
+    .unwrap();
+    let operations = [
+        Job::Create {
+            id: "docs".into(),
+            definition: definition.clone(),
+            markdown: include_str!("../../../jobs/fixtures/original.md").into(),
+            enabled: true,
+        },
+        Job::Edit {
+            id: "docs".into(),
+            if_revision: 1,
+            definition,
+            markdown: None,
+        },
+        Job::SetEnabled {
+            id: "docs".into(),
+            if_revision: 2,
+            enabled: false,
+        },
+        Job::SetEnabled {
+            id: "docs".into(),
+            if_revision: 3,
+            enabled: true,
+        },
+    ];
+    for (index, operation) in operations.into_iter().enumerate() {
+        let request = serde_json::from_value(json!({
+            "version":1, "project":{"id":"p","name":"Project"},
+            "actor":{"id":"human:test","kind":"human","machine":"a","host":"test","cwd":fa.0,"source":"test"},
+            "request_id":format!("on-demand-{index}"), "operation":{"action":"job","operation":operation}
+        })).unwrap();
+        store.execute(&request).unwrap();
+        capture_all(&a, &mut ea);
+        transfer(&ea, &mut eb);
+        capture_all(&b, &mut eb);
+        assert_eq!(
+            replica::rows(&b, "SELECT * FROM distributed_conflicts", &[]).unwrap(),
+            Vec::<Value>::new()
+        );
+        assert_eq!(
+            replica::rows(
+                &b,
+                "SELECT revision,enabled,next_at,snapshot FROM scheduled_jobs",
+                &[]
+            )
+            .unwrap(),
+            replica::rows(
+                &a,
+                "SELECT revision,enabled,next_at,snapshot FROM scheduled_jobs",
+                &[]
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            b.query_row("SELECT count(*) FROM scheduled_job_revisions", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            index as i64 + 1
+        );
+    }
+}
+
+#[test]
 fn job_history_keeps_overlapping_runs_without_importing_executable_ownership() {
     check_job_history_replication(false);
 }
