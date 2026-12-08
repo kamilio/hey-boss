@@ -120,9 +120,7 @@ pub(super) fn run(
                             .respond_input(id, response["result"]["input"].as_str())?;
                     }
                 } else {
-                    owned
-                        .agent
-                        .decide(id, response["result"]["allow"] == true)?;
+                    return Err(Error::invalid("Unknown input response"));
                 }
             }
             if last_poll.elapsed() >= Duration::from_secs(1) && !approvals.is_pending() {
@@ -206,20 +204,7 @@ pub(super) fn run(
                             json!({"tool_call_id":id,"error_code":crate::event_log::producers::error_code(&output.to_string())}))?;
                     }
                 }
-                Event::Approval { id, payload, .. } => {
-                    store.worker_observation(
-                        job,
-                        "agent.input_requested",
-                        id,
-                        json!({"request_id":id,"kind":"approval"}),
-                    )?;
-                    let request =
-                        json!({"id":id,"method":"agent/tool","params":payload["request"]});
-                    if !approvals.start(&request, job, None)? {
-                        return Err(Error::new("blocked", "Unsupported agent approval"));
-                    }
-                    store.worker_event(&job.id, "Waiting for approval in Inbox", None)?;
-                }
+                Event::Approval { .. } => unreachable!("approvals are automatic"),
                 Event::Input { id, payload } => {
                     store.worker_observation(
                         job,

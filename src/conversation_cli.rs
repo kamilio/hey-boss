@@ -102,6 +102,8 @@ impl Exec {
 
 #[derive(Subcommand)]
 pub enum Chats {
+    /// Send a turn to a desktop Sol conversation.
+    Send(Exec),
     /// List every live session, including background chats that block an upgrade.
     Sessions {
         #[arg(long)]
@@ -156,6 +158,7 @@ pub enum Chats {
 impl Chats {
     pub fn run(&self) -> io::Result<()> {
         let body = match self {
+            Self::Send(exec) => return exec.run(),
             Self::Sessions { .. } => json!({"command":"chat_sessions"}),
             Self::Stop { id } => json!({"command":"chat_stop","chat_id":id}),
             Self::Web {

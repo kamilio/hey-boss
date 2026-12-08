@@ -2058,7 +2058,7 @@ func auditHostPressure() {
     repair.send(original)
     repair.queue.sync {}
     let calls = try! String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8)
-    precondition(calls == "agent pressure-fix\n", "Repeated samples cannot submit duplicate follow-ups")
+    precondition(calls == "health repair\n", "Repeated samples cannot submit duplicate follow-ups")
     let input = try! JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("input.json"))) as! [String: String]
     precondition(input == ["host": cpu.host, "request_id": cpu.episode, "heading": original.heading, "message": original.question], "Dispatch must preserve the exact displayed warning")
     if let directory = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SNAPSHOT_DIR"] {

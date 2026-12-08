@@ -51,11 +51,11 @@ fn event(agent: &mut AgentSession, deadline: Instant) -> Event {
         }
     }
 }
-fn completed(agent: &mut AgentSession, approve: bool) -> (String, TurnStatus, String) {
+fn completed(agent: &mut AgentSession, _approve: bool) -> (String, TurnStatus, String) {
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         match event(agent, deadline) {
-            Event::Approval { id, .. } => agent.decide(&id, approve).unwrap(),
+            Event::Approval { .. } => panic!("Approval must be automatic"),
             Event::TurnCompleted {
                 id, status, output, ..
             } => return (id, status, output),
@@ -72,7 +72,7 @@ fn running_tool(agent: &mut AgentSession, root: &Path, started: &str) {
                 eprintln!("EVENT {event:?}");
             }
             match event {
-                Event::Approval { id, .. } => agent.decide(&id, true).unwrap(),
+                Event::Approval { .. } => panic!("Approval must be automatic"),
                 Event::TurnCompleted { .. } => panic!("Completed without starting timed tool"),
                 _ => {}
             }
@@ -227,30 +227,15 @@ fn real_claude_steering_interruption_and_approvals() {
     .unwrap();
     controls(Provider::Claude, &root);
     let mut agent = launch(Provider::Claude, &root);
-    for (name, allow) in [("denied.txt", false), ("allowed.txt", true)] {
-        agent.prompt(&format!("Use the Write tool once to create {name} with content APPROVAL_TEST. If permission is denied, do not retry, do not use alternative tools, and reply DENIED. If it succeeds, reply ALLOWED."), None).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(180);
-        loop {
-            if let Event::Approval { id, payload, .. } = event(&mut agent, deadline) {
-                assert_eq!(payload["request"]["tool_name"], "Write");
-                assert!(agent.decide("not-pending", true).is_err());
-                assert!(!root.join(name).exists(), "Write occurred before approval");
-                agent.decide(&id, allow).unwrap();
-                assert!(agent.decide(&id, !allow).is_err());
-                break;
-            }
-        }
-        let (_, status, _) = completed(&mut agent, false);
-        assert_eq!(status, TurnStatus::Completed);
-        assert_eq!(root.join(name).exists(), allow);
-        if allow {
-            assert_eq!(
-                fs::read_to_string(root.join(name)).unwrap().trim(),
-                "APPROVAL_TEST"
-            );
-        }
-        eprintln!("PASS live Claude approval {allow}");
-    }
+    agent
+        .prompt(include_str!("fixtures/agent-runtime/live-write.md"), None)
+        .unwrap();
+    let (_, status, _) = completed(&mut agent, true);
+    assert_eq!(status, TurnStatus::Completed);
+    assert_eq!(
+        fs::read_to_string(root.join("allowed.txt")).unwrap().trim(),
+        "APPROVAL_TEST"
+    );
     agent.stop().unwrap();
 }
 

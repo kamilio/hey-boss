@@ -27,9 +27,8 @@ fn catalog_contains_nested_commands_help_and_output_support() {
         "notif secret",
         "skill install",
         "agent list",
-        "agent overview",
-        "agent configure",
-        "agent control",
+        "overview",
+        "configure",
         "workers add",
         "workers watch",
     ] {
@@ -54,12 +53,7 @@ fn catalog_contains_nested_commands_help_and_output_support() {
 fn agent_preview_aliases_point_to_the_grouped_command_without_running_it() {
     let catalog = cli(&["admin", "catalog", "--json"]);
     let commands = catalog["commands"].as_array().unwrap();
-    for (old, current) in [
-        ("agents", "agent list"),
-        ("overview", "agent overview"),
-        ("configure-agents", "agent configure"),
-        ("agent-control", "agent control"),
-    ] {
+    for (old, current) in [("agents", "agent list"), ("configure-agents", "configure")] {
         assert!(!commands.iter().any(|entry| entry["id"] == old));
         let entry = commands
             .iter()

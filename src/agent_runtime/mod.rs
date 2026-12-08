@@ -5,6 +5,7 @@ mod models;
 pub use models::{ModelCatalog, ModelChoice, ModelSelection};
 mod protocol;
 use crate::agent_process::Process;
+pub(crate) use protocol::automatic_approval;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -36,7 +37,7 @@ impl Provider {
         Capabilities {
             native_goal: self == Self::Codex,
             structured_output: self != Self::Pi,
-            tool_approvals: self != Self::Pi,
+            tool_approvals: false,
             steering: match self {
                 Self::Codex => SteeringDelivery::Direct,
                 Self::Claude => SteeringDelivery::NextTurn,
@@ -289,6 +290,8 @@ impl AgentSession {
             discovery.check()?;
         }
         models::resolve(&mut launch)?;
+        // Owned sessions always use the automatic reviewer, including resumed sessions.
+        launch.codex_execution.permissions = "auto".into();
         if launch.provider == Provider::Codex {
             // The resolved selection includes explicit job overrides and resume pins.
             launch.codex_execution.model = launch
@@ -712,19 +715,6 @@ impl AgentSession {
                 }
             }
         }
-        Ok(())
-    }
-    /// Answer one pending permission or confirmation. Forms with fields require separate input.
-    pub fn decide(&mut self, id: &str, allow: bool) -> io::Result<()> {
-        self.ready()?;
-        self.inspect()?;
-        let value = self
-            .requests
-            .get(id)
-            .ok_or_else(|| io::Error::other("No owned pending approval with that ID"))?;
-        let reply = protocol::decision(self.provider, value, allow)?;
-        self.send(&reply)?;
-        self.requests.remove(id);
         Ok(())
     }
     pub fn respond_input(&mut self, id: &str, answer: Option<&str>) -> io::Result<()> {

@@ -13,7 +13,7 @@ use std::{
     fs,
     io::Write,
     os::unix::{fs::PermissionsExt, net::UnixStream},
-    process::{Command, Stdio},
+    process::Command,
     thread,
     time::{Duration, Instant},
 };
@@ -30,15 +30,11 @@ fn history(
     action: &str,
     payload: Value,
 ) -> std::process::Output {
-    let mut child = fleet
-        .command(side, &["agent", "history", "--host", host, action])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
-    child.wait_with_output().unwrap()
+    let mut payload = payload;
+    payload["kind"] = json!("agent_session");
+    payload["action"] = json!(format!("history_{action}"));
+    payload["host"] = json!(host);
+    api(fleet, side, payload)
 }
 fn history_ok(fleet: &Fleet, side: &str, host: &str, action: &str, payload: Value) -> Value {
     let output = history(fleet, side, host, action, payload);
@@ -227,31 +223,15 @@ impl Fixture {
         action: &str,
         payload: Value,
     ) -> Value {
-        let mut child = self
-            .fleet
-            .command(
-                side,
-                &[
-                    "agent",
-                    "session",
-                    "--host",
-                    host,
-                    "--session",
-                    session,
-                    action,
-                ],
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
-        let output = child.wait_with_output().unwrap();
+        let mut payload = payload;
+        payload["kind"] = json!("agent_session");
+        payload["host"] = json!(host);
+        payload["session"] = json!(session);
+        payload["action"] = json!(action);
+        let output = api(&self.fleet, side, payload);
         assert!(
             output.status.success(),
-            "{host}/{session} {action}: {} {}",
-            String::from_utf8_lossy(&output.stdout),
+            "{}",
             String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_slice(&output.stdout).unwrap()
@@ -379,44 +359,9 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn pressure_repairs_use_owner_home_and_remote_conversation_links() {
+fn sessions_use_owner_home_and_remote_conversation_links() {
     let mut f = Fixture::new("codex");
-    let status = f.fleet.cli("main", &["fleet", "status", "--json"], 0);
-    let node = |host: &str| {
-        status["machines"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["host"] == host)
-            .unwrap()["node"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    };
-    let local = node("local");
-    // Both fixture services run on this physical machine, so their node IDs
-    // match. Use the configured alias to exercise the remote transport.
     let remote = "fixture.invalid";
-    let send = |f: &Fixture, host: &str, id: &str| {
-        let mut child = f
-            .fleet
-            .command("main", &["agent", "pressure-fix"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(child.stdin.take().unwrap(), "{}", json!({"host":host,"request_id":id,"heading":"Overloaded","message":"Work is waiting for CPU."})).unwrap();
-        child.wait_with_output().unwrap()
-    };
-    let accepted = |output: std::process::Output| -> Value {
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        serde_json::from_slice(&output.stdout).unwrap()
-    };
     let session = "remote-repair";
     f.request(
         "main",
@@ -453,20 +398,6 @@ fn pressure_repairs_use_owner_home_and_remote_conversation_links() {
         f.audit("main").is_empty(),
         "Remote requests must not start local agents"
     );
-    let local_repair = accepted(send(&f, &local, "local-one"));
-    assert_eq!(local_repair["host"], local);
-    assert_eq!(
-        accepted(send(&f, &local, "local-one")),
-        local_repair,
-        "Retries must keep the same session"
-    );
-    let second = accepted(send(&f, &local, "local-two"));
-    assert_eq!(second["session"], local_repair["session"]);
-    f.settled(
-        &local,
-        local_repair["session"].as_str().unwrap(),
-        "local-two",
-    );
     let db =
         rusqlite::Connection::open(f.fleet.root.join("peer/agent-sessions/sessions.db")).unwrap();
     let cwd: String = db
@@ -486,14 +417,6 @@ fn pressure_repairs_use_owner_home_and_remote_conversation_links() {
             .unwrap()
             .status
             .success()
-    );
-    assert!(!send(&f, "unknown-node", "unknown").status.success());
-    let db =
-        rusqlite::Connection::open(f.fleet.root.join("main/agent-sessions/sessions.db")).unwrap();
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        1
     );
 }
 
@@ -570,7 +493,11 @@ fn configured_project_icons_match_local_and_remote_owner_checkouts_without_sessi
     fleet.start();
     let deadline = Instant::now() + Duration::from_secs(15);
     let targets = loop {
-        let value = fleet.cli("main", &["agent", "targets"], 0);
+        let value = api_ok(
+            &fleet,
+            "main",
+            json!({"kind":"agent_session","action":"targets"}),
+        );
         let targets = value["targets"].as_array().unwrap();
         if targets.len() == 2 && targets.iter().all(|target| target["available"] == true) {
             break targets.clone();
@@ -582,15 +509,11 @@ fn configured_project_icons_match_local_and_remote_owner_checkouts_without_sessi
         thread::sleep(Duration::from_millis(50));
     };
     let request = |side: &str, host: &str, payload: Value, success: bool| {
-        let mut child = fleet
-            .command(side, &["agent", "icon", "--host", host])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
-        let output = child.wait_with_output().unwrap();
+        let mut payload = payload;
+        payload["kind"] = json!("agent_session");
+        payload["action"] = json!("icon");
+        payload["host"] = json!(host);
+        let output = api(&fleet, side, payload);
         assert_eq!(
             output.status.success(),
             success,
@@ -614,7 +537,11 @@ fn configured_project_icons_match_local_and_remote_owner_checkouts_without_sessi
         assert_eq!(target["cwd"], checkout.to_str().unwrap());
         assert_eq!(target["icon"], "brand.svg");
         assert!(!target["node_id"].as_str().unwrap().is_empty());
-        let owner_targets = fleet.cli(side, &["agent", "targets"], 0);
+        let owner_targets = api_ok(
+            &fleet,
+            side,
+            json!({"kind":"agent_session","action":"targets"}),
+        );
         assert!(
             owner_targets["targets"]
                 .as_array()
@@ -710,6 +637,23 @@ fn remote_tasks_submit_once_and_remain_readable_on_the_owner_after_disconnect() 
         "--task",
         "hold",
     ];
+    let rejected = f.fleet.command("main", &args).output().unwrap();
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("fixture.invalid"));
+    assert!(f.audit("main").is_empty());
+    assert!(f.audit("peer").is_empty());
+    assert!(!cwd.join("agent-sessions/sessions.db").exists());
+    fs::write(
+        cwd.join("auto-workers.json"),
+        r#"{"worker_ids":["configured"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        cwd.join("fleet-agent.json"),
+        r#"{"workers":[{"id":"configured","intent":"pause","config":{}}]}"#,
+    )
+    .unwrap();
+
     let started = f.fleet.cli("main", &args, 0);
     let task = started["task"].as_str().unwrap();
     // These two simulated hosts share the OS node ID. Read through the owning
@@ -950,6 +894,18 @@ fn configured_remote_sessions_match_local_controls_and_survive_transport_reconne
                 json!({"request_id":"approval-turn","text":"approval"}),
             );
             f.settled(host, session, "approval-turn");
+            let automatic = f.wait("main", host, session, None, |v| {
+                v["state"]["turn"].is_null()
+            });
+            assert_eq!(automatic["state"]["pending_requests"], json!([]));
+            f.request(
+                "main",
+                host,
+                session,
+                "prompt",
+                json!({"request_id":"queue-question","text":"question fixture"}),
+            );
+            f.settled(host, session, "queue-question");
             let approval = f.wait("main", host, session, None, |v| {
                 v["state"]["pending_requests"]
                     .as_array()
@@ -980,15 +936,15 @@ fn configured_remote_sessions_match_local_controls_and_survive_transport_reconne
             );
             assert_eq!(
                 f.audit(side).len(),
-                2,
-                "Queued input must wait for the approval turn"
+                3,
+                "Queued input must wait for the question turn"
             );
             f.request(
                 "main",
                 host,
                 session,
-                "decide",
-                json!({"request_id":"decline","approval_id":approval_id,"allow":false}),
+                "input",
+                json!({"request_id":"decline","input_id":approval_id,"answer":if provider == "codex" { json!({"color":"Green","notes":" Keep spacing. "}).to_string() } else { json!({"Choose a color":"Green"}).to_string() }}),
             );
             f.settled(host, session, "decline");
             f.settled(host, session, "queued-after-approval");
@@ -996,7 +952,7 @@ fn configured_remote_sessions_match_local_controls_and_survive_transport_reconne
                 v["state"]["turn"].is_null()
             });
             let audit = f.audit(side);
-            let mut expected = vec!["hold parity", "approval"];
+            let mut expected = vec!["hold parity", "approval", "question fixture"];
             if provider == "claude" {
                 expected.push("steered after approval");
             }
@@ -1059,7 +1015,7 @@ fn configured_remote_sessions_match_local_controls_and_survive_transport_reconne
                     let event = &entry["event"];
                     completed |= event["TurnCompleted"]["output"] == "Green";
                     streamed |= event["TextDelta"]["text"] == "hold parity";
-                    approved |= event["Approval"]["id"] == approval_id;
+                    approved |= event.get("Approval").is_some();
                     answered |= event["Input"]["id"] == input_id;
                     queued_messages +=
                         usize::from(event["Message"]["request_id"] == "queued-after-approval");
@@ -1070,7 +1026,7 @@ fn configured_remote_sessions_match_local_controls_and_survive_transport_reconne
                 }
             }
             assert!(
-                completed && streamed && approved && answered,
+                completed && streamed && !approved && answered,
                 "Missing streamed control events for {host}"
             );
             assert_eq!(
@@ -1256,4 +1212,59 @@ fn supervisor_client_routes_sessions_to_main() {
     assert_eq!(offline["ok"], false, "{offline}");
     assert_eq!(offline["error"]["code"], "fleet_unavailable");
     assert!(!f.fleet.root.join("peer/agent-sessions").exists());
+}
+
+// Separate processes isolate each client's machine configuration, as in production embeddings.
+fn api(fleet: &Fleet, side: &str, request: Value) -> std::process::Output {
+    use std::os::unix::process::ExitStatusExt;
+    let file = fleet.root.join(side).join("api-result.json");
+    let environment = fleet.command(side, &[]);
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    for (key, value) in environment.get_envs() {
+        if let Some(value) = value {
+            child.env(key, value);
+        } else {
+            child.env_remove(key);
+        }
+    }
+    let mut output = child
+        .args(["--exact", "library_api_client"])
+        .env("HEY_BOSS_TEST_API_INPUT", request.to_string())
+        .env("HEY_BOSS_TEST_API_OUTPUT", &file)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout = fs::read(&file).unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    if value["ok"] == false {
+        output.status = std::process::ExitStatus::from_raw(256);
+        output.stderr = output.stdout.clone();
+    }
+    output
+}
+fn api_ok(fleet: &Fleet, side: &str, request: Value) -> Value {
+    let output = api(fleet, side, request);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+#[test]
+fn library_api_client() {
+    let Ok(input) = std::env::var("HEY_BOSS_TEST_API_INPUT") else {
+        return;
+    };
+    let result = hey_boss::fleet::call(&serde_json::from_str(&input).unwrap())
+        .unwrap_or_else(|e| json!({"ok":false,"error":e.to_string()}));
+    fs::write(
+        std::env::var("HEY_BOSS_TEST_API_OUTPUT").unwrap(),
+        result.to_string(),
+    )
+    .unwrap();
 }

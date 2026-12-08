@@ -5,10 +5,9 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -237,32 +236,54 @@ fn different_native_ids_cannot_resume_a_live_provider_and_can_resume_after_stop(
 }
 
 #[test]
-fn local_node_cli_reads_sessions_without_fleet_or_issue_database() {
+fn local_node_library_reads_sessions_without_fleet_or_issue_database() {
+    if let Ok(input) = std::env::var("HEY_BOSS_TEST_SESSION_INPUT") {
+        let value: Value = serde_json::from_str(&input).unwrap();
+        let result = agent_sessions::call(value["host"].as_str().unwrap(), value.clone())
+            .unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}));
+        fs::write(
+            std::env::var("HEY_BOSS_TEST_SESSION_OUTPUT").unwrap(),
+            result.to_string(),
+        )
+        .unwrap();
+        return;
+    }
+
     let f = Fixture::new("codex");
     f.start("start", Value::Null);
     let unusable_database = f.root.join("unusable-issues.db");
     fs::create_dir(&unusable_database).unwrap();
     let node = hey_boss::issues::identity::machine().unwrap();
     let request = |host: &str, action: &str, payload: Value| {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_hey-boss"))
+        use std::os::unix::process::ExitStatusExt;
+        let mut payload = payload;
+        payload["host"] = json!(host);
+        payload["action"] = json!(action);
+        payload["session"] = json!("fixture-chat");
+        let path = f.root.join("client-result.json");
+        let mut output = Command::new(std::env::current_exe().unwrap())
             .args([
-                "agent",
-                "session",
-                "--host",
-                host,
-                "--session",
-                "fixture-chat",
-                action,
+                "--exact",
+                "local_node_library_reads_sessions_without_fleet_or_issue_database",
             ])
+            .env("HEY_BOSS_TEST_SESSION_INPUT", payload.to_string())
+            .env("HEY_BOSS_TEST_SESSION_OUTPUT", &path)
             .env("HEY_BOSS_FLEET_STATE", &f.root)
             .env("HEY_BOSS_ISSUE_DB", &unusable_database)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .output()
             .unwrap();
-        writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
-        child.wait_with_output().unwrap()
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout = fs::read(path).unwrap();
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        if value["ok"] == false {
+            output.status = std::process::ExitStatus::from_raw(256);
+            output.stderr = output.stdout.clone();
+        }
+        output
     };
     for host in ["local", node.as_str()] {
         for action in ["inspect", "events"] {

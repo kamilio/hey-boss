@@ -76,7 +76,7 @@ impl Agent {
                     }
                     .into()
                 } else {
-                    assert_eq!(answer["behavior"], "deny")
+                    assert_eq!(answer["behavior"], "allow")
                 }
                 self.complete(false)
             }

@@ -2,10 +2,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hey_code_core::Store;
 use serde_json::{Value, json};
-use std::{
-    path::Path,
-    process::{Command, Stdio},
-};
+use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[derive(Default)]
@@ -58,21 +55,10 @@ fn import(
 }
 
 fn owner(host: &str, action: &str, input: &Value) -> Result<Value> {
-    let mut child = Command::new("hey-boss")
-        .args(["agent", "history", "--host", host, action])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    serde_json::to_writer(child.stdin.take().ok_or("Missing owner input")?, input)?;
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr)
-            .trim()
-            .to_owned()
-            .into());
-    }
-    let result: Value = serde_json::from_slice(&output.stdout)?;
+    let mut input = input.clone();
+    input["op"] = json!(format!("history_{action}"));
+    input["host"] = json!(host);
+    let result = hey_code_core::agent::request(input, Default::default())?;
     if result["ok"] != true {
         return Err(result["error"]
             .as_str()

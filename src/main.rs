@@ -1,9 +1,6 @@
 mod admin_cli;
-mod agent_history_cli;
 mod agent_permissions;
-mod agent_session_cli;
 mod agent_task_cli;
-mod agent_title_cli;
 mod artifact_cli;
 mod attachment_cli;
 mod autoconnect;
@@ -17,10 +14,10 @@ mod exec_cli;
 mod health_cli;
 mod issue_attachments;
 mod issue_cli;
+mod issue_session_cli;
 mod job_cli;
 mod lookup_cli;
 mod notif_cli;
-mod pressure_fix_cli;
 mod project_cli;
 mod proxy_cli;
 mod publish_cli;
@@ -199,9 +196,12 @@ enum Command {
         after_help = "Add named commands to utils in ~/.hey-boss/fleet.yaml on the supervisor:\n  pbcopy: {command: pbcopy, destination: macbook}\nRun: hey-boss utils NAME [ARGS...]\nArguments are forwarded unchanged, including --help. Omit destination to run here."
     )]
     Utils(utils_cli::Action),
-    /// Run conversations, manage chats, or inspect and configure agents.
+    /// Run assignments, observe progress, and discover agents and models.
     #[command(subcommand)]
     Agent(AgentAction),
+    /// Send messages and manage saved desktop conversations.
+    #[command(subcommand)]
+    Chat(conversation_cli::Chats),
     /// Notifications, questions, secret requests, and Inbox.
     #[command(
         subcommand,
@@ -239,6 +239,7 @@ enum Command {
     #[command(visible_alias = "jobs")]
     Job(job_cli::Options),
     /// Durable isolated commands on project workers, with input and output transfer.
+    #[command(hide = true)]
     Exec(exec_cli::Options),
     /// Persistent project Markdown artifacts, comments and resource links.
     #[command(visible_alias = "artifacts")]
@@ -266,8 +267,8 @@ enum Command {
         args: Vec<String>,
     },
     /// Allow hey-boss globally in Codex and Claude Code, preserving existing settings.
-    #[command(hide = true)]
-    ConfigureAgents {
+    #[command(alias = "configure-agents")]
+    Configure {
         /// Installed executable path to allow (repeatable; defaults to this executable).
         #[arg(long, value_name = "PATH")]
         binary: Vec<std::path::PathBuf>,
@@ -324,7 +325,6 @@ enum Command {
         json: bool,
     },
     /// Open the native agent overview window.
-    #[command(hide = true)]
     Overview {
         /// Print the running overview's local/server snapshots and current view as JSON.
         #[arg(long)]
@@ -343,21 +343,6 @@ enum Command {
 enum AgentAction {
     #[command(flatten)]
     Tasks(agent_task_cli::Action),
-    /// Fix a pressure warning supplied as JSON on stdin, reusing a running repair agent.
-    PressureFix,
-    /// List configured local and remote chat checkouts as JSON.
-    Targets,
-    /// Read a configured project's icon candidate as JSON; request fields arrive on stdin.
-    Icon {
-        #[arg(long, default_value = "local")]
-        host: String,
-    },
-    /// Control an owned local or remote chat, independent of worker capacity.
-    Session(agent_session_cli::Options),
-    /// Generate a short conversation title with Codex on its owning machine.
-    Title(agent_title_cli::Options),
-    /// Discover and read provider history on its owning machine without launching agents.
-    History(agent_history_cli::Options),
     #[command(hide = true)]
     SessionOwner {
         #[arg(long)]
@@ -365,11 +350,6 @@ enum AgentAction {
         #[arg(long)]
         id: String,
     },
-    /// Run a turn in a desktop Sol conversation.
-    Exec(conversation_cli::Exec),
-    /// List and manage saved desktop conversations.
-    #[command(subcommand)]
-    Chats(conversation_cli::Chats),
     /// Discover logical models using the configured harness (JSON, no inference).
     Models {
         /// Owning machine; explicit hosts return a pending/catalog envelope.
@@ -390,44 +370,17 @@ enum AgentAction {
         #[arg(long)]
         route: Option<String>,
     },
-    /// Inspect a live worktree owner or approve a draft issue link.
-    Coordinate(hey_boss::issues::Coordinate),
-    /// Read local issue-owned worktrees, excluding verified stale owners.
-    OwnedWorktrees {
-        #[arg(long)]
-        json: bool,
-    },
     /// List running Codex/Claude processes and matched session activity.
     List {
         #[arg(long)]
         json: bool,
-    },
-    /// Open the native overview, or read its cached state with --json.
-    Overview {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Allow hey-boss in Codex and Claude Code, preserving existing settings.
-    Configure {
-        /// Executable paths to allow; defaults to this executable.
-        #[arg(long, value_name = "PATH")]
-        binary: Vec<std::path::PathBuf>,
-    },
-    /// Control a loaded Codex thread on its owning server (JSON stdin/output).
-    Control {
-        #[arg(long)]
-        thread: String,
-        #[arg(value_parser = ["inspect", "enable-goal", "disable-goal"])]
-        action: String,
     },
 }
 
 fn canonical_agent_command(id: &str) -> Option<&'static str> {
     match id {
         "agents" => Some("agent list"),
-        "overview" => Some("agent overview"),
-        "configure-agents" => Some("agent configure"),
-        "agent-control" => Some("agent control"),
+        "configure-agents" => Some("configure"),
         _ => None,
     }
 }
@@ -470,13 +423,6 @@ impl Cli {
             command: match self.command {
                 Command::LegacyNotif(action) => Command::Notif(action),
                 Command::Agents { json } => Command::Agent(AgentAction::List { json }),
-                Command::Overview { json } => Command::Agent(AgentAction::Overview { json }),
-                Command::ConfigureAgents { binary } => {
-                    Command::Agent(AgentAction::Configure { binary })
-                }
-                Command::AgentControl { thread, action } => {
-                    Command::Agent(AgentAction::Control { thread, action })
-                }
                 command => command,
             },
         }
@@ -568,41 +514,11 @@ fn run() -> std::io::Result<()> {
             .map_err(std::io::Error::other)?;
             return Ok(());
         }
-        Command::Agent(AgentAction::Icon { host }) => {
-            use std::io::{IsTerminal, Read};
-            if std::io::stdin().is_terminal() {
-                return Err(std::io::Error::other(
-                    "Supply project, cwd and optional after as JSON on stdin",
-                ));
-            }
-            let mut bytes = Vec::new();
-            std::io::stdin().take(16_385).read_to_end(&mut bytes)?;
-            if bytes.len() > 16_384 {
-                return Err(std::io::Error::other("Project icon request exceeds 16 KiB"));
-            }
-            let request = serde_json::from_slice(&bytes)?;
-            println!(
-                "{}",
-                hey_boss::fleet::project_icon(host, request).map_err(std::io::Error::other)?
-            );
-            return Ok(());
-        }
-        Command::Agent(AgentAction::Targets) => {
-            println!(
-                "{}",
-                hey_boss::fleet::agent_targets().map_err(std::io::Error::other)?
-            );
-            return Ok(());
-        }
         Command::Agent(AgentAction::Tasks(action)) => return action.run(),
-        Command::Agent(AgentAction::Session(options)) => return options.run(),
-        Command::Agent(AgentAction::Title(options)) => return options.run(),
-        Command::Agent(AgentAction::History(options)) => return options.run(),
         Command::Agent(AgentAction::SessionOwner { state, id }) => {
             return hey_boss::agent_sessions::serve(state, id);
         }
-        Command::Agent(AgentAction::Exec(exec)) => return exec.run(),
-        Command::Agent(AgentAction::Chats(action)) => return action.run(),
+        Command::Chat(action) => return action.run(),
         Command::WorkspaceChat { resume, provider } => {
             if let Err(error) = workspace_chat::run(*provider, resume.clone()) {
                 println!("{}", serde_json::json!({"error":error.to_string()}));
@@ -814,7 +730,6 @@ fn run() -> std::io::Result<()> {
         Command::Health { args, host } => {
             return health_cli::run(host.as_deref(), args);
         }
-        Command::Agent(AgentAction::PressureFix) => return pressure_fix_cli::run(),
         Command::Agent(AgentAction::Models {
             host,
             cwd,
@@ -883,7 +798,7 @@ fn run() -> std::io::Result<()> {
                 None => Ok(()),
             };
         }
-        Command::Agent(AgentAction::Configure { binary }) => {
+        Command::Configure { binary } => {
             if binary.is_empty()
                 && agent_permissions::configure_pending(&std::env::current_exe()?.canonicalize()?)?
             {
@@ -891,7 +806,7 @@ fn run() -> std::io::Result<()> {
             }
             return agent_permissions::configure(binary);
         }
-        Command::Agent(AgentAction::Control { thread, action }) => {
+        Command::AgentControl { thread, action } => {
             use std::io::Read;
             let mut bytes = Vec::new();
             std::io::stdin().take(32769).read_to_end(&mut bytes)?;
@@ -963,55 +878,6 @@ fn run() -> std::io::Result<()> {
             },
         );
     }
-    if let Command::Agent(AgentAction::Coordinate(options)) = &cli.command {
-        let report = match hey_boss::issues::coordinate(options) {
-            Ok(report) => report,
-            Err(error) => {
-                if options.json {
-                    println!("{}", serde_json::json!({"ok":false,"error":error}));
-                }
-                return Err(std::io::Error::other(error));
-            }
-        };
-        if options.json {
-            println!("{}", report);
-        } else {
-            println!(
-                "{}\n  Worktree: {}\n  Evidence: {}",
-                report["owner"].as_str().unwrap(),
-                report["worktree"].as_str().unwrap(),
-                report["evidence"].as_str().unwrap()
-            );
-            if report["issue_absent"] == true {
-                println!(
-                    "  No associated issue. Create a draft with issue create --draft --request-id, then approve its link with agent coordinate PATH --issue NUMBER --link. The existing session or human:boss must approve the link."
-                );
-            } else {
-                for issue in report["issues"].as_array().unwrap() {
-                    println!(
-                        "  {} #{} · {} · {}",
-                        issue["project"].as_str().unwrap(),
-                        issue["number"],
-                        issue["title"].as_str().unwrap(),
-                        issue["association"].as_str().unwrap()
-                    );
-                }
-            }
-        }
-        return Ok(());
-    }
-    if let Command::Agent(AgentAction::OwnedWorktrees { json }) = &cli.command {
-        let worktrees = hey_boss::issues::worktree_ownership::declared_worktrees()
-            .map_err(std::io::Error::other)?;
-        if *json {
-            println!("{}", serde_json::json!({"version":2,"worktrees":worktrees}));
-        } else {
-            for worktree in worktrees {
-                println!("{}", worktree.display());
-            }
-        }
-        return Ok(());
-    }
     if let Command::Agent(AgentAction::List { json }) = &cli.command {
         let snapshot = hey_boss::agents::scan();
         if *json {
@@ -1035,8 +901,8 @@ fn run() -> std::io::Result<()> {
         }
         return Ok(());
     }
-    if let Command::Agent(AgentAction::Overview { json })
-    | Command::Notif(notif_cli::Action::Inbox { json }) = &cli.command
+    if let Command::Overview { json } | Command::Notif(notif_cli::Action::Inbox { json }) =
+        &cli.command
     {
         let executable = std::env::current_exe()?.canonicalize()?;
         initialize(&executable)?;
@@ -1171,63 +1037,47 @@ mod tests {
     }
 
     #[test]
-    fn agent_commands_are_grouped_and_legacy_names_still_parse() {
-        for args in [
-            vec!["agent", "list", "--json"],
-            vec!["agent", "targets"],
-            vec!["agent", "session", "--session", "chat-1", "inspect"],
-            vec!["agent", "session", "--session", "chat-1", "queue"],
-            vec![
-                "agent",
-                "session",
-                "--host",
-                "studio",
-                "--session",
-                "chat-1",
-                "events",
-            ],
-            vec![
-                "agent",
-                "models",
-                "--provider",
-                "pi",
-                "--route",
-                "proxy",
-                "--configured-model",
-                "custom-id",
-            ],
-            vec!["agent", "overview", "--json"],
-            vec!["agent", "configure"],
-            vec!["agent", "control", "--thread", "thread-1", "inspect"],
-            vec!["agents", "--json"],
-            vec!["overview", "--json"],
-            vec!["configure-agents"],
-            vec!["agent-control", "--thread", "thread-1", "inspect"],
-        ] {
-            let cli = Cli::try_parse_from(std::iter::once("hey-boss").chain(args))
-                .unwrap()
-                .canonicalize();
-            assert!(matches!(cli.command, Command::Agent(_)));
-        }
-        let cli = Cli::parse_from(["hey-boss", "agents", "--json"]).canonicalize();
-        assert!(matches!(
-            cli.command,
-            Command::Agent(AgentAction::List { json: true })
-        ));
-        let cli = Cli::parse_from([
-            "hey-boss",
-            "agent-control",
-            "--thread",
-            "thread-1",
-            "inspect",
-        ])
-        .canonicalize();
-        assert!(
-            matches!(cli.command, Command::Agent(AgentAction::Control { thread, action }) if thread == "thread-1" && action == "inspect")
-        );
+    fn public_agent_commands_only_cover_execution_and_discovery() {
         let root = Cli::command();
-        for name in ["agents", "overview", "configure-agents", "agent-control"] {
-            assert!(root.find_subcommand(name).unwrap().is_hide_set());
+        let agent = root.find_subcommand("agent").unwrap();
+        let names: Vec<_> = agent
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .map(|c| c.get_name())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "start", "status", "events", "wait", "cancel", "respond", "models", "list"
+            ]
+        );
+        for args in [
+            vec!["chat", "send", "hello"],
+            vec!["chat", "list"],
+            vec!["configure"],
+            vec!["overview", "--json"],
+            vec!["issue", "session", "/work"],
+        ] {
+            Cli::try_parse_from(std::iter::once("hey-boss").chain(args)).unwrap();
+        }
+        for command in [
+            "decide",
+            "approve",
+            "icon",
+            "title",
+            "targets",
+            "pressure-fix",
+            "session",
+            "history",
+            "coordinate",
+            "owned-worktrees",
+            "configure",
+            "overview",
+            "control",
+            "chats",
+            "exec",
+        ] {
+            assert!(Cli::try_parse_from(["hey-boss", "agent", command]).is_err());
         }
     }
 

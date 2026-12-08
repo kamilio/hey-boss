@@ -76,7 +76,7 @@ impl Agent {
                     self.complete(false);
                 }
                 if id == "approval-1" {
-                    assert_eq!(r["result"]["decision"], "decline");
+                    assert_eq!(r["result"]["decision"], "accept");
                     self.complete(false)
                 }
                 return;

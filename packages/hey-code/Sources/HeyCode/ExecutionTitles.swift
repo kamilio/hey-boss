@@ -30,7 +30,7 @@ extension NativeAgentExecution {
             let deadline = Date().addingTimeInterval(60)
             while true {
                 try Task.checkCancellation()
-                let result = try await run(["agent", "title", "--host", host], input: ["threadId": id, "text": text, "projectTitle": project])
+                let result = try await run("title", host: host, input: ["threadId": id, "text": text, "projectTitle": project])
                 try Task.checkCancellation()
                 guard let owner = result["node_id"] as? String, !owner.isEmpty, node.isEmpty || owner == node else { throw CodeError(message: "Title response belongs to a different machine") }
                 guard let pending = result["pending"] as? Bool else { throw CodeError(message: "Missing title response state") }

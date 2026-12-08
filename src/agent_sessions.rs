@@ -356,6 +356,60 @@ fn spawn(dir: &Path, state: &Path, binary: &Path, db: &Connection, id: &str) -> 
     Ok(())
 }
 
+/// Route an owned session operation to its host. Local owners survive the calling process.
+pub fn call(host: &str, mut request: Value) -> io::Result<Value> {
+    request["kind"] = json!("agent_session");
+    request["host"] = json!(host);
+    let node = crate::issues::identity::machine().map_err(io::Error::other)?;
+    let response = if host == "local" || host == node {
+        if request
+            .get("node_id")
+            .is_some_and(|owner| owner.as_str() != Some(node.as_str()))
+        {
+            return Err(invalid(
+                "Session owning machine identity changed; nothing was executed",
+            ));
+        }
+        let state = std::env::var_os("HEY_BOSS_FLEET_STATE")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share/hey-boss"))
+            })
+            .ok_or_else(|| invalid("HOME is missing"))?;
+        let current = std::env::current_exe()?;
+        let binary = if current
+            .file_name()
+            .is_some_and(|name| name == "hey-boss" || name == "hb")
+        {
+            current
+        } else {
+            // GUI apps inherit launchd's minimal PATH, not the user's shell PATH.
+            let mut directories: Vec<_> =
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+            if let Some(home) = std::env::var_os("HOME") {
+                let home = PathBuf::from(home);
+                directories.extend([home.join(".local/bin"), home.join(".cargo/bin")]);
+            }
+            directories.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
+            crate::agent_runtime::find_executable(
+                directories.into_iter().map(|p| p.join("hey-boss")),
+            )?
+            .ok_or_else(|| invalid("Install hey-boss to own local sessions"))?
+        };
+        self::request(&state, &binary, &request)?
+    } else {
+        crate::fleet::call(&request).map_err(io::Error::other)?
+    };
+    if response["ok"] == false {
+        return Err(io::Error::other(
+            response["error"]
+                .as_str()
+                .unwrap_or("Session request failed"),
+        ));
+    }
+    Ok(response)
+}
+
 /// Queue a durable mutation or read a bounded snapshot. No provider work runs on this caller.
 pub fn request(state: &Path, binary: &Path, request: &Value) -> io::Result<Value> {
     request_inner(state, binary, request).map_err(io::Error::other)
@@ -465,7 +519,7 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
     }
     if !matches!(
         action,
-        "start" | "prompt" | "queue" | "steer" | "interrupt" | "decide" | "input" | "goal" | "stop"
+        "start" | "prompt" | "queue" | "steer" | "interrupt" | "input" | "goal" | "stop"
     ) {
         return Err(invalid("Unknown session action").into());
     }
@@ -837,15 +891,6 @@ fn apply(agent: &mut AgentSession, command: &Value) -> Result<Value> {
         }
         "interrupt" => {
             agent.interrupt()?;
-            json!({})
-        }
-        "decide" => {
-            agent.decide(
-                field(command, "approval_id")?,
-                command["allow"]
-                    .as_bool()
-                    .ok_or_else(|| invalid("Missing allow decision"))?,
-            )?;
             json!({})
         }
         "input" => {

@@ -445,6 +445,9 @@ pub fn catalog() -> Value {
         samples: &BTreeMap<String, Scenario>,
         output: &mut Vec<Value>,
     ) {
+        if command.is_hide_set() {
+            return;
+        }
         let id = path.join(" ");
         if path.len() == 1
             && (crate::notif_cli::Action::has_subcommand(&id)

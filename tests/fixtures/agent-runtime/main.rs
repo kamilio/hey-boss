@@ -175,7 +175,17 @@ impl Agent {
             }
             "duplicate requests" => {
                 for cmd in ["first command", "different command"] {
-                    self.approval("duplicate", cmd)
+                    send(match self.provider.as_str() {
+                        "codex" => {
+                            json!({"id":"duplicate","method":"item/tool/requestUserInput","params":{"threadId":self.session,"turnId":self.turn(),"questions":[]}})
+                        }
+                        "claude" => {
+                            json!({"type":"control_request","request_id":"duplicate","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[]}}})
+                        }
+                        _ => {
+                            json!({"type":"extension_ui_request","id":"duplicate","method":"select","title":cmd,"options":["one","two"]})
+                        }
+                    })
                 }
             }
             "missing approval ownership" => send(

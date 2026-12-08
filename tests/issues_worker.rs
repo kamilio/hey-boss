@@ -755,13 +755,15 @@ fn unfinished_unassigned_issues_are_reserved_again_after_retry_delay() {
 #[test]
 fn project_execution_choices_apply_on_next_task_and_can_inherit_again() {
     let f = Fixture::new("project-execution");
+    // Isolate this named fixture from a project binding in the parent checkout.
+    fs::write(
+        f.root.join(".hey-boss"),
+        r#"{"id":"named:Worker fixture","name":"Worker fixture"}"#,
+    )
+    .unwrap();
     fs::write(f.root.join("mode.txt"), "delay").unwrap();
     f.setup(&[]);
-    for (model, reasoning, permissions) in [
-        ("gpt-6-astra", "high", "yolo"),
-        ("gpt-6-sol", "low", "auto"),
-        ("", "", ""),
-    ] {
+    for (model, reasoning) in [("gpt-6-astra", "high"), ("gpt-6-sol", "low"), ("", "")] {
         f.cli(&[
             "settings",
             "set",
@@ -769,8 +771,6 @@ fn project_execution_choices_apply_on_next_task_and_can_inherit_again() {
             model,
             "--worker-reasoning",
             reasoning,
-            "--worker-permissions",
-            permissions,
         ]);
         let mut worker = f.worker();
         f.wait(|s| s["runs"][0]["finished_at"].is_null() && s["runs"][0]["claimed_at"].is_number());
@@ -786,45 +786,33 @@ fn project_execution_choices_apply_on_next_task_and_can_inherit_again() {
             .rev()
             .find(|v| v["method"] == "turn/start")
             .unwrap();
-        if permissions.is_empty() {
-            for key in ["model", "approvalPolicy", "approvalsReviewer", "sandbox"] {
-                assert!(thread["params"].get(key).is_none(), "{key}");
-            }
-            assert!(turn["params"].get("model").is_none());
+        if model.is_empty() {
+            assert!(thread["params"].get("model").is_none());
             assert!(turn["params"].get("effort").is_none());
         } else {
             assert_eq!(thread["params"]["model"], model);
-            assert_eq!(turn["params"]["model"], model);
             assert_eq!(turn["params"]["effort"], reasoning);
-            assert_eq!(
-                thread["params"]["approvalPolicy"],
-                if permissions == "yolo" {
-                    "never"
-                } else {
-                    "on-request"
-                }
-            );
-            assert_eq!(
-                thread["params"]["sandbox"],
-                if permissions == "yolo" {
-                    "danger-full-access"
-                } else {
-                    "workspace-write"
-                }
-            );
         }
+        assert_eq!(thread["params"]["approvalPolicy"], "on-request");
+        assert_eq!(thread["params"]["approvalsReviewer"], "auto_review");
+        assert_eq!(thread["params"]["sandbox"], "workspace-write");
     }
 }
 
 #[test]
-fn yolo_applies_to_fresh_attempts_and_can_be_revoked() {
+fn labels_cannot_change_the_automatic_approval_policy() {
     let f = Fixture::new("yolo-policy");
+    // Isolate this named fixture from a project binding in the parent checkout.
+    fs::write(
+        f.root.join(".hey-boss"),
+        r#"{"id":"named:Worker fixture","name":"Worker fixture"}"#,
+    )
+    .unwrap();
     fs::write(f.root.join("mode.txt"), "delay").unwrap();
     f.setup(&[]);
     let db = rusqlite::Connection::open(&f.db).unwrap();
     let mut session = Value::Null;
     for enabled in [true, true, false] {
-        // Issue-level YOLO overrides the project's default Auto mode.
         db.execute(
             "UPDATE issues SET labels=?1",
             [if enabled { "[\"yolo\"]" } else { "[]" }],
@@ -844,22 +832,9 @@ fn yolo_applies_to_fresh_attempts_and_can_be_revoked() {
             .find(|v| matches!(v["method"].as_str(), Some("thread/start" | "thread/resume")))
             .unwrap();
         assert_eq!(thread["method"], "thread/start");
-        assert_eq!(
-            thread["params"]["approvalPolicy"],
-            if enabled { "never" } else { "on-request" }
-        );
-        assert_eq!(
-            thread["params"]["sandbox"],
-            if enabled {
-                "danger-full-access"
-            } else {
-                "workspace-write"
-            }
-        );
-        assert_eq!(
-            thread["params"]["approvalsReviewer"],
-            if enabled { "user" } else { "auto_review" }
-        );
+        assert_eq!(thread["params"]["approvalPolicy"], "on-request");
+        assert_eq!(thread["params"]["sandbox"], "workspace-write");
+        assert_eq!(thread["params"]["approvalsReviewer"], "auto_review");
     }
 }
 

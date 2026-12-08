@@ -125,14 +125,6 @@ pub fn respond(
         json!({"request_id":request_id,"input_id":input_id,"answer":answer}),
     )
 }
-pub fn decide(task: &str, request_id: &str, approval_id: &str, allow: bool) -> io::Result<Value> {
-    control(
-        task,
-        "decide",
-        json!({"request_id":request_id,"approval_id":approval_id,"allow":allow}),
-    )
-}
-
 pub fn settled(value: &Value) -> bool {
     matches!(
         value["status"].as_str(),
@@ -174,41 +166,6 @@ fn control(task: &str, action: &str, mut fields: Value) -> io::Result<Value> {
     fields["action"] = json!(action);
     call(node, fields)
 }
-fn call(host: &str, mut request: Value) -> io::Result<Value> {
-    request["kind"] = json!("agent_session");
-    request["host"] = json!(host);
-    let node = crate::issues::identity::machine().map_err(io::Error::other)?;
-    let response = if host == "local" || host == node {
-        let state = std::env::var_os("HEY_BOSS_FLEET_STATE")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share/hey-boss"))
-            })
-            .ok_or_else(|| invalid("HOME is missing"))?;
-        let current = std::env::current_exe()?;
-        let binary = if current
-            .file_name()
-            .is_some_and(|name| name == "hey-boss" || name == "hb")
-        {
-            current
-        } else {
-            crate::agent_runtime::find_executable(
-                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                    .map(|p| p.join("hey-boss")),
-            )?
-            .ok_or_else(|| invalid("Install hey-boss on PATH to own local tasks"))?
-        };
-        super::request(&state, &binary, &request)?
-    } else {
-        crate::fleet::call(&request).map_err(io::Error::other)?
-    };
-    if response["ok"] == false {
-        return Err(io::Error::other(
-            response["error"].as_str().unwrap_or("Task request failed"),
-        ));
-    }
-    Ok(response)
-}
 
 pub(super) fn exists(db: &Connection, id: &str) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM commands WHERE session=?1 AND request_id='__task_start' AND json_type(payload,'$.task')='text')", [id], |r| r.get(0))?)
@@ -225,6 +182,19 @@ pub(super) fn request(state: &Path, binary: &Path, request: &Value) -> Result<Va
     let id = field(request, "session")?;
     match field(request, "action")? {
         "task_start" => {
+            let target = request["host"].as_str().unwrap_or(&node);
+            let configured = crate::fleet::saved_workers(true)
+                .map_err(|error| invalid(&format!("Cannot start on target {target}: {error}")))?;
+            if !configured["workers"].as_array().is_some_and(|workers| {
+                workers
+                    .iter()
+                    .any(|worker| !matches!(worker["intent"].as_str(), Some("stop" | "drain")))
+            }) {
+                return Err(invalid(&format!(
+                    "Target {target} has no configured worker; no task was started"
+                ))
+                .into());
+            }
             let key = field(request, "request_id")?;
             super::key(key)?;
             if id != identity(key) {

@@ -14,7 +14,7 @@ claims, steering, goals, approvals/input, cancellation, and exact-session retry.
 | Completion | turn/completed | parent result, accounting for tracked delegated tasks | agent_settled for model runs; command acknowledgment for extension-only work |
 | Steering | expected-turn direct input | queued next user turn | before next model call |
 | Interrupt | turn/interrupt plus confirmed termination of thread shell sessions | SDK interrupt; stop when queued input exists | clear_queue then abort; stop for pending dialogs |
-| Tool approvals | command/file/network and turn-scoped permissions | can_use_tool; original input, no permanent grant | no native permission broker |
+| Tool approvals | automatic review; remaining supported tool requests answered automatically | bypassPermissions; tool callbacks answered automatically | no native permission broker |
 | Human input | requests exposed as Input; worker Inbox handles supported choices | AskUserQuestion answers and cancellation | extension select/confirm/input/editor, including cancellation |
 | Native goal | get/set saved native goal | none | none |
 | Native output schema | per-turn or launch default | --json-schema at launch | none; use prompt format |
@@ -63,13 +63,10 @@ configured-socket Codex control API keeps its original ownership protections.
 Pi's observed idle state rejects steering even when its settled event is delayed;
 interrupting that already-idle turn does not relabel its normal completion.
 
-Approvals and input requests remain pending until an explicit response. Boolean
-approval accepts only supported request-scoped decisions, and Codex permissions
-are limited to the current turn. Unknown requests, cancelled request IDs, invalid
-extension choices and repeat responses cannot grant access. Raw provider events
-remain available through `Other`; integrations must not interpret them as approval
-or task completion. Child environments remove inherited agent/session identity.
-No permission bypass flags are added.
+Tool approvals are automatic. Only questions and forms requiring actual input
+remain pending. Raw provider events remain available through `Other`; they do
+not imply task completion. Child environments remove inherited session identity.
+Claude uses `bypassPermissions`; Codex keeps its fixed Auto reviewer policy.
 Duplicate callback IDs, invalid Codex callback identities, and missing approval
 ownership disable controls. Invalid caller choices and explicit RPC rejections
 remain recoverable because they do not imply ambiguous delivery.
@@ -111,8 +108,7 @@ Workers and the shared runtime use process overrides;
 new and resumed app-server threads also explicitly override their saved policy.
 Takeover commands include `--approve-for-me`. This does not edit global Codex
 configuration or add a project setting. Managed Codex restrictions still apply;
-launch failures do not fall back to unrestricted permissions. Other providers and
-the explicit Inbox handling of remaining approval/input requests are unchanged.
+launch failures do not fall back to unrestricted permissions. Questions requiring actual input still use the Inbox.
 
 See the [official Auto-review documentation](https://learn.chatgpt.com/docs/sandboxing/auto-review).
 
@@ -220,7 +216,9 @@ change persists in its transcript without changing global model defaults.
 ## Agent task API
 
 `hey_boss::agent_tasks` and `hey-boss agent` expose one assignment per detached
-session. No worker, issue, or desktop application is required. Commands return
+session. The target must have a configured worker; an issue or desktop application
+is not required. A missing worker fails before creating a task, without falling
+back to another host. A paused or busy worker still qualifies. Commands return
 JSON; `events --follow` returns one JSON page per line.
 
 ```sh
@@ -253,15 +251,12 @@ Managed task processes receive `HEY_BOSS_TASK` for this inheritance; ordinary
 sessions do not inherit that identity. External callers such as T3 do not supply
 a known parent model automatically; pass `--model` to use theirs. Pi requires
 `--route` with an explicit model. `requested_model` records the selection and
-`model` reports the resolved selection once confirmed. Existing harness permission
-policies apply, including Hey Boss's Codex Auto policy.
+`model` reports the resolved selection once confirmed. All sessions use automatic approval; it is not configurable. Codex uses its Auto reviewer and Claude uses bypassPermissions.
 
 Status is `starting`, `running`, `waiting`, `cancelling`, `completed`, `failed`,
 `cancelled`, or `uncertain`. `result` contains the native `TurnCompleted` payload,
 including output and usage. Only `completed` means successful execution.
-`pending_requests` contains the current input/approval events. `agent respond`
-and `agent decide` use the existing request-scoped controls; see their help for
-arguments. Responses preserve the harness's native answer format. Reads never
+`pending_requests` contains questions requiring input. Use `agent respond` to answer or decline one; tool approvals are handled automatically. Responses preserve the harness's native answer format. Reads never
 approve requests or acknowledge notifications.
 
 Event pages contain `events`, `cursor`, `has_more`, and a task snapshot from the
@@ -278,7 +273,7 @@ Rust callers use `start(&Start)`, `get(task)`, `events(task, after, limit, wait)
 `wait(task, timeout)`, `follow(task, after, callback)`, and `cancel(task)`.
 `Start.model` is the existing `Option<ModelSelection>` (`id` and Pi's `route`).
 Returning false from the follow callback unsubscribes without stopping execution.
-The local CLI owns child processes; Rust embeddings need `hey-boss` on PATH.
+The local CLI owns child processes; Rust embeddings need `hey-boss` installed.
 
 This interface provides execution and observation. It does not register these
 tasks as T3-native delegates, wake a finished T3 turn, copy parent history, or

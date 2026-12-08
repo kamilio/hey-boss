@@ -1,6 +1,6 @@
 # Codex controls in the Agents overview
 
-`hey-boss agent coordinate /absolute/worktree` identifies a current local session
+`hey-boss issue session /absolute/worktree` identifies a current local session
 and lists its issue associations, including an explicit absence. It uses an open
 transcript with current turn metadata or a live descendant's exact inherited
 session ID and working directory. A shared desktop PID alone remains unknown.
@@ -9,7 +9,7 @@ This extra process check runs only for an explicit lookup.
 For an untracked session, create a draft with `issue create --draft --request-id`
 and user-supplied title/body. The existing session, or a human using the usual
 `--agent human:boss` terminal identity, approves it with
-`agent coordinate PATH --issue NUMBER --link`. Other agents cannot approve the
+`issue session PATH --issue NUMBER --link`. Other agents cannot approve the
 link. Repeating the link reuses it; a second issue for that session is rejected.
 Links require an unassigned, unreserved draft with no worker. They do not change
 claims, source, worker settings, or the session.

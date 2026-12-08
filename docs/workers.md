@@ -4,15 +4,13 @@ Open **Workers** (`/workers`). Each machine lists its saved workers. Use **Add w
 Offline machines show last-known activity and contribute no available capacity.
 Organizers have a separate disclosure because they do not consume issue-agent slots.
 
-**Project settings → Configuration → Worker execution** sets the Codex model,
-reasoning level, and permissions for that project on every machine. Auto is the
-default permissions mode. Inherit leaves the machine's Codex configuration in
-control; YOLO disables the sandbox and approval requests. Changes apply to the
-next task or scheduled Codex job run, including resumed threads. Jobs use the
-project model when their Model field is empty; an explicit job model overrides it.
-Changing a job's effective model starts a fresh thread. An issue's `yolo` label
-overrides project permissions and can also be added or removed through the CLI.
-Model and reasoning inherit when left unset.
+**Project settings → Configuration → Worker execution** sets the Codex model
+and reasoning level. Approval is always automatic and cannot be configured.
+Changes apply to the next task or scheduled Codex job run, including resumed
+threads. Jobs inherit the project model unless they select one explicitly.
+Changing a job's effective model starts a fresh thread. Model and reasoning
+inherit when left unset. Old permission settings and `yolo` labels do not change
+execution permissions.
 
 Use **Workers & settings** to find a saved worker, inspect its state, or edit its
 name, slot count, pickup mode, projects, and checkout paths. Review and save the

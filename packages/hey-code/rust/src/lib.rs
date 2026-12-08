@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+pub mod agent;
 mod execution;
 mod highlight;
 mod import;

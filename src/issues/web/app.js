@@ -110,11 +110,6 @@ function avatar(id) {
   return `<span class="avatar" title="${esc(actorName(id))}" aria-label="${esc(actorName(id))}">${esc(id === "human:boss" ? initials(actorName(id)) : own(id) ? "Y" : id.startsWith("codex:") ? "CX" : id.startsWith("claude:") ? "CL" : initials(actorName(id)))}</span>`;
 }
 const specialIssueTags = new Map([
-  ["yolo", {
-    name: "YOLO", icon: "bolt", className: "yolo-badge",
-    description: "No sandbox or approval prompts on the next agent attempt.",
-    action: "set_yolo",
-  }],
 ]);
 function labelTone(name) {
   const known = {

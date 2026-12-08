@@ -42,7 +42,7 @@ plutil -create xml1 "$web/service.plist"
 plutil -insert Label -string "$label" "$web/service.plist"
 plutil -insert ProgramArguments -json '[]' "$web/service.plist"
 i=0
-for arg in "$binary" agent chats web; do
+for arg in "$binary" chat web; do
   plutil -insert "ProgramArguments.$i" -string "$arg" "$web/service.plist"; i=$((i+1))
 done
 plutil -insert KeepAlive -bool true "$web/service.plist"
@@ -52,5 +52,5 @@ launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$plist"
 echo "Safari: https://$host:4785/"
 echo "AirDrop certificate: $web/Hey Boss Wi-Fi.cer"
-echo "Copy sign-in link: hey-boss agent chats web --copy-link"
-echo "Pairing code: hey-boss agent chats web --pairing-code"
+echo "Copy sign-in link: hey-boss chat web --copy-link"
+echo "Pairing code: hey-boss chat web --pairing-code"

@@ -42,7 +42,7 @@ fn check_terminal_chat(companion: bool) {
     socket.set_nonblocking(true).unwrap();
     for (json, fail) in [(false, false), (true, false), (true, true)] {
         let mut cmd = Command::new(&cli);
-        cmd.args(["agent", "exec", "hello"]);
+        cmd.args(["chat", "send", "hello"]);
         if json {
             cmd.arg("--json");
         }
@@ -178,7 +178,7 @@ fn chat_commands_use_the_mac_without_local_fallback_or_queueing() {
             ),
         ] {
             let mut child = Command::new(&cli)
-                .args(["agent", "chats"])
+                .args(["chat"])
                 .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -233,7 +233,7 @@ fn chat_commands_use_the_mac_without_local_fallback_or_queueing() {
             fs::remove_file(dir.path().join("bridge.sock")).unwrap();
         }
         let output = Command::new(&cli)
-            .args(["agent", "chats", "delete", id])
+            .args(["chat", "delete", id])
             .output()
             .unwrap();
         assert!(!output.status.success());

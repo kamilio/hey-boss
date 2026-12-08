@@ -48,7 +48,6 @@ function projectSettingsDraft() {
   return {
     worker_model: $("#project-worker-model").value.trim(),
     worker_reasoning: $("#project-worker-reasoning").value,
-    worker_permissions: $("#project-worker-permissions").value,
     paused: $("#project-paused").checked,
     pause_reason: $("#project-paused").checked ? $("#project-pause-reason").value.trim() : "",
     worktree_enabled: $("#project-worktree").checked,
@@ -61,9 +60,6 @@ function projectSettingsDraft() {
 }
 function projectSettingsChanged() {
   $("#project-worker-model-inherit").hidden = !$("#project-worker-model").value;
-  const permissions = $("#project-worker-permissions").value;
-  $("#project-worker-permissions-help").textContent = permissions === "yolo" ? "Full access. No sandbox or approval requests." : permissions === "auto" ? "Sandboxed, with automatic approval review." : "Use this machine’s configured permissions.";
-  $("#project-worker-permissions-help").classList.toggle("execution-yolo", permissions === "yolo");
   $("#project-pause-details").hidden = !$("#project-paused").checked;
   $("#project-pause-reason").required = $("#project-paused").checked;
   const changed =
@@ -117,7 +113,6 @@ $("#project-settings-trigger").onclick = async event => {
     projectPromptSections = value.prompt_sections || [];
     $("#project-worker-model").value = value.worker_model ?? "";
     $("#project-worker-reasoning").value = value.worker_reasoning ?? "";
-    $("#project-worker-permissions").value = value.worker_permissions ?? "auto";
     $("#project-paused").checked = value.paused === true;
     $("#project-pause-reason").value = value.pause_reason || "";
     $("#project-prs").checked = value.prs_enabled;
@@ -152,7 +147,7 @@ $("#project-settings-form").onsubmit = async (event) => {
   try {
     const draft = projectSettingsDraft();
     const pauseChanged = draft.paused !== projectSettingsOriginal.paused;
-    const executionChanged = ["worker_model", "worker_reasoning", "worker_permissions"].some(key => draft[key] !== projectSettingsOriginal[key]);
+    const executionChanged = ["worker_model", "worker_reasoning"].some(key => draft[key] !== projectSettingsOriginal[key]);
     const changes = Object.fromEntries(Object.entries(draft).filter(([key, value]) => value !== projectSettingsOriginal[key]));
     await mutate(
       {action: "project_config", operation: {command: "apply", changes}},

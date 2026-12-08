@@ -21,6 +21,8 @@ pub(super) fn command(
                 "--output-format",
                 "stream-json",
                 "--include-partial-messages",
+                "--permission-mode",
+                "bypassPermissions",
                 "--permission-prompt-tool",
                 "stdio",
             ]);
@@ -106,7 +108,28 @@ fn codex_confirmation(value: &Value) -> bool {
             .is_some_and(|text| !text.trim().is_empty())
 }
 
-pub(super) fn decision(provider: Provider, value: &Value, allow: bool) -> io::Result<Value> {
+pub(crate) fn automatic_approval(provider: Provider, value: &Value) -> io::Result<Option<Value>> {
+    let approval = match provider {
+        Provider::Codex => {
+            matches!(
+                value["method"].as_str(),
+                Some(
+                    "item/commandExecution/requestApproval"
+                        | "item/fileChange/requestApproval"
+                        | "item/permissions/requestApproval"
+                )
+            ) || codex_confirmation(value)
+        }
+        Provider::Claude => {
+            value["request"]["subtype"] == "can_use_tool"
+                && value["request"]["tool_name"] != "AskUserQuestion"
+        }
+        Provider::Pi => false,
+    };
+    approval.then(|| decision(provider, value)).transpose()
+}
+
+pub(super) fn decision(provider: Provider, value: &Value) -> io::Result<Value> {
     match provider {
         Provider::Codex
             if matches!(
@@ -117,21 +140,17 @@ pub(super) fn decision(provider: Provider, value: &Value, allow: bool) -> io::Re
             // New granular command approval schemas may omit accept. Never
             // manufacture a decision that was not offered by the server.
             if let Some(available) = value["params"]["availableDecisions"].as_array() {
-                let expected = if allow { "accept" } else { "decline" };
+                let expected = "accept";
                 if !available.iter().any(|v| v.as_str() == Some(expected)) {
                     return Err(io::Error::other(
                         "The approval request does not offer that decision",
                     ));
                 }
             }
-            Ok(json!({"id":value["id"],"result":{"decision":if allow {"accept"} else {"decline"}}}))
+            Ok(json!({"id":value["id"],"result":{"decision":"accept"}}))
         }
         Provider::Codex if codex_confirmation(value) => {
-            let result = if allow {
-                json!({"action":"accept","content":{}})
-            } else {
-                json!({"action":"decline","content":null})
-            };
+            let result = json!({"action":"accept","content":{}});
             Ok(json!({"id":value["id"],"result":result}))
         }
         Provider::Codex if value["method"] == "item/permissions/requestApproval" => {
@@ -139,19 +158,13 @@ pub(super) fn decision(provider: Provider, value: &Value, allow: bool) -> io::Re
                 .get("permissions")
                 .filter(|v| v.is_object())
                 .ok_or_else(|| io::Error::other("Codex omitted requested permissions"))?;
-            Ok(
-                json!({"id":value["id"],"result":{"permissions":if allow {requested.clone()} else {json!({})},"scope":"turn"}}),
-            )
+            Ok(json!({"id":value["id"],"result":{"permissions":requested,"scope":"turn"}}))
         }
         Provider::Claude
             if value["request"]["subtype"] == "can_use_tool"
                 && value["request"]["tool_name"] != "AskUserQuestion" =>
         {
-            let answer = if allow {
-                json!({"behavior":"allow","updatedInput":value["request"]["input"]})
-            } else {
-                json!({"behavior":"deny","message":"Declined by the controlling user"})
-            };
+            let answer = json!({"behavior":"allow","updatedInput":value["request"]["input"]});
             Ok(
                 json!({"type":"control_response","response":{"subtype":"success","request_id":value["request_id"],"response":answer}}),
             )
@@ -404,24 +417,20 @@ impl AgentSession {
         id: String,
         value: Value,
         approval: bool,
-        kind: String,
+        _kind: String,
     ) -> io::Result<()> {
+        if approval {
+            // Approval is an execution policy, never a pending user decision.
+            return self.send(&decision(self.provider, &value)?);
+        }
         if self.requests.len() >= 64 || self.requests.contains_key(&id) {
             return Err(io::Error::other(
                 "Too many or duplicate pending agent requests",
             ));
         }
-        self.events.push_back(if approval {
-            Event::Approval {
-                id: id.clone(),
-                kind,
-                payload: value.clone(),
-            }
-        } else {
-            Event::Input {
-                id: id.clone(),
-                payload: value.clone(),
-            }
+        self.events.push_back(Event::Input {
+            id: id.clone(),
+            payload: value.clone(),
         });
         self.requests.insert(id, value);
         Ok(())

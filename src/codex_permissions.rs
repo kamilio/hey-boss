@@ -1,4 +1,4 @@
-//! Explicit Auto and YOLO policies. Workers can also inherit the harness configuration.
+//! The fixed automatic review policy for every managed Codex launch.
 use serde_json::Value;
 use std::process::Command;
 
@@ -20,24 +20,6 @@ pub(crate) fn thread(mut params: Value) -> Value {
     params["approvalPolicy"] = "on-request".into();
     params["approvalsReviewer"] = "auto_review".into();
     params["sandbox"] = "workspace-write".into();
-    params
-}
-
-pub(crate) fn apply_yolo(command: &mut Command) -> &mut Command {
-    command.args([
-        "-c",
-        "approval_policy=\"never\"",
-        "-c",
-        "approvals_reviewer=\"user\"",
-        "-c",
-        "sandbox_mode=\"danger-full-access\"",
-    ])
-}
-
-pub(crate) fn yolo_thread(mut params: Value) -> Value {
-    params["approvalPolicy"] = "never".into();
-    params["approvalsReviewer"] = "user".into();
-    params["sandbox"] = "danger-full-access".into();
     params
 }
 

@@ -22,8 +22,8 @@ software deployment, and replica sync for the saved SSH inventory.
 
 ## Agent sessions
 
-Use `hey-boss agent list` to discover sessions, `agent overview` for combined
-status, and `agent configure --help` for integration setup. `agent control`
+Use `hey-boss agent list` to discover sessions, `overview` for combined
+status, and `configure --help` for integration setup. `agent control`
 targets a loaded Codex thread on its owning server and uses JSON stdin/output:
 
 ```sh

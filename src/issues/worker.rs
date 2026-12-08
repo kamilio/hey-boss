@@ -929,6 +929,11 @@ impl Codex {
             .rev()
             .find(|(id, _)| Some(id.as_str()) == value["params"]["itemId"].as_str())
             .map(|(_, item)| item);
+        if let Some(response) =
+            crate::agent_runtime::automatic_approval(crate::agent_runtime::Provider::Codex, &value)?
+        {
+            return self.send(response);
+        }
         store.worker_observation(
             job,
             "agent.input_requested",
@@ -1435,15 +1440,7 @@ fn run_codex(
         check_job(store, job, stop)?;
         let mut c = Codex::spawn(path, job, foreground)?;
         store.worker_process(&job.id, c.process.pid())?;
-        store.worker_event(
-            &job.id,
-            if job.config.execution.permissions(&job.issue) == "yolo" {
-                "Launching Codex in YOLO mode (no sandbox or approvals)"
-            } else {
-                "Launching Codex"
-            },
-            None,
-        )?;
+        store.worker_event(&job.id, "Launching Codex", None)?;
         match c.rpc("initialize",json!({"clientInfo":{"name":"hey_boss_worker","title":"Hey Boss issue worker","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),store,job,stop) {
             Ok(_) => break c,
             Err(error) if error.message.contains("failed to initialize sqlite state runtime") => {

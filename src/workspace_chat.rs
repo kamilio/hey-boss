@@ -9,7 +9,6 @@ use std::time::Duration;
 #[serde(untagged, deny_unknown_fields)]
 enum Input {
     Turn { turn: String },
-    Decision { decision: String, allow: bool },
 }
 
 pub fn run(provider: Provider, resume: Option<String>) -> io::Result<()> {
@@ -56,7 +55,6 @@ pub fn run(provider: Provider, resume: Option<String>) -> io::Result<()> {
                     active = true;
                     pending_session = session.state().session;
                 }
-                Input::Decision { decision, allow } => session.decide(&decision, allow)?,
             },
             Err(mpsc::TryRecvError::Disconnected) => {
                 if active {

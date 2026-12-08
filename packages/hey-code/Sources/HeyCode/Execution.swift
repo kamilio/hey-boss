@@ -15,11 +15,9 @@ public struct AgentRequest: Identifiable, Equatable, Sendable {
     public let questions: [AgentQuestion]
     public let canAnswer: Bool
     public let canCancel: Bool
-    public let canAllow: Bool
-    public let canDecline: Bool
 
     static func parse(_ value: [String: Any], provider: String) -> AgentRequest? {
-        guard let id = value["id"] as? String, let kind = value["kind"] as? String else { return nil }
+        guard let id = value["id"] as? String, let kind = value["kind"] as? String, kind == "input" else { return nil }
         let payload = value["payload"] as? [String: Any] ?? [:]
         let request = payload["request"] as? [String: Any] ?? [:]
         let params = payload["params"] as? [String: Any] ?? [:]
@@ -34,18 +32,15 @@ public struct AgentRequest: Identifiable, Equatable, Sendable {
         }
         let method = payload["method"] as? String ?? ""
         let questionMethod = provider == "claude" ? request["subtype"] as? String == "can_use_tool" && request["tool_name"] as? String == "AskUserQuestion" : ["tool/requestUserInput", "item/tool/requestUserInput"].contains(method)
-        let decisions = params["availableDecisions"] as? [String]
-        let approvalMethod = provider == "claude" ? request["subtype"] as? String == "can_use_tool" && request["tool_name"] as? String != "AskUserQuestion" : ["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval", "mcpServer/elicitation/request"].contains(method)
         var details = [params["command"], params["cwd"], params["reason"], params["message"], params["grantRoot"], params["serverName"], request["tool_name"], input["command"], input["file_path"], input["path"], input["url"], input["pattern"], payload["command"], payload["reason"]].compactMap { $0 as? String }
         for key in ["permissions", "networkAccess"] {
             if let value = params[key], JSONSerialization.isValidJSONObject(value), let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]), let text = String(data: data, encoding: .utf8) { details.append(text) }
         }
         if let command = params["command"] as? [String] { details.insert(command.joined(separator: " "), at: 0) }
         let detail = details.joined(separator: "\n"), truncated = detail.count > 16000
-        return AgentRequest(id: id, kind: kind, title: kind == "approval" ? "Approval requested" : "The agent has a question", detail: truncated ? String(detail.prefix(16000)) + "\nThis request is too large to approve here." : detail,
+        return AgentRequest(id: id, kind: kind, title: "The agent has a question", detail: truncated ? String(detail.prefix(16000)) + "\nThis request is too large to display here." : detail,
                             questions: questions, canAnswer: questionMethod && !raw.isEmpty && raw.count <= 20 && raw.count == questions.count && Set(questions.map(\.id)).count == questions.count,
-                            canCancel: questionMethod || provider == "codex" && method == "mcpServer/elicitation/request",
-                            canAllow: !truncated && approvalMethod && (decisions?.contains("accept") ?? true), canDecline: approvalMethod && (decisions?.contains("decline") ?? true))
+                            canCancel: questionMethod || provider == "codex" && method == "mcpServer/elicitation/request")
     }
 }
 public struct ExecutionSnapshot: Sendable {
@@ -73,7 +68,7 @@ private struct ModelCatalogOwner: Hashable {
 /// Detached provider owners live in Hey Boss. This actor only transports bounded pages and durable commands.
 public actor NativeAgentExecution {
     let store: HistoryStore
-    let executable: URL
+    private let transport: (String, String, [String: Any]) async throws -> [String: Any]
     private var activeCursor: String?
     private var recoveryCursor: Int64 = 0
     private var recoveryRound = 0
@@ -88,10 +83,13 @@ public actor NativeAgentExecution {
     private var modelDiscoveryClosed = false
     private var modelCatalogs: [ModelCatalogOwner: (loaded: Date, catalog: NativeModelCatalog)] = [:]
     var history = NativeHistoryState()
-    public init(store: HistoryStore, executable: URL? = nil) {
+    public init(store: HistoryStore) {
         self.store = store
-        let paths = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init) + [NSHomeDirectory() + "/.local/bin", NSHomeDirectory() + "/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin"]
-        self.executable = executable ?? paths.map { URL(fileURLWithPath: $0).appendingPathComponent("hey-boss") }.first { FileManager.default.isExecutableFile(atPath: $0.path) } ?? URL(fileURLWithPath: "/opt/homebrew/bin/hey-boss")
+        self.transport = NativeAgentCall.run
+    }
+    init(store: HistoryStore, transport: @escaping (String, String, [String: Any]) async throws -> [String: Any]) {
+        self.store = store
+        self.transport = transport
     }
     public func connectProjectIcons() async { await ProjectIconCache.shared.connect(self) }
     public func disconnectProjectIcons() async { await ProjectIconCache.shared.disconnect(self) }
@@ -101,7 +99,7 @@ public actor NativeAgentExecution {
     }
     func projectIcon(_ source: ProjectIconSource, after: Int) async throws -> ProjectIconPayload? {
         guard !source.nodeId.isEmpty else { throw CodeError(message: "Project icon owner is missing") }
-        let result = try await run(["agent", "icon", "--host", source.nodeId], input: ["project": source.repository, "cwd": source.cwd, "after": after])
+        let result = try await run("icon", host: source.nodeId, input: ["project": source.repository, "cwd": source.cwd, "after": after])
         if result["icon"] is NSNull { return nil }
         guard let icon = result["icon"] as? [String: Any] else { throw CodeError(message: "The owner returned an invalid project icon") }
         guard let encoded = icon["data"] as? String, encoded.utf8.count <= 2_796_204,
@@ -112,7 +110,7 @@ public actor NativeAgentExecution {
     }
     @discardableResult public func synchronizeTargets() async throws -> Bool {
         let before: ProjectPage = try await store.call(["op": "projects", "limit": 1])
-        let result = try await run(["agent", "targets"], input: [:])
+        let result = try await run("targets", input: [:])
         guard let ok = result["ok"] as? NSNumber, CFGetTypeID(ok) == CFBooleanGetTypeID(), ok.boolValue,
               let targets = result["targets"] as? [[String: Any]] else { throw CodeError(message: "The host returned an invalid execution target inventory.") }
         var ids: [String] = [], seen = Set<String>(), failures: [String] = []
@@ -213,11 +211,10 @@ public actor NativeAgentExecution {
     }
     private func discoverModels(_ owner: ModelCatalogOwner, refresh: Bool) async throws -> NativeModelCatalog {
         let deadline = Date().addingTimeInterval(60)
-        var arguments = ["agent", "models", "--host", owner.node.isEmpty ? "local" : owner.node, "--cwd", owner.cwd, "--provider", owner.provider]
-        if refresh { arguments.append("--refresh") }
+        var request: [String: Any] = ["cwd": owner.cwd, "provider": owner.provider, "refresh": refresh]
         while true {
-            let response = try await run(arguments, input: [:])
-            if arguments.last == "--refresh" { arguments.removeLast() }
+            let response = try await run("models", host: owner.node.isEmpty ? "local" : owner.node, input: request)
+            request["refresh"] = false
             guard let node = response["node_id"] as? String, !node.isEmpty, owner.node.isEmpty || node == owner.node,
                   response["provider"] as? String == owner.provider,
                   let cwd = response["cwd"] as? String, cwd.hasPrefix("/"),
@@ -269,7 +266,8 @@ public actor NativeAgentExecution {
     }
     func call(_ execution: [String: Any], action: String, payload: [String: Any]) async throws -> [String: Any] {
         guard let session = execution["session"] as? String else { throw CodeError(message: "Execution session is missing") }
-        return try await run(["agent", "session", "--host", Self.route(execution), "--session", session, action], input: payload)
+        var request = payload; request["session"] = session; request["action"] = action
+        return try await run("session", host: Self.route(execution), input: request)
     }
     func record(_ id: String, execution: [String: Any], request: String, response: [String: Any]) async throws -> [String: Any]? {
         guard let session = execution["session"] as? String, response["session"] as? String == session else { throw CodeError(message: "The command response belongs to a different execution session.") }
@@ -358,10 +356,9 @@ public actor NativeAgentExecution {
         guard capabilities["native_goal"] as? Bool == true else { throw CodeError(message: "This provider does not support native goals") }
         try await mutate(id, execution: execution, action: "goal", payload: ["objective": objective, "status": status])
     }
-    public func respond(_ id: String, request: String, allow: Bool? = nil, answer: String? = nil) async throws {
+    public func respond(_ id: String, request: String, answer: String? = nil) async throws {
         guard let execution = try await binding(id) else { throw CodeError(message: "This conversation has no execution session") }
-        if let allow { try await mutate(id, execution: execution, action: "decide", payload: ["approval_id": request, "allow": allow]) }
-        else { try await mutate(id, execution: execution, action: "input", payload: ["input_id": request, "answer": answer as Any? ?? NSNull()]) }
+        try await mutate(id, execution: execution, action: "input", payload: ["input_id": request, "answer": answer as Any? ?? NSNull()])
     }
     public func refresh(_ id: String) async throws -> ExecutionSnapshot? {
         while let task = refreshTasks[id] {
@@ -505,108 +502,7 @@ public actor NativeAgentExecution {
         }
         return changed
     }
-    func run(_ arguments: [String], input: [String: Any]) async throws -> [String: Any] {
-        let data = try JSONSerialization.data(withJSONObject: input), executable = executable
-        let modelDiscovery = arguments.starts(with: ["agent", "models"]) || arguments.starts(with: ["agent", "title"])
-        let output = LockedProcessOutput(graceful: modelDiscovery)
-        let readOnly = modelDiscovery || arguments == ["agent", "targets"] || arguments.starts(with: ["agent", "icon"])
-            || arguments.starts(with: ["agent", "history"]) && ["list", "read"].contains(arguments.last ?? "")
-            || arguments.starts(with: ["agent", "session"]) && ["events", "inspect"].contains(arguments.last ?? "")
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .utility).async {
-                    do {
-                        defer { output.finished() }
-                        let process = Process(), stdin = Pipe(), stdout = Pipe(), stderr = Pipe()
-                        process.executableURL = executable; process.arguments = arguments
-                        process.standardInput = stdin; process.standardOutput = stdout; process.standardError = stderr
-                        try output.start(process)
-                        let timeout = DispatchWorkItem {
-                            guard process.isRunning else { return }
-                            process.terminate()
-                            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
-                                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                            }
-                        }
-                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + (modelDiscovery ? 60 : 30), execute: timeout)
-                        defer {
-                            timeout.cancel()
-                            try? stdin.fileHandleForWriting.close()
-                        }
-                        let group = DispatchGroup()
-                        for (pipe, isError) in [(stdout, false), (stderr, true)] {
-                            group.enter(); DispatchQueue.global(qos: .utility).async {
-                                var bytes = Data()
-                                while let chunk = try? pipe.fileHandleForReading.read(upToCount: 65536), !chunk.isEmpty {
-                                    if bytes.count < 16 * 1024 * 1024 { bytes.append(chunk) }
-                                }
-                                output.set(bytes, error: isError); group.leave()
-                            }
-                        }
-                        try output.write(data, to: stdin.fileHandleForWriting)
-                        process.waitUntilExit(); timeout.cancel(); group.wait()
-                        try output.checkCancellation()
-                        let (out, err) = output.get()
-                        guard process.terminationStatus == 0 else { throw CodeError(message: String(data: err, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).nonempty ?? "Could not contact the execution host; the saved request will be reconciled on reconnect.") }
-                        guard let value = try JSONSerialization.jsonObject(with: out) as? [String: Any] else { throw CodeError(message: "The execution host returned invalid JSON") }
-                        guard value["ok"] as? Bool != false else { throw CodeError(message: value["error"] as? String ?? "The execution host rejected this request") }
-                        continuation.resume(returning: value)
-                    } catch {
-                        do { try output.checkCancellation(); continuation.resume(throwing: error) }
-                        catch { continuation.resume(throwing: error) }
-                    }
-                }
-            }
-        } onCancel: {
-            // Discovery and history/status reads have no durable mutation to acknowledge.
-            if readOnly { output.cancel() }
-        }
+    func run(_ operation: String, host: String = "local", input: [String: Any]) async throws -> [String: Any] {
+        try await transport(operation, host, input)
     }
 }
-private final class LockedProcessOutput: @unchecked Sendable {
-    private let lock = NSLock()
-    private var output = Data(), error = Data()
-    private var process: Process?
-    private var cancelled = false
-    private let graceful: Bool
-    init(graceful: Bool) { self.graceful = graceful }
-    private func stop(_ process: Process) {
-        guard process.isRunning else { return }
-        kill(process.processIdentifier, graceful ? SIGTERM : SIGKILL)
-        if graceful {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-            }
-        }
-    }
-    func start(_ process: Process) throws {
-        lock.lock()
-        if cancelled { lock.unlock(); throw CancellationError() }
-        self.process = process
-        lock.unlock()
-        try process.run()
-        // Cancellation must not make the UI wait for Process.run to spawn.
-        lock.lock(); let cancelled = cancelled; lock.unlock()
-        if cancelled { stop(process) }
-    }
-    func cancel() {
-        lock.lock()
-        cancelled = true
-        let process = process
-        lock.unlock()
-        if let process { stop(process) }
-    }
-    func write(_ data: Data, to input: FileHandle) throws {
-        lock.lock(); defer { lock.unlock() }
-        if cancelled { throw CancellationError() }
-        try input.write(contentsOf: data); try input.close()
-    }
-    func checkCancellation() throws { lock.lock(); defer { lock.unlock() }; if cancelled { throw CancellationError() } }
-    func finished() {
-        lock.lock(); let process = process; self.process = nil; lock.unlock()
-        if let process, process.isRunning { stop(process); process.waitUntilExit() }
-    }
-    func set(_ data: Data, error: Bool) { lock.lock(); defer { lock.unlock() }; if error { self.error = data } else { output = data } }
-    func get() -> (Data, Data) { lock.lock(); defer { lock.unlock() }; return (output, error) }
-}
-private extension String { var nonempty: String? { isEmpty ? nil : self } }

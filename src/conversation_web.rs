@@ -189,7 +189,7 @@ pub(super) fn run(install: bool, pairing_code: bool, copy_link: bool) -> io::Res
     let web = state.join("conversation-web");
     let key = fs::read_to_string(web.join("pairing-code")).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            io::Error::other("Run hey-boss agent chats web --install on the Mac first.")
+            io::Error::other("Run hey-boss chat web --install on the Mac first.")
         } else {
             e
         }

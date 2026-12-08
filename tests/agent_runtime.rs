@@ -55,7 +55,6 @@ fn codex_questions_require_exact_answers_and_support_explicit_cancellation() {
                 panic!()
             };
             assert_eq!(id, "42");
-            assert!(session.decide(&id, true).is_err());
             for invalid in [
                 "{}",
                 "{\"wrong\":\"answer\"}",
@@ -104,7 +103,6 @@ fn claude_questions_require_explicit_matching_answers_not_tool_approval() {
         else {
             panic!()
         };
-        assert!(session.decide(&id, true).is_err());
         assert!(session.respond_input(&id, Some("{}")).is_err());
         assert!(
             session
@@ -168,18 +166,21 @@ fn providers_complete_resume_and_control_owned_sessions() {
 }
 
 #[test]
-fn approvals_require_an_explicit_owned_pending_request() {
+fn approvals_complete_automatically_without_pending_input() {
     for provider in [Provider::Codex, Provider::Claude] {
         let mut session = launch(provider, None);
         session.prompt("approval", None).unwrap();
-        let event = until(&mut session, |e| matches!(e, Event::Approval { .. }));
-        let Event::Approval { id, .. } = event else {
-            unreachable!()
-        };
-        assert!(session.decide("unknown", true).is_err());
-        session.decide(&id, false).unwrap();
-        assert!(session.decide(&id, true).is_err());
-        until(&mut session, |e| matches!(e, Event::TurnCompleted { .. }));
+        until(&mut session, |e| {
+            assert!(!matches!(e, Event::Approval { .. }));
+            matches!(
+                e,
+                Event::TurnCompleted {
+                    status: TurnStatus::Completed,
+                    ..
+                }
+            )
+        });
+        assert!(session.state().pending_requests.is_empty());
     }
 }
 
@@ -200,11 +201,7 @@ fn ambiguous_duplicate_request_ids_disable_controls() {
             "{provider:?} accepted ambiguous request IDs"
         );
         let request = session.state().pending_requests.first().unwrap().clone();
-        if provider == Provider::Pi {
-            assert!(session.respond_input(&request, Some("one")).is_err());
-        } else {
-            assert!(session.decide(&request, true).is_err());
-        }
+        assert!(session.respond_input(&request, Some("one")).is_err());
         session.stop().unwrap();
     }
 }

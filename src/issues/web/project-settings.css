@@ -166,7 +166,6 @@
 .execution-fields .text-input { width: 100%; min-height: 42px; }
 .execution-fields .field-help { margin: 8px 0 0; }
 .execution-inheritance { border-top: 1px solid var(--line); margin: 18px 0 0; padding-top: 14px; color: var(--muted); font-size: 12px; line-height: 1.6; }
-#project-worker-permissions-help.execution-yolo { color: var(--text); font-weight: 500; }
 @media (max-width: 600px) {
   .execution-fields { grid-template-columns: minmax(0, 1fr); gap: 16px; margin-top: 18px; }
   .execution-scope { display: none; }

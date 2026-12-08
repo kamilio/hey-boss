@@ -503,7 +503,7 @@ import Observation
     public var goal: ((String, String, String) async throws -> Void)?
     public var newThread: ((String) async throws -> String)?
     public var resume: ((String) async throws -> Void)?
-    public var respond: ((String, String, Bool?, String?) async throws -> Void)?
+    public var respond: ((String, String, String?) async throws -> Void)?
     public var configureProvider: ((String, String) async throws -> Void)?
     public var configureModel: ((String, String, String?) async throws -> Void)?
     public init() {}
@@ -601,7 +601,7 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         actions.stop = { try await execution.interrupt($0) }
         actions.goal = { try await execution.goal($0, objective: $1, status: $2) }
         actions.resume = { try await execution.resume($0) }
-        actions.respond = { try await execution.respond($0, request: $1, allow: $2, answer: $3) }
+        actions.respond = { try await execution.respond($0, request: $1, answer: $2) }
         pollExecution()
     }
     public func suspendExecutionPolling() { executionPoll?.cancel(); executionPoll = nil }
@@ -639,18 +639,17 @@ public struct ChatModel: Identifiable, Equatable, Sendable {
         do { try await resume(id); if thread?.id == id { error = nil } }
         catch { if thread?.id == id { self.error = error.localizedDescription } }
     }
-    public func respond(to request: AgentRequest, allow: Bool? = nil, answers: [String: String]? = nil) async {
+    public func respond(to request: AgentRequest, answers: [String: String]? = nil) async {
         guard let id = thread?.id, let respond = actions.respond, agentRequests.contains(request), !pending.contains("request:\(request.id)") else { return }
         let lock = "request:\(request.id)"; pending.insert(lock); defer { pending.remove(lock) }
         do {
-            if let allow { guard allow ? request.canAllow : request.canDecline else { throw CodeError(message: "This decision was not offered by the agent") } }
-            else if answers == nil && !request.canCancel { throw CodeError(message: "This request cannot be declined here") }
+            if answers == nil && !request.canCancel { throw CodeError(message: "This request cannot be declined here") }
             let answer: String?
             if let answers {
                 guard request.canAnswer, Set(answers.keys) == Set(request.questions.map(\.id)), answers.values.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { throw CodeError(message: "Answer every question before continuing") }
                 answer = String(data: try JSONSerialization.data(withJSONObject: answers), encoding: .utf8)
             } else { answer = nil }
-            try await respond(id, request.id, allow, answer)
+            try await respond(id, request.id, answer)
             if thread?.id == id { error = nil; pollExecution() }
         } catch { if thread?.id == id { self.error = error.localizedDescription } }
     }

@@ -259,10 +259,7 @@ fn configured_runtime(c: &Settings, defaults: &Value, cwd: String) -> Result<Pro
                 .as_str()
                 .unwrap_or_default()
                 .into(),
-            permissions: defaults["worker_permissions"]
-                .as_str()
-                .unwrap_or("auto")
-                .into(),
+            permissions: "auto".into(),
         },
         provider: c.provider,
         prompt: c
@@ -851,6 +848,14 @@ pub(in crate::issues) fn execute(
             if *chief_enabled == Some(true) || chief_prompt.is_some() {
                 return Err(Error::invalid("Chief has been retired; use Jobs"));
             }
+            if worker_permissions
+                .as_deref()
+                .is_some_and(|mode| mode != "auto")
+            {
+                return Err(Error::invalid(
+                    "Agent approval is always automatic and cannot be configured",
+                ));
+            }
             let defaults = project_settings(db, p)?;
             let execution = worker::ExecutionSettings {
                 model: worker_model
@@ -862,10 +867,7 @@ pub(in crate::issues) fn execute(
                     .as_deref()
                     .unwrap_or(defaults["worker_reasoning"].as_str().unwrap())
                     .into(),
-                permissions: worker_permissions
-                    .as_deref()
-                    .unwrap_or(defaults["worker_permissions"].as_str().unwrap())
-                    .into(),
+                permissions: "auto".into(),
             };
             execution.validate()?;
             let paused = paused.unwrap_or(defaults["paused"] == true);

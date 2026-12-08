@@ -5403,7 +5403,7 @@ final class HostPressureRepair {
             if let url = forwarded[episode] { onMain { completion(url) }; return }
             do {
                 let process = Process(); process.executableURL = URL(fileURLWithPath: cli)
-                process.arguments = ["agent", "pressure-fix"]
+                process.arguments = ["health", "repair"]
                 process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
                 let input = Pipe(), output = Pipe()
                 process.standardInput = input; process.standardOutput = output; process.standardError = output
@@ -9658,7 +9658,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     @objc private func copyChatReference() {
         guard let chat = menuChat else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString("hey-boss agent chats read " + chat.id.uuidString, forType: .string)
+        NSPasteboard.general.setString("hey-boss chat read " + chat.id.uuidString, forType: .string)
     }
     @objc private func renameRow() {
         guard let chat = menuChat else { return }
@@ -9949,7 +9949,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     guard let chat = library.chats.first(where: { $0.id == id }) else { throw StorageError(description: "Chat not found") }
                     guard chat.archived != true else { throw StorageError(description: "Restore the archived chat first.") }
                     let loaded = try readChat(id)
-                    guard loaded.saved.directory == nil else { throw StorageError(description: "Only Sol conversations support agent exec.") }
+                    guard loaded.saved.directory == nil else { throw StorageError(description: "Only Sol conversations support chat send.") }
                     guard (loaded.saved.draftText ?? "").isEmpty, loaded.saved.pendingCapture == nil, (loaded.saved.selections ?? []).isEmpty else { throw StorageError(description: "Finish the desktop draft first.") }
                     if id != selected { try openChat(id, loaded) }
                 } else {

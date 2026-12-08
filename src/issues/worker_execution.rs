@@ -9,53 +9,45 @@ use std::process::Command;
 pub struct ExecutionSettings {
     pub model: String,
     pub reasoning: String,
+    /// Read old saved settings without restoring a configurable approval mode.
+    #[serde(skip_serializing, deserialize_with = "automatic_permissions")]
     pub permissions: String,
+}
+
+fn automatic_permissions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error> {
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Ok("auto".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
     #[test]
-    fn inherited_execution_leaves_process_and_thread_configuration_untouched() {
-        let execution = ExecutionSettings {
-            permissions: String::new(),
-            ..Default::default()
-        };
-        let mut command = Command::new("codex");
-        execution.apply(&mut command, &json!({"labels":[]}));
-        assert_eq!(command.get_args().count(), 0);
-        assert_eq!(
-            execution.thread(json!({"cwd":"/work"}), &json!({})),
-            json!({"cwd":"/work"})
-        );
-        assert_eq!(
-            execution.turn(json!({"threadId":"one"})),
-            json!({"threadId":"one"})
-        );
-    }
-
-    #[test]
-    fn issue_yolo_overrides_project_permissions_and_model_is_a_literal_argument() {
-        for permissions in ["", "auto", "yolo"] {
-            let execution = ExecutionSettings {
-                model: "custom-model".into(),
-                reasoning: "high".into(),
-                permissions: permissions.into(),
-            };
-            let issue = json!({"labels":["YOLO"]});
-            let mut command = Command::new("codex");
-            execution.apply(&mut command, &issue);
-            let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
-            assert!(args.contains(&"approval_policy=\"never\""));
-            assert!(args.contains(&"sandbox_mode=\"danger-full-access\""));
-            assert!(args.contains(&"model=\"custom-model\""));
-            assert!(args.contains(&"model_reasoning_effort=\"high\""));
-            assert_eq!(
-                execution.thread(json!({}), &issue)["sandbox"],
-                "danger-full-access"
+    fn auto_policy_is_unconditional_for_launch_and_resume() {
+        for legacy in ["", "auto", "yolo"] {
+            let execution: ExecutionSettings =
+                serde_json::from_value(json!({"permissions":legacy})).unwrap();
+            assert_eq!(execution.permissions, "auto");
+            assert!(
+                serde_json::to_value(&execution)
+                    .unwrap()
+                    .get("permissions")
+                    .is_none()
             );
+            let mut command = Command::new("codex");
+            execution.apply(&mut command, &json!({"labels":["YOLO"]}));
+            assert!(
+                command
+                    .get_args()
+                    .any(|v| v == "approvals_reviewer=\"auto_review\"")
+            );
+            let params = execution.thread(json!({}), &json!({"labels":["YOLO"]}));
+            assert_eq!(params["approvalPolicy"], "on-request");
+            assert_eq!(params["approvalsReviewer"], "auto_review");
+            assert_eq!(params["sandbox"], "workspace-write");
         }
     }
 }
@@ -92,38 +84,11 @@ impl ExecutionSettings {
                 "Choose a supported reasoning level, or inherit",
             ));
         }
-        if !["", "auto", "yolo"].contains(&self.permissions.as_str()) {
-            return Err(Error::invalid(
-                "Worker permissions must be auto, yolo, or empty to inherit",
-            ));
-        }
         Ok(())
     }
 
-    pub(super) fn permissions<'a>(&'a self, issue: &Value) -> &'a str {
-        if issue["labels"].as_array().is_some_and(|labels| {
-            labels.iter().any(|label| {
-                label
-                    .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("yolo"))
-            })
-        }) {
-            "yolo"
-        } else {
-            &self.permissions
-        }
-    }
-
-    pub(crate) fn apply(&self, command: &mut Command, issue: &Value) {
-        match self.permissions(issue) {
-            "auto" => {
-                crate::codex_permissions::apply(command);
-            }
-            "yolo" => {
-                crate::codex_permissions::apply_yolo(command);
-            }
-            _ => {}
-        }
+    pub(crate) fn apply(&self, command: &mut Command, _issue: &Value) {
+        crate::codex_permissions::apply(command);
         for (key, value) in [
             ("model", &self.model),
             ("model_reasoning_effort", &self.reasoning),
@@ -136,12 +101,8 @@ impl ExecutionSettings {
         }
     }
 
-    pub(crate) fn thread(&self, mut params: Value, issue: &Value) -> Value {
-        params = match self.permissions(issue) {
-            "auto" => crate::codex_permissions::thread(params),
-            "yolo" => crate::codex_permissions::yolo_thread(params),
-            _ => params,
-        };
+    pub(crate) fn thread(&self, mut params: Value, _issue: &Value) -> Value {
+        params = crate::codex_permissions::thread(params);
         if !self.model.is_empty() {
             params["model"] = self.model.clone().into();
         }

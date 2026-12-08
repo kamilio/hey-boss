@@ -282,7 +282,7 @@ const HeyBossJobs = (() => {
       const summary=$('#job-execution-settings');summary.hidden=!codex;
       if(!codex)return;
       if(!settings){summary.textContent=editor.executionError||'Loading project execution settings…';return;}
-      const mode=settings.worker_permissions??'auto',permissions=mode==='yolo'?'YOLO':mode==='auto'?'Auto':'Machine default',reasoning=settings.worker_reasoning||'Machine default';
+      const permissions='Auto',reasoning=settings.worker_reasoning||'Machine default';
       summary.innerHTML='<div class="job-execution-heading">From project settings</div><div class="job-execution-values"><span>Permissions <strong>'+esc(permissions)+'</strong></span><span>Reasoning <strong>'+esc(reasoning)+'</strong></span></div><p>Applied when each run starts, including resumed threads. Leave Model empty to follow the project.</p>';
     }
     async function loadExecution(){

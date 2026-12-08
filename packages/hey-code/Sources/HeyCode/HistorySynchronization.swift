@@ -64,7 +64,7 @@ extension NativeAgentExecution {
         }
         var source = original
         if finish || refreshMetadata {
-            let response = try await run(["agent", "history", "--host", node, "read"], input: ["provider": provider, "path": path, "offset": 0, "length": 0])
+            let response = try await run("history_read", host: node, input: ["provider": provider, "path": path, "offset": 0, "length": 0])
             guard response["node_id"] as? String == node, let metadata = response["source"] as? [String: Any], metadata["path"] as? String == path else { throw CodeError(message: "The owner returned an invalid history source") }
             try validateHistorySource(metadata, provider: provider)
             source = metadata; source["nodeId"] = node
@@ -78,7 +78,7 @@ extension NativeAgentExecution {
               let minimum = prepared["minimumLength"] as? Int, let length = source["length"] as? Int else { throw CodeError(message: "The saved history cursor is invalid") }
         if reconcile || offset == length {
             // Reconciliation also verifies bound or unchanged sources without replaying provider output.
-            let response = try await run(["agent", "history", "--host", node, "read"], input: ["provider": provider, "path": path, "device": source["device"]!, "inode": source["inode"]!, "offset": offset, "length": 0, "minimum_length": max(minimum, length), "anchor": anchor.base64EncodedString()])
+            let response = try await run("history_read", host: node, input: ["provider": provider, "path": path, "device": source["device"]!, "inode": source["inode"]!, "offset": offset, "length": 0, "minimum_length": max(minimum, length), "anchor": anchor.base64EncodedString()])
             guard response["node_id"] as? String == node, response["offset"] as? Int == offset,
                   response["next_offset"] as? Int == offset, response["data"] as? String == "",
                   let metadata = response["source"] as? [String: Any], metadata["path"] as? String == path,
@@ -130,7 +130,7 @@ extension NativeAgentExecution {
             var input: [String: Any] = ["provider": provider, "path": path, "device": source["device"]!, "inode": source["inode"]!, "offset": readOffset, "minimum_length": max(minimum, length), "anchor": readAnchor.base64EncodedString()]
             let requestedLength = min(1024 * 1024, length - readOffset, 16 * 1024 * 1024 + 1 - buffer.count)
             input["length"] = requestedLength
-            let response = try await run(["agent", "history", "--host", node, "read"], input: input)
+            let response = try await run("history_read", host: node, input: input)
             guard response["node_id"] as? String == node, response["offset"] as? Int == readOffset,
                   let metadata = response["source"] as? [String: Any], metadata["path"] as? String == path,
                   metadata["provider"] as? String == provider,

@@ -226,6 +226,14 @@ impl ListFilters {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Inspect a worktree's live session or link it to an existing draft issue.
+    Session {
+        worktree: PathBuf,
+        #[arg(long)]
+        issue: Option<i64>,
+        #[arg(long, requires = "issue")]
+        link: bool,
+    },
     /// Inspect a saved mutation receipt without retrying it. Use the original --agent and --project.
     Request {
         /// Original request ID (not --request-id).
@@ -835,9 +843,6 @@ enum SettingsAction {
         /// Codex reasoning level; an empty value inherits the machine's configuration.
         #[arg(long)]
         worker_reasoning: Option<String>,
-        /// Codex permissions: auto, yolo, or an empty value to inherit.
-        #[arg(long)]
-        worker_permissions: Option<String>,
         /// Stop new worker pickup for this project on every machine.
         #[arg(long, conflicts_with = "resume")]
         pause: bool,
@@ -898,6 +903,7 @@ impl Options {
     }
     fn operation(&self) -> Result<Operation> {
         Ok(match &self.action {
+            Action::Session { .. } => unreachable!("handled before issue dispatch"),
             Action::Request { id } => Operation::RequestStatus { id: id.clone() },
             Action::Attempt { command } => match command {
                 AttemptAction::Hold {
@@ -1102,7 +1108,6 @@ impl Options {
                 SettingsAction::Set {
                     worker_model,
                     worker_reasoning,
-                    worker_permissions,
                     pause,
                     resume,
                     reason,
@@ -1123,7 +1128,6 @@ impl Options {
                     if boss_name.is_none()
                         && worker_model.is_none()
                         && worker_reasoning.is_none()
-                        && worker_permissions.is_none()
                         && !pause
                         && !resume
                         && reason.is_none()
@@ -1147,7 +1151,7 @@ impl Options {
                     Operation::ConfigureProject {
                         worker_model: worker_model.clone(),
                         worker_reasoning: worker_reasoning.clone(),
-                        worker_permissions: worker_permissions.clone(),
+                        worker_permissions: None,
                         paused: if *pause {
                             Some(true)
                         } else if *resume {
@@ -1641,6 +1645,28 @@ impl Options {
 }
 
 pub fn run(options: &Options) -> Result<()> {
+    if let Action::Session {
+        worktree,
+        issue,
+        link,
+    } = &options.action
+    {
+        if options.host.is_some() || options.supervisor {
+            return Err(Error::invalid("Inspect sessions on their owning machine"));
+        }
+        return crate::issue_session_cli::run(
+            &issues::Coordinate {
+                worktree: worktree.clone(),
+                issue: *issue,
+                link: *link,
+                agent: options.agent.clone(),
+                json: options.json,
+            },
+            options.json,
+        )
+        .map_err(|e| Error::invalid(e.to_string()));
+    }
+
     if matches!(options.action, Action::CodeReviewProjects) {
         let projects = Store::open(&issues::database_path()?)?.code_review_projects()?;
         println!("{}", serde_json::to_string(&projects)?);

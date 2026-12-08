@@ -452,12 +452,8 @@ final class ExecutionTests: XCTestCase {
         XCTAssertFalse(secret.canAnswer); XCTAssertTrue(secret.canCancel)
         let unknown = try XCTUnwrap(AgentRequest.parse(["id": "x", "kind": "input", "payload": ["method": "unknown/request"]], provider: "codex"))
         XCTAssertFalse(unknown.canAnswer); XCTAssertFalse(unknown.canCancel)
-        let approval = try XCTUnwrap(AgentRequest.parse(["id": "a", "kind": "approval", "payload": ["method": "item/commandExecution/requestApproval", "params": ["command": "cargo test", "reason": "Run the native execution tests", "availableDecisions": ["decline"]]]], provider: "codex"))
-        XCTAssertFalse(approval.canAllow); XCTAssertTrue(approval.canDecline); XCTAssertTrue(approval.detail.contains("Run the native execution tests"))
-        let permission = try XCTUnwrap(AgentRequest.parse(["id": "a", "kind": "approval", "payload": ["method": "item/permissions/requestApproval", "params": ["permissions": ["network": ["enabled": true]], "grantRoot": "/owner/project"]]], provider: "codex"))
-        XCTAssertTrue(permission.detail.contains("network")); XCTAssertTrue(permission.detail.contains("/owner/project"))
-        let oversized = try XCTUnwrap(AgentRequest.parse(["id": "large", "kind": "approval", "payload": ["method": "item/commandExecution/requestApproval", "params": ["command": String(repeating: "x", count: 16001)]]], provider: "codex"))
-        XCTAssertFalse(oversized.canAllow); XCTAssertTrue(oversized.detail.contains("too large to approve"))
+        XCTAssertNil(AgentRequest.parse(["id": "a", "kind": "approval", "payload": [:]], provider: "codex"))
+
     }
     func testRecoveryMovesPastUncertainPageAndFindsLaterPendingDelivery() async throws {
         let (store, execution, directory) = try await fixture(); defer { try? FileManager.default.removeItem(at: directory) }
@@ -721,17 +717,13 @@ final class ExecutionTests: XCTestCase {
         let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let output = package.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("out/hey-code-native/execution")
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        let approval: [String: Any] = ["id": "approval", "kind": "command", "payload": ["method": "item/commandExecution/requestApproval", "params": ["command": "cargo test --package hey-code-core", "cwd": "/owner/project", "reason": "Verify the native history store before continuing", "availableDecisions": ["accept", "decline"]]]]
         let input: [String: Any] = ["id": "questions", "payload": ["method": "tool/requestUserInput", "params": ["questions": [
             ["id": "scope", "question": "Which conversations should this project include?", "options": [["label": "This checkout"], ["label": "All project checkouts"]]],
             ["id": "order", "question": "How should completed conversations appear?", "options": [["label": "Recent first"], ["label": "Keep grouped"]]],
             ["id": "title", "question": "What should we call the project?"]
         ]]]]
-        let permission: [String: Any] = ["id": "permission", "kind": "permissions", "payload": ["method": "item/permissions/requestApproval", "params": ["reason": "Fetch the configured repository dependencies", "grantRoot": "/owner/project", "permissions": ["network": ["enabled": true], "fileSystem": ["read": ["/owner/project"], "write": ["/owner/project/.build"]]]]]]
         for (name, events, pending, uncertain) in [
-            ("approval", [["sequence": 1, "event": ["Approval": approval]]] as [[String: Any]], ["approval"], false),
-            ("questions", [["sequence": 1, "event": ["Input": input]], ["sequence": 2, "event": ["Approval": approval]]] as [[String: Any]], ["questions", "approval"], false),
-            ("permissions", [["sequence": 1, "event": ["Approval": permission]]] as [[String: Any]], ["permission"], false),
+            ("questions", [["sequence": 1, "event": ["Input": input]]] as [[String: Any]], ["questions"], false),
             ("recovery", [] as [[String: Any]], [] as [String], true),
             ("failed", [["sequence": 1, "event": ["TurnCompleted": ["id": "turn-1", "status": "Failed", "output": "API Error: Repeated 529 Overloaded errors. The API is at capacity — this is usually temporary. Try again in a moment."]]]] as [[String: Any]], [] as [String], false),
         ] {
@@ -763,7 +755,7 @@ final class ExecutionTests: XCTestCase {
                 window.appearance = NSAppearance(named: appearance)
                 try await Task.sleep(for: .milliseconds(250))
                 try capture(window, to: output.appendingPathComponent("native-\(name)-\(theme).png"))
-                if name == "questions" || name == "approval" {
+                if name == "questions" {
                     let full = window.frame
                     window.setFrame(NSRect(x: full.minX, y: full.minY, width: 800, height: 550), display: true)
                     try await Task.sleep(for: .milliseconds(250))
@@ -772,7 +764,7 @@ final class ExecutionTests: XCTestCase {
                     let composer = try XCTUnwrap(descendants(content).compactMap { $0 as? NSTextView }.first { $0.accessibilityIdentifier() == "message-composer" })
                     let frame = content.convert(composer.bounds, from: composer)
                     XCTAssertGreaterThanOrEqual(frame.minY, 0); XCTAssertLessThanOrEqual(frame.maxY, content.bounds.maxY)
-                    let label = name == "questions" ? "Continue" : "Allow"
+                    let label = "Continue"
                     func attribute(_ object: NSObject, _ key: String) -> Any? {
                         let selector = NSSelectorFromString(key)
                         return object.responds(to: selector) ? object.perform(selector)?.takeUnretainedValue() : nil

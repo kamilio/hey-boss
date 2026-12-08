@@ -163,7 +163,7 @@ fn link(
 pub fn coordinate(options: &Coordinate) -> Result<Value> {
     if std::env::var_os("HEY_BOSS_ISSUE_HOST").is_some() {
         return Err(Error::invalid(
-            "Run agent coordinate on the session's owning device; remote issue overrides are unsupported",
+            "Run issue session on the session's owning device; remote issue overrides are unsupported",
         ));
     }
     let worktree = options.worktree.canonicalize()?;

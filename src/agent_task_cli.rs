@@ -49,18 +49,6 @@ pub enum Action {
         #[arg(long)]
         decline: bool,
     },
-    /// Explicitly allow or deny one pending tool approval.
-    Decide {
-        task: String,
-        #[arg(long)]
-        request_id: String,
-        #[arg(long)]
-        approval_id: String,
-        #[arg(long, conflicts_with = "deny", required_unless_present = "deny")]
-        allow: bool,
-        #[arg(long)]
-        deny: bool,
-    },
 }
 
 #[derive(Args)]
@@ -159,13 +147,6 @@ impl Action {
                 let answer = answer.as_deref().map(text).transpose()?;
                 agent_tasks::respond(task, request_id, input_id, answer.as_deref())?
             }
-            Self::Decide {
-                task,
-                request_id,
-                approval_id,
-                allow,
-                ..
-            } => agent_tasks::decide(task, request_id, approval_id, *allow)?,
         };
         print(&result)
     }

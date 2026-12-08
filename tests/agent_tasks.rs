@@ -15,14 +15,22 @@ struct Fixture {
 }
 impl Fixture {
     fn new(provider: &'static str) -> Self {
-        Self {
+        let fixture = Self {
             root: tempfile::Builder::new()
                 .prefix(".agent-tasks-")
                 .tempdir_in(env!("CARGO_MANIFEST_DIR"))
                 .unwrap(),
             provider,
-        }
+        };
+        fs::write(fixture.root.path().join("desired.json"), r#"{"machines":{"local":{"workers":[{"id":"configured","intent":"pause","config":{}}]}}}"#).unwrap();
+        fs::write(
+            fixture.root.path().join("auto-workers.json"),
+            r#"{"worker_ids":["configured"]}"#,
+        )
+        .unwrap();
+        fixture
     }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_hey-boss"));
         let provider = worker_fixtures::binary("agent-runtime");
@@ -30,6 +38,12 @@ impl Fixture {
             .args(["agent"])
             .args(args)
             .env("HEY_BOSS_FLEET_STATE", self.root.path())
+            .env("HOME", self.root.path())
+            .env("HEY_BOSS_ISSUE_DB", self.root.path().join("issues.db"))
+            .env(
+                "HEY_BOSS_FLEET_DESIRED",
+                self.root.path().join("desired.json"),
+            )
             .env("HEY_BOSS_CODEX", &provider)
             .env("HEY_BOSS_CLAUDE", &provider)
             .env("HEY_BOSS_PI", &provider)
@@ -48,7 +62,8 @@ impl Fixture {
     fn ok(output: Output) -> Value {
         assert!(
             output.status.success(),
-            "{}\n{}",
+            "{}\n{}\n{}",
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -194,19 +209,12 @@ fn tasks_commit_once_complete_and_replay_cursor_pages_for_every_harness() {
         assert_eq!(pages.last().unwrap()["cursor"], after);
         assert_eq!(f.cli(&["cancel", task])["status"], "completed");
         let id = task.split_once('/').unwrap().1;
-        let mut reuse = f.command(&["session", "--session", id, "prompt"]);
-        use std::io::Write;
-        reuse
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped());
-        let mut child = reuse.spawn().unwrap();
-        write!(
-            child.stdin.take().unwrap(),
-            "{}",
-            json!({"request_id":"second-assignment","text":"no"})
+        let rejected = hey_boss::agent_sessions::request(
+            f.root.path(),
+            std::path::Path::new(env!("CARGO_BIN_EXE_hey-boss")),
+            &json!({"session":id,"action":"prompt","request_id":"second-assignment","text":"no"}),
         )
         .unwrap();
-        let rejected = Fixture::ok(child.wait_with_output().unwrap());
         assert_eq!(rejected["receipt"]["status"], "failed");
         assert_eq!(f.audit().len(), 1);
     }
@@ -408,25 +416,32 @@ fn cancellation_during_launch_prevents_the_committed_prompt_from_running() {
 }
 
 #[test]
-fn approvals_end_wait_and_require_an_explicit_decision() {
+fn tool_approvals_are_automatic_without_a_pending_decision() {
     for provider in ["codex", "claude"] {
         let f = Fixture::new(provider);
         let started = f.start("approval", "approval");
         let task = started["task"].as_str().unwrap();
-        let waiting = f.wait(task);
-        assert_eq!(waiting["status"], "waiting");
-        let requests = waiting["pending_requests"].as_array().unwrap();
-        assert_eq!(requests.len(), 1);
-        let approval = requests[0]["Approval"]["id"].as_str().unwrap();
-        f.cli(&[
-            "decide",
-            task,
-            "--request-id",
-            "deny",
-            "--approval-id",
-            approval,
-            "--deny",
-        ]);
-        assert_eq!(f.wait(task)["status"], "completed");
+        let completed = f.wait(task);
+        assert_eq!(completed["status"], "completed", "{completed}");
+        assert!(completed["pending_requests"].as_array().unwrap().is_empty());
+        let events = f.cli(&["events", task]);
+        assert!(!events.to_string().contains("\"Approval\""));
     }
+}
+
+#[test]
+fn target_without_a_configured_worker_fails_without_creating_a_task() {
+    let f = Fixture::new("codex");
+    fs::write(
+        f.root.path().join("desired.json"),
+        r#"{"machines":{"local":{"workers":[]}}}"#,
+    )
+    .unwrap();
+    let output = f.launch("no-worker", "must not run").output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Target local has no configured worker")
+    );
+    assert!(f.audit().is_empty());
+    assert!(!f.root.path().join("agent-sessions/sessions.db").exists());
 }

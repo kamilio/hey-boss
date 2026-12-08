@@ -49,7 +49,7 @@ fn conversation_lock(folder: &Path, binary: &Path) -> io::Result<InstallLock> {
             );
         }
         eprintln!(
-            "Inspect with `hey-boss agent chats sessions`; end only the intended session with `hey-boss agent chats stop ID`."
+            "Inspect with `hey-boss chat sessions`; end only the intended session with `hey-boss chat stop ID`."
         );
     } else {
         eprintln!(
@@ -244,6 +244,15 @@ fn restart_desktop(binary: &Path) -> io::Result<()> {
     )?;
     let web = home()?.join("Library/LaunchAgents/local.hey-boss.conversation-web.plist");
     if web.try_exists()? {
+        // Preserve pairing/certificates while migrating the installed service command.
+        output(
+            Command::new("/usr/bin/plutil")
+                .args(["-replace", "ProgramArguments", "-json"])
+                .arg(serde_json::to_string(&serde_json::json!([
+                    binary, "chat", "web"
+                ]))?)
+                .arg(&web),
+        )?;
         restart_registered(
             Path::new("/bin/launchctl"),
             &web,
