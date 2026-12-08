@@ -9,7 +9,7 @@ final class DictationHistory: ObservableObject {
     @Published private(set) var hasMore = false
     @Published private(set) var loading = false
     private let queue = DispatchQueue(label: "hey-talk.history", qos: .utility)
-    private let directory: URL
+    let directory: URL
     private var loadedFirstPage = false
     private var store: HistoryStore? // Access only on queue.
 
@@ -22,9 +22,12 @@ final class DictationHistory: ObservableObject {
         return opened
     }
 
-    func saveRecording(_ samples: [Float]) {
+    func saveRecording(_ samples: [Float], replacing recovery: URL? = nil) {
         queue.async {
-            do { try RecordingArchive.save(samples, in: self.directory.appendingPathComponent("recordings")) }
+            do {
+                try RecordingArchive.save(samples, in: self.directory.appendingPathComponent("recordings"))
+                if let recovery { try FileManager.default.removeItem(at: recovery) }
+            }
             catch { NSLog("Hey Talk could not save the recording: %@", error.localizedDescription) }
         }
     }

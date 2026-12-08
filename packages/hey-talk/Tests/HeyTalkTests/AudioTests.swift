@@ -4,6 +4,60 @@ import TalkCore
 @testable import HeyTalk
 
 final class AudioTests: XCTestCase {
+    func testRecordingContinuesBeyondFiveMinutesAndKeepsEverySample() throws {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let rig = try CaptureRig(buffer: firstBuffer())
+        let capture = rig.capture()
+        capture.recoveryDirectory = root
+        capture.onFailure = { XCTFail($0) }
+        start(capture)
+        let second = try sampleBuffer(Array(repeating: Float(0.375), count: PCMFrame.rate))
+        for _ in 0..<361 { rig.streams[0].receive(second) }
+        XCTAssertTrue(capture.isReady)
+        XCTAssertEqual(capture.sampleCount, 160 + 361 * PCMFrame.rate)
+        let url = try XCTUnwrap(capture.recoveryURL)
+        let stopped = expectation(description: "Long recording finishes normally")
+        capture.stop { result in
+            do {
+                let samples = try result.get()
+                XCTAssertEqual(samples.count, 160 + 361 * PCMFrame.rate)
+                XCTAssertEqual(samples.first, 0.25)
+                XCTAssertTrue(samples.dropFirst(160).allSatisfy { $0 == 0.375 })
+                XCTAssertEqual(try AudioCapture.readFile(url.path), samples)
+            } catch { XCTFail(error.localizedDescription) }
+            stopped.fulfill()
+        }
+        wait(for: [stopped], timeout: 5)
+        capture.cancel()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "Stop keeps recovery until archival succeeds")
+    }
+
+    func testCaptureFailureKeepsRecoveryButExplicitCancelDeletesIt() throws {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let rig = try CaptureRig(buffer: firstBuffer())
+        let capture = rig.capture()
+        capture.recoveryDirectory = root
+        start(capture)
+        let failedURL = try XCTUnwrap(capture.recoveryURL)
+        let failed = expectation(description: "Microphone fails and service cancels capture")
+        capture.onFailure = { _ in capture.cancel(); failed.fulfill() }
+        rig.input = nil
+        capture.refresh()
+        eventually { !capture.isReady }
+        rig.advance(12.1)
+        capture.refresh()
+        wait(for: [failed], timeout: 2)
+        XCTAssertEqual(try AudioCapture.readFile(failedURL.path), Array(repeating: Float(0.25), count: 160))
+        rig.input = CaptureRig.headset
+        start(capture)
+        let cancelledURL = try XCTUnwrap(capture.recoveryURL)
+        capture.cancel()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: cancelledURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: failedURL.path))
+    }
+
     func testConversationDictationShowsTheSameSubmitPreferenceAsTheShortcut() throws {
         func record(fromConversation: Bool) throws -> String {
             let rig = try CaptureRig(buffer: firstBuffer())
@@ -624,10 +678,10 @@ final class AudioTests: XCTestCase {
         XCTAssertEqual(Array(first) + second + tail, samples)
     }
 
-    func testEmptyAndOverlongAudioFailCleanly() throws {
+    func testEmptyAudioFailsAndLongAudioKeepsAllSamples() throws {
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
         for seconds in [0, 301] {
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("hey-talk-test-\(UUID()).caf")
+            let url = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("hey-talk-test-\(UUID()).caf")
             defer { try? FileManager.default.removeItem(at: url) }
             do {
                 let file = try AVAudioFile(forWriting: url, settings: format.settings)
@@ -638,14 +692,14 @@ final class AudioTests: XCTestCase {
                     for _ in 0..<seconds { try file.write(from: silence) }
                 }
             }
-            XCTAssertThrowsError(try AudioCapture.readFile(url.path))
             if seconds > 0 {
+                XCTAssertEqual(try AudioCapture.readFile(url.path).count, seconds * PCMFrame.rate)
                 var counts: [Int] = []
                 try AudioCapture.readFileChunks(AVAudioFile(forReading: url)) { counts.append($0.count) }
                 XCTAssertGreaterThan(counts.count, 1)
                 XCTAssertEqual(counts.reduce(0, +), seconds * 16_000)
                 XCTAssertLessThanOrEqual(counts.max()!, PCMFrame.maxSamples)
-            }
+            } else { XCTAssertThrowsError(try AudioCapture.readFile(url.path)) }
         }
     }
 }

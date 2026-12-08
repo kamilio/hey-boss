@@ -411,11 +411,14 @@ optional AI correction sends text through the local proxy as described above.
 Long dictations are transcribed in sections of at most 30 seconds, split near quiet points.
 An inference crash retries once without restarting the recording service.
 
-Microphone recordings are limited to five minutes. When you finish one, Hey Talk saves
+Microphone recordings have no time limit. Audio is saved while you speak to
+`~/Library/Application Support/hey-talk/recovery/`. Interrupted recordings stay there;
+recover one with `hey-talk transcribe-file PATH`. Explicit cancellation deletes that take.
+When you finish one, Hey Talk saves
 the untrimmed 16 kHz mono audio as a lossless WAV in
 `~/Library/Application Support/hey-talk/recordings/`, even if transcription fails.
-Only the latest five are kept; the highest numbered file is the newest. Canceling
-during capture and transcribing existing files leave this folder unchanged.
+Only the latest five WAVs are kept; the highest numbered file is the newest. The recovery
+copy is removed only after the WAV is saved. File transcription leaves these folders unchanged.
 The microphone connection stays open for five minutes after a recording stops
 or is cancelled, so repeated dictations can reuse the Bluetooth connection.
 Idle audio is discarded before metering, buffering, or transcription. The macOS

@@ -101,6 +101,10 @@ final class AudioCapture {
     private let lock = NSLock()
     // Audio callbacks and the UI share the following fields under the lock.
     private var samples: [Float] = []
+    var recoveryDirectory: URL?
+    private var recovery: RecordingArchive.Pending?
+    private var savedAudio: URL?
+    var recoveryURL: URL? { lock.lock(); defer { lock.unlock() }; return savedAudio }
     private var rms: Double = 0
     private var peak: Float = 0
     private var fault: String?
@@ -160,7 +164,7 @@ final class AudioCapture {
                 self.lock.unlock(); self.endCapture()
                 DispatchQueue.main.async { completion(.failure(TalkError("Recording cancelled"))) }; return
             }
-            self.samples = []; self.samples.reserveCapacity(PCMFrame.maxSamples)
+            self.samples = []; self.recovery = nil; self.savedAudio = nil
             self.fallbackDevice = nil
             self.rms = 0; self.peak = 0; self.fault = nil; self.ready = false; self.restarts = 0
             self.acceptingAudio = !detectSpeech; self.keepingAlive = false
@@ -345,11 +349,11 @@ final class AudioCapture {
         guard level.isFinite else { recover("Microphone returned invalid audio", token: token, stream: stream); return }
         lock.lock()
         guard self.token == token, streamID == stream, fault == nil else { lock.unlock(); return }
-        guard samples.count + count <= PCMFrame.maxSamples else {
-            lock.unlock(); fail("Five-minute recording limit reached. Stop and start a new dictation.", token: token); return
-        }
         let detector = self.detector
-        if detector == nil { samples.append(contentsOf: values) }
+        if detector == nil {
+            do { try retain(values) }
+            catch { lock.unlock(); fail(error.localizedDescription, token: token); return }
+        }
         rms = Double(level); peak = max(peak, level)
         let time = now(), becameReady = !ready && level > 0
         lastAudioAt = time
@@ -374,10 +378,8 @@ final class AudioCapture {
         case .ended: speechEnded = true
         case .samples(let values):
             guard speechStarted else { lock.unlock(); return }
-            guard samples.count + values.count <= PCMFrame.maxSamples else {
-                lock.unlock(); fail("Five-minute recording limit reached.", token: token); return
-            }
-            samples.append(contentsOf: values)
+            do { try retain(values) }
+            catch { lock.unlock(); fail(error.localizedDescription, token: token); return }
             lock.unlock(); return
         }
         lock.unlock()
@@ -389,6 +391,15 @@ final class AudioCapture {
             case .samples: break
             }
         }
+    }
+    // Called under the lock, only for audio that belongs to this dictation.
+    private func retain(_ values: [Float]) throws {
+        samples.append(contentsOf: values)
+        if recovery == nil, let recoveryDirectory {
+            recovery = try RecordingArchive.Pending(in: recoveryDirectory)
+            savedAudio = recovery?.url
+        }
+        try recovery?.append(values)
     }
     private func stopDetector() {
         lock.lock(); let detector = self.detector; self.detector = nil; lock.unlock()
@@ -404,7 +415,7 @@ final class AudioCapture {
     private func fail(_ message: String, token: UInt64) {
         lock.lock()
         guard self.token == token, fault == nil else { lock.unlock(); return }
-        fault = message; ready = false; lock.unlock()
+        fault = message; ready = false; recovery = nil; lock.unlock()
         logger.error("Microphone failed: \(message, privacy: .public)")
         control.async { if self.recordingToken == token { self.endCapture() } }
         DispatchQueue.main.async { [weak self] in
@@ -446,7 +457,7 @@ final class AudioCapture {
             }
             self.token &+= 1; self.acceptingAudio = false; self.ready = false
             let captured = self.samples, fault = self.fault
-            self.samples = []; self.rms = 0
+            self.samples = []; self.rms = 0; self.recovery = nil
             self.lock.unlock()
             self.keepConnectionAlive()
             let result: Result<[Float], Error> = fault.map { .failure(TalkError($0)) } ?? .success(captured)
@@ -460,8 +471,11 @@ final class AudioCapture {
             DispatchQueue.main.async(execute: released)
         }
     }
-    func cancel(keepWarm: Bool = false) {
+    func cancel(keepWarm: Bool = false, preservingRecording: Bool = false) {
         lock.lock(); token &+= 1; let ticket = token
+        let discarded = fault == nil && !preservingRecording ? recovery?.url : nil
+        recovery = nil
+        if let discarded { try? FileManager.default.removeItem(at: discarded) }
         acceptingAudio = false; samples = []; rms = 0; ready = false; lock.unlock()
         control.async {
             guard self.isCurrent(ticket) else { return }
@@ -472,10 +486,8 @@ final class AudioCapture {
 
     static func readFile(_ path: String) throws -> [Float] {
         let file = try AVAudioFile(forReading: URL(fileURLWithPath: path))
-        guard Double(file.length) / file.processingFormat.sampleRate <= 300 else { throw TalkError("Audio file exceeds five minutes") }
         var result: [Float] = []
         try readFileChunks(file) { result += $0 }
-        guard result.count <= PCMFrame.maxSamples else { throw TalkError("Audio file exceeds five minutes") }
         return result
     }
 

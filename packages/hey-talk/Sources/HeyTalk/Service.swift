@@ -79,13 +79,13 @@ final class TalkService: NSObject, NSApplicationDelegate {
     private var captureReady = false
     private var captureMilliseconds: Double = 0
     private var idleRelease: DispatchWorkItem?
-    private var maximumDuration: DispatchWorkItem?
     private var signals: [DispatchSourceSignal] = []
     private var inputUID: String? { UserDefaults.standard.string(forKey: "inputUID") }
 
     init(headless: Bool, capture: AudioCapture = AudioCapture(), history: DictationHistory = DictationHistory(),
          chatRequest: @escaping ([String: Any]) throws -> [String: Any]? = TalkService.requestDesktop) {
         self.capture = capture; self.history = history; self.chatRequest = chatRequest
+        capture.recoveryDirectory = history.directory.appendingPathComponent("recovery")
         overlayEnabled = !headless; super.init()
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -220,7 +220,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
         if pausedConversation != nil { cancel(keepMicrophoneWarm: false) }
         return .terminateLater
     }
-    func applicationWillTerminate(_ notification: Notification) { speech.shutdown(); vocabularyTimer?.cancel(); focusMonitor.stop(); autoSubmitKey.stop(); capture.cancel(); inference.cancel(); correction.cancel(); history.finishPendingWrites() }
+    func applicationWillTerminate(_ notification: Notification) { speech.shutdown(); vocabularyTimer?.cancel(); focusMonitor.stop(); autoSubmitKey.stop(); capture.cancel(preservingRecording: true); inference.cancel(); correction.cancel(); history.finishPendingWrites() }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showOverlay(true); showHistory(); return true
@@ -1064,7 +1064,6 @@ final class TalkService: NSObject, NSApplicationDelegate {
     }
     private func recordingBegan() {
         previousCommands = commands.beginRecording()
-        let id = session.generation
         updateRecordingOverlay()
         if self.correctionSettings.enabled, let target = self.target {
             let pid = target.processIdentifier
@@ -1079,14 +1078,6 @@ final class TalkService: NSObject, NSApplicationDelegate {
                 return (text, elapsed)
             }
         }
-        let limit = DispatchWorkItem { [weak self] in
-            guard let self, self.session.generation == id, self.session.phase == .recording else { return }
-            if self.autoTarget != nil {
-                self.cancel(); self.overlay?.error("Auto timed out. Focus the message field again.")
-            } else { self.stop { _ in } }
-        }
-        self.maximumDuration = limit
-        DispatchQueue.main.asyncAfter(deadline: .now() + 299, execute: limit)
     }
     private func updateRecordingOverlay() {
         overlay?.update(session.phase)
@@ -1117,7 +1108,6 @@ final class TalkService: NSObject, NSApplicationDelegate {
         }
         autoSubmitKey.passNextEnter = false
         focusGrace?.cancel(); focusGrace = nil
-        maximumDuration?.cancel(); maximumDuration = nil
         let id = session.generation
         captureReady = false
         do { try session.processing(id) } catch { reply(failure(error.localizedDescription)); return }
@@ -1130,7 +1120,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
             switch result {
             case .failure(let error): self.fail(error.localizedDescription)
             case .success(let samples):
-                self.history.saveRecording(samples)
+                self.history.saveRecording(samples, replacing: self.capture.recoveryURL)
                 guard samples.count >= 2400 else {
                     if self.autoTarget != nil { self.noSpeechDetected(id: id) } else { self.cancel() }
                     return
@@ -1345,7 +1335,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
         recordingContext?.cancel(); recordingContext = nil
         recordingSelections = []
         clearAutomatic()
-        session.cancel(); maximumDuration?.cancel(); maximumDuration = nil
+        session.cancel()
         capture.cancel(keepWarm: keepMicrophoneWarm); returnMicrophoneToConversation(); inference.cancel(); correction.cancel(); hotkey?.reset(); overlay?.update(.idle)
         pendingStartReply?(failure("Cancelled")); pendingStartReply = nil
         pendingReply?(failure("Cancelled")); pendingReply = nil
@@ -1355,9 +1345,8 @@ final class TalkService: NSObject, NSApplicationDelegate {
         recordingContext?.cancel(); recordingContext = nil
         recordingSelections = []
         clearAutomatic()
-        capture.cancel(keepWarm: keepMicrophoneWarm); returnMicrophoneToConversation(); session.fail(session.generation); hotkey?.reset()
+        capture.cancel(keepWarm: keepMicrophoneWarm, preservingRecording: true); returnMicrophoneToConversation(); session.fail(session.generation); hotkey?.reset()
         correction.cancel()
-        maximumDuration?.cancel(); maximumDuration = nil
         error = message; overlay?.update(.failed); overlay?.error(OverlayNotice.concise(message))
         pendingStartReply?(failure(message)); pendingStartReply = nil
         pendingReply?(failure(message)); pendingReply = nil; scheduleRelease()

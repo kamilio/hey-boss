@@ -59,11 +59,19 @@ final class Inference {
                     self.lock.unlock()
                     guard valid, let input, let output else { throw TalkError("Transcription cancelled") }
                     let start = ProcessInfo.processInfo.systemUptime
-                    try Wire.write(PCMFrame.encode(samples), to: input.fileHandleForWriting.fileDescriptor, timeout: 60)
-                    let line = try Wire.line(from: output.fileHandleForReading.fileDescriptor, timeout: 120)
-                    guard let result = try JSONSerialization.jsonObject(with: line) as? [String: Any],
-                          let text = result["text"] as? String else { throw TalkError("Inference returned an invalid result") }
-                    completion(.success((text.trimmingCharacters(in: .whitespacesAndNewlines), ProcessInfo.processInfo.systemUptime - start)))
+                    guard !samples.isEmpty else { throw TalkError("Audio is empty") }
+                    var remaining = samples[...], parts: [String] = []
+                    while !remaining.isEmpty {
+                        let chunk = AudioCapture.recognitionChunk(remaining)
+                        try Wire.write(PCMFrame.encode(Array(chunk)), to: input.fileHandleForWriting.fileDescriptor, timeout: 60)
+                        let line = try Wire.line(from: output.fileHandleForReading.fileDescriptor, timeout: 120)
+                        guard let result = try JSONSerialization.jsonObject(with: line) as? [String: Any],
+                              let text = result["text"] as? String else { throw TalkError("Inference returned an invalid result") }
+                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty { parts.append(trimmed) }
+                        remaining = remaining[chunk.endIndex...]
+                    }
+                    completion(.success((parts.joined(separator: " "), ProcessInfo.processInfo.systemUptime - start)))
                     return
                 } catch {
                     self.lock.lock(); let cancelled = ticket != self.epoch; self.lock.unlock()
