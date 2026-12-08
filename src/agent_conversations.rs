@@ -169,11 +169,14 @@ pub(crate) fn compact_run(run: &Value) -> Value {
 }
 
 pub fn conversation(host: &str, run: &str, window: &Window) -> Result<Value> {
-    if host == "local"
-        && let Some(id) = run.strip_prefix("native:")
-    {
-        let socket = crate::fleet::socket_path()?;
-        return owned_conversation(socket.parent().unwrap(), id, window);
+    if let Some(id) = run.strip_prefix("native:") {
+        if host == "local" {
+            let socket = crate::fleet::socket_path()?;
+            return owned_conversation(socket.parent().unwrap(), id, window);
+        }
+        return crate::fleet::call(&json!({"kind":"agent_session","host":host,
+            "session":id,"action":"conversation","cursor":window.cursor,
+            "before":window.before,"latest":window.latest,"at":window.at}));
     }
     let status = overview()?;
     let machine = status["machines"]
@@ -225,7 +228,7 @@ pub fn conversation(host: &str, run: &str, window: &Window) -> Result<Value> {
     remote_history(host, run, window, crate::fleet::call)
 }
 
-fn owned_conversation(state: &Path, id: &str, window: &Window) -> Result<Value> {
+pub(crate) fn owned_conversation(state: &Path, id: &str, window: &Window) -> Result<Value> {
     let page = crate::agent_sessions::conversation(state, id, window)?;
     let provider = page["state"]["provider"].as_str().unwrap_or("codex");
     let ended = page["owner"]["alive"] != true;

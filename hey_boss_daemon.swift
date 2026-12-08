@@ -5399,7 +5399,7 @@ final class HostPressureRepair {
     init(cli: String) { self.cli = cli }
     func send(_ row: Record, completion: @escaping (URL?) -> Void = { _ in }) {
         queue.async { [self] in
-            guard let episode = row.pressureEpisode else { onMain { completion(nil) }; return }
+            guard let episode = row.pressureEpisode, let host = row.pressureHost, !host.isEmpty else { onMain { completion(nil) }; return }
             if let url = forwarded[episode] { onMain { completion(url) }; return }
             do {
                 let process = Process(); process.executableURL = URL(fileURLWithPath: cli)
@@ -5412,14 +5412,14 @@ final class HostPressureRepair {
                 let timeout = DispatchWorkItem { if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) } }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15, execute: timeout)
                 defer { timeout.cancel() }
-                try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: ["request_id": episode, "heading": row.heading, "message": row.question]))
+                try input.fileHandleForWriting.write(contentsOf: JSONSerialization.data(withJSONObject: ["host": host, "request_id": episode, "heading": row.heading, "message": row.question]))
                 try input.fileHandleForWriting.close()
                 let bytes = try readScannerOutput(output.fileHandleForReading); process.waitUntilExit()
                 guard process.terminationStatus == 0 else { throw StorageError(description: String(decoding: bytes.prefix(1000), as: UTF8.self)) }
                 let result = try JSONSerialization.jsonObject(with: bytes) as? [String: Any]
-                guard result?["ok"] as? Bool == true, let session = result?["session"] as? String, !session.isEmpty else { throw StorageError(description: "Repair conversation is missing") }
+                guard result?["ok"] as? Bool == true, result?["host"] as? String == host, let session = result?["session"] as? String, !session.isEmpty else { throw StorageError(description: "Repair conversation is missing or belongs to another machine") }
                 var params = URLComponents()
-                params.queryItems = [URLQueryItem(name: "host", value: "local"), URLQueryItem(name: "run", value: "native:" + session)]
+                params.queryItems = [URLQueryItem(name: "host", value: host), URLQueryItem(name: "run", value: "native:" + session)]
                 var url = URLComponents(string: "http://hey-boss.test/agents/session")!
                 url.percentEncodedFragment = params.percentEncodedQuery
                 let conversation = url.url!

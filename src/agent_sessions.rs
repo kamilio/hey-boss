@@ -428,6 +428,13 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
     if serde_json::to_vec(request)?.len() > REQUEST_BYTES {
         return Err(invalid("Session request exceeds 8 MiB").into());
     }
+    if action == "conversation" {
+        return Ok(crate::agent_conversations::owned_conversation(
+            state,
+            id,
+            &serde_json::from_value(request.clone())?,
+        )?);
+    }
     let dir = directory(state)?;
     let db = database(&dir)?;
     if matches!(action, "inspect" | "events") {
@@ -533,6 +540,14 @@ fn request_inner(state: &Path, binary: &Path, request: &Value) -> Result<Value> 
     let live = existing.is_some() && owner(&tx, id)?["alive"] == true;
     let start = if action == "start" {
         let mut spec = request["launch"].clone();
+        // Machine-level sessions resolve their home on the execution host.
+        if spec.is_object() && spec.get("cwd").is_none() {
+            spec["cwd"] = json!(
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .ok_or_else(|| invalid("HOME is missing"))?
+            );
+        }
         if existing.is_some() && spec.get("effort").is_none() {
             let saved: String =
                 tx.query_row("SELECT launch FROM sessions WHERE id=?1", [id], |r| {

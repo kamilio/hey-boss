@@ -379,6 +379,109 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn pressure_repairs_stay_on_the_warning_owner_and_never_fall_back_locally() {
+    let mut f = Fixture::new("codex");
+    let status = f.fleet.cli("main", &["fleet", "status", "--json"], 0);
+    let node = |host: &str| {
+        status["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["host"] == host)
+            .unwrap()["node"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let local = node("local");
+    let remote = node("fixture.invalid");
+    let send = |f: &Fixture, host: &str, id: &str| {
+        let mut child = f
+            .fleet
+            .command("main", &["agent", "pressure-fix"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", json!({"host":host,"request_id":id,"heading":"Overloaded","message":"Work is waiting for CPU."})).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let accepted = |output: std::process::Output| -> Value {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let first = accepted(send(&f, &remote, "remote-one"));
+    assert_eq!(first["host"], remote);
+    let session = first["session"].as_str().unwrap();
+    f.settled(&remote, session, "remote-one");
+    let link = format!("http://hey-boss.test/agents/session#host={remote}&run=native:{session}");
+    let transcript = f
+        .fleet
+        .command("main", &["lookup", &link])
+        .output()
+        .unwrap();
+    assert!(
+        transcript.status.success(),
+        "{}",
+        String::from_utf8_lossy(&transcript.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&transcript.stdout).contains("Work is waiting for CPU."),
+        "Remote conversation links must read the owning session"
+    );
+    let local_db =
+        rusqlite::Connection::open(f.fleet.root.join("main/agent-sessions/sessions.db")).unwrap();
+    assert_eq!(
+        local_db
+            .query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0,
+        "Remote warnings must not start local agents"
+    );
+    assert_eq!(
+        accepted(send(&f, &remote, "remote-one")),
+        first,
+        "Retries must keep the same remote session"
+    );
+    let second = accepted(send(&f, &remote, "remote-two"));
+    assert_eq!(second["session"], first["session"]);
+    f.settled(&remote, session, "remote-two");
+    let local_repair = accepted(send(&f, &local, "local-one"));
+    assert_ne!(local_repair["session"], first["session"]);
+    f.settled(
+        &local,
+        local_repair["session"].as_str().unwrap(),
+        "local-one",
+    );
+    let db =
+        rusqlite::Connection::open(f.fleet.root.join("peer/agent-sessions/sessions.db")).unwrap();
+    let cwd: String = db
+        .query_row(
+            "SELECT json_extract(launch,'$.cwd') FROM sessions WHERE id=?1",
+            [session],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // The tunnel fixture inherits its synthetic home from the supervisor.
+    assert_eq!(std::path::Path::new(&cwd), f.fleet.root.join("main"));
+    f.disconnect();
+    assert!(!send(&f, &remote, "offline").status.success());
+    assert!(!send(&f, "unknown-node", "unknown").status.success());
+    let db =
+        rusqlite::Connection::open(f.fleet.root.join("main/agent-sessions/sessions.db")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn configured_project_icons_match_local_and_remote_owner_checkouts_without_sessions() {
     const PROJECT: &str = "github.com/fixture/chat-icons";
     let source = tempfile::Builder::new()

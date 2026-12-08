@@ -2026,7 +2026,7 @@ func auditHostPressure() {
     precondition(ui.cards.count == 1 && ui.cards[0].timer == nil)
     var fixes = 0, dismissals = 0
     var finishFix: ((URL?) -> Void)?
-    let conversation = URL(string: "http://hey-boss.test/agents/session#host=local&run=native:repair-session")!
+    let conversation = URL(string: "http://hey-boss.test/agents/session#host=node-a&run=native:repair-session")!
     var opened: [URL] = []
     let fixCard = Card(original, open: {}, openURL: { opened.append($0) }, fixPressure: { completion in fixes += 1; finishFix = completion }, complete: { _, _ in dismissals += 1 })
     precondition(fixCard.link?.title == "Sending…" && !fixCard.link!.isEnabled)
@@ -2046,7 +2046,7 @@ func auditHostPressure() {
     cd "$(dirname "$0")"
     printf '%s\\n' "$*" >> calls
     cat > input.json
-    printf '{"ok":true,"status":"accepted","session":"repair-session"}\\n'
+    printf '{"ok":true,"status":"accepted","host":"node-a","session":"repair-session"}\\n'
     """.write(to: fakeCLI, atomically: true, encoding: .utf8)
     try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fakeCLI.path)
     let repair = HostPressureRepair(cli: fakeCLI.path)
@@ -2060,7 +2060,7 @@ func auditHostPressure() {
     let calls = try! String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8)
     precondition(calls == "agent pressure-fix\n", "Repeated samples cannot submit duplicate follow-ups")
     let input = try! JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("input.json"))) as! [String: String]
-    precondition(input == ["request_id": cpu.episode, "heading": original.heading, "message": original.question], "Dispatch must preserve the exact displayed warning")
+    precondition(input == ["host": cpu.host, "request_id": cpu.episode, "heading": original.heading, "message": original.question], "Dispatch must preserve the exact displayed warning")
     if let directory = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SNAPSHOT_DIR"] {
         for dark in [false, true] {
             let card = Card(original, open: {}, openURL: { _ in }, complete: { _, _ in })
