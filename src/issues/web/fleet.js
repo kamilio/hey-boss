@@ -365,10 +365,11 @@ if (typeof document !== 'undefined') (() => {
         const phase=workerPhase(w,machine),usage=slotUsage(w,machine),key=machine.host+':'+w.id;
         const card=element('article','project-worker');card.dataset.key=key;card.dataset.worker=w.id;
         const header=element('div','project-worker-header'),identity=element('div','project-worker-identity');
-        identity.append(element('span','project-worker-label','Worker'),element('h3','',workerLabel(w)));
+        const workerHeading=element('div','project-worker-heading');workerHeading.append(element('h3','',workerLabel(w)));
+        identity.append(element('span','project-worker-label','Worker'),workerHeading);
         const directories=(w.config?.projects||[]).map(id=>w.config?.directories?.[id]||w.config?.directory||machine.projects?.[id]?.resolved_path||machine.projects?.[id]?.path).filter(Boolean);
         if(!directories.length&&w.config?.directory)directories.push(w.config.directory);
-        for(const path of new Set(directories))identity.append(element('div','project-worker-directory',path));
+        for(const path of new Set(directories)){const directory=element('span','project-worker-directory',path.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/,'~'));directory.title=path;workerHeading.append(directory);}
         header.append(identity,capacityControls(machine,w));card.append(header);
         const status=element('div','project-worker-status');
         status.append(element('span','worker-state is-'+phase.group,w.retiring?'Removing · finishing agents':phase.label),element('span','',online?usage.occupied+' '+(usage.occupied===1?'agent':'agents')+' running':'Last known activity'));
