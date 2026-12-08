@@ -9237,8 +9237,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         window.title = "Hey Boss"; window.titleVisibility = .hidden; window.toolbarStyle = .unified
         window.titlebarSeparatorStyle = .none; window.backgroundColor = .textBackgroundColor
-        let toolbar = NSToolbar(identifier: "VoiceConversation")
-        toolbar.delegate = self; toolbar.displayMode = .iconOnly; window.toolbar = toolbar
+        if chat == nil {
+            let toolbar = NSToolbar(identifier: "VoiceConversation")
+            toolbar.delegate = self; toolbar.displayMode = .iconOnly; window.toolbar = toolbar
+        }
         window.isReleasedWhenClosed = false; window.delegate = self; window.minSize = NSSize(width: 410, height: 360)
         let body = NSView()
         configureSidebar(detail: body)
@@ -9500,9 +9502,13 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             emptyHistory.topAnchor.constraint(equalTo: list.topAnchor, constant: 8), emptyHistory.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             emptyHistory.trailingAnchor.constraint(lessThanOrEqualTo: side.view.trailingAnchor, constant: -12)
         ])
-        window.contentViewController = split
-        window.setContentSize(NSSize(width: 960, height: 740))
-        sidebar.isCollapsed = false; split.view.layoutSubtreeIfNeeded(); split.splitView.setPosition(240, ofDividerAt: 0)
+        // Session chats receive the existing visible shell when selected. Laying
+        // out an unused hidden window and toolbar makes cold navigation slower.
+        if chatID == nil {
+            window.contentViewController = split
+            window.setContentSize(NSSize(width: 960, height: 740))
+            sidebar.isCollapsed = false; split.view.layoutSubtreeIfNeeded(); split.splitView.setPosition(240, ofDividerAt: 0)
+        }
     }
     private func takeWindow(from old: VoiceConversation) {
         let sidebar = old.split.splitViewItems[0].viewController.view
