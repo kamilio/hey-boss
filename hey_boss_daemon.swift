@@ -5075,13 +5075,15 @@ final class SubscriptionQuotaController: NSObject {
             for limit in reading.data?.windows ?? [] {
                 let name = limit.id.map { $0.hasPrefix("limit_") ? limit.label : $0 } ?? limit.label
                 if name == "codex_included_limit", reading.data?.windows.contains(where: { $0.id != "codex_included_limit" && $0.remaining == 0 }) == true { continue }
-                // No reset timestamp: notify once until a fresh reading shows recovery.
+                // Reset estimates can move between polls; they are not new quota periods.
                 let period = limit.reset.map { String(Int($0.timeIntervalSince1970)) } ?? "exhausted"
                 let key = row.account.provider + "/" + row.account.id + "/" + name
-                if let remaining = limit.remaining, remaining > 0, limit.reset == nil,
+                if let remaining = limit.remaining, remaining > 0,
                    let index = rows.firstIndex(where: { $0.account == row.account }) {
                     rows[index].notified?.removeValue(forKey: name)
                 }
+                if let previous = row.notified?[name],
+                   previous == "exhausted" || (Double(previous).map { $0 > now } ?? false) { continue }
                 guard limit.remaining == 0, row.notified?[name] != period, !notifying.contains(key) else { continue }
                 notifying.insert(key)
                 let receiptPeriod = limit.reset == nil ? String(reading.updated_at ?? now) : period

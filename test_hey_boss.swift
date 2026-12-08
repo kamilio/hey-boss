@@ -4694,9 +4694,9 @@ func auditSubscriptionQuotaActions() {
     try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
     let now = Date().timeIntervalSince1970
-    func reading(remaining: Double = 0, reset: String = "2099-01-01T00:00:00Z", state: String = "ok") -> SubscriptionQuotaReading {
-        let value: [String: Any] = ["schema_version":1,"account":["provider":"claude","id":"work"],"state":state,"updated_at":now,"data":[
-            "windows":[["id":"five_hour","label":"Session","remaining_percent":remaining,"resets_at":reset]],
+    func reading(remaining: Double = 0, reset: String? = "2099-01-01T00:00:00Z", state: String = "ok", updatedAt: Double? = nil) -> SubscriptionQuotaReading {
+        let value: [String: Any] = ["schema_version":1,"account":["provider":"claude","id":"work"],"state":state,"updated_at":updatedAt ?? now,"data":[
+            "windows":[["id":"five_hour","label":"Session","remaining_percent":remaining,"resets_at":reset as Any? ?? NSNull()]],
             "resets":[["id":"grant-1","label":"Full reset","remaining":1,"expires_at":"2099-01-01T00:00:00Z","usable":true]]]]
         return try! JSONDecoder().decode(SubscriptionQuotaReading.self, from: JSONSerialization.data(withJSONObject: value))
     }
@@ -4716,12 +4716,37 @@ func auditSubscriptionQuotaActions() {
     delivery!(true); ui.checkNotifications(); precondition(receipts.count == 2)
     let restored = SubscriptionQuotaController(cacheURL: cache)
     restored.notify = ui.notify; restored.checkNotifications(); precondition(receipts.count == 2, "Restart must not repeat the period alert")
+    for reset in ["2099-01-01T00:00:01Z", "2098-12-31T23:59:59.950Z", "2099-01-01T00:02:00Z", nil] as [String?] {
+        restored.rows[0].reading = reading(reset: reset)
+        restored.checkNotifications()
+        precondition(receipts.count == 2, "Reset estimates moving in either direction or disappearing must not repeat an active period alert")
+    }
+    restored.rows[0].reading = reading(remaining: 10, reset: "2099-01-02T00:00:00Z", state: "stale")
+    restored.checkNotifications()
+    restored.rows[0].reading = reading(reset: "2099-01-02T00:00:00Z")
+    restored.checkNotifications(); precondition(receipts.count == 2, "Stale recovery cannot rearm an alert")
     ui.rows[0].reading = reading(reset: "2099-01-02T00:00:00Z", state: "stale")
     ui.checkNotifications(); precondition(receipts.count == 2, "Stale limits cannot notify")
     ui.rows[0].reading = reading(remaining: 0.1, reset: "2099-01-02T00:00:00Z")
     ui.checkNotifications(); precondition(receipts.count == 2, "Only exhausted limits notify")
     ui.rows[0].reading = reading(reset: "2099-01-02T00:00:00Z")
     ui.checkNotifications(); precondition(receipts.count == 3 && receipts[2] != receipts[0]); delivery!(true)
+    let afterReset = initial.data!.windows[0].reset!.timeIntervalSince1970 + 1
+    restored.rows[0].reading = reading(reset: "2099-01-02T00:00:00Z", updatedAt: afterReset)
+    restored.checkNotifications(now: afterReset)
+    precondition(receipts.count == 4, "A new period alerts after the previous reset even when recovery was not polled")
+    delivery!(true)
+    let unknown = SubscriptionQuotaController()
+    unknown.rows = [SubscriptionQuotaRow(account: initial.account, reading: reading(reset: nil))]
+    var unknownCount = 0
+    unknown.notify = { _, _, _, reply in unknownCount += 1; reply(true) }
+    unknown.checkNotifications()
+    unknown.rows[0].reading = reading()
+    unknown.checkNotifications(); precondition(unknownCount == 1, "Learning the reset time does not create another exhaustion")
+    unknown.rows[0].reading = reading(remaining: 10)
+    unknown.checkNotifications()
+    unknown.rows[0].reading = reading()
+    unknown.checkNotifications(); precondition(unknownCount == 2, "Fresh recovery rearms an exhausted limit")
     let store = try! Store(root.appendingPathComponent("history.db").path)
     var shown = 0
     store.show = { _ in shown += 1 }
