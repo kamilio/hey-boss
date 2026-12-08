@@ -313,13 +313,13 @@ impl Store {
         tx.execute_batch("CREATE INDEX IF NOT EXISTS workspace_thread_order ON threads(project_id,updated_at DESC,id) WHERE parent_id IS NULL AND workspace=1;
             CREATE INDEX IF NOT EXISTS workspace_project_catalog ON projects(title COLLATE NOCASE,id) WHERE workspace=1;")?;
         snippets::schema(&tx)?;
-        let migrate_workspace: bool =
         tx.execute_batch("CREATE INDEX IF NOT EXISTS rollout_busy_threads ON threads(id) WHERE workspace=1 AND (status IN ('running','waiting') OR json_extract(goal,'$.status')='active')")?;
+        let migrate_workspace: bool =
             tx.query_row("PRAGMA user_version", [], |r| Ok(r.get::<_, i64>(0)? < 1))?;
         let pruned = migrate_workspace && workspace::prune(&tx)?;
+        project_choices::install(&tx)?;
         tx.commit()?;
         if migrate_workspace {
-        project_choices::install(&tx)?;
             if pruned || db.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0))? > 0 {
                 db.execute_batch("VACUUM")?;
             }
@@ -531,27 +531,27 @@ impl Store {
         )?)
     }
     fn selected_projects(&self, ids: &[String]) -> Result<Value> {
-        let mut stmt = self.db.prepare_cached(
-            "SELECT s.value,COALESCE(p.title,s.value) AS title,COALESCE(p.path,''),COALESCE(p.environment,''),p.icon_path
-            FROM json_each(?1) s LEFT JOIN projects p ON p.id=s.value
         let ids = ids
             .iter()
             .map(|id| self.choice_id(id))
             .collect::<Result<HashSet<_>>>()?;
+        let mut stmt = self.db.prepare_cached(
+            "SELECT s.value,COALESCE(p.title,s.value) AS title,COALESCE(p.path,''),COALESCE(p.environment,''),p.icon_path
+            FROM json_each(?1) s LEFT JOIN projects p ON p.id=s.value
             ORDER BY title COLLATE NOCASE,s.value",
         )?;
         let mut items = stmt.query_map([serde_json::to_string(&ids)?], |r| Ok(json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"path":r.get::<_,String>(2)?,"environment":r.get::<_,String>(3)?,"iconPath":r.get::<_,Option<String>>(4)?})))?.collect::<std::result::Result<Vec<_>,_>>()?;
         for item in &mut items {
             self.project_local_files(item, "id")?;
+            self.choice_members(item)?;
         }
         Ok(json!({"items":items}))
     }
-            self.choice_members(item)?;
     fn projects(&self, v: &Value) -> Result<Value> {
+        let choices = v["op"] == "projectChoices";
         let ids = project_ids(v)?;
         let scope = if ids.is_empty() {
             None
-        let choices = v["op"] == "projectChoices";
         } else {
             Some(serde_json::to_string(&ids)?)
         };
@@ -584,15 +584,15 @@ impl Store {
         } else {
             sql.to_owned()
         };
-        let mut stmt = self.db.prepare_cached(&sql)?;
-        let mut rows = stmt.query(params![
-            v["afterTitle"].as_str().unwrap_or(""),
         let sql = if choices {
             sql.replace("FROM projects", "FROM project_choices AS projects")
                 .replace("JOIN projects p", "JOIN project_choices p")
         } else {
             sql
         };
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params![
+            v["afterTitle"].as_str().unwrap_or(""),
             v["afterId"].as_str().unwrap_or(""),
             thread_query,
             scope
@@ -602,17 +602,17 @@ impl Store {
             if !query.contains(row.get_ref(1)?.as_str()?)
                 && !query.contains(row.get_ref(2)?.as_str()?)
                 && !query.contains(row.get_ref(3)?.as_str()?)
+                && !(choices && self.choice_matches(row.get_ref(0)?.as_str()?, &mut query)?)
             {
                 continue;
             }
-                && !(choices && self.choice_matches(row.get_ref(0)?.as_str()?, &mut query)?)
             items.push(json!({"id":row.get_ref(0)?.as_str()?,"title":row.get_ref(1)?.as_str()?,"path":row.get_ref(2)?.as_str()?,"environment":row.get_ref(3)?.as_str()?,"iconPath":row.get::<_,Option<String>>(4)?}));
             self.project_local_files(items.last_mut().unwrap(), "id")?;
-            if items.len() > max {
-                break;
-            }
             if choices {
                 self.choice_members(items.last_mut().unwrap())?;
+            }
+            if items.len() > max {
+                break;
             }
         }
         let more = items.len() > max;
@@ -637,9 +637,6 @@ impl Store {
         })))?.collect::<std::result::Result<Vec<_>,_>>()?;
         for item in &mut items {
             self.project_local_files(&mut item["project"], "id")?;
-        }
-        let more = items.len() > max;
-        Ok(
             if v["op"] == "projectChoiceChanges" {
                 let id = string(&item["project"], "id")?;
                 let visible = self.choice_id(id)? == id;
@@ -651,6 +648,9 @@ impl Store {
                 self.choice_members(&mut item["project"])?;
             }
             item.as_object_mut().unwrap().remove("eligible");
+        }
+        let more = items.len() > max;
+        Ok(
             json!({"items":items.into_iter().take(max).collect::<Vec<_>>(),"hasMore":more,"revision":revision}),
         )
     }
