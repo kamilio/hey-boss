@@ -12,6 +12,7 @@ HEY_BOSS_AUDIT_ATTACHMENTS="$root/attachments" "$2"
 HEY_BOSS_AUDIT_PARALLEL_CHATS="$root/parallel-chats" "$2"
 HEY_BOSS_AUDIT_PHONE_QUEUE="$root/queue" "$2"
 HEY_BOSS_AUDIT_CHAT_SIDEBAR="$root/sidebar" "$2"
+HEY_BOSS_AUDIT_CHAT_SWITCHING="$root/switching" "$2"
 HEY_BOSS_AUDIT_CHAT_MANAGEMENT="$root/management" "$2"
 HEY_BOSS_CLI_PATH="$1" HEY_BOSS_AUDIT_SOL="$root" "$2"
 resources=$(dirname "$2")

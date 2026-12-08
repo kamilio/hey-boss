@@ -108,6 +108,9 @@ func audit() {
         return
     }
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_NOTIFICATION_AGES"] == "1" { auditNotificationAges(); return }
+    if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_CHAT_SWITCHING"] {
+        app.finishLaunching(); try! auditChatSwitching(path); return
+    }
     if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_CHAT_SIDEBAR"] {
         app.finishLaunching()
         let root = URL(fileURLWithPath: path), index = root.appendingPathComponent("current.json")
@@ -5695,6 +5698,103 @@ func auditDictationHandoff(_ root: String) {
 }
 
 @available(macOS 26, *)
+func auditChatSwitching(_ path: String) throws {
+    let root = URL(fileURLWithPath: path), index = root.appendingPathComponent("current.json")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let ids = (0..<65).map { _ in UUID() }
+    let chats: [[String: Any]] = ids.enumerated().map { i, id in
+        ["id": id.uuidString, "title": "Conversation \(i)", "workspace": "GPT-6.2 Sol", "updated": 0]
+    }
+    try JSONSerialization.data(withJSONObject: ["selected": ids[0].uuidString, "chats": chats]).write(to: index)
+    let messages = (0..<60).map { i in ["speaker": i % 2 == 0 ? "You" : "Hey Boss", "text": "Message \(i)\n\n" + String(repeating: "A paragraph of conversation history. ", count: 16)] }
+    for id in ids {
+        try JSONSerialization.data(withJSONObject: ["messages": messages]).write(to: root.appendingPathComponent(id.uuidString + ".json"))
+    }
+    let openStart = CFAbsoluteTimeGetCurrent()
+    let first = VoiceConversation(cli: "/usr/bin/false", saveURL: index)
+    let sessions = VoiceConversation.Sessions(first)
+    first.window.makeKeyAndOrderFront(nil)
+    first.window.setContentSize(NSSize(width: 960, height: 610))
+    let split = first.window.contentViewController as! NSSplitViewController
+    split.splitView.setPosition(280, ofDividerAt: 0)
+    first.window.contentView?.layoutSubtreeIfNeeded()
+    print("Initial open and layout: \((CFAbsoluteTimeGetCurrent() - openStart) * 1000) ms")
+    func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+    let next = descendants(split.view).compactMap { $0 as? NSButton }.first { $0.toolTip == "Older chats" }!
+    next.performClick(nil)
+    let sidebar = first.historyList.enclosingScrollView!
+    sidebar.contentView.scroll(to: NSPoint(x: 0, y: 350))
+    let position = sidebar.contentView.bounds.origin
+    let width = split.splitViewItems[0].viewController.view.frame.width
+    first.scroll.contentView.scroll(to: NSPoint(x: 0, y: 200))
+    let transcriptPosition = first.scroll.contentView.bounds.origin
+    first.input.stringValue = "Draft stays with the first chat"
+    let row = first.rows.first!
+    let coldStart = CFAbsoluteTimeGetCurrent()
+    let second = try sessions.select(ids[34])
+    print("Cold switch: \((CFAbsoluteTimeGetCurrent() - coldStart) * 1000) ms")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    let start = CFAbsoluteTimeGetCurrent()
+    let returned = try sessions.select(ids[0])
+    print("Return switch: \((CFAbsoluteTimeGetCurrent() - start) * 1000) ms")
+    print("Reuse: \(returned === first), row: \(returned.rows.first === row), transcript: \(returned.scroll.contentView.bounds.origin) expected \(transcriptPosition)")
+    precondition(returned === first && returned.rows.first === row, "Returning to a chat must reuse its rendered transcript")
+    precondition(returned.input.stringValue == "Draft stays with the first chat")
+    precondition(abs(returned.scroll.contentView.bounds.minY - transcriptPosition.y) < 1, "Transcript scroll must survive switching")
+    for chat in [second, returned] {
+        let controller = chat.window.contentViewController as! NSSplitViewController
+        print("Sidebar: rows \(chat.historyList.numberOfRows), selected \(chat.historyList.selectedRow), scroll \(chat.historyList.enclosingScrollView!.contentView.bounds.origin) expected \(position), width \(controller.splitViewItems[0].viewController.view.frame.width) expected \(width)")
+        precondition(chat.historyList.numberOfRows == 30 && chat.historyList.selectedRow == (chat === second ? 4 : -1), "Switching must keep the same sidebar page")
+        precondition(abs(chat.historyList.enclosingScrollView!.contentView.bounds.minY - position.y) < 1, "Sidebar scroll must survive switching")
+        precondition(abs(controller.splitViewItems[0].viewController.view.frame.width - width) < 1, "Sidebar width must survive switching")
+    }
+    var times: [Double] = []
+    for i in 0..<20 {
+        let start = CFAbsoluteTimeGetCurrent()
+        let chat = try sessions.select(ids[i % 2 == 0 ? 34 : 0])
+        precondition(chat === (i % 2 == 0 ? second : first), "Idle chats must retain their rendered views")
+        times.append((CFAbsoluteTimeGetCurrent() - start) * 1000)
+    }
+    print("PASS cached chat switching: max \(times.max()!) ms, mean \(times.reduce(0, +) / Double(times.count)) ms; transcript identity, drafts, sidebar page, width and scroll")
+    precondition(times.max()! < 100, "Cached switching must finish within 100 ms")
+    for i in 1...12 { _ = try sessions.select(ids[i]) }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    let reopened = try sessions.select(ids[34])
+    precondition(reopened !== second, "Old idle views must be evicted from the bounded cache")
+    let longMessages = (0..<2000).map { i in ["speaker": i % 2 == 0 ? "You" : "Hey Boss", "text": "Message \(i)\n\n" + String(repeating: "A paragraph of conversation history. ", count: 16)] }
+    try JSONSerialization.data(withJSONObject: ["messages": longMessages]).write(to: root.appendingPathComponent(ids[64].uuidString + ".json"))
+    let longStart = CFAbsoluteTimeGetCurrent()
+    let longChat = try sessions.select(ids[64])
+    print("Cold switch, 2,000 messages: \((CFAbsoluteTimeGetCurrent() - longStart) * 1000) ms")
+    precondition(longChat.rows.count == 8 && longChat.conversationHistory.count == 2000)
+    let older = longChat.turns.arrangedSubviews.first as! NSButton
+    let earlierStart = CFAbsoluteTimeGetCurrent()
+    older.performClick(nil)
+    print("Load 30 earlier messages: \((CFAbsoluteTimeGetCurrent() - earlierStart) * 1000) ms")
+    precondition(longChat.rows.count == 38)
+    let pageButton = descendants(longChat.window.contentView!).compactMap { $0 as? NSButton }.first { $0.toolTip == "Older chats" }!
+    let pageStart = CFAbsoluteTimeGetCurrent()
+    pageButton.performClick(nil)
+    longChat.window.contentView?.layoutSubtreeIfNeeded()
+    print("Sidebar page and layout: \((CFAbsoluteTimeGetCurrent() - pageStart) * 1000) ms")
+    if let output = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SNAPSHOT_DIR"] {
+        var captured = false
+        Task { @MainActor in
+            let windows = try! await SCShareableContent.currentProcess.windows
+            let filter = SCContentFilter(desktopIndependentWindow: windows.first { $0.windowID == UInt32(longChat.window.windowNumber) }!)
+            let config = SCStreamConfiguration(); config.showsCursor = false; config.ignoreShadowsSingleWindow = true
+            config.width = Int(longChat.window.frame.width); config.height = Int(longChat.window.frame.height)
+            let image = try! await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            try! NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output + "/switching.png"))
+            captured = true
+        }
+        while !captured { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    }
+    precondition(sessions.prepareForRollout(), "Cached idle chats must not block upgrades")
+    for window in NSApp.windows where window.isVisible { window.orderOut(nil) }
+}
+
+@available(macOS 26, *)
 func auditConversationSessions(_ path: String) throws {
     let root = URL(fileURLWithPath: path)
     let first = VoiceConversation(cli: root.appendingPathComponent("missing-cli").path, saveURL: root.appendingPathComponent("current.json"))
@@ -6077,7 +6177,7 @@ func auditChatManagement(_ path: String) {
         let response = request(command, fields).first!
         precondition(response["status"] as? String == "ok", String(describing: response))
     }
-    precondition(chat.historyList.numberOfRows == 30 && chat.rows.count == 30 && chat.rows.first?.stringValue == "Message 45")
+    precondition(chat.historyList.numberOfRows == 30 && chat.rows.count == 8 && chat.rows.first?.stringValue == "Message 67")
     while let earlier = chat.turns.arrangedSubviews.first as? NSButton {
         earlier.performClick(nil)
     }

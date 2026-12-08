@@ -374,7 +374,7 @@ async function refresh() {
   }
   let selectedRow=false;
   for(const row of $('list').children) { const selected=row.dataset.chat===chat; if(selected)row.setAttribute('aria-current','true');else row.removeAttribute('aria-current'); selectedRow ||= selected; }
-  if($('chats').open && (!previous || (previous.chat!==chat && !selectedRow) || !wasConnected || (!after && $('list').children.length<=30 && (previous.end!==s.end || (previous.voice.phase!=='idle' && v.phase==='idle'))))) void list(true);
+  if($('chats').open && (!previous || (previous.chat!==chat && !selectedRow) || !wasConnected || (previous.chat===chat && !after && $('list').children.length<=30 && (previous.end!==s.end || (previous.voice.phase!=='idle' && v.phase==='idle'))))) void list(true);
   try { outbox(); void flushQueue(); } catch { notice(Error('Could not read queued messages on this device.')); }
 }
 function cleanup(v) {
@@ -750,9 +750,12 @@ async function list(reset=false) {
   try {
   const data=await api('list',{after:reset ? null : after});
   after=data.next;
-  if(reset) $('list').replaceChildren();
+  const container=$('list'), position=container.scrollTop;
+  const existing=new Map(Array.from(container.children,el=>[el.dataset.chat,el]));
+  const nodes=reset ? [] : Array.from(container.children);
   for (const c of data.chats) {
-    const b=document.createElement('button'); b.textContent=c.title; b.title=c.title; b.dataset.chat=c.id;
+    const b=existing.get(c.id) || document.createElement('button'); text(b,c.title); b.title=c.title; b.dataset.chat=c.id;
+    b.removeAttribute('data-active'); b.removeAttribute('aria-current');
     if(c.phase && c.phase!=='idle'){b.dataset.active='';b.title=c.title+' · '+c.phase;}
     if (c.id===chat) b.setAttribute('aria-current','true');
     b.onclick=async()=>{
@@ -760,8 +763,11 @@ async function list(reset=false) {
       if (c.id===chat) return;
       try{await switchConversation('open',{chat:c.id});}catch(e){notice(e);}
     };
-    $('list').append(b);
+    if(!nodes.includes(b))nodes.push(b);
   }
+  for(const [i,node] of nodes.entries())if(container.children[i]!==node)container.insertBefore(node,container.children[i] || null);
+  while(container.children.length>nodes.length)container.lastElementChild.remove();
+  container.scrollTop=position;
   text($('chatStatus'),$('list').children.length ? '' : 'No saved chats yet.');
   $('more').hidden=!after;
   } catch(e) {

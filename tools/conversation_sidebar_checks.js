@@ -9,6 +9,24 @@ async (page, fixture) => {
   const side=await page.locator('#chats').boundingBox(),main=await page.locator('#timeline').boundingBox();
   if(side.x!==0 || side.x+side.width>main.x || side.height<700) throw Error('Sidebar overlaps or fails to fill the desktop');
   if(await page.locator('#list button[aria-current]').getAttribute('data-chat')!==first.id) throw Error('Selected chat is not marked');
+  await page.evaluate(()=>{window.sidebarRow=document.querySelector('#list button');document.querySelector('#list').scrollTop=300;window.sidebarPosition=document.querySelector('#list').scrollTop;});
+  await page.evaluate(()=>list(true));
+  if(!await page.evaluate(()=>document.querySelector('#list button')===window.sidebarRow && document.querySelector('#list').scrollTop===window.sidebarPosition)) throw Error('Refreshing history rebuilds rows or loses sidebar scroll');
+  fixture.messages.set(chats[9].id,[{speaker:'You',text:'A different length transcript'}]);
+  await page.getByRole('button',{name:'Conversation 10',exact:true}).click();
+  await page.waitForFunction(id=>snapshot.chat===id,chats[9].id);
+  if(!await page.evaluate(()=>document.querySelector('#list button')===window.sidebarRow && document.querySelector('#list').scrollTop===window.sidebarPosition)) throw Error('Switching chats rebuilds history or loses sidebar scroll');
+  await page.getByRole('button',{name:first.title,exact:true}).click();
+  await page.waitForFunction(id=>snapshot.chat===id,first.id);
+  const timings=await page.evaluate(async ids=>{
+    const switches=[],refreshes=[];
+    for(let i=0;i<20;i++) {
+      let start=performance.now();await switchConversation('open',{chat:ids[i%2]});switches.push(performance.now()-start);
+      start=performance.now();await list(true);refreshes.push(performance.now()-start);
+    }
+    return {switchMax:Math.max(...switches),switchMean:switches.reduce((a,b)=>a+b)/switches.length,listMax:Math.max(...refreshes)};
+  },[chats[9].id,first.id]);
+  if(timings.switchMax>250 || timings.listMax>250)throw Error('Local chat navigation exceeded 250 ms: '+JSON.stringify(timings));
   const draft=page.getByRole('textbox',{name:'Message',exact:true});await draft.fill('Keep my draft.');
   await page.getByRole('button',{name:'More chats',exact:true}).click();
   await page.waitForFunction(()=>document.querySelectorAll('#list button').length===35);
@@ -43,5 +61,5 @@ async (page, fixture) => {
   fixture.failList=false;await page.locator('#retryChats').click();
   await page.waitForFunction(()=>document.querySelector('#chatStatus').textContent==='');
   if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth)) throw Error('Sidebar overflows the page');
-  return 'Conversations sidebar checks passed: persistent desktop list, selection, pagination, draft preservation, new chat, phone drawer, resize and retry';
+  return 'Conversations sidebar checks passed: persistent desktop list, selection, pagination, draft preservation, new chat, phone drawer, resize and retry; local timing ms '+JSON.stringify(timings);
 }

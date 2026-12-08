@@ -8767,7 +8767,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     let historyList = NSTableView()
     private let split = NSSplitViewController()
     private let emptyHistory = NSTextField(wrappingLabelWithString: "Your conversations appear here.")
-    private struct Chat: Codable {
+    private struct Chat: Codable, Equatable {
         let id: UUID
         var title: String
         let workspace: String
@@ -8796,10 +8796,12 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     final class Sessions: NSObject {
         private(set) var current: VoiceConversation
         fileprivate var chats: [UUID: VoiceConversation] = [:]
+        private var recent: [UUID] = []
         init(_ chat: VoiceConversation) {
             current = chat
             super.init()
             chat.chatID = chat.selected; chat.sessions = self; chats[chat.selected] = chat
+            recent = [chat.selected]
         }
         var active: [VoiceConversation] { chats.values.filter { $0.sessionLock != nil }.sorted { $0.selected.uuidString < $1.selected.uuidString } }
         func close() -> Bool {
@@ -8861,7 +8863,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if targetID == old.selected { return old }
             guard old.pauseID == nil, old.terminal == nil else { throw StorageError(description: "Finish the active dictation or CLI conversation first.") }
             guard old.restoreError != nil || old.save() else { throw StorageError(description: old.status.stringValue) }
-            let target = chats[targetID] ?? VoiceConversation(cli: old.cli, saveURL: old.saveURL, chat: targetID)
+            let cached = chats[targetID]
+            let target = cached ?? VoiceConversation(cli: old.cli, saveURL: old.saveURL, chat: targetID)
             guard id == nil || target.restoreError == nil else { throw StorageError(description: target.restoreError!) }
             target.library = old.library; target.sessions = self; target.showControlToast = old.showControlToast
             if id == nil {
@@ -8875,11 +8878,17 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             // A failed handoff must not leave an idle, retained chat blocking upgrades.
             defer { if current !== target && target.phase == .idle { target.sessionLock = nil } }
             let visible = old.window.isVisible, key = old.window.isKeyWindow, frame = old.window.frame
+            let sidebarPosition = old.historyList.enclosingScrollView?.contentView.bounds.origin ?? .zero
+            let sidebar = old.split.splitViewItems[0].viewController.view
+            let sidebarWidth = sidebar.convert(sidebar.bounds, to: old.split.splitView).maxX
+            let sidebarCollapsed = old.split.splitViewItems[0].isCollapsed
             if let audio = movingAudio {
                 do { try audio.resetInput(cli: old.cli) }
                 catch { old.voiceFailed(error.localizedDescription); throw error }
             }
             current = target; chats[targetID] = target; target.library.selected = targetID
+            recent.removeAll { $0 == targetID }; recent.append(targetID)
+            let evicted = recent.count > 8 ? recent.removeFirst() : nil
             if movingAudio != nil, old.recording != nil { old.endRecording("conversation switch") }
             let audio = movingAudio
             if audio != nil { old.audio = nil; old.heldReply = false; old.reading = false; old.playbackPaused = false; old.speech.removeAll() }
@@ -8891,12 +8900,26 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 target.connect(audio)
                 if phase == .thinking || phase == .decoding { target.state(phase, phase == .thinking ? "Thinking…" : "Transcribing…") }
             }
+            target.window.setFrame(frame, display: false)
+            target.pageStart = old.pageStart
+            target.historyScope.selectItem(at: old.historyScope.indexOfSelectedItem)
+            target.refreshHistory()
+            target.split.splitViewItems[0].isCollapsed = sidebarCollapsed
+            if !sidebarCollapsed { target.split.splitView.setPosition(sidebarWidth, ofDividerAt: 0) }
+            target.window.contentView?.layoutSubtreeIfNeeded()
+            if let list = target.historyList.enclosingScrollView {
+                list.contentView.scroll(to: sidebarPosition); list.reflectScrolledClipView(list.contentView)
+            }
+            if visible {
+                target.window.orderFront(nil); if key { target.window.makeKey() }
+                if cached == nil { target.revealLatest() }
+                target.scheduleVisibleMedia()
+            }
             old.window.orderOut(nil)
-            target.window.setFrame(frame, display: false); target.refreshHistory()
-            if visible { target.window.orderFront(nil); if key { target.window.makeKey() }; target.scheduleVisibleMedia() }
             guard target.save() else { throw StorageError(description: target.status.stringValue) }
             if old.audio == nil, old.phase == .listening || (old.phase == .speaking && old.turnDone) { old.state(.idle, "Voice off") }
             retire(old)
+            if let evicted, let chat = chats[evicted] { retire(chat) }
             if !target.approvals.isEmpty { target.presentApproval() }
             return target
         }
@@ -8906,9 +8929,15 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                   chat.delegateResults.isEmpty, !chat.activities.contains(where: { $0.state == "Running" }),
                   chat.t3Watcher == nil, chat.input.stringValue.isEmpty, chat.pendingCapture == nil, chat.selections.isEmpty else { return }
             chat.closeWorkspace()
+            // Keep recent desktop transcripts laid out, but release idle agent processes.
+            guard !recent.contains(chat.selected) else { return }
+            if chat.closingWorkspaces.isEmpty {
+                chats.removeValue(forKey: chat.selected); return
+            }
             Task { @MainActor [weak self] in
                 for closing in chat.closingWorkspaces.values { await closing.value }
-                guard let self, chat !== self.current, chat.phase == .idle, chat.process == nil else { return }
+                guard let self, chat !== self.current, chat.phase == .idle, chat.process == nil,
+                      !self.recent.contains(chat.selected), self.chats[chat.selected] === chat else { return }
                 self.chats.removeValue(forKey: chat.selected)
             }
         }
@@ -9284,7 +9313,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             meter.topAnchor.constraint(equalTo: input.bottomAnchor, constant: 8), meter.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -10), voiceStatus.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -12)
         ])
         caption.media.close.target = self; caption.media.close.action = #selector(hideMedia)
-        refreshScope(); refreshHistory(); state(.idle, "Voice off"); window.initialFirstResponder = input; window.center(); restore()
+        refreshScope(); state(.idle, "Voice off"); window.initialFirstResponder = input; window.center(); restore(); refreshHistory()
     }
     func show() {
         if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid(), app.bundleIdentifier != "local.hey-boss.chats" {
@@ -9487,9 +9516,15 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         previousPage.isEnabled = pageStart > 0; nextPage.isEnabled = page.count > limit
         previousPage.superview?.isHidden = !previousPage.isEnabled && !nextPage.isEnabled
-        pageChats = Array(page.prefix(limit))
+        let rows = Array(page.prefix(limit))
         historyList.menu?.items.first { $0.action == #selector(archiveRow) }?.title = archived ? "Restore" : "Archive"
-        historyList.reloadData()
+        if pageChats != rows {
+            let position = historyList.enclosingScrollView?.contentView.bounds.origin
+            pageChats = rows; historyList.reloadData()
+            if let position, let list = historyList.enclosingScrollView {
+                list.contentView.scroll(to: position); list.reflectScrolledClipView(list.contentView)
+            }
+        }
         if let row = pageChats.firstIndex(where: { $0.id == selected }) { historyList.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
         else { historyList.deselectAll(nil) }
         emptyHistory.stringValue = archived ? "No archived chats." : "Your conversations appear here."
@@ -11386,7 +11421,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         state(.idle, messages.last?.speaker == "You" ? "No reply was saved for the last message." : "Voice off")
     }
     @objc private func showEarlier() {
-        let end = firstRendered, start = max(0, end - Self.pageSize)
+        let end = firstRendered, start = max(0, end - (rows.isEmpty ? 8 : Self.pageSize))
         let anchor = turns.arrangedSubviews.first { $0 !== earlier }
         let offset = anchor.map { $0.frame.minY - scroll.contentView.bounds.minY }
         earlier.removeFromSuperview()
@@ -11415,7 +11450,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         do {
             let data = try Data(contentsOf: saveURL)
             if let index = try? JSONDecoder().decode(Library.self, from: data) {
-                library = index; library.dirty = false; refreshHistory()
+                library = index; library.dirty = false
                 if library.chats.contains(where: { $0.id == selected }) {
                     let loaded = try readChat(selected); checkpoint = loaded; apply(loaded.saved)
                 } else {
