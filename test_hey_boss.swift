@@ -6812,6 +6812,7 @@ func auditConversation(_ root: String) {
     let resumed = VoiceConversation(cli: cli, saveURL: saved)
     resumed.show()
     wait("reopened transcript") { resumed.window.isVisible }
+    while let earlier = resumed.turns.arrangedSubviews.first as? NSButton { earlier.performClick(nil) }
     precondition(resumed.rows.count == ui.rows.count)
     let sentCard = resumed.rows[2].superview!
     let attachment = sentCard.subviews.compactMap { $0 as? NSButton }.first!
