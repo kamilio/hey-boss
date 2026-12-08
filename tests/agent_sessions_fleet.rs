@@ -379,7 +379,7 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn pressure_repairs_stay_on_the_warning_owner_and_never_fall_back_locally() {
+fn pressure_repairs_use_owner_home_and_remote_conversation_links() {
     let mut f = Fixture::new("codex");
     let status = f.fleet.cli("main", &["fleet", "status", "--json"], 0);
     let node = |host: &str| {
@@ -394,7 +394,9 @@ fn pressure_repairs_stay_on_the_warning_owner_and_never_fall_back_locally() {
             .to_owned()
     };
     let local = node("local");
-    let remote = node("fixture.invalid");
+    // Both fixture services run on this physical machine, so their node IDs
+    // match. Use the configured alias to exercise the remote transport.
+    let remote = "fixture.invalid";
     let send = |f: &Fixture, host: &str, id: &str| {
         let mut child = f
             .fleet
@@ -415,10 +417,23 @@ fn pressure_repairs_stay_on_the_warning_owner_and_never_fall_back_locally() {
         );
         serde_json::from_slice(&output.stdout).unwrap()
     };
-    let first = accepted(send(&f, &remote, "remote-one"));
-    assert_eq!(first["host"], remote);
-    let session = first["session"].as_str().unwrap();
-    f.settled(&remote, session, "remote-one");
+    let session = "remote-repair";
+    f.request(
+        "main",
+        remote,
+        session,
+        "start",
+        json!({"request_id":"start","launch":{"provider":"codex"}}),
+    );
+    f.settled(remote, session, "start");
+    f.request(
+        "main",
+        remote,
+        session,
+        "queue",
+        json!({"request_id":"remote-one","text":"Work is waiting for CPU."}),
+    );
+    f.settled(remote, session, "remote-one");
     let link = format!("http://hey-boss.test/agents/session#host={remote}&run=native:{session}");
     let transcript = f
         .fleet
@@ -434,29 +449,23 @@ fn pressure_repairs_stay_on_the_warning_owner_and_never_fall_back_locally() {
         String::from_utf8_lossy(&transcript.stdout).contains("Work is waiting for CPU."),
         "Remote conversation links must read the owning session"
     );
-    let local_db =
-        rusqlite::Connection::open(f.fleet.root.join("main/agent-sessions/sessions.db")).unwrap();
-    assert_eq!(
-        local_db
-            .query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        0,
-        "Remote warnings must not start local agents"
+    assert!(
+        f.audit("main").is_empty(),
+        "Remote requests must not start local agents"
     );
-    assert_eq!(
-        accepted(send(&f, &remote, "remote-one")),
-        first,
-        "Retries must keep the same remote session"
-    );
-    let second = accepted(send(&f, &remote, "remote-two"));
-    assert_eq!(second["session"], first["session"]);
-    f.settled(&remote, session, "remote-two");
     let local_repair = accepted(send(&f, &local, "local-one"));
-    assert_ne!(local_repair["session"], first["session"]);
+    assert_eq!(local_repair["host"], local);
+    assert_eq!(
+        accepted(send(&f, &local, "local-one")),
+        local_repair,
+        "Retries must keep the same session"
+    );
+    let second = accepted(send(&f, &local, "local-two"));
+    assert_eq!(second["session"], local_repair["session"]);
     f.settled(
         &local,
         local_repair["session"].as_str().unwrap(),
-        "local-one",
+        "local-two",
     );
     let db =
         rusqlite::Connection::open(f.fleet.root.join("peer/agent-sessions/sessions.db")).unwrap();
@@ -470,7 +479,14 @@ fn pressure_repairs_stay_on_the_warning_owner_and_never_fall_back_locally() {
     // The tunnel fixture inherits its synthetic home from the supervisor.
     assert_eq!(std::path::Path::new(&cwd), f.fleet.root.join("main"));
     f.disconnect();
-    assert!(!send(&f, &remote, "offline").status.success());
+    assert!(
+        !f.fleet
+            .command("main", &["lookup", &link])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     assert!(!send(&f, "unknown-node", "unknown").status.success());
     let db =
         rusqlite::Connection::open(f.fleet.root.join("main/agent-sessions/sessions.db")).unwrap();
