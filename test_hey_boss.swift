@@ -5730,9 +5730,26 @@ func auditChatSwitching(_ path: String) throws {
     let transcriptPosition = first.scroll.contentView.bounds.origin
     first.input.stringValue = "Draft stays with the first chat"
     let row = first.rows.first!
+    let window = first.window, history = first.historyList, toolbar = first.window.toolbar
+    let frame = window.frame, windowNumber = window.windowNumber
+    window.makeFirstResponder(history)
+    let sidebarRow = history.view(atColumn: 0, row: 10, makeIfNecessary: true)
+    func verifyWindow(_ chat: VoiceConversation, selectedRow: Int) {
+        precondition(chat.window === window && chat.window.windowNumber == windowNumber && window.isVisible,
+                     "Switching must keep the same visible window, including cold and evicted chats")
+        precondition(window.frame == frame && window.toolbar === toolbar && window.contentViewController === split)
+        precondition(chat.historyList === history && history.enclosingScrollView === sidebar,
+                     "The sidebar must remain the same view, not a rebuilt copy with a restored offset")
+        precondition(history.view(atColumn: 0, row: 10, makeIfNecessary: true) === sidebarRow)
+        precondition(window.firstResponder === history, "Sidebar keyboard focus must survive switching")
+        precondition(history.numberOfRows == 30 && history.selectedRow == selectedRow)
+        precondition(abs(sidebar.contentView.bounds.minY - position.y) < 1)
+        precondition(abs(split.splitViewItems[0].viewController.view.frame.width - width) < 1)
+    }
     let coldStart = CFAbsoluteTimeGetCurrent()
     let second = try sessions.select(ids[34])
     print("Cold switch: \((CFAbsoluteTimeGetCurrent() - coldStart) * 1000) ms")
+    verifyWindow(second, selectedRow: 4)
     RunLoop.main.run(until: Date().addingTimeInterval(0.1))
     let start = CFAbsoluteTimeGetCurrent()
     let returned = try sessions.select(ids[0])
@@ -5741,19 +5758,14 @@ func auditChatSwitching(_ path: String) throws {
     precondition(returned === first && returned.rows.first === row, "Returning to a chat must reuse its rendered transcript")
     precondition(returned.input.stringValue == "Draft stays with the first chat")
     precondition(abs(returned.scroll.contentView.bounds.minY - transcriptPosition.y) < 1, "Transcript scroll must survive switching")
-    for chat in [second, returned] {
-        let controller = chat.window.contentViewController as! NSSplitViewController
-        print("Sidebar: rows \(chat.historyList.numberOfRows), selected \(chat.historyList.selectedRow), scroll \(chat.historyList.enclosingScrollView!.contentView.bounds.origin) expected \(position), width \(controller.splitViewItems[0].viewController.view.frame.width) expected \(width)")
-        precondition(chat.historyList.numberOfRows == 30 && chat.historyList.selectedRow == (chat === second ? 4 : -1), "Switching must keep the same sidebar page")
-        precondition(abs(chat.historyList.enclosingScrollView!.contentView.bounds.minY - position.y) < 1, "Sidebar scroll must survive switching")
-        precondition(abs(controller.splitViewItems[0].viewController.view.frame.width - width) < 1, "Sidebar width must survive switching")
-    }
+    verifyWindow(returned, selectedRow: -1)
     var times: [Double] = []
     for i in 0..<20 {
         let start = CFAbsoluteTimeGetCurrent()
         let chat = try sessions.select(ids[i % 2 == 0 ? 34 : 0])
         precondition(chat === (i % 2 == 0 ? second : first), "Idle chats must retain their rendered views")
         times.append((CFAbsoluteTimeGetCurrent() - start) * 1000)
+        verifyWindow(chat, selectedRow: i % 2 == 0 ? 4 : -1)
     }
     print("PASS cached chat switching: max \(times.max()!) ms, mean \(times.reduce(0, +) / Double(times.count)) ms; transcript identity, drafts, sidebar page, width and scroll")
     precondition(times.max()! < 100, "Cached switching must finish within 100 ms")
@@ -5761,6 +5773,12 @@ func auditChatSwitching(_ path: String) throws {
     RunLoop.main.run(until: Date().addingTimeInterval(0.1))
     let reopened = try sessions.select(ids[34])
     precondition(reopened !== second, "Old idle views must be evicted from the bounded cache")
+    verifyWindow(reopened, selectedRow: 4)
+    history.selectRowIndexes(IndexSet(integer: 5), byExtendingSelection: false)
+    let clicked = sessions.current
+    precondition(clicked !== reopened && clicked.window.title == "Conversation 35")
+    precondition(reopened.window.title == "Conversation 34", "Background sessions must keep their own titles")
+    verifyWindow(clicked, selectedRow: 5)
     let longMessages = (0..<2000).map { i in ["speaker": i % 2 == 0 ? "You" : "Hey Boss", "text": "Message \(i)\n\n" + String(repeating: "A paragraph of conversation history. ", count: 16)] }
     try JSONSerialization.data(withJSONObject: ["messages": longMessages]).write(to: root.appendingPathComponent(ids[64].uuidString + ".json"))
     let longStart = CFAbsoluteTimeGetCurrent()
@@ -6283,6 +6301,16 @@ func auditChatPolish(_ root: String) {
     let first = chat.standby!
     precondition(chat.audio == nil && chat.phase == .idle && chat.rows.isEmpty && chat.voiceStatus["microphone"] as? Bool == false)
     precondition(!first.acceptsInput(at: mach_absolute_time()))
+    let sessions = VoiceConversation.Sessions(chat), window = chat.window
+    let request = try! JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"state"}"#.utf8))
+    let originalID = UUID(uuidString: try! chat.phone(request)["chat"] as! String)!
+    let other = try! sessions.select(nil)
+    precondition(other.window === window && window.isKeyWindow && chat.standby == nil)
+    precondition(other.standby === first && first.engine.isRunning && !first.stopped,
+                 "Switching chats must reuse the foreground microphone without restarting it")
+    let returned = try! sessions.select(originalID)
+    precondition(returned === chat && chat.window === window && other.standby == nil)
+    precondition(chat.standby === first && first.engine.isRunning && !first.acceptsInput(at: mach_absolute_time()))
     chat.window.orderOut(nil)
     await wait { chat.standby == nil && first.stopped }
     chat.show()

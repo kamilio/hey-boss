@@ -8749,10 +8749,10 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
 }
 
 @available(macOS 26, *)
-final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
+final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NSTextFieldDelegate {
     enum Phase: String { case idle, starting, listening, recording, decoding, thinking, speaking }
-    let window = ConversationWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 740), styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
-    private let titleField = NSTextField(labelWithString: "New Conversation")
+    private(set) var window = ConversationWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 740), styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
+    private var titleField = NSTextField(labelWithString: "New Conversation")
     private(set) var media = ConversationMediaView()
     private struct Visual: Codable, Equatable { let id: UUID; let afterMessage: Int; let title: String; let kind: String; var cardHeight: CGFloat? = nil }
     private var phoneRevision = Int.random(in: 0..<Int(Int32.max))
@@ -8764,9 +8764,18 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var visibilityQueued = false
     private var compactFrame: NSRect?
     lazy var caption = ConversationCaption()
-    let historyList = NSTableView()
-    private let split = NSSplitViewController()
-    private let emptyHistory = NSTextField(wrappingLabelWithString: "Your conversations appear here.")
+    final class History: NSTableView, NSTableViewDataSource, NSTableViewDelegate {
+        weak var chat: VoiceConversation?
+        func numberOfRows(in tableView: NSTableView) -> Int { chat?.numberOfRows(in: tableView) ?? 0 }
+        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+            chat?.tableView(tableView, viewFor: tableColumn, row: row)
+        }
+        func tableViewSelectionDidChange(_ notification: Notification) { chat?.tableViewSelectionDidChange(notification) }
+    }
+    private(set) var historyList = History()
+    private var split = NSSplitViewController()
+    private let content = NSSplitViewItem(viewController: NSViewController())
+    private var emptyHistory = NSTextField(wrappingLabelWithString: "Your conversations appear here.")
     private struct Chat: Codable, Equatable {
         let id: UUID
         var title: String
@@ -8861,9 +8870,11 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         @discardableResult func select(_ id: UUID?, folder: URL? = nil, capture: Capture? = nil) throws -> VoiceConversation {
             let old = current, targetID = id ?? UUID()
             if targetID == old.selected { return old }
+            let switchStart = ProcessInfo.processInfo.systemUptime
             guard old.pauseID == nil, old.terminal == nil else { throw StorageError(description: "Finish the active dictation or CLI conversation first.") }
             guard old.restoreError != nil || old.save() else { throw StorageError(description: old.status.stringValue) }
             let cached = chats[targetID]
+            defer { ReviewAudio.log.notice("Chat switch: \((ProcessInfo.processInfo.systemUptime - switchStart) * 1000, privacy: .public) ms; cached=\(cached != nil, privacy: .public)") }
             let target = cached ?? VoiceConversation(cli: old.cli, saveURL: old.saveURL, chat: targetID)
             guard id == nil || target.restoreError == nil else { throw StorageError(description: target.restoreError!) }
             target.library = old.library; target.sessions = self; target.showControlToast = old.showControlToast
@@ -8877,11 +8888,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if movingAudio != nil, !target.beginSession() { throw StorageError(description: target.status.stringValue) }
             // A failed handoff must not leave an idle, retained chat blocking upgrades.
             defer { if current !== target && target.phase == .idle { target.sessionLock = nil } }
-            let visible = old.window.isVisible, key = old.window.isKeyWindow, frame = old.window.frame
-            let sidebarPosition = old.historyList.enclosingScrollView?.contentView.bounds.origin ?? .zero
-            let sidebar = old.split.splitViewItems[0].viewController.view
-            let sidebarWidth = sidebar.convert(sidebar.bounds, to: old.split.splitView).maxX
-            let sidebarCollapsed = old.split.splitViewItems[0].isCollapsed
             if let audio = movingAudio {
                 do { try audio.resetInput(cli: old.cli) }
                 catch { old.voiceFailed(error.localizedDescription); throw error }
@@ -8893,29 +8899,31 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             let audio = movingAudio
             if audio != nil { old.audio = nil; old.heldReply = false; old.reading = false; old.playbackPaused = false; old.speech.removeAll() }
             if let (label, _) = old.lit { old.highlight(label, nil) }
-            old.caption.orderOut(nil); old.caption.imagePanel.orderOut(nil); old.releaseStandby(); old.backgroundEscape = nil
+            if let sheet = old.approvalSheet, sheet.window.sheetParent != nil {
+                old.approvalSheet = nil; old.window.endSheet(sheet.window)
+            }
+            old.caption.orderOut(nil); old.caption.imagePanel.orderOut(nil); old.backgroundEscape = nil
             if let audio {
                 audio.stopPlayback()
                 let phase = target.phase
                 target.connect(audio)
                 if phase == .thinking || phase == .decoding { target.state(phase, phase == .thinking ? "Thinking…" : "Transcribing…") }
             }
-            target.window.setFrame(frame, display: false)
-            target.pageStart = old.pageStart
-            target.historyScope.selectItem(at: old.historyScope.indexOfSelectedItem)
-            target.refreshHistory()
-            target.split.splitViewItems[0].isCollapsed = sidebarCollapsed
-            if !sidebarCollapsed { target.split.splitView.setPosition(sidebarWidth, ofDividerAt: 0) }
-            target.window.contentView?.layoutSubtreeIfNeeded()
-            if let list = target.historyList.enclosingScrollView {
-                list.contentView.scroll(to: sidebarPosition); list.reflectScrolledClipView(list.contentView)
-            }
-            if visible {
-                target.window.orderFront(nil); if key { target.window.makeKey() }
+            target.takeWindow(from: old)
+            if target.audio == nil {
+                target.releaseStandby()
+                target.standby = old.standby; old.standby = nil
+                if let mic = target.standby {
+                    mic.failed = { [weak target, weak mic] _ in
+                        if let target, let mic, target.standby === mic { target.releaseStandby() }
+                    }
+                }
+            } else { old.releaseStandby() }
+            if target.window.isVisible {
                 if cached == nil { target.revealLatest() }
                 target.scheduleVisibleMedia()
             }
-            old.window.orderOut(nil)
+            target.updateBackgroundEscape(); target.publishVoiceStatus()
             guard target.save() else { throw StorageError(description: target.status.stringValue) }
             if old.audio == nil, old.phase == .listening || (old.phase == .speaking && old.turnDone) { old.state(.idle, "Voice off") }
             retire(old)
@@ -8945,8 +8953,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private static let pageSize = 30
     private var pageStart = 0
     private var pageChats: [Chat] = []
-    private let historyScope = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let previousPage = NSButton(), nextPage = NSButton()
+    private var historyScope = NSPopUpButton(frame: .zero, pullsDown: false)
+    private var previousPage = NSButton(), nextPage = NSButton(), newChat = NSButton()
     private var terminal: Reply?
 
     var titleTask: Task<Void, Never>?
@@ -8965,7 +8973,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     let welcome = NSStackView()
     let headline = NSTextField(labelWithString: "")
     let hint = NSTextField(wrappingLabelWithString: "")
-    let settings = NSMenuToolbarItem(itemIdentifier: .init("conversation-settings"))
+    private(set) var settings = NSMenuToolbarItem(itemIdentifier: .init("conversation-settings"))
     let input = ConversationComposer()
     let send = NSButton()
     let stopReply = NSButton(title: "Stop", target: nil, action: nil)
@@ -9446,19 +9454,21 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return nil
     }
     private func configureSidebar(detail: NSView) {
-        let side = NSViewController(), main = NSViewController()
-        side.view = NSView(); main.view = detail
+        let side = NSViewController()
+        side.view = NSView(); content.viewController.view = detail
         let sidebar = NSSplitViewItem(sidebarWithViewController: side)
         sidebar.minimumThickness = 200; sidebar.maximumThickness = 320; sidebar.preferredThicknessFraction = 0.25
         sidebar.canCollapse = true
-        let content = NSSplitViewItem(viewController: main); content.minimumThickness = 360
+        content.minimumThickness = 360
         split.addSplitViewItem(sidebar); split.addSplitViewItem(content)
         let title = historyScope
         title.addItems(withTitles: ["Chats", "Archived"])
         title.isBordered = false; title.font = .systemFont(ofSize: 12, weight: .semibold); title.contentTintColor = .secondaryLabelColor
         title.setAccessibilityLabel("Conversation list"); title.toolTip = "Show chats or archived chats"
         title.target = self; title.action = #selector(switchHistory)
-        let new = NSButton(image: NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: "New Conversation")!, target: self, action: #selector(newConversation))
+        let new = newChat
+        new.image = NSImage(systemSymbolName: "square.and.pencil", accessibilityDescription: "New Conversation")!
+        new.target = self; new.action = #selector(newConversation)
         new.isBordered = false; new.toolTip = "New Conversation"
         let header = NSStackView(views: [title, NSView(), new]); header.spacing = 8
         for (button, icon, help) in [(previousPage, "chevron.left", "Newer chats"), (nextPage, "chevron.right", "Older chats")] {
@@ -9477,7 +9487,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let column = NSTableColumn(identifier: .init("chat")); column.resizingMask = .autoresizingMask
         historyList.addTableColumn(column); historyList.headerView = nil; historyList.style = .sourceList
         historyList.rowHeight = 46; historyList.usesAutomaticRowHeights = false; historyList.backgroundColor = .clear
-        historyList.delegate = self; historyList.dataSource = self; historyList.setAccessibilityLabel("Chat history")
+        historyList.chat = self; historyList.delegate = historyList; historyList.dataSource = historyList
+        historyList.setAccessibilityLabel("Chat history")
         let list = NSScrollView(); list.drawsBackground = false; list.hasVerticalScroller = true; list.autohidesScrollers = true; list.scrollerStyle = .overlay
         list.verticalScroller?.controlSize = .small; list.documentView = historyList
         for view in [header, list, emptyHistory, pager] { view.translatesAutoresizingMaskIntoConstraints = false; side.view.addSubview(view) }
@@ -9492,6 +9503,43 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         window.contentViewController = split
         window.setContentSize(NSSize(width: 960, height: 740))
         sidebar.isCollapsed = false; split.view.layoutSubtreeIfNeeded(); split.splitView.setPosition(240, ofDividerAt: 0)
+    }
+    private func takeWindow(from old: VoiceConversation) {
+        let sidebar = old.split.splitViewItems[0].viewController.view
+        let width = sidebar.convert(sidebar.bounds, to: old.split.splitView).maxX
+        let collapsed = old.split.splitViewItems[0].isCollapsed
+        let position = old.historyList.enclosingScrollView!.contentView.bounds.origin
+        let transcriptPosition = scroll.contentView.bounds.origin
+        let sidebarFocused = old.window.firstResponder === old.historyList
+        if !sidebarFocused { old.window.makeFirstResponder(nil) }
+        old.split.removeSplitViewItem(old.content)
+        if split.splitViewItems.contains(content) { split.removeSplitViewItem(content) }
+        // The visible window, toolbar and sidebar never leave the screen. Only
+        // the conversation's detail view changes; background chats stay detached.
+        swap(&window, &old.window); swap(&split, &old.split)
+        swap(&titleField, &old.titleField); swap(&settings, &old.settings)
+        swap(&historyList, &old.historyList); swap(&historyScope, &old.historyScope)
+        swap(&emptyHistory, &old.emptyHistory); swap(&newChat, &old.newChat)
+        swap(&previousPage, &old.previousPage); swap(&nextPage, &old.nextPage)
+        swap(&pageStart, &old.pageStart); swap(&pageChats, &old.pageChats)
+        split.addSplitViewItem(content)
+        window.delegate = self; window.toolbar?.delegate = self
+        old.window.delegate = old; old.window.toolbar?.delegate = old
+        old.titleField.stringValue = old.library.chats.first { $0.id == old.selected }?.title ?? "New Conversation"
+        old.window.title = old.titleField.stringValue
+        historyList.chat = self; old.historyList.chat = old
+        for control in [historyScope, previousPage, nextPage, newChat] { control.target = self }
+        for item in historyList.menu?.items ?? [] { item.target = self }
+        refreshScope(); refreshHistory()
+        split.splitViewItems[0].isCollapsed = collapsed
+        if !collapsed { split.splitView.setPosition(width, ofDividerAt: 0) }
+        window.contentView?.layoutSubtreeIfNeeded()
+        if let list = historyList.enclosingScrollView {
+            list.contentView.scroll(to: position); list.reflectScrolledClipView(list.contentView)
+        }
+        scroll.contentView.scroll(to: transcriptPosition); scroll.reflectScrolledClipView(scroll.contentView)
+        window.initialFirstResponder = input
+        if !sidebarFocused { window.makeFirstResponder(input) }
     }
     func windowDidResize(_ notification: Notification) {
         if window.isVisible, window.frame.width < 580, let sidebar = split.splitViewItems.first, !sidebar.isCollapsed { sidebar.isCollapsed = true }
