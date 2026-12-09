@@ -3,8 +3,9 @@ const HeyBossOrigin = (() => {
   const esc = value => String(value ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]);
   function creator(issue, name) {
     const model = issue.origin?.model;
-    return issue.origin?.kind === 'codex' && typeof model === 'string' && model.trim() && model.length <= 256 && !/[\x00-\x1f\x7f]/.test(model)
-      ? `Codex · ${model.trim()}` : name(issue.created_by);
+    const label = {codex:"Codex", claude:"Claude", pi:"Pi"}[issue.origin?.kind];
+    return label && typeof model === 'string' && model.trim() && model.length <= 256 && !/[\x00-\x1f\x7f]/.test(model)
+      ? `${label} · ${model.trim()}` : name(issue.created_by);
   }
   function conversation(origin, project) {
     if (!origin?.session_id || origin.kind !== "codex") return null;

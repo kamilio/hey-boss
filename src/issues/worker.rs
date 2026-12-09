@@ -797,6 +797,11 @@ impl Codex {
             .env_remove("CODEX_SESSION_ID")
             .env_remove("CLAUDE_SESSION_ID")
             .env_remove("PI_SESSION_ID")
+            .env_remove("PI_MODEL")
+            .env_remove("PI_PROVIDER")
+            .env_remove("PI_REASONING_LEVEL")
+            .env_remove("PI_SESSION_FILE")
+            .env_remove("PI_CODING_AGENT")
             .env_remove("CLAUDECODE");
         let process = crate::agent_process::Process::spawn(&mut command)?;
         Ok(Self {

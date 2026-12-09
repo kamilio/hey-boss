@@ -15,7 +15,7 @@ fn collect(value: &Value, ids: &mut BTreeSet<String>) {
                         | "closed_by"
                         | "added_by"
                 ) && let Some(id) = value.as_str()
-                    && ["codex:", "claude:", "worker:", "agent:"]
+                    && ["codex:", "claude:", "pi:", "worker:", "agent:"]
                         .iter()
                         .any(|prefix| id.starts_with(prefix))
                 {
@@ -133,5 +133,31 @@ mod tests {
             )
             .unwrap();
         assert_eq!(models, ["first-model", "second-model"]);
+    }
+
+    #[test]
+    fn enrich_collects_pi_actors_from_artifacts_and_origins() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE agents(id TEXT PRIMARY KEY,metadata TEXT);
+             INSERT INTO agents VALUES('pi:01a25c26-231c-7388-8548-69ee0f692c2c','{\"model\":\"poe/Gemini-4-Neon\"}');",
+        )
+        .unwrap();
+        let mut payload = json!({
+            "artifact": {
+                "id": "a-test",
+                "created_by": "pi:01a25c26-231c-7388-8548-69ee0f692c2c",
+                "origin": {
+                    "actor_id": "pi:01a25c26-231c-7388-8548-69ee0f692c2c",
+                    "kind": "explicit",
+                    "model": null
+                }
+            }
+        });
+        enrich(&db, &mut payload).unwrap();
+        assert_eq!(
+            payload["actor_models"]["pi:01a25c26-231c-7388-8548-69ee0f692c2c"],
+            "poe/Gemini-4-Neon"
+        );
     }
 }

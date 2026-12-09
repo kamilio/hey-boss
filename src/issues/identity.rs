@@ -233,6 +233,12 @@ fn resolve_with_discovery(
         actor.kind = "codex".into();
         actor.session_id = Some(id);
         actor.source = "CODEX_THREAD_ID".into();
+    } else if let Some(id) = env("PI_SESSION_ID") {
+        identifier(&id, "Pi session ID", 256)?;
+        actor.id = format!("pi:{id}");
+        actor.kind = "pi".into();
+        actor.session_id = Some(id);
+        actor.source = "PI_SESSION_ID".into();
     } else if discover {
         // Only a uniquely matched session belonging to an ancestor is evidence of
         // the caller. In particular, never pick the newest transcript in the cwd.
@@ -272,18 +278,29 @@ fn resolve_with_discovery(
     if actor.session_id.is_none() && actor.id.starts_with("codex:") {
         actor.session_id = configured_codex_session(&actor.id, env("CODEX_THREAD_ID").as_deref());
         actor.kind = "codex".into();
+    } else if actor.session_id.is_none() && actor.id.starts_with("pi:") {
+        actor.session_id = configured_pi_session(&actor.id, env("PI_SESSION_ID").as_deref());
+        actor.kind = "pi".into();
     }
     Ok(actor)
 }
 
 fn configured_codex_session(id: &str, thread: Option<&str>) -> Option<String> {
-    let session = id.strip_prefix("codex:")?;
+    configured_session(id, "codex:", thread)
+}
+
+fn configured_pi_session(id: &str, session: Option<&str>) -> Option<String> {
+    configured_session(id, "pi:", session)
+}
+
+fn configured_session(id: &str, prefix: &str, env_session: Option<&str>) -> Option<String> {
+    let session = id.strip_prefix(prefix)?;
     // A canonical actor explicitly names its own session, even when invoked
     // from another thread. Custom actors use the caller's explicit thread ID.
     if crate::agent_conversations::valid_session(session) {
         Some(session.to_owned())
     } else {
-        thread
+        env_session
             .filter(|s| crate::agent_conversations::valid_session(s))
             .map(str::to_owned)
     }
@@ -299,6 +316,8 @@ pub fn creation_context(actor: &mut Actor) {
             crate::agent_conversations::creation_context(actor.session_id.as_deref().unwrap());
         actor.invocation = context.0;
         actor.model = context.1;
+    } else if actor.kind == "pi" {
+        actor.model = pi_model(actor.session_id.as_deref().unwrap());
     }
     if let Ok(path) = super::database_path()
         && let Ok(db) = crate::database::Connection::open_with_flags(
@@ -319,7 +338,25 @@ pub fn model_context(actor: &mut Actor) {
         && let Some(session) = actor.session_id.as_deref()
     {
         actor.model = crate::agent_conversations::creation_context(session).1;
+    } else if actor.kind == "pi"
+        && let Some(session) = actor.session_id.as_deref()
+    {
+        actor.model = pi_model(session);
     }
+}
+
+fn pi_model(session: &str) -> Option<String> {
+    if env("PI_SESSION_ID").as_deref() == Some(session) {
+        if let Some(model) = env("PI_MODEL").as_deref().and_then(crate::agent_conversations::model_name) {
+            return Some(model);
+        }
+        if let Some(path) = env("PI_SESSION_FILE")
+            && let Some(model) = crate::agent_conversations::recovered_pi_model(Path::new(&path), session)
+        {
+            return Some(model);
+        }
+    }
+    crate::agent_conversations::pi_model(session)
 }
 
 fn ancestor_session<'a>(
@@ -393,6 +430,19 @@ mod tests {
             Some(session.into())
         );
         assert_eq!(configured_codex_session("human:boss", Some(session)), None);
+        assert_eq!(
+            configured_pi_session(&format!("pi:{session}"), Some(other)),
+            Some(session.into())
+        );
+        assert_eq!(
+            configured_pi_session("pi:custom-alias", Some(session)),
+            Some(session.into())
+        );
+        assert_eq!(
+            configured_pi_session("pi:custom-alias", Some("invalid")),
+            None
+        );
+        assert_eq!(configured_pi_session("human:boss", Some(session)), None);
     }
     #[test]
     fn git_metadata_is_an_exact_local_path_component() {

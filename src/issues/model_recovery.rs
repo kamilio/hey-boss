@@ -1,23 +1,40 @@
 //! Bounded, device-local repair of display metadata; never part of a list read.
-use crate::agent_conversations::{model_name, recovered_model, valid_session};
+use crate::agent_conversations::{model_name, recovered_model, recovered_pi_model, valid_session};
 use crate::database::Connection;
 use serde_json::{Value, json};
 use std::{collections::HashMap, fs::ReadDir, path::Path};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Codex,
+    Pi,
+}
+
 #[derive(Default)]
 pub(crate) struct Recovery {
     cursor: String,
-    pending: HashMap<String, Vec<(String, String)>>,
-    directories: Vec<ReadDir>,
+    pending: HashMap<String, Vec<(String, String, Source)>>,
+    directories: Vec<(ReadDir, Source)>,
     last_page: bool,
     scanning: bool,
 }
 
-fn recovery_session<'a>(id: &str, metadata: &'a Value) -> Option<&'a str> {
+fn recovery_session<'a>(id: &'a str, metadata: &'a Value) -> Option<(Source, &'a str)> {
+    if let Some(session) = id.strip_prefix("pi:") {
+        if let Some(saved) = metadata["session_id"].as_str() {
+            if valid_session(saved) {
+                return (!valid_session(session) || session == saved)
+                    .then_some((Source::Pi, saved));
+            }
+            return None;
+        }
+        return valid_session(session).then_some((Source::Pi, session));
+    }
     let saved = metadata["session_id"].as_str()?;
     let actor_session = id.strip_prefix("codex:");
     if valid_session(saved) {
-        return (!actor_session.is_some_and(|s| valid_session(s) && s != saved)).then_some(saved);
+        return (!actor_session.is_some_and(|s| valid_session(s) && s != saved))
+            .then_some((Source::Codex, saved));
     }
     // Before aliases had a separate session field, explicit codex:UUID:NAME
     // identities copied UUID:NAME verbatim into session_id. Recognize only
@@ -37,7 +54,7 @@ fn recovery_session<'a>(id: &str, metadata: &'a Value) -> Option<&'a str> {
         && suffix
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
-    .then_some(session)
+    .then_some((Source::Codex, session))
 }
 
 impl Recovery {
@@ -45,6 +62,15 @@ impl Recovery {
     /// step. No Codex database, subprocess, request-path work or write-held I/O.
     /// Returns true after one pass; the daemon retries unavailable evidence later.
     pub(crate) fn step(&mut self, db: &Connection, home: &Path) -> super::Result<bool> {
+        self.step_with_pi(db, home, None)
+    }
+
+    pub(crate) fn step_with_pi(
+        &mut self,
+        db: &Connection,
+        home: &Path,
+        pi_home: Option<&Path>,
+    ) -> super::Result<bool> {
         if !self.scanning {
             let rows = db.query_collect(
                 "SELECT id,substr(metadata,1,65536) FROM agents WHERE id>?1 ORDER BY id LIMIT 128",
@@ -59,18 +85,22 @@ impl Recovery {
                 };
                 // Agent.machine records the last CLI caller, which may be an
                 // SSH destination rather than the device storing this session.
-                if metadata["kind"] != "codex"
-                    || metadata["model"].as_str().and_then(model_name).is_some()
-                {
+                if metadata["model"].as_str().and_then(model_name).is_some() {
                     continue;
                 }
-                let Some(session) = recovery_session(&id, &metadata) else {
+                let eligible = metadata["kind"] == "codex"
+                    || metadata["kind"] == "pi"
+                    || (id.starts_with("pi:") && metadata["kind"] == "explicit");
+                if !eligible {
+                    continue;
+                }
+                let Some((source, session)) = recovery_session(&id, &metadata) else {
                     continue;
                 };
                 self.pending
                     .entry(session.into())
                     .or_default()
-                    .push((id, raw));
+                    .push((id, raw, source));
             }
             // Accumulate a bounded batch so thousands of historical agents do
             // not each rescan the session tree. Directory traversal is streamed.
@@ -78,17 +108,35 @@ impl Recovery {
                 return Ok(false);
             }
             self.scanning = true;
-            for name in ["archived_sessions", "sessions"] {
-                if let Ok(directory) = std::fs::read_dir(home.join(name)) {
-                    self.directories.push(directory);
+            if self
+                .pending
+                .values()
+                .flatten()
+                .any(|(_, _, source)| *source == Source::Codex)
+            {
+                for name in ["archived_sessions", "sessions"] {
+                    if let Ok(directory) = std::fs::read_dir(home.join(name)) {
+                        self.directories.push((directory, Source::Codex));
+                    }
                 }
+            }
+            if let Some(pi_home) = pi_home
+                && self
+                    .pending
+                    .values()
+                    .flatten()
+                    .any(|(_, _, source)| *source == Source::Pi)
+                && let Ok(directory) = std::fs::read_dir(pi_home.join("sessions"))
+            {
+                self.directories.push((directory, Source::Pi));
             }
         }
         let mut reads = 0;
         for _ in 0..256 {
-            let Some(directory) = self.directories.last_mut() else {
+            let Some((directory, source)) = self.directories.last_mut() else {
                 break;
             };
+            let source = *source;
             let Some(entry) = directory.next() else {
                 self.directories.pop();
                 continue;
@@ -100,7 +148,7 @@ impl Recovery {
             // Never follow symlinks; cap nesting and simultaneously open handles.
             if kind.is_dir() && self.directories.len() < 8 {
                 if let Ok(directory) = std::fs::read_dir(entry.path()) {
-                    self.directories.push(directory);
+                    self.directories.push((directory, source));
                 }
             } else if kind.is_file() {
                 let name = entry.file_name();
@@ -113,9 +161,19 @@ impl Recovery {
                 let Some(actors) = self.pending.get(session) else {
                     continue;
                 };
+                if !actors.iter().any(|(_, _, s)| *s == source) {
+                    continue;
+                }
                 reads += 1;
-                if let Some(model) = recovered_model(&entry.path(), session) {
-                    for (id, original) in actors {
+                let recovered = match source {
+                    Source::Codex => recovered_model(&entry.path(), session),
+                    Source::Pi => recovered_pi_model(&entry.path(), session),
+                };
+                if let Some(model) = recovered {
+                    for (id, original, actor_source) in actors {
+                        if *actor_source != source {
+                            continue;
+                        }
                         // A concurrent live capture wins. Modify display metadata
                         // only; keep last_seen, saved identities and all history.
                         db.execute("UPDATE agents SET metadata=json_set(metadata,'$.model',?1) WHERE id=?2 AND metadata=?3",
@@ -211,11 +269,63 @@ mod tests {
     const SESSION: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
     #[test]
+    fn pi_recovery_fills_legacy_explicit_and_native_pi_agents() {
+        let root = std::env::temp_dir().join(format!("model-recovery-pi-{}", std::process::id()));
+        let codex_home = root.join("codex");
+        let pi_home = root.join("pi");
+        let pi_dir = pi_home.join("sessions/--Users-test-Workspace-repo--");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&pi_dir).unwrap();
+        let legacy_id = format!("pi:{SESSION}");
+        let legacy_meta =
+            json!({"id":legacy_id,"kind":"explicit","session_id":null,"source":"--agent"});
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE agents(id TEXT PRIMARY KEY,metadata TEXT,last_seen INTEGER)",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agents VALUES(?1,?2,123)",
+            rusqlite::params![legacy_id, legacy_meta.to_string()],
+        )
+        .unwrap();
+        let transcript = format!(
+            "{}\n{}\n",
+            json!({"type":"session","version":3,"id":SESSION,"cwd":"/work"}),
+            json!({"type":"model_change","id":"m1","modelId":"poe/Gemini-4-Neon"})
+        );
+        std::fs::write(
+            pi_dir.join(format!("2026-12-09T18-52-12-957Z_{SESSION}.jsonl")),
+            transcript,
+        )
+        .unwrap();
+        let mut recovery = Recovery::default();
+        while !recovery
+            .step_with_pi(&db, &codex_home, Some(&pi_home))
+            .unwrap()
+        {}
+        let saved: String = db
+            .query_row(
+                "SELECT metadata FROM agents WHERE id=?1",
+                [&legacy_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(parsed["model"], "poe/Gemini-4-Neon");
+        assert_eq!(parsed["kind"], "explicit");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn legacy_recovery_rejects_unrelated_or_malformed_session_ids() {
         let alias = format!("{SESSION}:ci_review_watch");
         let id = format!("codex:{alias}");
         let metadata = json!({"session_id":alias,"source":"--agent"});
-        assert_eq!(recovery_session(&id, &metadata), Some(SESSION));
+        assert_eq!(
+            recovery_session(&id, &metadata),
+            Some((Source::Codex, SESSION))
+        );
         assert_eq!(recovery_session("codex:unrelated", &metadata), None);
         for saved in [
             format!("{SESSION}:"),

@@ -381,6 +381,11 @@ impl AgentSession {
             "CODEX_SESSION_ID",
             "CLAUDE_SESSION_ID",
             "PI_SESSION_ID",
+            "PI_MODEL",
+            "PI_PROVIDER",
+            "PI_REASONING_LEVEL",
+            "PI_SESSION_FILE",
+            "PI_CODING_AGENT",
             "CLAUDECODE",
         ] {
             command.env_remove(key);

@@ -431,6 +431,51 @@ pub(crate) fn model_name(value: &str) -> Option<String> {
         .then(|| value.to_owned())
 }
 
+pub(crate) fn pi_home() -> Option<PathBuf> {
+    std::env::var_os("PI_CODING_AGENT_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".pi/agent")))
+}
+
+pub(crate) fn pi_model(session: &str) -> Option<String> {
+    if !valid_session(session) {
+        return None;
+    }
+    let sessions = pi_home()?.join("sessions");
+    let mut dirs = vec![std::fs::read_dir(sessions).ok()?];
+    let mut entries = 0usize;
+    while let Some(dir) = dirs.last_mut() {
+        let Some(entry) = dir.next() else {
+            dirs.pop();
+            continue;
+        };
+        entries += 1;
+        if entries > 4096 {
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() && dirs.len() < 4 {
+            if let Ok(sub) = std::fs::read_dir(entry.path()) {
+                dirs.push(sub);
+            }
+        } else if kind.is_file() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")) else {
+                continue;
+            };
+            if name.ends_with(session)
+                && let Some(model) = recovered_pi_model(&entry.path(), session)
+            {
+                return Some(model);
+            }
+        }
+    }
+    None
+}
+
 /// A filename alone is not session evidence. Recovery also checks the bounded
 /// session header before reading the same bounded tail used by live capture.
 pub(crate) fn recovered_model(path: &Path, session: &str) -> Option<String> {
@@ -450,6 +495,59 @@ pub(crate) fn recovered_model(path: &Path, session: &str) -> Option<String> {
         return None;
     }
     creation_context_at(path)?.1
+}
+
+pub(crate) fn recovered_pi_model(path: &Path, session: &str) -> Option<String> {
+    if !valid_session(session) {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut header = Vec::new();
+    BufReader::new(file.take(64 * 1024))
+        .read_until(b'\n', &mut header)
+        .ok()?;
+    if header.last() != Some(&b'\n') {
+        return None;
+    }
+    let record: Value = serde_json::from_slice(&header).ok()?;
+    if record["type"] != "session" || record["id"] != session {
+        return None;
+    }
+    pi_model_at(path)
+}
+
+fn pi_model_at(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let base = size.saturating_sub(ENTRY_BYTES);
+    file.seek(SeekFrom::Start(base)).ok()?;
+    let mut reader = BufReader::new(file.take(size - base));
+    if base > 0 {
+        let mut partial = Vec::new();
+        reader.read_until(b'\n', &mut partial).ok()?;
+    }
+    let mut model = None;
+    loop {
+        let mut line = Vec::new();
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
+            break;
+        }
+        if line.last() != Some(&b'\n') {
+            break;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if record["type"] == "model_change" {
+            model = record["modelId"].as_str().and_then(model_name);
+        } else if record["type"] == "message"
+            && record["message"]["role"] == "assistant"
+            && let Some(m) = record["message"]["model"].as_str().and_then(model_name)
+        {
+            model = Some(m);
+        }
+    }
+    model
 }
 
 fn creation_context_at(path: &Path) -> Option<(Option<crate::issues::Invocation>, Option<String>)> {
@@ -1198,6 +1296,36 @@ mod tests {
             Some("gpt-6-astra")
         );
         assert_eq!(recovered_model(&f.path, "../private"), None);
+    }
+    #[test]
+    fn recovered_pi_models_require_exact_session_headers_and_use_latest_model() {
+        let f = Fixture::new();
+        let session = "01a25c26-231c-7388-8548-69ee0f692c2c";
+        let header = json!({"type":"session","version":3,"id":session,"timestamp":"2026-12-09T18:52:12.957Z","cwd":"/work"}).to_string() + "\n";
+        let first = json!({"type":"model_change","id":"m1","modelId":"poe/First-Model"}).to_string() + "\n";
+        let second = json!({"type":"model_change","id":"m2","modelId":"poe/Gemini-4-Neon"}).to_string() + "\n";
+        for bad_header in [
+            json!({"type":"session","id":"ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee"}).to_string()
+                + "\n",
+            json!({"type":"session_meta","payload":{"id":session}}).to_string() + "\n",
+            "{broken}\n".into(),
+            String::new(),
+        ] {
+            std::fs::write(&f.path, bad_header + &second).unwrap();
+            assert_eq!(recovered_pi_model(&f.path, session), None);
+        }
+        std::fs::write(&f.path, header.clone() + &first + &second).unwrap();
+        assert_eq!(
+            recovered_pi_model(&f.path, session).as_deref(),
+            Some("poe/Gemini-4-Neon")
+        );
+        let assistant_msg = json!({"type":"message","message":{"role":"assistant","model":"poe/Assistant-Model"}}).to_string() + "\n";
+        std::fs::write(&f.path, header + &first + &assistant_msg).unwrap();
+        assert_eq!(
+            recovered_pi_model(&f.path, session).as_deref(),
+            Some("poe/Assistant-Model")
+        );
+        assert_eq!(recovered_pi_model(&f.path, "../private"), None);
     }
     #[test]
     fn creation_model_uses_complete_turn_metadata_and_bounds_large_records() {
