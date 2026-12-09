@@ -36,6 +36,7 @@ pub enum Operation {
     },
     Create {
         title: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
         icon: Option<String>,
         body: String,
         issue: Option<i64>,
@@ -43,6 +44,7 @@ pub enum Operation {
     Edit {
         id: String,
         title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         icon: Option<String>,
         body: Option<String>,
         if_version: i64,
