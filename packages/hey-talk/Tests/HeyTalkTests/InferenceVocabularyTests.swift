@@ -16,7 +16,8 @@ final class InferenceVocabularyTests: XCTestCase {
             throw XCTSkip("Run ./test-vocabulary.sh after building the app")
         }
         let app = URL(fileURLWithPath: appPath)
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hey-talk-vocabulary-\(UUID())")
+        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent(".build/hey-talk-vocabulary-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let vocabulary = Vocabulary(file: directory.appendingPathComponent("vocabulary.md"),
@@ -89,6 +90,15 @@ final class InferenceVocabularyTests: XCTestCase {
         }
         let heard = try transcribe(noisy).lowercased()
         for phrase in ["work on", "cloudflare", "wrote a poem"] { XCTAssertTrue(heard.contains(phrase), heard) }
+
+        // Pauses inside one decode and across chunk boundaries must retain both sides.
+        for seconds in [2, 5, 10, 20, 35] {
+            let paused = phrases[0] + [Float](repeating: 0, count: seconds * PCMFrame.rate) + phrases[2]
+            let text = try transcribe(paused).lowercased()
+            for phrase in ["work on", "nova", "cloud", "camel", "boss", "wrote a poem"] {
+                XCTAssertTrue(text.contains(phrase), "Missing \(phrase) across a \(seconds)s pause: \(text)")
+            }
+        }
 
         // One microphone request, with distinct speech in the first, middle and final windows.
         var dictation: [Float] = []
