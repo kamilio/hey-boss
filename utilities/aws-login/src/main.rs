@@ -50,7 +50,7 @@ fn run() -> Result<()> {
     }
     if args == ["--help"] || args == ["-h"] {
         println!(
-            "Usage: hey-boss utils aws-login [PROFILE]\n\nRun AWS CLI login on this machine, approve in your connected Mac's browser,\nand receive the callback automatically. Uses AWS_PROFILE or default when omitted.\nExisting profile identity changes are declined. AWS CLI manages credentials and refresh."
+            "Usage: hey-boss utils aws-login [PROFILE]\n\nRun AWS CLI login on this machine, approve in your connected Mac's browser,\nand receive the callback automatically. Uses AWS_PROFILE or default when omitted.\nAWS asks before changing an existing profile's identity. AWS CLI manages credentials and refresh."
         );
         return Ok(());
     }
@@ -92,14 +92,16 @@ fn run() -> Result<()> {
         .stderr(Stdio::piped())
         .process_group(0);
     let mut child = login.spawn()?;
-    // Never silently replace an existing profile with the browser's other identity.
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(b"n\n");
-    }
+    // AWS has its own process group for cancellation, so relay terminal input
+    // from our foreground process instead of letting AWS read it directly.
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::spawn(move || {
+        let _ = io::copy(&mut io::stdin(), &mut stdin);
+    });
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
-    let output = std::thread::spawn(move || read(stdout));
-    let errors = std::thread::spawn(move || read(stderr));
+    let output = std::thread::spawn(move || read(stdout, io::stdout()));
+    let errors = std::thread::spawn(move || read(stderr, io::stderr()));
     let began = Instant::now();
     let status = loop {
         if stopped.load(Ordering::Relaxed)
@@ -142,7 +144,7 @@ fn run() -> Result<()> {
     // AWS returns zero even when a profile change is declined. Require its save
     // confirmation as well as a live identity check; old cached access isn't proof.
     if !String::from_utf8_lossy(&stdout).contains(&format!("Updated profile {profile} to use ")) {
-        return Err("AWS did not update the profile. Select the identity already configured for this profile in your browser and retry, or use a different profile for another organization.".into());
+        return Err("AWS did not update the profile. Review the AWS login output above; if you declined an identity change, retry with the intended browser identity or approve the change at the AWS prompt.".into());
     }
     drop(run);
     let identity = aws(&profile)
@@ -174,9 +176,19 @@ fn aws(profile: &str) -> Command {
     command
 }
 
-fn read(reader: impl Read) -> io::Result<Vec<u8>> {
+fn read(reader: impl Read, mut writer: impl Write) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    reader.take(1024 * 1024).read_to_end(&mut bytes)?;
+    let mut reader = reader.take(1024 * 1024);
+    let mut buffer = [0; 4096];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..count])?;
+        writer.flush()?;
+        bytes.extend_from_slice(&buffer[..count]);
+    }
     Ok(bytes)
 }
 

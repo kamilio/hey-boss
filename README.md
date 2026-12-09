@@ -1012,9 +1012,10 @@ hey-boss utils aws-login work
 ```
 
 Install the utility on each machine that runs AWS CLI. It uses the supplied
-profile, `AWS_PROFILE`, or `default`, declines changes to an existing profile's
-identity, and verifies the resulting identity before reporting success. AWS CLI
-owns credential storage and refresh. The global `aws` skill documents this flow.
+profile, `AWS_PROFILE`, or `default`, shows AWS's confirmation prompt before changing
+an existing profile's identity, and verifies the resulting identity before reporting
+success. AWS CLI owns credential storage and refresh. The global `aws` skill documents
+this flow.
 
 ## VPN-aware automatic connection
 

@@ -1,5 +1,6 @@
 use std::{
     fs,
+    io::{Read, Write},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Stdio},
@@ -28,12 +29,15 @@ shift 3
 printf '%s:%s\n' "$profile" "$*" >> "$TEST_ROOT/aws-calls"
 case "$1" in
 login)
-  read -r answer
-  test "$answer" = n
   eval "set -- $BROWSER"
   "$1" "$2" 'https://signin.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A4123%2Foauth%2Fcallback&state=synthetic' || sleep 30
   if test "$MODE" = wait; then sleep 30; fi
-  if test "$MODE" != declined; then printf 'Updated profile %s to use fixture credentials.\n' "$profile"; fi
+  if test "$MODE" = identity-change; then
+    printf 'Replace old identity with new identity? (y/n): '
+    read -r answer
+    if test "$answer" != y; then exit 0; fi
+  fi
+  printf 'Updated profile %s to use fixture credentials.\n' "$profile"
   ;;
 sts)
   test "$MODE" != verification-failed
@@ -147,11 +151,80 @@ fn omitted_profile_uses_aws_environment_then_default() {
 #[test]
 fn declining_a_profile_change_is_failure_even_when_aws_exits_zero() {
     let fixture = Fixture::new();
-    let output = fixture.command("declined").arg("work").output().unwrap();
+    let mut child = fixture
+        .command("identity-change")
+        .arg("work")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"n\n").unwrap();
+    let output = child.wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("AWS did not update the profile"));
     assert_eq!(fixture.read("aws-calls"), "work:login\n");
     assert_eq!(fixture.read("browser-calls"), "browser.authorize\nclose\n");
+    fixture.clean();
+}
+
+#[test]
+fn identity_change_prompt_is_visible_before_answering_and_accepts_approval() {
+    let fixture = Fixture::new();
+    let mut child = fixture
+        .command("identity-change")
+        .arg("work")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut prompt = vec![0; b"Replace old identity with new identity? (y/n): ".len()];
+        stdout.read_exact(&mut prompt).unwrap();
+        sender.send(prompt).unwrap();
+        let mut output = Vec::new();
+        stdout.read_to_end(&mut output).unwrap();
+        output
+    });
+    let prompt = receiver.recv_timeout(Duration::from_secs(5));
+    if prompt.is_err() {
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGTERM);
+        }
+        let _ = child.wait();
+    }
+    assert_eq!(
+        prompt.unwrap(),
+        b"Replace old identity with new identity? (y/n): "
+    );
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&reader.join().unwrap()).contains("Authenticated profile work:")
+    );
+    assert_eq!(
+        fixture.read("aws-calls"),
+        "work:login\nwork:sts get-caller-identity --output json\n"
+    );
+    fixture.clean();
+}
+
+#[test]
+fn identity_change_without_input_never_reports_success() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command("identity-change")
+        .arg("work")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Authenticated profile"));
+    assert_eq!(fixture.read("aws-calls"), "work:login\n");
     fixture.clean();
 }
 
@@ -180,7 +253,7 @@ fn verification_failure_never_reports_success() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Authenticated profile"));
     assert_eq!(fixture.read("browser-calls"), "browser.authorize\nclose\n");
     fixture.clean();
 }
