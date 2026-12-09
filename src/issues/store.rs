@@ -1520,11 +1520,11 @@ impl Store {
         }
         agent_launches::migrate(&db)?;
         status::migrate(&db)?;
+        artifacts::migrate(&db)?;
         provenance::migrate(&db)?;
         super::commits::migrate(&db)?;
         if !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='pr_code_reviews_pending')",
-        artifacts::migrate(&db)?;
             [],
             |r| r.get::<_, bool>(0),
         )? {
