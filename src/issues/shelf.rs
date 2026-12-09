@@ -78,7 +78,8 @@ fn find_review(db: &Connection, project: &Project, prefix: &str) -> Result<(Stri
     )?;
     match rows.as_slice() {
         [entry] => Ok(entry.clone()),
-        [] => Err(Error::invalid(
+        [] => Err(Error::new(
+            "review_not_available",
             "No saved review; open this commit from its Git checkout first",
         )),
         _ => Err(Error::invalid("Ambiguous review SHA; use more digits")),

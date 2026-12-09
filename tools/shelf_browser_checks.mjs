@@ -9,6 +9,7 @@ const rows = Array.from({length:105},(_,i) => ({sha:i.toString(16).padStart(40,'
   title:i===0?'Keep saved work available when a companion reconnects and a long project name crosses the phone screen':i===1?'<img src=x onerror=alert(1)> & "quoted"':'Improve the runtime '+i,saved_at:Date.now()-i*3600000}));
 let failing = false, delayed = false, requests = 0, opened = 0, dropFail = false, removed = new Set();
 let comments = [];
+let reviewError = null;
 const server = createServer(async (req,res) => {
   res.setHeader('Content-Type','application/json');
   if (req.url === '/') { res.setHeader('Content-Type','text/html'); return res.end('<h1>Review saved work</h1>'); }
@@ -16,6 +17,15 @@ const server = createServer(async (req,res) => {
   if (req.url === '/api/action') {
     let body = ''; for await (const part of req) body += part;
     const value = JSON.parse(body);
+    if ((value.operation.action === 'shelf' && value.operation.operation.command === 'open') ||
+        (value.operation.action === 'commit_review' && value.operation.operation.command === 'view')) {
+      opened++;
+      assert.equal(value.project,project); assert.equal(value.host,'connected-mac');
+      assert.equal(value.request_id,undefined,'Loading and retrying a review never writes');
+      if (reviewError) { res.statusCode = 503; return res.end(JSON.stringify({ok:false,error:reviewError})); }
+      const row = rows.find(row => row.sha === (value.operation.commit || value.operation.operation.sha));
+      return res.end(JSON.stringify({ok:true,number:row.task,review:{sha:row.sha,message:row.title,author:'Test',authored_at:new Date(row.saved_at).toISOString(),patch:'diff --git a/src/example.rs b/src/example.rs\n--- a/src/example.rs\n+++ b/src/example.rs\n@@ -1 +1 @@\n-old\n+new\n'},message_body_html:'',comments}));
+    }
     if (value.operation.action === 'commit_review') {
       const operation = value.operation.operation;
       if (operation.command === 'comment') {
@@ -35,11 +45,6 @@ const server = createServer(async (req,res) => {
       assert.equal(value.project,project); assert.equal(value.host,'connected-mac'); assert.ok(value.request_id);
       if (dropFail) { res.statusCode=503; return res.end(JSON.stringify({ok:false,error:{message:'Could not remove shelf item'}})); }
       removed.add(value.operation.operation.sha); return res.end(JSON.stringify({ok:true}));
-    }
-    if (value.operation.operation.command === 'open') {
-      opened++;
-      const row = rows.find(row => row.sha === value.operation.operation.sha);
-      return res.end(JSON.stringify({ok:true,number:row.task,review:{sha:row.sha,message:row.title,author:'Test',authored_at:new Date(row.saved_at).toISOString(),patch:'diff --git a/src/example.rs b/src/example.rs\n--- a/src/example.rs\n+++ b/src/example.rs\n@@ -1 +1 @@\n-old\n+new\n'},message_body_html:'',comments}));
     }
     assert.equal(value.operation.operation.command,'list','Overview never fetches patches'); requests++;
     if (failing) { res.statusCode = 503; return res.end(JSON.stringify({ok:false,error:{message:'Connection interrupted. Retry.'}})); }
@@ -197,8 +202,46 @@ try {
       page.once('dialog',dialog => dialog.accept()); await remove.click();
       await page.waitForFunction(sha => !document.querySelector(`.shelf-delete[data-sha="${sha}"]`),rows[0].sha);
       assert.equal(removed.has(rows[0].sha),true);
+      for (const scope of [{shelf:'1'}, {issue:'42'}]) {
+        reviewError = {code:'review_not_available',message:'No saved review; open this commit from its Git checkout first'};
+        const url = `${origin}/commit-review?${new URLSearchParams({project,host:'connected-mac',commit:rows[0].sha,...scope})}`;
+        await page.goto(url);
+        await page.waitForFunction(() => document.querySelector('#loading-title')?.textContent.includes('sync'));
+        assert.ok(await page.locator('#loading .spinner').isVisible());
+        assert.match(await page.locator('#loading-detail').innerText(),/open automatically/);
+        if (output && scope.shelf) await page.screenshot({path:resolve(output,`${engine.name()}-review-sync.png`)});
+        for (let i=0;i<4;i++) {
+          const retry = page.waitForResponse(r => r.url().endsWith('/api/action'));
+          await page.clock.fastForward(11000); await retry;
+        }
+        await page.waitForFunction(() => document.querySelector('#loading-detail')?.textContent.includes('keep checking'));
+        const beforeHidden = opened;
+        await page.evaluate(() => Object.defineProperty(document,'hidden',{configurable:true,value:true}));
+        await page.clock.fastForward(30000);
+        assert.equal(opened,beforeHidden,'Hidden reviews pause polling');
+        await page.evaluate(() => delete document.hidden);
+        reviewError = null;
+        await page.clock.fastForward(11000);
+        await page.locator('#review').waitFor({state:'visible'});
+        assert.equal(await page.locator('#loading').count(),0);
+        assert.equal(await page.locator('#commit-sha').innerText(),rows[0].sha.slice(0,7));
+        const loaded = opened;
+        await page.locator('#edit-message').click();
+        await page.locator('#commit-message').fill('Keep my draft');
+        await page.clock.fastForward(60000);
+        assert.equal(opened,loaded,'Polling stops once the review arrives');
+        assert.equal(await page.locator('#commit-message').inputValue(),'Keep my draft');
+        reviewError = {code:'invalid_input',message:'Ambiguous review SHA; use more digits'};
+        await page.goto(url);
+        await page.getByRole('heading',{name:'Could not open this review'}).waitFor();
+        assert.match(await page.locator('#review-main').innerText(),/Ambiguous review SHA/);
+        const failed = opened;
+        await page.clock.fastForward(60000);
+        assert.equal(opened,failed,'Permanent errors are not retried');
+        reviewError = null;
+      }
       assert.deepEqual(errors,[]);
-      console.log(`Passed ${engine.name()}: bounded summaries, project navigation, copy/fallback/failure, pagination, escaping, refresh recovery, stale responses, hidden-tab suspension, phone/tablet/desktop light and dark layouts.`);
+      console.log(`Passed ${engine.name()}: shelf navigation and editing, delayed review sync and automatic loading, long waits, hidden-tab suspension, permanent errors, draft preservation, phone/tablet/desktop light and dark layouts.`);
     } finally { await browser.close(); }
   }
 } finally { await new Promise(done => server.close(done)); }

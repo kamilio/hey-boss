@@ -47,6 +47,23 @@ function renderMessage(bodyHtml) {
   $('h1').textContent = subject; document.title = `${subject} · Hey Boss`;
   $('#message-body').innerHTML = bodyHtml; $('#full-message').hidden = !bodyHtml.trim();
 }
+async function loadReview(operation) {
+  const started = Date.now();
+  let delay = 2000;
+  for (;;) {
+    try { return await request(operation); }
+    catch (error) {
+      if (error.code !== 'review_not_available') throw error;
+      $('#loading-title').textContent = 'Waiting for review to sync…';
+      $('#loading-detail').hidden = false;
+      $('#loading-detail').textContent = Date.now() - started < 30000
+        ? 'This review hasn’t reached this server yet. Newly published reviews can take a moment to sync. It will open automatically when it arrives.'
+        : 'Still waiting for sync. This page will keep checking. If this commit hasn’t been published, open it from its Git checkout first.';
+    }
+    do { await new Promise(resolve => setTimeout(resolve, delay)); } while (document.hidden);
+    delay = Math.min(delay * 2, 10000);
+  }
+}
 async function start() {
   if (!project || (!shelf && (!Number.isSafeInteger(number) || number < 1)) || !commit) throw new Error('Open a commit from its task or shelf to review it.');
   $('.brand').href = `/#${new URLSearchParams({project,...(host?{host}:{})})}`;
@@ -54,10 +71,10 @@ async function start() {
   if (!response.ok || !boot.ok) throw new Error(boot.error?.message || 'Could not connect to Hey Boss');
   let result, task;
   if (shelf) {
-    result = await request({action:'shelf',operation:{command:'open',sha:commit}});
+    result = await loadReview({action:'shelf',operation:{command:'open',sha:commit}});
     number = result.number;
     if (number > 0) task = await request({action:'view',number});
-  } else [result, task] = await Promise.all([review({command:'view'}), request({action:'view',number})]);
+  } else [result, task] = await Promise.all([loadReview({action:'commit_review',number,commit,operation:{command:'view'}}), request({action:'view',number})]);
   snapshot = result.review; issue = task?.issue; readyGuard = task?.ready_guard;
   const files = parseUnifiedDiff(snapshot.patch);
   $('#task-title').href = task ? `/#${new URLSearchParams({project,issue:number,...(host?{host}:{})})}` : `/shelf#${new URLSearchParams({project,...(host?{host}:{})})}`;

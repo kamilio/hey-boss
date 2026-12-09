@@ -170,10 +170,28 @@ fn shelf_pages_use_stable_order_and_keep_legacy_clients_complete() {
 fn local_reviews_use_shared_urls_without_shelving_and_keep_all_comments() {
     let mut f = Fixture::new();
     let sha = "abcdef0123456789abcdef0123456789abcdef01";
+    let request: Request = serde_json::from_value(json!({"version":1,
+        "project":{"id":"github.com/example/shelf","name":"shelf"},
+        "operation":{"action":"shelf","operation":{"command":"open","sha":sha}}}))
+    .unwrap();
+    assert_eq!(
+        f.store.execute(&request).unwrap_err().code,
+        "review_not_available"
+    );
+    let mut invalid = request.clone();
+    invalid.operation = serde_json::from_value(
+        json!({"action":"shelf","operation":{"command":"open","sha":"not-a-sha"}}),
+    )
+    .unwrap();
+    assert_eq!(f.store.execute(&invalid).unwrap_err().code, "invalid_input");
     let snapshot = json!({"repository":"github.com/example/shelf","parent":"1111111111111111111111111111111111111111",
         "message":"Local commit", "author":"Test","email":"test@example.invalid",
         "authored_at":"2026-12-03T12:00:00Z","patch":""});
     let opened = f.shelf(json!({"command":"review","sha":sha,"snapshot":snapshot}));
+    assert_eq!(
+        f.store.execute(&request).unwrap()["review"]["message"],
+        "Local commit"
+    );
     let url = reqwest::Url::parse(opened["url"].as_str().unwrap()).unwrap();
     assert_eq!(url.host_str(), Some("hey-boss.test"));
     assert_eq!(url.path(), "/commit-review");

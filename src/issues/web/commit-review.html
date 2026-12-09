@@ -33,7 +33,10 @@
     </div>
   </header>
   <main id="review-main" tabindex="-1">
-    <p role="status" id="loading">Loading commit review…</p>
+    <section id="loading" role="status" aria-live="polite">
+      <span class="spinner" aria-hidden="true"></span>
+      <div><h2 id="loading-title">Loading commit review…</h2><p id="loading-detail" hidden></p></div>
+    </section>
     <div id="review" hidden>
       <a class="back-link" id="task-title"><span data-icon="arrow-left"></span><span></span></a>
       <div id="status" role="status"></div><div id="review-error" role="alert" hidden></div>

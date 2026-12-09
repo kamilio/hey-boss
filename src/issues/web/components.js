@@ -418,7 +418,7 @@ function date(at) {
           }
         }catch{/* Preserve the original error and the currently displayed rows. */}
       }
-      if(!response.ok||!value.ok)throw Error(value.error?.message||value.error||fallback);
+      if(!response.ok||!value.ok)throw Object.assign(Error(value.error?.message||value.error||fallback),{code:value.error?.code});
       return value;
     }
   function pendingReviewLinks(url, project, host, pending, issue) {

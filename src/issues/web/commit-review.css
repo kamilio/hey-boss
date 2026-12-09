@@ -1,3 +1,8 @@
+#loading { display: flex; align-items: flex-start; gap: 14px; padding-block: 24px; }
+#loading .spinner { flex-shrink: 0; margin-top: 4px; }
+#loading h2 { margin: 0; font-size: 22px; letter-spacing: -.4px; }
+#loading p { max-width: 55ch; margin: 8px 0 0; color: var(--muted); }
+@media (prefers-reduced-motion: reduce) { #loading .spinner { animation: none; } }
 #commit-sha { font-weight: 500; }
 .review-byline, .message-actions, .changes-heading, .changes-heading h2 {
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px;

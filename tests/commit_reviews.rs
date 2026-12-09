@@ -48,6 +48,23 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn missing_review_can_be_retried_after_the_snapshot_arrives() {
+    let mut f = Fixture::new();
+    let sha = "abcdef0123456789abcdef0123456789abcdef01";
+    f.call(json!({"action":"add_commit","number":1,"commit":sha}));
+    let request = f.request(
+        json!({"action":"commit_review","number":1,"commit":sha,"operation":{"command":"view"}}),
+    );
+    assert_eq!(
+        f.store.execute(&request).unwrap_err().code,
+        "review_not_available"
+    );
+    let snapshot = f.review(json!({"command":"view"}))["review"].clone();
+    f.call(json!({"action":"add_commit","number":1,"commit":sha,"review":snapshot}));
+    assert_eq!(f.store.execute(&request).unwrap()["review"]["patch"], PATCH);
+}
+
+#[test]
 fn stored_review_survives_without_git_and_comments_keep_exact_source() {
     let mut f = Fixture::new();
     let review = f.review(json!({"command":"view"}));

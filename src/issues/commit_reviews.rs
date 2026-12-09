@@ -429,7 +429,7 @@ pub(super) fn execute_sha(
     actor: Option<&Actor>,
     now: i64,
 ) -> Result<Value> {
-    let (encoded, current): (String,String) = db.query_row("SELECT snapshot,message FROM commit_reviews WHERE project_id=?1 AND issue_number=?2 AND sha=?3",params![project.id,number,sha],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(|| Error::invalid("No stored patch; attach this commit from its Git checkout with issue commit add"))?;
+    let (encoded, current): (String,String) = db.query_row("SELECT snapshot,message FROM commit_reviews WHERE project_id=?1 AND issue_number=?2 AND sha=?3",params![project.id,number,sha],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or_else(|| Error::new("review_not_available", "No stored patch; attach this commit from its Git checkout with issue commit add"))?;
     let snapshot: Snapshot = serde_json::from_str(&encoded)?;
     let mut result =
         json!({"ok":true,"project":project,"number":number,"sha":sha,"changed":operation.writes()});
