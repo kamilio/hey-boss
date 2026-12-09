@@ -22,11 +22,14 @@ pub(super) fn migrate(db: &Connection) -> Result<()> {
     Ok(())
 }
 fn fingerprint(artifact: &Value) -> String {
-    hey_boss_sync::digest(
-        json!([artifact["title"], artifact["body"]])
-            .to_string()
-            .as_bytes(),
-    )
+    let mut content = vec![&artifact["title"], &artifact["body"]];
+    if artifact["icon"]
+        .as_str()
+        .is_some_and(|icon| !icon.is_empty())
+    {
+        content.push(&artifact["icon"]);
+    }
+    hey_boss_sync::digest(json!(content).to_string().as_bytes())
 }
 pub(super) fn list(db: &Connection, project: &str, id: &str, artifact: &Value) -> Result<Value> {
     let wanted = fingerprint(artifact);
@@ -158,7 +161,7 @@ fn share(
     }
     let title = artifact["title"].as_str().unwrap();
     if let Some(link) = link {
-        let remote = definition.run(&definition.read, Path::new(""), title, link, "")?;
+        let remote = definition.run(&definition.read, Path::new(""), title, link, "", "")?;
         db.execute("INSERT INTO artifact_exports(project_id,artifact_id,provider,audience,remote_id,url,version,auto_sync) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(project_id,artifact_id,provider) DO UPDATE SET remote_id=excluded.remote_id,url=excluded.url,version=excluded.version,content='',error=NULL,auto_sync=excluded.auto_sync,audience=excluded.audience",params![project.id,id,provider,definition.audience,remote.id,remote.url,remote.version,automatic])?;
     } else {
         db.execute("INSERT INTO artifact_exports(project_id,artifact_id,provider,audience,auto_sync) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(project_id,artifact_id,provider) DO UPDATE SET auto_sync=excluded.auto_sync,audience=excluded.audience", params![project.id,id,provider,definition.audience,automatic])?;
@@ -190,6 +193,7 @@ fn share(
             title,
             remote_id,
             publication["version"].as_str().unwrap(),
+            artifact["icon"].as_str().unwrap_or(""),
         )?;
         if !remote_id.is_empty()
             && (remote.id != remote_id || remote.url != publication["url"].as_str().unwrap())

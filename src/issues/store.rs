@@ -1524,6 +1524,7 @@ impl Store {
         super::commits::migrate(&db)?;
         if !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='pr_code_reviews_pending')",
+        artifacts::migrate(&db)?;
             [],
             |r| r.get::<_, bool>(0),
         )? {

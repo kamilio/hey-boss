@@ -89,6 +89,7 @@ impl Provider {
         name: &str,
         id: &str,
         version: &str,
+        icon: &str,
     ) -> Result<Remote> {
         self.validate()?;
         let args: Vec<_> = args
@@ -100,6 +101,7 @@ impl Provider {
                     "{id}" => id.as_bytes(),
                     "{version}" => version.as_bytes(),
                     "{audience}" => self.audience.as_bytes(),
+                    "{icon}" => icon.as_bytes(),
                     _ => arg.as_bytes(),
                 })
             })
@@ -280,7 +282,7 @@ fn share_with(
         ));
     }
     if let Some(link) = link {
-        let remote = definition.run(&definition.read, Path::new(""), name, link, "")?;
+        let remote = definition.run(&definition.read, Path::new(""), name, link, "", "")?;
         db.execute("INSERT INTO page_exports(name,generation,provider,audience,remote_id,url,version,auto_sync) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(name,generation,provider) DO UPDATE SET remote_id=excluded.remote_id,url=excluded.url,version=excluded.version,deployment='',error=NULL,auto_sync=excluded.auto_sync,audience=excluded.audience", params![name,generation,provider,definition.audience,remote.id,remote.url,remote.version,auto_sync])?;
     } else {
         db.execute("INSERT INTO page_exports(name,generation,provider,audience,auto_sync) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(name,generation,provider) DO UPDATE SET auto_sync=excluded.auto_sync", params![name,generation,provider,definition.audience,auto_sync])?;
@@ -330,6 +332,7 @@ fn share_with(
             name,
             &publication.remote_id,
             &publication.version,
+            "",
         )?;
         if !publication.remote_id.is_empty()
             && (remote.id != publication.remote_id || remote.url != publication.url)

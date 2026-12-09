@@ -14,9 +14,30 @@ CREATE INDEX IF NOT EXISTS artifact_comment_document ON artifact_comments(projec
 CREATE TABLE IF NOT EXISTS artifact_links(project_id TEXT NOT NULL,artifact_id TEXT NOT NULL,kind TEXT NOT NULL,target TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(project_id,artifact_id,kind,target),FOREIGN KEY(project_id,artifact_id) REFERENCES artifacts(project_id,id));
 CREATE INDEX IF NOT EXISTS artifact_link_target ON artifact_links(project_id,kind,target);
 ";
+pub(super) fn migrate(db: &Connection) -> Result<()> {
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('artifacts') WHERE name='icon')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        let tx = crate::database::Transaction::new_unchecked(
+            db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('artifacts') WHERE name='icon')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            tx.execute_batch("ALTER TABLE artifacts ADD COLUMN icon TEXT NOT NULL DEFAULT '';")?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
 fn row(r: &crate::database::Row<'_>) -> rusqlite::Result<Value> {
     Ok(
-        json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"body":r.get::<_,String>(2)?,"version":r.get::<_,i64>(3)?,"archived":r.get::<_,bool>(4)?,"created_at":r.get::<_,i64>(5)?,"updated_at":r.get::<_,i64>(6)?}),
+        json!({"id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"body":r.get::<_,String>(2)?,"version":r.get::<_,i64>(3)?,"archived":r.get::<_,bool>(4)?,"created_at":r.get::<_,i64>(5)?,"updated_at":r.get::<_,i64>(6)?,"icon":r.get::<_,String>(7)?}),
     )
 }
 
@@ -71,7 +92,7 @@ fn preview(source: &str, title: &str) -> String {
     short
 }
 pub(super) fn get(db: &Connection, p: &str, id: &str) -> Result<Value> {
-    let mut artifact = db.query_row("SELECT id,title,body,version,archived,created_at,updated_at FROM artifacts WHERE project_id=?1 AND id=?2",params![p,id],row).optional()?.ok_or_else(||Error::new("not_found","Artifact not found in this project"))?;
+    let mut artifact = db.query_row("SELECT id,title,body,version,archived,created_at,updated_at,icon FROM artifacts WHERE project_id=?1 AND id=?2",params![p,id],row).optional()?.ok_or_else(||Error::new("not_found","Artifact not found in this project"))?;
     let origin: Option<String> = db.query_row(
         "SELECT origin FROM artifacts WHERE project_id=?1 AND id=?2",
         params![p, id],
@@ -99,7 +120,7 @@ fn target(
 }
 pub(super) fn links(db: &Connection, p: &Project, issue: Option<i64>) -> Result<Value> {
     let (kind, target) = target(db, p, issue, false)?;
-    let mut stmt=db.prepare("SELECT a.id,a.title,'',a.version,a.archived,a.created_at,a.updated_at FROM artifact_links l JOIN artifacts a ON a.project_id=l.project_id AND a.id=l.artifact_id WHERE l.project_id=?1 AND l.kind=?2 AND l.target=?3 ORDER BY a.updated_at DESC,a.id LIMIT 1001")?;
+    let mut stmt=db.prepare("SELECT a.id,a.title,'',a.version,a.archived,a.created_at,a.updated_at,a.icon FROM artifact_links l JOIN artifacts a ON a.project_id=l.project_id AND a.id=l.artifact_id WHERE l.project_id=?1 AND l.kind=?2 AND l.target=?3 ORDER BY a.updated_at DESC,a.id LIMIT 1001")?;
     let mut rows = stmt
         .query_map(params![p.id, kind, target], row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -201,7 +222,7 @@ pub(super) fn execute(
             archived,
             offset,
         } => {
-            let mut stmt=db.prepare("SELECT id,title,'',version,archived,created_at,updated_at,substr(body,1,4096) FROM artifacts WHERE project_id=?1 AND archived=?2 AND (?3='' OR instr(lower(title),lower(?3))>0 OR instr(lower(body),lower(?3))>0) ORDER BY updated_at DESC,id LIMIT 51 OFFSET ?4")?;
+            let mut stmt=db.prepare("SELECT id,title,'',version,archived,created_at,updated_at,icon,substr(body,1,4096) FROM artifacts WHERE project_id=?1 AND archived=?2 AND (?3='' OR instr(lower(title),lower(?3))>0 OR instr(lower(body),lower(?3))>0) ORDER BY updated_at DESC,id LIMIT 51 OFFSET ?4")?;
             let mut rows = stmt
                 .query_map(
                     params![
@@ -213,7 +234,7 @@ pub(super) fn execute(
                     |r| {
                         let mut value = row(r)?;
                         value["preview"] = json!(preview(
-                            &r.get::<_, String>(7)?,
+                            &r.get::<_, String>(8)?,
                             value["title"].as_str().unwrap()
                         ));
                         Ok(value)
@@ -227,6 +248,7 @@ pub(super) fn execute(
         Operation::Links { issue } => return links(db, p, *issue),
         Operation::Create {
             title,
+            icon,
             body: text,
             issue,
         } => {
@@ -240,7 +262,7 @@ pub(super) fn execute(
             let origin = actor
                 .map(|a| crate::issues::provenance::capture(db, a, now))
                 .transpose()?;
-            db.execute("INSERT INTO artifacts(project_id,id,title,body,created_at,updated_at,origin) VALUES(?1,?2,?3,?4,?5,?5,?6)",params![p.id,id,title,text,now,origin])?;
+            db.execute("INSERT INTO artifacts(project_id,id,title,body,created_at,updated_at,origin,icon) VALUES(?1,?2,?3,?4,?5,?5,?6,?7)",params![p.id,id,title,text,now,origin,icon.as_deref().unwrap_or("")])?;
             if issue.is_some() {
                 let (kind, target) = target(db, p, *issue, true)?;
                 db.execute(
@@ -296,6 +318,7 @@ pub(super) fn execute(
         }
         Operation::Edit {
             title,
+            icon,
             body: text,
             if_version,
             ..
@@ -305,7 +328,7 @@ pub(super) fn execute(
                     "Artifact changed on another device. Your draft is preserved; reload the latest revision before merging.",
                 ));
             }
-            db.execute("UPDATE artifacts SET title=?3,body=?4,version=version+1,updated_at=?5 WHERE project_id=?1 AND id=?2",params![p.id,id,title.as_deref().unwrap_or(artifact["title"].as_str().unwrap()),text.as_deref().unwrap_or(artifact["body"].as_str().unwrap()),now])?;
+            db.execute("UPDATE artifacts SET title=?3,body=?4,version=version+1,updated_at=?5,icon=?6 WHERE project_id=?1 AND id=?2",params![p.id,id,title.as_deref().unwrap_or(artifact["title"].as_str().unwrap()),text.as_deref().unwrap_or(artifact["body"].as_str().unwrap()),now,icon.as_deref().unwrap_or(artifact["icon"].as_str().unwrap())])?;
         }
         Operation::Archive {
             archived,

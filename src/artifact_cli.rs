@@ -115,6 +115,9 @@ enum Action {
     Create {
         #[arg(long)]
         title: String,
+        /// Document icon: emoji, image URL, or Notion custom emoji URI.
+        #[arg(long)]
+        icon: Option<String>,
         #[command(flatten)]
         text: Text,
         #[command(flatten)]
@@ -140,12 +143,15 @@ enum Action {
         id: String,
         #[arg(long)]
         title: Option<String>,
+        /// Document icon; an empty value removes it.
+        #[arg(long)]
+        icon: Option<String>,
         #[command(flatten)]
         text: Text,
         #[arg(long, hide = true)]
         if_version: Option<i64>,
         /// Open this artifact in the native Liquid Glass editor on macOS.
-        #[arg(long, conflicts_with_all = ["title", "body", "file", "if_version"])]
+        #[arg(long, conflicts_with_all = ["title", "icon", "body", "file", "if_version"])]
         native: bool,
     },
     Archive {
@@ -239,12 +245,14 @@ pub fn run(options: &Options) -> Result<()> {
         Action::Edit {
             id,
             title,
+            icon,
             text,
             if_version,
             native,
         } if *native
             || (if_version.is_none()
                 && title.is_none()
+                && icon.is_none()
                 && text.body.is_none()
                 && text.file.is_none()) =>
         {
@@ -335,22 +343,26 @@ pub fn run(options: &Options) -> Result<()> {
         Action::View { id, .. } | Action::Export { id, .. } => Operation::View { id: id.clone() },
         Action::Create {
             title,
+            icon,
             text,
             target,
         } => Operation::Create {
             title: title.clone(),
+            icon: icon.clone(),
             body: text.read()?.unwrap_or_default(),
             issue: target.issue,
         },
         Action::Edit {
             id,
             title,
+            icon,
             text,
             if_version,
             ..
         } => Operation::Edit {
             id: id.clone(),
             title: title.clone(),
+            icon: icon.clone(),
             body: text.read()?,
             if_version: if_version.unwrap_or(0),
         },
@@ -540,6 +552,9 @@ pub fn run(options: &Options) -> Result<()> {
                 .map_or_else(String::new, |url| format!("\n{url}")),
             doc["body"].as_str().unwrap()
         );
+        if let Some(icon) = doc["icon"].as_str().filter(|icon| !icon.is_empty()) {
+            println!("\nIcon: {icon}");
+        }
         for p in doc["publications"].as_array().into_iter().flatten() {
             println!(
                 "\n{} · {} · {}\n{}",

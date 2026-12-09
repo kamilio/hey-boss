@@ -36,12 +36,14 @@ pub enum Operation {
     },
     Create {
         title: String,
+        icon: Option<String>,
         body: String,
         issue: Option<i64>,
     },
     Edit {
         id: String,
         title: Option<String>,
+        icon: Option<String>,
         body: Option<String>,
         if_version: i64,
     },
@@ -178,14 +180,21 @@ impl Operation {
                     return Err(Error::invalid("Invalid offset"));
                 }
             }
-            Self::Create { title, body, issue } => {
+            Self::Create {
+                title,
+                icon,
+                body,
+                issue,
+            } => {
                 identifier(title, "title", 512)?;
+                validate_icon(icon.as_deref())?;
                 text(body)?;
                 target(*issue, false)?;
             }
             Self::Edit {
                 id,
                 title,
+                icon,
                 body,
                 if_version,
             } => {
@@ -196,6 +205,7 @@ impl Operation {
                 if let Some(b) = body {
                     text(b)?;
                 }
+                validate_icon(icon.as_deref())?;
                 revision(*if_version)?;
             }
             Self::Archive { id, if_version, .. } | Self::Delete { id, if_version } => {
@@ -240,6 +250,28 @@ impl Operation {
         }
         Ok(())
     }
+}
+fn validate_icon(icon: Option<&str>) -> Result<()> {
+    if let Some(icon) = icon {
+        if icon.len() > 4096 || icon.chars().any(char::is_control) {
+            return Err(Error::invalid(
+                "Icon must be at most 4096 bytes without control characters",
+            ));
+        }
+        if icon.contains(':') {
+            let url = reqwest::Url::parse(icon).map_err(|_| Error::invalid("Invalid icon URL"))?;
+            if !matches!(url.scheme(), "http" | "https" | "notion")
+                || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err(Error::invalid(
+                    "Icon must be an emoji, image URL, or Notion custom emoji URI",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 fn revision(v: i64) -> Result<()> {
     if v < 1 {

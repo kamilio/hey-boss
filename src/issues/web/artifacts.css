@@ -64,6 +64,11 @@
 .artifact-row-link:hover strong { color: var(--accent); }
 .artifact-row-link:focus-visible { outline-offset: -3px; border-radius: 10px; }
 .artifact-document-icon { display: grid; place-items: center; width: 30px; height: 34px; border: 1px solid color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 7px; color: var(--accent); background: var(--accent-soft); flex-shrink: 0; }
+.artifact-custom-icon { display: inline-flex; align-items: center; justify-content: center; width: 1.25em; height: 1.25em; flex-shrink: 0; font-size: 20px; vertical-align: middle; }
+.artifact-custom-icon img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.artifact-document-heading h1 .artifact-custom-icon { width: 32px; height: 32px; margin-right: 12px; }
+.artifact-icon-field { display: flex; align-items: center; gap: 12px; margin: 16px 0 24px; color: var(--muted); font-size: 13px; }
+.artifact-icon-field input { flex: 1; min-width: 0; max-width: 420px; padding: 10px 12px; background: var(--input); border: 1px solid var(--line); border-radius: 8px; color: var(--text); }
 .artifact-document-icon svg { width: 17px; height: 17px; }
 .artifact-row-content { flex: 1; min-width: 0; }
 .artifact-row strong { display: block; font-size: 20px; line-height: 1.35; font-weight: 600; letter-spacing: -.4px; overflow-wrap: anywhere; }

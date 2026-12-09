@@ -132,9 +132,9 @@ notion:
   auto_sync: false
   command: node /absolute/path/to/hey-boss/tools/notion-publisher.mjs
   audience: organization
-  create: [create, '{source}', '{name}', '{audience}']
+  create: [create, '{source}', '{name}', '{audience}', --icon, '{icon}']
   read: [read, '{id}']
-  update: [update, '{source}', '{name}', '{id}', '{version}', '{audience}']
+  update: [update, '{source}', '{name}', '{id}', '{version}', '{audience}', --icon, '{icon}']
   fields: {id: /id, url: /url, version: /version}
 ```
 
@@ -151,6 +151,7 @@ link and pass it with `--link`. No Notion credentials are stored in publisher co
 Configure this on the artifact authority; clients and phones route there.
 
 ```sh
+hey-boss artifact edit ID --icon '📝'
 hey-boss artifact providers
 hey-boss artifact share ID --provider notion --link NOTION_URL
 hey-boss artifact sync ID
@@ -160,5 +161,8 @@ hey-boss artifact sync ID
 new Markdown publications default to manual. `auto_sync` in config overrides
 that default, while a saved publication keeps its own setting. Provider commands
 use the [same contract as Pages](publishing.md#external-publishing-providers),
-with `{source}` pointing to a Markdown file and `{name}` to the artifact title.
+with `{source}` pointing to a Markdown file, `{name}` to the artifact title,
+and `{icon}` to its saved emoji, image URL, or Notion custom emoji URI. Icons
+appear in the reader and document lists; create/edit accept `--icon`. An empty
+value removes the local icon; Wire preserves the remote icon when none is sent.
 Links, settings, and upload receipts replicate; commands and login remain local.

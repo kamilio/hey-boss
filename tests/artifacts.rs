@@ -481,3 +481,58 @@ fn selection_context_matches_rendered_table_cells_and_footnotes() {
     );
     assert_eq!(commented["comments"][0]["outdated"], false);
 }
+
+#[test]
+fn icons_survive_content_edits_and_are_exposed_in_lists() {
+    let dir = tempfile::Builder::new()
+        .prefix(".artifact-icons-")
+        .tempdir_in(std::env::current_dir().unwrap())
+        .unwrap();
+    let path = dir.path().join("issues.db");
+    let mut store = Store::open(&path).unwrap();
+    projects::seed(&path, &["named:Artifacts"]);
+    let created = run(
+        &mut store,
+        json!({"command":"create","title":"Icon","body":"Keep this","icon":"📝"}),
+    );
+    let id = &created["artifact"]["id"];
+    assert_eq!(created["artifact"]["icon"], "📝");
+    let edited = run(
+        &mut store,
+        json!({"command":"edit","id":id,"icon":"https://example.com/claude.png","if_version":1}),
+    );
+    assert_eq!(edited["artifact"]["body"], "Keep this");
+    let edited = run(
+        &mut store,
+        json!({"command":"edit","id":id,"title":"Renamed","if_version":2}),
+    );
+    assert_eq!(edited["artifact"]["icon"], "https://example.com/claude.png");
+    assert_eq!(
+        run(&mut store, json!({"command":"list"}))["artifacts"][0]["icon"],
+        edited["artifact"]["icon"]
+    );
+    let stale = store.execute(&request(json!({"action":"artifact","operation":{"command":"edit","id":id,"icon":"🔥","if_version":1}})));
+    assert!(stale.is_err());
+    let edited = run(
+        &mut store,
+        json!({"command":"edit","id":id,"icon":"","if_version":3}),
+    );
+    assert_eq!(edited["artifact"]["icon"], "");
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        run(&mut store, json!({"command":"view","id":id}))["artifact"]["icon"],
+        ""
+    );
+    for icon in [
+        "javascript:alert(1)",
+        "https://user:password@example.com/icon.png",
+        "bad\nicon",
+    ] {
+        let operation: hey_boss::artifacts::Operation = serde_json::from_value(
+            json!({"command":"create","title":"Invalid","body":"","icon":icon}),
+        )
+        .unwrap();
+        assert!(operation.validate().is_err());
+    }
+}

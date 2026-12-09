@@ -20,7 +20,7 @@ fn configured_artifact_publishers_track_manual_automatic_failed_and_uncertain_up
 set -eu
 root=$(dirname "$0")
 printf '%s\n' "$1" >> "$root/calls"
-if test "$1" != read; then test -f "$2"; cp "$2" "$root/upload.md"; printf '%s' "$3" > "$root/audience"; fi
+if test "$1" != read; then test -f "$2"; cp "$2" "$root/upload.md"; printf '%s' "$3" > "$root/audience"; printf '%s' "$4" > "$root/icon"; fi
 if test -f "$root/fail"; then echo 'Notion unavailable' >&2; exit 1; fi
 printf '{"id":"remote","url":"https://example.com/document","version":"v1"}'
 "#,
@@ -28,7 +28,7 @@ printf '{"id":"remote","url":"https://example.com/document","version":"v1"}'
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     let mut provider = json!({"command":script,"audience":"organization","content":"artifact","auto_sync":false,
-        "create":["create","{source}","{audience}"],"read":["read","{id}"],"update":["update","{source}","{audience}","{id}","{version}"],
+        "create":["create","{source}","{audience}","{icon}"],"read":["read","{id}"],"update":["update","{source}","{audience}","{icon}","{id}","{version}"],
         "fields":{"id":"/id","url":"/url","version":"/version"}});
     let mut page = provider.clone();
     page["content"] = json!("page");
@@ -79,7 +79,8 @@ printf '{"id":"remote","url":"https://example.com/document","version":"v1"}'
     let providers = run(json!({"command":"providers"}));
     assert_eq!(providers["providers"].as_array().unwrap().len(), 1);
     assert_eq!(providers["providers"][0]["auto_sync"], false);
-    let created = run(json!({"command":"create","title":"Plan","body":"First revision"}));
+    let created =
+        run(json!({"command":"create","title":"Plan","body":"First revision","icon":"📝"}));
     let id = created["artifact"]["id"].as_str().unwrap();
     assert_eq!(
         run(json!({"command":"share","id":id,"provider":"notion"}))["artifact"]["publications"][0]
@@ -94,6 +95,7 @@ printf '{"id":"remote","url":"https://example.com/document","version":"v1"}'
         fs::read_to_string(root.join("audience")).unwrap(),
         "organization"
     );
+    assert_eq!(fs::read_to_string(root.join("icon")).unwrap(), "📝");
     provider["audience"] = json!("private");
     fs::write(
         root.join("publishing.yaml"),
@@ -101,6 +103,7 @@ printf '{"id":"remote","url":"https://example.com/document","version":"v1"}'
     )
     .unwrap();
     let edited = run(json!({"command":"edit","id":id,"body":"Second revision","if_version":1}));
+    assert_eq!(edited["artifact"]["icon"], "📝");
     assert_eq!(edited["artifact"]["publications"][0]["synced"], false);
     assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "create\n");
     assert_eq!(
@@ -116,13 +119,19 @@ printf '{"id":"remote","url":"https://example.com/document","version":"v1"}'
         false
     );
     run(json!({"command":"share","id":id,"provider":"notion","auto_sync":true}));
-    let automatic = run(json!({"command":"edit","id":id,"title":"Renamed","if_version":2}));
+    let automatic = run(
+        json!({"command":"edit","id":id,"icon":"https://example.com/claude.png","if_version":2}),
+    );
     assert_eq!(automatic["artifact"]["publications"][0]["synced"], true);
+    assert_eq!(
+        fs::read_to_string(root.join("icon")).unwrap(),
+        "https://example.com/claude.png"
+    );
     assert_eq!(
         fs::read_to_string(root.join("calls")).unwrap(),
         "create\nupdate\nupdate\n"
     );
-    run(json!({"command":"edit","id":id,"title":"Renamed","if_version":3}));
+    run(json!({"command":"edit","id":id,"icon":"https://example.com/claude.png","if_version":3}));
     run(json!({"command":"comment","id":id,"body":"Comment only"}));
     assert_eq!(
         fs::read_to_string(root.join("calls")).unwrap(),

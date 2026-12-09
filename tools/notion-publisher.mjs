@@ -5,7 +5,10 @@ import {mkdtempSync, readFileSync, writeFileSync, rmSync} from 'node:fs';
 import {delimiter, dirname, join, resolve} from 'node:path';
 import {createHash} from 'node:crypto';
 
-const [operation, source, title, target, version, audience] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const iconIndex = args.indexOf('--icon');
+const icon = iconIndex < 0 ? '' : args.splice(iconIndex, 2)[1];
+const [operation, source, title, target, version, audience] = args;
 const id = operation === 'read' ? source : target;
 const sharing = (operation === 'create' ? target : audience) || 'private';
 const env = {...process.env, PATH: [process.env.PATH, dirname(process.execPath)].filter(Boolean).join(delimiter)};
@@ -45,7 +48,7 @@ try {
     // The artifact title is authoritative; avoid duplicating its matching first heading.
     if (body.split('\n')[0].replace(/^#\s+/, '').trim() === title.trim()) body = body.includes('\n') ? body.slice(body.indexOf('\n') + 1) : '';
     writeFileSync(path, `# ${title}\n\n${body}`);
-    result = wire('sync', path, ...(sharing === 'organization' ? ['--share-org'] : []));
+    result = wire('sync', path, ...(sharing === 'organization' ? ['--share-org'] : []), ...(icon ? ['--icon', icon] : []));
   }
   const url = notionURL(operation === 'create' ? result.remote : id);
   process.stdout.write(JSON.stringify({id:url, url, version:hash(markdown(result))}));
