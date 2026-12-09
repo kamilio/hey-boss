@@ -201,7 +201,7 @@ pub(super) fn run(
     let mut last_pull = Instant::now();
     if auto_pull {
         eprintln!(
-            "Auto-pull enabled: rebase {branch} every minute between batches, preserving local edits."
+            "Auto-pull enabled: rebase {branch} every five minutes between batches, preserving local edits."
         );
     }
     while !stop.load(Ordering::Relaxed) {
@@ -283,7 +283,7 @@ pub(super) fn run(
         }
         if check.elapsed() >= Duration::from_secs(60)
             || quiet_since.elapsed() >= quiet
-            || (auto_pull && last_pull.elapsed() >= Duration::from_secs(60))
+            || (auto_pull && last_pull.elapsed() >= Duration::from_secs(300))
         {
             check = Instant::now();
             let saved = call(options, Operation::View { id: name.into() }, None)?;
@@ -305,7 +305,7 @@ pub(super) fn run(
                 .or_else(|| saved["job"]["snapshot"]["definition"]["branch"].as_str())
                 .unwrap_or("main");
             let pull = auto_pull
-                && (last_pull.elapsed() >= Duration::from_secs(60)
+                && (last_pull.elapsed() >= Duration::from_secs(300)
                     || hey_boss::jobs::watch::git(
                         &session.root,
                         &["symbolic-ref", "--short", "HEAD"],

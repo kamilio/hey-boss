@@ -253,7 +253,7 @@ impl Session {
                     )));
                 }
                 eprintln!(
-                    "Auto-pull failed; still watching, retrying in one minute: {}",
+                    "Auto-pull failed; still watching, retrying in five minutes: {}",
                     String::from_utf8_lossy(&out.stderr).trim()
                 );
                 return Ok(false);

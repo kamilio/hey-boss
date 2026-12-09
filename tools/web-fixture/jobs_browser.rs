@@ -622,10 +622,10 @@ fn named_watch_cli_stops_without_scheduling_or_losing_its_prompt() {
             .unwrap(),
     );
     for message in [
-        "Auto-pull failed; still watching, retrying in one minute",
+        "Auto-pull failed; still watching, retrying in five minutes",
         "Updated main from upstream with rebase.",
     ] {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(80);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(320);
         while !fs::read_to_string(&log).unwrap().contains(message) {
             assert!(
                 watcher.0.try_wait().unwrap().is_none(),
