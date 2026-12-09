@@ -6,8 +6,7 @@ import {delimiter, dirname, join, resolve} from 'node:path';
 import {createHash} from 'node:crypto';
 
 const args = process.argv.slice(2);
-const iconIndex = args.indexOf('--icon');
-const icon = iconIndex < 0 ? '' : args.splice(iconIndex, 2)[1];
+const icon = args.at(-2) === '--icon' ? args.splice(-2)[1] : '';
 const [operation, source, title, target, version, audience] = args;
 const id = operation === 'read' ? source : target;
 const sharing = (operation === 'create' ? target : audience) || 'private';
