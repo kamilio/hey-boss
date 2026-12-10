@@ -126,6 +126,57 @@ pub struct Session {
     _lock: fs::File,
 }
 impl Session {
+    fn rebase_path(&self) -> Result<Option<PathBuf>> {
+        for operation in ["rebase-merge", "rebase-apply"] {
+            let path = PathBuf::from(git(
+                &self.root,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    operation,
+                ],
+            )?);
+            if path.is_dir() {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+    fn resolve_rebase(
+        &self,
+        branch: &str,
+        path: &Path,
+        resolve: &mut impl FnMut(&Path) -> Result<()>,
+    ) -> Result<()> {
+        if fs::read_to_string(path.join("head-name"))?.trim() != format!("refs/heads/{branch}") {
+            return Err(Error::conflict(
+                "The interrupted rebase belongs to another branch",
+            ));
+        }
+        let onto = fs::read_to_string(path.join("onto"))?;
+        eprintln!("Rebase needs conflict resolution; starting a local Codex agent.");
+        resolve(&self.root)?;
+        self.check_git_operation()?;
+        if git(&self.root, &["symbolic-ref", "--short", "HEAD"])? != branch
+            || git(
+                &self.root,
+                &["merge-base", "--is-ancestor", onto.trim(), "HEAD"],
+            )
+            .is_err()
+            || !git(
+                &self.root,
+                &["status", "--porcelain", "--untracked-files=normal"],
+            )?
+            .is_empty()
+        {
+            return Err(Error::conflict(
+                "The agent did not finish the rebase with a clean checkout on the updated branch",
+            ));
+        }
+        eprintln!("Rebase resolved.");
+        Ok(())
+    }
     fn check_git_operation(&self) -> Result<()> {
         for operation in [
             "rebase-merge",
@@ -217,10 +268,20 @@ impl Session {
         Ok(())
     }
     /// Fetch before moving files. Leave the checkout alone while a job is pending.
-    pub fn sync_branch(&self, branch: &str, pull: bool) -> Result<bool> {
+    pub fn sync_branch(
+        &self,
+        branch: &str,
+        pull: bool,
+        mut resolve: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<bool> {
         validate_branch(branch)?;
         if self.pending.is_some() {
             return Ok(false);
+        }
+        if pull && let Some(path) = self.rebase_path()? {
+            self.resolve_rebase(branch, &path, &mut resolve)?;
+            self.restore_edits()?;
+            return Ok(true);
         }
         self.restore_edits()?;
         self.check_git_operation()?;
@@ -362,7 +423,7 @@ impl Session {
                 eprintln!("Switched from {previous} to {branch}.");
             }
             if let Some(head) = &target {
-                git(
+                if let Err(error) = git(
                     &self.root,
                     &[
                         "-c",
@@ -371,7 +432,12 @@ impl Session {
                         "--no-autostash",
                         head,
                     ],
-                )?;
+                ) {
+                    let Some(path) = self.rebase_path()? else {
+                        return Err(error);
+                    };
+                    self.resolve_rebase(branch, &path, &mut resolve)?;
+                }
                 eprintln!("Updated {branch} from upstream with rebase.");
             }
             Ok(())
@@ -724,7 +790,11 @@ mod tests {
         git(checkout.path(), &["commit", "-am", "Local commit"]).unwrap();
         git(checkout.path(), &["config", "pull.ff", "only"]).unwrap();
         let session = Session::open(&checkout.path().join("docs")).unwrap();
-        assert!(session.sync_branch("main", true).unwrap());
+        assert!(
+            session
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
+                .unwrap()
+        );
         assert_eq!(
             git(checkout.path(), &["rev-parse", "HEAD^"]).unwrap(),
             upstream_head
@@ -742,7 +812,11 @@ mod tests {
             "local commit\n"
         );
         assert!(!session.dirty(&session.capture("machine").unwrap()).unwrap());
-        assert!(!session.sync_branch("main", true).unwrap());
+        assert!(
+            !session
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
+                .unwrap()
+        );
     }
     #[test]
     fn auto_pull_preserves_edits_and_waits_for_persisted_batches() {
@@ -756,7 +830,11 @@ mod tests {
         fs::write(checkout.path().join("new-file"), "untracked\n").unwrap();
         let staged = git(checkout.path(), &["diff", "--cached"]).unwrap();
         let unstaged = git(checkout.path(), &["diff"]).unwrap();
-        assert!(session.sync_branch("main", true).unwrap());
+        assert!(
+            session
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
+                .unwrap()
+        );
         assert_eq!(git(checkout.path(), &["diff", "--cached"]).unwrap(), staged);
         assert_eq!(git(checkout.path(), &["diff"]).unwrap(), unstaged);
         assert_eq!(
@@ -774,10 +852,18 @@ mod tests {
         fs::write(upstream.path().join("docs/a.md"), "next update\n").unwrap();
         git(upstream.path(), &["commit", "-am", "Next update"]).unwrap();
         let head = git(checkout.path(), &["rev-parse", "HEAD"]).unwrap();
-        assert!(!session.sync_branch("main", true).unwrap());
+        assert!(
+            !session
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
+                .unwrap()
+        );
         drop(session);
         let session = Session::open(&checkout.path().join("docs")).unwrap();
-        assert!(!session.sync_branch("main", true).unwrap());
+        assert!(
+            !session
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
+                .unwrap()
+        );
         assert_eq!(git(checkout.path(), &["rev-parse", "HEAD"]).unwrap(), head);
     }
     #[test]
@@ -806,7 +892,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(!session.sync_branch("main", true).unwrap());
+        assert!(
+            !session
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
+                .unwrap()
+        );
         assert_eq!(session.capture("machine").unwrap(), before);
         assert!(!session.dirty(&before).unwrap());
         assert!(session.pending.is_none());
@@ -820,7 +910,11 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(session.sync_branch("main", true).unwrap());
+        assert!(
+            session
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
+                .unwrap()
+        );
         assert_eq!(
             git(checkout.path(), &["rev-parse", "HEAD"]).unwrap(),
             git(upstream.path(), &["rev-parse", "HEAD"]).unwrap()
@@ -828,25 +922,143 @@ mod tests {
         assert!(!session.dirty(&session.capture("machine").unwrap()).unwrap());
     }
     #[test]
-    fn failed_rebase_restores_local_edits_and_original_commit() {
+    fn rebase_agent_resolves_successive_conflicts_before_restoring_local_edits() {
+        let (upstream, checkout) = pull_pair();
+        fs::write(upstream.path().join("docs/a.md"), "upstream version\n").unwrap();
+        git(upstream.path(), &["commit", "-am", "Upstream update"]).unwrap();
+        let onto = git(upstream.path(), &["rev-parse", "HEAD"]).unwrap();
+        for version in ["first", "second"] {
+            fs::write(
+                checkout.path().join("docs/a.md"),
+                format!("local {version}\n"),
+            )
+            .unwrap();
+            git(checkout.path(), &["commit", "-am", version]).unwrap();
+        }
+        fs::write(checkout.path().join("other"), "staged\n").unwrap();
+        git(checkout.path(), &["add", "other"]).unwrap();
+        fs::write(checkout.path().join("other"), "unstaged\n").unwrap();
+        fs::write(checkout.path().join("new-file"), "untracked\n").unwrap();
+        let staged = git(checkout.path(), &["diff", "--cached"]).unwrap();
+        let unstaged = git(checkout.path(), &["diff"]).unwrap();
+        let session = Session::open(&checkout.path().join("docs")).unwrap();
+        let mut calls = 0;
+        assert!(
+            session
+                .sync_branch("main", true, |root| {
+                    calls += 1;
+                    assert_eq!(root, session.root);
+                    assert!(!root.join("new-file").exists());
+                    assert!(Session::open(root).is_err());
+                    for version in ["first", "second"] {
+                        assert!(!git(root, &["ls-files", "--unmerged"])?.is_empty());
+                        fs::write(
+                            root.join("docs/a.md"),
+                            format!("upstream version\nlocal {version}\n"),
+                        )?;
+                        git(root, &["add", "docs/a.md"])?;
+                        let continued =
+                            git(root, &["-c", "core.editor=true", "rebase", "--continue"]);
+                        if version == "first" {
+                            assert!(continued.is_err());
+                        } else {
+                            continued?;
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(
+            git(checkout.path(), &["rev-parse", "HEAD~2"]).unwrap(),
+            onto
+        );
+        assert_eq!(git(checkout.path(), &["diff", "--cached"]).unwrap(), staged);
+        assert_eq!(git(checkout.path(), &["diff"]).unwrap(), unstaged);
+        assert_eq!(
+            fs::read_to_string(checkout.path().join("new-file")).unwrap(),
+            "untracked\n"
+        );
+        assert!(git(checkout.path(), &["stash", "list"]).unwrap().is_empty());
+        assert!(!session.state.join("saved-edits.json").exists());
+        assert!(
+            !session
+                .sync_branch("main", true, |_| panic!("Already updated"))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn restart_resolves_interrupted_rebase_before_restoring_saved_edits() {
         let (upstream, checkout) = pull_pair();
         fs::write(upstream.path().join("docs/a.md"), "upstream version\n").unwrap();
         git(upstream.path(), &["commit", "-am", "Upstream update"]).unwrap();
         fs::write(checkout.path().join("docs/a.md"), "local version\n").unwrap();
         git(checkout.path(), &["commit", "-am", "Local update"]).unwrap();
-        fs::write(checkout.path().join("other"), "unsaved edit\n").unwrap();
+        fs::write(checkout.path().join("other"), "saved edit\n").unwrap();
+        git(checkout.path(), &["stash", "push", "-m", "watch restart"]).unwrap();
         let session = Session::open(checkout.path()).unwrap();
-        let before = session.capture("machine").unwrap();
+        session
+            .write_saved_edits(&SavedEdits {
+                message: "watch restart".into(),
+                oid: Some(git(checkout.path(), &["rev-parse", "refs/stash"]).unwrap()),
+                restoring: false,
+            })
+            .unwrap();
+        git(checkout.path(), &["fetch", "elsewhere"]).unwrap();
+        assert!(git(checkout.path(), &["rebase", "elsewhere/main"]).is_err());
+        drop(session);
+        let session = Session::open(checkout.path()).unwrap();
         assert!(
             session
-                .sync_branch("main", true)
-                .unwrap_err()
-                .message
-                .contains("local edits were preserved")
+                .sync_branch("release/docs", true, |_| panic!("Wrong branch"))
+                .is_err()
         );
-        assert_eq!(session.capture("machine").unwrap(), before);
-        session.check_git_operation().unwrap();
-        assert!(git(checkout.path(), &["stash", "list"]).unwrap().is_empty());
+        assert!(
+            session
+                .sync_branch("main", true, |root| {
+                    fs::write(root.join("docs/a.md"), "upstream and local version\n")?;
+                    git(root, &["add", "docs/a.md"])?;
+                    git(root, &["-c", "core.editor=true", "rebase", "--continue"])?;
+                    Ok(())
+                })
+                .unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(checkout.path().join("other")).unwrap(),
+            "saved edit\n"
+        );
+        assert!(session.capture("machine").is_ok());
+        assert!(!session.state.join("saved-edits.json").exists());
+    }
+
+    #[test]
+    fn failed_rebase_restores_local_edits_and_original_commit() {
+        for outcome in ["failed", "unfinished", "aborted"] {
+            let (upstream, checkout) = pull_pair();
+            fs::write(upstream.path().join("docs/a.md"), "upstream version\n").unwrap();
+            git(upstream.path(), &["commit", "-am", "Upstream update"]).unwrap();
+            fs::write(checkout.path().join("docs/a.md"), "local version\n").unwrap();
+            git(checkout.path(), &["commit", "-am", "Local update"]).unwrap();
+            fs::write(checkout.path().join("other"), "unsaved edit\n").unwrap();
+            let session = Session::open(checkout.path()).unwrap();
+            let before = session.capture("machine").unwrap();
+            assert!(
+                session
+                    .sync_branch("main", true, |root| match outcome {
+                        "failed" => Err(Error::conflict("Resolver failed")),
+                        "aborted" => git(root, &["rebase", "--abort"]).map(|_| ()),
+                        _ => Ok(()),
+                    })
+                    .unwrap_err()
+                    .message
+                    .contains("local edits were preserved")
+            );
+            assert_eq!(session.capture("machine").unwrap(), before);
+            session.check_git_operation().unwrap();
+            assert!(git(checkout.path(), &["stash", "list"]).unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -863,7 +1075,11 @@ mod tests {
         fs::write(upstream.path().join("docs/a.md"), "new main\n").unwrap();
         git(upstream.path(), &["commit", "-am", "Main update"]).unwrap();
         let session = Session::open(checkout.path()).unwrap();
-        assert!(session.sync_branch("main", true).unwrap());
+        assert!(
+            session
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
+                .unwrap()
+        );
         assert_eq!(
             git(checkout.path(), &["symbolic-ref", "--short", "HEAD"]).unwrap(),
             "main"
@@ -897,7 +1113,7 @@ mod tests {
         let session = Session::open(checkout.path()).unwrap();
         assert!(
             session
-                .sync_branch("main", true)
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
                 .unwrap_err()
                 .message
                 .contains("preserved in Git stash")
@@ -916,7 +1132,11 @@ mod tests {
         let status = git(checkout.path(), &["status", "--porcelain"]).unwrap();
         drop(session);
         let session = Session::open(checkout.path()).unwrap();
-        assert!(session.sync_branch("main", true).is_err());
+        assert!(
+            session
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
+                .is_err()
+        );
         assert_eq!(
             git(checkout.path(), &["status", "--porcelain"]).unwrap(),
             status
@@ -944,7 +1164,11 @@ mod tests {
         .unwrap();
         drop(session);
         let session = Session::open(checkout.path()).unwrap();
-        assert!(!session.sync_branch("main", true).unwrap());
+        assert!(
+            !session
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
+                .unwrap()
+        );
         assert_eq!(
             fs::read_to_string(checkout.path().join("other")).unwrap(),
             "interrupted edit\n"
@@ -977,7 +1201,13 @@ mod tests {
         )
         .unwrap();
         let session = Session::open(checkout.path()).unwrap();
-        assert!(session.sync_branch("release/docs", true).unwrap());
+        assert!(
+            session
+                .sync_branch("release/docs", true, |_| Err(Error::conflict(
+                    "Resolver failed"
+                )))
+                .unwrap()
+        );
         assert_eq!(
             git(checkout.path(), &["symbolic-ref", "--short", "HEAD"]).unwrap(),
             "release/docs"
@@ -1000,7 +1230,7 @@ mod tests {
         let before = session.capture("machine").unwrap();
         assert!(
             session
-                .sync_branch("main", true)
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
                 .unwrap_err()
                 .message
                 .contains("ignored path")
@@ -1029,10 +1259,18 @@ mod tests {
         fs::write(checkout.path().join("other"), "local edit\n").unwrap();
         let session = Session::open(checkout.path()).unwrap();
         let before = session.capture("machine").unwrap();
-        assert!(session.sync_branch("main", true).is_err());
+        assert!(
+            session
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
+                .is_err()
+        );
         assert_eq!(session.capture("machine").unwrap(), before);
         assert!(git(checkout.path(), &["stash", "list"]).unwrap().is_empty());
-        assert!(session.sync_branch("missing", true).is_err());
+        assert!(
+            session
+                .sync_branch("missing", true, |_| panic!("Unexpected rebase conflict"))
+                .is_err()
+        );
         assert_eq!(session.capture("machine").unwrap(), before);
         drop(upstream);
     }
@@ -1044,7 +1282,11 @@ mod tests {
         git(upstream.path(), &["commit", "-m", "New file"]).unwrap();
         fs::write(checkout.path().join("new-file"), "local data\n").unwrap();
         let session = Session::open(checkout.path()).unwrap();
-        assert!(session.sync_branch("main", true).is_err());
+        assert!(
+            session
+                .sync_branch("main", true, |_| panic!("Unexpected rebase conflict"))
+                .is_err()
+        );
         assert_eq!(
             fs::read_to_string(checkout.path().join("new-file")).unwrap(),
             "remote data\n"

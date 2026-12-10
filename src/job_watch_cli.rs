@@ -1,4 +1,5 @@
 use super::*;
+use hey_boss::agent_runtime::{AgentSession, Event, Launch, Provider, TurnStatus};
 use hey_boss::jobs::watch::{PROMPT, Session};
 use notify::{RecursiveMode, Watcher};
 use std::{
@@ -67,6 +68,49 @@ fn read_prompt(mut input: impl BufRead, mut output: impl Write) -> Result<String
     } else {
         text.trim().into()
     })
+}
+
+fn resolve_rebase(root: &Path, stop: &AtomicBool) -> Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(Error::conflict("Stopped before rebase recovery"));
+    }
+    let mut agent = AgentSession::launch(Launch {
+        codex_execution: Default::default(),
+        provider: Provider::Codex,
+        model: None,
+        binary: None,
+        cwd: root.into(),
+        resume: None,
+        env: [("GIT_EDITOR".into(), "true".into())].into(),
+        output_schema: None,
+    })?;
+    let result = (|| {
+        agent.prompt(include_str!("jobs/watch_rebase.md"), None)?;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(Error::conflict("Stopped rebase recovery"));
+            }
+            match agent.receive(Duration::from_millis(250))? {
+                Some(Event::Session(session)) => eprintln!("Rebase agent · {}", session.id),
+                Some(Event::Message { role, text }) if role == "assistant" => eprintln!("{text}"),
+                Some(Event::TurnCompleted { status, output, .. }) => {
+                    return if status == TurnStatus::Completed {
+                        Ok(())
+                    } else {
+                        Err(Error::conflict(format!("Rebase agent stopped: {output}")))
+                    };
+                }
+                Some(Event::Approval { .. } | Event::Input { .. }) => {
+                    return Err(Error::conflict(
+                        "Rebase agent needs input; inspect its session",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    })();
+    agent.stop()?;
+    result
 }
 
 pub(super) fn run(
@@ -168,11 +212,11 @@ pub(super) fn run(
     let branch = branch_override
         .or_else(|| definition["job"]["snapshot"]["definition"]["branch"].as_str())
         .unwrap_or("main");
-    session.sync_branch(branch, auto_pull)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     ctrlc::set_handler(move || stopped.store(true, Ordering::Relaxed))
         .map_err(|e| Error::invalid(e.to_string()))?;
+    session.sync_branch(branch, auto_pull, |root| resolve_rebase(root, &stop))?;
     let (tx, rx) = mpsc::sync_channel(256);
     let overflow = Arc::new(AtomicBool::new(false));
     let lost = overflow.clone();
@@ -313,7 +357,7 @@ pub(super) fn run(
             if pull {
                 last_pull = Instant::now();
             }
-            if session.sync_branch(branch, pull)? {
+            if session.sync_branch(branch, pull, |root| resolve_rebase(root, &stop))? {
                 observed = session.capture(&machine)?.tree;
                 quiet_since = Instant::now();
             }

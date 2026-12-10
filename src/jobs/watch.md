@@ -1,1 +1,1 @@
-Commit the changes in place.
+Commit and push the changes in this directory, open or update a PR, and enable auto-merge. Fix blocking checks, conflicts, and review feedback until it merges; complete the whole workflow without user supervision. Follow repository instructions and run relevant checks. If the repository requires direct pushes to main, do that instead.
