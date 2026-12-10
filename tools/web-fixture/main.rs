@@ -17,6 +17,8 @@ mod archive;
 #[cfg(test)]
 mod browser;
 mod retained_attempt;
+#[cfg(test)]
+mod watch_terminal;
 
 mod controls;
 mod desktop;

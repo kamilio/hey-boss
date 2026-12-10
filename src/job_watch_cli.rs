@@ -237,6 +237,20 @@ pub(super) fn run(
         cwd.display(),
         quiet.as_secs()
     );
+    let requested = Arc::new(AtomicBool::new(false));
+    if io::stdin().is_terminal() {
+        eprintln!("Press Enter to run the current changes now.");
+        let requested = requested.clone();
+        std::thread::spawn(move || {
+            for line in io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    requested.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    let mut run_now = false;
     let mut quiet_since = Instant::now();
     let mut check = Instant::now() - Duration::from_secs(60);
     let mut observed = session.capture(&machine)?.tree;
@@ -265,6 +279,12 @@ pub(super) fn run(
         if changed {
             quiet_since = Instant::now();
             events_since_scan = true;
+        }
+        if requested.swap(false, Ordering::Relaxed) {
+            run_now = true;
+            if session.pending.is_some() {
+                eprintln!("An agent is already running; remaining changes will run next.");
+            }
         }
         if let Some(mut pending) = session.pending.clone() {
             if pending.run.is_none() {
@@ -325,7 +345,8 @@ pub(super) fn run(
             }
             continue;
         }
-        if check.elapsed() >= Duration::from_secs(60)
+        if run_now
+            || check.elapsed() >= Duration::from_secs(60)
             || quiet_since.elapsed() >= quiet
             || (auto_pull && last_pull.elapsed() >= Duration::from_secs(300))
         {
@@ -370,14 +391,19 @@ pub(super) fn run(
                 }
             }
             events_since_scan = false;
-            if quiet_since.elapsed() >= quiet && session.dirty(&batch)? {
+            if (run_now || quiet_since.elapsed() >= quiet) && session.dirty(&batch)? {
                 let verify = session.capture(&machine)?;
                 if verify != batch {
                     quiet_since = Instant::now();
                     continue;
                 }
                 session.begin(name, batch)?;
-            } else if quiet_since.elapsed() >= quiet {
+                run_now = false;
+            } else if run_now || quiet_since.elapsed() >= quiet {
+                if run_now {
+                    eprintln!("No changes to run. Still watching.");
+                }
+                run_now = false;
                 quiet_since = Instant::now();
             }
         }

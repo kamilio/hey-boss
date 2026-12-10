@@ -123,7 +123,9 @@ For a live log in scripts, use `hey-boss workers watch --json --count 3` for thr
 Native macOS notifications and questions for coding agents. Short updates stack by project; Read update opens a Markdown preview. Rust library and CLI, Swift/AppKit daemon, SQLite history. No Python or Electron.
 
 `hey-boss job watch NAME` runs the saved prompt in the watched directory after
-five quiet minutes, one job at a time. The default prompt commits and pushes changes,
+five quiet minutes, one job at a time. Press Enter in the terminal to run the
+current changes immediately; during a run, Enter queues remaining changes next.
+The default prompt commits and pushes changes,
 opens or updates a PR, enables auto-merge, and handles blockers until it merges.
 Repositories that require direct pushes to main use that workflow instead.
 Auto-pull runs between jobs; existing jobs keep their saved prompts.
