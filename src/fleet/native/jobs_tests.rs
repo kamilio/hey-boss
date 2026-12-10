@@ -676,7 +676,7 @@ fn companion_sync_preserves_snapshot_exact_model_and_terminal_ack() {
     assert!(terminal.session_id.is_some());
     acknowledge(&companion.ctx, &pending).unwrap();
     assert_eq!(
-        reports(&companion.ctx).unwrap().len(),
+        reports(&companion.ctx.db().unwrap(), "test").unwrap().len(),
         1,
         "stale pending acknowledgement must not hide completion"
     );
@@ -708,7 +708,11 @@ fn companion_sync_preserves_snapshot_exact_model_and_terminal_ack() {
         0
     );
     acknowledge(&companion.ctx, &terminal).unwrap();
-    assert!(reports(&companion.ctx).unwrap().is_empty());
+    assert!(
+        reports(&companion.ctx.db().unwrap(), "test")
+            .unwrap()
+            .is_empty()
+    );
     receive(&companion.ctx, &dispatch, MARKDOWN).unwrap();
     execute(&companion.ctx, &dispatch).unwrap();
     assert_eq!(
@@ -1276,13 +1280,13 @@ fn all_machines_launches_one_real_session_per_machine_and_never_replays() {
         );
         receive(ctx, &dispatch, MARKDOWN).unwrap();
         execute(ctx, &dispatch).unwrap();
-        let saved = reports(ctx).unwrap();
+        let saved = reports(&ctx.db().unwrap(), "test").unwrap();
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].state, "succeeded");
         assert!(saved[0].session_id.is_some());
         let before = saved[0].clone();
         execute(ctx, &dispatch).unwrap();
-        assert_eq!(reports(ctx).unwrap()[0], before);
+        assert_eq!(reports(&ctx.db().unwrap(), "test").unwrap()[0], before);
         supervisor
             .store
             .accept_job_report(&ctx.node, &before)
@@ -1413,7 +1417,11 @@ fn script_runs_in_checkout_and_keeps_output_after_worker_stops() {
         handle.join().unwrap();
     }
     // Lost acknowledgements retransmit the same page; stale acks must never skip a page.
-    while let Some(report) = reports(&f.ctx).unwrap().into_iter().next() {
+    while let Some(report) = reports(&f.ctx.db().unwrap(), "test")
+        .unwrap()
+        .into_iter()
+        .next()
+    {
         for _ in 0..2 {
             assert!(f.store.accept_job_report(&f.ctx.node, &report).unwrap());
         }
@@ -1739,7 +1747,7 @@ fn checkout_runs_scheduled_script_without_task_workers() {
     reconcile(&f.ctx).unwrap();
     let started = Instant::now();
     loop {
-        if let Some(report) = reports(&f.ctx)
+        if let Some(report) = reports(&f.ctx.db().unwrap(), "test")
             .unwrap()
             .into_iter()
             .find(|r| r.run_id == run && r.state == "succeeded")
@@ -2106,4 +2114,87 @@ printf 'newer edit\n' >> note.md
         assert!(source.dirty(&next).unwrap());
         batch = next;
     }
+}
+
+#[test]
+fn report_log_batches_rotate_past_live_jobs_and_retry_unacknowledged_reports() {
+    let db = crate::database::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE fleet_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE local_job_executions(run_id TEXT PRIMARY KEY,report TEXT NOT NULL,acknowledged INTEGER NOT NULL DEFAULT 0);").unwrap();
+    for index in 0..12 {
+        let report = Report {
+            run_id: format!("report-{index}"),
+            generation: 1,
+            state: if index == 8 { "succeeded" } else { "running" }.into(),
+            session_id: None,
+            cwd: None,
+            started_at: Some(1),
+            finished_at: (index == 8).then_some(2),
+            reason: None,
+            log: (index != 10).then(|| crate::jobs::execution::LogChunk {
+                offset: 0,
+                output: "x".repeat(65536),
+                next: Some(65536),
+            }),
+            result: None,
+        };
+        db.execute(
+            "INSERT INTO local_job_executions(run_id,report,acknowledged) VALUES(?1,?2,?3)",
+            params![
+                report.run_id,
+                serde_json::to_string(&report).unwrap(),
+                index == 11
+            ],
+        )
+        .unwrap();
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        let batch = reports(&db, "test").unwrap();
+        // A local scheduler must not consume the remote transport's next batch.
+        for _ in 0..4 {
+            reports(&db, "local").unwrap();
+        }
+        assert_eq!(batch.iter().filter(|r| r.log.is_some()).count(), 8);
+        assert!(
+            batch.iter().any(|r| r.run_id == "report-10"),
+            "metadata is not gated by log transfer"
+        );
+        assert!(!batch.iter().any(|r| r.run_id == "report-11"));
+        assert!(
+            batch
+                .iter()
+                .filter_map(|r| r.log.as_ref())
+                .all(|log| log.output.len() == 65536 && log.next == Some(65536))
+        );
+        seen.extend(batch.into_iter().map(|r| r.run_id));
+    }
+    assert_eq!(
+        seen.len(),
+        11,
+        "eight live jobs cannot hide later terminal or live reports"
+    );
+    // A lost response must be retried, without changing its saved log page.
+    let retry = (0..2)
+        .flat_map(|_| reports(&db, "test").unwrap())
+        .find(|r| r.run_id == "report-8")
+        .unwrap();
+    assert_eq!(retry.state, "succeeded");
+    assert_eq!(retry.log.unwrap().offset, 0);
+    db.execute(
+        "UPDATE local_job_executions SET acknowledged=1 WHERE run_id='report-8'",
+        [],
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert!(
+            !reports(&db, "test")
+                .unwrap()
+                .iter()
+                .any(|r| r.run_id == "report-8")
+        );
+    }
+    // Deletion or a cursor beyond the current tail must wrap to retained rows.
+    replica::state_set(&db, "job_report_cursor_test", &json!(999)).unwrap();
+    assert_eq!(reports(&db, "test").unwrap()[0].run_id, "report-0");
 }
