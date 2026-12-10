@@ -55,7 +55,9 @@ For `config.yaml`, the default encrypted store is `config.claude.json`, with a p
 
 Access tokens are cached in memory. Active traffic revalidates the proxy-owned files in the background after 250 ms; file errors invalidate cached credentials. After two seconds without successful validation, requests revalidate before using the token, including the first request after idle time. HTTP 401 invalidates the rejected token immediately. Cold reads, decryption and durable saves run outside the async request workers.
 
-The proxy refreshes near expiry, saves rotated tokens atomically, and locks across processes to prevent two refreshes using the same token. Refresh work finishes its durable save even if the requesting client disconnects. Transient refresh failures back off. If authorization is revoked, run `hey-proxy claude-login` again. Login replaces only the proxy's own credentials.
+The proxy refreshes near expiry, saves rotated tokens atomically, and locks across processes to prevent two refreshes using the same token. Refresh work finishes its durable save even if the requesting client disconnects. Temporary failures honor `Retry-After`; rejected credentials and exchanges with an unknown outcome stop refreshing until a new login. This state survives restarts. Clients receive an authentication error for an invalid login, or a retry delay for temporary failures, rather than a generic cooldown. Error details are limited to recognized categories; provider response text is never retained.
+
+Browser logins can expire even while used regularly. The proxy records Claude's reported refresh-token expiry, preserves it across refreshes, and prints the deadline after login when available. Run `hey-proxy claude-login` again when it expires. Login replaces only the proxy's own credentials.
 
 Optional provider settings:
 

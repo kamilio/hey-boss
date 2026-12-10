@@ -629,3 +629,57 @@ async fn usage_without_a_configured_provider_is_disabled_not_zero() {
     assert!(usage.reading.updated_at.is_none());
     task.abort();
 }
+
+#[tokio::test]
+async fn oauth_failures_report_authentication_or_retry_delay() {
+    use crate::claude_auth::RefreshError;
+    for (error, status, kind) in [
+        (
+            RefreshError::Expired,
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            RefreshError::AccountOnHold,
+            StatusCode::FORBIDDEN,
+            "permission_error",
+        ),
+        (
+            RefreshError::RateLimited {
+                retry_at: crate::claude_auth::now() + 120,
+            },
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), "http://127.0.0.1:1");
+        let tokens = serde_json::from_value(json!({
+            "access_token":"sk-ant-oat01-synthetic", "refresh_token":"synthetic-refresh",
+            "expires_at":crate::claude_auth::now()+3600, "refresh_error":error
+        }))
+        .unwrap();
+        crate::claude_auth::save(&dir.path().join("claude.json"), &tokens).unwrap();
+        let (url, proxy_task) = serve(router(config).unwrap()).await;
+        let response = reqwest::Client::new()
+            .post(format!("{url}/v1/messages"))
+            .body(input(false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            let seconds: u64 = response.headers()[header::RETRY_AFTER]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((119..=120).contains(&seconds));
+        } else {
+            assert!(!response.headers().contains_key(header::RETRY_AFTER));
+        }
+        let value: Value = response.json().await.unwrap();
+        assert_eq!(value["error"]["type"], kind);
+        proxy_task.abort();
+    }
+}

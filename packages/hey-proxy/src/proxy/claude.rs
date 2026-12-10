@@ -154,6 +154,20 @@ pub(super) fn is_path(path: &str) -> bool {
         "/v1/messages" | "/v1/messages/count_tokens"
     )
 }
+
+pub(super) fn auth_error(error: &anyhow::Error) -> Response {
+    let failure = error.downcast_ref::<crate::claude_auth::RefreshError>();
+    let status = failure
+        .map(|e| e.status())
+        .unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    let mut response = messages::error(status, &error.to_string());
+    if let Some(seconds) = failure.and_then(|e| e.retry_after()) {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, seconds.to_string().parse().unwrap());
+    }
+    response
+}
 fn request_headers(mut headers: HeaderMap) -> HeaderMap {
     clean_headers(&mut headers);
     // Preserve Claude Code's feature headers and user agent, but never pass local credentials.
@@ -300,7 +314,7 @@ pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
         match result {
             Ok(token) => token,
             Err(error) => {
-                return messages::error(StatusCode::SERVICE_UNAVAILABLE, &error.to_string());
+                return auth_error(&error);
             }
         }
     };
@@ -334,7 +348,7 @@ pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
             )
             .await
             {
-                return messages::error(StatusCode::SERVICE_UNAVAILABLE, &error.to_string());
+                return auth_error(&error);
             }
         }
         let mut attempt = logs::Attempt::new(proxy.service.logs.clone(), proxy.log_id, "claude");
@@ -389,7 +403,7 @@ pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
             token = match result {
                 Ok(token) => token,
                 Err(error) => {
-                    return messages::error(StatusCode::SERVICE_UNAVAILABLE, &error.to_string());
+                    return auth_error(&error);
                 }
             };
             proxy.service.logs.retries(proxy.log_id, 1);

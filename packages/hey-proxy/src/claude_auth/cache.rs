@@ -73,6 +73,13 @@ impl Cache {
             });
         }
         match &entry.tokens {
+            // A background read can see another process's in-flight marker.
+            // Wait on its store lock before treating that outcome as permanent.
+            Ok(tokens) if tokens.refresh_error == Some(RefreshError::OutcomeUnknown) => None,
+            Ok(tokens) if tokens.refresh_error.is_some() => {
+                let error = tokens.refresh_error.unwrap();
+                (error.retry_after() != Some(0)).then(|| Err(error.into()))
+            }
             Ok(tokens) if tokens.expires_at > now().saturating_add(60) => {
                 Some(Ok(tokens.access_token.clone()))
             }
@@ -143,6 +150,8 @@ mod tests {
             access_token: "sk-ant-oat01-old".into(),
             refresh_token: "old".into(),
             expires_at: now() + 3600,
+            refresh_expires_at: None,
+            refresh_error: None,
         };
         cache.store(path.clone(), &old);
         let version = cache.0.lock().unwrap().version;
@@ -180,6 +189,8 @@ mod tests {
             access_token: "sk-ant-oat01-synthetic".into(),
             refresh_token: "synthetic".into(),
             expires_at: now() + 3600,
+            refresh_expires_at: None,
+            refresh_error: None,
         };
         cache.store(path.clone(), &tokens);
         cache.0.lock().unwrap().entry.as_mut().unwrap().checked = Instant::now() - MAX_AGE;
@@ -212,5 +223,38 @@ mod tests {
         for token in futures_util::future::join_all(calls).await {
             assert_eq!(token.unwrap(), first);
         }
+    }
+    #[tokio::test]
+    async fn cached_failure_recovers_after_login_and_inflight_marker_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claude.json");
+        super::super::tests::fixture(&path, now() + 3600);
+        let mut tokens = load(&path).unwrap();
+        let cache = Arc::new(Cache::default());
+        tokens.refresh_error = Some(RefreshError::OutcomeUnknown);
+        cache.store(path.clone(), &tokens);
+        assert!(cache.get(&path, None).is_none());
+        tokens.refresh_error = Some(RefreshError::Expired);
+        cache.store(path.clone(), &tokens);
+        assert_eq!(
+            cache
+                .get(&path, None)
+                .unwrap()
+                .unwrap_err()
+                .downcast_ref::<RefreshError>(),
+            Some(&RefreshError::Expired)
+        );
+        cache.0.lock().unwrap().entry.as_mut().unwrap().checked = Instant::now() - REFRESH_AFTER;
+        assert!(cache.get(&path, None).unwrap().is_err());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if cache.get(&path, None).is_some_and(|result| result.is_ok()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

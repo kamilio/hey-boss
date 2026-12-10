@@ -11,6 +11,8 @@ pub(crate) fn fixture(path: &Path, expires_at: u64) {
             access_token: "sk-ant-oat01-synthetic-old".into(),
             refresh_token: "synthetic-refresh-old".into(),
             expires_at,
+            refresh_expires_at: None,
+            refresh_error: None,
         },
     )
     .unwrap();
@@ -25,6 +27,8 @@ pub(crate) fn console_fixture(path: &Path, workspace: &str, expires_at: u64) {
             access_token: "sk-ant-oat01-synthetic-console".into(),
             refresh_token: "synthetic-console-refresh".into(),
             expires_at,
+            refresh_expires_at: None,
+            refresh_error: None,
         },
     )
     .unwrap();
@@ -364,4 +368,237 @@ async fn refresh_errors_are_redacted_and_backed_off_without_damaging_store() {
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(load(&path).unwrap().refresh_token, "synthetic-refresh-old");
     server.abort();
+}
+
+#[tokio::test]
+async fn terminal_failures_survive_restart_and_login_clears_them() {
+    for (body, expected) in [
+        (
+            json!({"error":"invalid_grant","error_description":"Refresh token expired"}),
+            RefreshError::Expired,
+        ),
+        (
+            json!({"error":"invalid_grant","error_description":"account_on_hold"}),
+            RefreshError::AccountOnHold,
+        ),
+        (
+            json!({"error":"invalid_grant","error_description":"synthetic-refresh-old"}),
+            RefreshError::Invalid,
+        ),
+        (
+            json!({"error":"synthetic-refresh-old"}),
+            RefreshError::Rejected,
+        ),
+    ] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let app = Router::new().route(
+            "/token",
+            post(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let body = body.clone();
+                async move { (axum::http::StatusCode::BAD_REQUEST, Json(body)) }
+            }),
+        );
+        let (url, server) = serve(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claude.json");
+        fixture(&path, 1);
+        for _ in 0..3 {
+            let error = TokenManager::default()
+                .obtain(&path, &client(), None, Some(&url))
+                .await
+                .unwrap_err();
+            assert_eq!(error.downcast_ref::<RefreshError>(), Some(&expected));
+            assert!(!error.to_string().contains("synthetic-refresh-old"));
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(load(&path).unwrap().refresh_error, Some(expected));
+        fixture(&path, now() + 3600);
+        assert!(
+            TokenManager::default()
+                .token(&path, &client())
+                .await
+                .is_ok()
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn retry_after_survives_other_accounts_and_restart_then_allows_recovery() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let app = Router::new().route("/token", post(move || {
+        let call = calls.fetch_add(1, Ordering::SeqCst);
+        async move {
+            use axum::response::IntoResponse;
+            if call == 0 {
+                (axum::http::StatusCode::TOO_MANY_REQUESTS, [("retry-after", "120")], "private").into_response()
+            } else {
+                Json(json!({"access_token":"sk-ant-oat01-new","refresh_token":"new-refresh","expires_in":3600})).into_response()
+            }
+        }
+    }));
+    let (url, server) = serve(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("claude.json");
+    let other = dir.path().join("other.json");
+    fixture(&path, 1);
+    fixture(&other, now() + 3600);
+    let manager = TokenManager::default();
+    let error = manager
+        .obtain(&path, &client(), None, Some(&url))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<RefreshError>(),
+        Some(RefreshError::RateLimited { .. })
+    ));
+    assert!(
+        (119..=120).contains(
+            &error
+                .downcast_ref::<RefreshError>()
+                .unwrap()
+                .retry_after()
+                .unwrap()
+        )
+    );
+    manager.token(&other, &client()).await.unwrap();
+    assert!(
+        manager
+            .obtain(&path, &client(), None, Some(&url))
+            .await
+            .is_err()
+    );
+    assert!(
+        TokenManager::default()
+            .obtain(&path, &client(), None, Some(&url))
+            .await
+            .is_err()
+    );
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let mut tokens = load(&path).unwrap();
+    tokens.refresh_error = Some(RefreshError::RateLimited {
+        retry_at: now() - 1,
+    });
+    save(&path, &tokens).unwrap();
+    assert_eq!(
+        TokenManager::default()
+            .obtain(&path, &client(), None, Some(&url))
+            .await
+            .unwrap(),
+        "sk-ant-oat01-new"
+    );
+    assert!(load(&path).unwrap().refresh_error.is_none());
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn malformed_success_and_interrupted_refresh_are_not_replayed() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let calls = count.clone();
+    let app = Router::new().route(
+        "/token",
+        post(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { "not JSON: synthetic-refresh-old" }
+        }),
+    );
+    let (url, server) = serve(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("claude.json");
+    fixture(&path, 1);
+    for _ in 0..2 {
+        let error = TokenManager::default()
+            .obtain(&path, &client(), None, Some(&url))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<RefreshError>(),
+            Some(&RefreshError::OutcomeUnknown)
+        );
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    // This is also the durable state left by a process exit during the exchange.
+    assert_eq!(
+        load(&path).unwrap().refresh_error,
+        Some(RefreshError::OutcomeUnknown)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn refresh_records_login_expiry_and_preserves_it_when_omitted() {
+    let app = Router::new().route("/token", post(|| async {
+        Json(json!({"access_token":"sk-ant-oat01-new","refresh_token":"new-refresh","expires_in":3600,
+            "refresh_token_expires_in":"86400"}))
+    }));
+    let (url, server) = serve(app).await;
+    let tokens = exchange(&client(), &url, json!({"client_id":CLIENT_ID}), None)
+        .await
+        .unwrap();
+    assert!((now() + 86399..=now() + 86400).contains(&tokens.refresh_expires_at.unwrap()));
+    server.abort();
+    let app = Router::new().route(
+        "/token",
+        post(|| async { Json(json!({"access_token":"sk-ant-oat01-newer","expires_in":3600})) }),
+    );
+    let (url, server) = serve(app).await;
+    let refreshed = exchange(
+        &client(),
+        &url,
+        json!({"client_id":CLIENT_ID}),
+        Some(&tokens),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refreshed.refresh_expires_at, tokens.refresh_expires_at);
+    let new_login = exchange(&client(), &url, json!({"client_id":CLIENT_ID}), None).await;
+    assert!(new_login.is_err()); // An initial login must supply a refresh token.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("claude.json");
+    let expired = Tokens {
+        expires_at: 1,
+        refresh_expires_at: Some(now() - 1),
+        ..tokens
+    };
+    save(&path, &expired).unwrap();
+    let error = TokenManager::default()
+        .obtain(&path, &client(), None, Some("http://127.0.0.1:1"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<RefreshError>(),
+        Some(&RefreshError::Expired)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn lost_refresh_response_is_not_retried_after_restart() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/token", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = vec![0; 4096];
+        // The upstream receives the request, then loses the response after rotation.
+        assert!(stream.read(&mut bytes).await.unwrap() > 0);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("claude.json");
+    fixture(&path, 1);
+    for _ in 0..2 {
+        let error = TokenManager::default()
+            .obtain(&path, &client(), None, Some(&url))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<RefreshError>(),
+            Some(&RefreshError::OutcomeUnknown)
+        );
+    }
+    server.await.unwrap();
 }

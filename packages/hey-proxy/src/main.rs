@@ -393,6 +393,9 @@ async fn main() -> Result<()> {
                         if let Some(error) = error.downcast_ref::<codex_auth::RefreshError>() {
                             return anyhow::anyhow!(*error);
                         }
+                        if let Some(error) = error.downcast_ref::<claude_auth::RefreshError>() {
+                            return anyhow::anyhow!(*error);
+                        }
                         anyhow::anyhow!("Named account is not ready")
                     })?;
             }

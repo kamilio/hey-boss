@@ -1,5 +1,7 @@
 //! Proxy-owned Claude OAuth credentials. Never reads or writes Claude Code's login.
 mod cache;
+mod refresh;
+pub(crate) use refresh::RefreshError;
 pub(crate) mod wif;
 use aes_gcm_siv::{
     Aes256GcmSiv, KeyInit, Nonce,
@@ -65,6 +67,10 @@ pub(crate) struct Tokens {
     pub account_id: Option<String>,
     refresh_token: String,
     expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_error: Option<RefreshError>,
 }
 
 pub(crate) fn now() -> u64 {
@@ -243,35 +249,7 @@ async fn exchange(
     } else {
         request.json(&body)
     };
-    let mut response = request
-        .send()
-        .await
-        .map_err(|_| anyhow::anyhow!("Cannot reach Claude OAuth token endpoint"))?;
-    let status = response.status();
-    if !status.is_success() {
-        if matches!(status.as_u16(), 400 | 401 | 403) {
-            bail!(
-                "Claude OAuth authorization rejected (HTTP {}); run hey-proxy claude-login",
-                status.as_u16()
-            );
-        }
-        bail!(
-            "Claude OAuth temporarily unavailable (HTTP {}); retry shortly",
-            status.as_u16()
-        );
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| anyhow::anyhow!("Cannot read Claude OAuth response"))?
-    {
-        ensure!(
-            bytes.len() + chunk.len() <= MAX_BYTES as usize,
-            "Claude OAuth response is too large"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = refresh::response_bytes(request).await?;
     let value: Value = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("Invalid Claude OAuth response"))?;
     let access = value["access_token"]
@@ -316,13 +294,20 @@ async fn exchange(
         access_token: access.into(),
         refresh_token: refresh.into(),
         expires_at: now().saturating_add(expires),
+        refresh_expires_at: value["refresh_token_expires_in"]
+            .as_u64()
+            .or_else(|| value["refresh_token_expires_in"].as_str()?.parse().ok())
+            .filter(|seconds| *seconds <= 366 * 86400)
+            .map(|seconds| now().saturating_add(seconds))
+            .or_else(|| previous.and_then(|p| p.refresh_expires_at)),
+        refresh_error: None,
     })
 }
 
 #[derive(Default, Clone)]
 pub(crate) struct TokenManager {
     // One refresh owner per process, plus a file lock shared by other proxy processes.
-    backoff: Arc<Mutex<Option<(PathBuf, Instant)>>>,
+    refreshing: Arc<Mutex<()>>,
     cache: Arc<cache::Cache>,
 }
 impl TokenManager {
@@ -350,39 +335,57 @@ impl TokenManager {
         let path = path.to_owned();
         let client = client.clone();
         let endpoint = endpoint.map(str::to_owned);
-        let backoff = self.backoff.clone();
+        let refreshing = self.refreshing.clone();
         let cache = self.cache.clone();
         // Finish rotating-token exchanges and durable saves even if the caller
         // disconnects. Cold file reads and encryption never run on Tokio workers.
         tokio::spawn(async move {
-            let mut gate = backoff.lock().await;
+            let _gate = refreshing.lock().await;
             if let Some(cached) = cache.get(&path, rejected.as_deref()) { return cached; }
             let disk_path = path.clone();
             let tokens = match tokio::task::spawn_blocking(move || load(&disk_path)).await? {
                 Ok(tokens) => tokens,
                 Err(error) => { cache.failure(path, &error); return Err(error); }
             };
-            let usable = |t: &Tokens| t.expires_at > now().saturating_add(60)
+            let usable = |t: &Tokens| t.refresh_error.is_none() && t.expires_at > now().saturating_add(60)
                 && rejected.as_ref().is_none_or(|r| r != &t.access_token);
             if usable(&tokens) { cache.store(path, &tokens); return Ok(tokens.access_token); }
             let _lock = lock(&path).await?;
             let disk_path = path.clone();
-            let tokens = tokio::task::spawn_blocking(move || load(&disk_path)).await??;
+            let mut tokens = tokio::task::spawn_blocking(move || load(&disk_path)).await??;
             if usable(&tokens) { cache.store(path, &tokens); return Ok(tokens.access_token); }
-            if gate.as_ref().is_some_and(|(p, until)| p == &path && *until > Instant::now()) {
-                bail!("Claude OAuth refresh is cooling down; retry shortly or run hey-proxy claude-login");
+            if let Some(error) = tokens.refresh_error {
+                if error.retry_after() != Some(0) {
+                    cache.store(path, &tokens);
+                    return Err(error.into());
+                }
             }
+            if tokens.refresh_expires_at.is_some_and(|expires| expires <= now()) {
+                return Err(RefreshError::Expired.into());
+            }
+            // Save before sending: a process exit or lost response must not replay
+            // a single-use refresh token. A successful login replaces this state.
+            tokens.refresh_error = Some(RefreshError::OutcomeUnknown);
+            let (save_path, save_tokens) = (path.clone(), tokens.clone());
+            tokio::task::spawn_blocking(move || save(&save_path, &save_tokens)).await??;
             let auth = if tokens.workspace_id.is_some() { Auth::Console } else { Auth::Subscription };
             let endpoint = endpoint.as_deref().unwrap_or(auth.token_url());
             let body = json!({"grant_type":"refresh_token","refresh_token":tokens.refresh_token,"client_id":auth.client_id()});
             let fresh = match exchange(&client, endpoint, body, Some(&tokens)).await {
                 Ok(fresh) => fresh,
-                Err(error) => { *gate = Some((path, Instant::now() + Duration::from_secs(30))); return Err(error); }
+                Err(error) => {
+                    let error = error.downcast_ref::<RefreshError>().copied()
+                        .unwrap_or(RefreshError::OutcomeUnknown);
+                    tokens.refresh_error = Some(error);
+                    let (save_path, save_tokens) = (path.clone(), tokens.clone());
+                    tokio::task::spawn_blocking(move || save(&save_path, &save_tokens)).await??;
+                    cache.store(path, &tokens);
+                    return Err(error.into());
+                }
             };
             let (save_path, save_tokens) = (path.clone(), fresh.clone());
             tokio::task::spawn_blocking(move || save(&save_path, &save_tokens)).await??;
             cache.store(path, &fresh);
-            *gate = None;
             Ok(fresh.access_token)
         }).await.map_err(|_| anyhow::anyhow!("Claude credential operation failed"))?
     }
@@ -520,6 +523,12 @@ pub(crate) async fn login(
     );
     crate::config::accounts::owned_store(&path)?;
     save(&path, &tokens)?;
+    if let Some(expires) = tokens.refresh_expires_at {
+        println!(
+            "Sign-in ends: {}. Sign in again before this date.",
+            httpdate::fmt_http_date(UNIX_EPOCH + Duration::from_secs(expires))
+        );
+    }
     if let Some(workspace) = &tokens.workspace_id {
         println!(
             "Claude Console workspace {workspace} connected. hey-proxy owns and refreshes these credentials."

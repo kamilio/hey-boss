@@ -195,7 +195,10 @@ pub(in crate::proxy) async fn read_or_reset(proxy: &Proxy, reset: Option<&ResetR
     } else {
         match proxy.claude.tokens.token(&path, &proxy.client).await {
             Ok(token) => token,
-            Err(error) => return json!({"state":"error","error":error.to_string()}),
+            Err(error) => {
+                return json!({"state":"error","error":error.to_string(),
+                "retry_after_seconds":error.downcast_ref::<crate::claude_auth::RefreshError>().and_then(|e| e.retry_after())});
+            }
         }
     };
     let identity: [u8; 32] = Sha256::digest(

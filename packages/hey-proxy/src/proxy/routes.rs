@@ -159,6 +159,21 @@ pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
             {
                 Ok(Ok(selected)) => selected,
                 Ok(Err(error)) => {
+                    if let Some(failure) = error.downcast_ref::<crate::claude_auth::RefreshError>()
+                    {
+                        let mut response = diagnostic::failure(
+                            report.as_ref(),
+                            failure.status(),
+                            failure.code(),
+                            &failure.to_string(),
+                        );
+                        if let Some(seconds) = failure.retry_after() {
+                            response
+                                .headers_mut()
+                                .insert(header::RETRY_AFTER, seconds.to_string().parse().unwrap());
+                        }
+                        return response;
+                    }
                     let (code, message) = error
                         .downcast_ref::<crate::codex_auth::RefreshError>()
                         .map(|error| (error.code(), error.message()))
