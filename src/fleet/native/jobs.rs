@@ -66,17 +66,29 @@ pub(super) fn capability(ctx: &Context) -> Result<Value> {
     )
 }
 
-pub(super) fn reports(ctx: &Context) -> Result<Vec<Report>> {
-    Ok(ctx
-        .db()?
-        .query_collect(
-            "SELECT report FROM local_job_executions WHERE acknowledged=0 AND (json_type(report,'$.log') IS NULL OR rowid IN (SELECT rowid FROM local_job_executions WHERE acknowledged=0 AND json_type(report,'$.log') IS NOT NULL ORDER BY rowid LIMIT 8)) ORDER BY rowid",
-            [],
-            |r| r.get::<_, String>(0),
-        )?
-        .into_iter()
-        .map(|s| serde_json::from_str(&s))
-        .collect::<std::result::Result<_, _>>()?)
+pub(super) fn reports(db: &crate::database::Connection, receiver: &str) -> Result<Vec<Report>> {
+    let key = format!("job_report_cursor_{receiver}");
+    let cursor = replica::state_get(db, &key, json!(0))?
+        .as_i64()
+        .unwrap_or(0);
+    // Live reports remain unacknowledged. Rotate the bounded log allowance so
+    // neither later completions nor other live logs wait for them to finish.
+    let rows = db.query_collect(
+        "SELECT rowid,report FROM local_job_executions WHERE acknowledged=0 AND (json_type(report,'$.log') IS NULL OR rowid IN (SELECT rowid FROM local_job_executions WHERE acknowledged=0 AND json_type(report,'$.log') IS NOT NULL ORDER BY rowid<=?1,rowid LIMIT 8)) ORDER BY rowid<=?1,rowid",
+        [cursor],
+        |r| Ok::<_, rusqlite::Error>((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+    )?;
+    let mut selected = Vec::with_capacity(rows.len());
+    let mut next = cursor;
+    for (rowid, encoded) in rows {
+        let report: Report = serde_json::from_str(&encoded)?;
+        if report.log.is_some() {
+            next = rowid;
+        }
+        selected.push(report);
+    }
+    replica::state_set(db, &key, &json!(next))?;
+    Ok(selected)
 }
 
 /// The transfer is repeatable and fenced. Never overwrite a newer generation or
@@ -787,7 +799,7 @@ pub(super) fn schedule(ctx: &Context, machines: &[Value]) -> Result<()> {
         .query_row("SELECT role='peer' FROM fleet_meta WHERE id=1", [], |r| {
             r.get::<_, bool>(0)
         })?;
-    for report in reports(ctx)? {
+    for report in reports(&ctx.db()?, &ctx.node)? {
         if store.accept_job_report(&ctx.node, &report)? {
             acknowledge(ctx, &report)?;
         }
