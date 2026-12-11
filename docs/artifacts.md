@@ -159,17 +159,19 @@ claude-markdown:
   content: artifact
   auto_sync: false
   command: claude-artifacts
-  audience: organization
-  create: [create, '{source}', --title, '{name}', --share, org, --output, json]
+  audience: private
+  create: [create, '{source}', --title, '{name}', --share, private, --output, json]
   read: [read, '{id}', --output, json]
-  update: [update, '{id}', '{source}', --title, '{name}', --base-version, '{version}', --share, org, --output, json]
+  update: [update, '{id}', '{source}', --title, '{name}', --base-version, '{version}', --output, json]
   fields: {id: /artifact_id, url: /artifact_url, version: /version}
 ```
 
 Use an absolute command path if needed by the service. The CLI renders Markdown
 for Claude; updates retain the link and use its saved version to check conflicts.
-This destination shares with your Claude organization. For private sharing, set
-`audience: private` and both `--share` arguments to `private`.
+New uploads are private. To share with your organization, open the saved copy
+and use Claude’s **Share** menu; OAuth logins cannot grant broader access. Updates
+preserve the access you set there. If an earlier upload succeeded but sharing
+failed, recover that copy with `artifact share --provider claude-markdown --link URL`.
 
 ```sh
 hey-boss artifact edit ID --icon '📝'
