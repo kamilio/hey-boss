@@ -160,9 +160,9 @@ claude-markdown:
   auto_sync: false
   command: claude-artifacts
   audience: organization
-  create: [create, '{source}', --title, '{name}', --skip-build, --share, org, --output, json]
+  create: [create, '{source}', --title, '{name}', --share, org, --output, json]
   read: [read, '{id}', --output, json]
-  update: [update, '{id}', '{source}', --title, '{name}', --skip-build, --base-version, '{version}', --share, org, --output, json]
+  update: [update, '{id}', '{source}', --title, '{name}', --base-version, '{version}', --share, org, --output, json]
   fields: {id: /artifact_id, url: /artifact_url, version: /version}
 ```
 
