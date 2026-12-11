@@ -114,11 +114,12 @@ and SSH transport as issues. They are authored on the authoritative
 machine rather than replicated into fleet issue queues. Use `--host SUPERVISOR`
 from a companion to work with shared documents. Phones use the same local web interface on explicitly allowed Wi-Fi networks; see [local mobile access](mobile.md).
 
-## Publish to Notion
+## Publish to Notion or Claude
 
 Configure destinations in YAML, then choose **Share** in the reader to publish
 a new copy or link an existing document. After sharing, the button becomes
-**Sync**; the separate **Notion ↗** button opens the saved copy. The native editor
+**Sync**; a separate destination button opens each saved copy. Use **More actions →
+Share…** to add another destination or change automatic sync. The native editor
 also has **Sync**.
 The Sync tooltip shows **Changes pending** after edits to a manual publication.
 Comments stay in Hey Boss. Deleting an artifact leaves its remote document intact.
@@ -150,10 +151,31 @@ A failed first upload is never created again automatically; recover its Notion
 link and pass it with `--link`. No Notion credentials are stored in publisher config.
 Configure this on the artifact authority; clients and phones route there.
 
+For Claude, add a separate Markdown destination using the same installed
+`claude-artifacts` CLI and login as Published Pages:
+
+```yaml
+claude-markdown:
+  content: artifact
+  auto_sync: false
+  command: claude-artifacts
+  audience: organization
+  create: [create, '{source}', --title, '{name}', --skip-build, --share, org, --output, json]
+  read: [read, '{id}', --output, json]
+  update: [update, '{id}', '{source}', --title, '{name}', --skip-build, --base-version, '{version}', --share, org, --output, json]
+  fields: {id: /artifact_id, url: /artifact_url, version: /version}
+```
+
+Use an absolute command path if needed by the service. The CLI renders Markdown
+for Claude; updates retain the link and use its saved version to check conflicts.
+This destination shares with your Claude organization. For private sharing, set
+`audience: private` and both `--share` arguments to `private`.
+
 ```sh
 hey-boss artifact edit ID --icon '📝'
 hey-boss artifact providers
 hey-boss artifact share ID --provider notion --link NOTION_URL
+hey-boss artifact share ID --provider claude-markdown
 hey-boss artifact sync ID
 ```
 

@@ -132,5 +132,5 @@ through the provider CLI. Publishing that name again starts a fresh page and
 does not silently reconnect its old external targets.
 
 Provider `auto_sync` sets the default for new publications (Pages defaults to
-`true`). Use `content: artifact` for [Markdown destinations such as Notion](artifacts.md#publish-to-notion);
+`true`). Use `content: artifact` for [Markdown destinations such as Notion and Claude](artifacts.md#publish-to-notion-or-claude);
 link those through `artifact share`; they default to manual sync.
