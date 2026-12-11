@@ -4,39 +4,44 @@ use crate::database::Connection;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+// Start with the small active index, then read assignees from covering metadata.
+// Reading issue rows can load large body overflow pages just to reach the owner.
+const OWNED_ACTORS: &str = "SELECT DISTINCT a.metadata
+    FROM issues live INDEXED BY issue_active_graph
+    CROSS JOIN issues i INDEXED BY issue_dependency_metadata
+      ON i.project_id=live.project_id AND i.number=live.number
+    JOIN agents a ON a.id=i.assignee
+    WHERE live.state<>'closed' AND live.state IN ('open','ready')
+      AND live.deleted_at IS NULL LIMIT 10001";
+
 fn read(db: &Connection, home: Option<&Path>) -> Result<BTreeSet<PathBuf>> {
     let tx = db.read_transaction()?;
     let machine: String =
         tx.query_row("SELECT node FROM fleet_meta WHERE id=1", [], |r| r.get(0))?;
-    let actors = tx
-        .prepare(
-            "SELECT DISTINCT a.metadata FROM agents a JOIN issues i ON i.assignee=a.id
-        WHERE i.state IN ('open','ready') AND i.deleted_at IS NULL LIMIT 10001",
-        )?
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let retained = tx
-        .prepare("SELECT attempt_hold FROM issues WHERE attempt_hold IS NOT NULL LIMIT 10001")?
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let actors =
+        tx.query_collect::<_, _, rusqlite::Error>(OWNED_ACTORS, [], |r| r.get::<_, String>(0))?;
+    let retained = tx.query_collect::<_, _, rusqlite::Error>(
+        "SELECT attempt_hold FROM issues WHERE attempt_hold IS NOT NULL LIMIT 10001",
+        [],
+        |r| r.get::<_, String>(0),
+    )?;
     // Unassigned fleet allocations schedule future work, not a checkout. Actual
     // pre-claim reservations register an actor and worker_run in one transaction.
     // A known assignee's metadata is validated below and owns the checkout.
     // The issue author's older origin may be absent or belong to another machine.
     // Missing assignee records still require the reservation's checkout hint.
-    let reserved = tx
-        .prepare(
-            "SELECT i.origin FROM fleet_allocations a JOIN issues i
+    let reserved = tx.query_collect::<_, _, rusqlite::Error>(
+        "SELECT i.origin FROM fleet_allocations a JOIN issues i
              ON i.project_id=a.project_id AND i.number=a.issue_number
              WHERE a.node=?1 AND i.state IN ('open','ready') AND i.deleted_at IS NULL
              AND i.assignee IS NOT NULL
              AND NOT EXISTS (SELECT 1 FROM agents owner WHERE owner.id=i.assignee)
              LIMIT 10001",
-        )?
-        .query_map([&machine], |r| r.get::<_, Option<String>>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let queued = tx.prepare("SELECT a.metadata FROM worker_runs r LEFT JOIN agents a ON a.id=r.actor_id WHERE r.machine=?1 AND r.finished_at IS NULL LIMIT 10001")?
-        .query_map([&machine], |r| r.get::<_, Option<String>>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        [&machine],
+        |r| r.get::<_, Option<String>>(0),
+    )?;
+    let queued = tx.query_collect::<_, _, rusqlite::Error>("SELECT a.metadata FROM worker_runs r LEFT JOIN agents a ON a.id=r.actor_id WHERE r.machine=?1 AND r.finished_at IS NULL LIMIT 10001",
+        [&machine], |r| r.get::<_, Option<String>>(0))?;
     tx.commit()?;
     if actors.len() > 10000 {
         return Err(Error::invalid(
@@ -131,7 +136,10 @@ pub fn declared_worktrees() -> Result<BTreeSet<PathBuf>> {
         Err(e) => return Err(e.into()),
         Ok(_) => {}
     }
-    let db = Store::open_read_connection(&path)?;
+    // Reuse the owner's warm read pool. A fresh background SQLite connection
+    // repeatedly loads schema/index pages and can stall behind foreground I/O.
+    // Missing or disconnected owners fail closed; a probe never starts services.
+    let db = Connection::connect_background(&Store::validate_database_path(&path)?)?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     read(&db, home.as_deref())
 }
@@ -148,6 +156,8 @@ mod tests {
             INSERT INTO fleet_meta VALUES(1,'local');
             CREATE TABLE agents(id TEXT PRIMARY KEY, metadata TEXT);
             CREATE TABLE issues(assignee TEXT, state TEXT, deleted_at INTEGER, attempt_hold TEXT, project_id TEXT, number INTEGER, origin TEXT);
+            CREATE INDEX issue_active_graph ON issues(project_id,number,state,deleted_at) WHERE state<>'closed' AND deleted_at IS NULL;
+            CREATE INDEX issue_dependency_metadata ON issues(project_id,number,assignee,state,deleted_at);
             CREATE TABLE fleet_allocations(project_id TEXT, issue_number INTEGER, node TEXT);
             CREATE TABLE worker_runs(actor_id TEXT, machine TEXT, finished_at INTEGER);",
         )
@@ -165,10 +175,43 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO issues(assignee,state) VALUES(?1,?2)",
+            "INSERT INTO issues(assignee,state,project_id,number) VALUES(?1,?2,'project',(SELECT count(*)+1 FROM issues))",
             params![name, state],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn ownership_query_skips_closed_history_and_issue_bodies() {
+        let db = fixture();
+        claim(&db, "active", "local", "open", "running");
+        claim(&db, "ready", "local", "ready", "unknown");
+        db.execute_batch("WITH RECURSIVE ids(n) AS (SELECT 3 UNION ALL SELECT n+1 FROM ids WHERE n<20000)
+            INSERT INTO issues(project_id,number,state,assignee) SELECT 'project',n,'closed','active' FROM ids;").unwrap();
+        let mut query = db.prepare(OWNED_ACTORS).unwrap();
+        let actors = query
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(actors.len(), 2);
+        assert!(
+            query.get_status(crate::database::StatementStatus::VmStep) < 200,
+            "Ownership lookup must scale with active assignments, not closed history"
+        );
+        let plan = db
+            .prepare(&format!("EXPLAIN QUERY PLAN {OWNED_ACTORS}"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("\n");
+        assert!(plan.contains("COVERING INDEX issue_active_graph"), "{plan}");
+        assert!(
+            plan.contains("COVERING INDEX issue_dependency_metadata"),
+            "{plan}"
+        );
     }
 
     #[test]

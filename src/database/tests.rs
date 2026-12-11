@@ -1091,3 +1091,43 @@ fn graceful_service_shutdown_finishes_an_active_transaction() {
         7
     );
 }
+
+#[test]
+fn ownership_uses_live_read_service_without_waiting_for_writers_or_starting_an_owner() {
+    const CHILD: &str = "HEY_BOSS_OWNERSHIP_SERVICE_TEST";
+    if let Ok(expected) = std::env::var(CHILD) {
+        let result = crate::issues::worktree_ownership::declared_worktrees();
+        if expected == "available" {
+            assert!(result.unwrap().is_empty());
+        } else {
+            assert!(
+                result.is_err(),
+                "A missing service must not fall back to a direct database read"
+            );
+        }
+        return;
+    }
+    let root = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let path = root.path().join("issues.db");
+    let mut owner = crate::database::Owner::start(&path).unwrap().unwrap();
+    let writer = Connection::connect(&path).unwrap();
+    let tx = writer.unchecked_transaction().unwrap();
+    tx.execute("UPDATE fleet_meta SET node=node", []).unwrap();
+    let probe = |expected| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "database::tests::ownership_uses_live_read_service_without_waiting_for_writers_or_starting_an_owner", "--nocapture"])
+            .env("HEY_BOSS_ISSUE_DB", &path).env(CHILD, expected).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    probe("available");
+    tx.rollback().unwrap();
+    drop(writer);
+    owner.stop();
+    probe("unavailable");
+    let _ = std::fs::remove_file(crate::database::owner::socket_path(&path).with_extension("lock"));
+}
