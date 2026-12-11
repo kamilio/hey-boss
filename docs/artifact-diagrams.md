@@ -10,9 +10,11 @@ flowchart LR
 ```
 ````
 
-Diagrams retain their natural size in a scrollable panel. **Expand diagram** opens
-a larger viewer at 100% so labels stay readable. Scroll to explore or choose **Fit** for the whole chart. Escape closes the viewer and returns
-focus to the Expand button. **Mermaid source** reveals the original text; malformed
+Diagrams flow with the text at full height and fit the available width. Small
+expand and source icons appear on hover or keyboard focus (always on touch screens).
+**Expand diagram** opens a larger viewer at 100% so labels stay readable. Scroll to
+explore or choose **Fit** for the whole chart. Escape closes the viewer and returns
+focus to the expand icon. **Mermaid source** reveals the original text; malformed
 diagrams show it automatically. Editing and Markdown export preserve that source.
 
 The renderer is bundled locally, loaded only for documents containing Mermaid,

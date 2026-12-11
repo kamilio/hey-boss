@@ -9,6 +9,11 @@ fn diagrams_keep_readable_labels_safe_source_and_working_zoom() {
     seed::seed(&f, Scenario::ArtifactDiagrams, project).unwrap();
     let (_server, base) = web(&f, project);
     let mut p = Page::open("about:blank");
+    p.command(
+        "Emulation.setDeviceMetricsOverride",
+        json!({"width":1440,"height":1000,"mobile":false,"deviceScaleFactor":1}),
+    )
+    .unwrap();
     p.command("Page.enable", json!({})).unwrap();
     p.command("Page.addScriptToEvaluateOnNewDocument",json!({"source":"window.problems=[];addEventListener('error',e=>problems.push(e.message));document.addEventListener('securitypolicyviolation',e=>problems.push(e.violatedDirective));window.el=s=>document.querySelector(s);window.fig=i=>document.querySelectorAll('.artifact-diagram')[i]"})).unwrap();
     p.command(
@@ -21,6 +26,9 @@ fn diagrams_keep_readable_labels_safe_source_and_working_zoom() {
     p.wait("fig(0)?.dataset.state==='ready'");
     assert_eq!(p.eval("[document.querySelectorAll('.artifact-diagram').length,document.querySelectorAll('pre > code.language-js').length]").unwrap(),json!([4,1]));
     assert_eq!(p.eval("(()=>{const s=getComputedStyle(fig(0).querySelector('.node text'));return s.stroke==='none' && parseFloat(s.fontSize)>=14 && fig(0).querySelectorAll('svg text').length>10 && fig(0).querySelectorAll('.edgePath,.edgePaths path').length>10})()").unwrap(),true);
+    p.eval("fig(1).scrollIntoView({block:'center'})").unwrap();
+    p.wait("fig(1).dataset.state==='ready'");
+    assert_eq!(p.eval("(()=>{const stage=fig(1).querySelector('.artifact-diagram-stage');return stage.clientHeight>560 && stage.scrollHeight<=stage.clientHeight+1})()").unwrap(),true,"Tall diagrams must grow past the former height cap");
     p.eval("fig(2).scrollIntoView({block:'center'})").unwrap();
     p.wait("fig(2).dataset.state==='error' && fig(2).querySelector('details').open");
     assert_eq!(
@@ -32,7 +40,7 @@ fn diagrams_keep_readable_labels_safe_source_and_working_zoom() {
     p.wait("['ready','error'].includes(fig(3).dataset.state)");
     assert_eq!(p.eval("!window.diagramPwned && !fig(3).querySelector('svg script,svg foreignObject,svg a[href^=javascript]')").unwrap(),true);
     let expand = |p: &mut Page| {
-        p.eval("fig(0).querySelector('[data-expand]').click()")
+        p.eval("window.inlineHeight=fig(0).getBoundingClientRect().height;fig(0).querySelector('[data-expand]').click()")
             .unwrap();
         p.wait("el('.artifact-diagram-dialog')?.open");
     };
@@ -50,6 +58,26 @@ fn diagrams_keep_readable_labels_safe_source_and_working_zoom() {
             .unwrap();
             p.eval("fig(0).scrollIntoView({block:'center'})").unwrap();
             p.wait("fig(0).dataset.state==='ready' && document.documentElement.scrollWidth<=innerWidth+1");
+            assert_eq!(p.eval("(()=>{const stage=fig(0).querySelector('.artifact-diagram-stage'),svg=stage.querySelector('svg'),r=svg.getBoundingClientRect();return stage.scrollHeight<=stage.clientHeight+1 && stage.scrollWidth<=stage.clientWidth+1 && r.height>0 && r.width<=stage.clientWidth+1 && Math.abs(r.width/r.height-svg.viewBox.baseVal.width/svg.viewBox.baseVal.height)<.01})()").unwrap(),true,"Inline diagrams must fit the text width at full height without internal scrolling");
+            p.eval("document.activeElement.blur()").unwrap();
+            p.command(
+                "Input.dispatchMouseEvent",
+                json!({"type":"mouseMoved","x":0,"y":0}),
+            )
+            .unwrap();
+            assert_eq!(
+                p.eval("getComputedStyle(fig(0).querySelector('[data-expand]')).opacity")
+                    .unwrap(),
+                "0"
+            );
+            p.eval("fig(0).querySelector('[data-expand]').focus({preventScroll:true})")
+                .unwrap();
+            assert_eq!(
+                p.eval("getComputedStyle(fig(0).querySelector('[data-expand]')).opacity")
+                    .unwrap(),
+                "1"
+            );
+            p.eval("document.activeElement.blur()").unwrap();
             assert_eq!(p.eval("[...fig(0).querySelectorAll('.edgeLabel rect')].every(n=>getComputedStyle(n).opacity==='1')").unwrap(),true,"Edge label backgrounds must hide connectors behind text");
             let size = p.command("Page.getLayoutMetrics", json!({})).unwrap();
             capture(
@@ -59,6 +87,13 @@ fn diagrams_keep_readable_labels_safe_source_and_working_zoom() {
                 json!({"format":"png","captureBeyondViewport":true,"clip":{"x":0,"y":0,"width":size["cssContentSize"]["width"],"height":size["cssContentSize"]["height"],"scale":1}}),
             );
             expand(&mut p);
+            assert_eq!(
+                p.eval("Math.abs(fig(0).getBoundingClientRect().height-inlineHeight)<1")
+                    .unwrap(),
+                true,
+                "Expanding must preserve the document layout: {:?}",
+                p.eval("[inlineHeight,fig(0).getBoundingClientRect().height,fig(0).querySelector('.artifact-diagram-stage').style.height]").unwrap()
+            );
             assert_eq!(
                 p.eval("el('.artifact-diagram-dialog output').textContent")
                     .unwrap(),

@@ -28,6 +28,8 @@ flowchart TD
  B -->|No| D[Report incomplete work]
  C --> E[Confirm delivery]
  D --> E
+ E --> F[Mark request delivered]
+ F --> G[Archive delivery task]
 ```
 
 ## Broken source stays available

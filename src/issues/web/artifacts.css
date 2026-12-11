@@ -107,14 +107,20 @@
 .artifact-reading h1, .artifact-reading h2 { border-bottom: 0; padding-bottom: 0; }
 .artifact-reading pre { max-width: 100%; overflow: auto; }
 .artifact-reading pre code { font-size: 12px; }
-.artifact-diagram { margin: 24px 0; border: 1px solid var(--line); border-radius: 12px; background: var(--input); overflow: hidden; }
-.artifact-diagram figcaption { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--line); font-size: 12px; font-weight: 600; }
-.artifact-diagram-stage { padding: 24px 16px; overflow: auto; max-height: 560px; }
-.artifact-diagram-stage:empty { display: none; }
-.artifact-diagram-stage > svg { display: block; width: auto; height: auto; max-width: none; margin: 0 auto; }
-.artifact-diagram details { border-top: 1px solid var(--line); }
-.artifact-diagram summary { padding: 10px 16px; cursor: pointer; color: var(--muted); font-size: 12px; }
-.artifact-diagram pre { margin: 0; border: 0; border-radius: 0; }
+.artifact-diagram { position: relative; margin: 24px 0; }
+.artifact-diagram-stage > svg { display: block; width: auto; height: auto; max-width: 100% !important; margin: 0 auto; }
+.artifact-diagram-action { position: absolute; top: 0; right: 0; z-index: 1; display: flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: var(--surface); color: var(--muted); cursor: pointer; opacity: 0; }
+.artifact-diagram-action svg { width: 14px; height: 14px; }
+.artifact-diagram summary.artifact-diagram-action { right: 30px; list-style: none; }
+.artifact-diagram summary::-webkit-details-marker { display: none; }
+.artifact-diagram:hover .artifact-diagram-action, .artifact-diagram:focus-within .artifact-diagram-action, .artifact-diagram details[open] > summary { opacity: 1; }
+.artifact-diagram-action:hover { background: var(--hover); color: var(--text); }
+.artifact-diagram-action:disabled { display: none; }
+.artifact-diagram pre { margin: 12px 0 0; }
+@media (hover: none) {
+  .artifact-diagram-action { opacity: 1; width: 40px; height: 40px; }
+  .artifact-diagram summary.artifact-diagram-action { right: 42px; }
+}
 .artifact-diagram-status { margin: 0; padding: 16px; font-size: 13px; color: var(--muted); }
 .artifact-diagram-status:empty { display: none; }
 .artifact-diagram-rendering { position: fixed; left: -100000px; top: 0; visibility: hidden; }
@@ -136,7 +142,6 @@
   .artifact-diagram-dialog > header { flex-wrap: wrap; padding: 10px; }
   .artifact-diagram-dialog > header > strong { display: none; }
   .artifact-diagram-controls { width: 100%; justify-content: space-between; gap: 4px; }
-  .artifact-diagram-stage { padding: 16px 10px; }
 }
 /* Tables need room for columns; keep prose-only documents at reading width.
    :has also handles tables arriving through the progressive Markdown renderer. */

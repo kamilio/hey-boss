@@ -66,6 +66,7 @@ function expand(figure){
   dialog.setAttribute('aria-label','Expanded diagram');
   dialog.innerHTML='<header><strong>Diagram</strong><div class="artifact-diagram-controls"><button class="button" type="button" data-out aria-label="Zoom out">−</button><output aria-label="Zoom level">100%</output><button class="button" type="button" data-in aria-label="Zoom in">+</button><button class="button" type="button" data-fit>Fit</button><button class="button" type="button" data-actual aria-label="Actual size">100%</button><button class="button" type="button" data-close aria-label="Close diagram">Close</button></div></header><div class="artifact-diagram-viewport" tabindex="0" role="region" aria-label="Diagram; scroll to explore"></div>';
   // Move, rather than clone, so SVG marker and title IDs remain unique.
+  const stage=figure.querySelector('.artifact-diagram-stage');stage.style.height=stage.getBoundingClientRect().height+'px';
   const viewport=dialog.querySelector('.artifact-diagram-viewport');viewport.append(original);
   let scale=1,fitted=false;
   const box=original.viewBox.baseVal;
@@ -88,7 +89,8 @@ function expand(figure){
   const removed=new MutationObserver(()=>{if(!figure.isConnected)dialog.close();});
   dialog.addEventListener('close',()=>{
     resize.disconnect();removed.disconnect();original.style.removeProperty('width');original.style.removeProperty('height');
-    if(figure.isConnected){figure.querySelector('.artifact-diagram-stage').append(original);figure.querySelector('[data-expand]').focus();}
+    stage.style.removeProperty('height');
+    if(figure.isConnected){stage.append(original);figure.querySelector('[data-expand]').focus();}
     dialog.remove();
   },{once:true});
   document.body.append(dialog);dialog.showModal();zoom(1);resize.observe(viewport);
@@ -99,7 +101,7 @@ function mount(root){
   for(const code of root.querySelectorAll('pre > code.language-mermaid')){
     if(code.closest('.artifact-diagram'))continue;
     const pre=code.parentElement,figure=document.createElement('figure');figure.className='artifact-diagram';figure.dataset.state='waiting';
-    figure.innerHTML='<figcaption><span>Diagram</span><button class="artifact-text-button" type="button" data-expand disabled>Expand diagram</button></figcaption><div class="artifact-diagram-stage" tabindex="0" role="region" aria-label="Diagram; scroll to explore"></div><p class="artifact-diagram-status" role="status">Diagram renders when visible.</p><details><summary>Mermaid source</summary></details>';
+    figure.innerHTML='<button class="artifact-diagram-action" type="button" data-expand disabled aria-label="Expand diagram" title="Expand diagram"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5M3 3l6 6m12-6-6 6M3 21l6-6m12 6-6-6"/></svg></button><div class="artifact-diagram-stage"></div><p class="artifact-diagram-status" role="status">Diagram renders when visible.</p><details><summary class="artifact-diagram-action" aria-label="Mermaid source" title="Mermaid source"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 6-6 6 6 6m8-12 6 6-6 6M14 4l-4 16"/></svg></summary></details>';
     pre.replaceWith(figure);figure.querySelector('details').append(pre);
     figure.querySelector('[data-expand]').onclick=()=>expand(figure);
     pending.add(figure);observer.observe(figure);
