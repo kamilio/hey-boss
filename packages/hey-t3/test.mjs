@@ -173,6 +173,12 @@ test('commands express desired state without toggling twice', () => {
   assert.equal(desiredCommand('rename', thread, 'Before'), null);
   assert.equal(desiredCommand('rename', thread, 'After').title, 'After');
   assert.equal(desiredCommand('settle', { ...thread, settledOverride: 'settled' }), null);
+  const until = '2099-01-01T01:00:00.000Z';
+  const snooze = desiredCommand('snooze', thread, until);
+  assert.equal(snooze.type, 'thread.snooze');
+  assert.equal(snooze.snoozedUntil, until);
+  assert.equal(desiredCommand('snooze', { ...thread, snoozedUntil: until }, until), null);
+  assert.equal(desiredCommand('snooze', { ...thread, snoozedUntil: '2099-01-01T00:30:00Z' }, until).snoozedUntil, until);
 });
 test('recap pages stop at the last human, excluding tool output and internal messages', () => {
   const row = (type, text, createdBy) => ({ item: { type, text, createdBy } });
