@@ -50,6 +50,6 @@ struct ServiceMain {
         let service = StoreService()
         let listener = NSXPCListener.service()
         listener.delegate = service
-        listener.resume()
+        withExtendedLifetime(service) { listener.resume() }
     }
 }
