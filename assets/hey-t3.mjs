@@ -20,6 +20,7 @@ hey-t3 schedule THREAD_LINK SCHEDULE_JSON MESSAGE
 hey-t3 promote THREAD_LINK QUEUED_RUN_ID
 hey-t3 stop THREAD_LINK
 hey-t3 show|pull|catch-up|pin|unpin|settle THREAD_LINK
+hey-t3 snooze THREAD_LINK                 # Snooze for one hour
 hey-t3 rename THREAD_LINK TITLE
 hey-t3 send|queue THREAD_LINK MESSAGE (use - to read stdin)
 hey-t3 answer THREAD_LINK REQUEST_ID ANSWERS_JSON (use - to read stdin)
@@ -183,6 +184,8 @@ export function desiredCommand(op, t, text) {
       return t.pinnedAt ? { ...c, type: 'thread.unpin' } : null;
     case 'settle':
       return !t.pinnedAt && t.settledOverride === 'settled' ? null : { ...c, type: 'thread.settle' };
+    case 'snooze':
+      return Date.parse(t.snoozedUntil) === Date.parse(text) ? null : { ...c, type: 'thread.snooze', snoozedUntil: text };
     case 'rename':
       return t.title === text ? null : { ...c, type: 'thread.metadata.update', title: text };
     default:
@@ -265,6 +268,7 @@ async function onHost({ op, environment, id, text, guarded, options = {}, arg },
     'pin',
     'unpin',
     'settle',
+    'snooze',
     'rename',
     'send',
     'queue',
@@ -730,6 +734,7 @@ async function main(args) {
     pin: [1],
     unpin: [1],
     settle: [1],
+    snooze: [1],
     rename: [2],
     send: [2],
     queue: [2],
@@ -740,7 +745,7 @@ async function main(args) {
     !counts[op].includes(positionals.length) ||
     (options.branch && !options.worktree) ||
     (op === 'list' && arg && options.env) ||
-    (guarded && !['pin', 'unpin', 'settle', 'rename', 'send', 'queue'].includes(op))
+    (guarded && !['pin', 'unpin', 'settle', 'snooze', 'rename', 'send', 'queue'].includes(op))
   )
     throw Error(usage);
   const { environment, id } = envOps.includes(op)
@@ -749,6 +754,7 @@ async function main(args) {
   if (environment !== undefined && !uuid.test(environment)) throw Error('Invalid environment ID.');
   let text =
     ['schedule', 'answer'].includes(op) ? third : ['start', 'send', 'queue', 'rename'].includes(op) ? value : undefined;
+  if (op === 'snooze') text = new Date(Date.now() + 60 * 60 * 1000).toISOString();
   if (text === '-' && op !== 'rename') text = readFileSync(0, 'utf8');
   if (text !== undefined && !text.trim()) throw Error('Message or title cannot be empty.');
   const input = {

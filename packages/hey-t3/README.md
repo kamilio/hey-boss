@@ -14,6 +14,7 @@ hey-t3 send "$link" "$message"     # Start now or steer the active turn
 hey-t3 queue "$link" "$message"    # Next turn if busy; starts if idle
 hey-t3 rename "$link" 'Release notes'
 hey-t3 pin "$link"             # Also: unpin, settle
+hey-t3 snooze "$link"          # Snooze for one hour; verifies the server's wake time
 ```
 
 Use `-` instead of the message to read from stdin. Both commands return a message ID and the observed delivery. T3 may queue a send if the active provider cannot steer. `pull` uses T3’s native transcript export (50 MiB server limit).
