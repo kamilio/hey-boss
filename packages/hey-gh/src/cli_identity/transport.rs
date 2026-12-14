@@ -46,7 +46,7 @@ fn run_with(
     } else {
         tempfile::Builder::new()
             .prefix("hey-gh-")
-            .tempdir_in(std::env::current_dir()?)?
+            .tempdir_in("/tmp")?
     };
     let socket = directory.path().join("http.sock");
     let config = directory.path().join("config");
@@ -227,12 +227,7 @@ impl Transport {
     async fn login(&self) -> std::result::Result<&str, String> {
         self.login
             .get_or_try_init(|| async {
-                let login = if self.host == "github.com" && hey_gh::app_auth::poeteambot::enabled()
-                {
-                    hey_gh::app_auth::poeteambot::author().map_err(|e| e.to_string())?
-                } else {
-                    self.gh(&["api", "user", "--jq", ".login"]).await?
-                };
+                let login = self.gh(&["api", "user", "--jq", ".login"]).await?;
                 if login.is_empty()
                     || login.len() > 64
                     || !login
@@ -421,32 +416,13 @@ async fn forward(
     ] {
         headers.remove(name);
     }
-    let app_token =
-        if trusted && state.host == "github.com" && hey_gh::app_auth::poeteambot::enabled() {
-            if url.path() == "/user" {
-                url.set_path(&format!("/users/{}", state.login().await?));
-            }
-            let input = body
-                .as_bytes()
-                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
-                .unwrap_or(Value::Null);
-            Some(
-                hey_gh::app_auth::poeteambot::request_token(url.as_str(), &input)
-                    .await
-                    .map_err(|e| e.to_string())?,
-            )
-        } else {
-            None
-        };
     let mut outgoing = state
         .client
         .request(parts.method, url)
         .headers(headers)
         .body(body);
     if trusted {
-        outgoing = outgoing.bearer_auth(if let Some(token) = &app_token {
-            token
-        } else if personal {
+        outgoing = outgoing.bearer_auth(if personal {
             state.user_token().await?
         } else {
             &state.app_token

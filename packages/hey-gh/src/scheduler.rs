@@ -110,7 +110,6 @@ pub(crate) struct Job {
     pub request_id: String,
     /// Fixed endpoint class; never contains caller-controlled request data.
     pub endpoint: &'static str,
-    pub app_owner: Option<String>,
     pub queued_at: Instant,
     pub http_status: Option<u16>,
     // Headers and body belong to one throttle observation, even for slow bodies.
@@ -1200,23 +1199,7 @@ impl Scheduler {
                     .get(&pending[index].quota())
                     .is_some_and(|(_, fifo)| *fifo != index);
                 let mut job = pending.remove(index).expect("existing queue entry");
-                let token = if self.token == crate::app_auth::poeteambot::SCOPE {
-                    match if let Some(owner) = &job.app_owner {
-                        crate::app_auth::poeteambot::token(owner).await
-                    } else {
-                        crate::app_auth::poeteambot::request_token(
-                            &job.url,
-                            job.body.as_ref().unwrap_or(&serde_json::Value::Null),
-                        )
-                        .await
-                    } {
-                        Ok(token) => token,
-                        Err(error) => {
-                            self.finish(job, Err(error));
-                            continue;
-                        }
-                    }
-                } else if job.installation {
+                let token = if job.installation {
                     match self
                         .config
                         .installation
@@ -2227,7 +2210,6 @@ mod tests {
             detail_lane: false,
             collection_slice: false,
             request_id: "test".into(),
-            app_owner: None,
             endpoint: "pull_request",
             queued_at: Instant::now(),
             http_status: None,

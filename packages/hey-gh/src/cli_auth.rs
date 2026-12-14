@@ -20,11 +20,7 @@ pub fn command(invocation: &Invocation, resolved: Option<&Invocation>) -> Result
     let comment = is_comment(invocation, &options)?;
     let app = !invocation.help()
         && match invocation.auth {
-            Auth::Auto => {
-                comment
-                    || (hey_gh::app_auth::poeteambot::enabled()
-                        && !matches!(invocation.root(), "auth" | "config" | "alias"))
-            }
+            Auth::Auto => comment,
             Auth::User => false,
             Auth::App => true,
         };
@@ -40,76 +36,12 @@ pub fn command(invocation: &Invocation, resolved: Option<&Invocation>) -> Result
         return Err("GitHub App comments cannot use a browser's personal login; omit --web or explicitly select --auth user".into());
     }
     let host = hostname(invocation, &options)?;
-    let poeteambot = host == "github.com" && hey_gh::app_auth::poeteambot::enabled();
-    let token = if poeteambot {
-        let repository = positional_indices(&invocation.args)
-            .into_iter()
-            .skip(2)
-            .map(|i| invocation.args[i].to_string_lossy().into_owned())
-            .find(|s| s.starts_with("https://github.com/"))
-            .or_else(|| {
-                if invocation.root() != "api" {
-                    return None;
-                }
-                let endpoint = api_endpoint(invocation);
-                let path = endpoint
-                    .trim_start_matches("https://api.github.com/")
-                    .trim_start_matches('/');
-                path.strip_prefix("repos/").map(str::to_owned)
-            })
-            .or_else(|| {
-                options
-                    .iter()
-                    .rev()
-                    .find(|(n, _)| matches!(n.as_str(), "-R" | "--repo"))
-                    .and_then(|(_, v)| v.as_ref())
-                    .and_then(|v| v.to_str())
-                    .map(str::to_owned)
-            })
-            .or_else(|| std::env::var("GH_REPO").ok())
-            .or_else(|| {
-                if !comment {
-                    return None;
-                }
-                let output = Command::new("git")
-                    .args(["config", "--get", "remote.origin.url"])
-                    .output()
-                    .ok()?;
-                if !output.status.success() {
-                    return None;
-                }
-                let remote = String::from_utf8(output.stdout).ok()?;
-                remote
-                    .trim()
-                    .strip_prefix("https://github.com/")
-                    .or_else(|| remote.trim().strip_prefix("git@github.com:"))
-                    .map(str::to_owned)
-            });
-        let owner = repository.as_deref().map(|r| {
-            r.trim_start_matches("https://github.com/")
-                .split('/')
-                .next()
-                .unwrap_or("")
-        });
-        if comment && owner.is_none() {
-            return Err(
-                "PoeTeamBot comments require a repository URL, -R owner/repo, or a GitHub origin"
-                    .into(),
-            );
-        }
-        let owner = owner.unwrap_or("poe-internal");
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(hey_gh::app_auth::poeteambot::token(owner))?
-    } else {
-        app_token(&host)?
-    };
+    let token = app_token(&host)?;
     set_token(&mut command, &host, &token);
     // Native gh performs implicit user lookups and expands aliases itself. Its
     // private transport lets those reads retain personal selection without
     // replacing gh's parser, output, pagination or mutation behavior.
-    let identity = ((invocation.auth == Auth::App || poeteambot)
+    let identity = (invocation.auth == Auth::App
         && !comment
         && !matches!(invocation.root(), "auth" | "config" | "alias"))
     .then_some((host, token));
@@ -375,12 +307,6 @@ fn url_host(value: &str) -> Result<String> {
 }
 
 pub(crate) fn app_token(host: &str) -> Result<String> {
-    if host == "github.com" && hey_gh::app_auth::poeteambot::enabled() {
-        return Ok(tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(hey_gh::app_auth::poeteambot::token("poe-internal"))?);
-    }
     Ok(match std::env::var("HEY_GH_APP_TOKEN") {
         Ok(token) if hey_gh::app_auth::valid_cli_token(&token) => token,
         Ok(_) | Err(std::env::VarError::NotUnicode(_)) => {
