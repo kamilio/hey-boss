@@ -401,14 +401,14 @@ impl Store {
         Ok((self.describe(&rev)?, secret))
     }
     /// Read a collection with one Keychain/pass lookup, retaining normal authorization.
-    pub fn read_prefix(&mut self, prefix: &str) -> Result<Vec<(Record, Secret)>> {
+    pub(crate) fn read_prefix(&mut self, prefix: &str) -> Result<Vec<(Record, Secret)>> {
         self.reconcile()?;
         let records = self.inventory()?.records;
         let mut identity = None;
         let mut output = Vec::new();
         for record in records
             .into_iter()
-            .filter(|r| !r.deleted && r.name.starts_with(prefix))
+            .filter(|r| r.status == "available" && r.name.starts_with(prefix))
         {
             let revision = self.latest(&record.id)?.ok_or(Error::NotFound)?;
             self.authorize(&revision)?;

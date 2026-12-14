@@ -53,3 +53,28 @@ git worktree remove .keychain-migration
 Use the same state directory as the installed CLI (`HEY_BOSS_STATE_DIR` for a custom location). Retry the upgrade. The bridge verifies both keys against the signed enrollment, creates a native-readable copy, and leaves the original available for rollback. Never delete the identity to resolve a failed upgrade.
 
 An external Keychain item may trust only its previous reader. Use the original 1Password reference, or have the item owner authorize `~/.local/share/hey-boss/keychain/external/reader-v1` for that specific item in Keychain Access after the first import attempt.
+
+## Native macOS passkeys
+
+`macos/` contains the **Hey Boss Passkeys** app and native Credential Provider Extension (macOS 15+). It provides passkeys only; password and verification-code AutoFill are disabled. The system picker can offer its accounts to Safari, supported native apps, and Chrome's macOS passkey flow. No browser extension is installed.
+
+Passkeys are ES256 keys stored as encrypted `passkeys/…` bundles in the existing secrets journal. All enrolled machines retain the existing access model. Signing happens in Rust through a private local XPC/CLI connection; the extension receives the public registration data or signature. Apple LocalAuthentication performs user verification when requested by the website. The provider uses anonymous attestation, a zero signature counter for concurrent use on different machines, and marks keys backup-eligible without claiming replication has completed. Optional WebAuthn extensions such as PRF and enterprise attestation are not advertised.
+
+Create a passkey from a website's account settings and select Hey Boss in the system picker. Open **Hey Boss Passkeys** to enable the provider, inspect accounts, or delete a passkey. The app updates macOS suggestions after local or replicated changes; an unchanged index does not unlock Keychain. CLI management is `hey-boss secrets passkeys list` and `hey-boss secrets passkeys delete ID`. Deleting locally does not remove the website's corresponding public-key entry.
+
+### Install
+
+Build and install the updated `hey-boss` CLI first. Apple requires an Apple Development or Developer ID signing identity and **two provisioning profiles** with the AutoFill Credential Provider capability:
+
+- `local.hey-boss.passkeys` — containing app.
+- `local.hey-boss.passkeys.provider` — extension, with App Sandbox enabled.
+
+Both profiles must belong to the same team and include the signing certificate. The repository's local signing certificate cannot authorize this restricted entitlement; macOS terminates such a build with “No matching profile found.” Do not remove the entitlement or disable system signing checks to work around this.
+
+Run `packages/hey-boss-secrets/macos/install.sh CERTIFICATE_SHA1 APP_PROFILE PROVIDER_PROFILE`. It validates profiles, builds and signs the app and its XPC services, installs into `~/Applications`, and starts a login agent to maintain suggestions. Enable the provider in the app; macOS groups passkey providers under its AutoFill settings. Install it only on Macs that will use the native provider. Linux peers can store and replicate its encrypted records with the existing secrets package.
+
+### Local checks
+
+Run `packages/hey-boss-secrets/macos/checks.sh`. It tests registration, signature verification, website binding, exclusions, replication, deletion, and index changes; independently verifies a Rust-generated assertion with CryptoKit; and compiles all native bundles. Synthetic fixtures are isolated and removed afterward.
+
+Live acceptance requires the signed, enabled provider: create a passkey on a test account in Safari and Chrome, sign in with it, cancel a request, verify a required-verification request, and repeat sign-in on another enrolled Mac after sync. Also check that a deleted passkey disappears from the picker. These system flows cannot be certified by an unsigned build.

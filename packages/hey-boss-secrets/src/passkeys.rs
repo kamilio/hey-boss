@@ -1,5 +1,5 @@
 //! Synchronized ES256 passkeys for the native macOS credential provider.
-//! Only encrypted bundles enter the existing journal. Private keys never leave this module.
+//! Only encrypted bundles enter the journal. Provider responses never contain private keys.
 use crate::{Error, MAX_SECRET, Record, Result, Secret, Store};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use ciborium::value::Value as Cbor;
@@ -45,7 +45,9 @@ impl Passkey {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    List,
+    List {
+        since: Option<String>,
+    },
     Register {
         site: String,
         username: String,
@@ -135,14 +137,30 @@ fn integer(value: i64) -> Cbor {
 }
 fn authenticator_data(site: &str, verified: bool, registration: bool) -> Vec<u8> {
     let mut data = Sha256::digest(site.as_bytes()).to_vec();
-    // UP, BE, BS. Synced credentials use a zero signature counter on every device.
-    data.push(0x19 | if verified { 0x04 } else { 0 } | if registration { 0x40 } else { 0 });
+    // UP and BE. Replication is asynchronous, so do not claim a completed backup (BS).
+    // A zero counter supports concurrent assertions on independently enrolled machines.
+    data.push(0x09 | if verified { 0x04 } else { 0 } | if registration { 0x40 } else { 0 });
     data.extend_from_slice(&0u32.to_be_bytes());
     data
 }
 pub fn execute(store: &mut Store, request: Request) -> Result<Value> {
     match request {
-        Request::List => Ok(json!({"accounts":list(store)?})),
+        Request::List { since } => {
+            let records = store
+                .inventory()?
+                .records
+                .into_iter()
+                .filter(|r| r.name.starts_with(PREFIX))
+                .map(|r| (r.id, r.revision, r.status, r.deleted))
+                .collect::<Vec<_>>();
+            let revision = B64.encode(Sha256::digest(
+                serde_json::to_vec(&records).map_err(|_| Error::InvalidRecord)?,
+            ));
+            if since.as_ref() == Some(&revision) {
+                return Ok(json!({"revision":revision}));
+            }
+            Ok(json!({"accounts":list(store)?, "revision":revision}))
+        }
         Request::Delete { id } => {
             read(store, &id)?;
             store.delete(&id)?;

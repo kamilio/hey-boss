@@ -52,7 +52,7 @@ fn registration_is_valid_cbor_and_assertion_verifies_with_registered_public_key(
         .as_bytes()
         .unwrap();
     assert_eq!(&data[..32], &Sha256::digest(b"example.com")[..]);
-    assert_eq!(data[32], 0x5d); // UP, UV, BE, BS, AT.
+    assert_eq!(data[32], 0x4d); // UP, UV, BE, AT; backup completion is not claimed.
     assert_eq!(&data[33..53], &[0; 20]); // Counter + anonymous AAGUID.
     assert_eq!(u16::from_be_bytes(data[53..55].try_into().unwrap()), 32);
     assert_eq!(
@@ -68,7 +68,7 @@ fn registration_is_valid_cbor_and_assertion_verifies_with_registered_public_key(
     let id = registration["account"]["id"].as_str().unwrap();
     let response = execute(&mut store, assertion(id, "example.com", true)).unwrap();
     let mut message = decode(response["authenticator_data"].as_str().unwrap()).unwrap();
-    assert_eq!(message[32], 0x1d);
+    assert_eq!(message[32], 0x0d);
     assert_eq!(&message[33..], &[0; 4]);
     message.extend_from_slice(&[2; 32]);
     let signature =
@@ -151,4 +151,44 @@ fn malformed_requests_and_unrelated_secrets_do_not_leak() {
         r#"{"error":"invalid_input","ok":false}"#
     );
     assert!(list(&mut store).unwrap().is_empty());
+}
+
+#[test]
+fn account_index_only_returns_changes_and_tracks_deletions() {
+    let (_dir, mut store) = setup("mac");
+    let first = execute(&mut store, Request::List { since: None }).unwrap();
+    let revision = first["revision"].as_str().unwrap().to_owned();
+    assert_eq!(first["accounts"].as_array().unwrap().len(), 0);
+    let unchanged = execute(
+        &mut store,
+        Request::List {
+            since: Some(revision.clone()),
+        },
+    )
+    .unwrap();
+    assert!(unchanged.get("accounts").is_none());
+    let registered = register(&mut store);
+    let changed = execute(
+        &mut store,
+        Request::List {
+            since: Some(revision),
+        },
+    )
+    .unwrap();
+    assert_eq!(changed["accounts"].as_array().unwrap().len(), 1);
+    execute(
+        &mut store,
+        Request::Delete {
+            id: registered["account"]["id"].as_str().unwrap().into(),
+        },
+    )
+    .unwrap();
+    let deleted = execute(
+        &mut store,
+        Request::List {
+            since: Some(changed["revision"].as_str().unwrap().into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(deleted["accounts"].as_array().unwrap().len(), 0);
 }
