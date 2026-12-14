@@ -86,6 +86,9 @@ final class ProviderViewController: ASCredentialProviderViewController {
             defer { screen.busy = false; authentication = nil }
             do { try await operation() }
             catch is CancellationError { }
+            catch let error as LAError where [.userCancel, .systemCancel, .appCancel].contains(error.code) { fail(.userCanceled) }
+            catch let error as ProviderError where error.code == "not_found" { fail(.credentialIdentityNotFound) }
+            catch let error as ProviderError where error.code == "conflict" { fail(.matchedExcludedCredential) }
             catch { screen.error = error.localizedDescription }
         }
     }
