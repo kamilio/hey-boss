@@ -16,6 +16,10 @@ base64 = "0.22"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 hey-boss-sync = { path = "../hey-boss-sync" }
 libc = "0.2"
+p256 = { version = "0.13", features = ["ecdsa"] }
+sha2 = "0.10"
+ciborium = "0.2"
+url = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tempfile = "3"

@@ -30,6 +30,11 @@ enum Action {
     },
     /// Metadata only; never decrypts secret values.
     List,
+    /// Native macOS passkeys backed by the encrypted secrets store.
+    Passkeys {
+        #[command(subcommand)]
+        action: PasskeyAction,
+    },
     /// Read bytes from stdin or a file; print only resulting metadata.
     Put {
         name: String,
@@ -63,6 +68,16 @@ enum Action {
         keychain_account: Option<String>,
     },
     /// Version-one private SDK protocol. Never connect stdout to a log.
+    #[command(hide = true)]
+    Rpc,
+}
+#[derive(Subcommand)]
+enum PasskeyAction {
+    /// List accounts without exporting private keys.
+    List,
+    /// Remove a passkey from every enrolled machine through encrypted sync.
+    Delete { id: String },
+    /// Private native-provider protocol. Never connect stdout to a log.
     #[command(hide = true)]
     Rpc,
 }
@@ -115,6 +130,24 @@ fn execute(options: &Options) -> Result<()> {
             json(serde_json::json!({"trusted":true}))
         }
         Action::List => json(store.inventory()?),
+        Action::Passkeys { action } => match action {
+            PasskeyAction::List => json(hey_boss_secrets::passkeys::list(&mut store)?),
+            PasskeyAction::Delete { id } => json(hey_boss_secrets::passkeys::execute(
+                &mut store,
+                hey_boss_secrets::passkeys::Request::Delete { id: id.clone() },
+            )?),
+            PasskeyAction::Rpc => {
+                if std::io::stdout().is_terminal() {
+                    return Err(Error::InvalidInput);
+                }
+                let bytes = input(None, MAX_SECRET)?;
+                let response = hey_boss_secrets::passkeys::serve(&mut store, bytes.expose());
+                std::io::stdout()
+                    .lock()
+                    .write_all(response.expose())
+                    .map_err(|_| Error::StorageFailure)
+            }
+        },
         Action::Enroll { host } => {
             if host.is_empty()
                 || host.starts_with('-')

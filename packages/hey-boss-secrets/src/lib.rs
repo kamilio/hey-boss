@@ -1,6 +1,7 @@
 //! Local secret access. Only signed ciphertext enters the replication journal.
 pub mod backend;
 pub mod client;
+pub mod passkeys;
 mod crypto;
 mod legacy;
 pub mod provision;
@@ -31,6 +32,8 @@ pub enum Error {
     StorageFailure,
     CryptoFailure,
     TooLarge,
+    VerificationRequired,
+    UnsupportedAlgorithm,
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

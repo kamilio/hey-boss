@@ -400,6 +400,31 @@ impl Store {
         let secret = self.clear(&rev)?;
         Ok((self.describe(&rev)?, secret))
     }
+    /// Read a collection with one Keychain/pass lookup, retaining normal authorization.
+    pub fn read_prefix(&mut self, prefix: &str) -> Result<Vec<(Record, Secret)>> {
+        self.reconcile()?;
+        let records = self.inventory()?.records;
+        let mut identity = None;
+        let mut output = Vec::new();
+        for record in records
+            .into_iter()
+            .filter(|r| !r.deleted && r.name.starts_with(prefix))
+        {
+            let revision = self.latest(&record.id)?.ok_or(Error::NotFound)?;
+            self.authorize(&revision)?;
+            if identity.is_none() {
+                identity = Some(self.identity()?);
+            }
+            output.push((
+                record,
+                identity
+                    .as_ref()
+                    .unwrap()
+                    .decrypt(&revision.body.ciphertext)?,
+            ));
+        }
+        Ok(output)
+    }
     pub fn put(
         &mut self,
         name: &str,
