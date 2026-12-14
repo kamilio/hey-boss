@@ -12,6 +12,7 @@ use std::{
 use tokio::time::Instant;
 
 mod storage;
+pub mod poeteambot;
 pub use storage::{configure, load};
 
 #[derive(Clone)]

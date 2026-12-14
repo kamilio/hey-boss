@@ -236,6 +236,7 @@ impl Default for Freshness {
 #[derive(Clone)]
 pub struct Client(Arc<Inner>);
 struct Inner {
+    poeteambot: bool,
     config: Config,
     scope: String,
     store: Store,
@@ -296,7 +297,11 @@ impl Client {
 
     /// Obtain the effective token through gh, without printing or storing it.
     /// gh selects its existing login and respects its token environment overrides.
-    pub async fn from_gh(config: Config) -> Result<Self> {
+    pub async fn from_gh(mut config: Config) -> Result<Self> {
+        if config.hostname == "github.com" && crate::app_auth::poeteambot::enabled() {
+            config.installation = None;
+            return Self::with_token(config, crate::app_auth::poeteambot::SCOPE.into());
+        }
         let output = tokio::time::timeout(
             config.request_timeout,
             tokio::process::Command::new(&config.gh_program)
@@ -381,6 +386,12 @@ impl Client {
             "{}\0{}\0{}\0{}",
             config.rest_url, config.graphql_url, config.api_version, token
         ));
+        if token == crate::app_auth::poeteambot::SCOPE {
+            scope = digest(&format!(
+                "{scope}\0{}",
+                crate::app_auth::poeteambot::author()?
+            ));
+        }
         if let Some(app) = &config.installation {
             scope = digest(&format!("{scope}\0{}", app.scope()));
         }
@@ -406,6 +417,7 @@ impl Client {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| Error::Transport(e.to_string()))?;
+        let poeteambot = token == crate::app_auth::poeteambot::SCOPE;
         tokio::spawn(
             Scheduler {
                 config: config.clone(),
@@ -421,6 +433,7 @@ impl Client {
             .with_current_subscriber(),
         );
         Ok(Self(Arc::new(Inner {
+            poeteambot,
             config,
             scope,
             store,
@@ -474,7 +487,18 @@ impl Client {
         priority
     }
 
+    pub(crate) fn poeteambot(&self) -> bool {
+        self.0.poeteambot
+    }
+
     pub async fn get(&self, path: &str, freshness: Freshness) -> Result<Response> {
+        let account;
+        let path = if self.poeteambot() && path.trim_matches('/') == "user" {
+            account = format!("users/{}", crate::app_auth::poeteambot::author()?);
+            account.as_str()
+        } else {
+            path
+        };
         let url = self.rest_url(path)?;
         let response = self.request(url.to_string(), None, freshness).await?;
         crate::report::record_validation(url.as_str(), &response);
@@ -989,6 +1013,12 @@ impl Client {
                     ),
                     request_id: format!("{:032x}", fastrand::u128(..)),
                     endpoint,
+                    app_owner: crate::entity::current().and_then(|entity| {
+                        entity
+                            .repository
+                            .split_once('/')
+                            .map(|(owner, _)| owner.to_owned())
+                    }),
                     queued_at: now,
                     http_status: None,
                     secondary_retry_at: None,

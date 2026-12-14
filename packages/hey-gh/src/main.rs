@@ -39,6 +39,13 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Use PoeTeamBot from the shared secrets for all GitHub integrations.
+    AppPoeteambot {
+        #[arg(long)]
+        author: String,
+    },
+    /// Private credential interface: JSON {target, body} on stdin; token on stdout.
+    AppToken,
     /// GitHub Release Watcher: explicit durable commit/PR release queues.
     Release {
         #[command(subcommand)]
@@ -423,6 +430,33 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => {}
     }
+    if let Some(Command::AppPoeteambot { author }) = &args.command {
+        for owner in hey_gh::app_auth::poeteambot::owners().await? {
+            hey_gh::app_auth::poeteambot::token(&owner).await?;
+        }
+        hey_gh::app_auth::poeteambot::enable(author)?;
+        println!("PoeTeamBot (6213285) enabled; restart hey-gh service to activate daemon reads.");
+        return Ok(());
+    }
+    if let Some(Command::AppToken) = &args.command {
+        use std::io::Read;
+        let mut input = String::new();
+        std::io::stdin()
+            .take(1024 * 1024 + 1)
+            .read_to_string(&mut input)?;
+        if input.len() > 1024 * 1024 {
+            return Err("GitHub auth request too large".into());
+        }
+        let input: Value = serde_json::from_str(&input)?;
+        let target = input["target"]
+            .as_str()
+            .ok_or("Missing GitHub auth target")?;
+        println!(
+            "{}",
+            hey_gh::app_auth::poeteambot::request_token(target, &input["body"]).await?
+        );
+        return Ok(());
+    }
     if let Some(Command::App {
         hostname,
         client_id,
@@ -494,7 +528,11 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         tracing::info!(version=env!("CARGO_PKG_VERSION"),%listen,%hostname,log_directory=%log_dir.unwrap_or_else(|| logging::directory(listen.port())).display(),"daemon starting");
         let mut config = Config {
-            installation: hey_gh::app_auth::load(&hostname)?,
+            installation: if hostname == "github.com" && hey_gh::app_auth::poeteambot::enabled() {
+                None
+            } else {
+                hey_gh::app_auth::load(&hostname)?
+            },
             hostname: hostname.clone(),
             queue_capacity,
             ..Config::default()
@@ -675,7 +713,9 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         | Command::Service { .. }
         | Command::Install { .. }
         | Command::Logs { .. }
-        | Command::Issue { .. } => unreachable!(),
+        | Command::Issue { .. }
+        | Command::AppToken
+        | Command::AppPoeteambot { .. } => unreachable!(),
     };
     println!("{}", serde_json::to_string_pretty(&value)?);
     if !complete {
