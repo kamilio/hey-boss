@@ -110,6 +110,13 @@ fn read(store: &mut Store, id: &str) -> Result<(Record, Passkey)> {
     let credential = serde_json::from_slice(bytes.expose()).map_err(|_| Error::InvalidRecord)?;
     Ok((record, credential))
 }
+/// Explicit CLI export of the full credential bundle, including the private key.
+pub fn get(store: &mut Store, id: &str) -> Result<Secret> {
+    let (_, credential) = read(store, id)?;
+    Ok(Secret::new(
+        serde_json::to_vec(&credential).map_err(|_| Error::InvalidRecord)?,
+    ))
+}
 pub fn list(store: &mut Store) -> Result<Vec<Account>> {
     store
         .read_prefix(PREFIX)?

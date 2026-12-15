@@ -66,6 +66,18 @@ fn registration_is_valid_cbor_and_assertion_verifies_with_registered_public_key(
     point.extend_from_slice(field(&cose, &integer(-3)).as_bytes().unwrap());
     let public = VerifyingKey::from_sec1_bytes(&point).unwrap();
     let id = registration["account"]["id"].as_str().unwrap();
+    let exported = get(&mut store, id).unwrap();
+    assert_eq!(exported.expose(), store.get(id).unwrap().expose());
+    let credential: Passkey = serde_json::from_slice(exported.expose()).unwrap();
+    assert_eq!(credential.site, "example.com");
+    assert_eq!(credential.username, "alice");
+    assert_eq!(credential.user_handle, B64.encode(b"user-id"));
+    assert_eq!(
+        credential.credential_id,
+        registration["account"]["credential_id"]
+    );
+    let key = SigningKey::from_slice(&decode(&credential.private_key).unwrap()).unwrap();
+    assert_eq!(key.verifying_key(), &public);
     let response = execute(&mut store, assertion(id, "example.com", true)).unwrap();
     let mut message = decode(response["authenticator_data"].as_str().unwrap()).unwrap();
     assert_eq!(message[32], 0x0d);
@@ -90,9 +102,11 @@ fn sync_works_without_originating_machine_and_deletion_revokes_local_use() {
     sync(&a, &mut b);
     drop(a);
     assert_eq!(list(&mut b).unwrap()[0].id, id);
+    assert!(get(&mut b, id).is_ok());
     execute(&mut b, assertion(id, "example.com", true)).unwrap();
     execute(&mut b, Request::Delete { id: id.into() }).unwrap();
     assert!(list(&mut b).unwrap().is_empty());
+    assert_eq!(get(&mut b, id).unwrap_err(), Error::NotFound);
     assert_eq!(
         execute(&mut b, assertion(id, "example.com", true)).unwrap_err(),
         Error::NotFound
@@ -129,6 +143,11 @@ fn domain_allowed_credentials_verification_and_exclusions_are_enforced() {
 fn malformed_requests_and_unrelated_secrets_do_not_leak() {
     let (_dir, mut store) = setup("mac");
     let record = store.put("other", b"not-a-passkey", "value", None).unwrap();
+    assert_eq!(
+        get(&mut store, &record.id).unwrap_err(),
+        Error::InvalidInput
+    );
+    assert_eq!(get(&mut store, "missing").unwrap_err(), Error::NotFound);
     assert_eq!(
         execute(&mut store, assertion(&record.id, "example.com", true)).unwrap_err(),
         Error::InvalidInput

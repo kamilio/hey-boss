@@ -62,6 +62,15 @@ Passkeys are ES256 keys stored as encrypted `passkeys/…` bundles in the existi
 
 Create a passkey from a website's account settings and select Hey Boss in the system picker. Open **Hey Boss Passkeys** to enable the provider, inspect accounts, or delete a passkey. The app updates macOS suggestions after local or replicated changes; an unchanged index does not unlock Keychain. CLI management is `hey-boss secrets passkeys list` and `hey-boss secrets passkeys delete ID`. Deleting locally does not remove the website's corresponding public-key entry.
 
+Retrieve a stored passkey directly from the CLI using the ID from `passkeys list`:
+
+```sh
+hey-boss secrets passkeys get ID --file ./passkey.json
+hey-boss secrets passkeys get ID --stdout | your-command
+```
+
+Like `secrets get`, this writes a private file or an explicit pipe; terminal output is refused. The JSON contains the site, username, display name, user handle, credential ID, and ES256 private key. Binary fields use unpadded base64url. It is the complete credential, not a password to paste into a website. Missing or deleted passkeys return `not_found`.
+
 Automatic sign-in approval is off by default and configured only in `~/.hey-boss/config.yaml`:
 
 ```yaml

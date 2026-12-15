@@ -77,6 +77,14 @@ enum PasskeyAction {
     Policy,
     /// List accounts without exporting private keys.
     List,
+    /// Export the full passkey JSON, including its private key, to a private file or pipe.
+    Get {
+        id: String,
+        #[arg(long, required_unless_present = "stdout", conflicts_with = "stdout")]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        stdout: bool,
+    },
     /// Remove a passkey from every enrolled machine through encrypted sync.
     Delete { id: String },
     /// Private native-provider protocol. Never connect stdout to a log.
@@ -137,6 +145,20 @@ fn execute(options: &Options) -> Result<()> {
                 serde_json::json!({"ok":true,"result":{"auto_approve":hey_boss::secrets::passkey_auto_approve()?}}),
             ),
             PasskeyAction::List => json(hey_boss_secrets::passkeys::list(&mut store)?),
+            PasskeyAction::Get { id, file, stdout } => {
+                if *stdout && std::io::stdout().is_terminal() {
+                    return Err(Error::InvalidInput);
+                }
+                let bytes = hey_boss_secrets::passkeys::get(&mut store, id)?;
+                if let Some(file) = file {
+                    backend::write_private(file, bytes.expose())
+                } else {
+                    std::io::stdout()
+                        .lock()
+                        .write_all(bytes.expose())
+                        .map_err(|_| Error::StorageFailure)
+                }
+            }
             PasskeyAction::Delete { id } => json(hey_boss_secrets::passkeys::execute(
                 &mut store,
                 hey_boss_secrets::passkeys::Request::Delete { id: id.clone() },
