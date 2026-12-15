@@ -45,14 +45,16 @@ export async function connect(config, privateKey) {
     try {
       engine.poll();
       for (const [id, request] of requests) {
-        if (request.offset < request.bytes.length) {
-          request.offset += engine.write(id, request.bytes.subarray(request.offset));
-        }
-        if (request.response.wantsData) {
-          const bytes = engine.read(id);
-          if (bytes.length) request.response.push(bytes);
-          if (!request.response.done && request.response.wantsData && engine.finished(id)) request.response.end();
-        }
+        try {
+          if (request.offset < request.bytes.length) {
+            request.offset += engine.write(id, request.bytes.subarray(request.offset));
+          }
+          if (request.response.wantsData) {
+            const bytes = engine.read(id);
+            if (bytes.length) request.response.push(bytes);
+            if (!request.response.done && request.response.wantsData && engine.finished(id)) request.response.end();
+          }
+        } catch (error) { request.response.fail(error instanceof Error ? error : new Error(String(error))); }
       }
       engine.poll();
       let packet;

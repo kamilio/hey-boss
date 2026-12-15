@@ -130,8 +130,11 @@ impl Tunnel {
             .map_err(|_| "Backend must be an IP address")?;
         if local.is_ipv4() != backend.is_ipv4()
             || local.is_unspecified()
+            || local.is_multicast()
+            || matches!(local, IpAddr::V4(ip) if ip.is_broadcast())
             || backend.is_unspecified()
             || backend.is_multicast()
+            || matches!(backend, IpAddr::V4(ip) if ip.is_broadcast())
         {
             return Err(
                 "Tunnel and backend must be unicast addresses of the same IP family".into(),

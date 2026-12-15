@@ -104,15 +104,16 @@ browser tabs may lose their connection.
 
 ```sh
 ./build.sh
-CARGO_TARGET_DIR="$PWD/target" cargo test --test bridge
+CARGO_TARGET_DIR="$PWD/target" cargo test
 node --test tests/http.mjs
 TMPDIR="$PWD/target/tmp" go -C tests/peer build -o ../../target/interop-peer .
 PLAYWRIGHT_CORE=/path/to/playwright-core TMPDIR="$PWD/target/tmp" node tests/browser.mjs
 ```
 
-Browser checks use installed Chrome and Playwright WebKit. A test-only
+Browser checks use OpenSSL, installed Chrome, and Playwright WebKit. A test-only
 `wireguard-go` peer serves HTTP inside its own userspace network, inaccessible
 through host TCP sockets. Tests cover real WireGuard interoperability, binary
-POSTs, concurrent requests, large bodies, streaming, cancellation, HEAD, and
-backend restrictions. The Go dependencies are test-only. No router settings,
+POSTs, concurrent requests, large bodies, slow readers, streaming, cancellation,
+HEAD, backend restrictions, WSS, IPv6, wrong keys, and reconnects after a lost
+connection. The Go dependencies are test-only. No router settings,
 system routes, or administrator access are needed.

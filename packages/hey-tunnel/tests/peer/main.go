@@ -40,13 +40,13 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	tun, network, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.254.254.1")}, nil, 1280)
+	tun, network, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.254.254.1"), netip.MustParseAddr("fd77::1")}, nil, 1280)
 	if err != nil {
 		log.Fatal(err)
 	}
 	peer := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "interop: "))
 	defer peer.Close()
-	if err := peer.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=0\npublic_key=%s\nallowed_ip=10.254.254.2/32\n", hex.EncodeToString(private), hex.EncodeToString(client))); err != nil {
+	if err := peer.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=0\npublic_key=%s\nallowed_ip=10.254.254.2/32\nallowed_ip=fd77::2/128\n", hex.EncodeToString(private), hex.EncodeToString(client))); err != nil {
 		log.Fatal(err)
 	}
 	if err := peer.Up(); err != nil {
@@ -65,7 +65,11 @@ func main() {
 	if port == 0 {
 		log.Fatal("WireGuard did not bind a UDP port")
 	}
-	listener, err := network.ListenTCP(&net.TCPAddr{Port: 8080})
+	listener, err := network.ListenTCP(&net.TCPAddr{IP: net.ParseIP("10.254.254.1"), Port: 8080})
+	if err != nil {
+		log.Fatal(err)
+	}
+	listener6, err := network.ListenTCP(&net.TCPAddr{IP: net.ParseIP("fd77::1"), Port: 8080})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -102,5 +106,6 @@ func main() {
 	}); err != nil {
 		log.Fatal(err)
 	}
+	go http.Serve(listener6, mux)
 	log.Fatal(http.Serve(listener, mux))
 }
