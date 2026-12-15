@@ -81,5 +81,10 @@ async fn isolates_peers_and_rejects_other_origins_and_non_wireguard_data() {
             .await
             .is_err()
     );
+    second.close(None).await.unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(2), second.next()).await.unwrap(),
+        Some(Ok(Message::Close(_)))
+    ));
     bridge.abort();
 }

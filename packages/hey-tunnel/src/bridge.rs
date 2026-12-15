@@ -110,7 +110,12 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                     Some(Ok(Message::Binary(bytes))) if valid_packet(&bytes) => { udp.send(&bytes).await?; },
                     Some(Ok(Message::Ping(bytes))) => { websocket.send(Message::Pong(bytes)).await?; },
                     Some(Ok(Message::Pong(_))) => {},
-                    Some(Ok(Message::Close(_))) | None => return Ok(false),
+                    Some(Ok(Message::Close(_))) => {
+                        // Tungstenite queues the close reply; send it before dropping TLS/TCP.
+                        websocket.flush().await?;
+                        return Ok(false);
+                    },
+                    None => return Ok(false),
                     Some(Err(error)) => return Err(Error::from(error)),
                     _ => return Err("Expected a WireGuard binary packet".into()),
                 },
