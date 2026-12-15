@@ -65,14 +65,17 @@ try {
   for (const browserType of [chromium, webkit]) {
     const browser = await browserType.launch({headless: true, ...(browserType === chromium ? {channel: 'chrome'} : {})});
     try {
-      const page = await browser.newPage({ignoreHTTPSErrors: true});
+      const context = await browser.newContext({ignoreHTTPSErrors: true});
+      const page = await context.newPage();
       page.on('pageerror', error => console.error('browser:', error));
       page.on('console', message => { if (message.type() === 'error') console.error('browser:', message.text()); });
       page.on('requestfailed', request => console.error('request failed:', request.url(), request.failure()));
       await page.goto(origin);
       const publicKey = await page.evaluate(async () => {
         window.module = await import('/tunnel.js');
-        window.identity = await window.module.createIdentity();
+        const identities = await Promise.all([window.module.getIdentity(), window.module.getIdentity()]);
+        if (identities[0].public_key !== identities[1].public_key) throw new Error('Concurrent identity creation disagreed');
+        window.identity = identities[0];
         return window.identity.public_key;
       });
       const peer = await start('./target/interop-peer', ['-client-key', publicKey], /\{"backend_url"[^\n]+\}/);
@@ -80,6 +83,17 @@ try {
       const bridge = await start('./target/release/hey-tunnel', ['--listen', '127.0.0.1:0', '--router-endpoint', config.router_endpoint, '--origin', origin], /listening on (127\.0\.0\.1:\d+)/);
       bridgePort = Number(bridge.match[1].split(':')[1]);
       config.bridge_url = origin.replace('https:', 'wss:') + '/tunnel';
+      await page.evaluate(async config => { window.live = await window.module.connect(config); }, config);
+      const otherTab = await page.context().newPage();
+      try {
+        await otherTab.goto(origin);
+        const denial = await otherTab.evaluate(async config => {
+          try { const tunnel = await (await import('/tunnel.js')).connect(config); await tunnel.close(); return ''; }
+          catch (error) { return String(error); }
+        }, config);
+        assert.match(denial, /already connected in another tab/);
+      } finally { await otherTab.close(); }
+      await page.evaluate(() => window.live.close());
       const result = await page.evaluate(async config => {
         const tunnel = await window.module.connect(config, window.identity.private_key);
         try {
@@ -110,7 +124,7 @@ try {
           await tunnel.request('http://10.254.254.99/').then(() => { throw new Error('Escaped backend restriction'); }, () => {});
           return {text, marker, concurrent: concurrent.length, streamed: chunks.length, streamText: chunks.join('')};
         } catch (error) { console.error(error.stack || String(error)); throw error; }
-        finally { tunnel.close(); }
+        finally { await tunnel.close(); }
       }, config);
       assert.equal(result.text, 'hello through WireGuard');
       assert.equal(result.marker, 'wireguard-go');
@@ -120,21 +134,49 @@ try {
       await page.evaluate(async config => {
         const alien = await window.module.createIdentity();
         for (const [settings, key] of [[config, alien.private_key], [{...config, router_public_key: alien.public_key}, window.identity.private_key]]) {
-          const denied = await window.module.connect(settings, key);
+          const abort = new AbortController();
+          const timer = setTimeout(() => abort.abort(), 500);
           try {
-            const abort = new AbortController();
-            const timer = setTimeout(() => abort.abort(), 500);
-            try {
-              await denied.request('/hello', {signal: abort.signal});
-              throw new Error('Unauthenticated peer obtained a response');
-            } catch (error) { if (error.name !== 'AbortError') throw error; }
-            finally { clearTimeout(timer); }
-          } finally { denied.close(); }
+            const denied = await window.module.connect(settings, key, abort.signal);
+            await denied.close();
+            throw new Error('Unauthenticated peer connected');
+          } catch (error) { if (error.name !== 'AbortError') throw error; }
+          finally { clearTimeout(timer); }
         }
         const ipv6 = await window.module.connect({...config, tunnel_address: 'fd77::2', backend_url: 'http://[fd77::1]:8080/'}, window.identity.private_key);
         try {
           if (await (await ipv6.request('/hello')).text() !== 'hello through WireGuard') throw new Error('IPv6 failed');
-        } finally { ipv6.close(); }
+        } finally { await ipv6.close(); }
+        await window.module.connect({...config, dns_server: '10.254.254.1', backend_url: 'http://missing.internal/'})
+          .then(async tunnel => { await tunnel.close(); throw new Error('Missing DNS name resolved'); }, error => {
+            if (!String(error).includes('DNS')) throw error;
+          });
+        for (const settings of [
+          {...config, backend_url: 'https://10.254.254.1:8443/'},
+          {...config, dns_server: '10.254.254.1', backend_url: 'https://backend.internal:8443/'},
+          {...config, tunnel_address: 'fd77::2', dns_server: 'fd77::1', backend_url: 'https://backend.internal:8443/'},
+        ]) {
+          const secure = await window.module.connect(settings);
+          try {
+            const data = new Uint8Array(200000).fill(77);
+            const echo = new Uint8Array(await (await secure.request('/echo', {method: 'POST', body: data})).arrayBuffer());
+            if (echo.length !== data.length || echo.some(byte => byte !== 77)) throw new Error('HTTPS binary request failed');
+            const response = await secure.request('/large');
+            if ((await response.text()).length !== 2*1024*1024) throw new Error('HTTPS large response failed');
+          } finally { await secure.close(); }
+        }
+        for (const settings of [
+          {...config, ca_certificate: '', backend_url: 'https://10.254.254.1:8443/'},
+          {...config, dns_server: '10.254.254.1', backend_url: 'https://wrong.internal:8443/'},
+          {...config, dns_server: '10.254.254.1', backend_url: 'https://expired.internal:8444/'},
+        ]) {
+          const secure = await window.module.connect(settings);
+          try {
+            await secure.request('/hello').then(() => { throw new Error('Invalid TLS certificate accepted'); }, error => {
+              if (!String(error).includes('TLS:')) throw error;
+            });
+          } finally { await secure.close(); }
+        }
         window.live = await window.module.connect(config, window.identity.private_key);
         window.pending = window.live.request('/slow').then(() => false, () => true);
       }, config);
@@ -144,9 +186,19 @@ try {
         const recovered = await window.module.connect(config, window.identity.private_key);
         try {
           if (await (await recovered.request('/hello')).text() !== 'hello through WireGuard') throw new Error('Reconnect failed');
-        } finally { recovered.close(); }
+        } finally { await recovered.close(); }
       }, config);
-      console.log(`${browserType.name()}: WSS, IPv4/IPv6, binary POST, concurrency, backpressure, streaming, abort, HEAD, target restriction, wrong keys, disconnect and reconnect passed`);
+      await page.reload();
+      assert.equal(await page.evaluate(async () => (await (await import('/tunnel.js')).getIdentity()).public_key), publicKey, 'Identity must survive reload');
+      const standalone = await start('./target/release/hey-tunnel', ['--listen', '127.0.0.1:0', '--router-endpoint', config.router_endpoint, '--origin', origin, '--tls-cert', certPath, '--tls-key', keyPath], /listening on (127\.0\.0\.1:\d+)/);
+      try {
+        await page.evaluate(async config => {
+          const tunnel = await (await import('/tunnel.js')).connect(config);
+          try { if (await (await tunnel.request('/hello')).text() !== 'hello through WireGuard') throw new Error('Standalone WSS failed'); }
+          finally { await tunnel.close(); }
+        }, {...config, bridge_url: `wss://${standalone.match[1]}/tunnel`});
+      } finally { standalone.child.kill(); }
+      console.log(`${browserType.name()}: HTTP/HTTPS, private DNS, certificate rejection, durable identity, WSS, IPv4/IPv6, streaming, wrong keys, cancellation and reconnect passed`);
       peer.child.kill(); bridge.child.kill();
     } finally { await browser.close(); }
   }

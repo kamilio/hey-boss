@@ -11,11 +11,13 @@ use boringtun::{
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
-    socket::tcp,
+    socket::{dns, tcp},
     time::{Duration, Instant},
-    wire::{HardwareAddress, IpAddress, IpCidr},
+    wire::{DnsQueryType, HardwareAddress, IpAddress, IpCidr},
 };
 use web_time::Instant as Clock;
+mod tls;
+use tls::{Connection, Tls};
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
@@ -104,13 +106,17 @@ pub struct Tunnel {
     device: Packets,
     interface: Interface,
     sockets: SocketSet<'static>,
-    connections: HashMap<u32, SocketHandle>,
+    connections: HashMap<u32, Connection>,
     next_id: u32,
     next_port: u16,
     started: Clock,
     local: IpAddr,
-    backend: IpAddress,
+    backend: Option<IpAddress>,
+    dns: Option<(SocketHandle, dns::QueryHandle)>,
+    tls: Option<Tls>,
+    initiated: bool,
     encrypted: VecDeque<Vec<u8>>,
+    receive_buffer: Vec<u8>,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -121,24 +127,15 @@ impl Tunnel {
         router_public_key: &str,
         tunnel_address: &str,
         backend_address: &str,
+        dns_server: Option<String>,
     ) -> Result<Tunnel, String> {
         let local: IpAddr = tunnel_address
             .parse()
             .map_err(|_| "Invalid tunnel IP address")?;
-        let backend: IpAddr = backend_address
-            .parse()
-            .map_err(|_| "Backend must be an IP address")?;
-        if local.is_ipv4() != backend.is_ipv4()
-            || local.is_unspecified()
-            || local.is_multicast()
-            || matches!(local, IpAddr::V4(ip) if ip.is_broadcast())
-            || backend.is_unspecified()
-            || backend.is_multicast()
-            || matches!(backend, IpAddr::V4(ip) if ip.is_broadcast())
-        {
-            return Err(
-                "Tunnel and backend must be unicast addresses of the same IP family".into(),
-            );
+        valid_address(local, local)?;
+        let backend = backend_address.parse::<IpAddr>().ok();
+        if let Some(ip) = backend {
+            valid_address(local, ip)?;
         }
         let mut device = Packets::default();
         let mut config = Config::new(HardwareAddress::Ip);
@@ -166,6 +163,30 @@ impl Tunnel {
                     .map_err(|e| e.to_string())?;
             }
         }
+        let mut sockets = SocketSet::new(vec![]);
+        let dns = if backend.is_none() {
+            let server: IpAddr = dns_server
+                .ok_or("A private dns_server is required for a backend hostname")?
+                .parse()
+                .map_err(|_| "Invalid DNS server IP address")?;
+            valid_address(local, server)?;
+            let handle = sockets.add(dns::Socket::new(&[server.into()], vec![]));
+            let query = sockets
+                .get_mut::<dns::Socket>(handle)
+                .start_query(
+                    interface.context(),
+                    backend_address,
+                    if local.is_ipv4() {
+                        DnsQueryType::A
+                    } else {
+                        DnsQueryType::Aaaa
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            Some((handle, query))
+        } else {
+            None
+        };
         Ok(Self {
             wireguard: Tunn::new(
                 StaticSecret::from(key(private_key)?),
@@ -177,15 +198,31 @@ impl Tunnel {
             ),
             device,
             interface,
-            sockets: SocketSet::new(vec![]),
+            sockets,
             connections: HashMap::new(),
             next_id: 0,
             next_port: 49152 + (u16::from_le_bytes(random()?) % 16384),
             started: Clock::now(),
             local,
-            backend: backend.into(),
+            backend: backend.map(Into::into),
+            dns,
+            tls: None,
+            initiated: false,
             encrypted: VecDeque::new(),
+            receive_buffer: vec![0; 65535 + 256],
         })
+    }
+
+    pub fn configure_tls(&mut self, server_name: &str, ca_certificate: &str) -> Result<(), String> {
+        if !self.connections.is_empty() {
+            return Err("Configure TLS before opening connections".into());
+        }
+        self.tls = Some(Tls::new(server_name, ca_certificate)?);
+        Ok(())
+    }
+
+    pub fn ready(&self) -> bool {
+        self.backend.is_some() && self.wireguard.time_since_last_handshake().is_some()
     }
 
     pub fn open(&mut self, port: u16) -> Result<u32, String> {
@@ -201,7 +238,10 @@ impl Tunnel {
         socket
             .connect(
                 self.interface.context(),
-                (self.backend, port),
+                (
+                    self.backend.ok_or("Backend DNS lookup has not completed")?,
+                    port,
+                ),
                 (IpAddress::from(self.local), self.next_port),
             )
             .map_err(|e| e.to_string())?;
@@ -214,40 +254,33 @@ impl Tunnel {
             .next_id
             .checked_add(1)
             .ok_or("Connection IDs exhausted")?;
+        let tls = self.tls.as_ref().map(Tls::connect).transpose()?;
         self.connections
-            .insert(self.next_id, self.sockets.add(socket));
+            .insert(self.next_id, Connection::new(self.sockets.add(socket), tls));
         Ok(self.next_id)
     }
 
     pub fn write(&mut self, id: u32, bytes: &[u8]) -> Result<usize, String> {
-        let socket = self.socket(id)?;
-        if !socket.can_send() {
-            return Ok(0);
-        }
-        socket.send_slice(bytes).map_err(|e| e.to_string())
+        let connection = self.connections.get_mut(&id).ok_or("Unknown connection")?;
+        connection.write(
+            self.sockets.get_mut::<tcp::Socket>(connection.handle),
+            bytes,
+        )
     }
 
     pub fn read(&mut self, id: u32) -> Result<Vec<u8>, String> {
-        let socket = self.socket(id)?;
-        if !socket.can_recv() {
-            return Ok(Vec::new());
-        }
-        socket
-            .recv(|bytes| (bytes.len(), bytes.to_vec()))
-            .map_err(|e| e.to_string())
+        let connection = self.connections.get_mut(&id).ok_or("Unknown connection")?;
+        connection.read(self.sockets.get_mut::<tcp::Socket>(connection.handle))
     }
 
     pub fn finished(&mut self, id: u32) -> Result<bool, String> {
-        let socket = self.socket(id)?;
-        Ok(!socket.may_recv()
-            && !matches!(
-                socket.state(),
-                tcp::State::SynSent | tcp::State::SynReceived
-            ))
+        let connection = self.connections.get(&id).ok_or("Unknown connection")?;
+        Ok(connection.finished(self.sockets.get::<tcp::Socket>(connection.handle)))
     }
 
     pub fn close(&mut self, id: u32) {
-        if let Some(handle) = self.connections.remove(&id) {
+        if let Some(connection) = self.connections.remove(&id) {
+            let handle = connection.handle;
             self.sockets.get_mut::<tcp::Socket>(handle).abort();
             self.interface
                 .poll(self.now(), &mut self.device, &mut self.sockets);
@@ -260,7 +293,39 @@ impl Tunnel {
         let now = self.now();
         self.interface
             .poll(now, &mut self.device, &mut self.sockets);
+        if let Some((handle, query)) = self.dns {
+            match self
+                .sockets
+                .get_mut::<dns::Socket>(handle)
+                .get_query_result(query)
+            {
+                Ok(addresses) => {
+                    let backend = addresses
+                        .into_iter()
+                        .find(|ip| valid_address(self.local, (*ip).into()).is_ok())
+                        .ok_or("DNS returned no usable backend address")?;
+                    self.backend = Some(backend);
+                    self.sockets.remove(handle);
+                    self.dns = None;
+                }
+                Err(dns::GetQueryResultError::Pending) => {}
+                Err(error) => return Err(format!("Private DNS lookup failed: {error}")),
+            }
+        }
+        for connection in self.connections.values_mut() {
+            connection.poll(self.sockets.get_mut::<tcp::Socket>(connection.handle));
+        }
         let mut buffer = [0; MTU + 256];
+        if !self.initiated {
+            let result = self.wireguard.encapsulate(&[], &mut buffer);
+            Self::collect(
+                result,
+                self.local,
+                &mut self.device.incoming,
+                &mut self.encrypted,
+            )?;
+            self.initiated = true;
+        }
         while let Some(packet) = self.device.outgoing.pop_front() {
             let result = self.wireguard.encapsulate(&packet, &mut buffer);
             Self::collect(
@@ -283,8 +348,8 @@ impl Tunnel {
         if packet.len() > 65535 {
             return Err("Oversized WireGuard packet".into());
         }
-        let mut buffer = vec![0; 65535 + 256];
-        let result = self.wireguard.decapsulate(None, packet, &mut buffer);
+        let buffer = &mut self.receive_buffer;
+        let result = self.wireguard.decapsulate(None, packet, buffer);
         // Authentication failures and replays are untrusted network input.
         if matches!(result, TunnResult::Err(_)) {
             return Ok(());
@@ -296,7 +361,7 @@ impl Tunnel {
             &mut self.encrypted,
         )?;
         loop {
-            let result = self.wireguard.decapsulate(None, &[], &mut buffer);
+            let result = self.wireguard.decapsulate(None, &[], buffer);
             if matches!(result, TunnResult::Done) {
                 break;
             }
@@ -318,11 +383,6 @@ impl Tunnel {
 impl Tunnel {
     fn now(&self) -> Instant {
         Instant::from_millis(self.started.elapsed().as_millis() as i64)
-    }
-
-    fn socket(&mut self, id: u32) -> Result<&mut tcp::Socket<'static>, String> {
-        let handle = *self.connections.get(&id).ok_or("Unknown connection")?;
-        Ok(self.sockets.get_mut::<tcp::Socket>(handle))
     }
 
     fn collect(
@@ -348,4 +408,17 @@ impl Tunnel {
         }
         Ok(())
     }
+}
+
+fn valid_address(local: IpAddr, address: IpAddr) -> Result<(), String> {
+    if local.is_ipv4() != address.is_ipv4()
+        || address.is_unspecified()
+        || address.is_multicast()
+        || matches!(address, IpAddr::V4(ip) if ip.is_broadcast())
+    {
+        return Err(
+            "Tunnel, backend and DNS must be unicast addresses of the same IP family".into(),
+        );
+    }
+    Ok(())
 }

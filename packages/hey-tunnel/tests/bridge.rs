@@ -17,8 +17,9 @@ async fn isolates_peers_and_rejects_other_origins_and_non_wireguard_data() {
     let url = format!("ws://{}/tunnel", listener.local_addr().unwrap());
     let bridge = tokio::spawn(hey_tunnel::bridge::serve(
         listener,
-        router.local_addr().unwrap(),
+        router.local_addr().unwrap().to_string(),
         "https://app.example".into(),
+        None,
     ));
     let request = |origin: &str| {
         let mut request = url.clone().into_client_request().unwrap();

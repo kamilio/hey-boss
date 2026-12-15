@@ -1,6 +1,6 @@
 # Browser WireGuard tunnel
 
-A Rust client compiled to WebAssembly connects a website to a private HTTP
+A Rust client compiled to WebAssembly connects a website to a private HTTP(S)
 backend through an ordinary WireGuard router. No device VPN or browser extension.
 
 ```text
@@ -24,12 +24,22 @@ WASM-capable Clang (`brew install llvm` on macOS). Run `./build.sh`. Outputs:
 `target/release/hey-tunnel` and `web/pkg/`. Serve `web/` with your website.
 
 The WireGuard core is vendored BoringTun 0.7.1 with a browser clock patch;
-smoltcp supplies TCP/IP. We own the browser integration and bridge, not a new
+smoltcp supplies TCP/IP and DNS; rustls supplies TLS and certificate validation.
+We own the browser integration and bridge, not a new
 cryptographic protocol. No VPN framework or hosted service is required.
 
 ## Configure
 
-Start the bridge beside your existing HTTPS server:
+Run a standalone WSS bridge with your domain's certificate and private key:
+
+```sh
+hey-tunnel --listen 0.0.0.0:8443 --router-endpoint router.example.com:51820 \
+  --origin https://app.example.com --tls-cert fullchain.pem --tls-key privkey.pem
+```
+
+The router endpoint can be an IP or hostname; DNS is refreshed for each new
+connection. Restart after renewing the bridge's certificate. Without TLS,
+listeners must be on loopback. To use your existing HTTPS server instead:
 
 ```sh
 hey-tunnel --router-endpoint 203.0.113.10:51820 --origin https://app.example.com
@@ -42,15 +52,15 @@ concurrent connections and frame sizes, and expires idle connections. Apply
 your HTTPS server's connection/rate limits at the public edge. Origin checking
 is browser isolation; WireGuard peer keys provide authentication.
 
-Generate an identity **in the browser**, then save the private key in that
-browser's local storage (for example IndexedDB). Do not serve private keys in
-static files or put them in URLs. Each browser needs its own peer and address;
-only one active tunnel may use a peer identity at a time.
+The client generates and saves its identity in IndexedDB, atomically across
+tabs. Reloading reuses it; storage errors never silently rotate the key. Do not
+serve private keys in static files or put them in URLs. Each browser needs its
+own peer and address. A Web Lock prevents two tabs using the same peer at once.
 
 ```js
-import {createIdentity, connect} from './tunnel.js';
-const identity = await createIdentity();
-// Save identity.private_key locally; enroll identity.public_key on the router.
+import {getIdentity, connect} from './tunnel.js';
+const identity = await getIdentity();
+// Enroll identity.public_key on the router; the private key stays in the browser.
 ```
 
 Add this peer on the router, with forwarding/firewall permission to reach the
@@ -72,21 +82,30 @@ const tunnel = await connect({
   router_public_key: '<router public key>',
   tunnel_address: '10.77.0.2',
   backend_url: 'http://192.168.1.20:8080/',
-}, identity.private_key);
+});
 
 const response = await tunnel.request('/api/status', {
   headers: {Authorization: 'Bearer …'},
 });
 console.log(await response.json());
-tunnel.close();
+await tunnel.close();
 ```
 
 `tunnel.request()` supports methods, headers, binary bodies, streaming responses,
 and `AbortSignal`. Responses are ordinary `Response` objects. IPv4 and IPv6 are
-supported; the tunnel and backend addresses must use the same family. Backend
-URLs currently require a literal IP and `http:`; HTTP bytes are encrypted by
-WireGuard between the browser and router. The router-to-backend hop is normal
-LAN HTTP. DNS and an additional inner HTTPS layer are not implemented.
+supported; the tunnel, DNS server, and backend addresses must use the same family.
+For a hostname, add `dns_server: '192.168.1.1'`: queries travel inside WireGuard,
+never through the browser's public DNS. Resolution happens once per connection.
+Use `backend_url: 'https://backend.internal/'` for TLS all the way to the backend.
+Public CAs are trusted by default; add `ca_certificate` containing a private CA's
+PEM certificate when needed. Certificate chain, hostname/IP, and expiry checks
+are always enforced. There is no insecure TLS bypass.
+
+`connect()` resolves only after WireGuard authenticates the router and private
+DNS succeeds. Its optional third argument is an AbortSignal for connecting.
+`getIdentity()` supplies the key by default; the optional second argument is an
+explicit private key for applications managing their own identity. `http:` is
+also supported: encryption then ends at the router, with HTTP on the LAN hop.
 
 Only explicit tunnel requests use the VPN. Native `fetch`, images, cookies,
 redirects, and WebSockets are not automatically intercepted. Pass application
@@ -96,7 +115,8 @@ bodies are rejected; requests ask for identity encoding.
 
 The client bounds TCP buffers, applies response backpressure, permits 32
 concurrent requests, and buffers uploads up to 16 MiB. A broken bridge rejects
-pending requests; call `connect()` again to establish a fresh tunnel. Requests
+pending requests; call `connect()` again to establish a fresh tunnel. Await
+`close()` before reusing an identity so its cross-tab lock is released. Requests
 are never automatically replayed, including POSTs. Backgrounded or suspended
 browser tabs may lose their connection.
 
@@ -115,5 +135,6 @@ Browser checks use OpenSSL, installed Chrome, and Playwright WebKit. A test-only
 through host TCP sockets. Tests cover real WireGuard interoperability, binary
 POSTs, concurrent requests, large bodies, slow readers, streaming, cancellation,
 HEAD, backend restrictions, WSS, IPv6, wrong keys, and reconnects after a lost
-connection. The Go dependencies are test-only. No router settings,
+connection, private DNS, HTTPS certificate rejection, and durable browser keys.
+The Go dependencies are test-only. No router settings,
 system routes, or administrator access are needed.

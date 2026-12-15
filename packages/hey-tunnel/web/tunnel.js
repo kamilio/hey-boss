@@ -1,5 +1,7 @@
 import init, {Tunnel, generate_private_key, public_key} from './pkg/hey_tunnel.js';
 import {HttpResponse} from './http.js';
+import {getIdentity, lockIdentity} from './identity.js';
+export {getIdentity} from './identity.js';
 
 export async function createIdentity() {
   await init();
@@ -8,42 +10,79 @@ export async function createIdentity() {
 }
 
 /** The caller stores its private key locally; never put it in served config. */
-export async function connect(config, privateKey) {
+export async function connect(config, privateKey, signal) {
   await init();
+  signal?.throwIfAborted();
+  privateKey ??= (await getIdentity()).private_key;
   const backend = new URL(config.backend_url);
-  if (backend.protocol !== 'http:') throw new Error('Backend URL must currently use http: inside WireGuard');
+  if (!['http:', 'https:'].includes(backend.protocol)) throw new Error('Backend URL must use http: or https:');
   if (backend.username || backend.password || backend.hash) throw new Error('Invalid backend URL');
   const bridge = new URL(config.bridge_url);
   if (bridge.protocol !== 'wss:' && !(bridge.protocol === 'ws:' && ['localhost', '127.0.0.1', '[::1]'].includes(bridge.hostname))) {
     throw new Error('Use wss: for the public bridge');
   }
-  const engine = new Tunnel(privateKey, config.router_public_key, config.tunnel_address, backend.hostname.replace(/^\[|\]$/g, ''));
-  const websocket = new WebSocket(bridge);
-  websocket.binaryType = 'arraybuffer';
+  if (bridge.username || bridge.password || bridge.hash) throw new Error('Invalid bridge URL');
+  const unlock = await lockIdentity(privateKey);
+  let engine;
+  let websocket;
   try {
+    const hostname = backend.hostname.replace(/^\[|\]$/g, '');
+    engine = new Tunnel(privateKey, config.router_public_key, config.tunnel_address, hostname, config.dns_server);
+    if (backend.protocol === 'https:') engine.configure_tls(hostname, config.ca_certificate || '');
+    websocket = new WebSocket(bridge);
+    websocket.binaryType = 'arraybuffer';
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { websocket.close(); reject(new Error('Bridge connection timed out')); }, 10000);
-      websocket.onopen = () => { clearTimeout(timer); resolve(); };
-      websocket.onerror = websocket.onclose = () => { clearTimeout(timer); reject(new Error('Bridge connection failed')); };
+      const finish = error => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        if (error) { websocket.close(); reject(error); } else resolve();
+      };
+      const abort = () => finish(signal.reason);
+      const timer = setTimeout(() => finish(new Error('Bridge connection timed out')), 10000);
+      signal?.addEventListener('abort', abort, {once: true});
+      websocket.onopen = () => finish();
+      websocket.onerror = websocket.onclose = () => finish(new Error('Bridge connection failed'));
+      if (signal?.aborted) abort();
     });
-  } catch (error) { engine.free(); throw error; }
+  } catch (error) { websocket?.close(); engine?.free(); await unlock(); throw error; }
 
   const requests = new Map();
   let closed = false;
+  let established = false;
   let timer;
+  let released;
+  let resolveReady, rejectReady;
+  const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  const abortConnect = () => close(signal.reason);
+  const leave = () => close(new Error('Page left'));
+  const connectTimer = setTimeout(() => close(new Error('WireGuard authentication or private DNS lookup timed out')), 15000);
+  signal?.addEventListener('abort', abortConnect, {once: true});
+  globalThis.addEventListener('pagehide', leave, {once: true});
   function close(error = new Error('Tunnel closed')) {
-    if (closed) return;
+    if (closed) return released;
     closed = true;
     clearTimeout(timer);
+    clearTimeout(connectTimer);
+    signal?.removeEventListener('abort', abortConnect);
+    globalThis.removeEventListener('pagehide', leave);
+    rejectReady(error);
     for (const request of requests.values()) request.response.fail(error);
     websocket.close();
     engine.free();
+    released = unlock();
+    return released;
   }
   function pump() {
     if (closed) return;
     clearTimeout(timer);
     try {
       engine.poll();
+      if (!established && engine.ready()) {
+        established = true;
+        clearTimeout(connectTimer);
+        signal?.removeEventListener('abort', abortConnect);
+        resolveReady();
+      }
       for (const [id, request] of requests) {
         try {
           if (request.offset < request.bytes.length) {
@@ -62,7 +101,7 @@ export async function connect(config, privateKey) {
         if (websocket.bufferedAmount > 1024 * 1024) throw new Error('Bridge is not accepting traffic');
         websocket.send(packet);
       }
-      timer = setTimeout(pump, requests.size ? 20 : 1000);
+      timer = setTimeout(pump, !established || requests.size ? 20 : 1000);
     } catch (error) { close(error instanceof Error ? error : new Error(String(error))); }
   }
   websocket.onmessage = event => {
@@ -71,7 +110,9 @@ export async function connect(config, privateKey) {
     catch (error) { close(error instanceof Error ? error : new Error(String(error))); }
   };
   websocket.onclose = websocket.onerror = () => close(new Error('Bridge connection lost'));
-  pump();
+  if (signal?.aborted) abortConnect(); else pump();
+  try { await ready; }
+  catch (error) { await released; throw error; }
 
   return {
     close: () => close(),
@@ -92,7 +133,7 @@ export async function connect(config, privateKey) {
       const prefix = new TextEncoder().encode(head + '\r\n');
       const bytes = new Uint8Array(prefix.length + body.length);
       bytes.set(prefix); bytes.set(body, prefix.length);
-      const id = engine.open(Number(backend.port || 80));
+      const id = engine.open(Number(backend.port || (backend.protocol === 'https:' ? 443 : 80)));
       return new Promise((resolve, reject) => {
         const release = () => {
           clearTimeout(deadline);

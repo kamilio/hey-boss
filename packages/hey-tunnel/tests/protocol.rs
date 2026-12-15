@@ -11,9 +11,9 @@ fn invalid_configuration_and_untrusted_datagrams_do_not_panic() {
         ("10.0.0.2", "255.255.255.255"),
         ("10.0.0.2", "::1"),
     ] {
-        assert!(Tunnel::new(&private, &router, local, backend).is_err());
+        assert!(Tunnel::new(&private, &router, local, backend, None).is_err());
     }
-    let mut tunnel = Tunnel::new(&private, &router, "10.0.0.2", "10.0.0.1").unwrap();
+    let mut tunnel = Tunnel::new(&private, &router, "10.0.0.2", "10.0.0.1", None).unwrap();
     // A relay without keys may send malformed packets, forged handshakes or
     // encrypted data; none may create application data or break the client.
     for length in [0, 1, 4, 32, 64, 92, 148, 1280, 65535] {

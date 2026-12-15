@@ -1,8 +1,9 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
-    net::{TcpListener, TcpStream, UdpSocket},
+    io::{AsyncRead, AsyncWrite},
+    net::{TcpListener, UdpSocket, lookup_host},
     sync::Semaphore,
     time::timeout,
 };
@@ -19,7 +20,12 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// Each browser gets its own UDP socket, so WireGuard endpoint roaming and
 /// cookie replies behave exactly as they do for an ordinary UDP client.
-pub async fn serve(listener: TcpListener, router: SocketAddr, origin: String) -> Result<(), Error> {
+pub async fn serve(
+    listener: TcpListener,
+    router: String,
+    origin: String,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) -> Result<(), Error> {
     let slots = Arc::new(Semaphore::new(128));
     loop {
         let (stream, _) = listener.accept().await?;
@@ -27,17 +33,36 @@ pub async fn serve(listener: TcpListener, router: SocketAddr, origin: String) ->
             continue;
         };
         let origin = origin.clone();
+        let router = router.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            if let Err(error) = connection(stream, router, origin).await {
+            let result: Result<(), Error> = async {
+                stream.set_nodelay(true)?;
+                if let Some(tls) = tls {
+                    let stream = timeout(
+                        Duration::from_secs(10),
+                        tokio_rustls::TlsAcceptor::from(tls).accept(stream),
+                    )
+                    .await??;
+                    connection(stream, &router, origin).await
+                } else {
+                    connection(stream, &router, origin).await
+                }
+            }
+            .await;
+            if let Err(error) = result {
                 eprintln!("Tunnel connection closed: {error}");
             }
         });
     }
 }
 
-async fn connection(stream: TcpStream, router: SocketAddr, origin: String) -> Result<(), Error> {
-    stream.set_nodelay(true)?;
+async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    router: &str,
+    origin: String,
+) -> Result<(), Error> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(65535))
         .max_frame_size(Some(65535));
@@ -65,6 +90,11 @@ async fn connection(stream: TcpStream, router: SocketAddr, origin: String) -> Re
         ),
     )
     .await??;
+    // Resolve again for each connection so a router's dynamic DNS can change.
+    let router = timeout(Duration::from_secs(10), lookup_host(router))
+        .await??
+        .next()
+        .ok_or("Router endpoint has no IP address")?;
     let udp = UdpSocket::bind(if router.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -74,7 +104,7 @@ async fn connection(stream: TcpStream, router: SocketAddr, origin: String) -> Re
     udp.connect(router).await?;
     let mut buffer = vec![0; 65535];
     loop {
-        timeout(Duration::from_secs(90), async {
+        let keep_open = timeout(Duration::from_secs(90), async {
             tokio::select! {
                 message = websocket.next() => match message {
                     Some(Ok(Message::Binary(bytes))) if valid_packet(&bytes) => { udp.send(&bytes).await?; },
@@ -92,7 +122,10 @@ async fn connection(stream: TcpStream, router: SocketAddr, origin: String) -> Re
                 }
             }
             Ok::<_, Error>(true)
-        }).await??.then_some(()).ok_or("Peer disconnected")?;
+        }).await??;
+        if !keep_open {
+            return Ok(());
+        }
     }
 }
 
