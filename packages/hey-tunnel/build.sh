@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+mkdir -p target/tmp
+export TMPDIR="$PWD/target/tmp"
+export CARGO_TARGET_DIR="$PWD/target"
+export RUSTC="$(rustup which --toolchain stable rustc)"
+if [ "$(uname)" = Darwin ]; then
+  export CC_wasm32_unknown_unknown="$(brew --prefix llvm)/bin/clang"
+fi
+cargo build --locked --release --lib --target wasm32-unknown-unknown
+wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/hey_tunnel.wasm
+cargo build --locked --release --bin hey-tunnel
