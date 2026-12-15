@@ -62,6 +62,15 @@ Passkeys are ES256 keys stored as encrypted `passkeys/…` bundles in the existi
 
 Create a passkey from a website's account settings and select Hey Boss in the system picker. Open **Hey Boss Passkeys** to enable the provider, inspect accounts, or delete a passkey. The app updates macOS suggestions after local or replicated changes; an unchanged index does not unlock Keychain. CLI management is `hey-boss secrets passkeys list` and `hey-boss secrets passkeys delete ID`. Deleting locally does not remove the website's corresponding public-key entry.
 
+Automatic sign-in approval is off by default and configured only in `~/.hey-boss/config.yaml`:
+
+```yaml
+passkeys:
+  auto_approve: true
+```
+
+Open the signed app after enabling this to allow notifications. After you select a passkey in the system picker, Hey Boss can skip its confirmation and send a “Passkey used” notification. Websites requiring user verification still prompt; creating a passkey always requires confirmation. If notifications are unavailable or cannot be scheduled, sign-in falls back to manual approval. The setting is read on every automatic request.
+
 ### Install
 
 Build and install the updated `hey-boss` CLI first. Apple requires an Apple Development or Developer ID signing identity and **two provisioning profiles** with the AutoFill Credential Provider capability:
@@ -75,6 +84,6 @@ Run `packages/hey-boss-secrets/macos/install.sh CERTIFICATE_SHA1 APP_PROFILE PRO
 
 ### Local checks
 
-Run `packages/hey-boss-secrets/macos/checks.sh`. It tests registration, signature verification, website binding, exclusions, replication, deletion, and index changes; independently verifies a Rust-generated assertion with CryptoKit; and compiles all native bundles. Synthetic fixtures are isolated and removed afterward.
+Run `packages/hey-boss-secrets/macos/checks.sh`. It tests registration, signature verification, website binding, exclusions, replication, deletion, and index changes; independently verifies a Rust-generated assertion with CryptoKit; compiles all native bundles; and checks automatic approval and notification failures with isolated subprocess fixtures. Synthetic fixtures are removed afterward.
 
 Live acceptance requires the signed, enabled provider: create a passkey on a test account in Safari and Chrome, sign in with it, cancel a request, verify a required-verification request, and repeat sign-in on another enrolled Mac after sync. Also check that a deleted passkey disappears from the picker. These system flows cannot be certified by an unsigned build.

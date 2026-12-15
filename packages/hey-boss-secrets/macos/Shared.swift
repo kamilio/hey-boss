@@ -2,6 +2,9 @@ import Foundation
 import AuthenticationServices
 
 let storeService = "local.hey-boss.passkeys.store"
+func automaticAssertionAllowed(_ request: [String:Any], configured: Bool) -> Bool {
+    configured && request["op"] as? String == "auto_assert" && request["verification_required"] as? Bool == false
+}
 @objc protocol PasskeyStoreProtocol {
     func request(_ message: Data, reply: @escaping (Data) -> Void)
 }
@@ -42,6 +45,7 @@ struct Account: Codable, Identifiable, Equatable {
     }
 }
 struct StoreResult: Decodable {
+    var auto_approve: Bool?
     var accounts: [Account]?
     var account: Account?
     var revision: String?

@@ -2,11 +2,14 @@ import AppKit
 import AuthenticationServices
 import LocalAuthentication
 import SwiftUI
+import Combine
 
 @MainActor
 final class PasskeyScreen: ObservableObject {
     @Published var title = "Hey Boss Passkeys"
     @Published var detail = ""
+    @Published var site: String?
+    @Published var username = ""
     @Published var accounts: [Account] = []
     @Published var busy = false
     @Published var error: String?
@@ -19,40 +22,48 @@ struct PasskeyPanel: View {
     @ObservedObject var screen: PasskeyScreen
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Image(systemName: "person.badge.key.fill").font(.system(size: 32)).foregroundStyle(.tint).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 8) {
-                Text(screen.title).font(.title2.bold())
-                Text(screen.detail).foregroundStyle(.secondary).lineLimit(6).textSelection(.enabled)
+            HStack(spacing: 13) {
+                PasskeyMark()
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("HEY BOSS").font(.system(size: 10, weight: .semibold)).tracking(1.5).foregroundStyle(.secondary)
+                    Text(screen.title).font(.system(size: 21, weight: .semibold))
+                }
+            }
+            if let site = screen.site, screen.accounts.isEmpty {
+                PasskeyAccountLabel(site: site, username: screen.username)
+                    .padding(15).background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 13))
+                    .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(.primary.opacity(0.06)))
             }
             if !screen.accounts.isEmpty {
                 ScrollView {
-                    VStack(spacing: 8) {
+                    VStack(spacing: 1) {
                         ForEach(screen.accounts) { account in
                             Button { screen.choose?(account) } label: {
                                 HStack {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(account.username.isEmpty ? account.display_name : account.username).fontWeight(.medium).lineLimit(2)
-                                        Text(account.site).font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
-                                }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                            }.buttonStyle(.bordered).disabled(screen.busy)
+                                    PasskeyAccountLabel(site: account.site, username: account.username.isEmpty ? account.display_name : account.username)
+                                    Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                                }.padding(13).contentShape(Rectangle())
+                            }.buttonStyle(.plain).disabled(screen.busy)
+                            if account.id != screen.accounts.last?.id { Divider().padding(.leading, 68) }
                         }
                     }
-                }
+                }.frame(height: min(CGFloat(screen.accounts.count) * 70, 224))
+                    .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 13))
             }
-            if let error = screen.error { Text(error).foregroundStyle(.red).font(.callout).accessibilityLabel("Error: " + error) }
-            Spacer(minLength: 0)
+            if !screen.detail.isEmpty {
+                Text(screen.detail).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if let error = screen.error { PasskeyError(message: error) }
             HStack {
-                Button("Cancel") { screen.cancel?() }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { screen.cancel?() }.buttonStyle(PasskeyButtonStyle()).keyboardShortcut(.cancelAction)
                 Spacer()
                 if screen.busy { ProgressView().controlSize(.small) }
                 if let title = screen.actionTitle {
-                    Button(title) { screen.action?() }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(screen.busy)
+                    Button(title) { screen.action?() }.buttonStyle(PasskeyButtonStyle(primary: true)).keyboardShortcut(.defaultAction).disabled(screen.busy)
                 }
-            }
-        }.padding(28).frame(width: 400, height: 390).background(.regularMaterial)
+            }.padding(.top, 2)
+        }.padding(24).frame(width: 420).fixedSize(horizontal: false, vertical: true)
+            .background(passkeySurface.opacity(0.94)).background(.ultraThinMaterial).tint(passkeyAccent)
     }
 }
 
@@ -63,9 +74,17 @@ final class ProviderViewController: ASCredentialProviderViewController {
     private let store = StoreClient()
     private var work: Task<Void, Never>?
     private var authentication: LAContext?
+    private var sizing: AnyCancellable?
     override func loadView() {
         view = NSHostingView(rootView: PasskeyPanel(screen: screen))
-        preferredContentSize = NSSize(width: 400, height: 390)
+        preferredContentSize = view.fittingSize
+        sizing = screen.objectWillChange.sink { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.view.layoutSubtreeIfNeeded()
+                self.preferredContentSize = self.view.fittingSize
+            }
+        }
         screen.cancel = { [weak self] in self?.cancel() }
     }
     override func viewWillDisappear() {
@@ -104,8 +123,21 @@ final class ProviderViewController: ASCredentialProviderViewController {
         return verified
     }
     override func provideCredentialWithoutUserInteraction(for credentialRequest: any ASCredentialRequest) {
-        // Never claim user presence or verification during a background request.
-        fail(.userInteractionRequired)
+        // Apple calls this after the user selects a credential in the system picker.
+        // Config can skip our confirmation, but cannot satisfy required user verification.
+        guard let request = credentialRequest as? ASPasskeyCredentialRequest,
+              let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity,
+              let id = identity.recordIdentifier,
+              request.userVerificationPreference != .required else { fail(.userInteractionRequired); return }
+        work = Task {
+            do {
+                let result = try await store.call(["op":"auto_assert", "id":id, "site":identity.relyingPartyIdentifier,
+                    "client_data_hash":request.clientDataHash.base64URL, "verified":false, "verification_required":false,
+                    "allowed":[identity.credentialID.base64URL]])
+                try Task.checkCancellation()
+                try completeAssertion(result, site: identity.relyingPartyIdentifier, hash: request.clientDataHash)
+            } catch { fail(.userInteractionRequired) }
+        }
     }
     override func prepareInterfaceToProvideCredential(for credentialRequest: any ASCredentialRequest) {
         _ = view
@@ -113,7 +145,9 @@ final class ProviderViewController: ASCredentialProviderViewController {
               let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity,
               let id = identity.recordIdentifier else { fail(.credentialIdentityNotFound); return }
         screen.title = "Sign in with a passkey"
-        screen.detail = "\(identity.relyingPartyIdentifier)\n\(identity.userName)"
+        screen.site = identity.relyingPartyIdentifier
+        screen.username = identity.userName
+        screen.detail = "Use your saved passkey to continue."
         screen.actionTitle = "Sign In"
         screen.action = { [weak self] in
             guard let self else { return }
@@ -126,7 +160,7 @@ final class ProviderViewController: ASCredentialProviderViewController {
     override func prepareCredentialList(for serviceIdentifiers: [ASCredentialServiceIdentifier], requestParameters: ASPasskeyCredentialRequestParameters) {
         _ = view
         screen.title = "Choose a passkey"
-        screen.detail = requestParameters.relyingPartyIdentifier
+        screen.detail = "Choose the account you want to use."
         screen.choose = { [weak self] account in
             guard let self else { return }
             self.run {
@@ -154,6 +188,9 @@ final class ProviderViewController: ASCredentialProviderViewController {
         let result = try await store.call(["op":"assert", "id":id, "site":site, "client_data_hash":hash.base64URL,
             "verified":verified, "verification_required":preference == .required, "allowed":allowed.map(\.base64URL)])
         try Task.checkCancellation()
+        try completeAssertion(result, site: site, hash: hash)
+    }
+    private func completeAssertion(_ result: StoreResult, site: String, hash: Data) throws {
         guard let account = result.account, let signature = result.signature, let auth = result.authenticator_data else { throw ProviderError("invalid_response") }
         extensionContext.completeAssertionRequest(using: ASPasskeyAssertionCredential(userHandle: try Data(base64URL: account.user_handle),
             relyingParty: site, signature: try Data(base64URL: signature), clientDataHash: hash,
@@ -164,7 +201,9 @@ final class ProviderViewController: ASCredentialProviderViewController {
         guard let request = registrationRequest as? ASPasskeyCredentialRequest,
               let identity = request.credentialIdentity as? ASPasskeyCredentialIdentity else { fail(.failed); return }
         screen.title = "Save a passkey"
-        screen.detail = "\(identity.relyingPartyIdentifier)\n\(identity.userName)\n\nAvailable on your enrolled Hey Boss machines."
+        screen.site = identity.relyingPartyIdentifier
+        screen.username = identity.userName
+        screen.detail = "Saved in Hey Boss and available across your machines."
         screen.actionTitle = "Save Passkey"
         screen.action = { [weak self] in
             guard let self else { return }

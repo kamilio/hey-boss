@@ -83,8 +83,8 @@ extensionInfo["NSExtension"] = ["NSExtensionPointIdentifier":"com.apple.authenti
     "NSExtensionPrincipalClass":"ProviderViewController", "NSExtensionAttributes":["ASCredentialProviderExtensionCapabilities":capabilities,
     "ASCredentialProviderExtensionShowsConfigurationUI":true]]
 try writePlist(extensionInfo, to: provider.appendingPathComponent("Contents/Info.plist"))
-try compile(["Shared.swift","App.swift"], to: output.appendingPathComponent("Contents/MacOS/passkeys"))
-try compile(["Shared.swift","ProviderViewController.swift"], to: provider.appendingPathComponent("Contents/MacOS/provider"), extensionTarget: true)
+try compile(["Shared.swift","PasskeyViews.swift","Notifications.swift","App.swift"], to: output.appendingPathComponent("Contents/MacOS/passkeys"))
+try compile(["Shared.swift","PasskeyViews.swift","ProviderViewController.swift"], to: provider.appendingPathComponent("Contents/MacOS/provider"), extensionTarget: true)
 // A bundled XPC service accesses the existing local store outside the extension sandbox.
 let service = output.appendingPathComponent("Contents/XPCServices/PasskeyStore.xpc")
 var serviceInfo = try bundle(service, id: serviceID, name: "Passkey Store", executable: "store", package: "XPC!")

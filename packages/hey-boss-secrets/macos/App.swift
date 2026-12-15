@@ -1,6 +1,7 @@
 import AppKit
 import AuthenticationServices
 import SwiftUI
+import UserNotifications
 
 @MainActor
 final class LibraryModel: ObservableObject {
@@ -10,6 +11,7 @@ final class LibraryModel: ObservableObject {
     @Published var error: String?
     private var revision: String?
     private let store = StoreClient()
+    private var requestedNotifications = false
     func refresh() async {
         guard !busy else { return }
         busy = true
@@ -27,6 +29,15 @@ final class LibraryModel: ObservableObject {
             }
             revision = result.revision
             error = nil
+            if try await store.call(["op":"policy"]).auto_approve == true {
+                if NSApplication.shared.isActive && !requestedNotifications {
+                    requestedNotifications = true
+                    _ = try await PasskeyNotifications.requestPermission()
+                }
+                if !(await PasskeyNotifications.authorized()) {
+                    error = "Allow notifications for Hey Boss Passkeys to use automatic sign-in approval."
+                }
+            }
         } catch { self.error = error.localizedDescription; revision = nil }
     }
     func enable() async {
@@ -43,52 +54,90 @@ final class LibraryModel: ObservableObject {
 struct LibraryView: View {
     @ObservedObject var model: LibraryModel
     @State private var deleting: Account?
+    @State private var search = ""
+    private var filtered: [Account] {
+        model.accounts.filter { search.isEmpty || $0.site.localizedCaseInsensitiveContains(search) || $0.username.localizedCaseInsensitiveContains(search) }
+    }
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 12) {
-                Image(systemName: "person.badge.key.fill").font(.system(size: 32)).foregroundStyle(.tint)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Hey Boss Passkeys").font(.title2.bold())
-                    Text("Your accounts, across your machines.").foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 22) {
+            HStack(spacing: 14) {
+                PasskeyMark()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("HEY BOSS").font(.system(size: 10, weight: .semibold)).tracking(1.8).foregroundStyle(.secondary)
+                    Text("Passkeys").font(.system(size: 27, weight: .semibold))
                 }
                 Spacer()
-                if model.busy { ProgressView().controlSize(.small) }
+                if model.enabled {
+                    Label("Enabled", systemImage: "checkmark.circle.fill").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                }
+                Button { ASSettingsHelper.openCredentialProviderAppSettings(completionHandler: nil) } label: {
+                    Image(systemName: "gearshape").font(.system(size: 15)).frame(width: 28, height: 28)
+                }.buttonStyle(.plain).foregroundStyle(.secondary).help("Provider settings").accessibilityLabel("Provider settings")
             }
             if !model.enabled {
+                HStack(spacing: 16) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Ready when you are").font(.system(size: 13, weight: .semibold))
+                        Text("Enable Hey Boss to save and use passkeys.").font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Button("Enable") { Task { await model.enable() } }.buttonStyle(PasskeyButtonStyle(primary: true))
+                }.padding(16).background(passkeyAccent.opacity(0.06), in: RoundedRectangle(cornerRadius: 13))
+            }
+            if let error = model.error { PasskeyError(message: error) }
+            if !model.accounts.isEmpty {
+                HStack(spacing: 9) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Find an account", text: $search).textFieldStyle(.plain).font(.system(size: 13)).accessibilityLabel("Find an account")
+                    if !search.isEmpty {
+                        Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Clear search")
+                    }
+                }.padding(.horizontal, 13).frame(height: 38)
+                    .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.primary.opacity(0.08)))
+            }
+            VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("Enable the native provider to save and use passkeys.").font(.callout)
+                    Text("SAVED ACCOUNTS").font(.system(size: 10, weight: .semibold)).tracking(1.3)
                     Spacer()
-                    Button("Enable") { Task { await model.enable() } }.buttonStyle(.borderedProminent)
-                }.padding(12).background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
-            }
-            if let error = model.error { Text(error).foregroundStyle(.red).font(.callout) }
-            if model.accounts.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "key.horizontal").font(.largeTitle).foregroundStyle(.secondary)
-                    Text("No passkeys yet").font(.headline)
-                    Text("Create a passkey in a website’s account settings, then choose Hey Boss to save it.")
-                        .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 330)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List(model.accounts) { account in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(account.site).fontWeight(.medium)
-                            Text(account.username).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                    Text("\(model.accounts.count)").font(.system(size: 11, weight: .medium)).monospacedDigit()
+                }.foregroundStyle(.secondary)
+                if filtered.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: search.isEmpty ? "key.horizontal" : "magnifyingglass").font(.system(size: 28, weight: .light)).foregroundStyle(passkeyAccent)
+                        Text(search.isEmpty ? "Your next sign-in starts here" : "No matching accounts").font(.system(size: 15, weight: .semibold))
+                        Text(search.isEmpty ? "Create a passkey on a website, then choose Hey Boss to save it." : "Try a different website or username.")
+                            .font(.system(size: 12)).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 270)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(20)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(filtered) { account in
+                                HStack(spacing: 12) {
+                                    PasskeyAccountLabel(site: account.site, username: account.username)
+                                    Button { deleting = account } label: {
+                                        Image(systemName: "trash").font(.system(size: 12)).frame(width: 28, height: 28)
+                                    }.buttonStyle(.plain).foregroundStyle(.tertiary).help("Delete passkey")
+                                        .accessibilityLabel("Delete passkey for \(account.username) at \(account.site)")
+                                }.padding(.horizontal, 16).padding(.vertical, 13)
+                                if account.id != filtered.last?.id { Divider().padding(.leading, 71).padding(.trailing, 16) }
+                            }
                         }
-                        Spacer()
-                        Button { deleting = account } label: { Image(systemName: "trash") }
-                            .buttonStyle(.borderless).help("Delete passkey").accessibilityLabel("Delete passkey for \(account.username) at \(account.site)")
-                    }.padding(.vertical, 5)
-                }.listStyle(.inset).scrollContentBackground(.hidden)
-            }
+                    }.background(.background.opacity(0.72), in: RoundedRectangle(cornerRadius: 14))
+                        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.primary.opacity(0.06)))
+                }
+            }.frame(maxHeight: .infinity)
             HStack {
-                Text("Encrypted sync · Passkeys only").font(.caption).foregroundStyle(.secondary)
+                Label("Available across your Hey Boss machines", systemImage: "laptopcomputer.and.iphone")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
                 Spacer()
-                Button("Settings") { ASSettingsHelper.openCredentialProviderAppSettings(completionHandler: nil) }
-                Button("Refresh") { Task { await model.refresh() } }.disabled(model.busy)
+                if model.busy { ProgressView().controlSize(.mini) }
+                Button { Task { await model.refresh() } } label: { Image(systemName: "arrow.clockwise").frame(width: 24, height: 24) }
+                    .buttonStyle(.plain).foregroundStyle(.secondary).disabled(model.busy).help("Refresh passkeys").accessibilityLabel("Refresh passkeys")
             }
-        }.padding(24).frame(minWidth: 520, minHeight: 400).background(.regularMaterial)
+        }.padding(.horizontal, 28).padding(.top, 48).padding(.bottom, 20)
+            .frame(minWidth: 500, minHeight: 430).background(passkeySurface.opacity(0.94)).background(.ultraThinMaterial).tint(passkeyAccent)
         .alert("Delete this passkey?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
             Button("Cancel", role: .cancel) { deleting = nil }
             Button("Delete", role: .destructive) {
@@ -101,7 +150,7 @@ struct LibraryView: View {
     }
 }
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     let model = LibraryModel()
     var window: NSWindow?
     var timer: Timer?
@@ -120,26 +169,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { show(); return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list])
+    }
     func show() {
         if window == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 480),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 520),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             window.title = "Hey Boss Passkeys"
+            window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.minSize = NSSize(width: 500, height: 430)
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: LibraryView(model: model).padding(.top, 24))
+            let host = NSHostingView(rootView: LibraryView(model: model))
+            host.sizingOptions = []; host.safeAreaRegions = []
+            host.wantsLayer = true; host.layer?.backgroundColor = NSColor.clear.cgColor
+            host.layer?.cornerRadius = 16; host.layer?.masksToBounds = true
+            host.frame = window.contentView?.bounds ?? .zero; host.autoresizingMask = [.width, .height]
+            window.contentView = host
             window.center(); self.window = window
         }
         window?.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
+        Task { await model.refresh() }
     }
 }
 @main
 struct PasskeysApp {
     @MainActor static func main() {
         let app = NSApplication.shared
-        let delegate = AppDelegate()
         app.setActivationPolicy(.accessory)
+        if PasskeyNotifications.handleCommand() { app.run(); return }
+        let delegate = AppDelegate()
+        UNUserNotificationCenter.current().delegate = delegate
         app.delegate = delegate
         app.run()
         withExtendedLifetime(delegate) {}

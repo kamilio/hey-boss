@@ -1,5 +1,5 @@
 use clap::{Args, Subcommand};
-use hey_boss_secrets::{Error, MAX_SECRET, Result, Secret, backend};
+use hey_boss_secrets::{backend, Error, Result, Secret, MAX_SECRET};
 use std::{
     io::{IsTerminal, Read, Write},
     path::PathBuf,
@@ -73,6 +73,8 @@ enum Action {
 }
 #[derive(Subcommand)]
 enum PasskeyAction {
+    #[command(hide = true)]
+    Policy,
     /// List accounts without exporting private keys.
     List,
     /// Remove a passkey from every enrolled machine through encrypted sync.
@@ -131,6 +133,9 @@ fn execute(options: &Options) -> Result<()> {
         }
         Action::List => json(store.inventory()?),
         Action::Passkeys { action } => match action {
+            PasskeyAction::Policy => json(
+                serde_json::json!({"ok":true,"result":{"auto_approve":hey_boss::secrets::passkey_auto_approve()?}}),
+            ),
             PasskeyAction::List => json(hey_boss_secrets::passkeys::list(&mut store)?),
             PasskeyAction::Delete { id } => json(hey_boss_secrets::passkeys::execute(
                 &mut store,

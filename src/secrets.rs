@@ -1,11 +1,47 @@
 //! Local encrypted store integration; deliberately independent of the database service.
-use hey_boss_secrets::{Error, Result, Store, backend};
+use hey_boss_secrets::{backend, Error, Result, Store};
 use std::path::{Path, PathBuf};
 pub fn home() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or(Error::StoreUnavailable)
+}
+
+pub fn passkey_auto_approve() -> Result<bool> {
+    passkey_auto_approve_at(&home()?.join(".hey-boss"))
+}
+
+fn passkey_auto_approve_at(directory: &Path) -> Result<bool> {
+    let path = crate::machine_config::path(directory).map_err(|_| Error::StorageFailure)?;
+    let config = crate::machine_config::read(&path).map_err(|_| Error::InvalidInput)?;
+    match config.get("passkeys").and_then(|p| p.get("auto_approve")) {
+        None => Ok(false),
+        Some(value) => value.as_bool().ok_or(Error::InvalidInput),
+    }
+}
+
+#[cfg(test)]
+mod passkey_policy_tests {
+    use super::*;
+    #[test]
+    fn auto_approval_is_explicit_and_reloads_config_changes() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let file = dir.path().join("config.yaml");
+        assert!(!passkey_auto_approve_at(dir.path()).unwrap());
+        for (yaml, expected) in [
+            ("passkeys:\n  auto_approve: true\n", Ok(true)),
+            ("passkeys:\n  auto_approve: false\n", Ok(false)),
+            (
+                "passkeys:\n  auto_approve: 'true'\n",
+                Err(Error::InvalidInput),
+            ),
+            ("[broken", Err(Error::InvalidInput)),
+        ] {
+            std::fs::write(&file, yaml).unwrap();
+            assert_eq!(passkey_auto_approve_at(dir.path()), expected);
+        }
+    }
 }
 pub fn open() -> Result<Store> {
     let db = crate::issues::database_path().map_err(|_| Error::StorageFailure)?;

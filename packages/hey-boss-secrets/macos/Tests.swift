@@ -37,6 +37,12 @@ struct NativeChecks {
             precondition(decoded == data)
         }
         do { _ = try Data(base64URL: "invalid!"); preconditionFailure("Malformed encoding accepted") } catch { }
+        let automatic: [String:Any] = ["op":"auto_assert", "verification_required":false]
+        precondition(automaticAssertionAllowed(automatic, configured: true))
+        precondition(!automaticAssertionAllowed(automatic, configured: false))
+        precondition(!automaticAssertionAllowed(["op":"auto_assert", "verification_required":true], configured: true))
+        precondition(!automaticAssertionAllowed(["op":"register", "verification_required":false], configured: true))
+        precondition(!automaticAssertionAllowed(["op":"auto_assert"], configured: true))
         print("Native account mapping, WebAuthn responses, CryptoKit signature verification, challenge binding, and base64url checks passed")
     }
 }
