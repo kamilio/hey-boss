@@ -7901,12 +7901,15 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     var phoneSession: UUID?
     var phoneDuplex = false
     private var phoneActivity: NSObjectProtocol?
+    private var phoneHeartbeat = ProcessInfo.processInfo.systemUptime
+    private var phoneWatchdog: Timer?
     private var phoneGeneration = 0
     private var phonePlayed = 0
     private var phoneSent = 0
     private var phonePassage: Passage?
     private var phoneFinish: (() -> Void)?
     func exchange(_ request: PhoneRequest, capture: Bool = true) throws -> [String: Any] {
+        phoneHeartbeat = ProcessInfo.processInfo.systemUptime
         if capture, let encoded = request.pcm {
             guard let bytes = Data(base64Encoded: encoded), bytes.count <= 16384, bytes.count % (phoneDuplex ? 4 : 2) == 0 else {
                 throw StorageError(description: "Invalid microphone audio.")
@@ -8150,6 +8153,12 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         try worker.run()
         if phoneSession != nil && phoneActivity == nil {
             phoneActivity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "Hey Boss phone conversation")
+            phoneHeartbeat = ProcessInfo.processInfo.systemUptime
+            phoneWatchdog = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+                guard let self, !self.stopped, ProcessInfo.processInfo.systemUptime - self.phoneHeartbeat >= 30 else { return }
+                self.phoneWatchdog?.invalidate()
+                self.failed("Phone disconnected. Start voice again to reconnect.")
+            }
         }
         let writer = input.fileHandleForWriting, reader = output.fileHandleForReading
         _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
@@ -8368,6 +8377,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     func stop() {
         guard !stopped else { return }; stopped = true
         if let phoneActivity { ProcessInfo.processInfo.endActivity(phoneActivity); self.phoneActivity = nil }
+        phoneWatchdog?.invalidate(); phoneWatchdog = nil
         if let outputChanged {
             AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defaultOutput, .main, outputChanged)
             self.outputChanged = nil
