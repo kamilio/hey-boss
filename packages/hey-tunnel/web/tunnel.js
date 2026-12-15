@@ -9,7 +9,7 @@ export async function createIdentity() {
   return {private_key, public_key: public_key(private_key)};
 }
 
-/** The caller stores its private key locally; never put it in served config. */
+/** Keys stay in browser storage unless the caller supplies its own identity. */
 export async function connect(config, privateKey, signal) {
   await init();
   signal?.throwIfAborted();
@@ -47,6 +47,7 @@ export async function connect(config, privateKey, signal) {
   } catch (error) { websocket?.close(); engine?.free(); await unlock(); throw error; }
 
   const requests = new Map();
+  const shutdown = new AbortController();
   let closed = false;
   let established = false;
   let timer;
@@ -61,6 +62,7 @@ export async function connect(config, privateKey, signal) {
   function close(error = new Error('Tunnel closed')) {
     if (closed) return released;
     closed = true;
+    shutdown.abort(error);
     clearTimeout(timer);
     clearTimeout(connectTimer);
     signal?.removeEventListener('abort', abortConnect);
@@ -120,19 +122,31 @@ export async function connect(config, privateKey, signal) {
       if (closed) throw new Error('Tunnel is closed');
       const url = new URL(path, backend);
       if (url.origin !== backend.origin || url.username || url.password) throw new Error('Request must target the configured backend');
-      const request = new Request(url, options);
+      const request = new Request(url, {...options, signal: options.signal ? AbortSignal.any([options.signal, shutdown.signal]) : shutdown.signal});
       request.signal.throwIfAborted();
-      const body = new Uint8Array(await request.arrayBuffer());
-      if (body.length > 16 * 1024 * 1024) throw new Error('Request body exceeds 16 MiB');
+      const chunks = [];
+      let bodyLength = 0;
+      if (request.body) {
+        await request.body.pipeTo(new WritableStream({
+          write(chunk) {
+            if (!(chunk instanceof Uint8Array)) throw new TypeError('Request body must contain bytes');
+            bodyLength += chunk.length;
+            if (bodyLength > 16 * 1024 * 1024) throw new Error('Request body exceeds 16 MiB');
+            chunks.push(chunk.slice());
+          },
+        }), {signal: request.signal});
+      }
       if (closed) throw new Error('Tunnel is closed');
       request.signal.throwIfAborted();
       const headers = new Headers(request.headers);
       for (const name of ['host', 'connection', 'content-length', 'transfer-encoding', 'accept-encoding', 'upgrade']) headers.delete(name);
-      let head = `${request.method} ${url.pathname}${url.search} HTTP/1.1\r\nHost: ${url.host}\r\nConnection: close\r\nAccept-Encoding: identity\r\nContent-Length: ${body.length}\r\n`;
+      let head = `${request.method} ${url.pathname}${url.search} HTTP/1.1\r\nHost: ${url.host}\r\nConnection: close\r\nAccept-Encoding: identity\r\nContent-Length: ${bodyLength}\r\n`;
       for (const [name, value] of headers) head += `${name}: ${value}\r\n`;
       const prefix = new TextEncoder().encode(head + '\r\n');
-      const bytes = new Uint8Array(prefix.length + body.length);
-      bytes.set(prefix); bytes.set(body, prefix.length);
+      const bytes = new Uint8Array(prefix.length + bodyLength);
+      bytes.set(prefix);
+      let offset = prefix.length;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
       const id = engine.open(Number(backend.port || (backend.protocol === 'https:' ? 443 : 80)));
       return new Promise((resolve, reject) => {
         const release = () => {

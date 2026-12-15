@@ -101,7 +101,8 @@ impl Connection {
                 Err(error) => return Err(error.to_string()),
             }
         }
-        if !socket.may_recv()
+        if tls.wants_read()
+            && !socket.may_recv()
             && !matches!(
                 socket.state(),
                 tcp::State::SynSent | tcp::State::SynReceived
@@ -138,12 +139,11 @@ impl Connection {
             return Err(error.clone());
         }
         if let Some(tls) = &mut self.tls {
-            let mut bytes = vec![0; 65536];
+            let mut bytes = [0; 16384];
             return match tls.reader().read(&mut bytes) {
                 Ok(count) => {
                     self.tls_finished = count == 0;
-                    bytes.truncate(count);
-                    Ok(bytes)
+                    Ok(bytes[..count].to_vec())
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(Vec::new()),
                 Err(error) => Err(format!("TLS: {error}")),

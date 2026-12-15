@@ -10,4 +10,5 @@ if [ "$(uname)" = Darwin ]; then
 fi
 cargo build --locked --release --lib --target wasm32-unknown-unknown
 wasm-bindgen --target web --out-dir web/pkg target/wasm32-unknown-unknown/release/hey_tunnel.wasm
+cp vendor/boringtun/LICENSE web/pkg/BoringTun-LICENSE
 cargo build --locked --release --bin hey-tunnel

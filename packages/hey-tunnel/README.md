@@ -22,6 +22,10 @@ bridge; the backend has no public listener. This does not bypass carrier NAT.
 Requires Rust with `wasm32-unknown-unknown`, `wasm-bindgen-cli` 0.2.128, and a
 WASM-capable Clang (`brew install llvm` on macOS). Run `./build.sh`. Outputs:
 `target/release/hey-tunnel` and `web/pkg/`. Serve `web/` with your website.
+Run the binary directly, or place it on your server's PATH for the commands below.
+Serve `.wasm` as `application/wasm`, and allow the bridge's WSS origin in your
+site's `connect-src` policy. WASM also needs `'wasm-unsafe-eval'` in `script-src`
+when a Content Security Policy is present. This does not require `'unsafe-eval'`.
 
 The WireGuard core is vendored BoringTun 0.7.1 with a browser clock patch;
 smoltcp supplies TCP/IP and DNS; rustls supplies TLS and certificate validation.
@@ -123,11 +127,7 @@ browser tabs may lose their connection.
 ## Local checks
 
 ```sh
-./build.sh
-CARGO_TARGET_DIR="$PWD/target" cargo test
-node --test tests/http.mjs
-TMPDIR="$PWD/target/tmp" go -C tests/peer build -o ../../target/interop-peer .
-PLAYWRIGHT_CORE=/path/to/playwright-core TMPDIR="$PWD/target/tmp" node tests/browser.mjs
+PLAYWRIGHT_CORE=/path/to/playwright-core ./check.sh
 ```
 
 Browser checks use OpenSSL, installed Chrome, and Playwright WebKit. A test-only
@@ -136,5 +136,7 @@ through host TCP sockets. Tests cover real WireGuard interoperability, binary
 POSTs, concurrent requests, large bodies, slow readers, streaming, cancellation,
 HEAD, backend restrictions, WSS, IPv6, wrong keys, and reconnects after a lost
 connection, private DNS, HTTPS certificate rejection, and durable browser keys.
+The Chrome check also holds a connection through WireGuard's two-minute rekey
+interval and checks that packets use a new session afterward.
 The Go dependencies are test-only. No router settings,
 system routes, or administrator access are needed.

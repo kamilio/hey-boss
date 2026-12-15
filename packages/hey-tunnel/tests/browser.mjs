@@ -62,11 +62,21 @@ function start(command, args, pattern) {
 }
 
 try {
-  for (const browserType of [chromium, webkit]) {
+  for (const browserType of [webkit, chromium]) {
     const browser = await browserType.launch({headless: true, ...(browserType === chromium ? {channel: 'chrome'} : {})});
     try {
       const context = await browser.newContext({ignoreHTTPSErrors: true});
       const page = await context.newPage();
+      const connections = [];
+      page.on('websocket', socket => {
+        const stats = {handshakes: 0, sessions: new Set()};
+        connections.push(stats);
+        socket.on('framesent', ({payload}) => {
+          if (!Buffer.isBuffer(payload) || payload.length < 8) return;
+          if (payload.readUInt32LE(0) === 1) stats.handshakes++;
+          if (payload.readUInt32LE(0) === 4) stats.sessions.add(payload.readUInt32LE(4));
+        });
+      });
       page.on('pageerror', error => console.error('browser:', error));
       page.on('console', message => { if (message.type() === 'error') console.error('browser:', message.text()); });
       page.on('requestfailed', request => console.error('request failed:', request.url(), request.failure()));
@@ -116,12 +126,35 @@ try {
           const chunks = [];
           while (true) { const {value, done} = await stream.read(); if (done) break; chunks.push(new TextDecoder().decode(value)); }
           const abort = new AbortController();
-          const slow = tunnel.request('/slow', {signal: abort.signal}).then(() => false, e => e.name === 'AbortError');
+          const slow = tunnel.request('/slow', {signal: abort.signal}).then(() => false, error => {
+            if (error.name !== 'AbortError') throw error;
+            return true;
+          });
           setTimeout(() => abort.abort(), 100);
           if (!await slow) throw new Error('Abort did not cancel request');
+          const oversized = new ReadableStream({pull(controller) { controller.enqueue(new Uint8Array(1024 * 1024)); }});
+          await tunnel.request('/echo', {method: 'POST', body: oversized, duplex: 'half'})
+            .then(() => { throw new Error('Unbounded upload accepted'); }, error => {
+              if (!String(error).includes('16 MiB')) throw error;
+            });
+          const stalledAbort = new AbortController();
+          let canceled = false;
+          const stalled = new ReadableStream({cancel() { canceled = true; }});
+          const upload = tunnel.request('/echo', {method: 'POST', body: stalled, duplex: 'half', signal: stalledAbort.signal})
+            .then(() => false, error => error.name === 'AbortError');
+          setTimeout(() => stalledAbort.abort(), 20);
+          if (!await upload) throw new Error('Stalled upload did not abort');
+          if (!canceled) throw new Error('Aborted upload source was not canceled');
           const head = await tunnel.request('/hello', {method: 'HEAD'});
           if (await head.text() !== '') throw new Error('HEAD returned a body');
           await tunnel.request('http://10.254.254.99/').then(() => { throw new Error('Escaped backend restriction'); }, () => {});
+          let closeCanceled = false;
+          const pendingBody = new ReadableStream({cancel() { closeCanceled = true; }});
+          const pendingUpload = tunnel.request('/echo', {method: 'POST', body: pendingBody, duplex: 'half'})
+            .then(() => false, () => true);
+          await new Promise(resolve => setTimeout(resolve, 20));
+          await tunnel.close();
+          if (!await pendingUpload || !closeCanceled) throw new Error('Closing the tunnel did not cancel a pending upload');
           return {text, marker, concurrent: concurrent.length, streamed: chunks.length, streamText: chunks.join('')};
         } catch (error) { console.error(error.stack || String(error)); throw error; }
         finally { await tunnel.close(); }
@@ -197,6 +230,21 @@ try {
           try { if (await (await tunnel.request('/hello')).text() !== 'hello through WireGuard') throw new Error('Standalone WSS failed'); }
           finally { await tunnel.close(); }
         }, {...config, bridge_url: `wss://${standalone.match[1]}/tunnel`});
+        if (browserType === chromium) {
+          console.log('chromium: verifying keepalive and session rekey over 125 seconds');
+          await page.evaluate(async config => {
+            const tunnel = await (await import('/tunnel.js')).connect(config);
+            try {
+              await (await tunnel.request('/hello')).text();
+              await new Promise(resolve => setTimeout(resolve, 125000));
+              await (await tunnel.request('/hello')).text();
+              await new Promise(resolve => setTimeout(resolve, 500));
+              if (await (await tunnel.request('/hello')).text() !== 'hello through WireGuard') throw new Error('Rekey failed');
+            } finally { await tunnel.close(); }
+          }, {...config, bridge_url: `wss://${standalone.match[1]}/tunnel`});
+          assert.ok(connections.at(-1).handshakes >= 2, 'Client must reauthenticate after session age limit');
+          assert.ok(connections.at(-1).sessions.size >= 2, 'Client must send encrypted data under a new session');
+        }
       } finally { standalone.child.kill(); }
       console.log(`${browserType.name()}: HTTP/HTTPS, private DNS, certificate rejection, durable identity, WSS, IPv4/IPv6, streaming, wrong keys, cancellation and reconnect passed`);
       peer.child.kill(); bridge.child.kill();
