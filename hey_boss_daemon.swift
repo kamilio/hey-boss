@@ -7443,6 +7443,8 @@ final class ArtifactHTMLReader: NSObject, WKNavigationDelegate, WKUIDelegate, NS
     private var tasks = Set<ObjectIdentifier>()
     private var built = false
     private var revision = 0
+    private var embedWatches: [String: (watcher: LocalFileWatch, sources: Set<String>, data: Data?)] = [:]
+    private var embedRevisions: [String: Int] = [:]
     lazy var view: WKWebView = {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
@@ -7461,10 +7463,12 @@ final class ArtifactHTMLReader: NSObject, WKNavigationDelegate, WKUIDelegate, NS
             let current = revision
             view.callAsyncJavaScript("HeyBossHTML.reload(html)", arguments: ["html": document.document], in: nil, in: .page) { [weak self] result in
                 guard let self, current == self.revision else { return }
-                if case .failure = result { self.failed() }
+                if case .failure = result { self.failed(); return }
+                self.pruneEmbedWatches()
             }
             return
         }
+        clearEmbedWatches()
         loaded = false; previewFrame = nil
         if !built {
             built = true
@@ -7488,8 +7492,60 @@ final class ArtifactHTMLReader: NSObject, WKNavigationDelegate, WKUIDelegate, NS
         view.load(URLRequest(url: URL(string: "hey-boss-preview://reader/document?revision=" + UUID().uuidString)!))
     }
     func clear() {
+        clearEmbedWatches()
         document = nil; loaded = false; previewFrame = nil; container.isHidden = true; revision += 1
         if built { view.stopLoading(); view.loadHTMLString("", baseURL: nil) }
+    }
+    private func clearEmbedWatches() {
+        embedWatches.removeAll(); embedRevisions.removeAll()
+    }
+    private func watchEmbed(_ file: URL, source: String, data: Data?) {
+        let path = file.standardizedFileURL.path
+        if var existing = embedWatches[path] {
+            existing.sources.insert(source)
+            existing.data = data
+            embedWatches[path] = existing
+            return
+        }
+        let watcher = LocalFileWatch(file) { [weak self] in self?.refreshEmbed(at: path) }
+        embedWatches[path] = (watcher: watcher, sources: [source], data: data)
+    }
+    private func refreshEmbed(at path: String) {
+        guard loaded, document != nil, embedWatches[path] != nil else { return }
+        let next = (embedRevisions[path] ?? 0) + 1
+        embedRevisions[path] = next
+        let file = URL(fileURLWithPath: path)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            let data: Data?
+            if values?.isRegularFile == true, let size = values?.fileSize, size <= 1024 * 1024 {
+                data = try? Data(contentsOf: file)
+            } else { data = nil }
+            let bounded = data.flatMap { $0.count <= 1024 * 1024 ? $0 : nil }
+            onMain {
+                guard let self, self.loaded, self.document != nil, self.embedRevisions[path] == next,
+                      var entry = self.embedWatches[path] else { return }
+                guard let bounded else { return }
+                guard bounded != entry.data else { return }
+                entry.data = bounded
+                self.embedWatches[path] = entry
+                let sources = Array(entry.sources)
+                self.view.callAsyncJavaScript("HeyBossHTML.reloadLocalEmbeds(sources)", arguments: ["sources": sources], in: nil, in: .page, completionHandler: nil)
+            }
+        }
+    }
+    private func pruneEmbedWatches() {
+        guard !embedWatches.isEmpty, loaded, document != nil else { return }
+        let current = revision
+        view.evaluateJavaScript("Array.from(document.querySelectorAll('.markdown iframe[data-local-html]'), f => f.dataset.localHtml)") { [weak self] result, _ in
+            guard let self, current == self.revision, let active = result as? [String] else { return }
+            let activeSet = Set(active)
+            for (path, var entry) in self.embedWatches {
+                entry.sources = entry.sources.intersection(activeSet)
+                if entry.sources.isEmpty { self.embedWatches.removeValue(forKey: path); self.embedRevisions.removeValue(forKey: path) }
+                else { self.embedWatches[path] = entry }
+            }
+        }
     }
     func find(backwards: Bool = false, show: Bool = false) {
         if show || search.stringValue.isEmpty { searchBar.isHidden = false; container.window?.makeFirstResponder(search); search.selectText(nil); return }
@@ -7520,15 +7576,20 @@ final class ArtifactHTMLReader: NSObject, WKNavigationDelegate, WKUIDelegate, NS
             guard let source = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "source" })?.value,
                   let file = URL(string: source), file.isFileURL, file.host == nil || file.host == "" || file.host == "localhost",
                   ["html", "htm"].contains(file.pathExtension.lowercased()) else { reply(nil, "text/html"); return }
-            DispatchQueue.global(qos: .userInitiated).async {
+            let current = revision
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
                 let data: Data?
                 if values?.isRegularFile == true, let size = values?.fileSize, size <= 1024 * 1024 {
                     data = try? Data(contentsOf: file)
                 } else { data = nil }
-                let content = data.flatMap { $0.count <= 1024 * 1024 ? $0 : nil }
+                let bounded = data.flatMap { $0.count <= 1024 * 1024 ? $0 : nil }
+                let content = bounded
                     ?? Data("<!doctype html><p>This local HTML file is unavailable or exceeds 1 MiB.</p>".utf8)
-                onMain { reply(content, "text/html; charset=utf-8", document.policy) }
+                onMain {
+                    if let self, current == self.revision, self.document != nil { self.watchEmbed(file, source: source, data: bounded) }
+                    reply(content, "text/html; charset=utf-8", document.policy)
+                }
             }
         case "/image":
             guard let source = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "source" })?.value else { reply(nil, "image/png"); return }

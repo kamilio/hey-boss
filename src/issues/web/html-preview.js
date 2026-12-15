@@ -10,6 +10,22 @@ const HeyBossHTML = (() => {
   const scrolling = () => performance.now() - lastScroll < 200;
   addEventListener('scroll', () => { lastScroll = performance.now(); }, {passive:true,capture:true});
   let wheelMotion;
+  let localEmbedVersion = 0;
+  function localEmbedURL(source) {
+    return new URL('/html-file?source=' + encodeURIComponent(source) + '&v=' + (++localEmbedVersion), document.baseURI).href;
+  }
+  function reloadLocalEmbeds(sources) {
+    if (location.protocol !== 'hey-boss-preview:') return;
+    const targets = new Set(sources);
+    const run = () => {
+      if (scrolling()) { setTimeout(run, 200); return; }
+      for (const frame of document.querySelectorAll('.markdown iframe[data-local-html]')) {
+        const source = frame.dataset.localHtml;
+        if (source && targets.has(source)) frame.src = localEmbedURL(source);
+      }
+    };
+    run();
+  }
   function cancelWheel() {
     if (wheelMotion) cancelAnimationFrame(wheelMotion.frame);
     wheelMotion = null;
@@ -125,7 +141,7 @@ const HeyBossHTML = (() => {
       if (location.protocol === 'hey-boss-preview:') {
         frame.dataset.localHtml = source;
         frame.title ||= 'Local HTML preview';
-        frame.src = new URL('/html-file?source=' + encodeURIComponent(source), document.baseURI).href;
+        frame.src = localEmbedURL(source);
       } else {
         const link = document.createElement('a');
         link.href = source; link.textContent = 'Open local HTML file';
@@ -256,5 +272,5 @@ const HeyBossHTML = (() => {
     update(article,next.innerHTML);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded",start,{once:true}); else start();
-  return {mount,replaceContent,update,reload,scrolling,wheel,cancelWheel};
+  return {mount,replaceContent,update,reload,reloadLocalEmbeds,scrolling,wheel,cancelWheel};
 })();
