@@ -1,5 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
+let network;
+const transport = import('/transport.js').then(module=>network=module);
 let chat, voice, starting, snapshot, after, refreshCount = 0, rendered, before;
 let connected = null, sending = false;
 let stopping = null;
@@ -199,7 +201,7 @@ async function api(action, fields = {}) {
     return Object.assign(Error(message),{retryable:true});
   };
   let res;
-  try { res = await fetch('/api', {method:'POST', headers:{'Content-Type':'application/json'},
+  try { res = await (await transport).request('/api', {method:'POST', headers:{'Content-Type':'application/json'},
     body:JSON.stringify({action, chat, session:voice?.id, ...fields}), signal:AbortSignal.timeout(action==='upload'?30000:6500)}); }
   catch { throw unavailable('The Mac is unavailable. Check the connection and try again.'); }
   if (res.status === 403) {
@@ -781,7 +783,7 @@ $('chats').onclick=e=>{if(wide.matches || e.target!==$('chats'))return;const r=$
 wide.addEventListener('change',()=>{$('chats').close();if(wide.matches && !$('pair').open){$('chats').show();if(connected)void list(true);}});
 async function pair(code) {try{
   $('pairForm').querySelector('button').disabled=true; $('pairError').textContent='';
-  const r=await fetch('/pair',{method:'POST',body:code,signal:AbortSignal.timeout(6500)});
+  const r=await (await transport).request('/pair',{method:'POST',body:code,signal:AbortSignal.timeout(20000)});
   if(!r.ok)throw Error(r.status===403 ? 'That code didn’t match. Copy the pairing code from your Mac and try again.' : 'Your Mac could not connect. Try again.');
   $('code').value=''; $('pair').close(); $('notice').textContent=''; await refresh().catch(e=>notice(e,true));
 }catch(e){$('pairError').textContent=e instanceof TypeError || e.name==='TimeoutError' ? 'Couldn’t reach your Mac. Check that it’s awake and on the same Wi-Fi, then try again.' : e.message;}
@@ -789,7 +791,7 @@ finally{$('pairForm').querySelector('button').disabled=false;}}
 $('pairForm').onsubmit=e=>{e.preventDefault();void pair($('code').value.trim());};
 function leave() {
   const v=voice || starting; if(!v)return;
-  stopping=v.id; cleanup(v); navigator.sendBeacon('/api',JSON.stringify({action:'stop',chat,session:v.id}));
+  stopping=v.id; cleanup(v); network?.leave(JSON.stringify({action:'stop',chat,session:v.id}));
 }
 addEventListener('pagehide',leave);
 addEventListener('offline',()=>{connected=false;disconnect(voice);connection();outbox();});
@@ -804,7 +806,18 @@ try {
 async function enableOffline() {
   if(!('serviceWorker' in navigator)) return;
   $('retryOffline').disabled=true;
-  try { await navigator.serviceWorker.register('/sw.js'); $('offlineNotice').hidden=true; }
+  try {
+    const registration=await navigator.serviceWorker.register('/sw.js',{updateViaCache:'none'});
+    if(!registration.active)await new Promise((resolve,reject)=>{
+      const worker=registration.installing || registration.waiting;
+      if(!worker)return reject(Error('Offline installation did not start'));
+      const timer=setTimeout(()=>finish(Error('Offline installation timed out')),20000);
+      const finish=error=>{clearTimeout(timer);worker.removeEventListener('statechange',changed);error?reject(error):resolve();};
+      const changed=()=>{if(worker.state==='activated')finish();else if(worker.state==='redundant')finish(Error('Offline installation failed'));};
+      worker.addEventListener('statechange',changed);changed();
+    });
+    $('offlineNotice').hidden=true;
+  }
   catch(e) {
     console.warn('Offline setup failed:',e);
     $('offlineNotice').hidden=!!navigator.serviceWorker.controller;
@@ -815,6 +828,11 @@ async function enableOffline() {
 }
 $('retryOffline').onclick=enableOffline;
 void enableOffline();
+void transport.then(t=>t.identity()).then(key=>{
+  if(!key)return;
+  $('deviceKey').hidden=false;$('publicKey').value=key;
+  text($('pairHint'),'Authorize this device on your WireGuard router, then enter your Mac’s pairing code.');
+}).catch(e=>notice(e));
 document.addEventListener('visibilitychange',()=>{
   if(!document.hidden && voice) {holdScreen(voice);voice.ctx.resume().catch(()=>{});pump(voice);}
 });

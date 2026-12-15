@@ -124,6 +124,12 @@ pub enum Chats {
         /// Copy a link that signs Safari in automatically to this Mac's clipboard.
         #[arg(long, conflicts_with_all = ["install", "pairing_code"])]
         copy_link: bool,
+        /// Export the offline website for a public static HTTPS host.
+        #[arg(long, requires = "tunnel_config", conflicts_with_all = ["install", "pairing_code", "copy_link"])]
+        export: Option<std::path::PathBuf>,
+        /// Public origin and WireGuard connection settings (never private keys).
+        #[arg(long, requires = "export")]
+        tunnel_config: Option<std::path::PathBuf>,
     },
     /// Show one page, newest first.
     List {
@@ -165,7 +171,17 @@ impl Chats {
                 install,
                 pairing_code,
                 copy_link,
-            } => return web::run(*install, *pairing_code, *copy_link),
+                export,
+                tunnel_config,
+            } => {
+                return web::run(
+                    *install,
+                    *pairing_code,
+                    *copy_link,
+                    export.as_deref(),
+                    tunnel_config.as_deref(),
+                );
+            }
             Self::List {
                 archived, after, ..
             } => {

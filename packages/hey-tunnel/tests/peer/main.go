@@ -19,7 +19,9 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -36,6 +38,7 @@ import (
 func main() {
 	clientKey := flag.String("client-key", "", "Browser public key (base64)")
 	native := flag.Bool("backend", false, "Serve the test backend on native interfaces without a WireGuard implementation")
+	agentBackend := flag.String("agent-backend", "", "Forward agent API requests to a local test fixture")
 	flag.Parse()
 	var network *netstack.Net
 	config := map[string]any{"backend_url": "http://10.254.254.1:8080/"}
@@ -106,6 +109,15 @@ func main() {
 	}
 	ca, certificate, expired := certificates()
 	mux := http.NewServeMux()
+	if *agentBackend != "" {
+		target, err := url.Parse(*agentBackend)
+		if err != nil {
+			log.Fatal(err)
+		}
+		proxy := httputil.NewSingleHostReverseProxy(target)
+		mux.Handle("/api", proxy)
+		mux.Handle("/pair", proxy)
+	}
 	mux.HandleFunc("/hello", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Private-Backend", marker)
 		fmt.Fprint(w, "hello through WireGuard")

@@ -7,6 +7,8 @@ const fixture={};
 const server=http.createServer((req,res)=>{
  if(fixture.offline){req.socket.destroy();return;}
  if(req.url==='/sw.js' && fixture.failWorker){res.writeHead(503);return res.end();}
+ if(req.url===fixture.failAsset){res.writeHead(503);return res.end();}
+ if(req.url==='/connection.json'){res.setHeader('Content-Type','application/json');return res.end('{}');}
  if(req.url==='/pair' && fixture.pairing){
   let body='';req.on('data',b=>body+=b);req.on('end',()=>{
    fixture.paired=body==='test-pairing-code';res.writeHead(fixture.paired?200:403);res.end();
@@ -53,22 +55,24 @@ const server=http.createServer((req,res)=>{
    res.setHeader('Content-Type','application/json');res.end(JSON.stringify(r));
   });return;
  }
- const file=assets[req.url]||(req.url.match(/^\/(app.js|app.css|mic.js|sw.js|icon.png|manifest.webmanifest)$/)?'src/conversation_web'+req.url:null);
+ const file=assets[req.url]||(req.url.match(/^\/(app.js|transport.js|app.css|mic.js|sw.js|icon.png|manifest.webmanifest)$/)?'src/conversation_web'+req.url:null)
+   || (['/tunnel/tunnel.js','/tunnel/http.js','/tunnel/identity.js','/tunnel/pkg/hey_tunnel.js','/tunnel/pkg/hey_tunnel_bg.wasm'].includes(req.url)?'assets/conversation-tunnel'+req.url.slice('/tunnel'.length):null);
  if(!file){res.writeHead(404);return res.end();}
- res.setHeader('Content-Type',req.url.endsWith('.js')?'text/javascript':req.url.endsWith('.css')?'text/css':req.url.endsWith('.png')?'image/png':req.url.endsWith('.webmanifest')?'application/manifest+json':'text/html');
+ res.setHeader('Content-Type',req.url.endsWith('.js')?'text/javascript':req.url.endsWith('.wasm')?'application/wasm':req.url.endsWith('.css')?'text/css':req.url.endsWith('.png')?'image/png':req.url.endsWith('.webmanifest')?'application/manifest+json':'text/html');
  res.setHeader('Cache-Control','no-store');res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
- res.end(fs.readFileSync(path.join(root,file)));
+ const bytes=fs.readFileSync(path.join(root,file));
+ res.end(req.url==='/sw.js'?bytes.toString().replace('__REVISION__','fixture'):bytes);
 });
 (async()=>{
  await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port;
  try {
   for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]) {
-   for(const file of ['conversation_model_checks.js','conversation_safari_checks.js','conversation_recovery_checks.js','conversation_offline_checks.js','conversation_pairing_checks.js','conversation_sidebar_checks.js','conversation_queue_checks.js','conversation_attachment_checks.js']) {
+   for(const file of ['conversation_model_checks.js','conversation_safari_checks.js','conversation_recovery_checks.js','conversation_offline_checks.js','conversation_pairing_checks.js','conversation_sidebar_checks.js','conversation_queue_checks.js','conversation_attachment_checks.js','conversation_cache_checks.js']) {
     const browser=await engine.launch(name==='chrome'?{channel:'chrome',headless:true}:{headless:true});
     try {
      for(const key of Object.keys(fixture))delete fixture[key];fixture.browser=name;
      if(file.includes('pairing')) Object.assign(fixture,{pairing:true,failWorker:true});
-     const context=await browser.newContext({viewport:{width:390,height:844},serviceWorkers:/offline|pairing|queue|attachment/.test(file)?'allow':'block'});
+     const context=await browser.newContext({viewport:{width:390,height:844},serviceWorkers:/offline|pairing|queue|attachment|cache/.test(file)?'allow':'block'});
      const page=await context.newPage();await page.goto(origin);
      console.log(name+': '+await vm.runInThisContext(fs.readFileSync(path.join(root,'tools',file),'utf8'))(page,fixture));
     } finally {await browser.close();}

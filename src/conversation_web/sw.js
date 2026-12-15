@@ -1,24 +1,27 @@
 'use strict';
-const cacheName = 'conversations-shell-v6';
-const assets = ['/', '/app.js', '/app.css', '/components.css', '/brand.png', '/icon.png', '/manifest.webmanifest', '/mic.js'];
+const cacheName = 'conversations-shell-__REVISION__';
+const assets = ['/', '/app.js', '/transport.js', '/connection.json', '/app.css', '/components.css', '/brand.png', '/icon.png', '/manifest.webmanifest', '/mic.js', '/tunnel/tunnel.js', '/tunnel/http.js', '/tunnel/identity.js', '/tunnel/pkg/hey_tunnel.js', '/tunnel/pkg/hey_tunnel_bg.wasm'];
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(cacheName).then(cache => cache.addAll(assets)));
+  event.waitUntil(caches.open(cacheName).then(cache=>cache.addAll(assets.map(url=>new Request(url,{cache:'reload'})))));
 });
 self.addEventListener('activate', event => {
   event.waitUntil(caches.keys().then(names=>Promise.all(names.filter(name=>name.startsWith('conversations-shell-') && name!==cacheName).map(name=>caches.delete(name)))).then(()=>self.clients.claim()));
 });
-// Only cache the app shell. Pairing, transcripts and voice always go to the Mac.
+// Keep each release together. Updates activate after existing tabs close.
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
-  if (event.request.method !== 'GET' || url.origin !== location.origin || !assets.includes(url.pathname) || url.search) return;
-  event.respondWith(fetch(event.request, {signal:AbortSignal.timeout(3000)}).then(async response => {
-    if (!response.ok) throw Error('Mac unavailable');
-    const cache = await caches.open(cacheName);
-    await cache.put(event.request, response.clone());
-    return response;
-  }).catch(async error => {
-    const saved = await caches.match(event.request, {cacheName});
-    if (saved) return saved;
-    throw error;
+  if(event.request.method!=='GET' || url.origin!==location.origin)return;
+  const asset=event.request.mode==='navigate' && url.pathname==='/'?'/':url.pathname;
+  if(!assets.includes(asset) || (url.search && event.request.mode!=='navigate'))return;
+  event.respondWith(caches.open(cacheName).then(async cache=>{
+    const saved=await cache.match(asset);
+    if(saved)return saved;
+    const worker=await fetch('/sw.js',{cache:'no-store'});
+    if(!worker.ok || !(await worker.text()).includes("'"+cacheName+"'")) {
+      await self.registration.update();
+      throw Error('App update ready. Close and reopen Conversations.');
+    }
+    await cache.addAll(assets.map(url=>new Request(url,{cache:'reload'})));
+    return cache.match(asset);
   }));
 });

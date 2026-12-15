@@ -139,6 +139,7 @@ export async function connect(config, privateKey, signal) {
       if (closed) throw new Error('Tunnel is closed');
       request.signal.throwIfAborted();
       const headers = new Headers(request.headers);
+      headers.set('Origin', location.origin);
       for (const name of ['host', 'connection', 'content-length', 'transfer-encoding', 'accept-encoding', 'upgrade']) headers.delete(name);
       let head = `${request.method} ${url.pathname}${url.search} HTTP/1.1\r\nHost: ${url.host}\r\nConnection: close\r\nAccept-Encoding: identity\r\nContent-Length: ${bodyLength}\r\n`;
       for (const [name, value] of headers) head += `${name}: ${value}\r\n`;

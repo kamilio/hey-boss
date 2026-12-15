@@ -445,6 +445,50 @@ On macOS 26, open **Voice conversation…** in the menu bar. With Hey Talk runni
 
 **Use Conversations on iPhone.** On the Mac with Hey Boss installed, run `hey-boss chat web --install`. It starts a paired HTTPS service at login and prints the local address and certificate path. AirDrop the **Hey Boss Wi-Fi.cer** certificate to your iPhone, install it under **Settings → General → VPN & Device Management**, then enable it under **General → About → Certificate Trust Settings**. Wake the Mac and connect both devices to the same Wi-Fi. Run `hey-boss chat web --copy-link` on the Mac and paste into Safari on your iPhone to sign in automatically. The token disappears from the address bar after opening. Keep the link private: it grants access to your agent and its tools. For a Home Screen app, choose **Share → Add to Home Screen → Open as Web App**; if it asks to connect, enter the code printed by `hey-boss chat web --pairing-code` on your Mac.
 
+**Connect through WireGuard away from home.** Export a public static website with
+`hey-boss chat web --tunnel-config phone.json --export ./phone-site`. The Mac's
+agent API stays private; only the static site and WSS bridge are public:
+
+```text
+iPhone cached website → WSS bridge → WireGuard router → Mac HTTPS agent API
+```
+
+`phone.json` contains public connection settings, never private keys or pairing codes:
+
+```json
+{
+  "origin": "https://phone.example.com",
+  "bridge_url": "wss://bridge.example.com/tunnel",
+  "router_public_key": "<router public key>",
+  "tunnel_address": "10.77.0.2",
+  "backend_url": "https://mac.internal:4785/",
+  "dns_server": "192.168.1.1",
+  "ca_certificate": "<private CA certificate in PEM format>"
+}
+```
+
+Use a backend hostname or IP covered by its certificate. Omit `dns_server` for
+an IP and `ca_certificate` for a publicly trusted certificate. Publish the whole
+export atomically at `origin`, serving `.wasm` as `application/wasm`, and configure
+the [WSS bridge](packages/hey-tunnel/README.md#configure) for that origin. Restart
+the Mac web service with `launchctl kickstart -k gui/$(id -u)/local.hey-boss.conversation-web`.
+Open the site, enroll its **Device public key** on the router with
+`AllowedIPs = 10.77.0.2/32`, then pair. Each device needs a separate peer address
+and export; a browser identity connects in one tab at a time. Router forwarding,
+return routes, and private DNS must already reach the Mac. Exporting does not
+configure a router or deploy a public server.
+
+The shell, connection settings, and WASM are cached as one release. Initial
+offline setup succeeds only after all files are saved; close existing tabs to
+activate an update. Drafts and queued messages survive offline reloads and
+retry with the same message IDs. Running the agent still requires a connection.
+API replies, pairing requests, and credentials never enter the shell cache.
+
+Run `PLAYWRIGHT_CORE=/path/to/playwright-core node tools/conversation_browser_checks.js`
+for phone and offline checks. After building `packages/hey-tunnel` and its Go
+test peer, run `node tools/conversation_tunnel_checks.mjs` with the same
+`PLAYWRIGHT_CORE` to test the actual browser WireGuard path.
+
 Setup trusts the server certificate in the Mac’s user keychain for local Safari and Chrome. Bypassing a browser certificate warning is insufficient: browsers still block offline setup. On iPhone, enable the certificate trust described above.
 
 After the first connected visit, the web app can reopen offline. Typed drafts and queued messages stay on that browser across reloads. Queued messages send in order when the Mac reconnects and their original chat is selected; a busy turn waits, and a rejected message stays available to retry. Keep the app open to deliver the queue—Safari does not run it continuously in the background. Voice, agent replies, and loading saved history need the Mac connection.

@@ -54,7 +54,7 @@ async page => {
   await notice.getByText('Wait for the current turn to finish.').waitFor();
   if(await page.locator('#outbox').getByText('Keep this draft.',{exact:true}).count()!==1) throw Error('Rejected send discarded the queued message');
   denySend=false;
-  await page.getByRole('button',{name:'Retry',exact:true}).click();
+  await page.locator('#outbox').getByRole('button',{name:'Retry',exact:true}).click();
   await page.getByRole('article',{name:'You'}).getByText('Keep this draft.').waitFor();
   if(sends!==1 || await field.inputValue()!=='') throw Error('Retry did not send the draft exactly once');
   let release;

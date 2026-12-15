@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' wss:; img-src 'self' data: https: http:; frame-src 'self' https: http:; base-uri 'none'; form-action 'self'">
 <title>Conversations</title><meta name="color-scheme" content="light dark">
 <meta name="theme-color" media="(prefers-color-scheme: light)" content="#eef0f4">
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#11151d">
@@ -99,6 +100,7 @@
   <p id="pairHint">Your Hey Boss conversations, with voice and messages on this device.</p>
   <form id="pairForm"><label for="code">Pairing code</label><input class="text-input" id="code" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required><button class="button primary">Connect</button></form>
   <p role="alert" id="pairError"></p>
+  <details id="deviceKey" class="pair-help" hidden><summary>Device public key</summary><p>Add this key as a peer on your WireGuard router.</p><input class="text-input" id="publicKey" aria-label="Device public key" readonly></details>
   <details class="pair-help"><summary>Where do I find the code?</summary><p>Run this in Terminal on your Mac:</p><code>hey-boss chat web --pairing-code</code><p>Paste the code above. You only need to connect once per browser.</p></details>
 </dialog>
 </body></html>
