@@ -1,5 +1,4 @@
-// Independent WireGuard peer for browser interoperability checks. Its HTTP
-// listener exists only in a userspace network: the host cannot fetch it directly.
+// Independent WireGuard peer, or native backend for the kernel router checks.
 package main
 
 import (
@@ -24,6 +23,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/curve25519"
@@ -35,59 +35,95 @@ import (
 
 func main() {
 	clientKey := flag.String("client-key", "", "Browser public key (base64)")
+	native := flag.Bool("backend", false, "Serve the test backend on native interfaces without a WireGuard implementation")
 	flag.Parse()
-	client, err := base64.StdEncoding.DecodeString(*clientKey)
-	if err != nil || len(client) != 32 {
-		log.Fatal("client-key must contain 32 bytes")
-	}
-	private := make([]byte, 32)
-	if _, err := rand.Read(private); err != nil {
-		log.Fatal(err)
-	}
-	public, err := curve25519.X25519(private, curve25519.Basepoint)
-	if err != nil {
-		log.Fatal(err)
-	}
-	tun, network, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.254.254.1"), netip.MustParseAddr("fd77::1")}, nil, 1280)
-	if err != nil {
-		log.Fatal(err)
-	}
-	peer := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "interop: "))
-	defer peer.Close()
-	if err := peer.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=0\npublic_key=%s\nallowed_ip=10.254.254.2/32\nallowed_ip=fd77::2/128\n", hex.EncodeToString(private), hex.EncodeToString(client))); err != nil {
-		log.Fatal(err)
-	}
-	if err := peer.Up(); err != nil {
-		log.Fatal(err)
-	}
-	config, err := peer.IpcGet()
-	if err != nil {
-		log.Fatal(err)
-	}
-	var port int
-	for _, line := range strings.Split(config, "\n") {
-		if value, ok := strings.CutPrefix(line, "listen_port="); ok {
-			port, _ = strconv.Atoi(value)
+	var network *netstack.Net
+	config := map[string]any{"backend_url": "http://10.254.254.1:8080/"}
+	marker := "kernel-wireguard"
+	if !*native {
+		client, err := base64.StdEncoding.DecodeString(*clientKey)
+		if err != nil || len(client) != 32 {
+			log.Fatal("client-key must contain 32 bytes")
 		}
+		private := make([]byte, 32)
+		if _, err := rand.Read(private); err != nil {
+			log.Fatal(err)
+		}
+		public, err := curve25519.X25519(private, curve25519.Basepoint)
+		if err != nil {
+			log.Fatal(err)
+		}
+		tun, stack, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.254.254.1"), netip.MustParseAddr("fd77::1")}, nil, 1280)
+		if err != nil {
+			log.Fatal(err)
+		}
+		network = stack
+		peer := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "interop: "))
+		defer peer.Close()
+		if err := peer.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=0\npublic_key=%s\nallowed_ip=10.254.254.2/32\nallowed_ip=fd77::2/128\n", hex.EncodeToString(private), hex.EncodeToString(client))); err != nil {
+			log.Fatal(err)
+		}
+		if err := peer.Up(); err != nil {
+			log.Fatal(err)
+		}
+		wireguardConfig, err := peer.IpcGet()
+		if err != nil {
+			log.Fatal(err)
+		}
+		var port int
+		for _, line := range strings.Split(wireguardConfig, "\n") {
+			if value, ok := strings.CutPrefix(line, "listen_port="); ok {
+				port, _ = strconv.Atoi(value)
+			}
+		}
+		if port == 0 {
+			log.Fatal("WireGuard did not bind a UDP port")
+		}
+		config["router_public_key"] = base64.StdEncoding.EncodeToString(public)
+		config["router_endpoint"] = fmt.Sprintf("127.0.0.1:%d", port)
+		config["tunnel_address"] = "10.254.254.2"
+		marker = "wireguard-go"
 	}
-	if port == 0 {
-		log.Fatal("WireGuard did not bind a UDP port")
+	listenTCP := func(address *net.TCPAddr) (net.Listener, error) {
+		if network != nil {
+			return network.ListenTCP(address)
+		}
+		return net.ListenTCP("tcp", address)
 	}
-	listener, err := network.ListenTCP(&net.TCPAddr{IP: net.ParseIP("10.254.254.1"), Port: 8080})
+	listenUDP := func(address *net.UDPAddr) (net.PacketConn, error) {
+		if network != nil {
+			return network.ListenUDP(address)
+		}
+		return net.ListenUDP("udp", address)
+	}
+	listener, err := listenTCP(&net.TCPAddr{IP: net.ParseIP("10.254.254.1"), Port: 8080})
 	if err != nil {
 		log.Fatal(err)
 	}
-	listener6, err := network.ListenTCP(&net.TCPAddr{IP: net.ParseIP("fd77::1"), Port: 8080})
+	listener6, err := listenTCP(&net.TCPAddr{IP: net.ParseIP("fd77::1"), Port: 8080})
 	if err != nil {
 		log.Fatal(err)
 	}
 	ca, certificate, expired := certificates()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/hello", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Private-Backend", "wireguard-go")
+		w.Header().Set("X-Private-Backend", marker)
 		fmt.Fprint(w, "hello through WireGuard")
 	})
 	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) { io.Copy(w, r.Body) })
+	var commits atomic.Uint64
+	mux.HandleFunc("/commits", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				return
+			}
+			commits.Add(1)
+			// Apply the side effect, then withhold the response until disconnected.
+			<-r.Context().Done()
+			return
+		}
+		fmt.Fprint(w, commits.Load())
+	})
 	mux.HandleFunc("/large", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", strconv.Itoa(2*1024*1024))
 		io.CopyN(w, strings.NewReader(strings.Repeat("w", 2*1024*1024)), 2*1024*1024)
@@ -109,25 +145,21 @@ func main() {
 	})
 	for _, address := range []string{"10.254.254.1", "fd77::1"} {
 		for port, cert := range map[int]tls.Certificate{8443: certificate, 8444: expired} {
-			listener, err := network.ListenTCP(&net.TCPAddr{IP: net.ParseIP(address), Port: port})
+			listener, err := listenTCP(&net.TCPAddr{IP: net.ParseIP(address), Port: port})
 			if err != nil {
 				log.Fatal(err)
 			}
 			go http.Serve(tls.NewListener(listener, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}), mux)
 		}
-		dns, err := network.ListenUDP(&net.UDPAddr{IP: net.ParseIP(address), Port: 53})
+		dns, err := listenUDP(&net.UDPAddr{IP: net.ParseIP(address), Port: 53})
 		if err != nil {
 			log.Fatal(err)
 		}
 		go serveDNS(dns)
 	}
-	if err := json.NewEncoder(os.Stdout).Encode(map[string]any{
-		"router_public_key": base64.StdEncoding.EncodeToString(public),
-		"router_endpoint":   fmt.Sprintf("127.0.0.1:%d", port),
-		"tunnel_address":    "10.254.254.2",
-		"backend_url":       "http://10.254.254.1:8080/",
-		"ca_certificate":    ca,
-	}); err != nil {
+	config["ca_certificate"] = ca
+	config["marker"] = marker
+	if err := json.NewEncoder(os.Stdout).Encode(config); err != nil {
 		log.Fatal(err)
 	}
 	go http.Serve(listener6, mux)

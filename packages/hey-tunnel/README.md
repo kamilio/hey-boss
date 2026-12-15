@@ -140,3 +140,27 @@ The Chrome check also holds a connection through WireGuard's two-minute rekey
 interval and checks that packets use a new session afterward.
 The Go dependencies are test-only. No router settings,
 system routes, or administrator access are needed.
+
+To test an actual Linux kernel WireGuard router with a separate private LAN:
+
+```sh
+DOCKER_CONTEXT=your-linux-docker PLAYWRIGHT_CORE=/path/to/playwright-core ./kernel-check.sh
+```
+
+Requires Docker with kernel WireGuard and `netem` support, plus the build/browser
+tools above and Go. Docker Desktop or a dedicated Colima VM can provide Linux
+on macOS. The test builds its own image and creates disposable containers:
+
+```text
+Chrome / WebKit → WSS bridge → kernel wg0 router → private HTTP(S)/DNS backend
+                  WAN only       WAN + LAN          internal LAN only
+```
+
+The backend publishes no ports; direct IPv4/IPv6 access from the bridge must
+fail. Both browsers run the same interoperability suite, then transfer data
+with 2% packet loss, 1% duplication, and 25 ± 10 ms delay. Checks also revoke
+the peer with `wg`, reject a forged source address through `AllowedIPs`, block
+and restore forwarding, and interrupt an accepted POST before its response to
+verify reconnecting does not apply it twice. Chrome verifies a real session
+rekey after 125 seconds. Containers and networks are removed when the suite
+finishes; the Docker image remains for reruns. No host VPN routes are changed.

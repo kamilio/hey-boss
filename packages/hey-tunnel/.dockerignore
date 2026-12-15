@@ -1,0 +1,4 @@
+target
+!target/kernel-backend
+web/pkg
+.git
