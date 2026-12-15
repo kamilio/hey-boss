@@ -14,6 +14,18 @@ Import a field with `hey-boss secrets import NAME --reference op://Agents/ITEM/F
 
 Use `put NAME --file PATH --kind bundle` for first-party credential JSON, or pipe bytes into `put`. `get NAME --file PATH` writes atomically with mode 0600. `get NAME --stdout` requires a pipe. Values are never command-line arguments. Do not pipe values into logs. All default command output is metadata. Secret names and machine labels are public metadata: do not put credentials in names.
 
+Import one item directly from `hey-okta export-pass` without displaying or saving its secrets:
+
+```sh
+hey-okta export-pass Okta --print | hey-boss secrets import okta/account
+```
+
+The exporter asks you to select one item on the terminal. Only its JSON flows through the pipe; the importer prints metadata. `secrets import NAME --file PATH` accepts the same JSON from an existing file. Empty, truncated, or invalid input is rejected.
+
+The original item is preserved byte-for-byte as an encrypted bundle, including passwords, custom fields, notes, and unknown fields. An ES256 passkey is also converted into a native `passkeys/…` record. Base64url JWK and PKCS#8 private keys are supported; JWK public coordinates must match the private key. Repeating an import updates the same native credential. All conversion checks happen before either write. If storage fails after saving the original, retry the import to finish the native record.
+
+The original bundle and native passkey are separate records: deleting either leaves the other intact. Native sign-in still requires the enabled Hey Boss Passkeys provider. PRF data remains in the original bundle, but the native provider does not implement PRF.
+
 ## Replication and conflicts
 
 Each immutable journal entry contains machine identities, timestamps, and age-encrypted content. Ed25519 authenticates revisions. Age X25519 encrypts each payload for the enrolled machines. The existing cr-sqlite journal distributes those entries. Plaintext never enters a replicated database. The local index retains winning encrypted revisions only; history stays in the journal.

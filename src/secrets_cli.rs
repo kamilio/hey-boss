@@ -1,5 +1,5 @@
 use clap::{Args, Subcommand};
-use hey_boss_secrets::{backend, Error, Result, Secret, MAX_SECRET};
+use hey_boss_secrets::{Error, MAX_SECRET, Result, Secret, backend};
 use std::{
     io::{IsTerminal, Read, Write},
     path::PathBuf,
@@ -55,14 +55,17 @@ enum Action {
     },
     /// Publish a signed deletion. Offline peers learn it when they reconnect.
     Delete { name: String },
-    /// Import a field from the Agents vault, with optional local Keychain fallback.
+    /// Import one export-pass JSON item from stdin or a file, including its native passkey.
+    /// With --reference, import a single field from the Agents vault instead.
     Import {
         name: String,
+        #[arg(long, conflicts_with = "file")]
+        reference: Option<String>,
         #[arg(long)]
-        reference: String,
-        #[arg(long,default_value="value",value_parser=["value","bundle","blob","cookies"])]
-        kind: String,
-        #[arg(long, requires = "keychain_account")]
+        file: Option<PathBuf>,
+        #[arg(long, requires = "reference", value_parser=["value","bundle","blob","cookies"])]
+        kind: Option<String>,
+        #[arg(long, requires_all = ["reference", "keychain_account"])]
         keychain_service: Option<String>,
         #[arg(long, requires = "keychain_service")]
         keychain_account: Option<String>,
@@ -237,16 +240,31 @@ fn execute(options: &Options) -> Result<()> {
         Action::Import {
             name,
             reference,
+            file,
             kind,
             keychain_service,
             keychain_account,
         } => {
-            let bytes = hey_boss_secrets::provision::read(
-                &hey_boss::secrets::home()?,
-                reference,
-                keychain_service.as_deref().zip(keychain_account.as_deref()),
-            )?;
-            json(store.put(name, bytes.expose(), kind, None)?)
+            if let Some(reference) = reference {
+                let bytes = hey_boss_secrets::provision::read(
+                    &hey_boss::secrets::home()?,
+                    reference,
+                    keychain_service.as_deref().zip(keychain_account.as_deref()),
+                )?;
+                json(store.put(
+                    name,
+                    bytes.expose(),
+                    kind.as_deref().unwrap_or("value"),
+                    None,
+                )?)
+            } else {
+                let bytes = input(file.as_ref(), MAX_SECRET)?;
+                json(hey_boss_secrets::passkeys::import_item(
+                    &mut store,
+                    name,
+                    bytes.expose(),
+                )?)
+            }
         }
         Action::Rpc => {
             if std::io::stdout().is_terminal() {
@@ -268,4 +286,82 @@ pub fn run(options: &Options) -> std::io::Result<()> {
             eprintln!("Unlock the login Keychain and retry. For a pre-Rust enrollment, see packages/hey-boss-secrets/README.md#older-macs.");
         }
     }).map_err(std::io::Error::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        options: Options,
+    }
+
+    #[test]
+    fn import_accepts_stdin_or_file_and_preserves_reference_imports() {
+        let cli = Cli::try_parse_from(["secrets", "import", "example/alice"]).unwrap();
+        assert!(matches!(
+            cli.options.action,
+            Action::Import {
+                reference: None,
+                file: None,
+                kind: None,
+                ..
+            }
+        ));
+        let cli =
+            Cli::try_parse_from(["secrets", "import", "example/alice", "--file", "item.json"])
+                .unwrap();
+        assert!(matches!(
+            cli.options.action,
+            Action::Import {
+                reference: None,
+                file: Some(_),
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "secrets",
+            "import",
+            "example/alice",
+            "--reference",
+            "op://Agents/Test/password",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.options.action,
+            Action::Import {
+                reference: Some(_),
+                file: None,
+                kind: None,
+                ..
+            }
+        ));
+        for args in [
+            vec![
+                "--reference",
+                "op://Agents/Test/password",
+                "--file",
+                "item.json",
+            ],
+            vec!["--kind", "bundle"],
+            vec![
+                "--keychain-service",
+                "service",
+                "--keychain-account",
+                "account",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["secrets", "import", "example/alice"]
+                        .into_iter()
+                        .chain(args)
+                )
+                .is_err()
+            );
+        }
+    }
 }
