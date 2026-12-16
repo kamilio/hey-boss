@@ -7,6 +7,14 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil(caches.keys().then(names=>Promise.all(names.filter(name=>name.startsWith('conversations-shell-') && name!==cacheName).map(name=>caches.delete(name)))).then(()=>self.clients.claim()));
 });
+async function repair(cache) {
+    const worker=await fetch('/sw.js',{cache:'no-store'});
+    if(!worker.ok || !(await worker.text()).includes("'"+cacheName+"'")) {
+      await self.registration.update();
+      throw Error('App update ready. Close and reopen Conversations.');
+    }
+    await cache.addAll(assets.map(url=>new Request(url,{cache:'reload'})));
+}
 // Keep each release together. Updates activate after existing tabs close.
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
@@ -16,12 +24,16 @@ self.addEventListener('fetch', event => {
   event.respondWith(caches.open(cacheName).then(async cache=>{
     const saved=await cache.match(asset);
     if(saved)return saved;
-    const worker=await fetch('/sw.js',{cache:'no-store'});
-    if(!worker.ok || !(await worker.text()).includes("'"+cacheName+"'")) {
-      await self.registration.update();
-      throw Error('App update ready. Close and reopen Conversations.');
-    }
-    await cache.addAll(assets.map(url=>new Request(url,{cache:'reload'})));
+    await repair(cache);
     return cache.match(asset);
   }));
+});
+// Confirm this worker's complete release, including WASM, before showing readiness.
+self.addEventListener('message', event => {
+  if(event.data!=='check-offline')return;
+  event.waitUntil(caches.open(cacheName).then(async cache=>{
+    const present=await Promise.all(assets.map(asset=>cache.match(asset)));
+    if(!present.every(Boolean))await repair(cache);
+    event.ports[0]?.postMessage(true);
+  }).catch(()=>event.ports[0]?.postMessage(false)));
 });

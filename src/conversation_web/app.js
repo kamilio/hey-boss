@@ -807,7 +807,9 @@ async function enableOffline() {
   if(!('serviceWorker' in navigator)) return;
   $('retryOffline').disabled=true;
   try {
-    const registration=await navigator.serviceWorker.register('/sw.js',{updateViaCache:'none'});
+    let registration=await navigator.serviceWorker.getRegistration();
+    if(registration)void registration.update().catch(()=>{});
+    else registration=await navigator.serviceWorker.register('/sw.js',{updateViaCache:'none'});
     if(!registration.active)await new Promise((resolve,reject)=>{
       const worker=registration.installing || registration.waiting;
       if(!worker)return reject(Error('Offline installation did not start'));
@@ -816,23 +818,29 @@ async function enableOffline() {
       const changed=()=>{if(worker.state==='activated')finish();else if(worker.state==='redundant')finish(Error('Offline installation failed'));};
       worker.addEventListener('statechange',changed);changed();
     });
+    await new Promise((resolve,reject)=>{
+      const channel=new MessageChannel();
+      const timer=setTimeout(()=>{channel.port1.close();reject(Error('Offline cache check timed out'));},20000);
+      channel.port1.onmessage=event=>{clearTimeout(timer);channel.port1.close();event.data?resolve():reject(Error('Offline cache is incomplete'));};
+      registration.active.postMessage('check-offline',[channel.port2]);
+    });
+    void navigator.storage?.persist?.().catch(()=>{});
     $('offlineNotice').hidden=true;
   }
   catch(e) {
     console.warn('Offline setup failed:',e);
-    $('offlineNotice').hidden=!!navigator.serviceWorker.controller;
+    $('offlineNotice').hidden=false;
     text($('offlineNotice').querySelector('span'),e.name==='SecurityError'
       ? 'Trust your Mac’s certificate to enable offline opening, then retry.'
       : 'Offline opening is unavailable. You can still use Conversations while connected.');
   } finally { $('retryOffline').disabled=false; }
 }
+addEventListener('phone-connection',event=>{
+  $('remoteNotice').textContent=event.detail;
+  $('remoteNotice').hidden=!event.detail;
+});
 $('retryOffline').onclick=enableOffline;
 void enableOffline();
-void transport.then(t=>t.identity()).then(key=>{
-  if(!key)return;
-  $('deviceKey').hidden=false;$('publicKey').value=key;
-  text($('pairHint'),'Authorize this device on your WireGuard router, then enter your Mac’s pairing code.');
-}).catch(e=>notice(e));
 document.addEventListener('visibilitychange',()=>{
   if(!document.hidden && voice) {holdScreen(voice);voice.ctx.resume().catch(()=>{});pump(voice);}
 });

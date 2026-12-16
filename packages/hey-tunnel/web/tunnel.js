@@ -27,7 +27,7 @@ export async function connect(config, privateKey, signal) {
   let websocket;
   try {
     const hostname = backend.hostname.replace(/^\[|\]$/g, '');
-    engine = new Tunnel(privateKey, config.router_public_key, config.tunnel_address, hostname, config.dns_server);
+    engine = new Tunnel(privateKey, config.router_public_key, config.tunnel_address, config.backend_address || hostname, config.dns_server);
     if (backend.protocol === 'https:') engine.configure_tls(hostname, config.ca_certificate || '');
     websocket = new WebSocket(bridge);
     websocket.binaryType = 'arraybuffer';
@@ -122,8 +122,9 @@ export async function connect(config, privateKey, signal) {
       if (closed) throw new Error('Tunnel is closed');
       const url = new URL(path, backend);
       if (url.origin !== backend.origin || url.username || url.password) throw new Error('Request must target the configured backend');
-      const request = new Request(url, {...options, signal: options.signal ? AbortSignal.any([options.signal, shutdown.signal]) : shutdown.signal});
-      request.signal.throwIfAborted();
+      const signal = options.signal ? AbortSignal.any([options.signal, shutdown.signal]) : shutdown.signal;
+      const request = new Request(url, options);
+      signal.throwIfAborted();
       const chunks = [];
       let bodyLength = 0;
       if (request.body) {
@@ -134,10 +135,10 @@ export async function connect(config, privateKey, signal) {
             if (bodyLength > 16 * 1024 * 1024) throw new Error('Request body exceeds 16 MiB');
             chunks.push(chunk.slice());
           },
-        }), {signal: request.signal});
+        }), {signal: signal});
       }
       if (closed) throw new Error('Tunnel is closed');
-      request.signal.throwIfAborted();
+      signal.throwIfAborted();
       const headers = new Headers(request.headers);
       headers.set('Origin', location.origin);
       for (const name of ['host', 'connection', 'content-length', 'transfer-encoding', 'accept-encoding', 'upgrade']) headers.delete(name);
@@ -152,17 +153,17 @@ export async function connect(config, privateKey, signal) {
       return new Promise((resolve, reject) => {
         const release = () => {
           clearTimeout(deadline);
-          request.signal.removeEventListener('abort', abort);
+          signal.removeEventListener('abort', abort);
           requests.delete(id);
           engine.close(id);
         };
         const response = new HttpResponse(request.method, resolve, reject, release);
-        const abort = () => response.fail(request.signal.reason);
+        const abort = () => response.fail(signal.reason);
         const deadline = setTimeout(() => response.fail(new Error('Backend response timed out')), 30000);
         // Once headers arrive, streaming responses may live until canceled.
         response.resolve = value => { clearTimeout(deadline); resolve(value); };
         requests.set(id, {bytes, offset: 0, response});
-        request.signal.addEventListener('abort', abort, {once: true});
+        signal.addEventListener('abort', abort, {once: true});
         pump();
       });
     },

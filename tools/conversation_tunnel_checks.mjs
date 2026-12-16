@@ -1,4 +1,4 @@
-// Real browser/WASM → WireGuard → authenticated agent fixture. No live agent calls.
+// Real browser/WASM → WireGuard → private HTTPS fixture, with automatic onboarding.
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {spawn, execFileSync} from 'node:child_process';
@@ -31,16 +31,29 @@ for(const file of ['tunnel.js','http.js','identity.js','pkg/hey_tunnel.js','pkg/
 const chat='10000000-0000-4000-8000-000000000000';
 try {
   for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]) {
-    let config={},publicOffline=false,backendOffline=false,loseReply=false,publicAPI=0,attempts=0,origin;
-    const accepted=new Map(),messages=[];
-    const backend=createServer(async(req,res)=>{
+    let config={},lanOffline=false,backendOffline=false,loseReply=false,loseEnrollment=true,attempts=0,origin,localAPI=0,remoteAPI=0,enrollments=0;
+    const accepted=new Map(),messages=[],devices=new Map(),delayed=[];
+    async function agent(req,res,remote) {
       if(backendOffline){req.socket.destroy();return;}
       let body='';for await(const bytes of req)body+=bytes;
       if(req.headers.origin!==origin){res.writeHead(403).end();return;}
-      if(req.url==='/pair'){res.writeHead(body==='test-pairing-code'?200:403).end();return;}
-      if(req.headers.authorization!=='Bearer test-pairing-code'){res.writeHead(403).end();return;}
+      if(req.url==='/pair'){
+        const ok=body==='test-pairing-code';if(ok)res.setHeader('Set-Cookie','paired=yes; HttpOnly; SameSite=Strict; Path=/');
+        res.writeHead(ok?200:403).end();return;
+      }
+      const authorized=(!remote && req.headers.cookie?.includes('paired=yes')) || [...devices.values()].some(device=>req.headers.authorization==='Bearer '+device.token);
+      if(!authorized){res.writeHead(403).end();return;}
+      if(req.url==='/enroll'){
+        const {public_key}=JSON.parse(body);enrollments++;
+        if(!devices.has(public_key))devices.set(public_key,{...config,tunnel_address:'10.254.254.'+(devices.size+2),token:'private-device-token-'+devices.size});
+        const device=devices.get(public_key);
+        const result=await fetch(config.control_url,{method:'POST',body:JSON.stringify({public_key,address:device.tunnel_address})});assert.ok(result.ok);
+        if(loseEnrollment){loseEnrollment=false;req.socket.destroy();return;}
+        res.setHeader('Content-Type','application/json');res.end(JSON.stringify(device));return;
+      }
+      remote?remoteAPI++:localAPI++;
       const p=JSON.parse(body),result={status:'ok'};
-      if(p.action==='delayed')await new Promise(resolve=>setTimeout(resolve,500));
+      if(p.action==='delayed')await new Promise(resolve=>delayed.push(resolve));
       if(p.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,voice:{phase:'idle',detail:'Voice off'},start:0,end:messages.length,revision:accepted.size+1,messages,tools:[],visuals:[],heading:'Private agent'});
       if(p.action==='list')result.chats=[{id:chat,title:'Private agent'}];
       if(p.action==='send'){
@@ -50,86 +63,102 @@ try {
         if(loseReply){loseReply=false;backendOffline=true;req.socket.destroy();return;}
       }
       res.setHeader('Content-Type','application/json');res.end(JSON.stringify(result));
-    });
+    }
+    const backend=createServer((req,res)=>void agent(req,res,true));
     await new Promise(resolve=>backend.listen(0,'127.0.0.1',resolve));
     const site=createServer(async(req,res)=>{
-      if(publicOffline){req.socket.destroy();return;}
-      if(req.url==='/api'||req.url==='/pair'){publicAPI++;res.writeHead(500).end('Agent API must use WireGuard');return;}
-      if(req.url==='/identity'){res.end('<!doctype html><title>Identity setup</title>');return;}
-      if(req.url==='/connection.json'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify(config));return;}
+      if(lanOffline){if(req.url==='/health')await new Promise(resolve=>setTimeout(resolve,2000));req.socket.destroy();return;}
+      if(['/api','/pair','/enroll'].includes(req.url)){await agent(req,res,false);return;}
+      if(req.url==='/health'){res.setHeader('Content-Type','application/json');res.end('{"local":true,"enrollment":true}');return;}
+      if(req.url==='/connection.json'){res.setHeader('Content-Type','application/json');res.end('{}');return;}
       const file=files[req.url];if(!file){res.writeHead(404).end();return;}
       const type=req.url.endsWith('.wasm')?'application/wasm':req.url.endsWith('.js')?'text/javascript':req.url.endsWith('.css')?'text/css':req.url.endsWith('.png')?'image/png':req.url.endsWith('.webmanifest')?'application/manifest+json':'text/html';
       res.setHeader('Content-Type',type);res.setHeader('Cache-Control','no-store');
       let data=await readFile(path.join(root,file));
-      if(req.url==='/sw.js')data=Buffer.from(data.toString().replace('__REVISION__','tunnel-test'));
+      if(req.url==='/sw.js')data=Buffer.from(data.toString().replace('__REVISION__','onboarding-test'));
       res.end(data);
     });
     await new Promise(resolve=>site.listen(0,'127.0.0.1',resolve));origin='http://127.0.0.1:'+site.address().port;
+    const peer=await start('./packages/hey-tunnel/target/interop-peer',['-control','-agent-backend','http://127.0.0.1:'+backend.address().port],/\{"backend_url"[^\n]+\}/);
+    config=JSON.parse(peer.match[0]);config.backend_url='https://backend.internal:8443/';config.backend_address='10.254.254.1';
+    const bridgeArgs=['--listen','127.0.0.1:0','--router-endpoint',config.router_endpoint,'--origin',origin,'--tls-cert',cert,'--tls-key',key];
+    let bridge=await start('./packages/hey-tunnel/target/release/hey-tunnel',bridgeArgs,/listening on (127\.0\.0\.1:\d+)/);
+    bridgeArgs[1]=bridge.match[1];config.bridge_url='wss://'+bridge.match[1]+'/tunnel';
     const browser=await engine.launch(name==='chrome'?{channel:'chrome',headless:true,args:['--ignore-certificate-errors']}:{headless:true});
     try {
       const context=await browser.newContext({viewport:{width:390,height:844},ignoreHTTPSErrors:true});
-      const page=await context.newPage();page.setDefaultTimeout(25000);
+      const page=await context.newPage();page.setDefaultTimeout(30000);
       page.on('pageerror',error=>console.error(name+':',error));
-      await page.goto(origin+'/identity');
-      const publicKey=await page.evaluate(async()=>(await (await import('/tunnel/identity.js')).getIdentity()).public_key);
-      const peer=await start('./packages/hey-tunnel/target/interop-peer',['-client-key',publicKey,'-agent-backend','http://127.0.0.1:'+backend.address().port],/\{"backend_url"[^\n]+\}/);
-      config=JSON.parse(peer.match[0]);config.backend_url='https://10.254.254.1:8443/';
-      const bridgeArgs=['--listen','127.0.0.1:0','--router-endpoint',config.router_endpoint,'--origin',origin,'--tls-cert',cert,'--tls-key',key];
-      let bridge=await start('./packages/hey-tunnel/target/release/hey-tunnel',bridgeArgs,/listening on (127\.0\.0\.1:\d+)/);
-      bridgeArgs[1]=bridge.match[1];config.bridge_url='wss://'+bridge.match[1]+'/tunnel';
       await page.goto(origin);
       await page.waitForFunction(()=>document.querySelector('#pair').open && !!navigator.serviceWorker.controller);
-      assert.equal(await page.locator('#publicKey').inputValue(),publicKey);
-      await page.getByLabel('Pairing code',{exact:true}).fill('incorrect');
-      await page.getByRole('button',{name:'Connect',exact:true}).click();
-      await page.locator('#pairError').getByText('That code didn’t match.',{exact:false}).waitFor();
-      await page.getByLabel('Pairing code',{exact:true}).fill('test-pairing-code');
-      await page.getByRole('button',{name:'Connect',exact:true}).click();
-      await page.waitForFunction(()=>connected && !!snapshot?.queuedSend);
+      assert.equal(devices.size,0);
+      const pair=async(code)=>{await page.getByLabel('Pairing code',{exact:true}).fill(code);await page.getByRole('button',{name:'Connect',exact:true}).click();};
+      await pair('incorrect');await page.locator('#pairError').getByText('That code didn’t match.',{exact:false}).waitFor();assert.equal(devices.size,0);
+      await pair('test-pairing-code');await page.waitForFunction(()=>connected && !!snapshot?.queuedSend);
+      await page.waitForFunction(()=>!!document.querySelector('#remoteNotice').textContent);
+      assert.equal(devices.size,1);const [publicKey,device]=[...devices.entries()][0];
+      // Lost enrollment reply: same key/address/token, no second peer, no code re-entry.
+      await page.reload();await page.locator('#remoteNotice').getByText('Remote connection saved.',{exact:true}).waitFor();
+      assert.equal(devices.size,1);assert.ok(enrollments>=2);assert.ok(localAPI>0);assert.equal(remoteAPI,0);
+      await page.waitForFunction(()=>navigator.serviceWorker.controller && document.querySelector('#offlineNotice').hidden);
+      const second=await browser.newContext({ignoreHTTPSErrors:true});
+      const phone=await second.newPage();await phone.goto(origin+'/#pair=test-pairing-code');
+      await phone.locator('#remoteNotice').getByText('Remote connection saved.',{exact:true}).waitFor();
+      assert.equal(devices.size,2);assert.equal(new Set([...devices.values()].map(v=>v.tunnel_address)).size,2);await second.close();
+      const blocked=await browser.newContext({ignoreHTTPSErrors:true});
+      await blocked.addInitScript(()=>{indexedDB.open=()=>{throw new DOMException('Storage disabled','SecurityError');};});
+      const localOnly=await blocked.newPage();await localOnly.goto(origin+'/#pair=test-pairing-code');
+      await localOnly.waitForFunction(()=>connected && !!snapshot?.queuedSend);
+      assert.equal(devices.size,2);await blocked.close();
+      const send=async text=>{await page.getByRole('textbox',{name:'Message'}).fill(text);await page.getByRole('button',{name:'Send message',exact:true}).click();};
+      await send('First local message');await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);assert.equal(accepted.size,1);
+      // Same URL with the whole LAN website unavailable. Only WSS remains reachable.
+      lanOffline=true;
+      await page.goto(origin+'/?from=home',{waitUntil:'domcontentloaded'});
+      await page.waitForFunction(()=>connected && !!snapshot?.queuedSend);assert.ok(remoteAPI>0);
+      const localBefore=localAPI;
       await page.evaluate(async()=>{
         const transport=await import('/transport.js');
         const options={method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'delayed'})};
-        const kept=transport.request('/api',{...options,signal:AbortSignal.timeout(5000)});
-        const canceled=transport.request('/api',{...options,signal:AbortSignal.timeout(25)}).then(()=>{throw Error('Canceled request succeeded');},error=>{if(error.name!=='TimeoutError')throw error;});
-        await canceled;
-        if(!(await kept).ok)throw Error('Cancellation interrupted a different request');
+        window.cancelRequest=new AbortController();
+        window.keptRequest=transport.request('/api',options);
+        window.canceledRequest=transport.request('/api',{...options,signal:cancelRequest.signal}).then(response=>{throw Error('Canceled request succeeded: HTTP '+response.status);},error=>{if(error.name!=='AbortError')throw error;});
       });
-      const send=async text=>{await page.getByRole('textbox',{name:'Message'}).fill(text);await page.getByRole('button',{name:'Send message',exact:true}).click();};
-      await send('First private message');
-      await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
-      assert.equal(accepted.size,1);
-      loseReply=true;await send('Accepted before lost reply');
-      await page.waitForFunction(()=>connected===false);
-      publicOffline=true;if(name==='chrome')await context.setOffline(true);
+      for(let i=0;i<100 && delayed.length<2;i++)await new Promise(resolve=>setTimeout(resolve,20));
+      assert.equal(delayed.length,2);
+      await page.evaluate(async()=>{cancelRequest.abort();await canceledRequest;});
+      for(const finish of delayed.splice(0))finish();
+      await page.evaluate(async()=>{if(!(await keptRequest).ok)throw Error('Cancellation interrupted another request');});
+      loseReply=true;await send('Accepted before lost reply');await page.waitForFunction(()=>connected===false);
       await page.getByRole('textbox',{name:'Message'}).fill('Offline draft');
       await page.goto(origin+'/?from=home',{waitUntil:'domcontentloaded'});
-      assert.equal(await page.getByRole('textbox',{name:'Message'}).inputValue(),'Offline draft');
-      assert.equal(await page.locator('#outbox article').count(),1);
+      assert.equal(await page.getByRole('textbox',{name:'Message'}).inputValue(),'Offline draft');assert.equal(await page.locator('#outbox article').count(),1);
       const cached=await page.evaluate(async()=>{
         const cache=await caches.open((await caches.keys()).find(k=>k.startsWith('conversations-shell-')));
         const urls=(await cache.keys()).map(r=>new URL(r.url).pathname);
-        const wasm=await cache.match('/tunnel/pkg/hey_tunnel_bg.wasm');
-        return {urls,wasm:(await wasm.arrayBuffer()).byteLength,secrets:JSON.stringify(localStorage)};
+        return {urls,wasm:(await (await cache.match('/tunnel/pkg/hey_tunnel_bg.wasm')).arrayBuffer()).byteLength,config:await (await cache.match('/connection.json')).text(),secrets:JSON.stringify(localStorage)};
       });
-      assert.ok(cached.wasm>100000);assert.ok(!cached.urls.some(p=>p==='/api'||p==='/pair'));assert.ok(!cached.secrets.includes('test-pairing-code'));
-      publicOffline=false;backendOffline=false;if(name==='chrome')await context.setOffline(false);
-      await page.evaluate(()=>dispatchEvent(new Event('online')));
+      assert.ok(cached.wasm>100000);assert.ok(!cached.urls.some(p=>['/api','/pair','/enroll'].includes(p)));assert.equal(cached.config,'{}');assert.ok(!cached.secrets.includes('private-device-token'));
+      backendOffline=false;await page.evaluate(()=>dispatchEvent(new Event('online')));
       await page.waitForFunction(()=>connected && !document.querySelector('#outbox').children.length);
-      assert.equal(accepted.size,2);assert.equal(attempts,3);
+      assert.equal(accepted.size,2);assert.equal(attempts,3);assert.equal(localAPI,localBefore);
       assert.equal(await page.getByRole('textbox',{name:'Message'}).inputValue(),'Offline draft');
-      await stop(bridge.child);
-      await send('After bridge restart');
-      await page.waitForFunction(()=>connected===false);
+      await stop(bridge.child);await send('After bridge restart');await page.waitForFunction(()=>connected===false);
       bridge=await start('./packages/hey-tunnel/target/release/hey-tunnel',bridgeArgs,/listening on (127\.0\.0\.1:\d+)/);
-      await page.waitForFunction(()=>connected && !document.querySelector('#outbox').children.length);
-      assert.equal(accepted.size,3);assert.equal(publicAPI,0);
-      await page.reload();await page.waitForFunction(()=>connected && !document.querySelector('#pair').open);
-      assert.equal(await page.locator('#publicKey').inputValue(),publicKey);
-      await stop(bridge.child);await stop(peer.child);
-      console.log(name+': real WireGuard HTTPS agent pairing, authenticated messages, offline WASM reload, durable outbox, lost-reply deduplication and bridge restart passed');
+      await page.waitForFunction(()=>connected && !document.querySelector('#outbox').children.length);assert.equal(accepted.size,3);
+      // Router peer revocation breaks the real tunnel; restoring the same peer recovers it.
+      const setPeer=remove=>fetch(config.control_url,{method:'POST',body:JSON.stringify({public_key:publicKey,address:device.tunnel_address,remove})});
+      assert.ok((await setPeer(true)).ok);await page.reload();await page.waitForFunction(()=>connected===false);
+      assert.ok((await setPeer(false)).ok);await page.waitForFunction(()=>connected===true,{},{timeout:45000});
+      lanOffline=false;await page.evaluate(()=>dispatchEvent(new Event('online')));
+      await page.waitForFunction(()=>connected===true);await page.evaluate(()=>api('state'));
+      assert.ok(localAPI>localBefore);
+      await page.reload();await page.waitForFunction(()=>connected && !document.querySelector('#pair').open);assert.equal(devices.size,2);
+      console.log(name+': automatic enrollment, lost enrollment reply, two phones, cached local URL → real WireGuard HTTPS, private saved profile, cancellation, offline outbox, deduplication, bridge restart, peer revocation/recovery and LAN return passed');
     } finally {
       await browser.close();site.closeAllConnections();backend.closeAllConnections();
       await Promise.all([new Promise(resolve=>site.close(resolve)),new Promise(resolve=>backend.close(resolve))]);
+      await stop(bridge.child);await stop(peer.child);
     }
   }
 } finally {for(const child of children)child.kill();await rm(work,{recursive:true,force:true});}

@@ -36,6 +36,7 @@ import (
 )
 
 func main() {
+	control := flag.Bool("control", false, "Expose a loopback-only test peer enrollment endpoint")
 	clientKey := flag.String("client-key", "", "Browser public key (base64)")
 	native := flag.Bool("backend", false, "Serve the test backend on native interfaces without a WireGuard implementation")
 	agentBackend := flag.String("agent-backend", "", "Forward agent API requests to a local test fixture")
@@ -45,7 +46,7 @@ func main() {
 	marker := "kernel-wireguard"
 	if !*native {
 		client, err := base64.StdEncoding.DecodeString(*clientKey)
-		if err != nil || len(client) != 32 {
+		if !*control && (err != nil || len(client) != 32) {
 			log.Fatal("client-key must contain 32 bytes")
 		}
 		private := make([]byte, 32)
@@ -63,7 +64,11 @@ func main() {
 		network = stack
 		peer := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "interop: "))
 		defer peer.Close()
-		if err := peer.IpcSet(fmt.Sprintf("private_key=%s\nlisten_port=0\npublic_key=%s\nallowed_ip=10.254.254.2/32\nallowed_ip=fd77::2/128\n", hex.EncodeToString(private), hex.EncodeToString(client))); err != nil {
+		initial := fmt.Sprintf("private_key=%s\nlisten_port=0\n", hex.EncodeToString(private))
+		if !*control {
+			initial += fmt.Sprintf("public_key=%s\nallowed_ip=10.254.254.2/32\nallowed_ip=fd77::2/128\n", hex.EncodeToString(client))
+		}
+		if err := peer.IpcSet(initial); err != nil {
 			log.Fatal(err)
 		}
 		if err := peer.Up(); err != nil {
@@ -85,6 +90,37 @@ func main() {
 		config["router_public_key"] = base64.StdEncoding.EncodeToString(public)
 		config["router_endpoint"] = fmt.Sprintf("127.0.0.1:%d", port)
 		config["tunnel_address"] = "10.254.254.2"
+		if *control {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				log.Fatal(err)
+			}
+			config["control_url"] = "http://" + listener.Addr().String()
+			go http.Serve(listener, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var input struct {
+					PublicKey string `json:"public_key"`
+					Address   string `json:"address"`
+					Remove    bool   `json:"remove"`
+				}
+				if r.Method != "POST" || json.NewDecoder(io.LimitReader(r.Body, 1024)).Decode(&input) != nil {
+					http.Error(w, "bad input", 400)
+					return
+				}
+				key, err := base64.StdEncoding.DecodeString(input.PublicKey)
+				address, addrErr := netip.ParseAddr(input.Address)
+				if err != nil || len(key) != 32 || addrErr != nil || !address.Is4() {
+					http.Error(w, "bad peer", 400)
+					return
+				}
+				command := fmt.Sprintf("public_key=%s\nreplace_allowed_ips=true\nallowed_ip=%s/32\n", hex.EncodeToString(key), address)
+				if input.Remove {
+					command = fmt.Sprintf("public_key=%s\nremove=true\n", hex.EncodeToString(key))
+				}
+				if err := peer.IpcSet(command); err != nil {
+					http.Error(w, err.Error(), 500)
+				}
+			}))
+		}
 		marker = "wireguard-go"
 	}
 	listenTCP := func(address *net.TCPAddr) (net.Listener, error) {

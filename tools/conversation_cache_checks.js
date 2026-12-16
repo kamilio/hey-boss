@@ -9,9 +9,20 @@ async (page,fixture)=>{
   await page.reload();
   await page.waitForFunction(()=>getComputedStyle(document.body).display==='flex');
   if(!await page.evaluate(async()=>!!await caches.match('/app.css')))throw Error('Missing cache entry did not repair online');
+  await page.evaluate(async()=>{
+    const cache=await caches.open((await caches.keys()).find(name=>name.startsWith('conversations-shell-')));
+    await cache.delete('/mic.js');
+  });
+  fixture.offline=true;await page.evaluate(()=>enableOffline());
+  if(await page.locator('#offlineNotice').isHidden())throw Error('Missing unused resource claimed offline readiness');
+  fixture.offline=false;await page.locator('#retryOffline').click();
+  await page.waitForFunction(()=>document.querySelector('#offlineNotice').hidden);
+  if(!await page.evaluate(async()=>!!await caches.match('/mic.js')))throw Error('Retry did not repair an unused cached resource');
   fixture.offline=true;
   await page.goto(origin+'/?from=home',{waitUntil:'domcontentloaded'});
   if(!await page.locator('#draft').isVisible())throw Error('Home Screen navigation did not load offline');
+  await page.evaluate(()=>enableOffline());
+  if(!await page.locator('#offlineNotice').isHidden())throw Error('Complete cached app lost readiness without LAN');
   fixture.offline=false;fixture.failAsset='/tunnel/pkg/hey_tunnel_bg.wasm';
   const fresh=await page.context().browser().newContext({viewport:{width:390,height:844},serviceWorkers:'allow'});
   try {
@@ -26,5 +37,5 @@ async (page,fixture)=>{
     });
     if(!paths.includes('/tunnel/pkg/hey_tunnel_bg.wasm') || paths.includes('/api') || paths.includes('/pair'))throw Error('Offline cache omitted WASM or included private requests');
   } finally {fixture.failAsset=null;await fresh.close();}
-  return 'Offline cache checks passed: repair, Home Screen query, partial installation failure, retry and WASM dependencies';
+  return 'Offline cache checks passed: repair, missing unused resource, cached readiness without LAN, Home Screen query, partial installation failure, retry and WASM dependencies';
 }
