@@ -369,7 +369,7 @@ async fn poll_details(
             .record_github_observation(url, &observation, timestamp(ci.observed_at_ms)?)
             .map_err(storage)?;
     }
-    if observation.evidence["ci_settled"] != true || ctx.stopped() {
+    if ctx.stopped() {
         return Ok(());
     }
 

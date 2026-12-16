@@ -599,21 +599,19 @@ struct ReviewEvidence<'a> {
 fn observe_review_evidence(pr: ReviewEvidence<'_>, policy: &RequiredChecksReport) -> Observation {
     let ci = pr.ci;
     let mut observation = ci_signals(pr.repository, pr.number, pr.pull_request, ci, policy);
-    if pr.complete
+    let feedback_complete = pr.complete
         && pr.errors.is_empty()
         && policy.errors.is_empty()
         && ci.errors.is_empty()
         && observation.evidence["sources_match"] == true
-        && pr.pull_request["state"] == "open"
-        && pr.conflicts == "conflicting"
-    {
+        && pr.pull_request["state"] == "open";
+    if feedback_complete && pr.conflicts == "conflicting" {
         let key = format!("conflict:{}", fingerprint(&json!(ci.head_sha)));
         if !observation.blocking.contains(&key) {
             observation.blocking.push(key);
         }
     }
-    let complete =
-        observation.evidence["ci_settled"] == true && pr.complete && pr.errors.is_empty();
+    let complete = observation.evidence["ci_settled"] == true && feedback_complete;
     if !complete {
         observation.completed = None;
     }
@@ -623,9 +621,24 @@ fn observe_review_evidence(pr: ReviewEvidence<'_>, policy: &RequiredChecksReport
     );
     let comments = selected(
         pr.review_comments,
-        &["id", "body", "commit_id", "path", "line", "html_url"],
+        &[
+            "id",
+            "body",
+            "commit_id",
+            "original_commit_id",
+            "path",
+            "start_line",
+            "start_side",
+            "line",
+            "side",
+            "original_start_line",
+            "original_line",
+            "html_url",
+        ],
     );
     let mut feedback = Vec::new();
+    // Review IDs and bodies survive pushes. Only CI signals belong to a head.
+    let feedback_key = |value: Value| format!("feedback:{}", fingerprint(&value));
     let by_author = |value: &Value| {
         pr.pull_request["user"]["login"]
             .as_str()
@@ -641,23 +654,26 @@ fn observe_review_evidence(pr: ReviewEvidence<'_>, policy: &RequiredChecksReport
             .collect::<Vec<_>>(),
         &["id", "body", "html_url"],
     );
-    if complete {
+    if feedback_complete {
         for review in pr.reviews.iter().filter(|r| {
             !by_author(r)
                 && (r["state"] == "CHANGES_REQUESTED"
                     || (r["state"] == "COMMENTED"
                         && r["body"].as_str().is_some_and(|s| !s.trim().is_empty())))
         }) {
-            feedback.push(fingerprint(&json!([
+            feedback.push(feedback_key(json!([
                 "review",
-                ci.head_sha,
                 review["id"],
                 review["state"],
                 review["body"]
             ])));
         }
         for comment in &discussion {
-            feedback.push(fingerprint(&json!(["comment", ci.head_sha, comment])));
+            feedback.push(feedback_key(json!([
+                "comment",
+                comment["id"],
+                comment["body"]
+            ])));
         }
         for thread in pr
             .review_threads
@@ -670,9 +686,8 @@ fn observe_review_evidence(pr: ReviewEvidence<'_>, policy: &RequiredChecksReport
                 .flatten()
                 .filter(|c| !by_author(c))
             {
-                feedback.push(fingerprint(&json!([
+                feedback.push(feedback_key(json!([
                     "thread",
-                    ci.head_sha,
                     thread["id"],
                     comment["id"],
                     comment["body"]
@@ -684,7 +699,7 @@ fn observe_review_evidence(pr: ReviewEvidence<'_>, policy: &RequiredChecksReport
     feedback.dedup();
     observation.feedback = feedback;
     observation.evidence.as_object_mut().expect("CI evidence is an object").extend(
-        json!({"complete":complete,"reviews":reviews.into_iter().rev().collect::<Vec<_>>(),"review_comments":comments.into_iter().rev().collect::<Vec<_>>(),
+        json!({"complete":complete,"feedback_complete":feedback_complete,"reviews":reviews.into_iter().rev().collect::<Vec<_>>(),"review_comments":comments.into_iter().rev().collect::<Vec<_>>(),
             "comments":discussion.into_iter().rev().collect::<Vec<_>>(),"unresolved_threads":pr.review_status.unresolved_threads,
             "conflicts":pr.conflicts,"source_errors":pr.errors}).as_object().unwrap().clone()
     );
@@ -1087,7 +1102,10 @@ mod tests {
         report.complete = true;
         for state in ["unknown", "pending", "missing", "failure", "satisfied"] {
             policy.state = state.into();
-            assert!(observe(&report, &policy).feedback.is_empty(), "{state}");
+            let observed = observe(&report, &policy);
+            assert_eq!(observed.feedback, reviewed.feedback, "{state}");
+            assert!(observed.completed.is_none(), "{state}");
+            assert_eq!(observed.evidence["complete"], false, "{state}");
         }
     }
     #[test]
@@ -1178,6 +1196,35 @@ mod tests {
         r.data.ci.check_runs.clear();
         r.data.ci.summary.pending = 0;
         assert!(observe(&r, &p).completed.is_none());
+    }
+
+    #[test]
+    fn review_locations_survive_rebases_without_replaying_feedback() {
+        let (mut r, mut p) = fixture();
+        r.data.ci.summary.pending = 0;
+        r.data
+            .reviews
+            .push(json!({"id":1,"state":"CHANGES_REQUESTED","body":"Fix it"}));
+        r.data.comments.push(json!({"id":2,"body":"Still broken"}));
+        r.data.review_threads.push(json!({"id":"t","isResolved":false,"comments":{"nodes":[{"id":"c","body":"Check this range"}]}}));
+        let location = json!({
+            "id":3,"body":"Check this range","commit_id":"head","original_commit_id":"base",
+            "path":"src/lib.rs","start_line":12,"start_side":"LEFT","line":16,"side":"LEFT",
+            "original_start_line":8,"original_line":12,"html_url":"https://github.com/o/r/pull/1#discussion_r3"
+        });
+        r.data.review_comments.push(location.clone());
+        let before = observe(&r, &p);
+        assert_eq!(before.feedback.len(), 3);
+        assert_eq!(before.evidence["review_comments"][0], location);
+        r.data.ci.head_sha = "next".into();
+        r.data.pull_request["head"]["sha"] = json!("next");
+        p.head_sha = "next".into();
+        r.data.review_comments[0]["line"] = json!(20);
+        let after = observe(&r, &p);
+        assert_eq!(after.feedback, before.feedback);
+        assert_eq!(after.evidence["review_comments"][0]["line"], 20);
+        r.data.review_threads[0]["comments"]["nodes"][0]["body"] = json!("Updated");
+        assert_ne!(observe(&r, &p).feedback, before.feedback);
     }
 
     #[test]

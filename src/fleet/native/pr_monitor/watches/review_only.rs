@@ -2,6 +2,15 @@ use super::*;
 
 #[test]
 fn checkless_pr_waits_for_feedback_and_repeated_reviews_do_not_repeat_work() {
+    review_wakeup(false);
+}
+
+#[test]
+fn inline_comment_wakes_once_while_ci_is_pending() {
+    review_wakeup(true);
+}
+
+fn review_wakeup(pending: bool) {
     let (root, ctx, mut store) = crate::fleet::native::context::tests::test_context();
     crate::database::Connection::open(&ctx.path)
         .unwrap()
@@ -43,19 +52,32 @@ fn checkless_pr_waits_for_feedback_and_repeated_reviews_do_not_repeat_work() {
         .unwrap();
     let mut previous_event = Value::Null;
     for cycle in 0..3 {
-        let (mut ci, mut policy, metadata) = evidence(false, false);
-        ci["data"]["check_runs"] = json!([]);
-        ci["data"]["summary"]["state"] = json!("unknown");
+        let (mut ci, mut policy, metadata) = evidence(pending, false);
+        if pending {
+            ci["data"]["check_runs"][0]["status"] = json!("in_progress");
+            ci["data"]["check_runs"][0]["conclusion"] = Value::Null;
+            ci["data"]["summary"]["state"] = json!("pending");
+        } else {
+            ci["data"]["check_runs"] = json!([]);
+            ci["data"]["summary"]["state"] = json!("unknown");
+        }
         ci["data"]["summary"]["failed"] = json!(0);
         policy["checks"] = json!([]);
         policy["state"] = json!("not_required");
-        let reviews = if cycle == 0 {
+        let reviews = if cycle == 0 || pending {
             json!([])
         } else {
             json!([{"id":5,"state":"CHANGES_REQUESTED","body":"fix race"}])
         };
+        let threads = if pending && cycle > 0 {
+            json!([{"id":"thread","isResolved":false,"isOutdated":false,"comments":{"nodes":[
+                {"id":"comment","body":"fix race","author":{"login":"reviewer"}}
+            ]}}])
+        } else {
+            json!([])
+        };
         let report = json!({"data":{"repository":"o/r","number":1,"pull_request":metadata["data"],"conflicts":"clean",
-            "comments":[],"review_comments":[],"reviews":reviews,"timeline":[],"review_events":[],"review_threads":[],
+            "comments":[],"review_comments":[],"reviews":reviews,"timeline":[],"review_events":[],"review_threads":threads,
             "review_status":{"requested_reviewers":[],"requested_teams":[],"latest_reviews":[],"approved_by":[],"changes_requested_by":[],"dismissed_reviews":[],"resolved_threads":0,"unresolved_threads":0,"outdated_threads":0},
             "ci":ci["data"],"errors":[]},"complete":true,"observed_at_ms":ci["observed_at_ms"],"oldest_validation_at_ms":ci["oldest_validation_at_ms"],"validations":[]});
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
@@ -68,7 +90,7 @@ fn checkless_pr_waits_for_feedback_and_repeated_reviews_do_not_repeat_work() {
                 let incoming = server
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap()
-                    .expect("Checkless PR must collect review sources");
+                    .expect("Review collection must not wait for CI completion");
                 let path = incoming.url().split('?').next().unwrap();
                 let policy_read = path.ends_with("required-checks");
                 let budget = crate::fleet::native::pr_monitor::tests::read_budget(
@@ -97,7 +119,7 @@ fn checkless_pr_waits_for_feedback_and_repeated_reviews_do_not_repeat_work() {
                             assert_eq!(
                                 assignee.as_deref(),
                                 Some("watcher:github"),
-                                "No checks is not a completion event"
+                                "Absent or pending checks must not trigger completion"
                             );
                         }
                         &report
@@ -131,14 +153,20 @@ fn checkless_pr_waits_for_feedback_and_repeated_reviews_do_not_repeat_work() {
             .unwrap();
         let status = &view["issue"]["github_status"];
         let evidence = &status["prs"][url]["evidence"];
-        assert_eq!(evidence["complete"], true);
-        assert_eq!(evidence["has_checks"], false);
+        assert_eq!(evidence["complete"], !pending);
+        assert_eq!(evidence["has_checks"], pending);
+        assert_eq!(evidence["feedback_complete"], true);
         if cycle == 0 {
             assert_eq!(view["issue"]["assignee"], "watcher:github");
             assert!(status["event"].is_null());
         } else {
             assert!(view["issue"]["assignee"].is_null());
-            assert_eq!(evidence["reviews"][0]["body"], "fix race");
+            if pending {
+                assert_eq!(status["trigger"]["completed"], false);
+                assert_eq!(view["comments"].as_array().unwrap().len(), 1);
+            } else {
+                assert_eq!(evidence["reviews"][0]["body"], "fix race");
+            }
             assert!(status["event"].is_string());
             if cycle == 2 {
                 assert_eq!(status["event"], previous_event);

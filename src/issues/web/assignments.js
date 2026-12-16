@@ -85,6 +85,18 @@
     return `<div class="github-fetch-overview">${rows.map(row => row.html).join("")}${active && prs.length ? `<button type="button" class="github-fetch-now" data-action="refresh_github"${rows.some(row => row.busy) ? " disabled" : ""}>Fetch now</button>` : ""}</div>`;
   }
   const checkState = state => ({failure:"Failed",satisfied:"Passed",success:"Passed",pending:"Running",missing:"Not reported",unknown:"Unknown",not_required:"No required checks"}[state] || state || "Unknown");
+  function reviewLocation(comment) {
+    if (!comment.path) return "";
+    const original = comment.line == null && comment.original_line != null;
+    const start = original ? comment.original_start_line : comment.start_line;
+    const end = original ? comment.original_line : comment.line;
+    const range = end == null ? "" : `:${start != null ? start + "–" : ""}${end}`;
+    const side = value => value === "LEFT" ? "old" : value === "RIGHT" ? "new" : "";
+    const sides = start != null && comment.start_side && comment.start_side !== comment.side
+      ? [side(comment.start_side), side(comment.side)].filter(Boolean).join(" → ") : side(comment.side);
+    const label = [original && "original", sides].filter(Boolean).join(", ");
+    return `<p><code>${esc(comment.path + range)}</code>${label ? " (" + label + ")" : ""}</p>`;
+  }
   function status(issue, helpers) {
     const watch = issue.github_status;
     if (!watch && current(issue).kind !== "github") return "";
@@ -108,7 +120,7 @@
       const label = terminal || (changed ? "Refreshing changed pull request" : conflicts ? `Merge conflicts${snapshot.error ? " (last recorded)" : ""}` : failureCount ? `${failureCount} required check${failureCount === 1 ? "" : "s"} failed${snapshot.error ? " (last recorded)" : policyIncomplete ? " (policy incomplete)" : ""}` : snapshot.error ? "Status unavailable" : incomplete ? "Status incomplete" : evidence.ci_settled && evidence.has_checks === false ? "No checks reported" : evidence.complete ? "All checks finished" : "Checks in progress");
       const checks = required.map(c => `<li><span class="github-check-state ${c.state === "failure" ? "failed" : ""}">${esc(checkState(c.state))}</span>${link(c.url, c.context)}</li>`).join("");
       const feedback = [...(evidence.reviews || []).filter(r => r.body), ...(evidence.comments || []).filter(c => c.body), ...(evidence.review_comments || []).filter(c => c.body)].slice(0, 5);
-      const reviews = feedback.length ? `<details class="github-feedback"><summary>Recent review feedback</summary>${feedback.map(r => `<article><p>${esc(r.body)}</p>${r.html_url ? link(r.html_url, "View on GitHub") : ""}</article>`).join("")}</details>` : "";
+      const reviews = feedback.length ? `<details class="github-feedback"><summary>Recent review feedback</summary>${feedback.map(r => `<article>${reviewLocation(r)}<p>${esc(r.body)}</p>${r.html_url ? link(r.html_url, "View on GitHub") : ""}</article>`).join("")}</details>` : "";
       const omittedNames = {checks:"checks",required:"required checks",statuses:"status checks",workflows:"workflows",failures:"failure details",reviews:"reviews",review_comments:"inline comments",comments:"comments",source_errors:"source errors",ci_errors:"CI errors",policy_errors:"policy errors"};
       const omitted = Object.entries(evidence.omitted || {}).filter(([,count]) => Number.isSafeInteger(count) && count > 0).map(([name,count]) => `${count} ${omittedNames[name] || "results"}`).join(", ");
       const summary = evidence.truncated ? `<p class="assignment-hint">Summary shown${omitted ? `; ${esc(omitted)} omitted` : ""}. View the PR on GitHub for full details.</p>` : "";

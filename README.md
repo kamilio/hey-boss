@@ -321,11 +321,14 @@ check the issue revision and use stable request IDs across the supervisor tunnel
 **GitHub watcher** requires an attached open GitHub PR and parks the task outside
 worker pickup. The supervisor polls through the shared `hey-gh` daemon. A fresh
 required-check failure wakes work immediately, without waiting for optional jobs
-or reviews. Completed checks and later review findings also wake work. PRs without
+or reviews. New and edited review feedback can wake work while CI runs.
+Pushing another commit does not replay unchanged feedback. PRs without
 checks can deliver review findings; an empty check list alone does not wake work. A new actionable event starts a fresh thread. If an agent already owns the task, the latest event waits until its claim is released. The new model claims the issue and can inspect the current GitHub evidence.
-Removing the last open PR returns waiting
-work to Boss; an active agent keeps its claim. Existing merged-fix auto-close
-behavior still applies. Stale or unavailable evidence stays an error, not a
+When no open PR remains, all fix PRs must have merged for automatic completion.
+Without classified fixes, at least one unclassified PR must exist and all
+unclassified PRs must have merged. Otherwise the watcher
+stops, waiting work returns to the queue, and an active agent keeps its claim.
+Stale or unavailable evidence stays an error, not a
 successful check result.
 
 Equivalent policy refreshes retain Ready and dependent eligibility while updating

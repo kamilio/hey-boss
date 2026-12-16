@@ -189,6 +189,10 @@ fn metadata_batches(repeat: bool) {
         );
         let respond = |request: tiny_http::Request| {
             let path = request.url().split('?').next().unwrap();
+            if path.ends_with("reviews") {
+                request.respond(tiny_http::Response::empty(503)).unwrap();
+                return;
+            }
             let value = if path.ends_with("required-checks") {
                 &policy
             } else if path.ends_with("pr-lifecycles") {
@@ -261,6 +265,7 @@ fn metadata_batches(repeat: bool) {
             respond(first);
             respond(second);
         }
+        respond(receive());
         respond(receive());
         respond(receive());
         assert!(

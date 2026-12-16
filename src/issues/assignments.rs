@@ -575,8 +575,17 @@ impl Store {
         let signals = serde_json::to_string(&signal_keys(observation))?;
         let signal_url = url.trim_end_matches('/');
         for update in observation_updates(&tx, url, observation, checked_at)? {
-            tx.execute("DELETE FROM issue_github_signals WHERE project_id=?1 AND issue_number=?2 AND url IN (?3,?3||'/') AND head<>?4",params![update.project,update.number,signal_url,observation.head])?;
-            tx.execute("INSERT OR IGNORE INTO issue_github_signals SELECT ?1,?2,?3,?4,value FROM json_each(?5)",params![update.project,update.number,signal_url,observation.head,signals])?;
+            tx.execute("DELETE FROM issue_github_signals WHERE project_id=?1 AND issue_number=?2 AND url IN (?3,?3||'/') AND head NOT IN ('',?4)",params![update.project,update.number,signal_url,observation.head])?;
+            tx.execute(
+                INSERT_SIGNALS,
+                params![
+                    update.project,
+                    update.number,
+                    signal_url,
+                    observation.head,
+                    signals
+                ],
+            )?;
             tx.execute("INSERT INTO issue_github_watches(project_id,issue_number,status) VALUES(?1,?2,?3) ON CONFLICT(project_id,issue_number) DO UPDATE SET status=excluded.status",params![update.project,update.number,update.status.to_string()])?;
             if update.wake {
                 comments::record(
@@ -611,6 +620,11 @@ impl Store {
         Ok(())
     }
 }
+
+// Feedback is scoped to the linked PR across pushes. Reserve the empty head for
+// those identities in both polling and explicit reviewed handoffs.
+const INSERT_SIGNALS: &str = "INSERT OR IGNORE INTO issue_github_signals
+    SELECT ?1,?2,?3,CASE WHEN value LIKE 'feedback:%' THEN '' ELSE ?4 END,value FROM json_each(?5)";
 
 struct ObservationUpdate {
     project: String,
@@ -723,7 +737,7 @@ fn observation_updates(
             .policy_comparison
             .as_ref()
             .and_then(|policy| policy.equivalent_legacy(&previous["evidence"]));
-        let new_signals: Vec<String> = db.prepare("SELECT DISTINCT s.value FROM json_each(?5) s WHERE NOT EXISTS(SELECT 1 FROM issue_github_signals seen WHERE seen.project_id=?1 AND seen.issue_number=?2 AND seen.url IN (?3,?3||'/') AND seen.head=?4 AND seen.signal IN (s.value, CASE WHEN s.value LIKE 'policy:v2:%' THEN ?6 END, CASE WHEN s.value LIKE 'policy:v2:%' THEN ?7 END)) AND (s.value NOT LIKE 'policy:%' OR EXISTS(SELECT 1 FROM issue_github_signals baseline WHERE baseline.project_id=?1 AND baseline.issue_number=?2 AND baseline.url IN (?3,?3||'/') AND baseline.signal LIKE 'policy:%'))")?
+        let new_signals: Vec<String> = db.prepare("SELECT DISTINCT s.value FROM json_each(?5) s WHERE NOT EXISTS(SELECT 1 FROM issue_github_signals seen WHERE seen.project_id=?1 AND seen.issue_number=?2 AND seen.url IN (?3,?3||'/') AND seen.head=CASE WHEN s.value LIKE 'feedback:%' THEN '' ELSE ?4 END AND seen.signal IN (s.value, CASE WHEN s.value LIKE 'policy:v2:%' THEN ?6 END, CASE WHEN s.value LIKE 'policy:v2:%' THEN ?7 END)) AND (s.value NOT LIKE 'policy:%' OR EXISTS(SELECT 1 FROM issue_github_signals baseline WHERE baseline.project_id=?1 AND baseline.issue_number=?2 AND baseline.url IN (?3,?3||'/') AND baseline.signal LIKE 'policy:%'))")?
             .query_map(params![project,number,url.trim_end_matches('/'),observation.head,signals,legacy_policy,previous_legacy], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let wake = !new_signals.is_empty();
@@ -742,31 +756,30 @@ fn observation_updates(
         let mut next = json!({"head":observation.head,"checked_at":previous["checked_at"],"evidence":if same_evidence {&previous["evidence"]} else {evidence}});
         // Retain complete signal identities outside the bounded UI evidence.
         // CI-only passes must not discard review identities.
-        next["review_signals"] = if evidence["complete"] == true {
+        let feedback_complete =
+            evidence["feedback_complete"] == true || evidence["complete"] == true;
+        next["review_signals"] = if feedback_complete {
             json!(observation.feedback)
         } else if previous["head"] == observation.head {
             previous.get("review_signals").cloned().unwrap_or(json!([]))
         } else {
             json!([])
         };
-        next["signals"] = if same_evidence
-            && !wake
-            && evidence["complete"] != true
-            && previous.get("signals").is_some()
-        {
-            previous["signals"].clone()
-        } else if evidence["complete"] == true {
-            json!(signal_keys(observation))
-        } else {
-            let mut known = next["review_signals"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            known.extend(signal_keys(observation).into_iter().map(|s| json!(s)));
-            known.sort_by_cached_key(Value::to_string);
-            known.dedup();
-            json!(known)
-        };
+        next["signals"] =
+            if same_evidence && !wake && !feedback_complete && previous.get("signals").is_some() {
+                previous["signals"].clone()
+            } else if feedback_complete {
+                json!(signal_keys(observation))
+            } else {
+                let mut known = next["review_signals"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                known.extend(signal_keys(observation).into_iter().map(|s| json!(s)));
+                known.sort_by_cached_key(Value::to_string);
+                known.dedup();
+                json!(known)
+            };
         attach_errors(&mut next, errors);
         if !wake && next == *previous {
             continue;
@@ -1344,6 +1357,47 @@ mod tests {
     }
 
     #[test]
+    fn feedback_stays_acknowledged_across_ci_only_polls_and_new_heads() {
+        let mut f = Fixture::new();
+        let url = "https://github.com/o/r/pull/1";
+        f.assign("github").unwrap();
+        let mut observation = hey_gh::watcher::Observation {
+            policy_comparison: None,
+            head: "first".into(),
+            blocking: vec![],
+            completed: None,
+            feedback: vec!["feedback:original".into()],
+            evidence: json!({"feedback_complete":true,"complete":false}),
+        };
+        f.store
+            .record_github_observation(url, &observation, 100)
+            .unwrap();
+        f.assign("github").unwrap();
+        observation.head = "second".into();
+        observation.feedback.clear();
+        observation.evidence = json!({"complete":false});
+        f.store
+            .record_github_observation(url, &observation, 200)
+            .unwrap();
+        f.store = Store::open(&f.root.join("issues.db")).unwrap();
+        observation.feedback.push("feedback:original".into());
+        observation.evidence["feedback_complete"] = json!(true);
+        f.store
+            .record_github_observation(url, &observation, 300)
+            .unwrap();
+        let parked = f.call(json!({"action":"view","number":1})).unwrap();
+        assert_eq!(parked["issue"]["assignee"], WATCHER);
+        assert_eq!(parked["comments"].as_array().unwrap().len(), 1);
+        observation.feedback[0] = "feedback:edited".into();
+        f.store
+            .record_github_observation(url, &observation, 400)
+            .unwrap();
+        let awake = f.call(json!({"action":"view","number":1})).unwrap();
+        assert!(awake["issue"]["assignee"].is_null());
+        assert_eq!(awake["comments"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn watcher_comments_only_describe_new_reasons_and_ignore_stale_polls() {
         let mut f = Fixture::new();
         f.assign("github").unwrap();
@@ -1757,14 +1811,14 @@ mod tests {
     }
 
     #[test]
-    fn removing_the_last_watchable_pr_closes_waiting_work() {
+    fn removing_the_last_watchable_pr_requeues_waiting_work() {
         let mut f = Fixture::new();
         f.call(json!({"action":"add_pull_request","number":1,"url":"https://example.com/not-github","purpose":"supporting-evidence"})).unwrap();
         f.assign("github").unwrap();
         f.observation(None);
         f.call(json!({"action":"remove_pull_request","number":1,"url":"https://github.com/o/r/pull/1"})).unwrap();
         let view = f.call(json!({"action":"view","number":1})).unwrap();
-        assert_eq!(view["issue"]["state"], "closed");
+        assert_eq!(view["issue"]["state"], "open");
         assert!(view["issue"]["assignee"].is_null());
         assert_eq!(view["issue"]["github_status"]["monitoring"], false);
         assert_eq!(
@@ -1780,7 +1834,6 @@ mod tests {
             version
         );
         f.request.actor.as_mut().unwrap().id = "human:boss".into();
-        f.call(json!({"action":"reopen","number":1})).unwrap();
         f.call(json!({"action":"add_pull_request","number":1,"url":"https://github.com/o/r/pull/2","purpose":"fix"})).unwrap();
         f.assign("github").unwrap();
         let resumed = f.call(json!({"action":"view","number":1})).unwrap();
@@ -1797,7 +1850,30 @@ mod tests {
         );
     }
     #[test]
-    fn removing_last_pr_from_blocked_work_closes_it() {
+    fn removing_ready_fix_requeues_even_if_prerequisite_merged() {
+        let mut f = Fixture::new();
+        f.call(json!({"action":"configure_project","prs_enabled":true}))
+            .unwrap();
+        f.request.actor.as_mut().unwrap().id = "human:boss".into();
+        f.call(json!({"action":"add_pull_request","number":1,"url":"https://github.com/o/r/pull/2","purpose":"prerequisite"})).unwrap();
+        f.store
+            .record_pr_status("https://github.com/o/r/pull/2", Some("merged"), 100, None)
+            .unwrap();
+        f.call(json!({"action":"ready","number":1,"force":false}))
+            .unwrap();
+        f.assign("github").unwrap();
+        f.call(json!({"action":"remove_pull_request","number":1,"url":"https://github.com/o/r/pull/1"})).unwrap();
+        let view = f.call(json!({"action":"view","number":1})).unwrap();
+        assert_eq!(view["issue"]["state"], "open");
+        assert!(view["issue"]["assignee"].is_null());
+        assert_eq!(view["issue"]["github_status"]["monitoring"], false);
+        f.request.actor.as_mut().unwrap().id = "human:test".into();
+        f.call(json!({"action":"claim","number":1,"force":false}))
+            .unwrap();
+    }
+
+    #[test]
+    fn removing_last_pr_preserves_manual_block() {
         let mut f = Fixture::new();
         f.assign("github").unwrap();
         f.observation(None);
@@ -1807,7 +1883,7 @@ mod tests {
         .unwrap();
         f.call(json!({"action":"remove_pull_request","number":1,"url":"https://github.com/o/r/pull/1"})).unwrap();
         let view = f.call(json!({"action":"view","number":1})).unwrap();
-        assert_eq!(view["issue"]["state"], "closed");
+        assert_eq!(view["issue"]["state"], "blocked");
         assert_eq!(view["issue"]["manual_blocked"], true);
         assert!(view["issue"]["assignee"].is_null());
         assert_eq!(view["issue"]["github_status"]["monitoring"], false);
@@ -1868,7 +1944,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_pr_reconciliation_waits_for_other_open_prs_then_closes_active_work() {
+    fn terminal_pr_reconciliation_preserves_active_work_when_one_fix_did_not_merge() {
         let mut f = Fixture::new();
         f.assign("github").unwrap();
         f.observation(None);
@@ -1894,19 +1970,19 @@ mod tests {
         f.call(json!({"action":"claim","number":1,"force":false}))
             .unwrap();
         f.store
-            .record_pr_status("https://github.com/o/r/pull/2", Some("closed"), 100, None)
+            .record_pr_status("https://github.com/o/r/pull/2", Some("merged"), 100, None)
             .unwrap();
         f.store
             .reconcile_github_assignments(f.request.actor.as_ref().unwrap())
             .unwrap();
         let view = f.call(json!({"action":"view","number":1})).unwrap();
-        assert_eq!(view["issue"]["state"], "closed");
-        assert!(view["issue"]["assignee"].is_null());
+        assert_eq!(view["issue"]["state"], "open");
+        assert_eq!(view["issue"]["assignee"], "human:test");
         assert_eq!(view["issue"]["github_status"]["monitoring"], false);
     }
 
     #[test]
-    fn terminal_watched_prs_close_once_regardless_of_purpose_or_auto_close_setting() {
+    fn terminal_watch_only_finishes_merged_work() {
         for purpose in ["fix", "unspecified", "prerequisite", "supporting-evidence"] {
             for terminal in ["merged", "closed"] {
                 let mut f = Fixture::new();
@@ -1927,9 +2003,18 @@ mod tests {
                     .reconcile_github_assignments(f.request.actor.as_ref().unwrap())
                     .unwrap();
                 let view = f.call(json!({"action":"view","number":1})).unwrap();
-                assert_eq!(view["issue"]["state"], "closed", "{purpose}: {terminal}");
+                let merged = terminal == "merged" && matches!(purpose, "fix" | "unspecified");
+                assert_eq!(
+                    view["issue"]["state"],
+                    if merged { "closed" } else { "open" },
+                    "{purpose}: {terminal}"
+                );
                 assert!(view["issue"]["assignee"].is_null());
-                assert_eq!(view["issue"]["closed_by"], WATCHER);
+                if merged {
+                    assert_eq!(view["issue"]["closed_by"], WATCHER);
+                } else {
+                    assert!(view["issue"]["closed_by"].is_null());
+                }
                 assert_eq!(view["issue"]["github_status"]["monitoring"], false);
                 assert_eq!(
                     view["issue"]["github_status"]["prs"]["https://github.com/o/r/pull/1"]["lifecycle"],
@@ -1951,7 +2036,7 @@ mod tests {
                             |r| r.get::<_, i64>(0)
                         )
                         .unwrap(),
-                    1
+                    i64::from(merged)
                 );
                 assert_eq!(f.store.db.query_row("SELECT count(*) FROM events WHERE action='assigned' AND json_extract(data,'$.target')='boss'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
             }

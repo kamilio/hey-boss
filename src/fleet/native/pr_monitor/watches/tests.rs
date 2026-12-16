@@ -83,7 +83,7 @@ fn queue_scenario(hold_details: bool) {
         let mut required = std::collections::BTreeSet::new();
         let mut held = Vec::new();
         let mut saw_ci = false;
-        for _ in 0..count * 3 {
+        for _ in 0..count * 4 {
             let incoming = server
                 .recv_timeout(Duration::from_secs(3))
                 .unwrap()
@@ -125,6 +125,8 @@ fn queue_scenario(hold_details: bool) {
                 } else {
                     respond(incoming, &ci);
                 }
+            } else if path.ends_with("reviews") {
+                incoming.respond(tiny_http::Response::empty(503)).unwrap();
             } else {
                 panic!("Unexpected request: {path}");
             }
@@ -194,7 +196,7 @@ fn required_failure_is_saved_before_review_collection_can_fail() {
 }
 
 #[test]
-fn pending_optional_checks_do_not_require_review_collection() {
+fn pending_optional_checks_do_not_block_review_collection() {
     scenario(Scenario::Pending);
 }
 
@@ -518,7 +520,7 @@ fn policy_error_never_completes_work_without_fresh_terminal_identity() {
 }
 
 #[test]
-fn closed_unmerged_pr_finishes_watched_issue() {
+fn closed_unmerged_pr_releases_watched_issue_for_pickup() {
     scenario(Scenario::Closed);
 }
 #[test]
@@ -682,7 +684,7 @@ fn scenario(scenario: Scenario) {
             2
         } else if stale || invalid_time {
             1
-        } else if pending || ci_denied || head_changed {
+        } else if ci_denied || head_changed {
             3
         } else {
             4
@@ -804,14 +806,17 @@ fn scenario(scenario: Scenario) {
         .unwrap();
     if terminal {
         assert!(view["issue"]["assignee"].is_null());
-        assert_eq!(view["issue"]["state"], "closed");
+        assert_eq!(
+            view["issue"]["state"],
+            if merged { "closed" } else { "open" }
+        );
     } else if stale || invalid_time || unconfirmed {
         assert_eq!(view["issue"]["assignee"], "watcher:github");
     } else {
         assert!(view["issue"]["assignee"].is_null());
     }
     let status = &view["issue"]["github_status"]["prs"]["https://github.com/o/r/pull/1"];
-    if !terminal && (stale || invalid_time || !pending) {
+    if !terminal {
         assert!(status["error"].is_string(), "{view}");
     }
     if !stale && !invalid_time && !terminal && !policy_error {

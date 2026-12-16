@@ -1,4 +1,4 @@
-//! A watcher closes its task when no open supported PR remains.
+//! A terminal watch completes merged work and releases unfinished work for pickup.
 use super::*;
 
 fn has_open_pr(links: &[Value]) -> bool {
@@ -62,38 +62,56 @@ pub(super) fn reconcile_issue(
         return Ok(());
     }
     let now = crate::issues::worker::now();
-    let mut watcher = actor.clone();
-    watcher.id = WATCHER.into();
-    let task_project = Project {
-        id: project.into(),
-        name: db.query_row("SELECT name FROM projects WHERE id=?1", [project], |r| {
-            r.get(0)
-        })?,
+    // Legacy links have no purpose. Prerequisites and evidence never prove delivery.
+    let purpose = if links.iter().any(|pr| pr["purpose"] == "fix") {
+        "fix"
+    } else {
+        "unspecified"
     };
-    mutate(
-        db,
-        &task_project,
-        &watcher,
-        &Operation::Close {
+    let mut delivery = links
+        .iter()
+        .filter(|pr| pr["purpose"] == purpose)
+        .peekable();
+    if delivery.peek().is_some() && delivery.all(|pr| pr["status"] == "merged") {
+        let mut watcher = actor.clone();
+        watcher.id = WATCHER.into();
+        let task_project = Project {
+            id: project.into(),
+            name: db.query_row("SELECT name FROM projects WHERE id=?1", [project], |r| {
+                r.get(0)
+            })?,
+        };
+        mutate(
+            db,
+            &task_project,
+            &watcher,
+            &Operation::Close {
+                number,
+                comment: None,
+                force: true,
+                guard: None,
+                allow_long_comment: false,
+            },
+            now,
+        )?;
+        clear(db, project, number)?;
+    } else {
+        // A worker may already be fixing a finding. Keep its claim and lease.
+        db.execute("UPDATE issues SET assignment_target=NULL,assignee=CASE WHEN assignee=?3 THEN NULL ELSE assignee END,state=CASE WHEN state='ready' THEN 'open' ELSE state END,version=version+1,updated_at=max(updated_at,?4) WHERE project_id=?1 AND number=?2", params![project, number, WATCHER, now])?;
+        db.execute("UPDATE worker_runs SET retry_allowed=1 WHERE project_id=?1 AND issue_number=?2 AND finished_at IS NOT NULL", params![project, number])?;
+        event(
+            db,
+            project,
             number,
-            comment: None,
-            force: true,
-            guard: None,
-            allow_long_comment: false,
-        },
-        now,
-    )?;
-    db.execute(
-        "UPDATE issues SET assignment_target=NULL WHERE project_id=?1 AND number=?2",
-        params![project, number],
-    )?;
-    db.execute(
-        "DELETE FROM fleet_allocations WHERE project_id=?1 AND issue_number=?2",
-        params![project, number],
-    )?;
+            WATCHER,
+            "github_watch_stopped",
+            now,
+            &json!({"previous_assignee":issue.assignee,"reason":"no_open_pull_requests"}),
+        )?;
+    }
     status["stopped_reason"] = json!("no_open_pull_requests");
     db.execute("INSERT INTO issue_github_watches(project_id,issue_number,status) VALUES(?1,?2,?3) ON CONFLICT(project_id,issue_number) DO UPDATE SET status=excluded.status", params![project,number,status.to_string()])?;
-    crate::issues::blockers::reconcile(db, project, Some(WATCHER), now)?;
+    crate::issues::blockers::reconcile_rework(db, project, Some(WATCHER), now)?;
     db.execute(
         "UPDATE projects SET activity_at=max(activity_at,?2) WHERE id=?1",
         params![project, now],

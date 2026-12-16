@@ -83,7 +83,16 @@ pub(super) fn acknowledge(
                 ));
             }
         }
-        db.execute("INSERT OR IGNORE INTO issue_github_signals SELECT ?1,?2,?3,?4,value FROM json_each(?5)", params![project,number,url,observation.head,serde_json::to_string(&signals)?])?;
+        db.execute(
+            INSERT_SIGNALS,
+            params![
+                project,
+                number,
+                url,
+                observation.head,
+                serde_json::to_string(&signals)?
+            ],
+        )?;
     }
     if reviewed != links || reviewed.is_empty() {
         return Err(Error::invalid(
