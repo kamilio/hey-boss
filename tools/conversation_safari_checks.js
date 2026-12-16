@@ -2,6 +2,11 @@
 // below stay in the fixture; capture and playback use real Web Audio.
 async (page) => {
   const origin = await page.evaluate(()=>location.origin);
+  // These fixtures intercept app scripts/API calls; a live worker would bypass them.
+  const context=await page.context().browser().newContext({serviceWorkers:'block',ignoreHTTPSErrors:true,viewport:page.viewportSize()});
+  page=await context.newPage();
+  try {
+  await page.goto(origin);
   const silence = await page.evaluate(()=>btoa('\0'.repeat(3200)));
   let chat = "10000000-0000-4000-8000-000000000000";
   const firstChat=chat, secondChat="30000000-0000-4000-8000-000000000000";
@@ -168,7 +173,7 @@ async (page) => {
           if(snapshot.paused && $('pause').ariaLabel!=='Resume reply')return 'missing resume';
         });
         if(problem)throw Error(`Notebook ${state}, ${width}px, ${colorScheme}: ${problem}`);
-        if(process.env.CONVERSATION_SCREENSHOTS && width===390)await page.locator('#dock').screenshot({path:process.env.CONVERSATION_SCREENSHOTS+'/'+colorScheme+'-'+state+'.png'});
+        if(typeof process!=='undefined' && process.env.CONVERSATION_SCREENSHOTS && width===390)await page.locator('#dock').screenshot({path:process.env.CONVERSATION_SCREENSHOTS+'/'+colorScheme+'-'+state+'.png'});
       }
     }
   }
@@ -340,4 +345,5 @@ async (page) => {
     }
   });
   return 'Conversations Safari checks passed';
+  } finally { await context.close(); }
 }

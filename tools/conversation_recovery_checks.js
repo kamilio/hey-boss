@@ -1,6 +1,11 @@
 // Run with WebKit. All state and mutations stay inside this fixture.
 async page => {
   const origin = await page.evaluate(()=>location.origin);
+  // These fixtures intercept app scripts/API calls; a live worker would bypass them.
+  const context=await page.context().browser().newContext({serviceWorkers:'block',ignoreHTTPSErrors:true,viewport:{width:390,height:844}});
+  page=await context.newPage();
+  try {
+  await page.goto(origin);
   const chatA = '10000000-0000-4000-8000-000000000000', chatB = '20000000-0000-4000-8000-000000000000';
   let chat = chatA, failed = false, denySend = true, sends = 0, revision = 1, polls = 0, lists = 0;
   const messages = new Map([[chatA, []], [chatB, []]]);
@@ -140,4 +145,5 @@ async page => {
     $('draft').value!=='Keep the missing chat draft.' && !$('history').disabled && !$('talk').disabled,{missing,unsent}) || sends!==sent)
     throw Error('Missing chat recovery lost its draft, redirected queued text, or left navigation disconnected');
   return 'Conversations recovery checks passed';
+  } finally { await context.close(); }
 }
