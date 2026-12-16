@@ -22,11 +22,11 @@ Add `--issue NUMBER` to link the current project's issue; use
 
 ## Secrets
 
-Check available secrets with `hey-boss secrets list` (metadata only). For a missing synthetic test secret, use `hey-boss notif secret`, never chat/ordinary prompts. Never inspect/screenshot the window or read, print, diff, or index the destination. Synthetic test values only.
+Check available secrets with `hey-boss secrets list` (metadata only). Use `hey-boss notif secret` for missing production passwords, API tokens, and other credentials, never chat/ordinary prompts. Prefer child-process injection; stdout and stderr are suppressed. Never inspect/screenshot the credential window or read, print, diff, or index secret values. Use synthetic values for automated tests.
 
 ```sh
-hey-boss notif secret --field API_KEY --env-file .env
 hey-boss notif secret --field API_KEY -- your-command
+hey-boss notif secret --field API_KEY --env-file .env
 ```
 
 ## Issues
