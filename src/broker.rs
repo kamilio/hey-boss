@@ -1031,6 +1031,15 @@ mod tests {
         let started = Instant::now();
         assert!(handle(&root, &Mutex::new(()), request, &caller).is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
+        // Disconnect can race with a read-only probe, but never send a secret request.
+        if let Ok((mut probe, _)) = listener.accept() {
+            let mut bytes = Vec::new();
+            probe.read_to_end(&mut bytes).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["command"],
+                "protocol"
+            );
+        }
         assert!(listener.accept().is_err());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
         std::fs::remove_dir_all(root).unwrap();
