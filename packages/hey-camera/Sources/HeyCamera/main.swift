@@ -3,13 +3,25 @@ import AVFoundation
 import CameraCore
 import SwiftUI
 
-final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     let store = CameraStore()
     var window: NSWindow!
     var initialMovie: URL?
+    private var statusItem: NSStatusItem!
+    private var freezeItem: NSMenuItem!
+    private var stopItem: NSMenuItem!
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         installMenus()
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.image = NSImage(systemSymbolName: "video", accessibilityDescription: "Hey Camera")
+        let statusMenu = NSMenu(); statusMenu.delegate = self; statusMenu.autoenablesItems = false
+        statusMenu.addItem(withTitle: "Open Hey Camera", action: #selector(showPanel), keyEquivalent: "").target = self
+        freezeItem = statusMenu.addItem(withTitle: "Freeze", action: #selector(toggleFreeze), keyEquivalent: ""); freezeItem.target = self
+        stopItem = statusMenu.addItem(withTitle: "Turn Camera Off", action: #selector(turnOff), keyEquivalent: ""); stopItem.target = self
+        statusMenu.addItem(.separator())
+        statusMenu.addItem(withTitle: "Quit Hey Camera", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        statusItem.menu = statusMenu
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 640),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = "Hey Camera"; window.titleVisibility = .hidden
@@ -27,11 +39,20 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
         if let path = filenames.first {
             let url = URL(fileURLWithPath: path)
-            if window == nil { initialMovie = url } else { store.engine.play(url); window.makeKeyAndOrderFront(nil) }
+            if window == nil { initialMovie = url } else { store.engine.play(url); showPanel() }
         }
         sender.reply(toOpenOrPrint: .success)
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showPanel(); return true }
+    func windowWillClose(_ notification: Notification) { store.engine.stop(); NSApp.setActivationPolicy(.accessory) }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        freezeItem.title = store.state.frozen ? "Resume" : "Freeze"
+        freezeItem.isEnabled = store.state.mode != "off"; stopItem.isEnabled = store.state.mode != "off"
+    }
+    @objc func showPanel() { NSApp.setActivationPolicy(.regular); window.makeKeyAndOrderFront(nil); NSApp.activate() }
+    @objc func toggleFreeze() { store.engine.freeze() }
+    @objc func turnOff() { store.engine.stop() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         store.engine.shutdown { sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
@@ -99,7 +120,7 @@ case "open", "play":
                 exit(0)
             }
             RunLoop.main.run()
-        } else { existing.activate(); exit(0) }
+        } else { NSWorkspace.shared.open(url); exit(0) }
     }
     let app = NSApplication.shared
     let delegate = CameraApp()

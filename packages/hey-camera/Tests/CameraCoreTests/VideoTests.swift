@@ -280,6 +280,46 @@ final class VideoTests: XCTestCase {
     }
 
     @MainActor
+    func testVideoRecoversWhenPreviewConsumersHoldTheBufferPool() async throws {
+        let url = try await fixture(), engine = CameraEngine(camera: nil)
+        let occupied = expectation(description: "A slow consumer fills the bounded pool")
+        var held: [CVPixelBuffer] = []
+        var state = CameraState()
+        engine.onState = { state = $0 }
+        engine.onFrame = { frame, _ in
+            if held.count < 12 {
+                held.append(frame)
+                if held.count == 10 { occupied.fulfill() }
+            }
+        }
+        engine.play(url)
+        await fulfillment(of: [occupied], timeout: 5)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertEqual(state.mode, "video"); XCTAssertNil(state.error)
+        let recovered = expectation(description: "Rendering resumes after the consumer releases buffers")
+        engine.onFrame = { _, _ in engine.onFrame = nil; recovered.fulfill() }
+        held.removeAll()
+        await fulfillment(of: [recovered], timeout: 3)
+        _ = try await waitForState(engine, action: { engine.stop() }, matching: { $0.mode == "off" })
+    }
+
+    @MainActor
+    func testStoppingPublishesBlackInsteadOfTheLastPrivateFrame() async throws {
+        let url = try await fixture(), engine = CameraEngine(camera: nil)
+        _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" && $0.position > 0.1 })
+        let black = expectation(description: "Stopping replaces the picture with black")
+        engine.onFrame = { frame, input in
+            guard input == nil, self.pixel(frame) == [0, 0, 0, 255] else { return }
+            XCTAssertEqual(self.pixel(frame, x: 40, y: 40), [0, 0, 0, 255])
+            XCTAssertEqual(self.pixel(frame, x: 1200, y: 680), [0, 0, 0, 255])
+            black.fulfill()
+        }
+        _ = try await waitForState(engine, action: { engine.stop() }, matching: { $0.mode == "off" })
+        await fulfillment(of: [black], timeout: 3)
+        engine.onFrame = nil
+    }
+
+    @MainActor
     func testEngineRecordAndLoopUsesSavedOutput() async throws {
         let url = try await fixture(), engine = CameraEngine(camera: nil)
         engine.setBlur(.soft)

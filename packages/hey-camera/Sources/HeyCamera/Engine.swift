@@ -21,11 +21,11 @@ struct CameraState {
 
 /// Capture, decoding, encoding, and CMIO run on this single queue, never the UI thread.
 final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
-    let queue = DispatchQueue(label: "local.hey-camera.video", qos: .userInitiated)
+    let queue = DispatchQueue(label: "local.hey-camera.video", qos: .userInitiated, autoreleaseFrequency: .workItem)
     var onState: ((CameraState) -> Void)?
     var onFrame: ((CVPixelBuffer, CVPixelBuffer?) -> Void)?
     private let renderer: VideoRenderer
-    private let slate: CVPixelBuffer
+    private let black: CVPixelBuffer
     private let camera: VirtualCamera?
     private let blur = BackgroundBlur()
     private let session = AVCaptureSession()
@@ -40,6 +40,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var recorder: Recorder?
     private var recordingStart = 0.0
     private var lastPreview = -Double.infinity
+    private var previewPending = false
     private var lastState = -Double.infinity
     private var lastConnection = -Double.infinity
     private var operation = 0
@@ -48,15 +49,20 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     init(camera: VirtualCamera? = VirtualCamera()) {
         self.camera = camera
         do {
-            renderer = try VideoRenderer(); slate = try renderer.slate()
+            renderer = try VideoRenderer()
+            black = try renderer.render(CIImage(color: .black).cropped(to: renderer.bounds))
             resumeTransition = try ResumeTransition(renderer: renderer)
         }
         catch { fatalError("Could not initialize the video renderer: \(error)") }
         super.init()
+        if let url = UserDefaults.standard.url(forKey: "lastRecording"), FileManager.default.fileExists(atPath: url.path) {
+            state.lastRecording = url
+        }
         observers.append(NotificationCenter.default.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] note in
             let message = (note.userInfo?[AVCaptureSessionErrorKey] as? Error)?.localizedDescription ?? "The camera stopped unexpectedly."
             self?.queue.async { [weak self] in self?.fail(message); self?.stopSource() }
         })
+        queue.async { if self.camera != nil { self.startTimer() }; self.publish() }
     }
     deinit { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
     func publish() { let value = state; DispatchQueue.main.async { [weak self] in self?.onState?(value) } }
@@ -157,11 +163,12 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     func stop() { queue.async { self.operation += 1; self.stopSource() } }
     private func stopSource() {
         if recorder != nil { finishRecording(loop: false) }
-        timer?.cancel(); timer = nil; session.stopRunning(); camera?.disconnect()
+        session.stopRunning()
+        if camera == nil { timer?.cancel(); timer = nil }
         movie = nil; liveFrame = nil; rendered = nil; timeline.reset(); blur.reset(); resumeTransition.reset()
-        state.mode = "off"; state.frozen = false; state.connected = false; state.position = 0; state.duration = 0
+        state.mode = "off"; state.frozen = false; state.connected = camera?.connected ?? false; state.position = 0; state.duration = 0
         state.sourceName = "Choose a source"
-        DispatchQueue.main.async { self.onFrame?(self.slate, nil) }; publish()
+        DispatchQueue.main.async { self.onFrame?(self.black, nil) }; publish()
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard state.mode == "live" else { return }
@@ -189,9 +196,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 } else if let liveFrame, now - liveTime < 1 {
                     let current = try renderer.render(blur.apply(to: CIImage(cvPixelBuffer: liveFrame), at: now))
                     rendered = try resumeTransition.apply(to: current, at: now, renderer: renderer)
-                } else { resumeTransition.reset(); rendered = slate }
+                } else { resumeTransition.reset(); rendered = black }
             }
-            let frame = rendered ?? slate
+            let frame = rendered ?? black
             if let camera {
                 if now - lastConnection >= 2 {
                     lastConnection = now
@@ -203,17 +210,33 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 do { try camera.send(frame) }
                 catch { camera.disconnect(); state.connected = false; fail(error.localizedDescription) }
             }
+            if state.mode == "off" {
+                if now - lastState >= 2 { lastState = now; publish() }
+                return
+            }
             if let recorder {
                 do { try recorder.append(frame, at: time); state.elapsed = now - recordingStart }
                 catch { finishRecording(loop: false); fail(error.localizedDescription) }
             }
-            if now - lastPreview >= 1.0 / 15 {
+            if now - lastPreview >= 1.0 / 15, !previewPending {
                 lastPreview = now
+                previewPending = true
                 let input = liveFrame
-                DispatchQueue.main.async { self.onFrame?(frame, input) }
+                DispatchQueue.main.async {
+                    self.onFrame?(frame, input)
+                    self.queue.async { self.previewPending = false }
+                }
             }
             if now - lastState >= 0.2 { lastState = now; publish() }
-        } catch { stopSource(); fail(error.localizedDescription) }
+        } catch {
+            let status = error as NSError
+            if status.domain == NSOSStatusErrorDomain, status.code == Int(kCVReturnWouldExceedAllocationThreshold) {
+                do { try camera?.send(rendered ?? black) }
+                catch { camera?.disconnect(); state.connected = false; fail(error.localizedDescription) }
+                return
+            }
+            stopSource(); fail(error.localizedDescription)
+        }
     }
 
     func record() {
@@ -242,6 +265,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 switch result {
                 case .success(let url):
                     self.state.lastRecording = url
+                    UserDefaults.standard.set(url, forKey: "lastRecording")
                     if loop, operation == self.operation, self.state.mode != "off" {
                         self.state.looping = true; self.play(url)
                     }
@@ -255,6 +279,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         queue.async {
             self.operation += 1
             self.stopSource()
+            self.timer?.cancel(); self.timer = nil; self.camera?.disconnect()
+            self.state.connected = false; self.publish()
             self.waitForSave(completion)
         }
     }

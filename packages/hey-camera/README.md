@@ -12,7 +12,10 @@ hey-camera
 hey-camera play ~/Movies/clip.mov
 ```
 
-Space freezes/resumes; ⌘R records/saves; ⌘O opens a video. Dropping a movie onto the
+Space freezes/resumes; ⌘R records/saves; ⌘O opens a video. **Record a loop** becomes
+**Finish & loop** while recording; **Save without looping** keeps a normal movie.
+**Back to live** returns from a loop to the selected camera. The last recording
+remains available after reopening the app. Dropping a movie onto the
 panel also plays it. Recordings go to `~/Movies/Hey Camera`. Stopping or quitting
 finishes the recording. Video keeps its aspect ratio, with black bars when needed.
 Freeze holds the exact output while the live-input preview keeps moving. Resuming
@@ -31,8 +34,11 @@ Hey Camera sends frames directly to OBS's signed driver; OBS's editor does not
 need to run and no OBS scene setup is needed. Keep OBS installed, and leave its
 own virtual-camera output stopped while using Hey Camera. In Hey Camera, go live
 or play a file, then choose **OBS Virtual Camera** in your calling app. The footer
-shows the camera name to select. Stop or quit returns the driver to its OBS
-camera-off graphic. OBS Virtual Camera is excluded from Hey Camera's input menu
+shows the camera name to select. Standby and Stop send plain black. Closing the
+panel stops capture and leaves Hey Camera in the menu bar sending black; open it
+again from that menu or with `hey-camera`. **Quit Hey Camera** fully exits and
+returns OBS's built-in off graphic. The signed OBS driver has no configurable
+placeholder. OBS Virtual Camera is excluded from Hey Camera's input menu
 to prevent a feedback loop.
 
 ```sh
@@ -44,6 +50,10 @@ hey-camera verify-camera
 Verified on macOS 26.4.1 with OBS 33.0.3: direct 1280×720/30 fps delivery through
 AVFoundation with OBS closed, held frames, a smooth resume transition, increasing
 timestamps, and return to the driver's original off screen.
+Independent capture checks also verified 90 identical full-frame hashes while
+frozen, moving video after resume, Strong blur near 30 fps, and 90 completely
+black frames at 30 fps with the panel closed. QuickTime Player received the same
+output. The unit suite includes slow-consumer buffer exhaustion and recovery.
 
 ## Independent camera extension
 
@@ -102,8 +112,12 @@ The app and extension each use a serial video queue. Camera extensions have sour
 and sink streams. The independent Hey Camera extension replaces missing producer
 frames with a camera-off slate after half a second; OBS supplies its own off
 screen when the producer disconnects. Capture buffers, decoding, and the output buffer pool are bounded.
+Only one preview update may wait on the main thread. Temporary buffer pressure
+holds the last output instead of stopping the camera; rendering resumes when
+consumers release their buffers.
 Frozen frames receive fresh timestamps. Recordings write to disk, not a RAM loop.
-The app never opens a physical camera until **Go live** is pressed.
+The app never opens a physical camera until **Go live** is pressed. Standby reuses
+one black buffer; it does not run capture, decoding, or person segmentation.
 
 ## Development
 

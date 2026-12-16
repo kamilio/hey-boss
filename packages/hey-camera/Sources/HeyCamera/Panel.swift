@@ -91,11 +91,14 @@ struct CameraPanel: View {
         VStack(spacing: 20) {
             header
             HStack(alignment: .top, spacing: 20) {
-                VStack(spacing: 14) {
-                    outputPreview
-                    transport
-                    if store.state.mode == "video" { playback }
-                }.frame(maxWidth: .infinity)
+                GeometryReader { geometry in
+                    VStack(spacing: 14) {
+                        outputPreview.frame(height: min(geometry.size.width * 9 / 16,
+                            max(180, geometry.size.height - (store.state.mode == "video" ? 108 : 48))))
+                        transport
+                        if store.state.mode == "video" { playback }
+                    }.frame(maxWidth: .infinity, alignment: .top)
+                }
                 sidebar.frame(width: 218)
             }
             footer
@@ -139,40 +142,41 @@ struct CameraPanel: View {
     }
 
     private var outputPreview: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 18).fill(Color(nsColor: NSColor(srgbRed: 0.055, green: 0.065, blue: 0.09, alpha: 1)))
-            if active {
-                VideoPreview(feed: store.output)
-            } else {
-                VStack(spacing: 13) {
-                    Image(systemName: "video").font(.system(size: 43, weight: .ultraLight)).foregroundStyle(.white.opacity(0.65))
-                    Text("A little more control.").font(.system(size: 21, weight: .medium)).foregroundStyle(.white.opacity(0.9))
-                    Text("Go live or drop a video here.").font(.system(size: 13)).foregroundStyle(.white.opacity(0.45))
+        Color.clear.overlay {
+            ZStack {
+                RoundedRectangle(cornerRadius: 18).fill(Color(nsColor: NSColor(srgbRed: 0.055, green: 0.065, blue: 0.09, alpha: 1)))
+                if active {
+                    VideoPreview(feed: store.output)
+                } else {
+                    VStack(spacing: 13) {
+                        Image(systemName: "video").font(.system(size: 43, weight: .ultraLight)).foregroundStyle(.white.opacity(0.65))
+                        Text("A little more control.").font(.system(size: 21, weight: .medium)).foregroundStyle(.white.opacity(0.9))
+                        Text("Go live or drop a video here.").font(.system(size: 13)).foregroundStyle(.white.opacity(0.45))
+                    }
+                }
+                VStack {
+                    HStack {
+                        Label("OUTPUT", systemImage: "viewfinder").font(.system(size: 9, weight: .semibold)).tracking(1.5)
+                        Spacer()
+                        if store.state.recording {
+                            Label(clock(store.state.elapsed), systemImage: "record.circle.fill").foregroundStyle(.red).monospacedDigit()
+                        }
+                    }.foregroundStyle(.white.opacity(0.8))
+                    Spacer()
+                    HStack {
+                        Text(active ? store.state.sourceName : "Camera is off").lineLimit(1)
+                        Spacer()
+                        Text("720p · 30 fps").monospacedDigit()
+                    }.font(.system(size: 10)).foregroundStyle(.white.opacity(0.6))
+                }.padding(17).background(alignment: .bottom) {
+                    LinearGradient(colors: [.clear, .black.opacity(0.5)], startPoint: .center, endPoint: .bottom)
+                }.allowsHitTesting(false)
+                if store.state.frozen {
+                    Label("Frozen", systemImage: "pause.fill").font(.system(size: 13, weight: .medium))
+                        .padding(.horizontal, 15).padding(.vertical, 9).glassEffect(.regular, in: .capsule)
                 }
             }
-            VStack {
-                HStack {
-                    Label("OUTPUT", systemImage: "viewfinder").font(.system(size: 9, weight: .semibold)).tracking(1.5)
-                    Spacer()
-                    if store.state.recording {
-                        Label(clock(store.state.elapsed), systemImage: "record.circle.fill").foregroundStyle(.red).monospacedDigit()
-                    }
-                }.foregroundStyle(.white.opacity(0.8))
-                Spacer()
-                HStack {
-                    Text(active ? store.state.sourceName : "Camera is off").lineLimit(1)
-                    Spacer()
-                    Text("720p · 30 fps").monospacedDigit()
-                }.font(.system(size: 10)).foregroundStyle(.white.opacity(0.6))
-            }.padding(17).background(alignment: .bottom) {
-                LinearGradient(colors: [.clear, .black.opacity(0.5)], startPoint: .center, endPoint: .bottom)
-            }.allowsHitTesting(false)
-            if store.state.frozen {
-                Label("Frozen", systemImage: "pause.fill").font(.system(size: 13, weight: .medium))
-                    .padding(.horizontal, 15).padding(.vertical, 9).glassEffect(.regular, in: .capsule)
-            }
         }
-        .aspectRatio(16 / 9, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.white.opacity(0.08)))
         .accessibilityElement(children: .ignore).accessibilityLabel("Output preview. \(status.lowercased()). \(store.state.sourceName)")
@@ -182,12 +186,12 @@ struct CameraPanel: View {
         HStack(spacing: 10) {
             Button { store.engine.freeze() } label: {
                 Label(store.state.frozen ? "Resume" : "Freeze", systemImage: store.state.frozen ? "play.fill" : "pause.fill")
-                    .frame(minWidth: 70)
+                    .frame(minWidth: 110)
             }.buttonStyle(.glassProminent).disabled(!active).keyboardShortcut(" ", modifiers: [])
-            Button { store.engine.record() } label: {
-                Label(store.state.recording ? "Save recording" : "Record", systemImage: store.state.recording ? "stop.circle.fill" : "record.circle")
-            }.buttonStyle(.glass).tint(store.state.recording ? .red : nil).disabled(!active || store.state.saving)
-                .keyboardShortcut("r", modifiers: .command)
+                .help("Space to freeze or resume")
+            if store.state.frozen, store.state.mode == "live" {
+                Text("Resume blends back to live.").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
             Spacer(minLength: 0)
             Button { store.engine.stop() } label: { Image(systemName: "stop.fill").frame(width: 20) }
                 .buttonStyle(.glass).disabled(!active).help("Turn camera off").accessibilityLabel("Turn camera off")
@@ -203,7 +207,7 @@ struct CameraPanel: View {
                     ForEach(store.devices, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
                 }.labelsHidden().frame(maxWidth: .infinity).accessibilityLabel("Camera source")
                 Button { store.engine.live(deviceID: store.selectedDevice) } label: {
-                    Label("Go live", systemImage: "video.fill").frame(maxWidth: .infinity)
+                    Label(store.state.mode == "video" ? "Back to live" : "Go live", systemImage: "video.fill").frame(maxWidth: .infinity)
                 }.buttonStyle(.glass).disabled(store.selectedDevice.isEmpty).controlSize(.large)
                 Button { store.openMovie() } label: {
                     Label("Open video…", systemImage: "play.rectangle").frame(maxWidth: .infinity)
@@ -219,25 +223,37 @@ struct CameraPanel: View {
                     Text("Changes apply when you resume.").font(.system(size: 10)).foregroundStyle(.secondary)
                 }
             }
-            Divider().opacity(0.6)
             VStack(alignment: .leading, spacing: 10) {
-                sectionLabel("RECORD & LOOP")
+                sectionLabel(store.state.recording ? "RECORDING" : "MAKE A LOOP")
                 if store.state.recording {
-                    Text("Recording · \(clock(store.state.elapsed))").font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+                    Label(clock(store.state.elapsed), systemImage: "record.circle.fill")
+                        .font(.system(size: 19, weight: .medium, design: .monospaced)).foregroundStyle(.red)
+                    Button { store.engine.recordAndLoop() } label: {
+                        Label("Finish & loop", systemImage: "repeat").frame(maxWidth: .infinity)
+                    }.buttonStyle(.glassProminent).controlSize(.large)
+                    Button("Save without looping") { store.engine.record() }.buttonStyle(.link)
+                        .font(.system(size: 11)).keyboardShortcut("r", modifiers: .command)
+                } else if store.state.saving {
+                    ProgressView("Preparing your recording…").controlSize(.small).font(.caption)
+                } else {
+                    Button { store.engine.record() } label: {
+                        Label("Record a loop", systemImage: "record.circle").frame(maxWidth: .infinity)
+                    }.buttonStyle(.glass).disabled(!active).controlSize(.large).keyboardShortcut("r", modifiers: .command)
+                    Text(active ? "Record a moment, then play it on repeat." : "Go live or open a video to record.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if let url = store.state.lastRecording {
+                        Divider().opacity(0.5)
+                        HStack {
+                            Button { store.engine.setLoop(true); store.engine.play(url) } label: {
+                                Label("Last recording", systemImage: "play.fill")
+                            }.buttonStyle(.link)
+                            Spacer()
+                            Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: { Image(systemName: "folder") }
+                                .buttonStyle(.plain).help("Show recording in Finder").accessibilityLabel("Show recording in Finder")
+                        }.font(.system(size: 11))
+                    }
                 }
-                Button { store.engine.recordAndLoop() } label: {
-                    Label("Finish & loop", systemImage: "repeat").frame(maxWidth: .infinity)
-                }.buttonStyle(.glass).disabled(!store.state.recording || store.state.saving).controlSize(.large)
-                if store.state.saving { ProgressView("Saving recording…").controlSize(.small).font(.caption) }
-                if let url = store.state.lastRecording {
-                    HStack {
-                        Button("Play last") { store.engine.play(url) }.buttonStyle(.link)
-                        Spacer()
-                        Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: { Image(systemName: "folder") }
-                            .buttonStyle(.plain).help("Show recording in Finder").accessibilityLabel("Show recording in Finder")
-                    }.font(.system(size: 11))
-                }
-            }
+            }.padding(14).background(CameraDesign.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
             if store.state.mode == "live" {
                 VStack(alignment: .leading, spacing: 8) {
                     sectionLabel("LIVE INPUT")
@@ -254,6 +270,9 @@ struct CameraPanel: View {
             HStack {
                 Button { store.engine.rewind() } label: { Image(systemName: "backward.end.fill") }
                     .buttonStyle(.plain).help("Restart video").accessibilityLabel("Restart video")
+                Label(store.state.frozen ? "Paused" : store.state.looping ? "Looping" : "Playing",
+                      systemImage: store.state.frozen ? "pause" : store.state.looping ? "repeat" : "play")
+                    .foregroundStyle(CameraDesign.accent)
                 Text("\(clock(store.state.position)) / \(clock(store.state.duration))").monospacedDigit().foregroundStyle(.secondary)
                 Spacer()
                 Toggle("Loop", isOn: Binding(get: { store.state.looping }, set: { store.engine.setLoop($0) })).toggleStyle(.switch).controlSize(.mini)
@@ -265,7 +284,9 @@ struct CameraPanel: View {
         HStack(spacing: 7) {
             Image(systemName: store.state.connected ? "checkmark.circle.fill" : "info.circle")
                 .foregroundStyle(store.state.connected ? .mint : .secondary)
-            Text(store.state.connected ? "Choose \(store.state.cameraName) in your calling app." : "Preview only · Virtual camera is not connected")
+            Text(store.state.connected
+                 ? (active ? "Choose \(store.state.cameraName) in your calling app." : "Black output · \(store.state.cameraName)")
+                 : "Preview only · Virtual camera is not connected")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
             if !store.state.connected { Button("Setup") { showSetup = true }.buttonStyle(.link).font(.system(size: 11)) }
             Spacer()
