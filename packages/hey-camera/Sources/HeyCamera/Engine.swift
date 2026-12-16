@@ -8,6 +8,7 @@ struct CameraState {
     var recording = false
     var saving = false
     var looping = true
+    var blur: BlurLevel = .off
     var connected = false
     var sourceName = "Choose a source"
     var elapsed = 0.0
@@ -25,6 +26,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private let renderer: VideoRenderer
     private let slate: CVPixelBuffer
     private let camera = VirtualCamera()
+    private let blur = BackgroundBlur()
     private let session = AVCaptureSession()
     private var timer: DispatchSourceTimer?
     private var state = CameraState()
@@ -81,7 +83,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                         }
                         self.session.addInput(input); self.session.addOutput(output)
                         self.session.commitConfiguration()
-                        self.movie = nil; self.liveFrame = nil; self.rendered = nil; self.timeline.reset()
+                        self.movie = nil; self.liveFrame = nil; self.rendered = nil; self.timeline.reset(); self.blur.reset()
                         self.state.mode = "live"; self.state.frozen = false; self.state.error = nil
                         self.state.sourceName = device.localizedName; self.state.duration = 0; self.state.position = 0
                         self.session.startRunning(); self.startTimer(); self.publish()
@@ -101,7 +103,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                     self.queue.async {
                         guard operation == self.operation else { return }
                         self.session.stopRunning(); self.liveFrame = nil; self.rendered = nil
-                        self.movie = movie; self.timeline.reset()
+                        self.movie = movie; self.timeline.reset(); self.blur.reset()
+                        if url == self.state.lastRecording { self.blur.level = .off; self.state.blur = .off }
                         self.state.mode = "video"; self.state.frozen = false; self.state.error = nil
                         self.state.sourceName = url.deletingPathExtension().lastPathComponent
                         self.state.duration = movie.duration; self.state.position = 0
@@ -115,10 +118,26 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     func freeze() {
         queue.async {
             guard self.state.mode != "off", self.rendered != nil else { return }
-            self.state.frozen.toggle(); self.timeline.freeze(self.state.frozen); self.publish()
+            if self.state.frozen, let movie = self.movie, self.timeline.position >= movie.duration, !self.state.looping {
+                self.timeline.reset(); self.state.frozen = false
+            } else {
+                self.state.frozen.toggle(); self.timeline.freeze(self.state.frozen)
+            }
+            self.publish()
         }
     }
-    func setLoop(_ enabled: Bool) { queue.async { self.state.looping = enabled; self.publish() } }
+    func setLoop(_ enabled: Bool) {
+        queue.async {
+            self.state.looping = enabled
+            if enabled, self.state.frozen, let movie = self.movie, self.timeline.position >= movie.duration {
+                self.timeline.reset(); self.state.frozen = false
+            }
+            self.publish()
+        }
+    }
+    func setBlur(_ level: BlurLevel) {
+        queue.async { self.blur.level = level; self.blur.reset(); self.state.blur = level; self.publish() }
+    }
     func rewind() {
         queue.async {
             guard self.movie != nil else { return }
@@ -129,7 +148,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private func stopSource() {
         if recorder != nil { finishRecording(loop: false) }
         timer?.cancel(); timer = nil; session.stopRunning(); camera.disconnect()
-        movie = nil; liveFrame = nil; rendered = nil; timeline.reset()
+        movie = nil; liveFrame = nil; rendered = nil; timeline.reset(); blur.reset()
         state.mode = "off"; state.frozen = false; state.connected = false; state.position = 0; state.duration = 0
         state.sourceName = "Choose a source"
         DispatchQueue.main.async { self.onFrame?(self.slate, nil) }; publish()
@@ -152,11 +171,13 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         do {
             if !state.frozen {
                 if let movie {
-                    if let image = try movie.frame(at: timeline.position, loop: state.looping) { rendered = try renderer.render(image) }
+                    if let image = try movie.frame(at: timeline.position, loop: state.looping) {
+                        rendered = try renderer.render(blur.apply(to: image, at: now))
+                    }
                     state.position = state.looping ? timeline.position.truncatingRemainder(dividingBy: movie.duration) : min(timeline.position, movie.duration)
                     if !state.looping, timeline.position >= movie.duration { state.frozen = true; timeline.freeze(true) }
                 } else if let liveFrame, now - liveTime < 1 {
-                    rendered = try renderer.render(CIImage(cvPixelBuffer: liveFrame))
+                    rendered = try renderer.render(blur.apply(to: CIImage(cvPixelBuffer: liveFrame), at: now))
                 } else { rendered = slate }
             }
             let frame = rendered ?? slate

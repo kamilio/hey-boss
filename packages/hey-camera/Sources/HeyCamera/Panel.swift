@@ -43,7 +43,8 @@ final class CameraStore: ObservableObject {
     }
     func openMovie() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.movie]; panel.allowsMultipleSelection = false; panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.movie]; panel.allowsMultipleSelection = false
+        panel.canChooseFiles = true; panel.canChooseDirectories = false
         panel.prompt = "Play video"
         panel.begin { [weak self] result in
             if result == .OK, let url = panel.url { self?.engine.play(url) }
@@ -207,6 +208,16 @@ struct CameraPanel: View {
                 Button { store.openMovie() } label: {
                     Label("Open video…", systemImage: "play.rectangle").frame(maxWidth: .infinity)
                 }.buttonStyle(.glass).controlSize(.large).keyboardShortcut("o", modifiers: .command)
+            }
+            Divider().opacity(0.6)
+            VStack(alignment: .leading, spacing: 9) {
+                sectionLabel("BACKGROUND BLUR")
+                Picker("Background blur", selection: Binding(get: { store.state.blur }, set: { store.engine.setBlur($0) })) {
+                    ForEach(BlurLevel.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Background blur level")
+                if store.state.frozen {
+                    Text("Changes apply when you resume.").font(.system(size: 10)).foregroundStyle(.secondary)
+                }
             }
             Divider().opacity(0.6)
             VStack(alignment: .leading, spacing: 10) {

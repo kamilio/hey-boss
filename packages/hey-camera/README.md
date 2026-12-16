@@ -2,7 +2,9 @@
 
 Native macOS 26 liquid-glass controls for a 720p/30 fps virtual camera. Live input,
 freeze/resume, video playback, recording, and **Finish & loop**. Two previews show
-the output and the live camera. No color, lighting, or blur effects. No microphone.
+the output and the live camera. Optional background blur has Soft, Medium, and
+Strong levels, using on-device person segmentation. No color or lighting effects.
+No microphone.
 
 ```sh
 packages/hey-camera/install.sh
@@ -36,10 +38,11 @@ notarization; the build script does not submit anything to Apple.
 flowchart LR
     Camera[Live camera] --> Frame[720p output / frozen frame]
     File[Video file] --> Frame
-    Frame --> Preview[Native output preview]
-    Frame --> Record[H.264 recording]
+    Frame --> Blur[Optional background blur]
+    Blur --> Preview[Native output preview]
+    Blur --> Record[H.264 recording]
     Record -->|Finish & loop| File
-    Frame --> Sink[Camera extension input]
+    Blur --> Sink[Camera extension input]
     Sink --> Calls[Hey Camera in calling apps]
 ```
 

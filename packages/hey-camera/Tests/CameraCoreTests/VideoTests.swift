@@ -66,6 +66,42 @@ final class VideoTests: XCTestCase {
         let buffer = try VideoRenderer().render(color(.blue).transformed(by: CGAffineTransform(translationX: -720, y: 120)))
         XCTAssertEqual(pixel(buffer), [255, 0, 0, 255])
     }
+    func testBackgroundBlurOffLeavesPixelsUntouched() throws {
+        let blur = BackgroundBlur(), image = color(CIColor(red: 0.2, green: 0.4, blue: 0.6))
+        XCTAssertTrue(try blur.apply(to: image, at: 0) === image)
+    }
+    func testBackgroundBlurPreservesForegroundAtEveryLevel() throws {
+        let image = CIFilter(name: "CICheckerboardGenerator", parameters: ["inputWidth": 48])!.outputImage!
+            .cropped(to: CGRect(x: 0, y: 0, width: 1280, height: 720))
+        let renderer = try VideoRenderer(), original = try renderer.render(image)
+        for level in BlurLevel.allCases {
+            let result = try renderer.render(BackgroundBlur.composite(image, mask: color(.white), level: level))
+            for x in stride(from: 50, to: 1230, by: 37) { XCTAssertEqual(pixel(result, x: x), pixel(original, x: x), "\(level)") }
+        }
+    }
+    func testBackgroundBlurLevelsProgressivelyRemoveDetail() throws {
+        let image = CIFilter(name: "CICheckerboardGenerator", parameters: ["inputWidth": 48])!.outputImage!
+            .cropped(to: CGRect(x: 0, y: 0, width: 1280, height: 720))
+        let renderer = try VideoRenderer()
+        var contrasts: [Double] = []
+        for level in BlurLevel.allCases {
+            let result = try renderer.render(BackgroundBlur.composite(image, mask: color(.black), level: level))
+            let values = stride(from: 100, to: 1180, by: 8).map { Double(pixel(result, x: $0, y: 384)[0]) }
+            let mean = values.reduce(0, +) / Double(values.count)
+            contrasts.append(values.reduce(0) { $0 + pow($1 - mean, 2) } / Double(values.count))
+        }
+        XCTAssertGreaterThan(contrasts[0], contrasts[1]); XCTAssertGreaterThan(contrasts[1], contrasts[2])
+        XCTAssertGreaterThan(contrasts[2], contrasts[3])
+    }
+    func testVisionSegmentationRunsAndResets() throws {
+        let blur = BackgroundBlur(); blur.level = .medium
+        let image = color(.blue)
+        let renderer = try VideoRenderer()
+        XCTAssertEqual(CVPixelBufferGetWidth(try renderer.render(blur.apply(to: image, at: 0))), 1280)
+        XCTAssertEqual(CVPixelBufferGetWidth(try renderer.render(blur.apply(to: image, at: 0.01))), 1280)
+        blur.reset()
+        XCTAssertEqual(CVPixelBufferGetWidth(try renderer.render(blur.apply(to: image, at: 1))), 1280)
+    }
     func testPoolBoundsOutstandingFrames() throws {
         let renderer = try VideoRenderer()
         var held: [CVPixelBuffer] = []
