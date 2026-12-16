@@ -697,14 +697,19 @@ fn observation_updates(
 ) -> Result<Vec<ObservationUpdate>> {
     let mut updates = Vec::new();
     let signals = serde_json::to_string(&signal_keys(observation))?;
+    let signal_url = url.trim_end_matches('/');
+    let alias = format!("{signal_url}/");
     for (project, number, mut status) in watch_tasks(db, url)? {
-        let previous = &status["prs"][url];
-        if previous["checked_at"]
-            .as_i64()
-            .is_some_and(|old| old > checked_at)
-        {
+        // Both spellings share signal history, so a late alias response must
+        // not replace the newer head's history and wake already handled work.
+        if [signal_url, alias.as_str()].iter().any(|key| {
+            status["prs"][*key]["checked_at"]
+                .as_i64()
+                .is_some_and(|old| old > checked_at)
+        }) {
             continue;
         }
+        let previous = &status["prs"][url];
         // A trailing slash changes the attached link, not the GitHub event.
         // Read both spellings so existing durable histories remain effective.
         // The first policy identity establishes comparison state; it must not
@@ -1500,6 +1505,59 @@ mod tests {
                     Some(WATCHER)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn trailing_slash_aliases_reject_older_heads_without_repeating_work() {
+        let url = "https://github.com/o/r/pull/1";
+        let alias = "https://github.com/o/r/pull/1/";
+        for (first, second) in [(url, alias), (alias, url)] {
+            let mut f = Fixture::new();
+            f.call(json!({"action":"add_pull_request","number":1,"url":alias,"purpose":"fix"}))
+                .unwrap();
+            f.assign("github").unwrap();
+            let mut observation = hey_gh::watcher::Observation {
+                policy_comparison: None,
+                head: "old-head".into(),
+                blocking: vec!["failure".into()],
+                completed: None,
+                feedback: Vec::new(),
+                evidence: json!({"complete":false}),
+            };
+            f.store
+                .record_github_observation(second, &observation, 100)
+                .unwrap();
+            observation.head = "new-head".into();
+            f.store
+                .record_github_observation(first, &observation, 200)
+                .unwrap();
+            f.assign("github").unwrap();
+            let before = f.call(json!({"action":"view","number":1})).unwrap();
+            observation.head = "old-head".into();
+            f.store
+                .record_github_observation(second, &observation, 150)
+                .unwrap();
+            observation.head = "new-head".into();
+            f.store
+                .record_github_observation(first, &observation, 201)
+                .unwrap();
+            let after = f.call(json!({"action":"view","number":1})).unwrap();
+            assert_eq!(after["issue"]["assignee"], WATCHER);
+            assert_eq!(after["issue"]["version"], before["issue"]["version"]);
+            assert_eq!(after["comments"], before["comments"]);
+            assert_eq!(
+                after["issue"]["github_status"],
+                before["issue"]["github_status"]
+            );
+            observation.blocking.push("new-failure".into());
+            f.store
+                .record_github_observation(second, &observation, 300)
+                .unwrap();
+            let changed = f.call(json!({"action":"view","number":1})).unwrap();
+            assert!(changed["issue"]["assignee"].is_null());
+            f.call(json!({"action":"claim","number":1,"force":false}))
+                .unwrap();
         }
     }
 
