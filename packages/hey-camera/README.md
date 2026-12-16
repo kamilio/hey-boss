@@ -50,6 +50,13 @@ returns OBS's built-in off graphic. The signed OBS driver has no configurable
 placeholder. OBS Virtual Camera is excluded from Hey Camera's input menu
 to prevent a feedback loop.
 
+Automatic Go live when another app starts using OBS is not implemented. With the
+stock extension, `DeviceIsRunningSomewhere` also counts Hey Camera's standby sink,
+while `AVCaptureDevice.isInUseByAnotherApplication` stayed false during independent
+capture tests, including KVO observation. Device notifications exposed configuration
+locks, not source-client start/stop. OBS keeps its source-client counter private;
+reliable call-triggered activation needs a driver that exposes consumer activity.
+
 ```sh
 hey-camera status
 # Quit the panel before this test:
