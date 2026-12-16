@@ -251,6 +251,7 @@ final class VideoTests: XCTestCase {
     @MainActor
     func testEngineRecordAndLoopUsesSavedOutput() async throws {
         let url = try await fixture(), engine = CameraEngine()
+        engine.setBlur(.soft)
         _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" && $0.position > 0.1 })
         _ = try await waitForState(engine, action: { engine.record() }, matching: { $0.recording && $0.elapsed > 0.3 })
         let loop = try await waitForState(engine, action: { engine.recordAndLoop() }, matching: {
@@ -259,6 +260,7 @@ final class VideoTests: XCTestCase {
         let saved = try XCTUnwrap(loop.lastRecording)
         defer { try? FileManager.default.removeItem(at: saved) }
         XCTAssertTrue(loop.looping); XCTAssertFalse(loop.recording)
+        XCTAssertEqual(loop.blur, .off, "A recording already contains the chosen blur")
         let movie = try await Movie.open(saved)
         XCTAssertGreaterThan(movie.duration, 0.2)
         XCTAssertNotNil(try movie.frame(at: 0.1, loop: true))
@@ -290,5 +292,15 @@ final class VideoTests: XCTestCase {
         engine.onState = { if $0.mode != "off" { remainsOff.fulfill() } }
         await fulfillment(of: [remainsOff], timeout: 0.5)
         engine.onState = nil
+    }
+
+    @MainActor
+    func testEngineCanResumeAfterEndOfNonLoopingMovie() async throws {
+        let url = try await fixture(), engine = CameraEngine()
+        engine.setLoop(false)
+        _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.frozen && $0.position >= $0.duration })
+        let restarted = try await waitForState(engine, action: { engine.freeze() }, matching: { !$0.frozen && $0.position < $0.duration })
+        XCTAssertEqual(restarted.mode, "video")
+        _ = try await waitForState(engine, action: { engine.stop() }, matching: { $0.mode == "off" })
     }
 }

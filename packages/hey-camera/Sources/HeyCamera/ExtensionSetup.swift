@@ -1,20 +1,9 @@
 import AppKit
 import CameraCore
-import Security
 import SystemExtensions
 
 final class ExtensionSetup: NSObject, OSSystemExtensionRequestDelegate {
     func run(activate: Bool) {
-        var code: SecCode?
-        var staticCode: SecStaticCode?
-        var information: CFDictionary?
-        SecCodeCopySelf([], &code)
-        if let code { SecCodeCopyStaticCode(code, [], &staticCode) }
-        if let staticCode { SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &information) }
-        guard let info = information as? [String: Any], info[kSecCodeInfoTeamIdentifier as String] != nil else {
-            fputs("Hey Camera needs an Apple Developer signing identity before macOS can activate its camera extension. Build with CAMERA_SIGN_IDENTITY, install the signed app in /Applications, then run hey-camera install-extension.\n", stderr)
-            exit(1)
-        }
         guard Bundle.main.bundleURL.path.hasPrefix("/Applications/") else {
             fputs("Install Hey Camera.app in /Applications before activating the camera extension.\n", stderr); exit(1)
         }
@@ -35,6 +24,7 @@ final class ExtensionSetup: NSObject, OSSystemExtensionRequestDelegate {
         exit(0)
     }
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
-        fputs("Camera extension: \(error.localizedDescription)\n", stderr); exit(1)
+        let error = error as NSError
+        fputs("Camera extension: \(error.localizedDescription) (\(error.domain) \(error.code))\n", stderr); exit(1)
     }
 }

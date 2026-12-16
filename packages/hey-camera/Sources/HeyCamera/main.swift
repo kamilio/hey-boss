@@ -68,6 +68,7 @@ case "--help", "-h":
     hey-camera play PATH               Play a video
     hey-camera devices                 List camera inputs
     hey-camera status                  Check virtual-camera availability
+    hey-camera verify-camera           Test the activated extension end to end
     hey-camera install-extension       Activate the signed camera extension
     hey-camera remove-extension        Deactivate the camera extension
 
@@ -84,8 +85,22 @@ case "install-extension", "remove-extension":
     let setup = ExtensionSetup()
     setup.run(activate: command == "install-extension")
     withExtendedLifetime(setup) { RunLoop.main.run() }
+case "verify-camera":
+    let check = CameraCheck()
+    check.run()
+    withExtendedLifetime(check) { RunLoop.main.run() }
 case "open", "play":
     if command == "play", arguments.count != 2 { fputs("Usage: hey-camera play PATH\n", stderr); exit(2) }
+    if let existing = NSRunningApplication.runningApplications(withBundleIdentifier: CameraVideo.appID)
+        .first(where: { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }), let url = existing.bundleURL {
+        if command == "play" {
+            NSWorkspace.shared.open([URL(fileURLWithPath: arguments[1])], withApplicationAt: url, configuration: .init()) { _, error in
+                if let error { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
+                exit(0)
+            }
+            RunLoop.main.run()
+        } else { existing.activate(); exit(0) }
+    }
     let app = NSApplication.shared
     let delegate = CameraApp()
     if command == "play" { delegate.initialMovie = URL(fileURLWithPath: arguments[1]) }

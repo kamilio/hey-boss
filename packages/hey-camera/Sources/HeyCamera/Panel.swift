@@ -100,7 +100,7 @@ struct CameraPanel: View {
             }
             footer
         }
-        .padding(24).padding(.top, 18)
+        .padding(24).padding(.top, 2)
         .frame(minWidth: 900, minHeight: 595)
         .tint(CameraDesign.accent)
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
@@ -195,8 +195,8 @@ struct CameraPanel: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            VStack(alignment: .leading, spacing: 11) {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 9) {
                 sectionLabel("SOURCE")
                 Picker("Camera", selection: $store.selectedDevice) {
                     if store.devices.isEmpty { Text("No cameras connected").tag("") }
@@ -222,9 +222,9 @@ struct CameraPanel: View {
             Divider().opacity(0.6)
             VStack(alignment: .leading, spacing: 10) {
                 sectionLabel("RECORD & LOOP")
-                Text("Capture a moment.\nKeep it rolling.").font(.system(size: 15, weight: .medium)).lineSpacing(3)
-                Text(store.state.recording ? "Recording the output · \(clock(store.state.elapsed))" : "Record your output, then play it on repeat.")
-                    .font(.system(size: 11)).foregroundStyle(.secondary).lineSpacing(3)
+                if store.state.recording {
+                    Text("Recording · \(clock(store.state.elapsed))").font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+                }
                 Button { store.engine.recordAndLoop() } label: {
                     Label("Finish & loop", systemImage: "repeat").frame(maxWidth: .infinity)
                 }.buttonStyle(.glass).disabled(!store.state.recording || store.state.saving).controlSize(.large)
@@ -241,7 +241,7 @@ struct CameraPanel: View {
             if store.state.mode == "live" {
                 VStack(alignment: .leading, spacing: 8) {
                     sectionLabel("LIVE INPUT")
-                    VideoPreview(feed: store.input).aspectRatio(16 / 9, contentMode: .fit)
+                    VideoPreview(feed: store.input).frame(height: 112)
                         .clipShape(RoundedRectangle(cornerRadius: 10)).accessibilityLabel("Live input preview")
                 }
             }

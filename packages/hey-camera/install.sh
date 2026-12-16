@@ -18,6 +18,3 @@ fi
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$destination/Contents/MacOS/hey-camera" "$HOME/.local/bin/hey-camera"
 printf 'Installed %s\nRun hey-camera to open the panel.\n' "$destination"
-if [ "${CAMERA_SIGN_IDENTITY:--}" != "-" ]; then
-  "$destination/Contents/MacOS/hey-camera" install-extension
-fi
