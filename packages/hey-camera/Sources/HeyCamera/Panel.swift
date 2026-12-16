@@ -83,6 +83,8 @@ struct VideoPreview: NSViewRepresentable {
 struct CameraPanel: View {
     @ObservedObject var store: CameraStore
     @State private var showSetup = false
+    @State private var showSettings = false
+    @State private var showLibrary = false
     private var active: Bool { store.state.mode != "off" }
     private var status: String { store.state.frozen ? "FROZEN" : store.state.mode == "video" ? (store.state.looping ? "LOOPING" : "PLAYING") : active ? "LIVE" : "STANDBY" }
     private var statusColor: Color { store.state.frozen ? .orange : active ? .mint : .secondary }
@@ -116,6 +118,7 @@ struct CameraPanel: View {
         .alert("Hey Camera", isPresented: Binding(get: { store.state.error != nil }, set: { if !$0 { store.engine.clearError() } })) {
             Button("OK", role: .cancel) { store.engine.clearError() }
         } message: { Text(store.state.error ?? "") }
+        .sheet(isPresented: $showLibrary) { SavedLoopsView(store: store) }
         .sheet(isPresented: $showSetup) {
             VStack(alignment: .leading, spacing: 16) {
                 Label("Use Hey Camera in calls", systemImage: "video.badge.checkmark").font(.title2.weight(.semibold))
@@ -134,6 +137,19 @@ struct CameraPanel: View {
                 Text("Your camera. On your terms.").font(.system(size: 12)).foregroundStyle(.secondary)
             }
             Spacer()
+            Button { showSettings.toggle() } label: { Image(systemName: "gearshape").frame(width: 22, height: 22) }
+                .buttonStyle(.glass).help("Settings").accessibilityLabel("Settings")
+                .popover(isPresented: $showSettings) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Background blur").font(.headline)
+                        Picker("Background blur", selection: Binding(get: { store.state.blur }, set: { store.engine.setBlur($0) })) {
+                            ForEach(BlurLevel.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }.pickerStyle(.segmented).labelsHidden()
+                        Text("Applied to live camera and imported videos. Saved takes keep their recorded appearance.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if store.state.frozen { Text("Changes apply when you resume.").font(.caption).foregroundStyle(.secondary) }
+                    }.padding(20).frame(width: 310)
+                }
             HStack(spacing: 7) {
                 Circle().fill(statusColor).frame(width: 6, height: 6)
                 Text(status).font(.system(size: 10, weight: .semibold, design: .monospaced)).tracking(1.2)
@@ -193,8 +209,11 @@ struct CameraPanel: View {
                 Text("Resume blends back to live.").font(.system(size: 11)).foregroundStyle(.secondary)
             }
             Spacer(minLength: 0)
-            Button { store.engine.stop() } label: { Image(systemName: "stop.fill").frame(width: 20) }
-                .buttonStyle(.glass).disabled(!active).help("Turn camera off").accessibilityLabel("Turn camera off")
+            if store.state.mode == "video" {
+                Button { store.engine.stop() } label: {
+                    Label(store.state.looping ? "Stop loop" : "Stop video", systemImage: "stop.fill")
+                }.buttonStyle(.glass).help("Stop playback and send a black screen")
+            }
         }.controlSize(.large)
     }
 
@@ -202,32 +221,28 @@ struct CameraPanel: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 9) {
                 sectionLabel("SOURCE")
-                Picker("Camera", selection: $store.selectedDevice) {
+                Picker("Camera", selection: Binding(get: { store.selectedDevice }, set: { id in
+                    store.selectedDevice = id
+                    if store.state.mode == "live" { store.engine.live(deviceID: id) }
+                })) {
                     if store.devices.isEmpty { Text("No cameras connected").tag("") }
                     ForEach(store.devices, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
                 }.labelsHidden().frame(maxWidth: .infinity).accessibilityLabel("Camera source")
-                Button { store.engine.live(deviceID: store.selectedDevice) } label: {
-                    Label(store.state.mode == "video" ? "Back to live" : "Go live", systemImage: "video.fill").frame(maxWidth: .infinity)
-                }.buttonStyle(.glass).disabled(store.selectedDevice.isEmpty).controlSize(.large)
+                Button { if active { store.engine.stop() } else { store.engine.live(deviceID: store.selectedDevice) } } label: {
+                    Label(active ? "Disable" : "Go live", systemImage: active ? "video.slash.fill" : "video.fill").frame(maxWidth: .infinity)
+                }.buttonStyle(.glass).disabled(!active && store.selectedDevice.isEmpty).controlSize(.large)
                 Button { store.openMovie() } label: {
                     Label("Open video…", systemImage: "play.rectangle").frame(maxWidth: .infinity)
                 }.buttonStyle(.glass).controlSize(.large).keyboardShortcut("o", modifiers: .command)
             }
             Divider().opacity(0.6)
-            VStack(alignment: .leading, spacing: 9) {
-                sectionLabel("BACKGROUND BLUR")
-                Picker("Background blur", selection: Binding(get: { store.state.blur }, set: { store.engine.setBlur($0) })) {
-                    ForEach(BlurLevel.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).labelsHidden().accessibilityLabel("Background blur level")
-                if store.state.frozen {
-                    Text("Changes apply when you resume.").font(.system(size: 10)).foregroundStyle(.secondary)
-                }
-            }
             VStack(alignment: .leading, spacing: 10) {
-                sectionLabel(store.state.recording ? "RECORDING" : "MAKE A LOOP")
+                sectionLabel(store.state.recording ? "RECORDING LIVE CAMERA" : "NEW TAKE")
                 if store.state.recording {
                     Label(clock(store.state.elapsed), systemImage: "record.circle.fill")
                         .font(.system(size: 19, weight: .medium, design: .monospaced)).foregroundStyle(.red)
+                    Text(store.state.frozen ? "Recording the frozen frame · Resume to capture movement." : store.state.sourceName)
+                        .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     Button { store.engine.recordAndLoop() } label: {
                         Label("Finish & loop", systemImage: "repeat").frame(maxWidth: .infinity)
                     }.buttonStyle(.glassProminent).controlSize(.large)
@@ -236,24 +251,33 @@ struct CameraPanel: View {
                 } else if store.state.saving {
                     ProgressView("Preparing your recording…").controlSize(.small).font(.caption)
                 } else {
-                    Button { store.engine.record() } label: {
-                        Label("Record a loop", systemImage: "record.circle").frame(maxWidth: .infinity)
-                    }.buttonStyle(.glass).disabled(!active).controlSize(.large).keyboardShortcut("r", modifiers: .command)
-                    Text(active ? "Record a moment, then play it on repeat." : "Go live or open a video to record.")
-                        .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    if let url = store.state.lastRecording {
-                        Divider().opacity(0.5)
-                        HStack {
-                            Button { store.engine.setLoop(true); store.engine.play(url) } label: {
-                                Label("Last recording", systemImage: "play.fill")
-                            }.buttonStyle(.link)
-                            Spacer()
-                            Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: { Image(systemName: "folder") }
-                                .buttonStyle(.plain).help("Show recording in Finder").accessibilityLabel("Show recording in Finder")
-                        }.font(.system(size: 11))
+                    if store.state.mode == "video" {
+                        Button { store.engine.live(deviceID: store.selectedDevice) } label: {
+                            Label("Back to live to record", systemImage: "video.fill").frame(maxWidth: .infinity)
+                        }.buttonStyle(.glass).disabled(store.selectedDevice.isEmpty).controlSize(.large)
+                        Text("New takes record your live camera. Returning live also changes what your call sees.")
+                            .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Button { store.engine.record() } label: {
+                            Label("Record live camera", systemImage: "record.circle").frame(maxWidth: .infinity)
+                        }.buttonStyle(.glass).disabled(store.state.mode != "live" || store.state.frozen || store.state.preparing)
+                            .controlSize(.large).keyboardShortcut("r", modifiers: .command)
+                        Text(store.state.frozen ? "Resume before recording a new take." : active ? "Capture 15–30 seconds of relaxed movement for a more natural loop." : "Go live to record a new take.")
+                            .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }.padding(14).background(CameraDesign.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
+            Button { showLibrary = true } label: {
+                Label("Saved loops…", systemImage: "square.stack").frame(maxWidth: .infinity)
+            }.buttonStyle(.glass).controlSize(.large)
+            if store.state.preparing {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Finding a smooth join…").font(.caption)
+                    Spacer(minLength: 0)
+                    Button("Cancel") { store.engine.cancelPreparation() }.buttonStyle(.link).font(.caption)
+                }
+            }
             if store.state.mode == "live" {
                 VStack(alignment: .leading, spacing: 8) {
                     sectionLabel("LIVE INPUT")
@@ -299,5 +323,80 @@ struct CameraPanel: View {
     private func clock(_ seconds: Double) -> String {
         let value = max(0, Int(seconds))
         return String(format: "%d:%02d", value / 60, value % 60)
+    }
+}
+
+struct SavedLoopsView: View {
+    @ObservedObject var store: CameraStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var recordings: [URL] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Saved loops").font(.title2.weight(.semibold))
+                Spacer()
+                Button("Done") { dismiss() }.buttonStyle(.glass)
+            }
+            Text("Your takes stay here between meetings. Playing one replaces the current output.")
+                .font(.callout).foregroundStyle(.secondary)
+            if recordings.isEmpty {
+                ContentUnavailableView("No saved takes yet", systemImage: "record.circle", description: Text("Go live and record a take to keep it here."))
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(recordings, id: \.self) { url in
+                            SavedLoopRow(url: url, current: store.state.sourceURL == url) {
+                                store.engine.play(url, loop: true); dismiss()
+                            }
+                        }
+                    }
+                }
+            }
+            Button("Open recordings folder") { NSWorkspace.shared.open(RecordedLoops.directory) }
+                .buttonStyle(.link).font(.caption)
+        }.padding(24).frame(width: 620, height: 470).tint(CameraDesign.accent)
+            .onAppear { recordings = RecordedLoops.recordings() }
+            .onChange(of: store.state.lastRecording) { recordings = RecordedLoops.recordings() }
+    }
+}
+
+private struct SavedLoopRow: View {
+    let url: URL
+    let current: Bool
+    let play: () -> Void
+    @State private var thumbnail: CGImage?
+    @State private var duration: Double?
+    @State private var failed = false
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                Color.black
+                if let thumbnail { Image(decorative: thumbnail, scale: 1).resizable().scaledToFit() }
+                else { Image(systemName: "film").foregroundStyle(.secondary) }
+            }.frame(width: 112, height: 63).clipShape(RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 5) {
+                Text(url.deletingPathExtension().lastPathComponent).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                Text(failed ? "Could not read this take" : duration.map { "\(Int($0 / 60)):\(String(format: "%02d", Int($0) % 60))\(current ? " · Playing" : "")" } ?? "Loading…")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Button(action: play) { Label("Play", systemImage: "play.fill") }.buttonStyle(.glass).disabled(failed || duration == nil)
+            Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: { Image(systemName: "folder") }
+                .buttonStyle(.plain).help("Show in Finder").accessibilityLabel("Show \(url.lastPathComponent) in Finder")
+        }.padding(10).background(CameraDesign.accent.opacity(current ? 0.1 : 0.04), in: RoundedRectangle(cornerRadius: 12))
+            .task(id: url) {
+                do {
+                    let asset = AVURLAsset(url: url)
+                    let seconds = try await asset.load(.duration).seconds
+                    guard seconds.isFinite, seconds > 0 else { throw CameraError("Empty take") }
+                    let generator = AVAssetImageGenerator(asset: asset)
+                    generator.appliesPreferredTrackTransform = true; generator.maximumSize = CGSize(width: 224, height: 126)
+                    let image = try await generator.image(at: .zero).image
+                    try Task.checkCancellation()
+                    duration = seconds; thumbnail = image
+                } catch { if !Task.isCancelled { failed = true } }
+            }
     }
 }

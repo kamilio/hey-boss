@@ -9,6 +9,7 @@ public struct Timeline {
     public init() {}
     public mutating func reset() { position = 0; previous = nil; frozen = false }
     public mutating func freeze(_ value: Bool) { frozen = value; previous = nil }
+    public mutating func seek(to seconds: Double) { position = max(0, seconds); previous = nil }
     public mutating func advance(to hostSeconds: Double) {
         if let previous, !frozen { position += max(0, hostSeconds - previous) }
         previous = hostSeconds

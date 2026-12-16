@@ -12,12 +12,16 @@ hey-camera
 hey-camera play ~/Movies/clip.mov
 ```
 
-Space freezes/resumes; ⌘R records/saves; ⌘O opens a video. **Record a loop** becomes
+Space freezes/resumes; ⌘R records/saves; ⌘O opens a video. **Record live camera** becomes
 **Finish & loop** while recording; **Save without looping** keeps a normal movie.
-**Back to live** returns from a loop to the selected camera. The last recording
-remains available after reopening the app. Dropping a movie onto the
+New takes require live camera input: playback cannot be recorded again.
+**Back to live to record** switches the call output to the selected camera.
+**Saved loops** keeps all completed takes available across restarts, with previews,
+durations, playback, and Finder access. **Stop loop** and **Disable** send black;
+Go live becomes Disable while active. Background blur lives in Settings and
+saved takes keep their recorded appearance. Dropping a movie onto the
 panel also plays it. Recordings go to `~/Movies/Hey Camera`. Stopping or quitting
-finishes the recording. Video keeps its aspect ratio, with black bars when needed.
+finishes the recording. Switching sources also saves the current take before\nreplacing it. In-progress files stay hidden until finalized. Video keeps its aspect ratio, with black bars when needed.
 Freeze holds the exact output while the live-input preview keeps moving. Resuming
 live input dissolves into the current frame over 250 ms, with a smooth start and
 finish. Video files resume from their paused playhead. No motion interpolation;
@@ -101,7 +105,7 @@ flowchart LR
     File[Video file] --> Frame
     Frame --> Blur[Optional background blur]
     Resume --> Preview[Native output preview]
-    Resume --> Record[H.264 recording]
+    Resume -->|Live recording only| Record[H.264 recording]
     Record -->|Finish & loop| File
     Blur --> Resume[Freeze / smooth live resume]
     Resume --> Sink[OBS Virtual Camera input]
@@ -165,10 +169,24 @@ macOS 26.4.1, 60 warmed samples: fast/balanced/accurate segmentation medians wer
 with p95 14.6/22.6/15.4 ms. This is a single-image motion simulation, not a
 guarantee for every camera or system load. The 30 fps frame budget is 33.3 ms.
 
-Infinite repeat is implemented. Seamless-loop synthesis is a separate step:
 [Video Textures](https://www.microsoft.com/en-us/research/publication/video-textures/)
-finds transitions between similar frames to produce indefinite motion. For webcam
-clips, a practical next step is to match beginning/end frames using appearance
-and motion, then crossfade a few frames at the join. Optical-flow interpolation
-can hide larger jumps but adds cost and can distort faces/hands. Current looping
-preserves every recorded frame and does not claim to hide the join.
+inspires the bounded join search: compare small grayscale images and signed motion
+near both ends, favor the center, and penalize trimming. The search considers the
+first/last 10%, capped at three seconds, then refines near the best match. A 200 ms
+eased overlap blends moving frames; short takes use a shorter overlap. A new lap
+begins after the already-blended head. Record 15–30 seconds of relaxed movement
+for more variety. Large pose differences can still briefly double during the join;
+this does not synthesize new motion or guarantee an invisible seam.
+
+Analysis runs away from the delivery queue and caches boundaries by file path,
+size, and modification time. Cancel or Disable supersedes pending work. If image
+analysis fails, playable footage falls back to a short dissolve. Two bounded
+readers overlap; the outgoing reader prepares the next lap on a separate queue.
+Both source frames blend into one output buffer. Freeze holds the playback clock
+and dissolve progress; turning repeat off finishes the current lap.
+
+On the same M5 Pro, two existing 7 s and 28 s recordings prepared in 1.4–2.4 s;
+cached opening took 61–90 ms. Decoding plus 720p rendering over three accelerated
+laps had p95 below 2.1 ms, with observed seam frames below 1.8 ms. The 28 s take
+retained a 27.73 s repeat period. These measurements exclude capture and OBS
+transport and vary with footage and system load.

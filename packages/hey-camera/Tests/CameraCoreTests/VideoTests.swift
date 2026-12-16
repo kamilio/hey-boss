@@ -1,5 +1,5 @@
 import AVFoundation
-import CameraCore
+@testable import CameraCore
 import CameraExtension
 import CoreImage
 import CoreMediaIO
@@ -13,7 +13,13 @@ final class VideoTests: XCTestCase {
             .deletingLastPathComponent().appendingPathComponent(".checks/\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
-    override func tearDownWithError() throws { try FileManager.default.removeItem(at: directory) }
+    override func tearDownWithError() throws {
+        for url in (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [] {
+            try? FileManager.default.removeItem(at: LoopPlan.cacheURL(for: url))
+        }
+        try FileManager.default.removeItem(at: directory)
+    }
+
 
     func color(_ color: CIColor, width: Int = CameraVideo.width, height: Int = CameraVideo.height) -> CIImage {
         CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
@@ -28,14 +34,14 @@ final class VideoTests: XCTestCase {
     func finish(_ recorder: Recorder) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in recorder.finish { continuation.resume(with: $0) } }
     }
-    func fixture() async throws -> URL {
+    func fixture(frameRate: Int32 = 30, frames: Int = 30) async throws -> URL {
         let renderer = try VideoRenderer()
         let red = try renderer.render(color(.red)), blue = try renderer.render(color(.blue))
         let recorder = try Recorder(url: directory.appendingPathComponent("clip.mov"))
-        for index in 0..<30 {
+        for index in 0..<frames {
             let count = recorder.frameCount
             for _ in 0..<100 {
-                try recorder.append(index < 15 ? red : blue, at: CMTime(value: Int64(index), timescale: 30))
+                try recorder.append(index < frames / 2 ? red : blue, at: CMTime(value: Int64(index), timescale: frameRate))
                 if recorder.frameCount > count { break }
                 try await Task.sleep(for: .milliseconds(3))
             }
@@ -200,8 +206,10 @@ final class VideoTests: XCTestCase {
     func testRepeatedLoopsStayPlayable() async throws {
         let movie = try await Movie.open(fixture())
         for loop in 0..<30 {
-            XCTAssertNotNil(try movie.frame(at: Double(loop) + 0.1, loop: true))
-            XCTAssertNotNil(try movie.frame(at: Double(loop) + 0.9, loop: true))
+            XCTAssertNotNil(try movie.frame(at: Double(loop) * movie.loopDuration + 0.1, loop: true))
+            XCTAssertNotNil(try movie.frame(at: Double(loop) * movie.loopDuration + movie.loopDuration - 0.01, loop: true))
+            try await Task.sleep(for: .milliseconds(15))
+
         }
     }
     func testEmptyRecordingFailsAndDeletesFile() async throws {
@@ -244,8 +252,15 @@ final class VideoTests: XCTestCase {
         }
     }
 
+    // Feed known movie pixels through the live recording lifecycle without camera permission.
+    func recordFixture(_ engine: CameraEngine) {
+        engine.queue.async { engine.state.mode = "live" }
+        engine.record()
+    }
+
     @MainActor
-    func waitForState(_ engine: CameraEngine, action: () -> Void, matching predicate: @escaping (CameraState) -> Bool) async throws -> CameraState {
+    func waitForState
+(_ engine: CameraEngine, action: () -> Void, matching predicate: @escaping (CameraState) -> Bool) async throws -> CameraState {
         let ready = expectation(description: "Engine reaches expected state")
         var result: CameraState?
         engine.onState = { value in
@@ -324,14 +339,14 @@ final class VideoTests: XCTestCase {
         let url = try await fixture(), engine = CameraEngine(camera: nil)
         engine.setBlur(.soft)
         _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" && $0.position > 0.1 })
-        _ = try await waitForState(engine, action: { engine.record() }, matching: { $0.recording && $0.elapsed > 0.3 })
+        _ = try await waitForState(engine, action: { recordFixture(engine) }, matching: { $0.recording && $0.elapsed > 0.3 })
         let loop = try await waitForState(engine, action: { engine.recordAndLoop() }, matching: {
             $0.lastRecording != nil && $0.sourceName != "clip" && $0.mode == "video" && !$0.saving
         })
         let saved = try XCTUnwrap(loop.lastRecording)
-        defer { try? FileManager.default.removeItem(at: saved) }
+        defer { try? FileManager.default.removeItem(at: saved); try? FileManager.default.removeItem(at: LoopPlan.cacheURL(for: saved)) }
         XCTAssertTrue(loop.looping); XCTAssertFalse(loop.recording)
-        XCTAssertEqual(loop.blur, .off, "A recording already contains the chosen blur")
+        XCTAssertEqual(loop.blur, .soft, "Playing a saved take preserves the live blur preference"); XCTAssertTrue(loop.recordedSource)
         let movie = try await Movie.open(saved)
         XCTAssertGreaterThan(movie.duration, 0.2)
         XCTAssertNotNil(try movie.frame(at: 0.1, loop: true))
@@ -342,14 +357,14 @@ final class VideoTests: XCTestCase {
     func testEngineQuitFinishesRecording() async throws {
         let url = try await fixture(), engine = CameraEngine(camera: nil)
         _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" && $0.position > 0.1 })
-        _ = try await waitForState(engine, action: { engine.record() }, matching: { $0.recording && $0.elapsed > 0.2 })
+        _ = try await waitForState(engine, action: { recordFixture(engine) }, matching: { $0.recording && $0.elapsed > 0.2 })
         var saved: URL?
         engine.onState = { if let url = $0.lastRecording { saved = url } }
         let stopped = expectation(description: "Quit waits for file finalization")
         engine.shutdown { stopped.fulfill() }
         await fulfillment(of: [stopped], timeout: 5)
         let recording = try XCTUnwrap(saved)
-        defer { try? FileManager.default.removeItem(at: recording) }
+        defer { try? FileManager.default.removeItem(at: recording); try? FileManager.default.removeItem(at: LoopPlan.cacheURL(for: recording)) }
         let movie = try await Movie.open(recording)
         XCTAssertGreaterThan(movie.duration, 0)
     }
@@ -373,5 +388,136 @@ final class VideoTests: XCTestCase {
         let restarted = try await waitForState(engine, action: { engine.freeze() }, matching: { !$0.frozen && $0.position < $0.duration })
         XCTAssertEqual(restarted.mode, "video")
         _ = try await waitForState(engine, action: { engine.stop() }, matching: { $0.mode == "off" })
+    }
+    func testLoopJoinBlendsAndAdvancesIntoHead() async throws {
+        let movie = try await Movie.open(fixture()), renderer = try VideoRenderer()
+        let middle = movie.loopDuration - movie.loopPlan.overlap / 2
+        let blended = pixel(try renderer.render(try XCTUnwrap(movie.frame(at: middle, loop: true))))
+        XCTAssertGreaterThan(blended[0], 80); XCTAssertGreaterThan(blended[2], 80)
+        let repeated = pixel(try renderer.render(try XCTUnwrap(movie.frame(at: middle, loop: true))))
+        XCTAssertEqual(blended, repeated, "A held playhead must hold dissolve progress")
+        let next = pixel(try renderer.render(try XCTUnwrap(movie.frame(at: movie.loopDuration + 0.01, loop: true))))
+        XCTAssertGreaterThan(next[2], 240); XCTAssertLessThan(next[0], 10)
+        XCTAssertEqual(movie.sourceTime(at: movie.loopDuration * 8 + 0.2, loop: true), movie.loopPlan.start + movie.loopPlan.overlap + 0.2, accuracy: 0.001)
+    }
+
+    func testLoopMatcherPreservesLongTakesAndMatchesMotion() {
+        func sample(_ time: Double, _ value: Float) -> LoopPlan.Sample {
+            LoopPlan.Sample(time: time, pixels: Array(repeating: value, count: 64 * 36))
+        }
+        let head = [sample(0, 0.2), sample(0.1, 0.4), sample(0.2, 0.6)]
+        let tail = [sample(27, 0.6), sample(27.1, 0.4), sample(27.2, 0.2), sample(29.7, 0.2), sample(29.8, 0.4), sample(29.9, 0.6)]
+        let plan = LoopPlan.choose(head: head, tail: tail, duration: 30)
+        XCTAssertEqual(plan?.start, 0); XCTAssertEqual(plan?.end ?? 0, 29.9, accuracy: 0.001)
+        XCTAssertGreaterThan(plan?.duration ?? 0, 29)
+    }
+
+    func testSavedLibraryFindsOnlyNonemptyMoviesAndSurvivesRescan() throws {
+        let saved = directory.appendingPathComponent("take.mov")
+        try Data([1, 2, 3]).write(to: saved)
+        try Data().write(to: directory.appendingPathComponent("empty.mov"))
+        try Data([1]).write(to: directory.appendingPathComponent(".pending.mov"))
+        try Data([1]).write(to: directory.appendingPathComponent("notes.txt"))
+        XCTAssertEqual(RecordedLoops.recordings(in: directory), [saved])
+        XCTAssertEqual(RecordedLoops.recordings(in: directory), [saved])
+        XCTAssertFalse(RecordedLoops.contains(saved))
+        XCTAssertTrue(RecordedLoops.contains(RecordedLoops.directory.appendingPathComponent("take.mov")))
+    }
+
+    @MainActor
+    func testRecordingPlaybackIsRejected() async throws {
+        let engine = CameraEngine(camera: nil), url = try await fixture()
+        _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" })
+        let rejected = try await waitForState(engine, action: { engine.record() }, matching: { $0.error != nil })
+        XCTAssertFalse(rejected.recording); XCTAssertFalse(rejected.saving)
+        XCTAssertTrue(rejected.error?.contains("Go live") == true)
+        _ = try await waitForState(engine, action: { engine.stop() }, matching: { $0.mode == "off" })
+    }
+
+    @MainActor
+    func testDisableWinsOverFinishAndLoop() async throws {
+        let engine = CameraEngine(camera: nil), url = try await fixture()
+        _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" })
+        _ = try await waitForState(engine, action: { recordFixture(engine) }, matching: { $0.recording && $0.elapsed > 0.2 })
+        let saved = try await waitForState(engine, action: { engine.recordAndLoop(); engine.stop() }, matching: { $0.mode == "off" && !$0.saving && $0.lastRecording != nil })
+        let recording = try XCTUnwrap(saved.lastRecording)
+        defer { try? FileManager.default.removeItem(at: recording); try? FileManager.default.removeItem(at: LoopPlan.cacheURL(for: recording)) }
+        let remainsOff = expectation(description: "Finalized recording cannot restart disabled output"); remainsOff.isInverted = true
+        engine.onState = { if $0.mode != "off" || $0.preparing { remainsOff.fulfill() } }
+        await fulfillment(of: [remainsOff], timeout: 0.5)
+        engine.onState = nil
+    }
+
+    @MainActor
+    func testValidSourceSwitchFinishesRecording() async throws {
+        let engine = CameraEngine(camera: nil), url = try await fixture()
+        let other = directory.appendingPathComponent("other.mov"); try FileManager.default.copyItem(at: url, to: other)
+        _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" })
+        _ = try await waitForState(engine, action: { recordFixture(engine) }, matching: { $0.recording && $0.elapsed > 0.2 })
+        let saved = try await waitForState(engine, action: { engine.play(other) }, matching: { $0.sourceURL == other && !$0.recording && !$0.saving && $0.lastRecording != nil })
+        let recording = try XCTUnwrap(saved.lastRecording)
+        defer { try? FileManager.default.removeItem(at: recording) }
+        _ = try await waitForState(engine, action: { engine.stop() }, matching: { $0.mode == "off" })
+    }
+
+    @MainActor
+    func testTurningRepeatOffAfterSeveralLapsFinishesCurrentLap() async throws {
+        let engine = CameraEngine(camera: nil), url = try await fixture()
+        _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" })
+        try await Task.sleep(for: .milliseconds(2850))
+        let state = try await waitForState(engine, action: { engine.setLoop(false) }, matching: { !$0.looping })
+        XCTAssertFalse(state.frozen); XCTAssertLessThan(state.position, state.duration)
+        _ = try await waitForState(engine, action: {}, matching: { $0.frozen && $0.position >= $0.duration })
+        let restarted = try await waitForState(engine, action: { engine.setLoop(true) }, matching: { $0.looping && !$0.frozen })
+        XCTAssertEqual(restarted.mode, "video")
+        _ = try await waitForState(engine, action: { engine.stop() }, matching: { $0.mode == "off" })
+    }
+    @MainActor
+    func testFinishAndLoopSupersedesAnAlreadyPreparingMovie() async throws {
+        let engine = CameraEngine(camera: nil), url = try await fixture()
+        let other = directory.appendingPathComponent("other.mov"); try FileManager.default.copyItem(at: url, to: other)
+        _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" })
+        _ = try await waitForState(engine, action: { recordFixture(engine) }, matching: { $0.recording && $0.elapsed > 0.2 })
+        let final = try await waitForState(engine, action: { engine.play(other); engine.recordAndLoop() }, matching: { $0.recordedSource && !$0.preparing && !$0.saving })
+        let saved = try XCTUnwrap(final.lastRecording)
+        defer { try? FileManager.default.removeItem(at: saved); try? FileManager.default.removeItem(at: LoopPlan.cacheURL(for: saved)) }
+        XCTAssertEqual(final.sourceURL, saved)
+        let overridden = expectation(description: "Superseded movie never takes over"); overridden.isInverted = true
+        engine.onState = { if $0.sourceURL == other { overridden.fulfill() } }
+        await fulfillment(of: [overridden], timeout: 0.5)
+        engine.onState = nil
+        _ = try await waitForState(engine, action: { engine.stop() }, matching: { $0.mode == "off" })
+    }
+
+    @MainActor
+    func testFailedSavedTakeDoesNotEnableRepeatOnCurrentVideo() async throws {
+        let engine = CameraEngine(camera: nil), url = try await fixture()
+        _ = try await waitForState(engine, action: { engine.play(url, loop: false) }, matching: { $0.frozen })
+        let failed = try await waitForState(engine, action: { engine.play(directory.appendingPathComponent("missing.mov"), loop: true) }, matching: { $0.error != nil })
+        XCTAssertFalse(failed.looping); XCTAssertTrue(failed.frozen); XCTAssertEqual(failed.sourceURL, url)
+        _ = try await waitForState(engine, action: { engine.stop() }, matching: { $0.mode == "off" })
+    }
+
+    func testAnalysisHandlesLowerFrameRatesAndCachesThePlan() async throws {
+        for rate: Int32 in [15, 24] {
+            let url = try await fixture(frameRate: rate, frames: Int(rate) * 3)
+            let movie = try await Movie.open(url)
+            XCTAssertGreaterThan(movie.loopDuration, movie.duration * 0.7)
+            XCTAssertLessThanOrEqual(movie.loopPlan.end, movie.duration)
+            XCTAssertNotNil(try movie.frame(at: movie.loopDuration - 0.1, loop: true))
+            let cached = try await Movie.open(url)
+            XCTAssertEqual(cached.loopPlan.start, movie.loopPlan.start)
+            XCTAssertEqual(cached.loopPlan.end, movie.loopPlan.end)
+            try FileManager.default.removeItem(at: url)
+            try FileManager.default.removeItem(at: LoopPlan.cacheURL(for: url))
+        }
+    }
+
+    func testCancelledAnalysisDoesNotPublishACache() async throws {
+        let url = try await fixture(frames: 90)
+        let task = Task { try Task.checkCancellation(); return try await Movie.open(url) }
+        task.cancel()
+        do { _ = try await task.value; XCTFail("Cancelled movie analysis completed") } catch is CancellationError {} catch { XCTFail("Unexpected error: \(error)") }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: LoopPlan.cacheURL(for: url).path))
     }
 }
