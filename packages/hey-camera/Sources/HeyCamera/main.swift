@@ -68,7 +68,7 @@ case "--help", "-h":
     hey-camera play PATH               Play a video
     hey-camera devices                 List camera inputs
     hey-camera status                  Check virtual-camera availability
-    hey-camera verify-camera           Test the activated extension end to end
+    hey-camera verify-camera           Test the available virtual camera end to end
     hey-camera install-extension       Activate the signed camera extension
     hey-camera remove-extension        Deactivate the camera extension
 
@@ -78,9 +78,9 @@ case "--help", "-h":
 case "devices":
     for device in CameraStore.cameras() { print("\(device.uniqueID)\t\(device.localizedName)") }
 case "status":
-    let available = VirtualCamera.findDevice() != nil
-    print(available ? "Hey Camera extension is available." : "Hey Camera extension is not active. The control panel can preview and record locally.")
-    exit(available ? 0 : 1)
+    let device = VirtualCamera.findDevice()
+    print(device.map { "\($0.name) is available. Choose it in your calling app." } ?? "No virtual camera is active. Enable OBS Virtual Camera; the control panel can preview and record locally.")
+    exit(device != nil ? 0 : 1)
 case "install-extension", "remove-extension":
     let setup = ExtensionSetup()
     setup.run(activate: command == "install-extension")

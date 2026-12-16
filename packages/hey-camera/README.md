@@ -15,12 +15,41 @@ hey-camera play ~/Movies/clip.mov
 Space freezes/resumes; ⌘R records/saves; ⌘O opens a video. Dropping a movie onto the
 panel also plays it. Recordings go to `~/Movies/Hey Camera`. Stopping or quitting
 finishes the recording. Video keeps its aspect ratio, with black bars when needed.
+Freeze holds the exact output while the live-input preview keeps moving. Resuming
+live input dissolves into the current frame over 250 ms, with a smooth start and
+finish. Video files resume from their paused playhead. No motion interpolation;
+large movements can briefly appear doubled during the dissolve.
 
-## Camera extension
+## Use in calling apps
+
+Install [OBS Studio](https://obsproject.com/download) in `/Applications`, open it
+once, and click **Start Virtual Camera** to request its camera extension. Enable
+**OBS Virtual Camera** in System Settings → General → Login Items & Extensions →
+Camera Extensions if macOS asks. Then quit OBS.
+
+Hey Camera sends frames directly to OBS's signed driver; OBS's editor does not
+need to run and no OBS scene setup is needed. Keep OBS installed, and leave its
+own virtual-camera output stopped while using Hey Camera. In Hey Camera, go live
+or play a file, then choose **OBS Virtual Camera** in your calling app. The footer
+shows the camera name to select. Stop or quit returns the driver to its OBS
+camera-off graphic. OBS Virtual Camera is excluded from Hey Camera's input menu
+to prevent a feedback loop.
+
+```sh
+hey-camera status
+# Quit the panel before this test:
+hey-camera verify-camera
+```
+
+Verified on macOS 26.4.1 with OBS 33.0.3: direct 1280×720/30 fps delivery through
+AVFoundation with OBS closed, held frames, a smooth resume transition, increasing
+timestamps, and return to the driver's original off screen.
+
+## Independent camera extension
 
 Builds use the same pinned **Hey Talk Local Code Signing** identity as the other
-Hey apps. This keeps camera permissions stable across rebuilds. Preview, playback,
-blur, and recording work with that identity.
+Hey apps. This keeps camera permissions stable across rebuilds. The panel and OBS
+integration work with that identity.
 
 Camera extensions require Apple's additional system-extension authorization. The
 local identity cannot grant `com.apple.developer.system-extension.install`:
@@ -58,19 +87,21 @@ verified here. Ordinary camera permission prompts do not authorize either change
 
 ```mermaid
 flowchart LR
-    Camera[Live camera] --> Frame[720p output / frozen frame]
+    Camera[Live camera] --> Frame[720p source]
     File[Video file] --> Frame
     Frame --> Blur[Optional background blur]
-    Blur --> Preview[Native output preview]
-    Blur --> Record[H.264 recording]
+    Resume --> Preview[Native output preview]
+    Resume --> Record[H.264 recording]
     Record -->|Finish & loop| File
-    Blur --> Sink[Camera extension input]
-    Sink --> Calls[Hey Camera in calling apps]
+    Blur --> Resume[Freeze / smooth live resume]
+    Resume --> Sink[OBS Virtual Camera input]
+    Sink --> Calls[Calling apps]
 ```
 
-The app and extension each use a serial video queue. The extension has source and
-sink streams; it replaces missing producer frames with a camera-off slate after
-half a second. Capture buffers, decoding, and the output buffer pool are bounded.
+The app and extension each use a serial video queue. Camera extensions have source
+and sink streams. The independent Hey Camera extension replaces missing producer
+frames with a camera-off slate after half a second; OBS supplies its own off
+screen when the producer disconnects. Capture buffers, decoding, and the output buffer pool are bounded.
 Frozen frames receive fresh timestamps. Recordings write to disk, not a RAM loop.
 The app never opens a physical camera until **Go live** is pressed.
 
@@ -83,18 +114,21 @@ packages/hey-camera/build.sh
 
 Tests exercise real H.264 encoding/decoding, repeated loops, rewind, end-of-file,
 freeze timing, aspect ratio, unchanged colors, buffer limits, stale-frame privacy,
-bad files, empty recordings, blur levels, recording finalization on quit, and the
-extension's stream formats. `verify-camera` sends red and blue frames through the
-installed extension, captures them through AVFoundation, checks dimensions and
-timestamps, then verifies the off slate after the producer stops. An activated,
-signed extension is required to test delivery into another application's capture
-session; unit tests do not establish that compatibility.
+bad files, empty recordings, blur levels, recording finalization on quit, the
+extension's stream formats, and smooth resume including pausing mid-transition.
+`verify-camera` captures the driver's off screen, sends a held red frame followed
+by a 250 ms dissolve to blue, captures through AVFoundation, checks dimensions,
+frame rate, transition frames, and timestamps, then verifies the original off
+screen returns. An activated OBS or independently signed Hey Camera extension is
+required; unit tests alone do not establish capture compatibility.
 
 Design references: [OBS Studio's current Camera Extension](https://github.com/obsproject/obs-studio/tree/master/plugins/mac-virtualcam/src/camera-extension)
 for the source/sink architecture; [obs-mac-virtualcam](https://github.com/johnboiles/obs-mac-virtualcam)
 and [CoreMediaIO-DAL-Example](https://github.com/lvsti/CoreMediaIO-DAL-Example) for
 the legacy plug-in approach and its compatibility limitations. Implementation uses
-Apple's public APIs; no third-party source or runtime dependencies are included.
+Apple's public APIs; no third-party source is copied or bundled. The OBS route
+uses its separately installed, unmodified camera extension. An activated Hey
+Camera extension takes priority if both are available.
 
 ## Blur and looping research
 

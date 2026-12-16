@@ -118,6 +118,37 @@ final class VideoTests: XCTestCase {
         XCTAssertEqual(second.duration, CameraVideo.frameDuration)
         XCTAssertTrue(first.imageBuffer === second.imageBuffer)
     }
+
+    func testResumeDissolvesIntoCurrentLiveFrameAndFinishesWithoutRetainingTheFreeze() throws {
+        let renderer = try VideoRenderer()
+        let red = try renderer.render(color(.red)), blue = try renderer.render(color(.blue)), green = try renderer.render(color(.green))
+        var transition = try ResumeTransition(renderer: renderer)
+        transition.start(from: red, at: 10)
+        XCTAssertTrue(try transition.apply(to: blue, at: 10, renderer: renderer) === red)
+        let first = pixel(try transition.apply(to: blue, at: 10.05, renderer: renderer))
+        let middle = pixel(try transition.apply(to: blue, at: 10.125, renderer: renderer))
+        let last = pixel(try transition.apply(to: blue, at: 10.2, renderer: renderer))
+        XCTAssertGreaterThan(first[2], middle[2]); XCTAssertGreaterThan(middle[2], last[2])
+        XCTAssertLessThan(first[0], middle[0]); XCTAssertLessThan(middle[0], last[0])
+        let updated = pixel(try transition.apply(to: green, at: 10.2, renderer: renderer))
+        XCTAssertGreaterThan(updated[1], 200); XCTAssertLessThan(updated[0], 5, "The transition must use the newest live frame")
+        XCTAssertTrue(try transition.apply(to: green, at: 10.25, renderer: renderer) === green)
+        XCTAssertTrue(try transition.apply(to: blue, at: 11, renderer: renderer) === blue)
+    }
+
+    func testPausingDuringResumeCanHoldAndResumeTheExactBlendedFrame() throws {
+        let renderer = try VideoRenderer()
+        let red = try renderer.render(color(.red)), blue = try renderer.render(color(.blue))
+        var transition = try ResumeTransition(renderer: renderer)
+        transition.start(from: red, at: 0)
+        let held = try transition.apply(to: blue, at: 0.1, renderer: renderer)
+        transition.reset()
+        transition.start(from: held, at: 5)
+        XCTAssertTrue(try transition.apply(to: red, at: 5, renderer: renderer) === held)
+        XCTAssertTrue(try transition.apply(to: red, at: 5.25, renderer: renderer) === red)
+        transition.start(from: blue, at: 6); transition.reset()
+        XCTAssertTrue(try transition.apply(to: red, at: 6.1, renderer: renderer) === red)
+    }
     func testFreezeStopsPlayheadWithoutJumpOnResume() {
         var timeline = Timeline()
         timeline.advance(to: 10); timeline.advance(to: 11)
@@ -228,7 +259,7 @@ final class VideoTests: XCTestCase {
 
     @MainActor
     func testEngineFreezeResumeStopAndInvalidFileRecovery() async throws {
-        let url = try await fixture(), engine = CameraEngine()
+        let url = try await fixture(), engine = CameraEngine(camera: nil)
         _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" && $0.position > 0.1 })
         let frozen = try await waitForState(engine, action: { engine.freeze() }, matching: { $0.frozen })
         let stable = expectation(description: "Frozen output remains the same buffer")
@@ -250,7 +281,7 @@ final class VideoTests: XCTestCase {
 
     @MainActor
     func testEngineRecordAndLoopUsesSavedOutput() async throws {
-        let url = try await fixture(), engine = CameraEngine()
+        let url = try await fixture(), engine = CameraEngine(camera: nil)
         engine.setBlur(.soft)
         _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" && $0.position > 0.1 })
         _ = try await waitForState(engine, action: { engine.record() }, matching: { $0.recording && $0.elapsed > 0.3 })
@@ -269,7 +300,7 @@ final class VideoTests: XCTestCase {
 
     @MainActor
     func testEngineQuitFinishesRecording() async throws {
-        let url = try await fixture(), engine = CameraEngine()
+        let url = try await fixture(), engine = CameraEngine(camera: nil)
         _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" && $0.position > 0.1 })
         _ = try await waitForState(engine, action: { engine.record() }, matching: { $0.recording && $0.elapsed > 0.2 })
         var saved: URL?
@@ -285,7 +316,7 @@ final class VideoTests: XCTestCase {
 
     @MainActor
     func testEngineStopCancelsPendingMovieLoad() async throws {
-        let url = try await fixture(), engine = CameraEngine()
+        let url = try await fixture(), engine = CameraEngine(camera: nil)
         _ = try await waitForState(engine, action: { engine.play(url); engine.stop() }, matching: { $0.mode == "off" })
         let remainsOff = expectation(description: "A stale movie load cannot restart the output")
         remainsOff.isInverted = true
@@ -296,7 +327,7 @@ final class VideoTests: XCTestCase {
 
     @MainActor
     func testEngineCanResumeAfterEndOfNonLoopingMovie() async throws {
-        let url = try await fixture(), engine = CameraEngine()
+        let url = try await fixture(), engine = CameraEngine(camera: nil)
         engine.setLoop(false)
         _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.frozen && $0.position >= $0.duration })
         let restarted = try await waitForState(engine, action: { engine.freeze() }, matching: { !$0.frozen && $0.position < $0.duration })

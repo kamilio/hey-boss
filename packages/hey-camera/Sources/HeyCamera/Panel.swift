@@ -35,7 +35,7 @@ final class CameraStore: ObservableObject {
     deinit { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
     static func cameras() -> [AVCaptureDevice] {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera], mediaType: .video, position: .unspecified)
-            .devices.filter { $0.uniqueID.caseInsensitiveCompare(CameraVideo.deviceID.uuidString) != .orderedSame }
+            .devices.filter { !VirtualCamera.isOutputDevice($0.uniqueID) }
     }
     func refreshDevices() {
         devices = Self.cameras()
@@ -116,8 +116,8 @@ struct CameraPanel: View {
         .sheet(isPresented: $showSetup) {
             VStack(alignment: .leading, spacing: 16) {
                 Label("Use Hey Camera in calls", systemImage: "video.badge.checkmark").font(.title2.weight(.semibold))
-                Text("The control panel works now. To appear in other apps, Hey Camera needs its signed camera extension installed and enabled in System Settings.")
-                Text("After setup, choose Hey Camera in your calling app’s camera menu.").foregroundStyle(.secondary)
+                Text("Install OBS Studio, open it once, and enable its camera extension in System Settings → General → Login Items & Extensions → Camera Extensions. Then quit OBS.")
+                Text("Go live here, then choose OBS Virtual Camera in your calling app. Keep OBS’s virtual camera stopped while Hey Camera uses it.").foregroundStyle(.secondary)
                 Button("Done") { showSetup = false }.buttonStyle(.glassProminent).frame(maxWidth: .infinity, alignment: .trailing)
             }.padding(28).frame(width: 420)
         }
@@ -265,7 +265,7 @@ struct CameraPanel: View {
         HStack(spacing: 7) {
             Image(systemName: store.state.connected ? "checkmark.circle.fill" : "info.circle")
                 .foregroundStyle(store.state.connected ? .mint : .secondary)
-            Text(store.state.connected ? "Choose Hey Camera in your calling app." : "Preview only · Virtual camera is not connected")
+            Text(store.state.connected ? "Choose \(store.state.cameraName) in your calling app." : "Preview only · Virtual camera is not connected")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
             if !store.state.connected { Button("Setup") { showSetup = true }.buttonStyle(.link).font(.system(size: 11)) }
             Spacer()
