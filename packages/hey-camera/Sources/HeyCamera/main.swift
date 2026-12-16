@@ -1,0 +1,96 @@
+import AppKit
+import AVFoundation
+import CameraCore
+import SwiftUI
+
+final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let store = CameraStore()
+    var window: NSWindow!
+    var initialMovie: URL?
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        installMenus()
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 640),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        window.title = "Hey Camera"; window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true; window.titlebarSeparatorStyle = .none
+        window.isOpaque = false; window.backgroundColor = .clear; window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 900, height: 635); window.delegate = self
+        let host = NSHostingView(rootView: CameraPanel(store: store))
+        host.sizingOptions = []; host.wantsLayer = true; host.layer?.backgroundColor = NSColor.clear.cgColor
+        let glass = NSGlassEffectView(); glass.style = .regular; glass.cornerRadius = 20; glass.contentView = host
+        glass.frame = window.contentView!.bounds; glass.autoresizingMask = [.width, .height]
+        window.contentView = glass
+        window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate()
+        if let initialMovie { store.engine.play(initialMovie) }
+    }
+    func application(_ sender: NSApplication, openFiles filenames: [String]) {
+        if let path = filenames.first {
+            let url = URL(fileURLWithPath: path)
+            if window == nil { initialMovie = url } else { store.engine.play(url); window.makeKeyAndOrderFront(nil) }
+        }
+        sender.reply(toOpenOrPrint: .success)
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        store.engine.shutdown { sender.reply(toApplicationShouldTerminate: true) }
+        return .terminateLater
+    }
+    @objc func openMovie() { store.openMovie() }
+    private func installMenus() {
+        let bar = NSMenu()
+        func menu(_ title: String) -> NSMenu {
+            let item = NSMenuItem(); let menu = NSMenu(title: title); item.submenu = menu; bar.addItem(item); return menu
+        }
+        let app = menu("Hey Camera")
+        app.addItem(withTitle: "About Hey Camera", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        app.addItem(.separator())
+        app.addItem(withTitle: "Hide Hey Camera", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Quit Hey Camera", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let file = menu("File")
+        let open = file.addItem(withTitle: "Open Video…", action: #selector(openMovie), keyEquivalent: "o"); open.target = self
+        file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let windows = menu("Window")
+        windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windows.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        NSApp.windowsMenu = windows; NSApp.mainMenu = bar
+    }
+}
+
+let arguments = Array(CommandLine.arguments.dropFirst())
+let command = arguments.first ?? "open"
+switch command {
+case "--help", "-h":
+    print("""
+    Hey Camera — a native virtual-camera control panel.
+
+    hey-camera                         Open the control panel
+    hey-camera play PATH               Play a video
+    hey-camera devices                 List camera inputs
+    hey-camera status                  Check virtual-camera availability
+    hey-camera install-extension       Activate the signed camera extension
+    hey-camera remove-extension        Deactivate the camera extension
+
+    Space freezes/resumes. ⌘R records/saves. ⌘O opens a video.
+    Recordings: ~/Movies/Hey Camera. Video only; no audio is captured.
+    """)
+case "devices":
+    for device in CameraStore.cameras() { print("\(device.uniqueID)\t\(device.localizedName)") }
+case "status":
+    let available = VirtualCamera.findDevice() != nil
+    print(available ? "Hey Camera extension is available." : "Hey Camera extension is not active. The control panel can preview and record locally.")
+    exit(available ? 0 : 1)
+case "install-extension", "remove-extension":
+    let setup = ExtensionSetup()
+    setup.run(activate: command == "install-extension")
+    withExtendedLifetime(setup) { RunLoop.main.run() }
+case "open", "play":
+    if command == "play", arguments.count != 2 { fputs("Usage: hey-camera play PATH\n", stderr); exit(2) }
+    let app = NSApplication.shared
+    let delegate = CameraApp()
+    if command == "play" { delegate.initialMovie = URL(fileURLWithPath: arguments[1]) }
+    app.delegate = delegate
+    withExtendedLifetime(delegate) { app.run() }
+default:
+    fputs("Unknown command: \(command). Run hey-camera --help.\n", stderr); exit(2)
+}

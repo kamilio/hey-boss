@@ -1,0 +1,178 @@
+import AVFoundation
+import CameraCore
+import CameraExtension
+import CoreImage
+import CoreMediaIO
+import XCTest
+
+final class VideoTests: XCTestCase {
+    private var directory: URL!
+    override func setUpWithError() throws {
+        directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent(".checks/\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+    override func tearDownWithError() throws { try FileManager.default.removeItem(at: directory) }
+
+    func color(_ color: CIColor, width: Int = CameraVideo.width, height: Int = CameraVideo.height) -> CIImage {
+        CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+    }
+    func pixel(_ buffer: CVPixelBuffer, x: Int = 640, y: Int = 360) -> [UInt8] {
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let bytes = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
+        let offset = y * CVPixelBufferGetBytesPerRow(buffer) + x * 4
+        return Array(UnsafeBufferPointer(start: bytes + offset, count: 4))
+    }
+    func finish(_ recorder: Recorder) async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in recorder.finish { continuation.resume(with: $0) } }
+    }
+    func fixture() async throws -> URL {
+        let renderer = try VideoRenderer()
+        let red = try renderer.render(color(.red)), blue = try renderer.render(color(.blue))
+        let recorder = try Recorder(url: directory.appendingPathComponent("clip.mov"))
+        for index in 0..<30 {
+            let count = recorder.frameCount
+            for _ in 0..<100 {
+                try recorder.append(index < 15 ? red : blue, at: CMTime(value: Int64(index), timescale: 30))
+                if recorder.frameCount > count { break }
+                try await Task.sleep(for: .milliseconds(3))
+            }
+            XCTAssertEqual(recorder.frameCount, count + 1)
+        }
+        return try await finish(recorder)
+    }
+
+    func testRendererPreservesColorWithoutEnhancements() throws {
+        let renderer = try VideoRenderer()
+        let image = color(CIColor(red: 0.2, green: 0.4, blue: 0.6))
+        let buffer = try renderer.render(image)
+        let values = pixel(buffer)
+        XCTAssertEqual(Int(values[0]), 153, accuracy: 2)
+        XCTAssertEqual(Int(values[1]), 102, accuracy: 2)
+        XCTAssertEqual(Int(values[2]), 51, accuracy: 2)
+        XCTAssertEqual(values[3], 255)
+        XCTAssertEqual(CVPixelBufferGetWidth(buffer), 1280)
+        XCTAssertEqual(CVPixelBufferGetHeight(buffer), 720)
+    }
+    func testPortraitIsLetterboxedWithoutStretchOrCrop() throws {
+        let buffer = try VideoRenderer().render(color(.red, width: 360, height: 640))
+        XCTAssertEqual(pixel(buffer, x: 0), [0, 0, 0, 255])
+        XCTAssertEqual(pixel(buffer, x: 639), [0, 0, 255, 255])
+        XCTAssertEqual(pixel(buffer, x: 1279), [0, 0, 0, 255])
+    }
+    func testRendererNormalizesTranslatedExtents() throws {
+        let buffer = try VideoRenderer().render(color(.blue).transformed(by: CGAffineTransform(translationX: -720, y: 120)))
+        XCTAssertEqual(pixel(buffer), [255, 0, 0, 255])
+    }
+    func testPoolBoundsOutstandingFrames() throws {
+        let renderer = try VideoRenderer()
+        var held: [CVPixelBuffer] = []
+        for _ in 0..<12 { held.append(try renderer.render(color(.red))) }
+        XCTAssertThrowsError(try renderer.render(color(.red)))
+        held.removeAll()
+        XCTAssertNoThrow(try renderer.render(color(.red)))
+    }
+    func testSampleUsesFreshHostTimeAndFrameDuration() throws {
+        let frame = try VideoRenderer().slate()
+        let first = try CameraVideo.sample(frame, at: CMTime(value: 100, timescale: 30))
+        let second = try CameraVideo.sample(frame, at: CMTime(value: 101, timescale: 30))
+        XCTAssertEqual(second.presentationTimeStamp - first.presentationTimeStamp, CameraVideo.frameDuration)
+        XCTAssertEqual(second.duration, CameraVideo.frameDuration)
+        XCTAssertTrue(first.imageBuffer === second.imageBuffer)
+    }
+    func testFreezeStopsPlayheadWithoutJumpOnResume() {
+        var timeline = Timeline()
+        timeline.advance(to: 10); timeline.advance(to: 11)
+        XCTAssertEqual(timeline.position, 1)
+        timeline.freeze(true); timeline.advance(to: 20); timeline.advance(to: 50)
+        XCTAssertEqual(timeline.position, 1)
+        timeline.freeze(false); timeline.advance(to: 60); timeline.advance(to: 61)
+        XCTAssertEqual(timeline.position, 2)
+        timeline.reset(); XCTAssertEqual(timeline.position, 0); XCTAssertFalse(timeline.frozen)
+    }
+    func testTimelineIgnoresClockMovingBackwards() {
+        var timeline = Timeline(); timeline.advance(to: 20); timeline.advance(to: 19)
+        XCTAssertEqual(timeline.position, 0)
+    }
+    func testRelayClearsStalePrivateFrame() throws {
+        let renderer = try VideoRenderer(), slate = try renderer.slate()
+        let privateFrame = try renderer.render(color(.red))
+        var relay = FrameRelay()
+        XCTAssertTrue(relay.output(at: 1, fallback: slate) === slate)
+        XCTAssertTrue(relay.receive(privateFrame, at: 2))
+        XCTAssertTrue(relay.output(at: 2.49, fallback: slate) === privateFrame)
+        XCTAssertTrue(relay.output(at: 2.5, fallback: slate) === slate)
+        relay.clear(); XCTAssertTrue(relay.output(at: 2.1, fallback: slate) === slate)
+    }
+    func testRelayRejectsWrongFormat() throws {
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 16, 16, kCVPixelFormatType_32BGRA, nil, &buffer)
+        var relay = FrameRelay()
+        XCTAssertFalse(relay.receive(buffer!, at: 1))
+    }
+    func testRecordDecodeLoopAndRewind() async throws {
+        let url = try await fixture(), movie = try await Movie.open(url)
+        XCTAssertEqual(movie.duration, 1, accuracy: 0.04)
+        let renderer = try VideoRenderer()
+        let first = pixel(try renderer.render(try XCTUnwrap(movie.frame(at: 0.1, loop: true))))
+        XCTAssertGreaterThan(first[2], 240); XCTAssertLessThan(first[0], 10)
+        let second = pixel(try renderer.render(try XCTUnwrap(movie.frame(at: 0.8, loop: true))))
+        XCTAssertGreaterThan(second[0], 240); XCTAssertLessThan(second[2], 10)
+        let loop = pixel(try renderer.render(try XCTUnwrap(movie.frame(at: 1.1, loop: true))))
+        XCTAssertGreaterThan(loop[2], 240)
+        let end = pixel(try renderer.render(try XCTUnwrap(movie.frame(at: 4, loop: false))))
+        XCTAssertGreaterThan(end[0], 240)
+        let rewind = pixel(try renderer.render(try XCTUnwrap(movie.frame(at: 0, loop: false))))
+        XCTAssertGreaterThan(rewind[2], 240)
+        let asset = AVURLAsset(url: url)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        XCTAssertTrue(audio.isEmpty)
+    }
+    func testRepeatedLoopsStayPlayable() async throws {
+        let movie = try await Movie.open(fixture())
+        for loop in 0..<30 {
+            XCTAssertNotNil(try movie.frame(at: Double(loop) + 0.1, loop: true))
+            XCTAssertNotNil(try movie.frame(at: Double(loop) + 0.9, loop: true))
+        }
+    }
+    func testEmptyRecordingFailsAndDeletesFile() async throws {
+        let url = directory.appendingPathComponent("empty.mov")
+        let recorder = try Recorder(url: url)
+        do { _ = try await finish(recorder); XCTFail("Empty recording should fail") } catch {}
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+    func testRecorderRejectsDuplicateAndBackwardsTimes() async throws {
+        let recorder = try Recorder(url: directory.appendingPathComponent("monotonic.mov"))
+        let buffer = try VideoRenderer().slate()
+        try recorder.append(buffer, at: CMTime(value: 10, timescale: 30))
+        try recorder.append(buffer, at: CMTime(value: 10, timescale: 30))
+        try recorder.append(buffer, at: CMTime(value: 9, timescale: 30))
+        XCTAssertEqual(recorder.frameCount, 1)
+        _ = try await finish(recorder)
+        XCTAssertThrowsError(try recorder.append(buffer, at: CMTime(value: 11, timescale: 30)))
+    }
+    func testInvalidVideoFailsClearly() async throws {
+        let url = directory.appendingPathComponent("invalid.mov")
+        try Data("not a movie".utf8).write(to: url)
+        do { _ = try await Movie.open(url); XCTFail("Invalid movie accepted") } catch {}
+    }
+    func testMissingVideoFails() async {
+        do { _ = try await Movie.open(directory.appendingPathComponent("missing.mov")); XCTFail("Missing movie accepted") } catch {}
+    }
+    func testExtensionPublishesSourceAndSinkWithSameFormat() throws {
+        let provider = try CameraProvider(clientQueue: DispatchQueue(label: "test.camera"))
+        XCTAssertEqual(provider.provider.devices.count, 1)
+        XCTAssertEqual(provider.camera.device.streams.count, 2)
+        XCTAssertEqual(provider.camera.source.stream.direction, .source)
+        XCTAssertEqual(provider.camera.sink.stream.direction, .sink)
+        for stream in [provider.camera.source!, provider.camera.sink!] {
+            let format = stream.formats[0]
+            let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            XCTAssertEqual(dimensions.width, 1280); XCTAssertEqual(dimensions.height, 720)
+            XCTAssertEqual(format.minFrameDuration, CameraVideo.frameDuration)
+            let invalid = CMIOExtensionStreamProperties(dictionary: [:]); invalid.activeFormatIndex = 1
+            XCTAssertThrowsError(try stream.setStreamProperties(invalid))
+        }
+    }
+}
