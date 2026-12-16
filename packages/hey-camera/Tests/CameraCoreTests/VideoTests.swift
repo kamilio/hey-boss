@@ -4,6 +4,7 @@ import CameraExtension
 import CoreImage
 import CoreMediaIO
 import XCTest
+@testable import HeyCamera
 
 final class VideoTests: XCTestCase {
     private var directory: URL!
@@ -174,5 +175,84 @@ final class VideoTests: XCTestCase {
             let invalid = CMIOExtensionStreamProperties(dictionary: [:]); invalid.activeFormatIndex = 1
             XCTAssertThrowsError(try stream.setStreamProperties(invalid))
         }
+    }
+
+    @MainActor
+    func waitForState(_ engine: CameraEngine, action: () -> Void, matching predicate: @escaping (CameraState) -> Bool) async throws -> CameraState {
+        let ready = expectation(description: "Engine reaches expected state")
+        var result: CameraState?
+        engine.onState = { value in
+            if result == nil, predicate(value) { result = value; ready.fulfill() }
+        }
+        action()
+        await fulfillment(of: [ready], timeout: 5)
+        engine.onState = nil
+        return try XCTUnwrap(result)
+    }
+
+    @MainActor
+    func testEngineFreezeResumeStopAndInvalidFileRecovery() async throws {
+        let url = try await fixture(), engine = CameraEngine()
+        _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" && $0.position > 0.1 })
+        let frozen = try await waitForState(engine, action: { engine.freeze() }, matching: { $0.frozen })
+        let stable = expectation(description: "Frozen output remains the same buffer")
+        var first: CVPixelBuffer?, count = 0
+        engine.onFrame = { frame, _ in
+            if let first { XCTAssertTrue(first === frame) } else { first = frame }
+            count += 1
+            if count == 4 { stable.fulfill() }
+        }
+        await fulfillment(of: [stable], timeout: 3)
+        engine.onFrame = nil
+        let resumed = try await waitForState(engine, action: { engine.freeze() }, matching: { !$0.frozen && $0.position > frozen.position })
+        XCTAssertEqual(resumed.mode, "video")
+        let invalid = try await waitForState(engine, action: { engine.play(directory.appendingPathComponent("missing.mov")) }, matching: { $0.error != nil })
+        XCTAssertEqual(invalid.mode, "video", "An invalid replacement must preserve playback")
+        let stopped = try await waitForState(engine, action: { engine.stop() }, matching: { $0.mode == "off" })
+        XCTAssertFalse(stopped.frozen); XCTAssertFalse(stopped.connected)
+    }
+
+    @MainActor
+    func testEngineRecordAndLoopUsesSavedOutput() async throws {
+        let url = try await fixture(), engine = CameraEngine()
+        _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" && $0.position > 0.1 })
+        _ = try await waitForState(engine, action: { engine.record() }, matching: { $0.recording && $0.elapsed > 0.3 })
+        let loop = try await waitForState(engine, action: { engine.recordAndLoop() }, matching: {
+            $0.lastRecording != nil && $0.sourceName != "clip" && $0.mode == "video" && !$0.saving
+        })
+        let saved = try XCTUnwrap(loop.lastRecording)
+        defer { try? FileManager.default.removeItem(at: saved) }
+        XCTAssertTrue(loop.looping); XCTAssertFalse(loop.recording)
+        let movie = try await Movie.open(saved)
+        XCTAssertGreaterThan(movie.duration, 0.2)
+        XCTAssertNotNil(try movie.frame(at: 0.1, loop: true))
+        _ = try await waitForState(engine, action: { engine.stop() }, matching: { $0.mode == "off" })
+    }
+
+    @MainActor
+    func testEngineQuitFinishesRecording() async throws {
+        let url = try await fixture(), engine = CameraEngine()
+        _ = try await waitForState(engine, action: { engine.play(url) }, matching: { $0.mode == "video" && $0.position > 0.1 })
+        _ = try await waitForState(engine, action: { engine.record() }, matching: { $0.recording && $0.elapsed > 0.2 })
+        var saved: URL?
+        engine.onState = { if let url = $0.lastRecording { saved = url } }
+        let stopped = expectation(description: "Quit waits for file finalization")
+        engine.shutdown { stopped.fulfill() }
+        await fulfillment(of: [stopped], timeout: 5)
+        let recording = try XCTUnwrap(saved)
+        defer { try? FileManager.default.removeItem(at: recording) }
+        let movie = try await Movie.open(recording)
+        XCTAssertGreaterThan(movie.duration, 0)
+    }
+
+    @MainActor
+    func testEngineStopCancelsPendingMovieLoad() async throws {
+        let url = try await fixture(), engine = CameraEngine()
+        _ = try await waitForState(engine, action: { engine.play(url); engine.stop() }, matching: { $0.mode == "off" })
+        let remainsOff = expectation(description: "A stale movie load cannot restart the output")
+        remainsOff.isInverted = true
+        engine.onState = { if $0.mode != "off" { remainsOff.fulfill() } }
+        await fulfillment(of: [remainsOff], timeout: 0.5)
+        engine.onState = nil
     }
 }

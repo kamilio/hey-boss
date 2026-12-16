@@ -13,7 +13,7 @@ let package = Package(
         .target(name: "CameraExtension", dependencies: ["CameraCore"]),
         .executableTarget(name: "HeyCamera", dependencies: ["CameraCore"]),
         .executableTarget(name: "HeyCameraExtension", dependencies: ["CameraExtension"]),
-        .testTarget(name: "CameraCoreTests", dependencies: ["CameraCore", "CameraExtension"]),
+        .testTarget(name: "CameraCoreTests", dependencies: ["CameraCore", "CameraExtension", "HeyCamera"]),
     ],
     swiftLanguageModes: [.v5]
 )
