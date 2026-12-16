@@ -12,6 +12,11 @@ hey-camera
 hey-camera play ~/Movies/clip.mov
 ```
 
+The installer registers login startup, like the other Hey apps. For an existing
+installation, run `packages/hey-camera/install-login.sh` without rebuilding.
+Closing the panel keeps the app running in the menu bar; explicit Quit exits
+until you reopen it or log in again.
+
 Space freezes/resumes; ⌘R records/saves; ⌘O opens a video. **Record live camera** becomes
 **Finish & loop** while recording; **Save without looping** keeps a normal movie.
 New takes require live camera input: playback cannot be recorded again.

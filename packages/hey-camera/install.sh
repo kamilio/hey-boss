@@ -17,4 +17,5 @@ if ! mv "$stage/Hey Camera.app" "$destination"; then
 fi
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$destination/Contents/MacOS/hey-camera" "$HOME/.local/bin/hey-camera"
+./install-login.sh
 printf 'Installed %s\nRun hey-camera to open the panel.\n' "$destination"
