@@ -47,6 +47,15 @@ notarization; the build script does not submit anything to Apple. Default local
 builds omit the restricted installation entitlement so macOS can launch the app;
 `install-extension` reports the actual macOS error rather than claiming success.
 
+Apple also documents [restoring legacy camera plug-ins](https://support.apple.com/108387)
+from macOS Recovery. This would require a separate DAL driver, which Hey Camera
+does not implement; it is not a switch that activates the existing extension.
+Legacy support is off on the development Mac. Enabling it removes the camera-use
+indicator for legacy plug-ins, and compatibility would need testing in each
+calling app. Apple's other [development workaround](https://developer.apple.com/documentation/driverkit/debugging-and-testing-system-extensions)
+disables SIP to relax signing checks. Neither workaround has been enabled or
+verified here. Ordinary camera permission prompts do not authorize either change.
+
 ```mermaid
 flowchart LR
     Camera[Live camera] --> Frame[720p output / frozen frame]
