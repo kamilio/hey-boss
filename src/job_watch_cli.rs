@@ -89,6 +89,15 @@ fn resolve_rebase(root: &Path, stop: &AtomicBool) -> Result<()> {
     result
 }
 
+fn interrupted(run: &Value) -> bool {
+    run["state"] == "failed"
+        && run["reason"].as_str().is_some_and(|reason| {
+            reason == "Watch agent interrupted by service shutdown"
+                || reason.starts_with("Execution service restarted;")
+                || reason.contains("Database service transport failed")
+        })
+}
+
 pub(super) fn run(
     options: &Options,
     name: &str,
@@ -109,23 +118,36 @@ pub(super) fn run(
         }
         result => result?,
     };
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    ctrlc::set_handler(move || stopped.store(true, Ordering::Relaxed))
+        .map_err(|e| Error::invalid(e.to_string()))?;
     let call = |operation: Operation, key: Option<&str>| -> Result<Value> {
         operation.validate()?;
-        crate::cli_request::execute(
-            &issues::Request {
-                version: 1,
-                project: issues::identity::project(&cwd, &machine)?,
-                project_override: options
-                    .project
-                    .clone()
-                    .or_else(|| std::env::var("HEY_BOSS_ISSUE_PROJECT").ok()),
-                actor: operation.writes().then(|| actor.clone()),
-                request_id: key.map(str::to_owned),
-                operation: issues::Operation::Job { operation },
-            },
-            None,
-            false,
-        )
+        let request = issues::Request {
+            version: 1,
+            project: issues::identity::project(&cwd, &machine)?,
+            project_override: options
+                .project
+                .clone()
+                .or_else(|| std::env::var("HEY_BOSS_ISSUE_PROJECT").ok()),
+            actor: operation.writes().then(|| actor.clone()),
+            request_id: key.map(str::to_owned),
+            operation: issues::Operation::Job { operation },
+        };
+        loop {
+            match crate::cli_request::execute(&request, None, false) {
+                Err(e)
+                    if (e.code == "fleet_unavailable"
+                        || e.message.contains("Database service transport failed"))
+                        && !stop.load(Ordering::Relaxed) =>
+                {
+                    eprintln!("Job service unavailable, retrying in five seconds: {e}");
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                result => return result,
+            }
+        }
     };
     let mut session = Session::open(&cwd)?;
     if session
@@ -202,7 +224,13 @@ pub(super) fn run(
                 },
                 None,
             )?;
-            if matches!(v["run"]["state"].as_str(), Some("failed" | "cancelled")) {
+            if interrupted(&v["run"])
+                || v["run"]["state"] == "cancelled"
+                    && v["run"]["reason"] == "Owned job execution stopped"
+            {
+                session.begin(name, session.capture(&machine)?)?;
+                eprintln!("Resuming interrupted work with an agent on the current branch.");
+            } else if matches!(v["run"]["state"].as_str(), Some("failed" | "cancelled")) {
                 session.complete()?;
                 eprintln!("Previous attempt stopped; watching the current edits.");
             }
@@ -211,10 +239,6 @@ pub(super) fn run(
     let branch = branch_override
         .or_else(|| definition["job"]["snapshot"]["definition"]["branch"].as_str())
         .unwrap_or("main");
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = stop.clone();
-    ctrlc::set_handler(move || stopped.store(true, Ordering::Relaxed))
-        .map_err(|e| Error::invalid(e.to_string()))?;
     session.sync_branch(branch, auto_pull, |root| resolve_rebase(root, &stop))?;
     let (tx, rx) = mpsc::sync_channel(256);
     let overflow = Arc::new(AtomicBool::new(false));
@@ -332,6 +356,18 @@ pub(super) fn run(
                         eprintln!("Finished. Watching for the next batch.");
                     }
                     "pending" | "running" => {}
+                    _ if interrupted(&v["run"]) => {
+                        eprintln!(
+                            "Agent interrupted. Retrying on the current branch in 30 seconds."
+                        );
+                        for _ in 0..30 {
+                            if stop.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                        session.begin(name, session.capture(&machine)?)?;
+                    }
                     _ => {
                         return Err(Error::conflict(format!(
                             "Batch {} is {state}. Inspect job history and its session before retrying; captured changes and source files are retained.",
@@ -415,6 +451,25 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_retry_confirmed_service_interruptions() {
+        for reason in [
+            "Watch agent interrupted by service shutdown",
+            "Execution service restarted; interrupted attempt was stopped and will not be replayed",
+            "Database service transport failed: Database service disconnected",
+        ] {
+            assert!(interrupted(
+                &serde_json::json!({"state":"failed","reason":reason})
+            ));
+            assert!(!interrupted(
+                &serde_json::json!({"state":"cancelled","reason":reason})
+            ));
+        }
+        assert!(!interrupted(
+            &serde_json::json!({"state":"failed","reason":"permission denied"})
+        ));
+    }
 
     #[test]
     fn debounce_accepts_units_and_rejects_zero_or_overflow() {

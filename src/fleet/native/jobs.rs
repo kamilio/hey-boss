@@ -719,11 +719,25 @@ fn run_session(
     save(ctx, report)?;
     agent.prompt(&instructions, None)?;
     loop {
-        if revoked(ctx, d)? || ctx.stopped() {
+        let revoked = revoked(ctx, d)?;
+        if revoked || ctx.stopped() {
             stop_agent(&mut agent)?;
+            if !revoked && d.run.watch.is_some() {
+                return Ok((
+                    "failed".into(),
+                    Some("Watch agent interrupted by service shutdown".into()),
+                ));
+            }
             return Ok((
                 "cancelled".into(),
-                Some("Owned job execution stopped".into()),
+                Some(
+                    if revoked && d.run.watch.is_some() {
+                        "Watch agent explicitly stopped"
+                    } else {
+                        "Owned job execution stopped"
+                    }
+                    .into(),
+                ),
             ));
         }
         match agent.receive(Duration::from_millis(250))? {
