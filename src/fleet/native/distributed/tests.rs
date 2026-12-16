@@ -1630,6 +1630,48 @@ fn removed_commit_links_stay_removed_when_history_ids_sort_out_of_order() {
 }
 
 #[test]
+fn github_handoff_stays_parked_across_peers_until_a_new_event() {
+    let supervisor = Fixture::new();
+    let companion = Fixture::new();
+    let a = supervisor.db();
+    let b = companion.db();
+    for (db, node) in [(&a, "a"), (&b, "b")] {
+        install(db, node).unwrap();
+        db.execute("UPDATE fleet_meta SET node=?1,role='peer'", [node])
+            .unwrap();
+        db.execute("UPDATE distributed_meta SET active=1", [])
+            .unwrap();
+    }
+    let mut ea = hey_boss_sync::Engine::open(&supervisor.0.join("sync.db")).unwrap();
+    let mut eb = hey_boss_sync::Engine::open(&companion.0.join("sync.db")).unwrap();
+    seed(&a);
+    a.execute_batch(r#"INSERT INTO agents VALUES('watcher:github','{"machine":"a"}',1);
+        UPDATE issues SET assignment_target='github',assignee='watcher:github',github_ack_event='seen';"#).unwrap();
+    let owner = || {
+        b.query_row("SELECT assignee FROM issues WHERE number=1", [], |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .unwrap()
+    };
+    capture_all(&a, &mut ea);
+    transfer(&ea, &mut eb);
+    capture_all(&b, &mut eb);
+    assert_eq!(owner().as_deref(), Some("watcher:github"));
+    a.execute("UPDATE issues SET title='Updated',version=version+1", [])
+        .unwrap();
+    capture_all(&a, &mut ea);
+    transfer(&ea, &mut eb);
+    capture_all(&b, &mut eb);
+    assert_eq!(owner().as_deref(), Some("watcher:github"));
+    a.execute("UPDATE issues SET assignee=NULL,version=version+1", [])
+        .unwrap();
+    capture_all(&a, &mut ea);
+    transfer(&ea, &mut eb);
+    capture_all(&b, &mut eb);
+    assert_eq!(owner(), None);
+}
+
+#[test]
 fn remote_dependencies_release_waiting_tasks_without_stealing_local_claims() {
     use serde_json::json;
     let fa = Fixture::new();

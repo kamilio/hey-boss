@@ -62,7 +62,8 @@ fn foreign_assignment(db: &Connection, row: &Value) -> Result<bool> {
     let Some(actor) = row["assignee"].as_str() else {
         return Ok(false);
     };
-    if actor.starts_with("human:") {
+    // The watcher parks work fleet-wide, independent of which machine registered it.
+    if actor.starts_with("human:") || actor == "watcher:github" {
         return Ok(false);
     }
     let finished:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM worker_runs WHERE project_id=?1 AND issue_number=?2 AND actor_id=?3 AND finished_at IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM worker_runs WHERE project_id=?1 AND issue_number=?2 AND actor_id=?3 AND finished_at IS NULL)",params![row["project_id"].as_str(),row["number"].as_i64(),actor],|r|r.get(0))?;
