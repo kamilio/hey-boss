@@ -18,11 +18,25 @@ Closing the panel keeps the current camera, frozen frame, loop, and recording
 running in the menu bar; explicit Quit exits
 until you reopen it or log in again.
 
-Use **Compact** (⇧⌘M) to hide both previews and keep Freeze/Resume and Disable
+Use **Compact** (Hyper+B) to hide both previews and keep Freeze/Resume and Disable
 or Stop loop in a small glass panel. **Expand** restores the full panel. The app
 remembers compact mode across restarts. The yellow window button or ⌘M minimizes;
 the red close button or ⌘W hides the controls while output continues. Reopen from
 the menu-bar camera icon or `hey-camera`.
+
+Global shortcuts work from any app, including when the panel is closed:
+
+| Shortcut | Action |
+| --- | --- |
+| **Hyper+P** | Show/hide the panel |
+| **Hyper+B** | Switch between compact and full panel |
+| **Hyper+F** | Freeze/resume without switching apps |
+| **Hyper+D** | Disable output (black screen) |
+
+Hyper means Control + Command + Option + Shift, using the same Caps Lock mapping
+as the other Hey apps. Holding a key triggers once. A registration conflict shows
+an error rather than silently claiming a shortcut works. The panel's Settings lists
+the shortcuts. No extra Accessibility permission is needed for global hotkeys.
 
 Space freezes/resumes; ⌘R records/saves; ⌘O opens a video. **Record live camera** becomes
 **Finish & loop** while recording; **Save without looping** keeps a normal movie.

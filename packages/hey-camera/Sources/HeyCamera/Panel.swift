@@ -148,8 +148,8 @@ struct CameraPanel: View {
                 Spacer()
                 Button(action: toggleCompact) {
                     Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
-                }.buttonStyle(.glass).keyboardShortcut("m", modifiers: [.command, .shift])
-                    .help("Show previews and all controls (⇧⌘M)")
+                }.buttonStyle(.glass)
+                    .help("Show previews and all controls (Hyper+B)")
             }
             HStack(spacing: 8) {
                 Circle().fill(statusColor).frame(width: 6, height: 6)
@@ -162,10 +162,12 @@ struct CameraPanel: View {
                     Label(store.state.frozen ? "Resume" : "Freeze", systemImage: store.state.frozen ? "play.fill" : "pause.fill")
                         .frame(maxWidth: .infinity)
                 }.buttonStyle(.glassProminent).disabled(!active).keyboardShortcut(" ", modifiers: [])
+                    .help("Freeze or resume · Hyper+F")
                 Button { if active { store.engine.stop() } else { store.engine.live(deviceID: store.selectedDevice) } } label: {
                     Label(active ? (store.state.mode == "video" ? (store.state.looping ? "Stop loop" : "Stop video") : "Disable") : "Go live",
                           systemImage: active ? "stop.fill" : "video.fill").frame(maxWidth: .infinity)
                 }.buttonStyle(.glass).disabled(!active && store.selectedDevice.isEmpty)
+                    .help(active ? "Disable output · Hyper+D" : "Start the live camera")
             }.controlSize(.large)
             if store.state.recording {
                 HStack {
@@ -182,7 +184,7 @@ struct CameraPanel: View {
                     Button("Cancel") { store.engine.cancelPreparation() }.buttonStyle(.link).font(.caption)
                 }
             } else {
-                Text(store.state.saving ? "Saving recording…" : "Close to hide controls. Your output keeps running.")
+                Text(store.state.saving ? "Saving recording…" : "Hyper+P hides controls. Your output keeps running.")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
         }.padding(18).padding(.top, 5).frame(minWidth: 380, minHeight: 165)
@@ -199,8 +201,8 @@ struct CameraPanel: View {
             Spacer()
             Button(action: toggleCompact) {
                 Label("Compact", systemImage: "arrow.down.right.and.arrow.up.left")
-            }.buttonStyle(.glass).keyboardShortcut("m", modifiers: [.command, .shift])
-                .help("Hide previews and keep essential controls (⇧⌘M)")
+            }.buttonStyle(.glass)
+                .help("Hide previews and keep essential controls (Hyper+B)")
             Button { showSettings.toggle() } label: { Image(systemName: "gearshape").frame(width: 22, height: 22) }
                 .buttonStyle(.glass).help("Settings").accessibilityLabel("Settings")
                 .popover(isPresented: $showSettings) {
@@ -212,6 +214,17 @@ struct CameraPanel: View {
                         Text("Applied to live camera and imported videos. Saved takes keep their recorded appearance.")
                             .font(.caption).foregroundStyle(.secondary)
                         if store.state.frozen { Text("Changes apply when you resume.").font(.caption).foregroundStyle(.secondary) }
+                        Divider()
+                        Text("Global shortcuts").font(.headline)
+                        ForEach(CameraShortcut.allCases, id: \.self) { shortcut in
+                            HStack {
+                                Text(shortcut.title)
+                                Spacer()
+                                Text("Hyper+\(shortcut.key)").foregroundStyle(.secondary).monospaced()
+                            }.font(.caption)
+                        }
+                        Text("Hyper = Control + Command + Option + Shift")
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
                     }.padding(20).frame(width: 310)
                 }
             HStack(spacing: 7) {
@@ -268,7 +281,7 @@ struct CameraPanel: View {
                 Label(store.state.frozen ? "Resume" : "Freeze", systemImage: store.state.frozen ? "play.fill" : "pause.fill")
                     .frame(minWidth: 110)
             }.buttonStyle(.glassProminent).disabled(!active).keyboardShortcut(" ", modifiers: [])
-                .help("Space to freeze or resume")
+                .help("Freeze or resume · Hyper+F")
             if store.state.frozen, store.state.mode == "live" {
                 Text("Resume blends back to live.").font(.system(size: 11)).foregroundStyle(.secondary)
             }

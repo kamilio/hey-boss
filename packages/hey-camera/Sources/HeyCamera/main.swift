@@ -12,15 +12,16 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
     private var stopItem: NSMenuItem!
     private var compactItem: NSMenuItem!
     private var expandedFrame: NSRect?
+    private var shortcuts: CameraShortcuts?
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         installMenus()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "video", accessibilityDescription: "Hey Camera")
         let statusMenu = NSMenu(); statusMenu.delegate = self; statusMenu.autoenablesItems = false
-        statusMenu.addItem(withTitle: "Open Hey Camera", action: #selector(showPanel), keyEquivalent: "").target = self
-        freezeItem = statusMenu.addItem(withTitle: "Freeze", action: #selector(toggleFreeze), keyEquivalent: ""); freezeItem.target = self
-        stopItem = statusMenu.addItem(withTitle: "Turn Camera Off", action: #selector(turnOff), keyEquivalent: ""); stopItem.target = self
+        statusMenu.addItem(withTitle: "Open Hey Camera · Hyper+P", action: #selector(showPanel), keyEquivalent: "").target = self
+        freezeItem = statusMenu.addItem(withTitle: "Freeze · Hyper+F", action: #selector(toggleFreeze), keyEquivalent: ""); freezeItem.target = self
+        stopItem = statusMenu.addItem(withTitle: "Disable output · Hyper+D", action: #selector(turnOff), keyEquivalent: ""); stopItem.target = self
         statusMenu.addItem(.separator())
         statusMenu.addItem(withTitle: "Quit Hey Camera", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         statusItem.menu = statusMenu
@@ -39,6 +40,23 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         glass.frame = window.contentView!.bounds; glass.autoresizingMask = [.width, .height]
         window.contentView = glass
         window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate()
+        shortcuts = CameraShortcuts { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .panel:
+                if self.window.isVisible && !self.window.isMiniaturized && !NSApp.isHidden { self.window.close() }
+                else { self.showPanel() }
+            case .compact: self.toggleCompact(); self.showPanel()
+            case .freeze: self.store.engine.freeze()
+            case .disable: self.store.engine.stop()
+            }
+        }
+        if let unavailable = shortcuts?.unavailable, !unavailable.isEmpty {
+            let keys = unavailable.map { "Hyper+\($0.key)" }.joined(separator: ", ")
+            store.engine.queue.async { [engine = store.engine] in
+                engine.fail("Could not register \(keys). Another app may be using these shortcuts. The panel controls still work.")
+            }
+        }
         if let initialMovie { store.engine.play(initialMovie) }
     }
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
@@ -52,11 +70,12 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showPanel(); return true }
     func windowWillClose(_ notification: Notification) { NSApp.setActivationPolicy(.accessory) }
     func menuNeedsUpdate(_ menu: NSMenu) {
-        freezeItem.title = store.state.frozen ? "Resume" : "Freeze"
+        freezeItem.title = store.state.frozen ? "Resume · Hyper+F" : "Freeze · Hyper+F"
         freezeItem.isEnabled = store.state.mode != "off"; stopItem.isEnabled = store.state.mode != "off"
     }
     @objc func showPanel() {
         NSApp.setActivationPolicy(.regular)
+        if NSApp.isHidden { NSApp.unhide(nil) }
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil); NSApp.activate()
     }
@@ -98,8 +117,8 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         let open = file.addItem(withTitle: "Open Video…", action: #selector(openMovie), keyEquivalent: "o"); open.target = self
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let windows = menu("Window")
-        compactItem = windows.addItem(withTitle: "Compact Mode", action: #selector(toggleCompact), keyEquivalent: "m")
-        compactItem.keyEquivalentModifierMask = [.command, .shift]; compactItem.target = self
+        compactItem = windows.addItem(withTitle: "Compact Mode · Hyper+B", action: #selector(toggleCompact), keyEquivalent: "")
+        compactItem.target = self
         compactItem.state = store.compact ? .on : .off
         windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windows.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
@@ -122,6 +141,9 @@ case "--help", "-h":
     hey-camera install-extension       Activate the signed camera extension
     hey-camera remove-extension        Deactivate the camera extension
 
+    Hyper+P shows/hides controls. Hyper+B switches compact/full panel.
+    Hyper+F freezes/resumes. Hyper+D disables output.
+    Hyper = Control + Command + Option + Shift.
     Space freezes/resumes. ⌘R records/saves. ⌘O opens a video.
     Recordings: ~/Movies/Hey Camera. Video only; no audio is captured.
     """)
