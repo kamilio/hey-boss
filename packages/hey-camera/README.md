@@ -14,8 +14,15 @@ hey-camera play ~/Movies/clip.mov
 
 The installer registers login startup, like the other Hey apps. For an existing
 installation, run `packages/hey-camera/install-login.sh` without rebuilding.
-Closing the panel keeps the app running in the menu bar; explicit Quit exits
+Closing the panel keeps the current camera, frozen frame, loop, and recording
+running in the menu bar; explicit Quit exits
 until you reopen it or log in again.
+
+Use **Compact** (⇧⌘M) to hide both previews and keep Freeze/Resume and Disable
+or Stop loop in a small glass panel. **Expand** restores the full panel. The app
+remembers compact mode across restarts. The yellow window button or ⌘M minimizes;
+the red close button or ⌘W hides the controls while output continues. Reopen from
+the menu-bar camera icon or `hey-camera`.
 
 Space freezes/resumes; ⌘R records/saves; ⌘O opens a video. **Record live camera** becomes
 **Finish & loop** while recording; **Save without looping** keeps a normal movie.
@@ -44,7 +51,7 @@ need to run and no OBS scene setup is needed. Keep OBS installed, and leave its
 own virtual-camera output stopped while using Hey Camera. In Hey Camera, go live
 or play a file, then choose **OBS Virtual Camera** in your calling app. The footer
 shows the camera name to select. Standby and Stop send plain black. Closing the
-panel stops capture and leaves Hey Camera in the menu bar sending black; open it
+panel leaves the current output and recording running in the menu bar; open it
 again from that menu or with `hey-camera`. **Quit Hey Camera** fully exits and
 returns OBS's built-in off graphic. The signed OBS driver has no configurable
 placeholder. OBS Virtual Camera is excluded from Hey Camera's input menu
@@ -68,7 +75,7 @@ AVFoundation with OBS closed, held frames, a smooth resume transition, increasin
 timestamps, and return to the driver's original off screen.
 Independent capture checks also verified 90 identical full-frame hashes while
 frozen, moving video after resume, Strong blur near 30 fps, and 90 completely
-black frames at 30 fps with the panel closed. QuickTime Player received the same
+black frames at 30 fps in standby. QuickTime Player received the same
 output. The unit suite includes slow-consumer buffer exhaustion and recovery.
 
 ## Independent camera extension

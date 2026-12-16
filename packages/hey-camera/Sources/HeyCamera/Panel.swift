@@ -22,6 +22,9 @@ final class CameraStore: ObservableObject {
     @Published var state = CameraState()
     @Published var devices: [AVCaptureDevice] = []
     @Published var selectedDevice = ""
+    @Published var compact = UserDefaults.standard.bool(forKey: "compactPanel") {
+        didSet { UserDefaults.standard.set(compact, forKey: "compactPanel") }
+    }
     private var observers: [NSObjectProtocol] = []
 
     init() {
@@ -82,6 +85,7 @@ struct VideoPreview: NSViewRepresentable {
 
 struct CameraPanel: View {
     @ObservedObject var store: CameraStore
+    let toggleCompact: () -> Void
     @State private var showSetup = false
     @State private var showSettings = false
     @State private var showLibrary = false
@@ -90,23 +94,10 @@ struct CameraPanel: View {
     private var statusColor: Color { store.state.frozen ? .orange : active ? .mint : .secondary }
 
     var body: some View {
-        VStack(spacing: 20) {
-            header
-            HStack(alignment: .top, spacing: 20) {
-                GeometryReader { geometry in
-                    VStack(spacing: 14) {
-                        outputPreview.frame(height: min(geometry.size.width * 9 / 16,
-                            max(180, geometry.size.height - (store.state.mode == "video" ? 108 : 48))))
-                        transport
-                        if store.state.mode == "video" { playback }
-                    }.frame(maxWidth: .infinity, alignment: .top)
-                }
-                sidebar.frame(width: 218)
-            }
-            footer
+        Group {
+            if store.compact { compactPanel }
+            else { fullPanel }
         }
-        .padding(24).padding(.top, 2)
-        .frame(minWidth: 900, minHeight: 595)
         .tint(CameraDesign.accent)
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             guard let provider = providers.first else { return false }
@@ -129,7 +120,76 @@ struct CameraPanel: View {
         }
     }
 
+    private var fullPanel: some View {
+        VStack(spacing: 20) {
+            header
+            HStack(alignment: .top, spacing: 20) {
+                GeometryReader { geometry in
+                    VStack(spacing: 14) {
+                        outputPreview.frame(height: min(geometry.size.width * 9 / 16,
+                            max(180, geometry.size.height - (store.state.mode == "video" ? 108 : 48))))
+                        transport
+                        if store.state.mode == "video" { playback }
+                    }.frame(maxWidth: .infinity, alignment: .top)
+                }
+                sidebar.frame(width: 218)
+            }
+            footer
+        }
+        .padding(24).padding(.top, 2)
+        .frame(minWidth: 900, minHeight: 595)
+    }
+
+    private var compactPanel: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 10) {
+                Image(systemName: "camera.aperture").foregroundStyle(CameraDesign.accent)
+                Text("Hey Camera").font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Button(action: toggleCompact) {
+                    Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
+                }.buttonStyle(.glass).keyboardShortcut("m", modifiers: [.command, .shift])
+                    .help("Show previews and all controls (⇧⌘M)")
+            }
+            HStack(spacing: 8) {
+                Circle().fill(statusColor).frame(width: 6, height: 6)
+                Text(status).font(.system(size: 10, weight: .semibold, design: .monospaced)).tracking(1)
+                Text(active ? store.state.sourceName : "Black output").font(.system(size: 11))
+                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            }
+            HStack(spacing: 10) {
+                Button { store.engine.freeze() } label: {
+                    Label(store.state.frozen ? "Resume" : "Freeze", systemImage: store.state.frozen ? "play.fill" : "pause.fill")
+                        .frame(maxWidth: .infinity)
+                }.buttonStyle(.glassProminent).disabled(!active).keyboardShortcut(" ", modifiers: [])
+                Button { if active { store.engine.stop() } else { store.engine.live(deviceID: store.selectedDevice) } } label: {
+                    Label(active ? (store.state.mode == "video" ? (store.state.looping ? "Stop loop" : "Stop video") : "Disable") : "Go live",
+                          systemImage: active ? "stop.fill" : "video.fill").frame(maxWidth: .infinity)
+                }.buttonStyle(.glass).disabled(!active && store.selectedDevice.isEmpty)
+            }.controlSize(.large)
+            if store.state.recording {
+                HStack {
+                    Label("Recording · \(clock(store.state.elapsed))", systemImage: "record.circle.fill")
+                        .foregroundStyle(.red).monospacedDigit()
+                    Spacer()
+                    Button("Finish & loop") { store.engine.recordAndLoop() }.buttonStyle(.glass)
+                }.font(.system(size: 11))
+            } else if store.state.preparing {
+                HStack {
+                    ProgressView().controlSize(.mini)
+                    Text("Preparing loop…").font(.caption)
+                    Spacer()
+                    Button("Cancel") { store.engine.cancelPreparation() }.buttonStyle(.link).font(.caption)
+                }
+            } else {
+                Text(store.state.saving ? "Saving recording…" : "Close to hide controls. Your output keeps running.")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+        }.padding(18).padding(.top, 5).frame(minWidth: 380, minHeight: 165)
+    }
+
     private var header: some View {
+
         HStack(spacing: 12) {
             Image(systemName: "camera.aperture").font(.system(size: 29, weight: .light)).foregroundStyle(CameraDesign.accent)
             VStack(alignment: .leading, spacing: 3) {
@@ -137,6 +197,10 @@ struct CameraPanel: View {
                 Text("Your camera. On your terms.").font(.system(size: 12)).foregroundStyle(.secondary)
             }
             Spacer()
+            Button(action: toggleCompact) {
+                Label("Compact", systemImage: "arrow.down.right.and.arrow.up.left")
+            }.buttonStyle(.glass).keyboardShortcut("m", modifiers: [.command, .shift])
+                .help("Hide previews and keep essential controls (⇧⌘M)")
             Button { showSettings.toggle() } label: { Image(systemName: "gearshape").frame(width: 22, height: 22) }
                 .buttonStyle(.glass).help("Settings").accessibilityLabel("Settings")
                 .popover(isPresented: $showSettings) {

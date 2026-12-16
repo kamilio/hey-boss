@@ -10,6 +10,8 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
     private var statusItem: NSStatusItem!
     private var freezeItem: NSMenuItem!
     private var stopItem: NSMenuItem!
+    private var compactItem: NSMenuItem!
+    private var expandedFrame: NSRect?
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         installMenus()
@@ -22,13 +24,16 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         statusMenu.addItem(.separator())
         statusMenu.addItem(withTitle: "Quit Hey Camera", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         statusItem.menu = statusMenu
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 640),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: store.compact ? 380 : 980, height: store.compact ? 210 : 640),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = "Hey Camera"; window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true; window.titlebarSeparatorStyle = .none
         window.isOpaque = false; window.backgroundColor = .clear; window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 900, height: 635); window.delegate = self
-        let host = NSHostingView(rootView: CameraPanel(store: store))
+        window.minSize = store.compact ? NSSize(width: 380, height: 210) : NSSize(width: 900, height: 635)
+        if store.compact { window.maxSize = window.minSize }
+        window.delegate = self
+        window.standardWindowButton(.closeButton)?.toolTip = "Hide controls; keep the camera running"
+        let host = NSHostingView(rootView: CameraPanel(store: store, toggleCompact: { [weak self] in self?.toggleCompact() }))
         host.sizingOptions = []; host.wantsLayer = true; host.layer?.backgroundColor = NSColor.clear.cgColor
         let glass = NSGlassEffectView(); glass.style = .regular; glass.cornerRadius = 20; glass.contentView = host
         glass.frame = window.contentView!.bounds; glass.autoresizingMask = [.width, .height]
@@ -45,12 +50,33 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showPanel(); return true }
-    func windowWillClose(_ notification: Notification) { store.engine.stop(); NSApp.setActivationPolicy(.accessory) }
+    func windowWillClose(_ notification: Notification) { NSApp.setActivationPolicy(.accessory) }
     func menuNeedsUpdate(_ menu: NSMenu) {
         freezeItem.title = store.state.frozen ? "Resume" : "Freeze"
         freezeItem.isEnabled = store.state.mode != "off"; stopItem.isEnabled = store.state.mode != "off"
     }
-    @objc func showPanel() { NSApp.setActivationPolicy(.regular); window.makeKeyAndOrderFront(nil); NSApp.activate() }
+    @objc func showPanel() {
+        NSApp.setActivationPolicy(.regular)
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil); NSApp.activate()
+    }
+    @objc func toggleCompact() {
+        let previousFrame = window.frame
+        if !store.compact { expandedFrame = previousFrame }
+        store.compact.toggle()
+        compactItem.state = store.compact ? .on : .off
+        window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        window.minSize = store.compact ? NSSize(width: 380, height: 210) : NSSize(width: 900, height: 635)
+        if store.compact { window.maxSize = window.minSize }
+        let size = store.compact ? NSSize(width: 380, height: 210) : NSSize(width: 980, height: 640)
+        var frame = store.compact ? NSRect(x: previousFrame.maxX - size.width, y: previousFrame.maxY - size.height, width: size.width, height: size.height)
+            : expandedFrame ?? NSRect(x: previousFrame.maxX - size.width, y: previousFrame.maxY - size.height, width: size.width, height: size.height)
+        if let visible = window.screen?.visibleFrame {
+            frame.origin.x = max(visible.minX, min(frame.origin.x, visible.maxX - frame.width))
+            frame.origin.y = max(visible.minY, min(frame.origin.y, visible.maxY - frame.height))
+        }
+        window.setFrame(frame, display: true)
+    }
     @objc func toggleFreeze() { store.engine.freeze() }
     @objc func turnOff() { store.engine.stop() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -72,6 +98,9 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         let open = file.addItem(withTitle: "Open Video…", action: #selector(openMovie), keyEquivalent: "o"); open.target = self
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let windows = menu("Window")
+        compactItem = windows.addItem(withTitle: "Compact Mode", action: #selector(toggleCompact), keyEquivalent: "m")
+        compactItem.keyEquivalentModifierMask = [.command, .shift]; compactItem.target = self
+        compactItem.state = store.compact ? .on : .off
         windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windows.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         NSApp.windowsMenu = windows; NSApp.mainMenu = bar
