@@ -12,30 +12,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn call(options: &Options, operation: Operation, key: Option<&str>) -> Result<Value> {
-    operation.validate()?;
-    let cwd = std::env::current_dir()?.canonicalize()?;
-    let machine = issues::identity::machine()?;
-    crate::cli_request::execute(
-        &issues::Request {
-            version: 1,
-            project: issues::identity::project(&cwd, &machine)?,
-            project_override: options
-                .project
-                .clone()
-                .or_else(|| std::env::var("HEY_BOSS_ISSUE_PROJECT").ok()),
-            actor: operation
-                .writes()
-                .then(|| issues::identity::resolve(options.agent.as_deref(), &machine, &cwd))
-                .transpose()?,
-            request_id: key.map(str::to_owned),
-            operation: issues::Operation::Job { operation },
-        },
-        None,
-        false,
-    )
-}
-
 pub(super) fn debounce(value: &str) -> std::result::Result<Duration, String> {
     let (number, multiplier) = if let Some(n) = value.strip_suffix('s') {
         (n, 1)
@@ -126,6 +102,31 @@ pub(super) fn run(
     }
     let cwd = std::env::current_dir()?.canonicalize()?;
     let machine = issues::identity::machine()?;
+    let actor = match issues::identity::resolve(options.agent.as_deref(), &machine, &cwd) {
+        Err(e) if e.code == "identity_unavailable" && io::stdin().is_terminal() => {
+            let user = std::env::var("USER").map_err(|_| e)?;
+            issues::identity::resolve(Some(&format!("human:{user}")), &machine, &cwd)?
+        }
+        result => result?,
+    };
+    let call = |operation: Operation, key: Option<&str>| -> Result<Value> {
+        operation.validate()?;
+        crate::cli_request::execute(
+            &issues::Request {
+                version: 1,
+                project: issues::identity::project(&cwd, &machine)?,
+                project_override: options
+                    .project
+                    .clone()
+                    .or_else(|| std::env::var("HEY_BOSS_ISSUE_PROJECT").ok()),
+                actor: operation.writes().then(|| actor.clone()),
+                request_id: key.map(str::to_owned),
+                operation: issues::Operation::Job { operation },
+            },
+            None,
+            false,
+        )
+    };
     let mut session = Session::open(&cwd)?;
     if session
         .pending
@@ -136,7 +137,7 @@ pub(super) fn run(
             "This checkout has an unfinished batch; resume its original named job and directory first",
         ));
     }
-    let definition = match call(options, Operation::View { id: name.into() }, None) {
+    let definition = match call(Operation::View { id: name.into() }, None) {
         Ok(v) => {
             if instructions.is_some() {
                 return Err(Error::invalid(
@@ -160,7 +161,6 @@ pub(super) fn run(
                 "on_demand":true,"name":name,"timezone":"UTC","harness":"codex"
             }))?;
             call(
-                options,
                 Operation::Create {
                     id: name.into(),
                     definition,
@@ -196,7 +196,6 @@ pub(super) fn run(
     if let Some(pending) = session.pending.clone() {
         if let Some(run) = &pending.run {
             let v = call(
-                options,
                 Operation::Run {
                     id: name.into(),
                     run_id: run.clone(),
@@ -289,7 +288,6 @@ pub(super) fn run(
         if let Some(mut pending) = session.pending.clone() {
             if pending.run.is_none() {
                 let v = call(
-                    options,
                     Operation::WatchRun {
                         id: name.into(),
                         batch: pending.batch.clone(),
@@ -308,7 +306,6 @@ pub(super) fn run(
             if check.elapsed() >= Duration::from_secs(5) {
                 check = Instant::now();
                 let v = call(
-                    options,
                     Operation::Run {
                         id: name.into(),
                         run_id: pending.run.clone().unwrap(),
@@ -351,7 +348,7 @@ pub(super) fn run(
             || (auto_pull && last_pull.elapsed() >= Duration::from_secs(300))
         {
             check = Instant::now();
-            let saved = call(options, Operation::View { id: name.into() }, None)?;
+            let saved = call(Operation::View { id: name.into() }, None)?;
             if saved["job"]["enabled"] != true || !saved["job"]["deleted_at"].is_null() {
                 return Err(Error::conflict(
                     "Job was paused or deleted; watching stopped",
@@ -369,12 +366,15 @@ pub(super) fn run(
             let branch = branch_override
                 .or_else(|| saved["job"]["snapshot"]["definition"]["branch"].as_str())
                 .unwrap_or("main");
+            // A five-minute pull must not restart a five-minute debounce indefinitely.
             let pull = auto_pull
-                && (last_pull.elapsed() >= Duration::from_secs(300)
-                    || hey_boss::jobs::watch::git(
-                        &session.root,
-                        &["symbolic-ref", "--short", "HEAD"],
-                    )? != branch);
+                && (hey_boss::jobs::watch::git(
+                    &session.root,
+                    &["symbolic-ref", "--short", "HEAD"],
+                )? != branch
+                    || (last_pull.elapsed() >= Duration::from_secs(300)
+                        && !((run_now || quiet_since.elapsed() >= quiet)
+                            && session.dirty(&session.capture(&machine)?)?)));
             if pull {
                 last_pull = Instant::now();
             }
