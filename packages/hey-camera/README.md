@@ -18,11 +18,21 @@ Closing the panel keeps the current camera, frozen frame, loop, and recording
 running in the menu bar; explicit Quit exits
 until you reopen it or log in again.
 
-Use **Compact** (Hyper+B) to hide both previews and keep Freeze/Resume and Disable
-or Stop loop in a small glass panel. **Expand** restores the full panel. The app
-remembers compact mode across restarts. The yellow window button or ⌘M minimizes;
-the red close button or ⌘W hides the controls while output continues. Reopen from
-the menu-bar camera icon or `hey-camera`.
+Use **Compact** (Hyper+B) for a separate **304 × 36** floating glass strip, matching
+Hey Talk's controls. It keeps status, Freeze/Resume, Disable/Stop loop, Expand,
+and Hide visible without either preview. It sits eight points beside Hey Talk's
+recording pill using the exact visible glass rectangle, falls back to the left or
+above when space is tight, and follows its placement. Hey Talk publishes geometry
+through local macOS notifications; controls and camera/audio state stay separate.
+Dragging Camera away detaches it for that run. Without Hey Talk it sits near the
+bottom center. It never combines the two apps or takes keyboard focus on a click.
+Recording and preparation reveal a second row only while needed.
+
+**Expand** restores the full panel in its previous position. Compact mode persists
+across restarts. Hyper+P or the strip's × hides controls while output continues;
+reopen from the menu-bar camera icon or `hey-camera`. The full window still supports
+⌘M to minimize and ⌘W to hide. Installing an update while Camera is running stages
+it for the next launch, preserving the current output and recording.
 
 Global shortcuts work from any app, including when the panel is closed:
 
@@ -47,7 +57,8 @@ durations, playback, and Finder access. **Stop loop** and **Disable** send black
 Go live becomes Disable while active. Background blur lives in Settings and
 saved takes keep their recorded appearance. Dropping a movie onto the
 panel also plays it. Recordings go to `~/Movies/Hey Camera`. Stopping or quitting
-finishes the recording. Switching sources also saves the current take before\nreplacing it. In-progress files stay hidden until finalized. Video keeps its aspect ratio, with black bars when needed.
+finishes the recording. Switching sources also saves the current take before
+replacing it. In-progress files stay hidden until finalized. Video keeps its aspect ratio, with black bars when needed.
 Freeze holds the exact output while the live-input preview keeps moving. Resuming
 live input dissolves into the current frame over 250 ms, with a smooth start and
 finish. Video files resume from their paused playhead. No motion interpolation;
@@ -62,8 +73,8 @@ Camera Extensions if macOS asks. Then quit OBS.
 
 Hey Camera sends frames directly to OBS's signed driver; OBS's editor does not
 need to run and no OBS scene setup is needed. Keep OBS installed, and leave its
-own virtual-camera output stopped while using Hey Camera. In Hey Camera, go live
-or play a file, then choose **OBS Virtual Camera** in your calling app. The footer
+own virtual-camera output stopped while using Hey Camera. Choose **OBS Virtual
+Camera** in your calling app to start live input, or play a file in Hey Camera. The footer
 shows the camera name to select. Standby and Stop send plain black. Closing the
 panel leaves the current output and recording running in the menu bar; open it
 again from that menu or with `hey-camera`. **Quit Hey Camera** fully exits and
@@ -71,12 +82,29 @@ returns OBS's built-in off graphic. The signed OBS driver has no configurable
 placeholder. OBS Virtual Camera is excluded from Hey Camera's input menu
 to prevent a feedback loop.
 
-Automatic Go live when another app starts using OBS is not implemented. With the
-stock extension, `DeviceIsRunningSomewhere` also counts Hey Camera's standby sink,
-while `AVCaptureDevice.isInUseByAnotherApplication` stayed false during independent
-capture tests, including KVO observation. Device notifications exposed configuration
-locks, not source-client start/stop. OBS keeps its source-client counter private;
-reliable call-triggered activation needs a driver that exposes consumer activity.
+**Automatic start is enabled by default.** When a calling app opens OBS Virtual
+Camera, Hey Camera starts the selected physical camera without a second Go live
+click. It remembers that camera across launches. Existing live output, frozen
+frames, loops, and video preparation stay untouched. Disable sends black and
+blocks older queued events; only a new source-stream start can activate it again.
+Turn it off under Settings → Start when OBS camera is used.
+
+This watches narrowly filtered macOS CoreMediaIO source-stream start events using
+`/usr/bin/log stream`; it requires no extra Accessibility permission, administrator
+access, driver changes, or saved logs. Two independent OBS capture sessions verified
+live delivery on macOS 26.4.1. This is an OS-log workaround, not an OBS API contract:
+Apple may change the event format. If the monitor exits, the panel reports the
+failure and manual Go live remains available. Hey Camera must already be running;
+a camera session opened before the monitor starts needs Go live or a camera toggle.
+Ending a call does **not** automatically stop the physical camera—use Disable.
+The log contains duplicate removals and redacts client IDs, so it cannot safely
+provide a reader count for automatic stopping.
+
+The usual device-running property counts Hey Camera's black standby writer too;
+AVFoundation's in-use observation did not reflect independent readers. Unlike those
+signals, the logged source-stream UUID distinguishes a reader from our writer.
+[OverSight](https://github.com/objective-see/OverSight/blob/main/Application/Application/AVMonitor.m)
+also uses macOS media logs for camera attribution; no code is copied from it.
 
 ```sh
 hey-camera status
@@ -153,7 +181,7 @@ Only one preview update may wait on the main thread. Temporary buffer pressure
 holds the last output instead of stopping the camera; rendering resumes when
 consumers release their buffers.
 Frozen frames receive fresh timestamps. Recordings write to disk, not a RAM loop.
-The app never opens a physical camera until **Go live** is pressed. Standby reuses
+The app opens a physical camera on **Go live** or an observed new OBS camera session when automatic start is enabled. Standby reuses
 one black buffer; it does not run capture, decoding, or person segmentation.
 
 ## Development

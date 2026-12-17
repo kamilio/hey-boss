@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import CameraCore
+import Combine
 import SwiftUI
 
 final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
@@ -11,7 +12,8 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
     private var freezeItem: NSMenuItem!
     private var stopItem: NSMenuItem!
     private var compactItem: NSMenuItem!
-    private var expandedFrame: NSRect?
+    private var strip: CameraStrip!
+    private var stripState: AnyCancellable?
     private var shortcuts: CameraShortcuts?
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -25,13 +27,12 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         statusMenu.addItem(.separator())
         statusMenu.addItem(withTitle: "Quit Hey Camera", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         statusItem.menu = statusMenu
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: store.compact ? 380 : 980, height: store.compact ? 210 : 640),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 640),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = "Hey Camera"; window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true; window.titlebarSeparatorStyle = .none
         window.isOpaque = false; window.backgroundColor = .clear; window.isReleasedWhenClosed = false
-        window.minSize = store.compact ? NSSize(width: 380, height: 210) : NSSize(width: 900, height: 635)
-        if store.compact { window.maxSize = window.minSize }
+        window.minSize = NSSize(width: 900, height: 635)
         window.delegate = self
         window.standardWindowButton(.closeButton)?.toolTip = "Hide controls; keep the camera running"
         let host = NSHostingView(rootView: CameraPanel(store: store, toggleCompact: { [weak self] in self?.toggleCompact() }))
@@ -39,14 +40,31 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         let glass = NSGlassEffectView(); glass.style = .regular; glass.cornerRadius = 20; glass.contentView = host
         glass.frame = window.contentView!.bounds; glass.autoresizingMask = [.width, .height]
         window.contentView = glass
-        window.center(); window.makeKeyAndOrderFront(nil); NSApp.activate()
+        window.center()
+        strip = CameraStrip()
+        strip.onFreeze = { [weak self] in self?.store.engine.freeze() }
+        strip.onStop = { [weak self] in
+            guard let self else { return }
+            if self.store.state.mode == "off" { self.store.engine.live(deviceID: self.store.selectedDevice) }
+            else { self.store.engine.stop() }
+        }
+        strip.onExpand = { [weak self] in self?.toggleCompact() }
+        strip.onHide = { [weak self] in self?.strip.hide() }
+        strip.onFinish = { [weak self] in self?.store.engine.recordAndLoop() }
+        strip.onCancel = { [weak self] in self?.store.engine.cancelPreparation() }
+        stripState = store.$state.combineLatest(store.$selectedDevice).sink { [weak self] state, device in
+            self?.strip.update(state, cameraAvailable: !device.isEmpty)
+        }
+        showPanel()
         shortcuts = CameraShortcuts { [weak self] action in
             guard let self else { return }
             switch action {
             case .panel:
-                if self.window.isVisible && !self.window.isMiniaturized && !NSApp.isHidden { self.window.close() }
+                if self.store.compact {
+                    if self.strip.isVisible && !NSApp.isHidden { self.strip.hide() } else { self.showPanel() }
+                } else if self.window.isVisible && !self.window.isMiniaturized && !NSApp.isHidden { self.window.close() }
                 else { self.showPanel() }
-            case .compact: self.toggleCompact(); self.showPanel()
+            case .compact: self.toggleCompact()
             case .freeze: self.store.engine.freeze()
             case .disable: self.store.engine.stop()
             }
@@ -74,31 +92,26 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         freezeItem.isEnabled = store.state.mode != "off"; stopItem.isEnabled = store.state.mode != "off"
     }
     @objc func showPanel() {
-        NSApp.setActivationPolicy(.regular)
-        if NSApp.isHidden { NSApp.unhide(nil) }
-        if window.isMiniaturized { window.deminiaturize(nil) }
-        window.makeKeyAndOrderFront(nil); NSApp.activate()
+        if store.compact {
+            window.orderOut(nil); NSApp.setActivationPolicy(.accessory)
+            if NSApp.isHidden { NSApp.unhide(nil) }
+            strip.show()
+        } else {
+            strip.hide(); NSApp.setActivationPolicy(.regular)
+            if NSApp.isHidden { NSApp.unhide(nil) }
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil); NSApp.activate()
+        }
     }
     @objc func toggleCompact() {
-        let previousFrame = window.frame
-        if !store.compact { expandedFrame = previousFrame }
         store.compact.toggle()
         compactItem.state = store.compact ? .on : .off
-        window.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        window.minSize = store.compact ? NSSize(width: 380, height: 210) : NSSize(width: 900, height: 635)
-        if store.compact { window.maxSize = window.minSize }
-        let size = store.compact ? NSSize(width: 380, height: 210) : NSSize(width: 980, height: 640)
-        var frame = store.compact ? NSRect(x: previousFrame.maxX - size.width, y: previousFrame.maxY - size.height, width: size.width, height: size.height)
-            : expandedFrame ?? NSRect(x: previousFrame.maxX - size.width, y: previousFrame.maxY - size.height, width: size.width, height: size.height)
-        if let visible = window.screen?.visibleFrame {
-            frame.origin.x = max(visible.minX, min(frame.origin.x, visible.maxX - frame.width))
-            frame.origin.y = max(visible.minY, min(frame.origin.y, visible.maxY - frame.height))
-        }
-        window.setFrame(frame, display: true)
+        showPanel()
     }
     @objc func toggleFreeze() { store.engine.freeze() }
     @objc func turnOff() { store.engine.stop() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        store.stopAutomaticStart(); strip.hide()
         store.engine.shutdown { sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }

@@ -123,6 +123,8 @@ private final class ClickSurface: GlassFace {
 
 final class Overlay {
     private let panel: RecordingPanel
+    private var geometryObservers: [NSObjectProtocol] = []
+    private var geometryRequest: NSObjectProtocol?
     private let root = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 84))
     private let pill: NSView
     private let pillContent = ClickSurface()
@@ -319,6 +321,10 @@ final class Overlay {
         pillContent.onDrag = { [weak self] in
             self?.dockMotion?.stop(); self?.dockMotion = nil; self?.dockRestY = nil
         }
+        geometryRequest = DistributedNotificationCenter.default().addObserver(forName: NSNotification.Name("local.hey-talk.request-overlay-frame"), object: nil, queue: .main) { [weak self] _ in self?.publishFrame() }
+        pill.postsFrameChangedNotifications = true
+        geometryObservers.append(NotificationCenter.default.addObserver(forName: NSView.frameDidChangeNotification, object: pill, queue: .main) { [weak self] _ in self?.publishFrame() })
+        geometryObservers.append(NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) { [weak self] _ in self?.publishFrame() })
         layout(animated: false)
         reposition()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.reposition() }
@@ -331,6 +337,8 @@ final class Overlay {
         panel.setFrameOrigin(NSPoint(x: visible.midX - panelAnchorX, y: visible.minY + 12))
     }
     deinit {
+        for observer in geometryObservers { NotificationCenter.default.removeObserver(observer) }
+        if let geometryRequest { DistributedNotificationCenter.default().removeObserver(geometryRequest) }
         timer?.invalidate(); dockTimer?.invalidate(); connectingDelay?.cancel(); completionDismiss?.cancel(); dockMotion?.stop()
     }
     func show(_ visible: Bool) {
@@ -343,6 +351,7 @@ final class Overlay {
             layout(animated: false)
         }
         if visible { panel.orderFrontRegardless() } else { panel.orderOut(nil) }
+        publishFrame()
         dockTimer?.invalidate(); dockTimer = nil
         if visible {
             let ticker = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
@@ -772,6 +781,12 @@ final class Overlay {
         pillContent.setAccessibilityRole(showChat || pasteWait != nil || !noticeRecordButton.isHidden ? .group : .button)
         noticeRecordButton.frame = NSRect(x: notice == nil ? markX - 7 : (width - 36) / 2, y: 0, width: 36, height: 36)
         noticeRecordButton.setAccessibilityLabel(conversation?["action"] as? String ?? (phase == .recording ? "Stop dictation" : "Start dictation"))
+    }
+    // Companion panels need the visible glass, not our larger transparent window.
+    private func publishFrame() {
+        DistributedNotificationCenter.default().postNotificationName(NSNotification.Name("local.hey-talk.overlay-frame"),
+            object: String(ProcessInfo.processInfo.processIdentifier),
+            userInfo: ["frame": NSStringFromRect(panel.convertToScreen(pill.frame)), "visible": panel.isVisible], deliverImmediately: true)
     }
     private func resizePanel(to windowSize: NSSize, anchorX: CGFloat) {
         guard panel.frame.size != windowSize || panelAnchorX != anchorX else { return }

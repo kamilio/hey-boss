@@ -47,6 +47,8 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var lastState = -Double.infinity
     private var lastConnection = -Double.infinity
     private var operation = 0
+    private var automaticStartAfter = mach_continuous_time()
+    private var startingAutomatically = false
     private var loadingTask: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
 
@@ -73,14 +75,22 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     func fail(_ message: String) { state.error = message; publish() }
     func clearError() { queue.async { self.state.error = nil; self.publish() } }
 
-    func live(deviceID: String) {
+    func live(deviceID: String, triggeredAt: UInt64? = nil) {
+        let requestedAt = mach_continuous_time()
         queue.async {
+            if let triggeredAt {
+                guard triggeredAt > self.automaticStartAfter, self.state.mode == "off",
+                      !self.state.preparing, !deviceID.isEmpty else { return }
+            }
+            self.automaticStartAfter = requestedAt
+            self.startingAutomatically = triggeredAt != nil
             self.operation += 1
             self.cancelLoad()
             let operation = self.operation
             AVCaptureDevice.requestAccess(for: .video) { allowed in
                 self.queue.async {
                     guard operation == self.operation else { return }
+                    self.startingAutomatically = false
                     guard allowed else { self.fail("Allow Hey Camera in System Settings → Privacy & Security → Camera, then try Live again."); return }
                     do {
                         guard let device = AVCaptureDevice(uniqueID: deviceID) else { throw CameraError("This camera is no longer connected.") }
@@ -112,8 +122,16 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         }
     }
 
-    func play(_ url: URL, loop: Bool? = nil) {
+    func cancelAutomaticStart() {
         queue.async {
+            if self.startingAutomatically { self.operation += 1; self.startingAutomatically = false }
+        }
+    }
+
+    func play(_ url: URL, loop: Bool? = nil) {
+        let requestedAt = mach_continuous_time()
+        queue.async {
+            self.automaticStartAfter = requestedAt; self.startingAutomatically = false
             self.operation += 1
             self.cancelLoad()
             self.beginPlay(url, operation: self.operation, loop: loop)
@@ -187,7 +205,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             self.timeline.reset(); self.state.frozen = false; self.state.position = 0; self.rendered = nil; self.publish()
         }
     }
-    func stop() { queue.async { self.operation += 1; self.cancelLoad(); self.stopSource() } }
+    func stop() {
+        let requestedAt = mach_continuous_time()
+        queue.async { self.automaticStartAfter = requestedAt; self.startingAutomatically = false; self.operation += 1; self.cancelLoad(); self.stopSource() }
+    }
     private func stopSource() {
         if recorder != nil { finishRecording(loop: false) }
         session.stopRunning()
@@ -319,6 +340,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
     func shutdown(_ completion: @escaping () -> Void) {
         queue.async {
+            self.automaticStartAfter = UInt64.max
             self.operation += 1
             self.cancelLoad()
             self.stopSource()

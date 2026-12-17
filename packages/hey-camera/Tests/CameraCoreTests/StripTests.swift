@@ -1,0 +1,36 @@
+import AppKit
+import XCTest
+@testable import HeyCamera
+
+final class StripTests: XCTestCase {
+    let size = NSSize(width: 304, height: 36)
+    let screen = NSRect(x: 0, y: 25, width: 1440, height: 850)
+    func testSitsBesideTalkAndTracksExpansion() {
+        let talk = NSRect(x: 660, y: 40, width: 120, height: 60)
+        let point = CameraStrip.origin(size: size, visible: screen, companions: [talk])
+        XCTAssertEqual(point.x, talk.maxX + 8)
+        XCTAssertEqual(point.y, talk.minY)
+        let expanded = NSRect(x: 560, y: 40, width: 320, height: 60)
+        let moved = CameraStrip.origin(size: size, visible: screen, companions: [expanded])
+        XCTAssertEqual(moved.x, expanded.maxX + 8)
+        XCTAssertFalse(NSRect(origin: moved, size: size).intersects(expanded))
+    }
+    func testFallsBackLeftThenAboveAndStaysOnScreen() {
+        let right = NSRect(x: 1200, y: 40, width: 120, height: 60)
+        XCTAssertEqual(CameraStrip.origin(size: size, visible: screen, companions: [right]).x, right.minX - 8 - size.width)
+        let narrow = NSRect(x: -800, y: -100, width: 800, height: 600)
+        let large = NSRect(x: -600, y: -80, width: 400, height: 60)
+        let above = CameraStrip.origin(size: size, visible: narrow, companions: [large])
+        XCTAssertEqual(above.y, large.maxY + 8)
+        XCTAssertTrue(narrow.contains(NSRect(origin: above, size: size)))
+    }
+    func testAvoidsBothTalkPanelsAndCentersWithoutTalk() {
+        let talk = NSRect(x: 600, y: 40, width: 104, height: 60)
+        let speech = NSRect(x: 716, y: 40, width: 96, height: 36)
+        let point = CameraStrip.origin(size: size, visible: screen, companions: [talk, speech])
+        XCTAssertEqual(point.x, speech.maxX + 8)
+        let alone = CameraStrip.origin(size: size, visible: screen, companions: [])
+        XCTAssertEqual(alone.x + size.width / 2, screen.midX)
+        XCTAssertEqual(alone.y, screen.minY + 8)
+    }
+}

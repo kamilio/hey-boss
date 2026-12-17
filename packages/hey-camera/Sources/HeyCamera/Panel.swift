@@ -21,7 +21,13 @@ final class CameraStore: ObservableObject {
     let output = PreviewFeed(), input = PreviewFeed()
     @Published var state = CameraState()
     @Published var devices: [AVCaptureDevice] = []
-    @Published var selectedDevice = ""
+    @Published var selectedDevice = UserDefaults.standard.string(forKey: "selectedCamera") ?? "" {
+        didSet { UserDefaults.standard.set(selectedDevice, forKey: "selectedCamera") }
+    }
+    @Published var automaticStart = UserDefaults.standard.object(forKey: "automaticStart") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(automaticStart, forKey: "automaticStart"); updateAutomaticStart() }
+    }
+    private let cameraUse = CameraUseMonitor()
     @Published var compact = UserDefaults.standard.bool(forKey: "compactPanel") {
         didSet { UserDefaults.standard.set(compact, forKey: "compactPanel") }
     }
@@ -31,11 +37,26 @@ final class CameraStore: ObservableObject {
         engine.onState = { [weak self] in self?.state = $0 }
         engine.onFrame = { [weak self] output, input in self?.output.frame = output; self?.input.frame = input }
         refreshDevices()
+        cameraUse.onStart = { [weak self] timestamp in
+            guard let self, self.automaticStart, VirtualCamera.findDevice()?.uid == VirtualCamera.obsDeviceID else { return }
+            self.engine.live(deviceID: self.selectedDevice, triggeredAt: timestamp)
+        }
+        cameraUse.onFailure = { [weak self] message in
+            self?.engine.queue.async { [weak self] in self?.engine.fail(message) }
+        }
+        updateAutomaticStart()
         for notification in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: notification, object: nil, queue: .main) { [weak self] _ in self?.refreshDevices() })
         }
     }
     deinit { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
+    func stopAutomaticStart() { cameraUse.stop() }
+    private func updateAutomaticStart() {
+        if automaticStart {
+            do { try cameraUse.start() }
+            catch { engine.queue.async { self.engine.fail("Could not watch for camera use: \(error.localizedDescription)") } }
+        } else { cameraUse.stop(); engine.cancelAutomaticStart() }
+    }
     static func cameras() -> [AVCaptureDevice] {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera], mediaType: .video, position: .unspecified)
             .devices.filter { !VirtualCamera.isOutputDevice($0.uniqueID) }
@@ -94,10 +115,7 @@ struct CameraPanel: View {
     private var statusColor: Color { store.state.frozen ? .orange : active ? .mint : .secondary }
 
     var body: some View {
-        Group {
-            if store.compact { compactPanel }
-            else { fullPanel }
-        }
+        fullPanel
         .tint(CameraDesign.accent)
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             guard let provider = providers.first else { return false }
@@ -140,56 +158,6 @@ struct CameraPanel: View {
         .frame(minWidth: 900, minHeight: 595)
     }
 
-    private var compactPanel: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack(spacing: 10) {
-                Image(systemName: "camera.aperture").foregroundStyle(CameraDesign.accent)
-                Text("Hey Camera").font(.system(size: 14, weight: .semibold))
-                Spacer()
-                Button(action: toggleCompact) {
-                    Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
-                }.buttonStyle(.glass)
-                    .help("Show previews and all controls (Hyper+B)")
-            }
-            HStack(spacing: 8) {
-                Circle().fill(statusColor).frame(width: 6, height: 6)
-                Text(status).font(.system(size: 10, weight: .semibold, design: .monospaced)).tracking(1)
-                Text(active ? store.state.sourceName : "Black output").font(.system(size: 11))
-                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            }
-            HStack(spacing: 10) {
-                Button { store.engine.freeze() } label: {
-                    Label(store.state.frozen ? "Resume" : "Freeze", systemImage: store.state.frozen ? "play.fill" : "pause.fill")
-                        .frame(maxWidth: .infinity)
-                }.buttonStyle(.glassProminent).disabled(!active).keyboardShortcut(" ", modifiers: [])
-                    .help("Freeze or resume · Hyper+F")
-                Button { if active { store.engine.stop() } else { store.engine.live(deviceID: store.selectedDevice) } } label: {
-                    Label(active ? (store.state.mode == "video" ? (store.state.looping ? "Stop loop" : "Stop video") : "Disable") : "Go live",
-                          systemImage: active ? "stop.fill" : "video.fill").frame(maxWidth: .infinity)
-                }.buttonStyle(.glass).disabled(!active && store.selectedDevice.isEmpty)
-                    .help(active ? "Disable output · Hyper+D" : "Start the live camera")
-            }.controlSize(.large)
-            if store.state.recording {
-                HStack {
-                    Label("Recording · \(clock(store.state.elapsed))", systemImage: "record.circle.fill")
-                        .foregroundStyle(.red).monospacedDigit()
-                    Spacer()
-                    Button("Finish & loop") { store.engine.recordAndLoop() }.buttonStyle(.glass)
-                }.font(.system(size: 11))
-            } else if store.state.preparing {
-                HStack {
-                    ProgressView().controlSize(.mini)
-                    Text("Preparing loop…").font(.caption)
-                    Spacer()
-                    Button("Cancel") { store.engine.cancelPreparation() }.buttonStyle(.link).font(.caption)
-                }
-            } else {
-                Text(store.state.saving ? "Saving recording…" : "Hyper+P hides controls. Your output keeps running.")
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
-            }
-        }.padding(18).padding(.top, 5).frame(minWidth: 380, minHeight: 165)
-    }
-
     private var header: some View {
 
         HStack(spacing: 12) {
@@ -207,6 +175,10 @@ struct CameraPanel: View {
                 .buttonStyle(.glass).help("Settings").accessibilityLabel("Settings")
                 .popover(isPresented: $showSettings) {
                     VStack(alignment: .leading, spacing: 14) {
+                        Toggle("Start when OBS camera is used", isOn: $store.automaticStart)
+                        Text("Starts live when an app opens OBS Virtual Camera. Your frozen frame or loop stays as it is. Disable sends black until a new camera session starts.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Divider()
                         Text("Background blur").font(.headline)
                         Picker("Background blur", selection: Binding(get: { store.state.blur }, set: { store.engine.setBlur($0) })) {
                             ForEach(BlurLevel.allCases, id: \.self) { Text($0.rawValue).tag($0) }

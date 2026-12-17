@@ -3,8 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ./build.sh
 destination="/Applications/Hey Camera.app"
+running=false
 if pgrep -f '^/Applications/Hey Camera.app/Contents/MacOS/hey-camera( |$)' >/dev/null; then
-  printf 'Quit Hey Camera before installing so an active recording can finish.\n' >&2; exit 1
+  running=true
 fi
 stage=$(mktemp -d "$PWD/.install.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -17,5 +18,9 @@ if ! mv "$stage/Hey Camera.app" "$destination"; then
 fi
 mkdir -p "$HOME/.local/bin"
 ln -sfn "$destination/Contents/MacOS/hey-camera" "$HOME/.local/bin/hey-camera"
-./install-login.sh
-printf 'Installed %s\nRun hey-camera to open the panel.\n' "$destination"
+if $running; then
+  printf 'Installed %s for the next launch. The running camera and recording were left untouched.\n' "$destination"
+else
+  ./install-login.sh
+  printf 'Installed %s\nRun hey-camera to open the panel.\n' "$destination"
+fi
