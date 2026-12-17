@@ -13,7 +13,7 @@ enum CameraShortcut: UInt32, CaseIterable {
     }
     var title: String {
         switch self {
-        case .panel: return "Show / hide panel"
+        case .panel: return "Open / close expanded panel"
         case .compact: return "Compact / full panel"
         case .freeze: return "Freeze / resume"
         case .disable: return "Disable output"

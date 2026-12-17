@@ -14,9 +14,10 @@ hey-camera play ~/Movies/clip.mov
 
 The installer registers login startup, like the other Hey apps. For an existing
 installation, run `packages/hey-camera/install-login.sh` without rebuilding.
-Closing the panel keeps the current camera, frozen frame, loop, and recording
-running in the menu bar; explicit Quit exits
-until you reopen it or log in again.
+Closing the expanded panel returns to the camera pill. The pill stays visible
+while Hey Camera runs, including when the expanded window is open. Camera output,
+frozen frames, loops, and recordings continue. Only explicit Quit removes the pill
+and exits, until you reopen the app or log in again.
 
 Use **Compact** (Hyper+B) for a separate floating glass strip matching Hey Talk.
 With no observed viewer, it is just a **56 × 36** camera icon; click it for the full
@@ -31,16 +32,17 @@ bottom center. It never combines the two apps or takes keyboard focus on a click
 Recording and preparation reveal a second row only while needed.
 
 **Expand** restores the full panel in its previous position. Compact mode persists
-across restarts. Hyper+P hides controls while output continues;
-reopen from the menu-bar camera icon or `hey-camera`. The full window still supports
-⌘M to minimize and ⌘W to hide. Installing an update while Camera is running stages
+across restarts. Hyper+P and Hyper+B open or close the expanded window;
+the pill remains visible. Clicking the pill, the menu-bar Open action, or `hey-camera`
+opens the full window. The red close button, ⌘W, ⌘H, and minimizing return to the
+pill. Installing an update while Camera is running stages
 it for the next launch, preserving the current output and recording.
 
 Global shortcuts work from any app, including when the panel is closed:
 
 | Shortcut | Action |
 | --- | --- |
-| **Hyper+P** | Show/hide the panel |
+| **Hyper+P** | Open/close the expanded panel; keep the pill visible |
 | **Hyper+B** | Switch between compact and full panel |
 | **Hyper+F** | Freeze/resume without switching apps |
 | **Hyper+D** | Disable output (black screen) |
@@ -78,8 +80,8 @@ need to run and no OBS scene setup is needed. Keep OBS installed, and leave its
 own virtual-camera output stopped while using Hey Camera. Choose **OBS Virtual
 Camera** in your calling app to start live input, or play a file in Hey Camera. The footer
 shows the camera name to select. Standby and Stop send plain black. Closing the
-panel leaves the current output and recording running in the menu bar; open it
-again from that menu or with `hey-camera`. **Quit Hey Camera** fully exits and
+panel leaves the pill, current output, and recording running; click the pill to
+open the window again. **Quit Hey Camera** fully exits and
 returns OBS's built-in off graphic. The signed OBS driver has no configurable
 placeholder. OBS Virtual Camera is excluded from Hey Camera's input menu
 to prevent a feedback loop.
