@@ -24,8 +24,8 @@ struct CameraStripContent: View {
     var body: some View {
         if !state.consuming {
             Button(action: expand) { Image(systemName: "video.fill").frame(width: 56, height: 36) }
-                .buttonStyle(.plain).font(.system(size: 14, weight: .medium))
-                .foregroundStyle(state.error != nil ? Color.orange : CameraDesign.accent)
+                .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+                .foregroundStyle(state.error != nil ? Color.orange : CameraDesign.accent.opacity(0.75))
                 .accessibilityLabel("Show camera controls")
                 .help(state.error ?? "No app is using the stream · Show camera controls · Hyper+B")
         } else {
