@@ -12,6 +12,7 @@ private final class StripHostingView: NSHostingView<CameraStripContent> {
 }
 
 struct CameraStripContent: View {
+    @State private var hoveringIcon = false
     var state: CameraState
     var cameraAvailable: Bool
     var freeze: () -> Void
@@ -25,7 +26,9 @@ struct CameraStripContent: View {
         if !state.consuming {
             Button(action: expand) { Image(systemName: "video.fill").frame(width: 56, height: 36) }
                 .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
-                .foregroundStyle(state.error != nil ? Color.orange : CameraDesign.accent.opacity(0.75))
+                .foregroundStyle(state.error != nil ? Color.orange : CameraDesign.accent.opacity(hoveringIcon ? 1 : 0.75))
+                .onHover { hoveringIcon = $0 }
+                .animation(.easeOut(duration: 0.15), value: hoveringIcon)
                 .accessibilityLabel("Show camera controls")
                 .help(state.error ?? "No app is using the stream · Show camera controls · Hyper+B")
         } else {
