@@ -7,8 +7,8 @@ import UniformTypeIdentifiers
 enum CameraDesign {
     static let accent = Color(nsColor: NSColor(name: nil) { appearance in
         appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            ? NSColor(srgbRed: 0.63, green: 0.69, blue: 1, alpha: 1)
-            : NSColor(srgbRed: 0.275, green: 0.333, blue: 0.71, alpha: 1)
+            ? NSColor(srgbRed: 161 / 255.0, green: 175 / 255.0, blue: 1, alpha: 1)
+            : NSColor(srgbRed: 70 / 255.0, green: 85 / 255.0, blue: 181 / 255.0, alpha: 1)
     })
 }
 
