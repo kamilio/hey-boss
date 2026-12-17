@@ -25,7 +25,7 @@ final class CameraStore: ObservableObject {
         didSet { UserDefaults.standard.set(selectedDevice, forKey: "selectedCamera") }
     }
     @Published var automaticStart = UserDefaults.standard.object(forKey: "automaticStart") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(automaticStart, forKey: "automaticStart"); updateAutomaticStart() }
+        didSet { UserDefaults.standard.set(automaticStart, forKey: "automaticStart"); if !automaticStart { engine.cancelAutomaticStart() } }
     }
     private let cameraUse = CameraUseMonitor()
     @Published var compact = UserDefaults.standard.bool(forKey: "compactPanel") {
@@ -38,25 +38,26 @@ final class CameraStore: ObservableObject {
         engine.onFrame = { [weak self] output, input in self?.output.frame = output; self?.input.frame = input }
         refreshDevices()
         cameraUse.onStart = { [weak self] timestamp in
-            guard let self, self.automaticStart, VirtualCamera.findDevice()?.uid == VirtualCamera.obsDeviceID else { return }
-            self.engine.live(deviceID: self.selectedDevice, triggeredAt: timestamp)
+            guard let self, VirtualCamera.findDevice()?.uid == VirtualCamera.obsDeviceID else { return }
+            self.engine.setConsuming(true)
+            if self.automaticStart { self.engine.live(deviceID: self.selectedDevice, triggeredAt: timestamp) }
+        }
+        cameraUse.onStop = { [weak self] timestamp in
+            guard let self, VirtualCamera.findDevice()?.uid == VirtualCamera.obsDeviceID else { return }
+            self.engine.setConsuming(false)
+            if self.automaticStart { self.engine.stop(triggeredAt: timestamp) }
         }
         cameraUse.onFailure = { [weak self] message in
             self?.engine.queue.async { [weak self] in self?.engine.fail(message) }
         }
-        updateAutomaticStart()
+        do { try cameraUse.start() }
+        catch { engine.queue.async { self.engine.fail("Could not watch for camera use: \(error.localizedDescription)") } }
         for notification in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: notification, object: nil, queue: .main) { [weak self] _ in self?.refreshDevices() })
         }
     }
     deinit { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
     func stopAutomaticStart() { cameraUse.stop() }
-    private func updateAutomaticStart() {
-        if automaticStart {
-            do { try cameraUse.start() }
-            catch { engine.queue.async { self.engine.fail("Could not watch for camera use: \(error.localizedDescription)") } }
-        } else { cameraUse.stop(); engine.cancelAutomaticStart() }
-    }
     static func cameras() -> [AVCaptureDevice] {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera], mediaType: .video, position: .unspecified)
             .devices.filter { !VirtualCamera.isOutputDevice($0.uniqueID) }
@@ -175,8 +176,8 @@ struct CameraPanel: View {
                 .buttonStyle(.glass).help("Settings").accessibilityLabel("Settings")
                 .popover(isPresented: $showSettings) {
                     VStack(alignment: .leading, spacing: 14) {
-                        Toggle("Start when OBS camera is used", isOn: $store.automaticStart)
-                        Text("Starts live when an app opens OBS Virtual Camera. Your frozen frame or loop stays as it is. Disable sends black until a new camera session starts.")
+                        Toggle("Follow OBS camera use", isOn: $store.automaticStart)
+                        Text("Starts live when an app opens OBS Virtual Camera and disables after the last viewer stops. A new viewer keeps your frozen frame or loop as it is.")
                             .font(.caption).foregroundStyle(.secondary)
                         Divider()
                         Text("Background blur").font(.headline)

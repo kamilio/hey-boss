@@ -17,12 +17,18 @@ struct CameraStripContent: View {
     var freeze: () -> Void
     var stop: () -> Void
     var expand: () -> Void
-    var hide: () -> Void
     var finish: () -> Void
     var cancel: () -> Void
     private var active: Bool { state.mode != "off" }
     private var status: String { state.frozen ? "FROZEN" : state.mode == "video" ? (state.looping ? "LOOPING" : "PLAYING") : active ? "LIVE" : "STANDBY" }
     var body: some View {
+        if !state.consuming {
+            Button(action: expand) { Image(systemName: "video.fill").frame(width: 56, height: 36) }
+                .buttonStyle(.plain).font(.system(size: 14, weight: .medium))
+                .foregroundStyle(state.error != nil ? Color.orange : active ? CameraDesign.accent : .secondary)
+                .accessibilityLabel("Show camera controls")
+                .help(state.error ?? "No app is using the stream · Show camera controls · Hyper+B")
+        } else {
         VStack(spacing: 6) {
             if state.recording {
                 HStack {
@@ -46,23 +52,22 @@ struct CameraStripContent: View {
                     Text(status).font(.system(size: 10, weight: .semibold, design: .monospaced)).tracking(0.6)
                 }.frame(width: 67, alignment: .leading).help(active ? state.sourceName : "Black output; waiting for camera use")
                 Button(action: freeze) {
-                    Label(state.frozen ? "Resume" : "Freeze", systemImage: state.frozen ? "play.fill" : "pause.fill")
-                        .frame(width: 65, height: 28).foregroundStyle(active ? CameraDesign.accent : .secondary)
-                }.buttonStyle(.plain).disabled(!active).help("Freeze or resume · Hyper+F")
+                    Image(systemName: state.frozen ? "play.fill" : "pause.fill")
+                        .frame(width: 28, height: 28).foregroundStyle(active ? CameraDesign.accent : .secondary)
+                }.buttonStyle(.plain).disabled(!active).accessibilityLabel(state.frozen ? "Resume" : "Freeze")
+                    .help(state.frozen ? "Resume · Hyper+F" : "Freeze · Hyper+F")
                 Button(action: stop) {
-                    Label(active ? (state.mode == "video" ? (state.looping ? "Stop loop" : "Stop video") : "Disable") : "Go live", systemImage: active ? "stop.fill" : "video.fill")
-                        .frame(width: 72, height: 28)
+                    Image(systemName: active ? "stop.fill" : "video.fill").frame(width: 28, height: 28)
                 }.buttonStyle(.plain).disabled(!active && !cameraAvailable)
+                    .accessibilityLabel(active ? (state.mode == "video" ? "Stop loop" : "Disable") : "Go live")
                     .help(active ? "Send black output · Hyper+D" : "Start the live camera")
                 Button(action: expand) { Image(systemName: state.error == nil ? "arrow.up.left.and.arrow.down.right" : "exclamationmark.triangle") }
                     .buttonStyle(.plain).frame(width: 20, height: 28).accessibilityLabel("Expand")
                     .foregroundStyle(state.error == nil ? Color.primary : .orange)
                     .help(state.error ?? "Show previews and all controls · Hyper+B")
-                Button(action: hide) { Image(systemName: "xmark") }
-                    .buttonStyle(.plain).frame(width: 20, height: 28).accessibilityLabel("Hide controls")
-                    .help("Hide controls; output keeps running · Hyper+P")
             }.font(.system(size: 12, weight: .medium)).controlSize(.small)
         }.padding(.horizontal, 12).padding(.vertical, 4).tint(CameraDesign.accent)
+        }
     }
 }
 
@@ -84,7 +89,6 @@ final class CameraStrip: NSObject, NSWindowDelegate {
     var onFreeze: () -> Void = {}
     var onStop: () -> Void = {}
     var onExpand: () -> Void = {}
-    var onHide: () -> Void = {}
     var onFinish: () -> Void = {}
     var onCancel: () -> Void = {}
     var isVisible: Bool { panel.isVisible }
@@ -138,7 +142,7 @@ final class CameraStrip: NSObject, NSWindowDelegate {
     func update(_ state: CameraState, cameraAvailable: Bool) {
         let content = CameraStripContent(state: state, cameraAvailable: cameraAvailable,
             freeze: { [weak self] in self?.onFreeze() }, stop: { [weak self] in self?.onStop() },
-            expand: { [weak self] in self?.onExpand() }, hide: { [weak self] in self?.onHide() },
+            expand: { [weak self] in self?.onExpand() },
             finish: { [weak self] in self?.onFinish() }, cancel: { [weak self] in self?.onCancel() })
         if host == nil {
             host = StripHostingView(rootView: content); host.sizingOptions = []
@@ -147,15 +151,18 @@ final class CameraStrip: NSObject, NSWindowDelegate {
             host.frame = face.bounds; host.autoresizingMask = [.width, .height]
             glass.contentView = face
         } else { host.rootView = content }
-        let height: CGFloat = state.recording || state.preparing || state.saving ? 64 : 36
-        if panel.frame.height != height + 48 {
+        let details = state.consuming && (state.recording || state.preparing || state.saving)
+        let height: CGFloat = details ? 64 : 36
+        let width: CGFloat = !state.consuming ? 56 : details ? 260 : 192
+        let size = NSSize(width: width + 96, height: height + 48)
+        if panel.frame.size != size {
             positioning = true
-            panel.setFrame(NSRect(origin: panel.frame.origin, size: NSSize(width: 400, height: height + 48)), display: true)
-            glass.frame.size.height = height
+            panel.setFrame(NSRect(origin: panel.frame.origin, size: size), display: true)
+            glass.frame.size = NSSize(width: width, height: height)
             positioning = false
             if panel.isVisible { position() }
         }
-        glass.frame.size = NSSize(width: 304, height: height)
+        glass.frame.size = NSSize(width: width, height: height)
         let outline = CGPath(roundedRect: glass.frame, cornerWidth: 18, cornerHeight: 18, transform: nil)
         CATransaction.begin(); CATransaction.setDisableActions(true)
         depth.path = outline; depth.shadowPath = outline

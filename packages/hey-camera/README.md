@@ -18,9 +18,11 @@ Closing the panel keeps the current camera, frozen frame, loop, and recording
 running in the menu bar; explicit Quit exits
 until you reopen it or log in again.
 
-Use **Compact** (Hyper+B) for a separate **304 × 36** floating glass strip, matching
-Hey Talk's controls. It keeps status, Freeze/Resume, Disable/Stop loop, Expand,
-and Hide visible without either preview. It sits eight points beside Hey Talk's
+Use **Compact** (Hyper+B) for a separate floating glass strip matching Hey Talk.
+With no observed viewer, it is just a **56 × 36** camera icon; click it for the full
+panel. While an app uses the stream, it expands to **192 × 36**, with status and
+icon-only Freeze/Resume, Disable/Stop loop, and Expand. Tooltips name every action;
+there is no close button on the strip. It sits eight points beside Hey Talk's
 recording pill using the exact visible glass rectangle, falls back to the left or
 above when space is tight, and follows its placement. Hey Talk publishes geometry
 through local macOS notifications; controls and camera/audio state stay separate.
@@ -29,7 +31,7 @@ bottom center. It never combines the two apps or takes keyboard focus on a click
 Recording and preparation reveal a second row only while needed.
 
 **Expand** restores the full panel in its previous position. Compact mode persists
-across restarts. Hyper+P or the strip's × hides controls while output continues;
+across restarts. Hyper+P hides controls while output continues;
 reopen from the menu-bar camera icon or `hey-camera`. The full window still supports
 ⌘M to minimize and ⌘W to hide. Installing an update while Camera is running stages
 it for the next launch, preserving the current output and recording.
@@ -87,7 +89,10 @@ Camera, Hey Camera starts the selected physical camera without a second Go live
 click. It remembers that camera across launches. Existing live output, frozen
 frames, loops, and video preparation stay untouched. Disable sends black and
 blocks older queued events; only a new source-stream start can activate it again.
-Turn it off under Settings → Start when OBS camera is used.
+After the final viewer stops, Hey Camera disables output, releases the physical
+camera, saves any recording, and collapses the pill. A 750 ms grace period cancels
+shutdown if another viewer opens immediately. Turn following off under Settings →
+Follow OBS camera use. Manual controls remain available.
 
 This watches narrowly filtered macOS CoreMediaIO source-stream start events using
 `/usr/bin/log stream`; it requires no extra Accessibility permission, administrator
@@ -96,9 +101,12 @@ live delivery on macOS 26.4.1. This is an OS-log workaround, not an OBS API cont
 Apple may change the event format. If the monitor exits, the panel reports the
 failure and manual Go live remains available. Hey Camera must already be running;
 a camera session opened before the monitor starts needs Go live or a camera toggle.
-Ending a call does **not** automatically stop the physical camera—use Disable.
-The log contains duplicate removals and redacts client IDs, so it cannot safely
-provide a reader count for automatic stopping.
+Stops match the source removal to CoreMediaIO's final `stopStreamForClientID`
+confirmation on its serial client queue. Unlike per-client cleanup removals, this
+confirmation occurs only when the final reader stops; two overlapping independent
+readers verified this behavior. It needs no estimated client count. An app crash
+that bypasses normal stream shutdown may need manual Disable. An app that keeps
+capturing after its meeting camera button goes off still counts as a viewer.
 
 The usual device-running property counts Hey Camera's black standby writer too;
 AVFoundation's in-use observation did not reflect independent readers. Unlike those

@@ -49,7 +49,6 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
             else { self.store.engine.stop() }
         }
         strip.onExpand = { [weak self] in self?.toggleCompact() }
-        strip.onHide = { [weak self] in self?.strip.hide() }
         strip.onFinish = { [weak self] in self?.store.engine.recordAndLoop() }
         strip.onCancel = { [weak self] in self?.store.engine.cancelPreparation() }
         stripState = store.$state.combineLatest(store.$selectedDevice).sink { [weak self] state, device in

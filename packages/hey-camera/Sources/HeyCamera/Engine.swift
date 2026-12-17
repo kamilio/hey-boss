@@ -4,6 +4,7 @@ import CoreImage
 
 struct CameraState {
     var mode = "off"
+    var consuming = false
     var frozen = false
     var recording = false
     var saving = false
@@ -205,9 +206,16 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             self.timeline.reset(); self.state.frozen = false; self.state.position = 0; self.rendered = nil; self.publish()
         }
     }
-    func stop() {
+    func setConsuming(_ consuming: Bool) {
+        queue.async { self.state.consuming = consuming; self.publish() }
+    }
+    func stop(triggeredAt: UInt64? = nil) {
         let requestedAt = mach_continuous_time()
-        queue.async { self.automaticStartAfter = requestedAt; self.startingAutomatically = false; self.operation += 1; self.cancelLoad(); self.stopSource() }
+        queue.async {
+            if let triggeredAt, triggeredAt <= self.automaticStartAfter { return }
+            self.automaticStartAfter = requestedAt; self.startingAutomatically = false
+            self.operation += 1; self.cancelLoad(); self.stopSource()
+        }
     }
     private func stopSource() {
         if recorder != nil { finishRecording(loop: false) }
