@@ -98,7 +98,6 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
     }
     @objc func showPanel() {
         if NSApp.isHidden { NSApp.unhide(nil) }
-        strip.show()
         if store.compact {
             window.orderOut(nil); NSApp.setActivationPolicy(.accessory)
         } else {
@@ -106,6 +105,7 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil); NSApp.activate()
         }
+        strip.show()
     }
     @objc func toggleCompact() {
         if window.isVisible && !window.isMiniaturized && !NSApp.isHidden { collapsePanel() }

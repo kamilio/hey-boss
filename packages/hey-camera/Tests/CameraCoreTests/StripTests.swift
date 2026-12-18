@@ -3,6 +3,31 @@ import XCTest
 @testable import HeyCamera
 
 final class StripTests: XCTestCase {
+    @MainActor
+    func testPillRecoversAfterDesktopChangesButStaysHiddenWhenStopped() throws {
+        let app = NSApplication.shared
+        let strip = CameraStrip()
+        let panel = try XCTUnwrap(app.windows.first { $0.title == "Hey Camera — Controls" })
+        defer { strip.hide() }
+        XCTAssertFalse(panel.canHide)
+        let events: [(NotificationCenter, Notification.Name)] = [
+            (.default, NSApplication.didChangeScreenParametersNotification),
+            (NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification),
+            (NSWorkspace.shared.notificationCenter, NSWorkspace.screensDidWakeNotification),
+            (NSWorkspace.shared.notificationCenter, NSWorkspace.sessionDidBecomeActiveNotification),
+            (NSWorkspace.shared.notificationCenter, NSWorkspace.activeSpaceDidChangeNotification),
+        ]
+        for (center, name) in events {
+            strip.show()
+            panel.orderOut(nil) // Simulate macOS losing the visible window across a desktop transition.
+            XCTAssertFalse(strip.isVisible)
+            center.post(name: name, object: nil)
+            XCTAssertTrue(strip.isVisible, name.rawValue)
+            strip.hide() // An explicit shutdown must stay hidden even if another event arrives.
+            center.post(name: name, object: nil)
+            XCTAssertFalse(strip.isVisible, name.rawValue)
+        }
+    }
     let size = NSSize(width: 228, height: 36)
     func testFrozenDurationStartsOnceAndResetsWhenResumed() throws {
         var state = CameraState()

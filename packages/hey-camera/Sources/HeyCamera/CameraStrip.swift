@@ -104,6 +104,7 @@ final class CameraStrip: NSObject, NSWindowDelegate {
     private var followingTalk = true
     private var positioning = false
     private var placed = false
+    private var wantsVisible = false
     private var sourceURL: URL?
     private var menuTask: Task<Void, Never>?
     var onFreeze: () -> Void = {}
@@ -123,6 +124,7 @@ final class CameraStrip: NSObject, NSWindowDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.isOpaque = false; panel.backgroundColor = .clear
         panel.hasShadow = false; panel.hidesOnDeactivate = false; panel.isReleasedWhenClosed = false
+        panel.canHide = false
         panel.isMovableByWindowBackground = true; panel.delegate = self
         panel.contentView = root
         root.wantsLayer = true
@@ -150,7 +152,13 @@ final class CameraStrip: NSObject, NSWindowDelegate {
             if self.panel.isVisible { self.position() }
         }
         screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self, self.panel.isVisible else { return }; self.position(); self.requestTalkFrame()
+            guard let self, self.wantsVisible else { return }; self.show()
+        }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
+                     NSWorkspace.sessionDidBecomeActiveNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+            workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.wantsVisible else { return }; self.show()
+            })
         }
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
             workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
@@ -194,8 +202,8 @@ final class CameraStrip: NSObject, NSWindowDelegate {
         depth.path = outline; depth.shadowPath = outline
         CATransaction.commit()
     }
-    func show() { position(); panel.orderFrontRegardless(); requestTalkFrame() }
-    func hide() { panel.orderOut(nil) }
+    func show() { wantsVisible = true; position(); panel.orderFrontRegardless(); requestTalkFrame() }
+    func hide() { wantsVisible = false; panel.orderOut(nil) }
     private func showLoopMenu(event: NSEvent? = nil) {
         menuTask?.cancel()
         menuTask = Task { @MainActor [weak self] in
