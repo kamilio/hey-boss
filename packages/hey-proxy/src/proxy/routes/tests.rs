@@ -142,6 +142,153 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn daybreak_enforces_program_and_key_for_routes_and_pinned_requests() {
+    let mut f = Fixture::new().await;
+    let mut config = (*f.proxy.config).clone();
+    let mut account = serde_json::to_value(&config.accounts["ultima"]).unwrap();
+    account["models"] = json!(["gpt-6.3-astra"]);
+    account["api_shape"] = json!("responses");
+    account["access_programs"] = json!({"cyber":"daybreak_blue"});
+    config.accounts.insert(
+        "daybreak".into(),
+        serde_json::from_value(account.clone()).unwrap(),
+    );
+    account["models"] = json!(["gpt-6-cyber"]);
+    account["access_programs"] = json!({"cyber":"daybreak_red"});
+    config.accounts.insert(
+        "daybreak-red".into(),
+        serde_json::from_value(account).unwrap(),
+    );
+    f.proxy = Arc::new(local_snapshot(config, f.proxy.service.source.clone()).unwrap());
+    for program in [
+        None,
+        Some(json!({"cyber":"standard"})),
+        Some(json!({"cyber":"daybreak_red"})),
+        Some(Value::Null),
+    ] {
+        let mut input = json!({"model":"daybreak/gpt-6.3-astra","input":"hello"});
+        if let Some(program) = program {
+            input["access_programs"] = program;
+        }
+        let response = f.request(input).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-hey-proxy-provider"], "daybreak");
+        let seen = f.seen.lock().unwrap();
+        let last = seen.last().unwrap();
+        assert_eq!(last["auth"], "Bearer synthetic-paid-key");
+        assert_eq!(last["body"]["model"], "gpt-6.3-astra");
+        assert_eq!(
+            last["body"]["access_programs"],
+            json!({"cyber":"daybreak_blue"})
+        );
+    }
+    let response = f.request(json!({"model":"daybreak-red/gpt-6-cyber","input":"hello","access_programs":{"cyber":"standard"}})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        f.seen.lock().unwrap().last().unwrap()["body"]["access_programs"]["cyber"],
+        "daybreak_red"
+    );
+
+    let pinned = Arc::new(f.proxy.select("daybreak").await.unwrap());
+    let response = super::super::forward_api(
+        pinned,
+        Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .body(Body::from(
+                json!({"model":"gpt-6.3-astra","input":"hello"}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        f.seen.lock().unwrap().last().unwrap()["body"]["access_programs"]["cyber"],
+        "daybreak_blue"
+    );
+
+    let response = f
+        .request(json!({"model":"gpt-6-astra","input":"hello"}))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        f.seen.lock().unwrap().last().unwrap()["body"]
+            .get("access_programs")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn daybreak_rejects_transports_that_cannot_carry_the_program() {
+    let mut f = Fixture::new().await;
+    let mut config = (*f.proxy.config).clone();
+    let mut account = serde_json::to_value(&config.accounts["ultima"]).unwrap();
+    account["access_programs"] = json!({"cyber":"daybreak_blue"});
+    config
+        .accounts
+        .insert("daybreak".into(), serde_json::from_value(account).unwrap());
+    f.proxy = Arc::new(local_snapshot(config, f.proxy.service.source.clone()).unwrap());
+    let pinned = Arc::new(f.proxy.select("daybreak").await.unwrap());
+    for (path, header_name, header_value, body, status) in [
+        (
+            "/v1/responses",
+            "upgrade",
+            "websocket",
+            "{}",
+            StatusCode::UPGRADE_REQUIRED,
+        ),
+        (
+            "/v1/responses",
+            "content-encoding",
+            "gzip",
+            "{}",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/chat/completions",
+            "content-type",
+            "application/json",
+            "{}",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/responses/compact",
+            "content-type",
+            "application/json",
+            "{}",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/responses",
+            "content-type",
+            "application/json",
+            "null",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/v1/responses",
+            "content-type",
+            "application/json",
+            "invalid",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let response = super::super::forward_api(
+            pinned.clone(),
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(header_name, header_value)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), status, "{path} {header_name}");
+    }
+    assert!(f.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn account_model_allowlist_covers_streams_shapes_routes_and_pins() {
     let mut f = Fixture::new().await;
     let mut config = (*f.proxy.config).clone();

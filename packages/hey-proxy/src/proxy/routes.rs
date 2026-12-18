@@ -13,6 +13,73 @@ pub(super) fn failure(status: StatusCode, code: &str, message: &str) -> Response
         .into_response()
 }
 
+pub(super) async fn access_programs(proxy: &Proxy, request: Request) -> Result<Request, Response> {
+    let Some(config::accounts::AccountConfig::Openai {
+        access_programs: Some(programs),
+        ..
+    }) = proxy
+        .binding
+        .as_ref()
+        .and_then(|b| proxy.config.accounts.get(&b.name))
+    else {
+        return Ok(request);
+    };
+    if request
+        .headers()
+        .get(header::UPGRADE)
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+    {
+        return Err(failure(
+            StatusCode::UPGRADE_REQUIRED,
+            "websocket_not_supported",
+            "Daybreak routes require HTTP/SSE; retry using HTTP",
+        ));
+    }
+    if request.method() != axum::http::Method::POST
+        || !matches!(
+            request.uri().path().trim_end_matches('/'),
+            "/v1/responses" | "/responses"
+        )
+        || request
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .is_some_and(|v| v != "identity")
+    {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "access_program_transport_unsupported",
+            "Daybreak routes require an uncompressed Responses API request",
+        ));
+    }
+    let (mut parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, 64 * 1024 * 1024)
+        .await
+        .map_err(|_| {
+            failure(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "route_request_too_large",
+                "Daybreak request exceeds 64 MiB or could not be read",
+            )
+        })?;
+    let mut payload: Value = serde_json::from_slice(&bytes)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| {
+            failure(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "Daybreak requests must be JSON objects",
+            )
+        })?;
+    payload["access_programs"] = programs.clone();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    Ok(Request::from_parts(parts, Body::from(payload.to_string())))
+}
+
 pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
     let restricted_binding = proxy
         .binding

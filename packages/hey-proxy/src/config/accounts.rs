@@ -32,6 +32,8 @@ pub enum AccountConfig {
         models: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_shape: Option<ApiShape>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access_programs: Option<serde_json::Value>,
     },
 }
 #[derive(Clone, Deserialize, Serialize)]
@@ -188,8 +190,19 @@ impl AccountConfig {
             Self::Openai {
                 endpoint,
                 credential,
+                access_programs,
                 ..
             } => {
+                if let Some(programs) = access_programs {
+                    anyhow::ensure!(
+                        programs.as_object().is_some_and(|p| p.len() == 1)
+                            && matches!(
+                                programs["cyber"].as_str(),
+                                Some("daybreak_blue" | "daybreak_red")
+                            ),
+                        "Account access_programs must select daybreak_blue or daybreak_red via cyber"
+                    );
+                }
                 validate_root_url(endpoint)?;
                 let url = url::Url::parse(endpoint)?;
                 anyhow::ensure!(
@@ -330,6 +343,25 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn daybreak_programs_validate_and_round_trip() {
+        for cyber in ["daybreak_blue", "daybreak_red"] {
+            let value = serde_json::json!({"implementation":"openai","auth":"api","endpoint":"https://api.openai.com","credential":"file:///private/daybreak-key","access_programs":{"cyber":cyber}});
+            let account: AccountConfig = serde_json::from_value(value.clone()).unwrap();
+            account.validate().unwrap();
+            assert_eq!(serde_json::to_value(account).unwrap(), value);
+        }
+        for programs in [
+            serde_json::json!({}),
+            serde_json::json!({"cyber":"standard"}),
+            serde_json::json!({"cyber":"typo"}),
+            serde_json::json!({"cyber":"daybreak_blue","extra":true}),
+            serde_json::json!([]),
+        ] {
+            let account: AccountConfig = serde_json::from_value(serde_json::json!({"implementation":"openai","auth":"api","endpoint":"https://api.openai.com","credential":"file:///private/daybreak-key","access_programs":programs})).unwrap();
+            assert!(account.validate().is_err());
+        }
+    }
     #[test]
     fn unrelated_login_files_are_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();

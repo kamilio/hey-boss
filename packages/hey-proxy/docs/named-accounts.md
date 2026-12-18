@@ -24,6 +24,37 @@ An optional `models` list restricts an API account and exposes each entry as
 to `chat_completions` and also accepts `responses`. The list feeds `configure-pi`;
 see the [Poe example](../README.md#connect-poe-with-an-explicit-model-list).
 
+## Daybreak
+
+Use a separate API account with `access_programs` to enforce Daybreak on every
+request, including pinned connections. Select it with `daybreak/gpt-6-sol`:
+
+```yaml
+account_schema_version: 1
+accounts:
+  daybreak:
+    implementation: openai
+    auth: api
+    endpoint: https://api.openai.com
+    credential: file:///absolute/private/path/daybreak-api-key
+    api_shape: responses
+    models: [gpt-6-sol]
+    access_programs: {cyber: daybreak_blue}
+```
+
+The configured program replaces the caller's `access_programs`, including omitted
+or `standard` values. Responses HTTP/SSE is supported; other APIs, compact requests,
+compressed bodies and WebSockets are rejected. Ordinary accounts are unaffected.
+The key file must have owner-only permissions and exist on each credential-owning
+host; rollout copies the reference, never the file.
+
+[OpenAI's Daybreak guide](https://developers.openai.com/api/docs/guides/daybreak)
+lists the required model/program pairs. Astra 6.3 requires Red approval but sends
+`daybreak_blue`. Cyber models use a separate account configured with
+`access_programs: {cyber: daybreak_red}`. Use a key from a named project with the
+required program enabled; the default project is not eligible. Upstream access
+errors pass through without retrying with Standard safeguards.
+
 ## Connect on the credential-owning host
 
 `hey-boss proxy codex-login --account codex-work` signs into the selected store. `--import-codex-home` reads the existing Codex login without writing it. `hey-boss proxy claude-login --account claude-personal` uses an independent proxy-owned OAuth store. Relative stores resolve beside the proxy config. Existing unrelated files and CLI login directories cannot be used as login destinations. Tokens are encrypted locally; relays query the host and receive no credentials.

@@ -1268,6 +1268,10 @@ async fn forward_api(proxy: Arc<Proxy>, request: Request) -> Response {
 }
 
 async fn forward_selected(proxy: Arc<Proxy>, request: Request) -> Response {
+    let request = match routes::access_programs(&proxy, request).await {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
     if proxy
         .binding
         .as_ref()
