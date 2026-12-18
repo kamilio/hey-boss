@@ -94,6 +94,8 @@ pub(crate) async fn run(config: &Config, host: &str) -> Result<()> {
             "-o",
             "ConnectTimeout=10",
             "-o",
+            "LogLevel=FATAL",
+            "-o",
             "ExitOnForwardFailure=yes",
             "-o",
             "StreamLocalBindUnlink=yes",
