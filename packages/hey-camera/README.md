@@ -26,8 +26,13 @@ icon-only Freeze/Resume, Disable/Stop loop, Saved loops, and Expand. While froze
 the status shows time elapsed since freezing; resuming or changing the source
 resets it. Right-click the pill (including its idle icon) for saved loops, or use
 the stack icon while active. The menu lists the latest takes first, checks the
-current video, and plays the selected take on repeat. Tooltips name every action;
-there is no close button on the strip. It sits eight points beside Hey Talk's
+current video, and plays the selected take on repeat.
+Loopified files carry a native badge in this menu. **Preview loops** opens a
+separate player; **Open saved loops…** expands the library. In the library, click
+**Preview** or a thumbnail to watch a take repeat automatically with native pause,
+scrub, and fullscreen controls. Closing the player stops its playback and leaves
+the camera alone. The separate camera button explicitly sends a take to your call.
+Tooltips name every action; there is no close button on the strip. It sits eight points beside Hey Talk's
 recording pill using the exact visible glass rectangle, falls back to the left or
 above when space is tight, and follows its placement. Hey Talk publishes geometry
 through local macOS notifications; controls and camera/audio state stay separate.

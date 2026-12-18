@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import CameraCore
 import SwiftUI
 
@@ -104,10 +105,13 @@ final class CameraStrip: NSObject, NSWindowDelegate {
     private var positioning = false
     private var placed = false
     private var sourceURL: URL?
+    private var menuTask: Task<Void, Never>?
     var onFreeze: () -> Void = {}
     var onStop: () -> Void = {}
     var onExpand: () -> Void = {}
     var onPlayLoop: (URL) -> Void = { _ in }
+    var onPreviewLoop: (URL) -> Void = { _ in }
+    var onShowLibrary: () -> Void = {}
     var onFinish: () -> Void = {}
     var onCancel: () -> Void = {}
     var isVisible: Bool { panel.isVisible }
@@ -193,28 +197,44 @@ final class CameraStrip: NSObject, NSWindowDelegate {
     func show() { position(); panel.orderFrontRegardless(); requestTalkFrame() }
     func hide() { panel.orderOut(nil) }
     private func showLoopMenu(event: NSEvent? = nil) {
-        let menu = NSMenu(); menu.autoenablesItems = false
-        menu.addItem(withTitle: "Play saved loop", action: nil, keyEquivalent: "").isEnabled = false
-        let recordings = RecordedLoops.recordings()
-        if recordings.isEmpty {
-            menu.addItem(withTitle: "No saved loops yet", action: nil, keyEquivalent: "").isEnabled = false
+        menuTask?.cancel()
+        menuTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let menu = NSMenu(); menu.autoenablesItems = false
+            menu.addItem(withTitle: "Play saved loop", action: nil, keyEquivalent: "").isEnabled = false
+            let previews = NSMenu(title: "Preview loops")
+            let recordings = RecordedLoops.recordings()
+            if recordings.isEmpty {
+                menu.addItem(withTitle: "No saved loops yet", action: nil, keyEquivalent: "").isEnabled = false
+            }
+            for url in recordings {
+                let loopified = (try? await LoopifiedVideo.contains(AVURLAsset(url: url))) ?? false
+                guard !Task.isCancelled else { return }
+                let item = menu.addItem(withTitle: url.deletingPathExtension().lastPathComponent, action: #selector(playLoop(_:)), keyEquivalent: "")
+                item.target = self; item.representedObject = url
+                item.state = sourceURL == url ? .on : .off
+                if loopified { item.badge = NSMenuItemBadge(string: "Loopified") }
+                let preview = previews.addItem(withTitle: item.title, action: #selector(previewLoop(_:)), keyEquivalent: "")
+                preview.target = self; preview.representedObject = url; preview.badge = item.badge
+            }
+            menu.addItem(.separator())
+            if !recordings.isEmpty { menu.addItem(withTitle: "Preview loops", action: nil, keyEquivalent: "").submenu = previews }
+            menu.addItem(withTitle: "Open saved loops…", action: #selector(showLibrary), keyEquivalent: "").target = self
+            menu.addItem(withTitle: "Open recordings folder", action: #selector(openRecordings), keyEquivalent: "").target = self
+            // Like Talk's nonactivating pill, dismiss when another app gets a click.
+            let outsideClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak menu] _ in menu?.cancelTracking() }
+            defer { if let outsideClick { NSEvent.removeMonitor(outsideClick) } }
+            if let event { NSMenu.popUpContextMenu(menu, with: event, for: host) }
+            else { menu.popUp(positioning: nil, at: NSPoint(x: glass.frame.maxX - 48, y: glass.frame.maxY + 4), in: root) }
         }
-        for url in recordings {
-            let item = menu.addItem(withTitle: url.deletingPathExtension().lastPathComponent, action: #selector(playLoop(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = url
-            item.state = sourceURL == url ? .on : .off
-        }
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Open recordings folder", action: #selector(openRecordings), keyEquivalent: "").target = self
-        // Like Talk's nonactivating pill, dismiss when another app gets a click.
-        let outsideClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak menu] _ in menu?.cancelTracking() }
-        defer { if let outsideClick { NSEvent.removeMonitor(outsideClick) } }
-        if let event { NSMenu.popUpContextMenu(menu, with: event, for: host) }
-        else { menu.popUp(positioning: nil, at: NSPoint(x: glass.frame.maxX - 48, y: glass.frame.maxY + 4), in: root) }
     }
     @objc private func playLoop(_ item: NSMenuItem) {
         if let url = item.representedObject as? URL { onPlayLoop(url) }
     }
+    @objc private func previewLoop(_ item: NSMenuItem) {
+        if let url = item.representedObject as? URL { onPreviewLoop(url) }
+    }
+    @objc private func showLibrary() { onShowLibrary() }
     @objc private func openRecordings() {
         try? FileManager.default.createDirectory(at: RecordedLoops.directory, withIntermediateDirectories: true)
         NSWorkspace.shared.open(RecordedLoops.directory)

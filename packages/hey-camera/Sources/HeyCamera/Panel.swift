@@ -19,6 +19,8 @@ final class PreviewFeed: ObservableObject {
 final class CameraStore: ObservableObject {
     let engine = CameraEngine()
     let loopify = LoopifyStore()
+    let loopPlayer = LoopPlayer()
+    @Published var showLibrary = false
     let output = PreviewFeed(), input = PreviewFeed()
     @Published var state = CameraState()
     @Published var devices: [AVCaptureDevice] = []
@@ -111,7 +113,6 @@ struct CameraPanel: View {
     let toggleCompact: () -> Void
     @State private var showSetup = false
     @State private var showSettings = false
-    @State private var showLibrary = false
     private var active: Bool { store.state.mode != "off" }
     private var status: String { store.state.frozen ? "FROZEN" : store.state.mode == "video" ? (store.state.looping ? "LOOPING" : "PLAYING") : active ? "LIVE" : "STANDBY" }
     private var statusColor: Color { store.state.frozen ? .orange : active ? .mint : .secondary }
@@ -129,7 +130,7 @@ struct CameraPanel: View {
         .alert("Hey Camera", isPresented: Binding(get: { store.state.error != nil }, set: { if !$0 { store.engine.clearError() } })) {
             Button("OK", role: .cancel) { store.engine.clearError() }
         } message: { Text(store.state.error ?? "") }
-        .sheet(isPresented: $showLibrary) { SavedLoopsView(store: store) }
+        .sheet(isPresented: $store.showLibrary) { SavedLoopsView(store: store) }
         .sheet(isPresented: $showSetup) {
             VStack(alignment: .leading, spacing: 16) {
                 Label("Use Hey Camera in calls", systemImage: "video.badge.checkmark").font(.title2.weight(.semibold))
@@ -318,7 +319,7 @@ struct CameraPanel: View {
                     }
                 }
             }.padding(14).background(CameraDesign.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
-            Button { showLibrary = true } label: {
+            Button { store.showLibrary = true } label: {
                 Label("Saved loops…", systemImage: "square.stack").frame(maxWidth: .infinity)
             }.buttonStyle(.glass).controlSize(.large)
             if store.state.preparing {
@@ -391,7 +392,7 @@ struct SavedLoopsView: View {
                 Spacer()
                 Button("Done") { dismiss() }.buttonStyle(.glass)
             }
-            Text("Your takes stay here between meetings. Playing one replaces the current output.")
+            Text("Preview repeats a take without changing your camera. Use in camera sends it to your call.")
                 .font(.callout).foregroundStyle(.secondary)
             Text("Loopify fills the join using short clips sent to Modal. Your original stays here; the finished loop is saved separately.")
                 .font(.caption).foregroundStyle(.secondary)
@@ -401,7 +402,7 @@ struct SavedLoopsView: View {
                 ScrollView {
                     LazyVStack(spacing: 10) {
                         ForEach(recordings, id: \.self) { url in
-                            SavedLoopRow(url: url, current: store.state.sourceURL == url, loopify: loopify) {
+                            SavedLoopRow(url: url, current: store.state.sourceURL == url, loopify: loopify, preview: { store.loopPlayer.show(url) }) {
                                 store.engine.play(url, loop: true); dismiss()
                             }
                         }
@@ -410,7 +411,7 @@ struct SavedLoopsView: View {
             }
             Button("Open recordings folder") { NSWorkspace.shared.open(RecordedLoops.directory) }
                 .buttonStyle(.link).font(.caption)
-        }.padding(24).frame(width: 720, height: 500).tint(CameraDesign.accent)
+        }.padding(24).frame(width: 800, height: 540).tint(CameraDesign.accent)
             .onAppear { recordings = RecordedLoops.recordings() }
             .onChange(of: store.state.lastRecording) { recordings = RecordedLoops.recordings() }
             .onChange(of: loopify.completed) { recordings = RecordedLoops.recordings() }
@@ -424,6 +425,7 @@ private struct SavedLoopRow: View {
     let url: URL
     let current: Bool
     @ObservedObject var loopify: LoopifyStore
+    let preview: () -> Void
     let play: () -> Void
     @State private var thumbnail: CGImage?
     @State private var duration: Double?
@@ -432,11 +434,13 @@ private struct SavedLoopRow: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            ZStack {
+            Button(action: preview) { ZStack {
                 Color.black
                 if let thumbnail { Image(decorative: thumbnail, scale: 1).resizable().scaledToFit() }
                 else { Image(systemName: "film").foregroundStyle(.secondary) }
-            }.frame(width: 112, height: 63).clipShape(RoundedRectangle(cornerRadius: 8))
+            }.frame(width: 112, height: 63).clipShape(RoundedRectangle(cornerRadius: 8)) }
+                .buttonStyle(.plain).disabled(failed || duration == nil)
+                .help("Preview this video on repeat").accessibilityLabel("Preview \(url.lastPathComponent)")
             VStack(alignment: .leading, spacing: 5) {
                 Text(url.deletingPathExtension().lastPathComponent).font(.system(size: 12, weight: .medium)).lineLimit(1)
                 Text(failed ? "Could not read this take" : duration.map { "\(Int($0 / 60)):\(String(format: "%02d", Int($0) % 60))\(current ? " · Playing" : "")" } ?? "Loading…")
@@ -452,7 +456,9 @@ private struct SavedLoopRow: View {
                 Button("Loopify") { loopify.start(url) }.buttonStyle(.glass)
                     .disabled(failed || duration == nil || (duration ?? 0) < 2 || loopify.source != nil)
             }
-            Button(action: play) { Label("Play", systemImage: "play.fill") }.buttonStyle(.glass).disabled(failed || duration == nil)
+            Button(action: preview) { Label("Preview", systemImage: "play.fill") }.buttonStyle(.glass).disabled(failed || duration == nil)
+            Button(action: play) { Image(systemName: "video.fill") }.buttonStyle(.glass).disabled(failed || duration == nil)
+                .help("Use in camera — replaces your call's video").accessibilityLabel("Use in camera")
             Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: { Image(systemName: "folder") }
                 .buttonStyle(.plain).help("Show in Finder").accessibilityLabel("Show \(url.lastPathComponent) in Finder")
         }.padding(10).background(CameraDesign.accent.opacity(current ? 0.1 : 0.04), in: RoundedRectangle(cornerRadius: 12))
