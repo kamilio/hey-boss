@@ -116,6 +116,8 @@ The provider signs requests using the AWS credential chain. Grant the identity B
 
 To use an existing remote proxy over SSH, forward a private local Unix socket to its loopback listener and set `providers.bedrock.relay_socket` to the socket’s absolute path instead of setting `region`. AWS credentials stay on the remote host. For managed rollout, set `ssh_hosts[].bedrock` on each host that should offer the provider.
 
+Run `hey-proxy bedrock-tunnel HOST` under a restarting service manager for a configured standalone SSH host with Bedrock enabled. It forwards the configured relay socket and checks a fresh HTTP connection through it every five seconds. If forwarding stops responding for twenty seconds, it terminates SSH and its helpers so the service manager reconnects. SSH keepalives alone cannot detect every broken forward. The check sends no inference requests and never retries dictation or tool calls.
+
 ## Connect OpenAI
 
 Set your API key in the shell where you will run the proxy:

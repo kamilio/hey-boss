@@ -1,4 +1,5 @@
 mod access;
+mod bedrock_tunnel;
 mod claude_auth;
 mod codex_auth;
 mod config;
@@ -53,6 +54,8 @@ enum Command {
     Recommend(usage_cli::RecommendArgs),
     /// Report proxy token usage and API-equivalent value by provider and account
     Spend(usage_cli::SpendArgs),
+    /// Forward the configured Bedrock socket over SSH; exit if forwarding stops working
+    BedrockTunnel { host: String },
     /// Install/update the proxy and sync its config on SSH hosts
     Rollout {
         /// Only deploy these configured hosts (repeatable)
@@ -286,6 +289,9 @@ async fn main() -> Result<()> {
     } else {
         config::load_or_create(&path)?
     };
+    if let Some(Command::BedrockTunnel { host }) = &args.command {
+        return bedrock_tunnel::run(&config, host).await;
+    }
     if let Some(Command::ResolveRoute {
         model,
         path,
