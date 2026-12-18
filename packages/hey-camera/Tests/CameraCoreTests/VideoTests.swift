@@ -70,6 +70,10 @@ final class VideoTests: XCTestCase {
         let buffer = try renderer.render(frame)
         XCTAssertGreaterThan(pixel(buffer)[2], 240)
         XCTAssertLessThan(pixel(buffer)[0], 15)
+        let bridgeStart = try renderer.render(XCTUnwrap(movie.frame(at: 3, loop: false)))
+        XCTAssertGreaterThan(pixel(bridgeStart)[0], 240) // Last real frame is blue.
+        let bridgeEnd = try renderer.render(XCTUnwrap(movie.frame(at: movie.duration - 1.0 / 30, loop: false)))
+        XCTAssertGreaterThan(pixel(bridgeEnd)[2], 240) // Next lap starts red.
         // Both a finished file and its source reuse the result without credentials/network.
         let reusedOutput = try await LoopifyStore.process(output) { _ in XCTFail("Already processed") }
         let reusedSource = try await LoopifyStore.process(source) { _ in XCTFail("Already processed") }

@@ -277,7 +277,9 @@ matching or dissolves. Repeating the action on the original reuses its result.
 Cancellation or failure leaves the original untouched.
 
 The service uses LTX-Video 13B 0.9.8 distilled with two video conditions, generating
-23 missing frames at 30 fps. This version has downloadable weights without an
+23 missing frames at 30 fps and 720p. The generated bridge's edges are feathered
+into the real endpoint frames; the rest of the take is unchanged.
+This version has downloadable weights without an
 additional gated account; weights use Lightricks' Open Weights license. Face and
 motion continuity remain model-dependent. Preview a result before using it.
 
