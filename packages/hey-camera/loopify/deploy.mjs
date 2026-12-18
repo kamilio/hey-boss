@@ -1,8 +1,5 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
-
-const directory = fileURLToPath(new URL('.', import.meta.url));
 const token = randomBytes(32).toString('hex');
 const env = { ...process.env, MODAL_IMAGE_BUILDER_VERSION: '2025.06', LOOPIFY_TOKEN: token };
 function run(args, options = {}) {
@@ -11,7 +8,6 @@ function run(args, options = {}) {
   if (result.status !== 0) throw new Error(`Modal ${args[0]} failed`);
   return result.stdout;
 }
-run(['image', 'build', '-t', 'hey-camera-loopify:v1', directory]);
 run(['server', 'deploy', '--image', 'hey-camera-loopify:v1', '--app-name', 'hey-camera-loopify',
   '--port', '8000', '--gpu', 'H100', '--cpu', '4', '--memory', '65536',
   '--min-containers', '0', '--max-containers', '1', '--max-concurrency', '2',

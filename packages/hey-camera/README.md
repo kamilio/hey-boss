@@ -286,8 +286,9 @@ is needed. GPU work runs on one Modal H100, scales to zero, has a ten-minute job
 limit, and deletes uploaded clips and generated intermediates after each request.
 Model weights are cached in the image. The native app stores its API key in Keychain.
 
-After installing the app, deploy with `node packages/hey-camera/loopify/deploy.mjs`.
-This builds the image, deploys `/loopify`, and configures this Mac. Redeployment
+Build with `MODAL_IMAGE_BUILDER_VERSION=2025.06 modal image build -t hey-camera-loopify:v1 packages/hey-camera/loopify`.
+After installing the app, run `node packages/hey-camera/loopify/deploy.mjs` to
+deploy `/loopify` from that image and configure this Mac. Redeployment
 rotates the service key. `hey-camera loopify PATH` processes a saved take without
 opening or changing the camera. Local M5 Pro / 24 GB inference is not the default;
 GPU generation would compete with meeting workloads and has not been benchmarked
