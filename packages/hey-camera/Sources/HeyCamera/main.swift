@@ -162,7 +162,6 @@ case "--help", "-h":
     hey-camera play PATH               Play a video
     hey-camera devices                 List camera inputs
     hey-camera status                  Check virtual-camera availability
-    hey-camera configure-loopify URL   Save endpoint and API token from stdin
     hey-camera loopify PATH            Create a loop without changing camera output
     hey-camera verify-camera           Test the available virtual camera end to end
     hey-camera install-extension       Activate the signed camera extension
@@ -174,13 +173,6 @@ case "--help", "-h":
     Space freezes/resumes. ⌘R records/saves. ⌘O opens a video.
     Recordings: ~/Movies/Hey Camera. Video only; no audio is captured.
     """)
-case "configure-loopify":
-    do {
-        guard arguments.count == 2 else { throw CameraError("Usage: hey-camera configure-loopify URL < token-file") }
-        let token = String(data: FileHandle.standardInput.readDataToEndOfFile(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        try LoopifyCredentials.configure(endpoint: arguments[1], token: token)
-        print("Loopify endpoint configured; API key saved in Keychain.")
-    } catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
 case "loopify":
     guard arguments.count == 2 else { fputs("Usage: hey-camera loopify PATH\n", stderr); exit(2) }
     Task {

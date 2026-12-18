@@ -54,7 +54,7 @@ final class VideoTests: XCTestCase {
         let source = directory.appendingPathComponent("original.mov")
         try FileManager.default.moveItem(at: try await fixture(frames: 90), to: source)
         let originalBytes = try Data(contentsOf: source)
-        let bridge = try await fixture(frames: 23)
+        let bridge = try await fixture(frames: 7)
         let output = LoopifiedVideo.outputURL(for: source)
         try await LoopifiedVideo.join(source: source, bridge: bridge, output: output)
         XCTAssertEqual(try Data(contentsOf: source), originalBytes)
@@ -63,7 +63,7 @@ final class VideoTests: XCTestCase {
         let movie = try await Movie.open(output)
         XCTAssertEqual(movie.loopPlan.overlap, 0)
         XCTAssertEqual(movie.loopPlan.start, 0)
-        XCTAssertEqual(movie.loopDuration, 3 + 23.0 / 30, accuracy: 0.02)
+        XCTAssertEqual(movie.loopDuration, 3 + 7.0 / 30, accuracy: 0.02)
         XCTAssertEqual(movie.sourceTime(at: movie.loopDuration * 3 + 0.3, loop: true), 0.3, accuracy: 0.001)
         let renderer = try VideoRenderer()
         let frame = try XCTUnwrap(movie.frame(at: 0.2, loop: true))
@@ -71,10 +71,10 @@ final class VideoTests: XCTestCase {
         XCTAssertGreaterThan(pixel(buffer)[2], 240)
         XCTAssertLessThan(pixel(buffer)[0], 15)
         let bridgeStart = try renderer.render(XCTUnwrap(movie.frame(at: 3, loop: false)))
-        XCTAssertGreaterThan(pixel(bridgeStart)[0], 240) // Last real frame is blue.
+        XCTAssertGreaterThan(pixel(bridgeStart)[2], 240) // First bridge frame is red, not a held blue endpoint.
         let bridgeEnd = try renderer.render(XCTUnwrap(movie.frame(at: movie.duration - 1.0 / 30, loop: false)))
-        XCTAssertGreaterThan(pixel(bridgeEnd)[2], 240) // Next lap starts red.
-        // Both a finished file and its source reuse the result without credentials/network.
+        XCTAssertGreaterThan(pixel(bridgeEnd)[0], 240) // Last bridge frame stays blue, not a held red endpoint.
+        // Both a finished file and its source reuse the current result without inference.
         let reusedOutput = try await LoopifyStore.process(output) { _ in XCTFail("Already processed") }
         let reusedSource = try await LoopifyStore.process(source) { _ in XCTFail("Already processed") }
         XCTAssertEqual(reusedOutput, output)
@@ -97,6 +97,77 @@ final class VideoTests: XCTestCase {
         do { _ = try await task.value; XCTFail("Expected cancellation") }
         catch is CancellationError {} catch { XCTFail("Unexpected error: \(error)") }
         XCTAssertFalse(FileManager.default.fileExists(atPath: LoopifiedVideo.outputURL(for: source).path))
+    }
+
+    func testBridgeExcludesEndpointsAndEncodesEveryIntermediateFrame() async throws {
+        let context = CIContext()
+        for index in 1...9 {
+            let image = color(CIColor(red: Double(index - 1) / 8, green: 0, blue: 0))
+            try context.writePNGRepresentation(of: image, to: directory.appendingPathComponent(String(format: "%08d.png", index)),
+                format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        }
+        let output = try await LoopBridge.encode(frames: directory, output: directory.appendingPathComponent("bridge.mov"))
+        let movie = try await Movie.open(output), renderer = try VideoRenderer()
+        XCTAssertEqual(movie.duration, 7.0 / 30, accuracy: 0.001)
+        for index in 0..<7 {
+            let buffer = try renderer.render(XCTUnwrap(movie.frame(at: Double(index) / 30, loop: false)))
+            XCTAssertEqual(Double(pixel(buffer)[2]), Double(index + 1) / 8 * 255, accuracy: 4)
+        }
+    }
+
+    func testLegacyLoopNeedsOriginalInsteadOfReprocessingGeneratedFrames() async throws {
+        let source = try await fixture(frames: 90)
+        let output = directory.appendingPathComponent("missing — Loopified.mov")
+        let session = try XCTUnwrap(AVAssetExportSession(asset: AVURLAsset(url: source), presetName: AVAssetExportPresetPassthrough))
+        let tag = AVMutableMetadataItem(); tag.keySpace = .quickTimeMetadata
+        tag.key = LoopifiedVideo.marker as NSString; tag.value = "ltxv-13b-0.9.8-distilled" as NSString
+        session.metadata = [tag]; try await session.export(to: output, as: .mov)
+        let originalBytes = try Data(contentsOf: output)
+        let recognized = try await LoopifiedVideo.contains(AVURLAsset(url: output))
+        XCTAssertTrue(recognized)
+        do {
+            _ = try await LoopifyStore.process(output) { _ in XCTFail("Missing original must fail before inference") }
+            XCTFail("Should require the original take")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("original recording")) }
+        XCTAssertEqual(try Data(contentsOf: output), originalBytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: LoopifiedVideo.outputURL(for: output).path))
+    }
+
+    func testBridgeJoinPreservesEndpointColors() async throws {
+        let renderer = try VideoRenderer(), source = directory.appendingPathComponent("source.mov")
+        let recorder = try Recorder(url: source)
+        let buffer = try renderer.render(color(CIColor(red: 0.25, green: 0.4, blue: 0.6)))
+        for index in 0..<3 {
+            while recorder.frameCount <= index {
+                try recorder.append(buffer, at: CMTime(value: Int64(index), timescale: 30))
+                try await Task.sleep(for: .milliseconds(3))
+            }
+        }
+        _ = try await finish(recorder)
+        let image = try await AVAssetImageGenerator(asset: AVURLAsset(url: source)).image(at: .zero).image
+        for index in 1...9 {
+            try renderer.context.writePNGRepresentation(of: CIImage(cgImage: image),
+                to: directory.appendingPathComponent(String(format: "%08d.png", index)),
+                format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        }
+        let bridge = try await LoopBridge.encode(frames: directory, output: directory.appendingPathComponent("bridge.mov"))
+        let output = directory.appendingPathComponent("joined.mov")
+        try await LoopifiedVideo.join(source: source, bridge: bridge, output: output)
+        let movie = try await Movie.open(output)
+        let recorded = pixel(try renderer.render(XCTUnwrap(movie.frame(at: 0, loop: false))))
+        let interpolated = pixel(try renderer.render(XCTUnwrap(movie.frame(at: 0.2, loop: false))))
+        for channel in 0..<3 { XCTAssertEqual(Int(recorded[channel]), Int(interpolated[channel]), accuracy: 3) }
+    }
+
+    func testLoopifyDoesNotReplaceAnUnmarkedMovie() async throws {
+        let source = try await fixture(frames: 90), output = LoopifiedVideo.outputURL(for: source)
+        try FileManager.default.copyItem(at: source, to: output)
+        let bytes = try Data(contentsOf: output)
+        do {
+            _ = try await LoopifyStore.process(source) { _ in XCTFail("Unrelated output must fail before inference") }
+            XCTFail("Should preserve the existing file")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("already exists")) }
+        XCTAssertEqual(try Data(contentsOf: output), bytes)
     }
 
     func testRendererPreservesColorWithoutEnhancements() throws {

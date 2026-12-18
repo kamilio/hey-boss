@@ -2,11 +2,16 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 swift build -c release
+./tools/prepare-loopify.sh
 app="$PWD/dist/Hey Camera.app"
 extension="$app/Contents/Library/SystemExtensions/local.hey-camera.extension.systemextension"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$extension/Contents/MacOS"
 cp .build/release/hey-camera "$app/Contents/MacOS/hey-camera"
 cp .build/release/hey-camera-extension "$extension/Contents/MacOS/hey-camera-extension"
+cp .build/loopify/rife-ncnn-vulkan "$app/Contents/MacOS/rife-ncnn-vulkan"
+ditto .build/loopify/rife-v4.6 "$app/Contents/Resources/rife-v4.6"
+cp .build/loopify/LICENSE "$app/Contents/Resources/rife-ncnn-LICENSE.txt"
+ditto Resources/Loopify-Licenses "$app/Contents/Resources/Loopify-Licenses"
 cp Resources/Info.plist "$app/Contents/Info.plist"
 cp Resources/Extension-Info.plist "$extension/Contents/Info.plist"
 rm -f "$app/Contents/embedded.provisionprofile" "$extension/Contents/embedded.provisionprofile"
@@ -16,6 +21,7 @@ swift tools/icon.swift "$PWD/dist/Camera.iconset"
 iconutil -c icns dist/Camera.iconset -o "$app/Contents/Resources/Camera.icns"
 rm -rf dist/Camera.iconset
 identity="${CAMERA_SIGN_IDENTITY:-$(tr -d '[:space:]' < ../hey-talk/signing-identity.sha1)}"
+codesign --force --options runtime --sign "$identity" --timestamp=none "$app/Contents/MacOS/rife-ncnn-vulkan"
 codesign --force --sign "$identity" --timestamp=none "$extension/Contents/MacOS/hey-camera-extension"
 team=$(codesign -d --verbose=4 "$extension/Contents/MacOS/hey-camera-extension" 2>&1 | sed -n 's/^TeamIdentifier=//p')
 cp Resources/App.entitlements dist/App.entitlements

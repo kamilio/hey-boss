@@ -273,30 +273,32 @@ transport and vary with footage and system load.
 
 ## Loopify
 
-In **Saved loops**, **Loopify** generates a short bridge from the end of a take
-back to its beginning. Only two 17-frame video clips go to your authenticated
-Modal service. The original stays intact; a separate **— Loopified.mov** is saved
-locally. Generation never changes the camera output. Use **Play** when ready.
-Finished files embed their Loopified marker and play without additional seam
-matching or dissolves. Repeating the action on the original reuses its result.
-Cancellation or failure leaves the original untouched.
+In **Saved loops**, **Loopify** creates a short motion bridge from the final frame
+back to the first. RIFE 4.6 interpolates seven frames (233 ms) locally on the Mac's
+GPU. No upload, account, or cloud service is needed. The original stays intact;
+a separate **— Loopified.mov** is saved beside it. Generation never changes the
+camera output. Preview the result, then use the camera button when ready.
 
-The service uses LTX-Video 13B 0.9.8 distilled with two video conditions, generating
-23 missing frames at 30 fps and 720p. The generated bridge's edges are feathered
-into the real endpoint frames; the rest of the take is unchanged.
-This version has downloadable weights without an
-additional gated account; weights use Lightricks' Open Weights license. Face and
-motion continuity remain model-dependent. Preview a result before using it.
+The bridge contains only the intermediate frames, with no held endpoints or
+crossfades. Finished loops play without additional seam matching. Repeating the
+action reuses the current result. **Update loop** regenerates an older LTX result
+from its original recording and replaces it only after the new export succeeds.
+Cancellation or failure preserves the previous result and original.
 
-The Rust HTTP service invokes the pinned upstream inference CLI. No custom Python
-is needed. GPU work runs on one Modal H100, scales to zero, has a ten-minute job
-limit, and deletes uploaded clips and generated intermediates after each request.
-Model weights are cached in the image. The native app stores its API key in Keychain.
+Keep the start and end poses similar. Interpolation preserves recorded appearance
+better than synthesizing a scene, but large movements, occlusions, or different
+expressions can still warp or change speed at the join. This is not a guarantee
+of an invisible transition for arbitrary takes.
 
-Build with `MODAL_IMAGE_BUILDER_VERSION=2025.06 modal image build -t hey-camera-loopify:v1 packages/hey-camera/loopify`.
-After installing the app, run `node packages/hey-camera/loopify/deploy.mjs` to
-deploy `/loopify` from that image and configure this Mac. Redeployment
-rotates the service key. `hey-camera loopify PATH` processes a saved take without
-opening or changing the camera. Local M5 Pro / 24 GB inference is not the default;
-GPU generation would compete with meeting workloads and has not been benchmarked
-on Metal.
+The build downloads a checksum-pinned [rife-ncnn-vulkan 20221029 release](https://github.com/nihui/rife-ncnn-vulkan/releases/tag/20221029)
+and bundles only its universal Mac executable, RIFE 4.6 weights, and licenses.
+The download is cached under `.build/loopify`; runtime has no external tools or
+network dependencies. `hey-camera loopify PATH` uses the installed app's model
+without opening or changing the camera.
+
+Validated on the existing 13 s and 28 s takes on an M5 Pro: complete local
+processing took 2.6–4.1 s. Frame-by-frame inspection retained face detail and room
+geometry; mean background deviation in a fixed right-side crop fell about 94%
+versus the previous LTX results. That measures these two takes, not general
+perceptual quality. Tests cover color continuity through the final join, all seven
+intermediate frames, legacy-result migration guards, cancellation, and reuse.

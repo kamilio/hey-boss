@@ -406,7 +406,7 @@ struct SavedLoopsView: View {
             }
             Text("Preview repeats a take without changing your camera. Use in camera sends it to your call.")
                 .font(.callout).foregroundStyle(.secondary)
-            Text("Loopify fills the join using short clips sent to Modal. Your original stays here; the finished loop is saved separately.")
+            Text("Loopify connects the end to the beginning on this Mac. Your original stays intact; the finished loop is saved separately.")
                 .font(.caption).foregroundStyle(.secondary)
             if recordings.isEmpty {
                 ContentUnavailableView("No saved takes yet", systemImage: "record.circle", description: Text("Go live and record a take to keep it here."))
@@ -443,6 +443,7 @@ private struct SavedLoopRow: View {
     @State private var duration: Double?
     @State private var failed = false
     @State private var loopified = false
+    @State private var needsUpdate = false
 
     var body: some View {
         HStack(spacing: 14) {
@@ -464,8 +465,8 @@ private struct SavedLoopRow: View {
             if loopify.source == url {
                 ProgressView().controlSize(.small)
                 Button("Cancel") { loopify.cancel() }.buttonStyle(.glass)
-            } else if !loopified {
-                Button("Loopify") { loopify.start(url) }.buttonStyle(.glass)
+            } else if !loopified || needsUpdate {
+                Button(needsUpdate ? "Update loop" : "Loopify") { loopify.start(url) }.buttonStyle(.glass)
                     .disabled(failed || duration == nil || (duration ?? 0) < 2 || loopify.source != nil)
             }
             Button(action: preview) { Label("Preview", systemImage: "play.fill") }.buttonStyle(.glass).disabled(failed || duration == nil)
@@ -474,10 +475,12 @@ private struct SavedLoopRow: View {
             Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: { Image(systemName: "folder") }
                 .buttonStyle(.plain).help("Show in Finder").accessibilityLabel("Show \(url.lastPathComponent) in Finder")
         }.padding(10).background(CameraDesign.accent.opacity(current ? 0.1 : 0.04), in: RoundedRectangle(cornerRadius: 12))
-            .task(id: url) {
+            .task(id: [url, loopify.completed]) {
                 do {
                     let asset = AVURLAsset(url: url)
-                    loopified = try await LoopifiedVideo.contains(asset)
+                    let method = try await LoopifiedVideo.generator(asset)
+                    loopified = method != nil
+                    needsUpdate = loopified && method != LoopifiedVideo.currentGenerator
                     let seconds = try await asset.load(.duration).seconds
                     guard seconds.isFinite, seconds > 0 else { throw CameraError("Empty take") }
                     let generator = AVAssetImageGenerator(asset: asset)
