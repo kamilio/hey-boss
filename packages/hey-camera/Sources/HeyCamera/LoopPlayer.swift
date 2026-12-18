@@ -29,7 +29,7 @@ final class LoopPlayer: NSObject, NSWindowDelegate {
         }
         window?.title = "Loop preview — \(url.deletingPathExtension().lastPathComponent)"
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
-        window?.makeKeyAndOrderFront(nil); NSApp.activate()
+        NSApp.activate(); window?.makeKeyAndOrderFront(nil)
         player.play()
     }
     func windowWillClose(_ notification: Notification) {

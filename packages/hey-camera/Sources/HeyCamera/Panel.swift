@@ -21,6 +21,7 @@ final class CameraStore: ObservableObject {
     let loopify = LoopifyStore()
     let loopPlayer = LoopPlayer()
     @Published var showLibrary = false
+    var pendingPreview: URL?
     let output = PreviewFeed(), input = PreviewFeed()
     @Published var state = CameraState()
     @Published var devices: [AVCaptureDevice] = []
@@ -61,6 +62,12 @@ final class CameraStore: ObservableObject {
     }
     deinit { for observer in observers { NotificationCenter.default.removeObserver(observer) } }
     func stopAutomaticStart() { cameraUse.stop() }
+    func previewLoop(_ url: URL) {
+        if showLibrary {
+            pendingPreview = url
+            showLibrary = false
+        } else { loopPlayer.show(url) }
+    }
     static func cameras() -> [AVCaptureDevice] {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera], mediaType: .video, position: .unspecified)
             .devices.filter { !VirtualCamera.isOutputDevice($0.uniqueID) }
@@ -130,7 +137,12 @@ struct CameraPanel: View {
         .alert("Hey Camera", isPresented: Binding(get: { store.state.error != nil }, set: { if !$0 { store.engine.clearError() } })) {
             Button("OK", role: .cancel) { store.engine.clearError() }
         } message: { Text(store.state.error ?? "") }
-        .sheet(isPresented: $store.showLibrary) { SavedLoopsView(store: store) }
+        .sheet(isPresented: $store.showLibrary, onDismiss: {
+            if let url = store.pendingPreview {
+                store.pendingPreview = nil
+                store.loopPlayer.show(url)
+            }
+        }) { SavedLoopsView(store: store) }
         .sheet(isPresented: $showSetup) {
             VStack(alignment: .leading, spacing: 16) {
                 Label("Use Hey Camera in calls", systemImage: "video.badge.checkmark").font(.title2.weight(.semibold))
@@ -402,7 +414,7 @@ struct SavedLoopsView: View {
                 ScrollView {
                     LazyVStack(spacing: 10) {
                         ForEach(recordings, id: \.self) { url in
-                            SavedLoopRow(url: url, current: store.state.sourceURL == url, loopify: loopify, preview: { store.loopPlayer.show(url) }) {
+                            SavedLoopRow(url: url, current: store.state.sourceURL == url, loopify: loopify, preview: { store.previewLoop(url) }) {
                                 store.engine.play(url, loop: true); dismiss()
                             }
                         }

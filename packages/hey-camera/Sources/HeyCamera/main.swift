@@ -54,7 +54,7 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         }
         strip.onExpand = { [weak self] in self?.showExpandedPanel() }
         strip.onPlayLoop = { [weak self] url in self?.store.engine.play(url, loop: true) }
-        strip.onPreviewLoop = { [weak self] url in self?.store.loopPlayer.show(url) }
+        strip.onPreviewLoop = { [weak self] url in self?.store.previewLoop(url) }
         strip.onShowLibrary = { [weak self] in self?.showExpandedPanel(); self?.store.showLibrary = true }
         strip.onFinish = { [weak self] in self?.store.engine.recordAndLoop() }
         strip.onCancel = { [weak self] in self?.store.engine.cancelPreparation() }
