@@ -3,7 +3,24 @@ import XCTest
 @testable import HeyCamera
 
 final class StripTests: XCTestCase {
-    let size = NSSize(width: 304, height: 36)
+    let size = NSSize(width: 228, height: 36)
+    func testFrozenDurationStartsOnceAndResetsWhenResumed() throws {
+        var state = CameraState()
+        XCTAssertNil(state.frozenSince)
+        let before = Date()
+        state.frozen = true
+        let started = try XCTUnwrap(state.frozenSince)
+        XCTAssertGreaterThanOrEqual(started, before)
+        XCTAssertLessThanOrEqual(started, Date())
+        state.frozen = true // Repeated EOF frames must not restart the timer.
+        XCTAssertEqual(state.frozenSince, started)
+        let published = state
+        XCTAssertEqual(published.frozenSince, started)
+        state.frozen = false
+        XCTAssertNil(state.frozenSince)
+        state.frozen = true
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(state.frozenSince), started)
+    }
     let screen = NSRect(x: 0, y: 25, width: 1440, height: 850)
     func testSitsBesideTalkAndTracksExpansion() {
         let talk = NSRect(x: 660, y: 40, width: 120, height: 60)

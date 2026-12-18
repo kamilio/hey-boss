@@ -1,4 +1,5 @@
 import AppKit
+import CameraCore
 import SwiftUI
 
 private final class StripPanel: NSPanel {
@@ -6,9 +7,11 @@ private final class StripPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 private final class StripHostingView: NSHostingView<CameraStripContent> {
+    var onContextMenu: ((NSEvent) -> Void)?
     override var isOpaque: Bool { false }
     override var mouseDownCanMoveWindow: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func rightMouseDown(with event: NSEvent) { onContextMenu?(event) }
 }
 
 struct CameraStripContent: View {
@@ -18,6 +21,7 @@ struct CameraStripContent: View {
     var freeze: () -> Void
     var stop: () -> Void
     var expand: () -> Void
+    var savedLoops: () -> Void
     var finish: () -> Void
     var cancel: () -> Void
     private var active: Bool { state.mode != "off" }
@@ -33,7 +37,7 @@ struct CameraStripContent: View {
                 .onHover { hoveringIcon = $0 }
                 .animation(.easeOut(duration: 0.15), value: hoveringIcon)
                 .accessibilityLabel("Show camera controls")
-                .help(state.error ?? "No app is using the stream · Show camera controls · Hyper+B")
+                .help(state.error ?? "Show camera controls · Right-click for saved loops · Hyper+B")
         } else {
         VStack(spacing: 6) {
             if state.recording {
@@ -55,8 +59,13 @@ struct CameraStripContent: View {
             HStack(spacing: 8) {
                 HStack(spacing: 5) {
                     Circle().fill(state.frozen ? Color.orange : active ? Color(nsColor: NSColor(srgbRed: 0.086, green: 0.506, blue: 0.475, alpha: 1)) : Color.secondary).frame(width: 5, height: 5)
-                    Text(status).font(.system(size: 10, weight: .semibold, design: .monospaced)).tracking(0.6)
-                }.frame(width: 67, alignment: .leading).help(active ? state.sourceName : "Black output; waiting for camera use")
+                    if let since = state.frozenSince {
+                        Text(since, style: .timer).monospacedDigit().foregroundStyle(.orange)
+                            .accessibilityLabel("Frozen duration").accessibilityValue(Text(since, style: .timer))
+                    } else { Text(status).tracking(0.6) }
+                }.font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .frame(width: 67, alignment: .leading)
+                    .help(state.frozen ? "Time since the output was frozen" : active ? state.sourceName : "Black output; waiting for camera use")
                 Button(action: freeze) {
                     Image(systemName: state.frozen ? "play.fill" : "pause.fill")
                         .frame(width: 28, height: 28).foregroundStyle(active ? CameraDesign.accent : .secondary)
@@ -67,6 +76,8 @@ struct CameraStripContent: View {
                 }.buttonStyle(.plain).disabled(!active && !cameraAvailable)
                     .accessibilityLabel(active ? (state.mode == "video" ? "Stop loop" : "Disable") : "Go live")
                     .help(active ? "Send black output · Hyper+D" : "Start the live camera")
+                Button(action: savedLoops) { Image(systemName: "square.stack").frame(width: 28, height: 28) }
+                    .buttonStyle(.plain).accessibilityLabel("Saved loops").help("Play a saved loop")
                 Button(action: expand) { Image(systemName: state.error == nil ? "arrow.up.left.and.arrow.down.right" : "exclamationmark.triangle") }
                     .buttonStyle(.plain).frame(width: 20, height: 28).accessibilityLabel("Expand")
                     .foregroundStyle(state.error == nil ? Color.primary : .orange)
@@ -92,9 +103,11 @@ final class CameraStrip: NSObject, NSWindowDelegate {
     private var followingTalk = true
     private var positioning = false
     private var placed = false
+    private var sourceURL: URL?
     var onFreeze: () -> Void = {}
     var onStop: () -> Void = {}
     var onExpand: () -> Void = {}
+    var onPlayLoop: (URL) -> Void = { _ in }
     var onFinish: () -> Void = {}
     var onCancel: () -> Void = {}
     var isVisible: Bool { panel.isVisible }
@@ -146,12 +159,15 @@ final class CameraStrip: NSObject, NSWindowDelegate {
     }
 
     func update(_ state: CameraState, cameraAvailable: Bool) {
+        sourceURL = state.sourceURL
         let content = CameraStripContent(state: state, cameraAvailable: cameraAvailable,
             freeze: { [weak self] in self?.onFreeze() }, stop: { [weak self] in self?.onStop() },
             expand: { [weak self] in self?.onExpand() },
+            savedLoops: { [weak self] in self?.showLoopMenu() },
             finish: { [weak self] in self?.onFinish() }, cancel: { [weak self] in self?.onCancel() })
         if host == nil {
             host = StripHostingView(rootView: content); host.sizingOptions = []
+            host.onContextMenu = { [weak self] event in self?.showLoopMenu(event: event) }
             host.wantsLayer = true; host.layer?.backgroundColor = NSColor.clear.cgColor
             let face = StripGlassFace(); face.addSubview(host)
             host.frame = face.bounds; host.autoresizingMask = [.width, .height]
@@ -159,7 +175,7 @@ final class CameraStrip: NSObject, NSWindowDelegate {
         } else { host.rootView = content }
         let details = state.consuming && (state.recording || state.preparing || state.saving)
         let height: CGFloat = details ? 64 : 36
-        let width: CGFloat = !state.consuming ? 56 : details ? 260 : 192
+        let width: CGFloat = !state.consuming ? 56 : details ? 260 : 228
         let size = NSSize(width: width + 96, height: height + 48)
         if panel.frame.size != size {
             positioning = true
@@ -176,6 +192,33 @@ final class CameraStrip: NSObject, NSWindowDelegate {
     }
     func show() { position(); panel.orderFrontRegardless(); requestTalkFrame() }
     func hide() { panel.orderOut(nil) }
+    private func showLoopMenu(event: NSEvent? = nil) {
+        let menu = NSMenu(); menu.autoenablesItems = false
+        menu.addItem(withTitle: "Play saved loop", action: nil, keyEquivalent: "").isEnabled = false
+        let recordings = RecordedLoops.recordings()
+        if recordings.isEmpty {
+            menu.addItem(withTitle: "No saved loops yet", action: nil, keyEquivalent: "").isEnabled = false
+        }
+        for url in recordings {
+            let item = menu.addItem(withTitle: url.deletingPathExtension().lastPathComponent, action: #selector(playLoop(_:)), keyEquivalent: "")
+            item.target = self; item.representedObject = url
+            item.state = sourceURL == url ? .on : .off
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Open recordings folder", action: #selector(openRecordings), keyEquivalent: "").target = self
+        // Like Talk's nonactivating pill, dismiss when another app gets a click.
+        let outsideClick = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak menu] _ in menu?.cancelTracking() }
+        defer { if let outsideClick { NSEvent.removeMonitor(outsideClick) } }
+        if let event { NSMenu.popUpContextMenu(menu, with: event, for: host) }
+        else { menu.popUp(positioning: nil, at: NSPoint(x: glass.frame.maxX - 48, y: glass.frame.maxY + 4), in: root) }
+    }
+    @objc private func playLoop(_ item: NSMenuItem) {
+        if let url = item.representedObject as? URL { onPlayLoop(url) }
+    }
+    @objc private func openRecordings() {
+        try? FileManager.default.createDirectory(at: RecordedLoops.directory, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(RecordedLoops.directory)
+    }
     private func requestTalkFrame() {
         DistributedNotificationCenter.default().postNotificationName(NSNotification.Name("local.hey-talk.request-overlay-frame"), object: nil, userInfo: nil, deliverImmediately: true)
     }

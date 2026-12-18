@@ -21,8 +21,12 @@ and exits, until you reopen the app or log in again.
 
 Use **Compact** (Hyper+B) for a separate floating glass strip matching Hey Talk.
 With no observed viewer, it is just a **56 × 36** camera icon; click it for the full
-panel. While an app uses the stream, it expands to **192 × 36**, with status and
-icon-only Freeze/Resume, Disable/Stop loop, and Expand. Tooltips name every action;
+panel. While an app uses the stream, it expands to **228 × 36**, with status and
+icon-only Freeze/Resume, Disable/Stop loop, Saved loops, and Expand. While frozen,
+the status shows time elapsed since freezing; resuming or changing the source
+resets it. Right-click the pill (including its idle icon) for saved loops, or use
+the stack icon while active. The menu lists the latest takes first, checks the
+current video, and plays the selected take on repeat. Tooltips name every action;
 there is no close button on the strip. It sits eight points beside Hey Talk's
 recording pill using the exact visible glass rectangle, falls back to the left or
 above when space is tight, and follows its placement. Hey Talk publishes geometry

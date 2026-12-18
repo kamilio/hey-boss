@@ -5,7 +5,10 @@ import CoreImage
 struct CameraState {
     var mode = "off"
     var consuming = false
-    var frozen = false
+    var frozen = false {
+        didSet { if frozen != oldValue { frozenSince = frozen ? Date() : nil } }
+    }
+    private(set) var frozenSince: Date?
     var recording = false
     var saving = false
     var preparing = false
