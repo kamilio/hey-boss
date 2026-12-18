@@ -183,7 +183,7 @@ case "loopify":
     guard arguments.count == 2 else { fputs("Usage: hey-camera loopify PATH\n", stderr); exit(2) }
     Task {
         do {
-            let output = try await LoopifyStore.process(URL(fileURLWithPath: arguments[1])) { print($0) }
+            let output = try await LoopifyStore.process(URL(fileURLWithPath: arguments[1])) { fputs("\($0)\n", stderr) }
             print(output.path); exit(0)
         } catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
     }

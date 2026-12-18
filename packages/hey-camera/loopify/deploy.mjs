@@ -14,11 +14,7 @@ run(['server', 'deploy', '--image', 'hey-camera-loopify:v1', '--app-name', 'hey-
   '--scaledown-window', '10', '--startup-timeout', '120', '--exit-grace-period', '600',
   '--secret-from-env', 'LOOPIFY_TOKEN', '--unauthenticated', '--yes']);
 const info = JSON.parse(run(['server', 'info', 'hey-camera-loopify/Server', '--json'], { stdio: ['ignore', 'pipe', 'inherit'] }));
-function endpoint(value) {
-  if (typeof value === 'string' && /^https:\/\/[^/]+\.modal\.(run|host)\/?$/.test(value)) return value;
-  if (value && typeof value === 'object') for (const item of Object.values(value)) { const found = endpoint(item); if (found) return found; }
-}
-const url = endpoint(info);
+const url = info.server_url;
 if (!url) throw new Error('Could not find deployed endpoint in Modal server info');
 const configured = spawnSync('/Applications/Hey Camera.app/Contents/MacOS/hey-camera', ['configure-loopify', url],
   { input: token, encoding: 'utf8', stdio: ['pipe', 'inherit', 'inherit'] });

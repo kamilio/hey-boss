@@ -8,7 +8,8 @@ struct LoopifyCredentials {
     let token: String
     private static let service = "local.hey-camera.loopify"
     static func configure(endpoint: String, token: String) throws {
-        guard let url = URL(string: endpoint), url.scheme == "https", url.host?.hasSuffix(".modal.run") == true,
+        guard let url = URL(string: endpoint), url.scheme == "https",
+              let host = url.host, [".modal.run", ".modal.host", ".modal.direct"].contains(where: host.hasSuffix),
               token.count >= 32 else { throw CameraError("Expected a Modal HTTPS endpoint and a token with at least 32 characters.") }
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: "api"]
         let data = Data(token.utf8)
@@ -73,7 +74,6 @@ struct LoopifyCredentials {
         try await LoopifiedVideo.export(asset, to: head, range: CMTimeRange(start: range.start, duration: context))
         try await LoopifiedVideo.export(asset, to: tail, range: CMTimeRange(start: range.end - context, duration: context))
         try Task.checkCancellation()
-        await progress("Generating bridge…")
         var request = URLRequest(url: credentials.endpoint.appendingPathComponent("loopify"))
         request.httpMethod = "POST"; request.timeoutInterval = 900
         request.setValue("Bearer \(credentials.token)", forHTTPHeaderField: "Authorization")
@@ -81,6 +81,19 @@ struct LoopifyCredentials {
         request.httpBody = try JSONEncoder().encode(["head": Data(contentsOf: head).base64EncodedString(), "tail": Data(contentsOf: tail).base64EncodedString()])
         let config = URLSessionConfiguration.ephemeral; config.timeoutIntervalForResource = 900
         let session = URLSession(configuration: config); defer { session.invalidateAndCancel() }
+        // Modal Servers return 503 while scaling from zero; those requests never reach inference.
+        await progress("Waking GPU…")
+        var health = URLRequest(url: credentials.endpoint.appendingPathComponent("health"))
+        health.setValue("Bearer \(credentials.token)", forHTTPHeaderField: "Authorization")
+        health.timeoutInterval = 20
+        for attempt in 0..<60 {
+            let (_, response) = try await session.data(for: health)
+            let status = (response as? HTTPURLResponse)?.statusCode
+            if status == 200 { break }
+            guard status == 503, attempt < 59 else { throw CameraError("Loopify could not start its GPU. Try again shortly.") }
+            try await Task.sleep(for: .seconds(3))
+        }
+        await progress("Generating bridge…")
         let (data, response) = try await session.data(for: request)
         guard let response = response as? HTTPURLResponse else { throw CameraError("No response from Loopify.") }
         guard response.statusCode == 200 else {
