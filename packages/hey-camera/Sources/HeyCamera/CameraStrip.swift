@@ -24,8 +24,11 @@ struct CameraStripContent: View {
     private var status: String { state.frozen ? "FROZEN" : state.mode == "video" ? (state.looping ? "LOOPING" : "PLAYING") : active ? "LIVE" : "STANDBY" }
     var body: some View {
         if !state.consuming {
-            Button(action: expand) { Image(systemName: "video.fill").frame(width: 56, height: 36) }
+            Button(action: expand) {
+                Image(systemName: "video.fill").frame(width: 56, height: 36).contentShape(Rectangle())
+            }
                 .buttonStyle(.plain).font(.system(size: 12, weight: .medium))
+                .allowsWindowActivationEvents()
                 .foregroundStyle(state.error != nil ? Color.orange : CameraDesign.accent.opacity(hoveringIcon ? 1 : 0.75))
                 .onHover { hoveringIcon = $0 }
                 .animation(.easeOut(duration: 0.15), value: hoveringIcon)
@@ -68,7 +71,7 @@ struct CameraStripContent: View {
                     .buttonStyle(.plain).frame(width: 20, height: 28).accessibilityLabel("Expand")
                     .foregroundStyle(state.error == nil ? Color.primary : .orange)
                     .help(state.error ?? "Show previews and all controls · Hyper+B")
-            }.font(.system(size: 12, weight: .medium)).controlSize(.small)
+            }.font(.system(size: 12, weight: .medium)).controlSize(.small).allowsWindowActivationEvents()
         }.padding(.horizontal, 12).padding(.vertical, 4).tint(CameraDesign.accent)
         }
     }
