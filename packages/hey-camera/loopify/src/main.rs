@@ -62,7 +62,7 @@ async fn command(command: &mut Command) -> Result<(), Failure> {
 }
 async fn normalize(input: &Path, output: &Path) -> Result<(), Failure> {
     command(Command::new("ffmpeg").args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"]).arg(input)
-        .args(["-an", "-vf", "fps=30,scale=768:432:force_original_aspect_ratio=decrease,pad=768:432:(ow-iw)/2:(oh-ih)/2", "-frames:v", "17", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p"]).arg(output)).await
+        .args(["-an", "-vf", "fps=30,scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2", "-frames:v", "17", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p"]).arg(output)).await
 }
 async fn generate(job: &Path) -> Result<Vec<u8>, Failure> {
     normalize(&job.join("tail.mov"), &job.join("tail.mp4")).await?;
@@ -94,9 +94,9 @@ async fn generate(job: &Path) -> Result<Vec<u8>, Failure> {
                 "1",
                 "1",
                 "--height",
-                "432",
+                "720",
                 "--width",
-                "768",
+                "1280",
                 "--num_frames",
                 "57",
                 "--frame_rate",
