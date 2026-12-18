@@ -265,3 +265,30 @@ cached opening took 61–90 ms. Decoding plus 720p rendering over three accelera
 laps had p95 below 2.1 ms, with observed seam frames below 1.8 ms. The 28 s take
 retained a 27.73 s repeat period. These measurements exclude capture and OBS
 transport and vary with footage and system load.
+
+## Loopify
+
+In **Saved loops**, **Loopify** generates a short bridge from the end of a take
+back to its beginning. Only two 17-frame video clips go to your authenticated
+Modal service. The original stays intact; a separate **— Loopified.mov** is saved
+locally. Generation never changes the camera output. Use **Play** when ready.
+Finished files embed their Loopified marker and play without additional seam
+matching or dissolves. Repeating the action on the original reuses its result.
+Cancellation or failure leaves the original untouched.
+
+The service uses LTX-Video 13B 0.9.8 distilled with two video conditions, generating
+23 missing frames at 30 fps. This version has downloadable weights without an
+additional gated account; weights use Lightricks' Open Weights license. Face and
+motion continuity remain model-dependent. Preview a result before using it.
+
+The Rust HTTP service invokes the pinned upstream inference CLI. No custom Python
+is needed. GPU work runs on one Modal H100, scales to zero, has a ten-minute job
+limit, and deletes uploaded clips and generated intermediates after each request.
+Model weights are cached in the image. The native app stores its API key in Keychain.
+
+After installing the app, deploy with `node packages/hey-camera/loopify/deploy.mjs`.
+This builds the image, deploys `/loopify`, and configures this Mac. Redeployment
+rotates the service key. `hey-camera loopify PATH` processes a saved take without
+opening or changing the camera. Local M5 Pro / 24 GB inference is not the default;
+GPU generation would compete with meeting workloads and has not been benchmarked
+on Metal.

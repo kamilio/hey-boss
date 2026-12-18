@@ -18,6 +18,7 @@ final class PreviewFeed: ObservableObject {
 
 final class CameraStore: ObservableObject {
     let engine = CameraEngine()
+    let loopify = LoopifyStore()
     let output = PreviewFeed(), input = PreviewFeed()
     @Published var state = CameraState()
     @Published var devices: [AVCaptureDevice] = []
@@ -380,6 +381,8 @@ struct SavedLoopsView: View {
     @ObservedObject var store: CameraStore
     @Environment(\.dismiss) private var dismiss
     @State private var recordings: [URL] = []
+    @ObservedObject private var loopify: LoopifyStore
+    init(store: CameraStore) { self.store = store; self.loopify = store.loopify }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -390,13 +393,15 @@ struct SavedLoopsView: View {
             }
             Text("Your takes stay here between meetings. Playing one replaces the current output.")
                 .font(.callout).foregroundStyle(.secondary)
+            Text("Loopify fills the join using short clips sent to Modal. Your original stays here; the finished loop is saved separately.")
+                .font(.caption).foregroundStyle(.secondary)
             if recordings.isEmpty {
                 ContentUnavailableView("No saved takes yet", systemImage: "record.circle", description: Text("Go live and record a take to keep it here."))
             } else {
                 ScrollView {
                     LazyVStack(spacing: 10) {
                         ForEach(recordings, id: \.self) { url in
-                            SavedLoopRow(url: url, current: store.state.sourceURL == url) {
+                            SavedLoopRow(url: url, current: store.state.sourceURL == url, loopify: loopify) {
                                 store.engine.play(url, loop: true); dismiss()
                             }
                         }
@@ -405,19 +410,25 @@ struct SavedLoopsView: View {
             }
             Button("Open recordings folder") { NSWorkspace.shared.open(RecordedLoops.directory) }
                 .buttonStyle(.link).font(.caption)
-        }.padding(24).frame(width: 620, height: 470).tint(CameraDesign.accent)
+        }.padding(24).frame(width: 720, height: 500).tint(CameraDesign.accent)
             .onAppear { recordings = RecordedLoops.recordings() }
             .onChange(of: store.state.lastRecording) { recordings = RecordedLoops.recordings() }
+            .onChange(of: loopify.completed) { recordings = RecordedLoops.recordings() }
+            .alert("Could not loopify", isPresented: Binding(get: { loopify.error != nil }, set: { if !$0 { loopify.error = nil } })) {
+                Button("OK") { loopify.error = nil }
+            } message: { Text(loopify.error ?? "") }
     }
 }
 
 private struct SavedLoopRow: View {
     let url: URL
     let current: Bool
+    @ObservedObject var loopify: LoopifyStore
     let play: () -> Void
     @State private var thumbnail: CGImage?
     @State private var duration: Double?
     @State private var failed = false
+    @State private var loopified = false
 
     var body: some View {
         HStack(spacing: 14) {
@@ -430,8 +441,17 @@ private struct SavedLoopRow: View {
                 Text(url.deletingPathExtension().lastPathComponent).font(.system(size: 12, weight: .medium)).lineLimit(1)
                 Text(failed ? "Could not read this take" : duration.map { "\(Int($0 / 60)):\(String(format: "%02d", Int($0) % 60))\(current ? " · Playing" : "")" } ?? "Loading…")
                     .font(.caption).foregroundStyle(.secondary)
+                if loopified { Label("Loopified", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(CameraDesign.accent) }
+                if loopify.source == url { Text(loopify.phase).font(.caption).foregroundStyle(.secondary) }
             }
             Spacer(minLength: 0)
+            if loopify.source == url {
+                ProgressView().controlSize(.small)
+                Button("Cancel") { loopify.cancel() }.buttonStyle(.glass)
+            } else if !loopified {
+                Button("Loopify") { loopify.start(url) }.buttonStyle(.glass)
+                    .disabled(failed || duration == nil || (duration ?? 0) < 2 || loopify.source != nil)
+            }
             Button(action: play) { Label("Play", systemImage: "play.fill") }.buttonStyle(.glass).disabled(failed || duration == nil)
             Button { NSWorkspace.shared.activateFileViewerSelecting([url]) } label: { Image(systemName: "folder") }
                 .buttonStyle(.plain).help("Show in Finder").accessibilityLabel("Show \(url.lastPathComponent) in Finder")
@@ -439,6 +459,7 @@ private struct SavedLoopRow: View {
             .task(id: url) {
                 do {
                     let asset = AVURLAsset(url: url)
+                    loopified = try await LoopifiedVideo.contains(asset)
                     let seconds = try await asset.load(.duration).seconds
                     guard seconds.isFinite, seconds > 0 else { throw CameraError("Empty take") }
                     let generator = AVAssetImageGenerator(asset: asset)

@@ -50,6 +50,51 @@ final class VideoTests: XCTestCase {
         return try await finish(recorder)
     }
 
+    func testLoopifiedTakePreservesOriginalAndSkipsSeamProcessing() async throws {
+        let source = directory.appendingPathComponent("original.mov")
+        try FileManager.default.moveItem(at: try await fixture(frames: 90), to: source)
+        let originalBytes = try Data(contentsOf: source)
+        let bridge = try await fixture(frames: 23)
+        let output = LoopifiedVideo.outputURL(for: source)
+        try await LoopifiedVideo.join(source: source, bridge: bridge, output: output)
+        XCTAssertEqual(try Data(contentsOf: source), originalBytes)
+        let marked = try await LoopifiedVideo.contains(AVURLAsset(url: output))
+        XCTAssertTrue(marked)
+        let movie = try await Movie.open(output)
+        XCTAssertEqual(movie.loopPlan.overlap, 0)
+        XCTAssertEqual(movie.loopPlan.start, 0)
+        XCTAssertEqual(movie.loopDuration, 3 + 23.0 / 30, accuracy: 0.02)
+        XCTAssertEqual(movie.sourceTime(at: movie.loopDuration * 3 + 0.3, loop: true), 0.3, accuracy: 0.001)
+        let renderer = try VideoRenderer()
+        let frame = try XCTUnwrap(movie.frame(at: 0.2, loop: true))
+        let buffer = try renderer.render(frame)
+        XCTAssertGreaterThan(pixel(buffer)[2], 240)
+        XCTAssertLessThan(pixel(buffer)[0], 15)
+        // Both a finished file and its source reuse the result without credentials/network.
+        let reusedOutput = try await LoopifyStore.process(output) { _ in XCTFail("Already processed") }
+        let reusedSource = try await LoopifyStore.process(source) { _ in XCTFail("Already processed") }
+        XCTAssertEqual(reusedOutput, output)
+        XCTAssertEqual(reusedSource, output)
+    }
+
+    func testLoopifyRejectsIncompleteBridgeWithoutPublishingOutput() async throws {
+        let source = try await fixture(frames: 90)
+        let output = directory.appendingPathComponent("invalid.mov")
+        do {
+            try await LoopifiedVideo.join(source: source, bridge: source, output: output)
+            XCTFail("An invalid bridge must not be saved")
+        } catch { XCTAssertFalse(FileManager.default.fileExists(atPath: output.path)) }
+    }
+
+    func testLoopifyCancellationDoesNotCreateOutput() async throws {
+        let source = try await fixture(frames: 90)
+        let task = Task { try Task.checkCancellation(); return try await LoopifyStore.process(source) { _ in } }
+        task.cancel()
+        do { _ = try await task.value; XCTFail("Expected cancellation") }
+        catch is CancellationError {} catch { XCTFail("Unexpected error: \(error)") }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: LoopifiedVideo.outputURL(for: source).path))
+    }
+
     func testRendererPreservesColorWithoutEnhancements() throws {
         let renderer = try VideoRenderer()
         let image = color(CIColor(red: 0.2, green: 0.4, blue: 0.6))

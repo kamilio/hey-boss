@@ -20,6 +20,9 @@ public struct LoopPlan: Codable, Sendable {
             .appendingPathComponent("Hey Camera/Loops/\(key).plist")
     }
     static func prepare(asset: AVURLAsset, duration: Double) async throws -> LoopPlan {
+        let loopified = (try? await LoopifiedVideo.contains(asset)) ?? false
+        try Task.checkCancellation()
+        if loopified { return LoopPlan(start: 0, end: duration, overlap: 0) }
         let values = try asset.url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
         let cache = cacheURL(for: asset.url)
         if let data = try? Data(contentsOf: cache), let saved = try? PropertyListDecoder().decode(Cached.self, from: data),

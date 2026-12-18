@@ -53,6 +53,7 @@ public final class Movie: @unchecked Sendable {
         previousSeconds = seconds
         let time = loopPlan.start + loopPlan.overlap + position
         guard let tail = try decoder.frame(at: time) else { return nil }
+        guard loopPlan.overlap > 0 else { return tail }
         let progress = (time - (loopPlan.end - loopPlan.overlap)) / loopPlan.overlap
         guard progress >= 0, let incoming = try nextDecoder(),
               let head = try incoming.frame(at: loopPlan.start + progress * loopPlan.overlap) else { return tail }

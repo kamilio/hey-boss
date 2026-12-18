@@ -1,0 +1,1 @@
+A stationary webcam recording of the same person sitting naturally. Continue the movement smoothly from the first video segment into the second, preserving their face, expression, clothing, background, lighting and camera position. Subtle natural motion, no speech, no camera movement, no scene change.
