@@ -97,7 +97,7 @@ to prevent a feedback loop.
 
 **Automatic start is enabled by default.** When a calling app opens OBS Virtual
 Camera, Hey Camera starts the selected physical camera without a second Go live
-click. At launch and when cameras change, Hey Camera prefers Razer, then the
+click. At launch and when cameras change, Hey Camera prefers an external webcam, then the
 built-in MacBook camera. You can switch manually until the next camera change. Existing live output, frozen
 frames, loops, and video preparation stay untouched. Disable sends black and
 blocks older queued events; only a new source-stream start can activate it again.

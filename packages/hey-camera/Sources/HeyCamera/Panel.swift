@@ -1,4 +1,5 @@
 import AppKit
+import CoreAudio
 import AVFoundation
 import CameraCore
 import SwiftUI
@@ -74,7 +75,7 @@ final class CameraStore: ObservableObject {
         let available = Self.cameras()
         guard available.map(\.uniqueID) != devices.map(\.uniqueID) else { return }
         devices = available
-        let preferred = devices.first { $0.localizedName.localizedCaseInsensitiveContains("Razer") }
+        let preferred = devices.first { $0.deviceType == .external && $0.transportType != kAudioDeviceTransportTypeVirtual }
             ?? devices.first { $0.deviceType == .builtInWideAngleCamera }
             ?? devices.first { $0.uniqueID == selectedDevice }
             ?? devices.first
