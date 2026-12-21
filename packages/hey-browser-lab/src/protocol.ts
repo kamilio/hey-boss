@@ -72,6 +72,6 @@ export interface BrowserPage {
  close(): Promise<void>;
 }
 export interface BrowserBackend {
- open(options?: {passkeys?: boolean; engine?: "chromium" | "firefox" | "webkit" | "chrome"}): Promise<BrowserPage>;
+ open(options?: {passkeys?: boolean; engine?: "chromium" | "firefox" | "webkit" | "chrome"; profile?: "desktop" | "iphone" | "android"}): Promise<BrowserPage>;
  close(): Promise<void>;
 }

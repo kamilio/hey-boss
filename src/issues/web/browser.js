@@ -5,6 +5,7 @@ let csrf, machines = [], selected, controlled = false, frame, activeTab, siteDia
 let generation = 0, actions = Promise.resolve(), polling = false, capturing = false, stopped = false;
 let tabCount = 0, stopTarget;
 const engineNames = {chromium:"Chromium",firefox:"Firefox",webkit:"WebKit",chrome:"Google Chrome"};
+const profileNames = {iphone:"iPhone 13",android:"Pixel 7"};
 const key = item => `${item.host}/${item.id}`;
 function pageTitle(item) {
   if(item.title?.trim() && item.title!==item.url) return item.title;
@@ -72,7 +73,7 @@ function renderSessions() {
     const button=document.createElement("button");button.className="browser-session";button.type="button";
     button.setAttribute("aria-pressed",String(Boolean(selected && key(selected)===key(item))));
     const title=document.createElement("strong"),details=document.createElement("span");
-    title.textContent=pageTitle(item); details.textContent=`${engineNames[item.engine] || item.engine} · ${item.host}${item.paused?" · Manual control":""}`;
+    title.textContent=pageTitle(item); details.textContent=`${profileNames[item.profile]?profileNames[item.profile]+" · ":""}${engineNames[item.engine] || item.engine} · ${item.host}${item.paused?" · Manual control":""}`;
     button.title=item.unavailable?"Browser unavailable":item.url || "New tab";
     button.append(title,details);button.onclick=()=>void action(()=>select(item));return button;
   }));
@@ -157,11 +158,17 @@ function point(event) {
   const box=$("browser-screen").getBoundingClientRect(),scale=Math.min(box.width/frame.width,box.height/frame.height);
   const x=(event.clientX-box.left-(box.width-frame.width*scale)/2)/scale,y=(event.clientY-box.top-(box.height-frame.height*scale)/2)/scale;
   if(x<0 || y<0 || x>=frame.width || y>=frame.height) return;
-  return {x,y};
+  return {x:x*(frame.viewport?.width ?? frame.width)/frame.width,y:y*(frame.viewport?.height ?? frame.height)/frame.height};
 }
+$("lab-profile").onchange=()=>{
+  const profile=$("lab-profile").value;
+  $("lab-engine").disabled=profile!=="desktop";
+  $("profile-note").hidden=profile==="desktop";
+  if(profile!=="desktop")$("lab-engine").value=profile==="iphone"?"webkit":"chromium";
+};
 $("launch").onsubmit=event=>{event.preventDefault();void action(async()=>{
-  const host=$("lab-host").value,engine=$("lab-engine").value;$("lab-new").disabled=true;status(`Starting ${engineNames[engine]} on ${host}…`);
-  try{const created=await request({host},"/sessions","POST",{engine});$("launch-options").open=false;await refresh();await select({...created,host});}finally{$("lab-new").disabled=false;}
+  const host=$("lab-host").value,engine=$("lab-engine").value,profile=$("lab-profile").value;$("lab-new").disabled=true;status(`Starting ${profileNames[profile] || engineNames[engine]} on ${host}…`);
+  try{const created=await request({host},"/sessions","POST",{engine,profile});$("launch-options").open=false;await refresh();await select({...created,host});}finally{$("lab-new").disabled=false;}
 });};
 $("take-control").onclick=()=>void action(async()=>{
   const target=selected;if(!target)return;

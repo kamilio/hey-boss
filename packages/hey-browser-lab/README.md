@@ -32,6 +32,10 @@ On Linux, Chromium and Chrome use a private Xvfb display on their server. They r
 in normal headed mode without opening a client window or spoofing browser identity.
 
 `hey-boss browser-lab open --host devbox --engine chromium` creates a session.
+Use `--profile iphone` (iPhone 13 / WebKit) or `--profile android` (Pixel 7 /
+Chromium) for mobile viewport, pixel density, touch, and user-agent settings.
+The Browser tab offers the same profiles under New browser. Desktop is the default;
+mobile profiles emulate the browser, not iOS or Android itself.
 On that server, `hey-boss browser-lab connect SESSION` returns `wsEndpoint` and
 `headers`; pass both to Playwright's `chromium.connect(wsEndpoint, {headers})`
 (or the matching engine). Treat the headers as credentials. Client and server

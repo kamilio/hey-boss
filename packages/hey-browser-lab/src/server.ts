@@ -39,7 +39,7 @@ export function startLab(token: string, port = 0) {
   }
   async function info(found: Session) {
     const state = await found.page.execute({ command: "tabs" }) as {title: string; url: string; tabs: unknown[]};
-    return {id: found.id, engine: found.page.automation.engine, version: found.page.automation.version,
+    return {id: found.id, engine: found.page.automation.engine, profile: found.page.profile, version: found.page.automation.version,
       createdAt: found.created, title: state.title, url: state.url, tabCount: state.tabs.length,
       paused: Boolean(found.owner), closing: found.closing, connections: found.page.automation.connections.size};
   }
@@ -95,7 +95,7 @@ export function startLab(token: string, port = 0) {
         if (path === "/sessions" && method === "GET") {
           const list = await Promise.all([...sessions.values()].map(async found => {
             try { session(found.id); return await info(found); }
-            catch { return {id: found.id, engine: found.page.automation.engine, unavailable: true, closing: found.closing}; }
+            catch { return {id: found.id, engine: found.page.automation.engine, profile: found.page.profile, unavailable: true, closing: found.closing}; }
           }));
           return Response.json({sessions:list, browserLab:true, engines:labEngines, playwrightVersion:playwright.version});
         }
@@ -105,7 +105,7 @@ export function startLab(token: string, port = 0) {
           if (!body || typeof body !== "object" || Array.isArray(body)) throw new BrowserError("Expected session options");
           opening++;
           try {
-            const page = await backend.open({engine: body.engine ?? "chromium"}) as LabPage;
+            const page = await backend.open({engine: body.engine, profile: body.profile}) as LabPage;
             const found: Session = {id:randomUUID(),page,created:Date.now(),used:Date.now(),controlUntil:0,queue:Promise.resolve(),closing:false};
             sessions.set(found.id, found);
             return Response.json(await info(found), {status:201});
@@ -117,7 +117,7 @@ export function startLab(token: string, port = 0) {
           if (!match[2] && method === "DELETE") { await close(found); return Response.json({closed:true}); }
           if (match[2] === "automation" && method === "GET") {
             const {engine,version,playwrightVersion} = automation(found);
-            return Response.json({engine,version,playwrightVersion,wsEndpoint:`ws://${server.hostname}:${server.port}/browser/api/sessions/${found.id}/playwright`});
+            return Response.json({engine,profile:found.page.profile,version,playwrightVersion,wsEndpoint:`ws://${server.hostname}:${server.port}/browser/api/sessions/${found.id}/playwright`});
           }
           if (match[2] === "playwright" && method === "GET") {
             const state = connection(found);

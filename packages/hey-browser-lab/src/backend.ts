@@ -2,8 +2,10 @@ import {
 	chromium,
 	firefox,
 	webkit,
+	devices,
 	type Browser,
 	type BrowserContext,
+	type BrowserContextOptions,
 	type Page,
 	type Dialog,
 } from "playwright-core";
@@ -45,9 +47,16 @@ export class LabBackend implements BrowserBackend {
 				"Local passkeys are available in workspace browsers",
 				422,
 			);
-		const engine = options.engine ?? "chromium";
+		const profile = options.profile ?? "desktop";
+		if (!["desktop", "iphone", "android"].includes(profile))
+			throw new BrowserError("Unknown browser profile");
+		const device = profile === "iphone" ? devices["iPhone 13"] : profile === "android" ? devices["Pixel 7"] : undefined;
+		const engine = options.engine ?? device?.defaultBrowserType ?? "chromium";
 		if (!labEngines.includes(engine))
 			throw new BrowserError("Unknown browser engine", 400);
+		if ((profile === "iphone" && engine !== "webkit") ||
+			(profile === "android" && engine !== "chromium" && engine !== "chrome"))
+			throw new BrowserError("iPhone requires WebKit; Android requires Chromium or Chrome");
 		const scratch = resolve("scratch");
 		await mkdir(scratch, { recursive: true, mode: 0o700 });
 		const browser = await engineTypes[engine]
@@ -70,16 +79,17 @@ export class LabBackend implements BrowserBackend {
 				);
 			});
 		try {
-			const context = await browser.newContext({
-				viewport: { width: 1280, height: 800 },
+			const contextOptions: BrowserContextOptions = {
+				...(device ?? { viewport: { width: 1280, height: 800 } }),
 				acceptDownloads: false,
-			});
+			};
+			const context = await browser.newContext(contextOptions);
 			const page = await context.newPage();
 			// Public bind() shares contexts across clients. launchServer() isolates them.
 			// Keep its Unix socket private; authenticated WebSockets terminate at lab-server.
 			const { endpoint } = await browser.bind(`browser-lab-${randomUUID()}`);
 			if (this.stopped) throw new BrowserError("Browser lab is closed", 503);
-			const owner = new LabPage(browser, context, page, engine, endpoint, () =>
+			const owner = new LabPage(browser, context, page, engine, profile, contextOptions, endpoint, () =>
 				this.pages.delete(owner),
 			);
 			this.pages.add(owner);
@@ -117,6 +127,8 @@ export class LabPage implements BrowserPage {
 		private context: BrowserContext,
 		page: Page,
 		engine: LabEngine,
+		readonly profile: "desktop" | "iphone" | "android",
+		private contextOptions: BrowserContextOptions,
 		socketPath: string,
 		private disposed: () => void,
 	) {
@@ -216,9 +228,14 @@ export class LabPage implements BrowserPage {
 			tab = this.tabs.get(page)!;
 		const viewport = await page
 			.locator("html")
-			.evaluate(() => ({ width: innerWidth, height: innerHeight }), undefined, {
+			.evaluate(() => ({
+				width: visualViewport?.width ?? innerWidth,
+				height: visualViewport?.height ?? innerHeight,
+				deviceScaleFactor: devicePixelRatio,
+			}), undefined, {
 				timeout: 2_000,
 			});
+		const size = page.viewportSize() ?? { width: Math.ceil(viewport.width), height: Math.ceil(viewport.height) };
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		// A live viewer must show partially loaded pages. screenshot() waits for
 		// document.fonts.ready, which can remain pending behind a stalled image.
@@ -234,7 +251,7 @@ export class LabPage implements BrowserPage {
 			);
 			void page.screencast
 				.start({
-					size: viewport,
+					size,
 					quality: 90,
 					onFrame: ({ data }) => {
 						resolve(data);
@@ -247,14 +264,14 @@ export class LabPage implements BrowserPage {
 		});
 		if (page !== this.active || page.isClosed())
 			throw new BrowserError("Tab changed during capture", 409);
-		const encoded = data.toString("base64"), { width, height } = viewport;
+		const encoded = data.toString("base64"), { width, height } = size;
 		return {
 			data: encoded,
 			mimeType: "image/jpeg",
 			width,
 			height,
 			tabId: tab.id,
-			viewport: { ...viewport, deviceScaleFactor: 1 },
+			viewport,
 			coordinateSpace: "css" as const,
 		};
 	}
@@ -367,9 +384,7 @@ export class LabPage implements BrowserPage {
 					429,
 				);
 			if (!this.browser.contexts().includes(this.context))
-				this.context = await this.browser.newContext({
-					viewport: { width: 1280, height: 800 },
-				});
+				this.context = await this.browser.newContext(this.contextOptions);
 			this.active = await this.context.newPage();
 			return this.state();
 		}
@@ -409,7 +424,7 @@ export class LabPage implements BrowserPage {
 			case "viewport":
 				return {
 					...(page.viewportSize() ?? { width: 1280, height: 800 }),
-					deviceScaleFactor: 1,
+					deviceScaleFactor: await page.evaluate(() => devicePixelRatio),
 				};
 			case "resize":
 				if (
@@ -466,14 +481,35 @@ export class LabPage implements BrowserPage {
 				);
 				break;
 			case "click-at":
-				await page.mouse.click(command.x, command.y);
+				if (this.profile === "desktop") await page.mouse.click(command.x, command.y);
+				else await this.tap(page, command.x, command.y);
 				break;
 			case "scroll":
+				// Playwright does not support mouse wheels in mobile WebKit.
+				if (this.profile === "iphone") {
+					await page.evaluate(({x, y, deltaX, deltaY}) => {
+						let element = document.elementFromPoint(x ?? innerWidth / 2, y ?? innerHeight / 2);
+						while (element) {
+							const style = getComputedStyle(element);
+							const vertical = deltaY && /auto|scroll/.test(style.overflowY) && element.scrollHeight > element.clientHeight;
+							const horizontal = deltaX && /auto|scroll/.test(style.overflowX) && element.scrollWidth > element.clientWidth;
+							if (vertical || horizontal) { element.scrollBy({left:deltaX, top:deltaY, behavior:"instant"}); return; }
+							element = element.parentElement;
+						}
+						window.scrollBy({left:deltaX, top:deltaY, behavior:"instant"});
+					}, {x:command.x, y:command.y, deltaX:command.deltaX ?? 0, deltaY:command.deltaY});
+					break;
+				}
 				if (command.x !== undefined && command.y !== undefined)
 					await page.mouse.move(command.x, command.y);
 				await page.mouse.wheel(command.deltaX ?? 0, command.deltaY);
 				break;
 			case "pointer": {
+				if (this.profile !== "desktop" && command.button === "left") {
+					if (command.type === "mouseReleased" && !command.cancel)
+						await this.tap(page, command.x, command.y);
+					break;
+				}
 				for (const [mask, key] of [
 					[1, "Alt"],
 					[2, "Control"],
@@ -532,6 +568,11 @@ export class LabPage implements BrowserPage {
 		}
 		guard();
 		return this.state();
+	}
+	private async tap(page: Page, x: number, y: number) {
+		// WebKit's tap protocol takes screen points; Chromium takes layout CSS pixels.
+		const scale = this.automation.engine === "webkit" ? await page.evaluate(() => visualViewport?.scale ?? 1) : 1;
+		await page.touchscreen.tap(x * scale, y * scale);
 	}
 	close(): Promise<void> {
 		return (this.closing ??= (async () => {

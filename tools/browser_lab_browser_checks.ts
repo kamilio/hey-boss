@@ -1,7 +1,7 @@
 // Real Playwright services behind the same HTTP contract as the fleet-backed UI.
 import {readFile,mkdir} from "node:fs/promises";
 import {resolve} from "node:path";
-import {chromium} from "../packages/hey-browser-lab/node_modules/playwright-core/index.mjs";
+import {chromium,webkit,devices} from "../packages/hey-browser-lab/node_modules/playwright-core/index.mjs";
 import {startLab} from "../packages/hey-browser-lab/src/server.ts";
 
 const root=resolve(import.meta.dir,".."), web=resolve(root,"src/issues/web"), token="browser-ui-fixture-token";
@@ -17,6 +17,7 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
     if(req.method==="GET")return Response.json({ok:true,machines:await Promise.all(Object.keys(labs).map(async host=>({host,available:true,...(await request(host,"/sessions")).body})))});
     const body=await req.json();return Response.json(await request(body.host,body.path,body.method,body.body,body.controller));
   }
+  if(url.pathname==="/mobile-fixture")return new Response(`<!doctype html><html>${url.searchParams.has("wide")?"":'<meta name="viewport" content="width=device-width,initial-scale=1">'}<body style="margin:0;background:#f5f7fb;font:20px system-ui;height:3000px"><h1 style="margin:20px">Mobile browser</h1><button style="position:absolute;left:80px;top:120px;width:160px;height:60px" ontouchend="window.taps=(window.taps||0)+1;document.querySelector('h1').textContent='Touched '+window.taps">Tap me</button><p style="position:absolute;top:220px;margin:20px">A browser on your server.</p></body></html>`,{headers:{"Content-Type":"text/html"}});
   if(url.pathname==="/fixture")return new Response('<!doctype html><html><body style="font:20px system-ui;background:#f5f7fb;margin:80px"><h1>Browser Lab</h1><p>Shared by the service and viewer.</p><label>Name <input aria-label="Name"></label><button onclick="document.querySelector(\'h1\').textContent=\'Confirmed\'">Confirm</button></body></html>',{headers:{"Content-Type":"text/html"}});
   if(url.pathname==="/browser") {
     const shell=(await readFile(resolve(web,"app-shell.html"),"utf8")).replace(/<!--[\w-]+-->/g,"");
@@ -41,6 +42,11 @@ try {
   if(await empty.locator(".session-dashboard").isVisible())throw Error("Empty sessions row wastes space");
   await empty.locator("#launch-options summary").click();
   await empty.locator("#lab-host").selectOption("devbox");
+  await empty.locator("#lab-profile").selectOption("iphone");
+  if(await empty.locator("#lab-engine").inputValue()!=="webkit" || !await empty.locator("#lab-engine").isDisabled())throw Error("iPhone must select WebKit");
+  await empty.locator("#lab-profile").selectOption("desktop");
+  if(await empty.locator("#lab-engine").isDisabled())throw Error("Desktop engine selection is disabled");
+  await empty.locator("#lab-engine").selectOption("chromium");
   await empty.getByRole("button",{name:"Start browser",exact:true}).click();
   await empty.locator("#browser-screen:not([hidden])").waitFor();
   if(await empty.locator("#launch-options").getAttribute("open")!==null)throw Error("Creation controls stayed open after launch");
@@ -117,8 +123,48 @@ try {
   await page.screenshot({path:resolve(root,".build/browser-lab-desktop.png")});
   await page.close();
   if((await request("devbox","/sessions")).body.sessions.length!==1)throw Error("Closing the viewer stopped the session");
+  for(const profile of ["iphone","android"]){
+    const viewer=await browser.newPage({viewport:{width:1502,height:829}});
+    const device=devices[profile==="iphone"?"iPhone 13":"Pixel 7"],type=profile==="iphone"?webkit:chromium;
+    await viewer.goto(`${viewerOrigin}/browser`);
+    await viewer.waitForFunction(()=>!document.querySelector<HTMLButtonElement>("#lab-new").disabled);
+    await viewer.locator("#launch-options summary").click();
+    await viewer.locator("#lab-host").selectOption("devbox");
+    await viewer.locator("#lab-profile").selectOption(profile);
+    await viewer.screenshot({path:resolve(root,`.build/browser-lab-${profile}-profile.png`)});
+    await viewer.locator("#lab-new").click();
+    await viewer.locator("#browser-screen:not([hidden])").waitFor();
+    const session=(await request("devbox","/sessions")).body.sessions.find(s=>s.profile===profile);
+    if(!session || session.engine!==device.defaultBrowserType)throw Error("Profile creation used the wrong engine");
+    if(!await viewer.locator('.browser-session[aria-pressed="true"]').textContent().then(t=>t.includes(profile==="iphone"?"iPhone 13":"Pixel 7")))throw Error("Session profile label missing");
+    const info=(await request("devbox",`/sessions/${session.id}/automation`)).body;
+    for(const wide of [false,true]){
+      remote=await type.connect(info.wsEndpoint,{headers:{Authorization:`Bearer ${token}`}});
+      const phone=remote.contexts()[0].pages()[0];
+      await phone.goto(`${server.url.origin}/mobile-fixture${wide?"?wide=1":""}`);
+      const css=await phone.evaluate(()=>({width:visualViewport.width,height:visualViewport.height}));
+      await viewer.locator("#take-control").click();
+      await viewer.getByRole("button",{name:"Release control",exact:true}).waitFor();
+      for(const [index,scale] of ["actual","fit"].entries()){
+        await viewer.locator("#view-scale").selectOption(scale);
+        await viewer.waitForFunction(()=>typeof frame!=="undefined" && frame.viewport.width>0);
+        const box=await viewer.locator("#browser-screen").boundingBox(),ratio=Math.min(box.width/device.viewport.width,box.height/device.viewport.height);
+        const released=viewer.waitForResponse(r=>r.url().endsWith("/api/browser") && r.request().postDataJSON()?.body?.type==="mouseReleased");
+        await viewer.mouse.click(box.x+(box.width-device.viewport.width*ratio)/2+160/css.width*device.viewport.width*ratio,box.y+(box.height-device.viewport.height*ratio)/2+150/css.height*device.viewport.height*ratio);
+        const response=await released;
+        if((await response.json()).status!==200)throw Error("Mobile pointer failed");
+        const snapshot=(await request("devbox",`/sessions/${session.id}/commands`,"POST",{command:"snapshot"})).body;
+        if(!JSON.stringify(snapshot).includes(`Touched ${index+1}`))throw Error(`${profile} touch coordinates failed: wide=${wide}, scale=${scale}`);
+      }
+      if(!wide)await viewer.screenshot({path:resolve(root,`.build/browser-lab-${profile}.png`)});
+      await viewer.locator("#take-control").click();
+      await viewer.getByRole("button",{name:"Take control",exact:true}).waitFor();
+    }
+    await viewer.close();
+    await request("devbox",`/sessions/${session.id}`,"DELETE");
+  }
   if(errors.length)throw Error(errors.join("\n"));
-  console.log("PASS: HTTP startup/retry, empty state, creation/stop controls, compact layout, actual/Fit coordinates, fullscreen, stable viewport, viewer disconnect");
+  console.log("PASS: HTTP startup/retry, empty state, creation/stop controls, compact layout, actual/Fit coordinates, fullscreen, stable viewport, viewer disconnect, mobile profiles and touch coordinates");
 } finally {
   await remote?.close();await browser.close();server.stop(true);await Promise.all(Object.values(labs).map(lab=>lab.close()));
 }

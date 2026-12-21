@@ -8,6 +8,7 @@ body{height:100dvh;display:flex;flex-direction:column;overflow:hidden}
 #launch-options{position:relative}#launch-options summary{list-style:none;cursor:pointer;white-space:nowrap}#launch-options summary::-webkit-details-marker{display:none}
 #launch{position:absolute;right:0;top:calc(100% + 8px);z-index:20;display:grid;gap:8px;width:270px;padding:18px;border:1px solid var(--line);border-radius:12px;background:var(--solid);box-shadow:0 12px 36px #0002}
 #launch label{font-size:12px;color:var(--muted)}#launch select{width:100%;min-width:0;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--solid);color:var(--text);font:inherit;font-size:13px}#lab-new{margin-top:6px}
+#profile-note{font-size:12px;line-height:1.5;color:var(--muted);margin:2px 0}#lab-engine:disabled{opacity:.65}
 #lab-machines:empty{display:none}#lab-machines{font-size:12px;color:var(--muted);padding:8px 20px;border-top:1px solid var(--line)}
 .session-dashboard{display:flex;align-items:center;gap:12px;border-block:1px solid var(--line);padding:7px 20px;background:var(--solid);flex-shrink:0;min-width:0}
 #session-list{display:flex;gap:6px;overflow:auto;flex:1;min-width:0;padding:1px}

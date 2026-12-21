@@ -36,8 +36,10 @@ enum Action {
     Open {
         #[arg(long)]
         host: String,
-        #[arg(long, default_value="chromium", value_parser=["chromium","firefox","webkit","chrome"])]
-        engine: String,
+        #[arg(long, value_parser=["chromium","firefox","webkit","chrome"])]
+        engine: Option<String>,
+        #[arg(long, default_value="desktop", value_parser=["desktop","iphone","android"])]
+        profile: String,
     },
     /// Close one session on its owning machine.
     Close {
@@ -355,7 +357,7 @@ pub fn run(options: &Options) -> io::Result<()> {
             result
         }
         Action::Sessions => crate::fleet::call(&json!({"kind":"browser","action":"list"})).map_err(io::Error::other)?,
-        Action::Open {host,engine} => crate::fleet::call(&json!({"kind":"browser","host":host,"method":"POST","path":"/sessions","body":{"engine":engine}})).map_err(io::Error::other)?,
+        Action::Open {host,engine,profile} => crate::fleet::call(&json!({"kind":"browser","host":host,"method":"POST","path":"/sessions","body":{"engine":engine,"profile":profile}})).map_err(io::Error::other)?,
         Action::Close {host,session} => crate::fleet::call(&json!({"kind":"browser","host":host,"method":"DELETE","path":format!("/sessions/{session}")})).map_err(io::Error::other)?,
     };
     if result["status"]
