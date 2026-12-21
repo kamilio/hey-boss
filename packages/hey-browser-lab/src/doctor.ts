@@ -21,7 +21,8 @@ for(const options of [{engine:"chromium"},{engine:"firefox"},{engine:"webkit"},{
       await page.setContent('<meta name="viewport" content="width=device-width,initial-scale=1"><h1>Browser Lab ready</h1>');
       if (options.profile && !await page.evaluate(()=>(navigator.maxTouchPoints>0 || "ontouchstart" in window) && /iPhone|Android/.test(navigator.userAgent))) throw Error("Mobile profile was not applied");
       if (await page.locator("h1").textContent()!=="Browser Lab ready") throw Error("Browser content mismatch");
-      if (!(await page.screenshot()).length) throw Error("Browser rendering failed");
+      const frame=await call(`/sessions/${session.id}/commands`,"POST",{command:"screenshot"});
+      if (!frame.data?.length) throw Error("Browser rendering failed");
     } finally {await client.close();}
     const again=await type.connect(info.wsEndpoint,{headers});
     try {
