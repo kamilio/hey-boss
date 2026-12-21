@@ -143,3 +143,44 @@ fn installing_skill_does_not_enable_a_browser_service() {
             .exists()
     );
 }
+
+#[test]
+fn service_reports_installed_runtime_instead_of_bundled_source() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let state = home.0.join(".local/share/browser-lab");
+    fs::create_dir_all(state.join("src")).unwrap();
+    fs::create_dir_all(state.join("node_modules/playwright-core")).unwrap();
+    fs::write(
+        state.join("node_modules/playwright-core/package.json"),
+        "{}",
+    )
+    .unwrap();
+    let mut hash = Sha256::new();
+    for name in [
+        "package.json",
+        "src/main.ts",
+        "src/server.ts",
+        "src/backend.ts",
+        "src/protocol.ts",
+        "src/doctor.ts",
+    ] {
+        fs::write(state.join(name), name).unwrap();
+        hash.update(name.as_bytes());
+    }
+    let bun = home.0.join(".bun/bin/bun");
+    fs::create_dir_all(bun.parent().unwrap()).unwrap();
+    fs::write(&bun, "#!/bin/sh\nprintf '%s' \"$HEY_BROWSER_LAB_BUILD\"\n").unwrap();
+    fs::set_permissions(&bun, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = home.run(&["serve"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!("{:x}", hash.finalize())
+    );
+}

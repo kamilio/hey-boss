@@ -439,7 +439,7 @@ pub fn run(options: &Options) -> io::Result<()> {
             }
             let mut child = Command::new(bun()?)
                 .current_dir(&root)
-                .env("HEY_BROWSER_LAB_BUILD", source_id())
+                .env("HEY_BROWSER_LAB_BUILD", installed_source_id(&root)?)
                 .env("TMPDIR", root.join("scratch"))
                 .arg("src/main.ts")
                 .spawn()?;
@@ -506,6 +506,24 @@ pub fn run(options: &Options) -> io::Result<()> {
         serde_json::to_string_pretty(&result).map_err(io::Error::other)?
     );
     Ok(())
+}
+
+// Report the runtime on disk, even when fleet configuration restarted a new CLI
+// before refresh had a chance to install its bundled TypeScript.
+fn installed_source_id(root: &Path) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for name in [
+        "package.json",
+        "src/main.ts",
+        "src/server.ts",
+        "src/backend.ts",
+        "src/protocol.ts",
+        "src/doctor.ts",
+    ] {
+        hash.update(fs::read(root.join(name))?);
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn source_id() -> String {
@@ -580,29 +598,24 @@ fn refresh() -> io::Result<()> {
         );
         return Ok(());
     }
-    let current =
-        request(&root, &json!({"path":"/health"})).is_ok_and(|v| v["body"]["build"] == source_id());
+    let expected = source_id();
+    let current = installed_source_id(&root).is_ok_and(|id| id == expected)
+        && request(&root, &json!({"path":"/health"})).is_ok_and(|v| v["body"]["build"] == expected);
     if !current {
         setup()?;
     }
     configure(&home()?, &root, &std::env::current_exe()?, true)?;
-    if !current {
-        #[cfg(target_os = "linux")]
-        checked(user_bus::command("systemctl").args([
-            "--user",
-            "restart",
-            "hey-browser-lab.service",
-        ]))?;
-        #[cfg(target_os = "macos")]
-        checked(Command::new("launchctl").args([
-            "kickstart",
-            "-k",
-            &format!("gui/{}/local.hey-browser-lab", unsafe { libc::getuid() }),
-        ]))?;
-    }
+    // The Rust executable can change independently of the browser runtime.
+    #[cfg(target_os = "linux")]
+    checked(user_bus::command("systemctl").args(["--user", "restart", "hey-browser-lab.service"]))?;
+    #[cfg(target_os = "macos")]
+    checked(Command::new("launchctl").args([
+        "kickstart",
+        "-k",
+        &format!("gui/{}/local.hey-browser-lab", unsafe { libc::getuid() }),
+    ]))?;
     for _ in 0..30 {
-        if request(&root, &json!({"path":"/health"}))
-            .is_ok_and(|v| v["body"]["build"] == source_id())
+        if request(&root, &json!({"path":"/health"})).is_ok_and(|v| v["body"]["build"] == expected)
         {
             return Ok(());
         }
