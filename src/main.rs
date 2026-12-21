@@ -183,6 +183,7 @@ fn parse_icon_file(value: &str) -> Result<std::path::PathBuf, String> {
 #[derive(Subcommand)]
 enum Command {
     /// Distributed standalone browser services and Playwright sessions.
+    #[command(hide = true)]
     BrowserLab(hey_boss::browser_lab::Options),
     /// Durable fleet events: inspect history or follow newly arriving facts.
     Events(event_cli::Options),

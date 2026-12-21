@@ -363,7 +363,7 @@ fn shortcut(binary: &Path) -> io::Result<()> {
 
 fn companion_bins(binary: &Path, home: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for name in ["hey-gh", "hey-proxy"] {
+    for name in ["hey-gh", "hey-proxy", "browser-lab"] {
         paths.push(binary.with_file_name(name));
         for directory in [".cargo/bin", ".local/bin"] {
             let existing = home.join(directory).join(name);
@@ -598,7 +598,11 @@ fn publish_to(
         }
         shortcut(binary)?;
         output(Command::new(binary).args(["secrets", "install"]))?;
-        output(Command::new(binary).args(["browser-lab", "refresh"]))?;
+        let browser = binary.with_file_name("browser-lab");
+        if companion_bins.contains(&browser) {
+            output(Command::new(&browser).arg("install-skill"))?;
+            output(Command::new(&browser).arg("refresh"))?;
+        }
         // The running updater can be older than the staged skill bundle.
         let skill_source = snapshot.join("skills/hey-boss");
         let mut skill_files = Vec::new();

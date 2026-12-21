@@ -435,6 +435,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
+name = "browser-lab"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "ctrlc",
+ "hey-boss-http",
+ "libc",
+ "reqwest",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1654,6 +1668,7 @@ dependencies = [
  "aec3",
  "ammonia",
  "base64 0.22.1",
+ "browser-lab",
  "clap",
  "crossterm",
  "ctrlc",

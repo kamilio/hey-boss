@@ -32,7 +32,7 @@ export const labEngines: LabEngine[] = [
 ];
 export const engineTypes = { chrome: chromium, chromium, firefox, webkit };
 
-/** Playwright and the native backend supply browser I/O; Rust owns sessions. */
+/** Playwright supplies browser I/O; the standalone service owns sessions. */
 export class LabBackend implements BrowserBackend {
 	readonly supportsEphemeralSessions = true;
 	readonly supportsEngineSelection = true;
@@ -74,7 +74,7 @@ export class LabBackend implements BrowserBackend {
 			})
 			.catch((error) => {
 				throw new BrowserError(
-					`Could not start ${engine}. Run hey-boss browser-lab setup and hey-boss browser-lab doctor on the server. ${error instanceof Error ? error.message : "Browser launch failed"}`,
+					`Could not start ${engine}. Run browser-lab setup and browser-lab doctor on the server. ${error instanceof Error ? error.message : "Browser launch failed"}`,
 					503,
 				);
 			});
