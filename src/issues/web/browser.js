@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const controller = crypto.randomUUID();
+const controller = HeyBossUI.requestId();
 let csrf, machines = [], selected, controlled = false, frame, activeTab, siteDialog;
 let generation = 0, actions = Promise.resolve(), polling = false, capturing = false, stopped = false;
 const engineNames = {chromium:"Chromium",firefox:"Firefox",webkit:"WebKit",chrome:"Google Chrome"};
@@ -36,7 +36,7 @@ function controls() {
   for(const button of $("navigate").querySelectorAll("button")) button.disabled=!selected || (button.id!=="capture" && !controlled);
   $("address").disabled=!selected || !controlled;
 }
-function clearFrame() { frame=undefined; $("browser-screen").hidden=true; $("browser-screen").removeAttribute("src"); $("browser-welcome").hidden=false; $("browser-live").textContent="Offline"; }
+function clearFrame() { frame=undefined; $("browser-screen").hidden=true; $("browser-screen").removeAttribute("src"); $("browser-welcome").hidden=false; $("browser-live").textContent=selected?"Connecting viewer…":"No session selected"; }
 async function select(item) {
   const previous=selected, wasControlled=controlled;
   generation++; controlled=false; selected=item; activeTab=undefined; siteDialog=undefined;

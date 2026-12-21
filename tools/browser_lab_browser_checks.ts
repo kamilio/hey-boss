@@ -26,7 +26,8 @@ const server=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   if(/^\/[\w-]+\.(js|css)$/.test(url.pathname))return new Response(Bun.file(resolve(web,url.pathname.slice(1))));
   return new Response("Not found",{status:404});
 }});
-const browser=await chromium.launch();
+const browser=await chromium.launch({args:["--host-resolver-rules=MAP browser-lab.test 127.0.0.1"]});
+const viewerOrigin=`http://browser-lab.test:${server.port}`;
 let remote;
 try {
   const created=(await request("devbox","/sessions","POST",{engine:"chromium"})).body;
@@ -36,7 +37,11 @@ try {
   const shared=remote.contexts()[0].pages()[0];await shared.goto(`${server.url.origin}/fixture`);
   const page=await browser.newPage({viewport:{width:1440,height:1000}}),errors:string[]=[];
   page.on("pageerror",error=>errors.push(error.message));
-  await page.goto(`${server.url.origin}/browser?host=devbox&session=${created.id}`);
+  await page.goto(`${viewerOrigin}/browser`);
+  await page.waitForFunction(()=>document.querySelector("#lab-summary").textContent==="2 servers online");
+  if(await page.evaluate(()=>isSecureContext || typeof crypto.randomUUID!=="undefined"))throw Error("Expected an insecure HTTP hostname");
+  if(await page.locator("#browser-live").textContent()!=="No session selected")throw Error("Empty viewer incorrectly reports offline");
+  await page.goto(`${viewerOrigin}/browser?host=devbox&session=${created.id}`);
   await page.locator(".browser-session").nth(1).waitFor();
   await page.locator("#browser-screen:not([hidden])").waitFor();
   if(await page.locator("#session-count").textContent()!=="2 sessions")throw Error("Sessions were not aggregated");
@@ -62,7 +67,7 @@ try {
   await page.close();
   if((await request("devbox","/sessions")).body.sessions.length!==1)throw Error("Closing the viewer stopped the session");
   if(errors.length)throw Error(errors.join("\n"));
-  console.log("PASS: aggregated sessions, manual control, desktop/mobile layout, stable viewport, viewer disconnect");
+  console.log("PASS: HTTP hostname startup, neutral empty state, aggregated sessions, manual control, desktop/mobile layout, stable viewport, viewer disconnect");
 } finally {
   await remote?.close();await browser.close();server.stop(true);await Promise.all(Object.values(labs).map(lab=>lab.close()));
 }
