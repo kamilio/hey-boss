@@ -102,6 +102,10 @@ fn runtime() -> io::Result<PathBuf> {
     Ok(root)
 }
 pub fn setup() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if !Path::new("/usr/bin/xvfb-run").is_file() || !Path::new("/usr/bin/xauth").is_file() {
+        return Err(io::Error::other("Install xvfb and xauth before setting up Browser Lab"));
+    }
     let root = directory()?;
     fs::create_dir_all(root.join("src"))?;
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
@@ -182,6 +186,7 @@ pub(crate) fn configure(home: &Path, state: &Path, binary: &Path, enabled: bool)
                 "Run hey-boss browser-lab setup on this machine before enabling browser in fleet.yaml",
             ));
         }
+        #[cfg(target_os = "macos")]
         if marker.exists() {
             return Ok(());
         }
@@ -190,13 +195,21 @@ pub(crate) fn configure(home: &Path, state: &Path, binary: &Path, enabled: bool)
     {
         let unit = home.join(".config/systemd/user/hey-browser-lab.service");
         if enabled {
+            if !Path::new("/usr/bin/xvfb-run").is_file() || !Path::new("/usr/bin/xauth").is_file() {
+                return Err(io::Error::other("Install xvfb and xauth before enabling Browser Lab"));
+            }
             fs::create_dir_all(unit.parent().unwrap())?;
             let binary = binary
                 .to_string_lossy()
                 .replace('\\', "\\\\")
                 .replace('"', "\\\"")
                 .replace('%', "%%");
-            private(&unit, format!("[Unit]\nDescription=Hey Boss Browser Lab\n[Service]\nExecStart=\"{binary}\" browser-lab serve\nRestart=on-failure\nRestartSec=3\nKillMode=control-group\n[Install]\nWantedBy=default.target\n").as_bytes())?;
+            let scratch = root.join("scratch").to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%");
+            let contents = format!("[Unit]\nDescription=Hey Boss Browser Lab\n[Service]\nEnvironment=\"TMPDIR={scratch}\"\nExecStart=/usr/bin/xvfb-run --auto-servernum \"{binary}\" browser-lab serve\nRestart=on-failure\nRestartSec=3\nKillMode=control-group\n[Install]\nWantedBy=default.target\n");
+            if marker.exists() && fs::read_to_string(&unit).ok().as_deref() == Some(contents.as_str()) {
+                return Ok(());
+            }
+            private(&unit, contents.as_bytes())?;
             checked(user_bus::command("systemctl").args(["--user", "daemon-reload"]))?;
         }
         checked(user_bus::command("systemctl").args([
@@ -205,6 +218,9 @@ pub(crate) fn configure(home: &Path, state: &Path, binary: &Path, enabled: bool)
             "--now",
             "hey-browser-lab.service",
         ]))?;
+        if enabled && marker.exists() {
+            checked(user_bus::command("systemctl").args(["--user", "restart", "hey-browser-lab.service"]))?;
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -384,7 +400,11 @@ fn refresh() -> io::Result<()> {
     }
     setup()?;
     #[cfg(target_os = "linux")]
-    checked(user_bus::command("systemctl").args(["--user", "restart", "hey-browser-lab.service"]))?;
+    {
+        let home = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is missing"))?);
+        configure(&home, state, &std::env::current_exe()?, true)?;
+        checked(user_bus::command("systemctl").args(["--user", "restart", "hey-browser-lab.service"]))?;
+    }
     #[cfg(target_os = "macos")]
     checked(Command::new("launchctl").args([
         "kickstart",

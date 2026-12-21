@@ -52,7 +52,9 @@ export class LabBackend implements BrowserBackend {
 		await mkdir(scratch, { recursive: true, mode: 0o700 });
 		const browser = await engineTypes[engine]
 			.launch({
-				headless: true,
+				// Use the server's virtual display for Chromium's normal browser mode.
+				headless: !(process.platform === "linux" && process.env.DISPLAY &&
+					(engine === "chrome" || engine === "chromium")),
 				timeout: 20_000,
 				...(engine === "chrome" ? { channel: "chrome" } : {}),
 				// The automation profile disables ICC conversion; match ordinary Firefox.

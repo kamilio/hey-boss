@@ -11,7 +11,7 @@ Browser tab ── fleet connection ── dev box ── Browser Lab
 ```
 
 Run `hey-boss browser-lab setup` on machines that will run browsers. Bun is required;
-Linux also needs Playwright's browser system libraries. Enable the service in
+Linux also needs `xvfb`, `xauth`, and Playwright's browser system libraries. Enable the service in
 `~/.hey-boss/fleet.yaml` on the fleet supervisor:
 
 ```yaml
@@ -28,6 +28,8 @@ Keep the machine's existing workers and projects. `browser` defaults to false.
 systemd or launchd owns each enabled service. Run `hey-boss browser-lab doctor` on
 the server to verify Chromium, Firefox, WebKit, rendering, and reconnection.
 Chrome is also supported if installed separately. There is no Agent Browser dependency.
+On Linux, Chromium and Chrome use a private Xvfb display on their server. They run
+in normal headed mode without opening a client window or spoofing browser identity.
 
 `hey-boss browser-lab open --host devbox --engine chromium` creates a session.
 On that server, `hey-boss browser-lab connect SESSION` returns `wsEndpoint` and
