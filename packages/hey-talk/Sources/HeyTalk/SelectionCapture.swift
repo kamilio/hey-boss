@@ -98,7 +98,7 @@ final class SelectionCapture {
             let raw = SpeechAX.value(area, "AXURL")
             let url = (raw as? URL)?.absoluteString ?? raw as? String
             if let url {
-                if app.bundleIdentifier == "com.t3tools.t3code" {
+                if app.bundleIdentifier == "com.kamilio.kamilcode" {
                     let field = FocusedInput(app: app, element: area, window: window, document: url, composerLabel: nil)
                     if let project = field.projectButton?.name { source.append(project) }
                     source.append(FocusedInput.threadLink(url)?.absoluteString ?? url)

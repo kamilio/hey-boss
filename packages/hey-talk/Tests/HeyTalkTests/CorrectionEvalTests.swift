@@ -17,7 +17,7 @@ final class CorrectionEvalTests: XCTestCase {
         ] {
             var actions: [CorrectionAction] = []
             let _: CorrectionAction = try await withCheckedThrowingContinuation { continuation in
-                correction.correct(speech, vocabulary: [], app: { ["name": "T3 Code", "bundle_id": "com.t3tools.t3code", "thread": "Voice tools"] }, package: .t3, perform: { action, next in
+                correction.correct(speech, vocabulary: [], app: { ["name": "T3 Code", "bundle_id": "com.kamilio.kamilcode", "thread": "Voice tools"] }, package: .t3, perform: { action, next in
                     actions.append(action)
                     if action == .listThreads {
                         next(#"{"current_thread":"Voice tools","threads":[{"position":1,"title":"Voice tools","current":true},{"position":8,"title":"Publish Artifacts Publicly","current":false}]}"#)

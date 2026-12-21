@@ -7,7 +7,7 @@ final class T3ClipboardTests: XCTestCase {
     @MainActor
     func testLivePasteRestoresClipboardAndSkipsHistory() async throws {
         guard ProcessInfo.processInfo.environment["HEY_TALK_T3_CLIPBOARD_TEST"] == "1" else { throw XCTSkip("Requires a focused empty T3 scratch draft, Hey Talk, and Hey Clipboard") }
-        let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.t3tools.t3code").first)
+        let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.kamilio.kamilcode").first)
         app.activate()
         try await Task.sleep(nanoseconds: 200_000_000)
         let field = try XCTUnwrap(FocusedInput.read(app: app, forAuto: false))

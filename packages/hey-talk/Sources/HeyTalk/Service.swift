@@ -1006,7 +1006,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
         error = nil; captureReady = false; captureMilliseconds = 0
         self.paste = paste; self.pressEnter = pressEnter; transcriptionSource = "microphone"
         clearAutomatic()
-        automatic = focusedInput.map { AutoRecording(target: $0, followsFocus: $0.app.bundleIdentifier != "com.t3tools.t3code") }
+        automatic = focusedInput.map { AutoRecording(target: $0, followsFocus: $0.app.bundleIdentifier != "com.kamilio.kamilcode") }
         let keyboardApp = focusedInput?.app ?? FocusedInput.keyboardApp
         // The system-wide AX query can fail even while the front app exposes its
         // focused editor. Capture that destination; delivery still verifies keyboard ownership.
@@ -1014,7 +1014,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
         slackTeam = paste && correctionSettings.enabled ? SlackTools.route(target)?.pathComponents[2] : nil
         recordingHost = BrowserPage.host(in: target)
         targetName = target?.localizedName
-        if let target, (target.bundleIdentifier == "com.t3tools.t3code" && (paste || correctionSettings.enabled)) || (paste && (returnToField || correctionSettings.enabled)) {
+        if let target, (target.bundleIdentifier == "com.kamilio.kamilcode" && (paste || correctionSettings.enabled)) || (paste && (returnToField || correctionSettings.enabled)) {
             startingInput = focusedInput ?? FocusedInput.read(app: target, forAuto: false)
             if paste && returnToField { startingInput?.rememberCmuxTab() }
         } else { startingInput = nil }
@@ -1067,7 +1067,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
         updateRecordingOverlay()
         if self.correctionSettings.enabled, let target = self.target {
             let pid = target.processIdentifier
-            let isT3 = target.bundleIdentifier == "com.t3tools.t3code"
+            let isT3 = target.bundleIdentifier == "com.kamilio.kamilcode"
             self.recordingContext = Task.detached(priority: .userInitiated) { [startingInput = self.startingInput, visibleThread = self.visibleThread] in
                 guard !Task.isCancelled, FocusedInput.keyboardApp?.processIdentifier == pid,
                       !isT3 || startingInput?.isFocused() == true || visibleThread?.isCurrent(in: target) == true else { return (nil, 0) }
@@ -1156,7 +1156,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
         let target = self.target, host = recordingHost, automatic = autoTarget
         let visibleThread = self.visibleThread
         var field = (automatic ?? startingInput)?.resolvingDraftPromotion()
-        let needsField = target?.bundleIdentifier == "com.t3tools.t3code" || returnToField || automatic != nil
+        let needsField = target?.bundleIdentifier == "com.kamilio.kamilcode" || returnToField || automatic != nil
         let current = { self.session.generation == id && self.session.phase == .processing }
         func allowsSubmit() -> Bool {
             enterExceptions.shouldPressEnter(requested: pressEnter, bundleID: target?.bundleIdentifier, host: host) &&

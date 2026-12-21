@@ -27,7 +27,7 @@ final class CorrectionTests: XCTestCase {
     }
 
     func testT3ToolsAndAppIdentityAreScopedToTheDictationTarget() throws {
-        let app = ["name": "T3 Code", "bundle_id": "com.t3tools.t3code", "thread": "Voice tools"]
+        let app = ["name": "T3 Code", "bundle_id": "com.kamilio.kamilcode", "thread": "Voice tools"]
         for allowed in [false, true] {
             let request = try Correction.request(text: "Go to Publish Artifact", vocabulary: [], app: app, package: allowed ? .t3 : nil)
             let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])

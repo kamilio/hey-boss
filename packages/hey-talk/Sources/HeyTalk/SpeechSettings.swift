@@ -5,7 +5,7 @@ struct SpeechSettings {
     private let defaults: UserDefaults
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
     var enabled: Bool { defaults.object(forKey: "speechEnabled") as? Bool ?? true }
-    var bundleIDs: [String] { (defaults.stringArray(forKey: "speechApps") ?? ["com.t3tools.t3code"]).sorted() }
+    var bundleIDs: [String] { (defaults.stringArray(forKey: "speechApps") ?? ["com.kamilio.kamilcode"]).sorted() }
     func allows(_ bundleID: String) -> Bool { enabled && bundleIDs.contains(bundleID) }
     var json: [String: Any] { ["enabled": enabled, "apps": bundleIDs] }
     static func validate(_ args: [String]) throws {

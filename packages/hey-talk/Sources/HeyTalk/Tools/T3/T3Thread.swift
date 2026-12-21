@@ -5,7 +5,7 @@ struct VisibleT3Thread {
     let link: URL
 
     static func read(_ app: NSRunningApplication?) -> Self? {
-        guard let app, app.bundleIdentifier == "com.t3tools.t3code",
+        guard let app, app.bundleIdentifier == "com.kamilio.kamilcode",
               let window = ConversationContext.focusedWindow(app),
               let page = BrowserPage.page(in: window, deadline: ProcessInfo.processInfo.systemUptime + 0.1),
               let link = FocusedInput.threadLink(page.url.absoluteString) else { return nil }
@@ -29,7 +29,7 @@ struct T3ThreadRow {
 
 extension FocusedInput {
     var canUseThreadActions: Bool {
-        app.bundleIdentifier == "com.t3tools.t3code" && composerLabel != nil &&
+        app.bundleIdentifier == "com.kamilio.kamilcode" && composerLabel != nil &&
             document.flatMap(Self.threadLink) != nil
     }
 

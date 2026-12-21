@@ -6,7 +6,7 @@ final class T3NewThreadTests: XCTestCase {
     @MainActor
     func testLiveFollowUpGoesIntoNewComposer() async throws {
         guard ProcessInfo.processInfo.environment["HEY_TALK_T3_NEW_TEST"] == "1" else { throw XCTSkip("Requires a focused T3 thread") }
-        let field = try XCTUnwrap(FocusedInput.current(bundleIDs: ["com.t3tools.t3code"]))
+        let field = try XCTUnwrap(FocusedInput.current(bundleIDs: ["com.kamilio.kamilcode"]))
         let oldLink = try XCTUnwrap(field.document.flatMap(FocusedInput.threadLink))
         defer { NSWorkspace.shared.open(oldLink) }
         let correction = Correction()
@@ -23,7 +23,7 @@ final class T3NewThreadTests: XCTestCase {
         await fulfillment(of: [done], timeout: 5)
         for _ in 0..<30 {
             try await Task.sleep(nanoseconds: 50_000_000)
-            if let draft = FocusedInput.current(bundleIDs: ["com.t3tools.t3code"]), draft.document?.hasPrefix("t3code://app/#/draft/") == true,
+            if let draft = FocusedInput.current(bundleIDs: ["com.kamilio.kamilcode"]), draft.document?.hasPrefix("t3code://app/#/draft/") == true,
                SpeechAX.string(draft.element, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines) == text {
                 // Undo just the test paste before returning to the source thread.
                 _ = Paste.post(6, flags: .maskCommand, to: draft.app.processIdentifier)
@@ -37,7 +37,7 @@ final class T3NewThreadTests: XCTestCase {
     @MainActor
     func testLiveNewThreadLeavesDraftAndClipboardAlone() async throws {
         guard ProcessInfo.processInfo.environment["HEY_TALK_T3_NEW_TEST"] == "1" else { throw XCTSkip("Requires a focused T3 thread") }
-        let field = try XCTUnwrap(FocusedInput.current(bundleIDs: ["com.t3tools.t3code"]))
+        let field = try XCTUnwrap(FocusedInput.current(bundleIDs: ["com.kamilio.kamilcode"]))
         let oldLink = try XCTUnwrap(field.document.flatMap(FocusedInput.threadLink))
         defer { NSWorkspace.shared.open(oldLink) }
         let project = ProcessInfo.processInfo.environment["HEY_TALK_T3_PROJECT"]
@@ -56,7 +56,7 @@ final class T3NewThreadTests: XCTestCase {
         await fulfillment(of: [done], timeout: 5)
         for _ in 0..<40 {
             try await Task.sleep(nanoseconds: 50_000_000)
-            if let fresh = FocusedInput.current(bundleIDs: ["com.t3tools.t3code"]), fresh.document?.hasPrefix("t3code://app/#/draft/") == true,
+            if let fresh = FocusedInput.current(bundleIDs: ["com.kamilio.kamilcode"]), fresh.document?.hasPrefix("t3code://app/#/draft/") == true,
                fresh.composerLabel != nil {
                 XCTAssertEqual(SpeechAX.string(fresh.element, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines), "")
                 XCTAssertEqual(fresh.projectButton?.name, expectedProject)

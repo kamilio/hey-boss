@@ -8,7 +8,7 @@ struct AutoDictationSettings {
         get { defaults.bool(forKey: "autoDictation") }
         nonmutating set { defaults.set(newValue, forKey: "autoDictation") }
     }
-    var bundleIDs: [String] { (defaults.stringArray(forKey: "autoDictationApps") ?? ["com.t3tools.t3code"]).sorted() }
+    var bundleIDs: [String] { (defaults.stringArray(forKey: "autoDictationApps") ?? ["com.kamilio.kamilcode"]).sorted() }
     var json: [String: Any] { ["enabled": enabled, "apps": bundleIDs] }
 
     static func validate(_ arguments: [String]) throws {
@@ -77,7 +77,7 @@ struct FocusedInput: Equatable {
     var cmuxTab: AXUIElement?
 
     var returnInstruction: String {
-        if app.bundleIdentifier == "com.t3tools.t3code", let label = composerLabel, label.hasPrefix("Message ") { return "Focus \(label.dropFirst(8)) in T3" }
+        if app.bundleIdentifier == "com.kamilio.kamilcode", let label = composerLabel, label.hasPrefix("Message ") { return "Focus \(label.dropFirst(8)) in T3" }
         return "Focus the original field in \(app.localizedName ?? "the original app")"
     }
 
@@ -124,7 +124,7 @@ struct FocusedInput: Equatable {
     static func isEligible(bundleID: String, role: String, subrole: String?, enabled: Bool, editable: Bool, label: String, forAuto: Bool) -> Bool {
         guard enabled, editable, subrole != "AXSecureTextField", ["AXTextField", "AXTextArea"].contains(role) else { return false }
         // T3's search, rename, and settings fields must not open the microphone.
-        return !forAuto || bundleID != "com.t3tools.t3code" || (role == "AXTextArea" && isMessageLabel(label))
+        return !forAuto || bundleID != "com.kamilio.kamilcode" || (role == "AXTextArea" && isMessageLabel(label))
     }
     // Nonactivating panels can own the keyboard while their host app is in the background.
     static var keyboardApp: NSRunningApplication? {
@@ -138,7 +138,7 @@ struct FocusedInput: Equatable {
         guard AXIsProcessTrusted(), let bundleID = app.bundleIdentifier else { return nil }
         let application = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(application, 0.1)
-        if !forAuto && ["com.t3tools.t3code", "com.tinyspeck.slackmacgap"].contains(bundleID) {
+        if !forAuto && ["com.kamilio.kamilcode", "com.tinyspeck.slackmacgap"].contains(bundleID) {
             AXUIElementSetAttributeValue(application, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }
         guard let field = axElement(application, kAXFocusedUIElementAttribute) else { return nil }
@@ -186,7 +186,7 @@ struct FocusedInput: Equatable {
                   destination != route || (window != nil && !label.isEmpty) else { return nil }
             document = destination
         }
-        let t3 = bundleID == "com.t3tools.t3code"
+        let t3 = bundleID == "com.kamilio.kamilcode"
         guard !t3 || (window != nil && document?.isEmpty == false) else { return nil }
         let composer = slack || (t3 && role == "AXTextArea" && classes.contains("composer-tiptap"))
         return Self(app: app, element: field, window: window, document: document, composerLabel: composer && !label.isEmpty ? label : nil)
@@ -272,7 +272,7 @@ struct FocusedInput: Equatable {
         if isFocused() { return }
         guard composerLabel != nil, let document, let bundle = app.bundleURL else { return }
         // A slow editor mount only needs focus retries, not repeated navigation.
-        if app.bundleIdentifier == "com.t3tools.t3code",
+        if app.bundleIdentifier == "com.kamilio.kamilcode",
            BrowserPage.page(in: window, deadline: ProcessInfo.processInfo.systemUptime + 0.12)?.url.absoluteString == document { return }
         let link = app.bundleIdentifier == "com.tinyspeck.slackmacgap" && document.hasPrefix("slack://channel?")
             ? URL(string: document) : Self.composerLink(document)

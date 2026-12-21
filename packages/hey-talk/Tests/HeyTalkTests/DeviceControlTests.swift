@@ -28,7 +28,7 @@ final class DeviceControlTests: XCTestCase {
         let settings = AutoDictationSettings(defaults: defaults)
         try settings.command(["toggle"])
         XCTAssertTrue(settings.enabled)
-        XCTAssertEqual(settings.bundleIDs, ["com.t3tools.t3code"])
+        XCTAssertEqual(settings.bundleIDs, ["com.kamilio.kamilcode"])
         try settings.command(["toggle"])
         XCTAssertFalse(settings.enabled)
         XCTAssertThrowsError(try settings.command(["toggle", "extra"]))

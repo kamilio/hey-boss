@@ -10,14 +10,14 @@ final class AutoDictationTests: XCTestCase {
             throw XCTSkip("Requires a focused T3 composer and a failing system AX focus query")
         }
         guard FocusedInput.keyboardApp == nil,
-              let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == "com.t3tools.t3code" else {
+              let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier == "com.kamilio.kamilcode" else {
             throw XCTSkip("System focus must be unavailable while T3 is frontmost")
         }
         let monitor = InputFocusMonitor()
-        monitor.start(bundleIDs: ["com.t3tools.t3code"])
+        monitor.start(bundleIDs: ["com.kamilio.kamilcode"])
         defer { monitor.stop() }
         let input = try XCTUnwrap(FocusedInput.read(app: app))
-        XCTAssertEqual(FocusedInput.current(bundleIDs: ["com.t3tools.t3code"]), input)
+        XCTAssertEqual(FocusedInput.current(bundleIDs: ["com.kamilio.kamilcode"]), input)
         XCTAssertNil(FocusedInput.current(bundleIDs: []))
         XCTAssertEqual(monitor.current, input)
         XCTAssertFalse(input.isFocused(), "Delivery must still require confirmed keyboard ownership")
@@ -29,17 +29,17 @@ final class AutoDictationTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = AutoDictationSettings(defaults: defaults)
         XCTAssertFalse(settings.enabled)
-        XCTAssertEqual(settings.bundleIDs, ["com.t3tools.t3code"])
+        XCTAssertEqual(settings.bundleIDs, ["com.kamilio.kamilcode"])
         try settings.command(["on"])
         try settings.command(["add", "com.example.Editor"])
         try settings.command(["add", "com.example.Editor"])
         let reloaded = AutoDictationSettings(defaults: UserDefaults(suiteName: suite)!)
         XCTAssertTrue(reloaded.enabled)
-        XCTAssertEqual(reloaded.bundleIDs, ["com.example.Editor", "com.t3tools.t3code"])
+        XCTAssertEqual(reloaded.bundleIDs, ["com.example.Editor", "com.kamilio.kamilcode"])
         for args in [["add"], ["on", "extra"], ["add", "bad id"], ["reset"]] {
             XCTAssertThrowsError(try settings.command(args))
         }
-        try settings.command(["remove", "com.t3tools.t3code"])
+        try settings.command(["remove", "com.kamilio.kamilcode"])
         try settings.command(["off"])
         XCTAssertFalse(reloaded.enabled)
         XCTAssertEqual(reloaded.bundleIDs, ["com.example.Editor"])
@@ -177,7 +177,7 @@ final class AutoDictationTests: XCTestCase {
     @MainActor
     func testLiveReturnToDraftAfterSwitchingThreads() async throws {
         guard ProcessInfo.processInfo.environment["HEY_TALK_RETURN_DRAFT_TEST"] == "1" else { throw XCTSkip("Requires a focused saved T3 thread") }
-        let initial = try XCTUnwrap(FocusedInput.current(bundleIDs: ["com.t3tools.t3code"]))
+        let initial = try XCTUnwrap(FocusedInput.current(bundleIDs: ["com.kamilio.kamilcode"]))
         let back = try XCTUnwrap(initial.document.flatMap(FocusedInput.composerLink))
         defer { NSWorkspace.shared.open(back) }
         if !initial.canUseThreadActions {
@@ -187,7 +187,7 @@ final class AutoDictationTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(50))
             }
         }
-        let start = try XCTUnwrap(FocusedInput.current(bundleIDs: ["com.t3tools.t3code"]))
+        let start = try XCTUnwrap(FocusedInput.current(bundleIDs: ["com.kamilio.kamilcode"]))
         let startLink = try XCTUnwrap(start.document.flatMap(FocusedInput.threadLink))
         let opened = await start.openNewThread(project: nil, isCurrent: { true })
         let draft = try XCTUnwrap(opened)
@@ -266,7 +266,7 @@ final class AutoDictationTests: XCTestCase {
 
     func testOnlyEditableNonSecureInputsQualifyAndT3SearchDoesNot() {
         func qualifies(_ role: String = "AXTextArea", subrole: String? = nil, enabled: Bool = true,
-                       editable: Bool = true, label: String = "Message", app: String = "com.t3tools.t3code", forAuto: Bool = true) -> Bool {
+                       editable: Bool = true, label: String = "Message", app: String = "com.kamilio.kamilcode", forAuto: Bool = true) -> Bool {
             FocusedInput.isEligible(bundleID: app, role: role, subrole: subrole, enabled: enabled, editable: editable, label: label, forAuto: forAuto)
         }
         XCTAssertTrue(qualifies())

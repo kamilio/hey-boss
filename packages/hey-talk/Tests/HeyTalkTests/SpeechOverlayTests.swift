@@ -108,7 +108,7 @@ final class SpeechOverlayTests: XCTestCase {
         raw.addAttribute(NSAttributedString.Key("AXFont"), value: ["AXFontSize": 14, "AXFontBold": true], range: NSRange(location: 6, length: 4))
         raw.addAttribute(NSAttributedString.Key("AXFont"), value: ["AXFontSize": 13, "AXFontName": "Menlo-Regular"], range: NSRange(location: 11, length: 4))
         raw.addAttribute(NSAttributedString.Key("AXForegroundColor"), value: NSColor.systemBlue.cgColor, range: NSRange(location: 16, length: 4))
-        let target = SpeechTarget(text: raw.string, frame: CGRect(x: 200, y: 200, width: 600, height: 80), point: CGPoint(x: 210, y: 210), pid: 1, bundleID: "com.t3tools.t3code", source: "paragraph", attributed: raw)
+        let target = SpeechTarget(text: raw.string, frame: CGRect(x: 200, y: 200, width: 600, height: 80), point: CGPoint(x: 210, y: 210), pid: 1, bundleID: "com.kamilio.kamilcode", source: "paragraph", attributed: raw)
         let view = SpeechOverlay()
         defer { view.hide() }
         view.show(target: target, state: .playing, rate: 1, fraction: 0.1, error: nil)

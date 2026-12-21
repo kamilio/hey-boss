@@ -33,7 +33,7 @@ enum CatchUpSource: Equatable {
             throw TalkError("Focus a T3 or Slack conversation and allow Hey Talk Accessibility access.")
         }
         switch app.bundleIdentifier {
-        case "com.t3tools.t3code":
+        case "com.kamilio.kamilcode":
             let document = FocusedInput.read(app: app, forAuto: false)?.document ??
                 BrowserPage.page(in: window, deadline: ProcessInfo.processInfo.systemUptime + 0.4)?.url.absoluteString
             if let document, let source = try? thread(document) { return source }

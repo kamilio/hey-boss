@@ -10,9 +10,9 @@ final class SpeechTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = SpeechSettings(defaults: defaults)
         XCTAssertTrue(settings.enabled)
-        XCTAssertEqual(settings.bundleIDs, ["com.t3tools.t3code"])
+        XCTAssertEqual(settings.bundleIDs, ["com.kamilio.kamilcode"])
         XCTAssertFalse(settings.allows("com.apple.Safari"))
-        try settings.command(["remove", "com.t3tools.t3code"])
+        try settings.command(["remove", "com.kamilio.kamilcode"])
         XCTAssertEqual(SpeechSettings(defaults: defaults).bundleIDs, [])
         try settings.command(["add", "com.example.Reader"])
         try settings.command(["add", "com.example.Reader"])

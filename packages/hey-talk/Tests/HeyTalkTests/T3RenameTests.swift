@@ -6,7 +6,7 @@ final class T3RenameTests: XCTestCase {
     @MainActor
     func testLiveRenameKeepsTheComposerDraft() async throws {
         guard ProcessInfo.processInfo.environment["HEY_TALK_T3_TEST"] == "1" else { throw XCTSkip("Requires a focused T3 thread") }
-        let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.t3tools.t3code").first)
+        let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.kamilio.kamilcode").first)
         app.activate(options: [])
         try await Task.sleep(nanoseconds: 150_000_000)
         let field = try XCTUnwrap(FocusedInput.read(app: app, forAuto: false))

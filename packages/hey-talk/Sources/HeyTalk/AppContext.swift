@@ -47,7 +47,7 @@ enum AppContext {
         }
         let bundle = running?.bundleIdentifier
         let isCmux = bundle == "com.cmuxterm.app"
-        let conversationOnly = bundle == "com.t3tools.t3code" || bundle == "com.tinyspeck.slackmacgap"
+        let conversationOnly = bundle == "com.kamilio.kamilcode" || bundle == "com.tinyspeck.slackmacgap"
         return visibleText(in: window, viewport: viewport, deadline: deadline, conversationOnly: conversationOnly, focusedInput: focused) { element, name in
             if name == "AXFrame" { return frame(element) }
             // cmux/Ghostty exposes the rendered viewport as AXValue, not an editor draft.

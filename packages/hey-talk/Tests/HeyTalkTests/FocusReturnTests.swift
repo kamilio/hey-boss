@@ -8,7 +8,7 @@ final class FocusReturnTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["HEY_TALK_FOCUS_TEST"] == "1" else { throw XCTSkip("Requires T3 with a focused composer and Accessibility") }
         _ = NSApplication.shared
         if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
-        let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.t3tools.t3code").first)
+        let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.kamilio.kamilcode").first)
         app.activate()
         for _ in 0..<20 {
             if app.isActive { break }

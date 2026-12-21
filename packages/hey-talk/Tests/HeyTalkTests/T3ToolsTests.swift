@@ -8,7 +8,7 @@ final class T3ToolsTests: XCTestCase {
     func testLiveVisibleThreadTarget() throws {
         guard ProcessInfo.processInfo.environment["HEY_TALK_T3_WINDOW_TEST"] == "1" else { throw XCTSkip("Requires a visible T3 thread") }
         _ = NSApplication.shared
-        let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.t3tools.t3code").first)
+        let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.kamilio.kamilcode").first)
         let thread = try XCTUnwrap(VisibleT3Thread.read(app))
         XCTAssertEqual(thread.isCurrent(in: app), FocusedInput.keyboardApp == app)
         let other = thread.link.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
@@ -26,7 +26,7 @@ final class T3ToolsTests: XCTestCase {
             XCTAssertEqual(status["escape_registered"] as? Bool, false, "T3 must own its navigation keys")
         }
         try checkVoice()
-        let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.t3tools.t3code").first)
+        let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.kamilio.kamilcode").first)
         app.activate(options: [])
         try await Task.sleep(for: .milliseconds(200))
         let field = try XCTUnwrap(FocusedInput.read(app: app, forAuto: false))
@@ -41,7 +41,7 @@ final class T3ToolsTests: XCTestCase {
     @MainActor
     func testLiveNavigationPreservesDraftAndClipboard() async throws {
         guard ProcessInfo.processInfo.environment["HEY_TALK_T3_TOOLS_TEST"] == "1" else { throw XCTSkip("Requires a focused T3 thread with Auto off") }
-        let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.t3tools.t3code").first)
+        let app = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.kamilio.kamilcode").first)
         app.activate(options: [])
         try await Task.sleep(nanoseconds: 150_000_000)
         let field = try XCTUnwrap(FocusedInput.read(app: app, forAuto: false))
