@@ -384,6 +384,7 @@ fn source_id() -> String {
         include_bytes!("../packages/hey-browser-lab/src/server.ts").as_slice(),
         include_bytes!("../packages/hey-browser-lab/src/backend.ts").as_slice(),
         include_bytes!("../packages/hey-browser-lab/src/protocol.ts").as_slice(),
+        include_bytes!("../packages/hey-browser-lab/src/doctor.ts").as_slice(),
     ] {
         hash.update(bytes);
     }

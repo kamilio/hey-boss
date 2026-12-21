@@ -16,6 +16,7 @@ for(const [engine,type] of Object.entries({chromium,firefox,webkit})) {
     const client=await type.connect(info.wsEndpoint,{headers});
     try {
       const page=client.contexts()[0].pages()[0];
+      await page.goto("https://example.com",{waitUntil:"domcontentloaded",timeout:20_000});
       await page.setContent("<h1>Browser Lab ready</h1>");
       if (await page.locator("h1").textContent()!=="Browser Lab ready") throw Error("Browser content mismatch");
       if (!(await page.screenshot()).length) throw Error("Browser rendering failed");
@@ -24,6 +25,6 @@ for(const [engine,type] of Object.entries({chromium,firefox,webkit})) {
     try {
       if (await again.contexts()[0].pages()[0].locator("h1").textContent()!=="Browser Lab ready") throw Error("Session did not survive disconnect");
     } finally {await again.close();}
-    console.log(JSON.stringify({engine,version:info.version,playwright:info.playwrightVersion,ready:true}));
+    console.log(JSON.stringify({engine,version:info.version,playwright:info.playwrightVersion,https:true,ready:true}));
   } finally {await call(`/sessions/${session.id}`,"DELETE");}
 }

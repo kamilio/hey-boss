@@ -26,7 +26,7 @@ machines:
 
 Keep the machine's existing workers and projects. `browser` defaults to false.
 systemd or launchd owns each enabled service. Run `hey-boss browser-lab doctor` on
-the server to verify Chromium, Firefox, WebKit, rendering, and reconnection.
+the server to verify Chromium, Firefox, WebKit, HTTPS, rendering, and reconnection.
 Chrome is also supported if installed separately. There is no Agent Browser dependency.
 On Linux, Chromium and Chrome use a private Xvfb display on their server. They run
 in normal headed mode without opening a client window or spoofing browser identity.
