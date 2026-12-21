@@ -357,11 +357,44 @@ impl Supervisor {
         }
         Ok(result)
     }
+    fn browser_request(&self, request: &Value) -> Result<Value> {
+        if request["action"] == "list" {
+            let config = configuration::load(&self.ctx)?;
+            let hosts: Vec<_> = config["runtime"]["machines"].as_object().into_iter().flatten()
+                .filter(|(_,machine)| machine["browser"] == true).map(|(host,_)|host.clone()).collect();
+            let machines = std::thread::scope(|scope| {
+                let work: Vec<_> = hosts.iter().map(|host|scope.spawn(move || {
+                    let result = self.browser_request(&json!({"kind":"browser","host":host,"path":"/sessions"}));
+                    match result {
+                        Ok(result) if result["status"] == 200 => json!({"host":host,"available":true,"sessions":result["body"]["sessions"],"engines":result["body"]["engines"]}),
+                        Ok(result) => json!({"host":host,"available":false,"error":result["body"]["error"]}),
+                        Err(error) => json!({"host":host,"available":false,"error":error.to_string()}),
+                    }
+                })).collect();
+                work.into_iter().map(|thread|thread.join().unwrap()).collect::<Vec<_>>()
+            });
+            return Ok(json!({"ok":true,"machines":machines}));
+        }
+        let host = request["host"].as_str().ok_or_else(||invalid("Missing Browser Lab host"))?;
+        if !super::browser::enabled(&self.ctx,host)? { return Err(invalid("Browser Lab is not enabled on this machine")); }
+        if host == "local" { return Ok(crate::browser_lab::request(&self.ctx.state,request)?); }
+        let machine = self.machine(host);
+        if machine["state"] != "connected" || machine["browser_v1"] != true {
+            return Err(invalid("Browser Lab machine is disconnected or needs an upgrade"));
+        }
+        let mut message = request.clone();
+        message["node_id"] = machine["node"].clone();
+        self.remote_request(host,message)
+    }
     fn remote_request(&self, host: &str, mut message: Value) -> Result<Value> {
+        let timeout = if message["kind"] == "browser" {40} else {10};
         let identifier = id()?;
         let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut state = self.state.lock().unwrap();
+            if message["kind"] == "browser" && state.machines.get(host).is_none_or(|machine|machine["node"] != message["node_id"] || machine["state"] != "connected" || machine["browser_v1"] != true) {
+                return Err(invalid("Browser Lab machine changed before dispatch; nothing was sent"));
+            }
             if message["kind"] == "agent_session"
                 && (message["node_id"].as_str().is_none()
                     || state.machines.get(host).is_none_or(|machine| {
@@ -389,7 +422,7 @@ impl Supervisor {
                 .insert(identifier.clone(), (host.to_owned(), tx));
         }
         let result = rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(timeout))
             .map_err(|_| invalid("This device did not respond. Try again when it reconnects."));
         self.state.lock().unwrap().waiters.remove(&identifier);
         result
@@ -1137,7 +1170,7 @@ impl Supervisor {
                                 handled = true;
                                 return Ok(None);
                             }
-                            if message["kind"] == "agent_session" {
+                            if matches!(message["kind"].as_str(),Some("agent_session" | "browser")) {
                                 control_replies.remote_reply(&reply_host, message);
                                 handled = true;
                                 return Ok(None);
@@ -1292,11 +1325,12 @@ impl Supervisor {
             &self.configured(host, &json!([]))?,
         )?;
         let mut projects = super::projects::desired(&self.ctx, host)?;
+        let mut browser = super::browser::enabled(&self.ctx, host)?;
         let mut revision = super::projects::revision(&self.ctx.node, &workers, &projects);
         // Publishing connected permits utility requests immediately. Their
         // replies must already bypass a blocked synchronization handler.
         peer.set(node.to_owned()).unwrap();
-        self.update(host,json!({"agent_sessions_v1":hello["capabilities"]["agent_sessions_v1"],"utils_v1":hello["capabilities"]["utils_v1"],"node":node,"hostname":hello["hostname"],"state":"connected","role":"agent","heartbeat":now(),"build":hello["build"],"installed_build":null,"project_checkouts":hello["project_checkouts"],"workers":hello["workers"],"chief_ownership":hello["chief_ownership"],"desired_workers":workers,"desired_revision":revision,"applied_revision":hello["revision"],"pending":hello.get("pending").unwrap_or(&json!(0)),"database_errors":{},"error":null}))?;
+        self.update(host,json!({"browser_v1":hello["capabilities"]["browser_v1"],"agent_sessions_v1":hello["capabilities"]["agent_sessions_v1"],"utils_v1":hello["capabilities"]["utils_v1"],"node":node,"hostname":hello["hostname"],"state":"connected","role":"agent","heartbeat":now(),"build":hello["build"],"installed_build":null,"project_checkouts":hello["project_checkouts"],"workers":hello["workers"],"chief_ownership":hello["chief_ownership"],"desired_workers":workers,"desired_revision":revision,"applied_revision":hello["revision"],"pending":hello.get("pending").unwrap_or(&json!(0)),"database_errors":{},"error":null}))?;
         self.event(host, "connected", "Companion connected");
         let github = if hello["capabilities"]["github_reads_v1"] == true {
             Some(super::github_reads::Backend::new(hey_gh::ApiClient::new(
@@ -1307,7 +1341,7 @@ impl Supervisor {
         };
         send(
             &mut *input.lock().unwrap(),
-            json!({"kind":"configure","worker_history_v1":incremental_history,"project_retries":self.machine(host)["project_retries"],"declarative":configuration::is_yaml(&self.ctx.desired),"capabilities":authority::capabilities(),"build":Context::running_build(),"controller":self.ctx.node,"revision":revision,"workers":workers,"projects":projects,"configuration_receipts":control::configuration_receipts(&hello["local_config"])}),
+            json!({"kind":"configure","browser":browser,"worker_history_v1":incremental_history,"project_retries":self.machine(host)["project_retries"],"declarative":configuration::is_yaml(&self.ctx.desired),"capabilities":authority::capabilities(),"build":Context::running_build(),"controller":self.ctx.node,"revision":revision,"workers":workers,"projects":projects,"configuration_receipts":control::configuration_receipts(&hello["local_config"])}),
         )?;
         let mut peer_sync_revision = Value::Null;
         let mut last_ping = Instant::now() - Duration::from_secs(5);
@@ -1499,7 +1533,8 @@ impl Supervisor {
                     let current_projects = super::projects::desired(&self.ctx, host)?;
                     let updated =
                         super::projects::revision(&self.ctx.node, &current, &current_projects);
-                    if updated != revision
+                    let current_browser = super::browser::enabled(&self.ctx, host)?;
+                    if current_browser != browser || updated != revision
                         || self.machine(host)["project_retries"]
                             .as_object()
                             .is_some_and(|r| !r.is_empty())
@@ -1509,12 +1544,13 @@ impl Supervisor {
                             .as_array()
                             .is_some_and(|changes| !changes.is_empty())
                     {
+                        browser = current_browser;
                         workers = current;
                         projects = current_projects;
                         revision = updated;
                         send(
                             &mut *input.lock().unwrap(),
-                            json!({"kind":"configure","worker_history_v1":incremental_history,"project_retries":self.machine(host)["project_retries"],"declarative":configuration::is_yaml(&self.ctx.desired),"capabilities":authority::capabilities(),"build":Context::running_build(),"controller":self.ctx.node,"revision":revision,"workers":workers,"projects":projects,"configuration_receipts":control::configuration_receipts(&message["local_config"])}),
+                            json!({"kind":"configure","browser":browser,"worker_history_v1":incremental_history,"project_retries":self.machine(host)["project_retries"],"declarative":configuration::is_yaml(&self.ctx.desired),"capabilities":authority::capabilities(),"build":Context::running_build(),"controller":self.ctx.node,"revision":revision,"workers":workers,"projects":projects,"configuration_receipts":control::configuration_receipts(&message["local_config"])}),
                         )?;
                         self.update(
                             host,
@@ -1689,6 +1725,8 @@ impl Supervisor {
         // Configuration failures are recoverable; an incompatible store is not.
         drop(crate::issues::Store::open(&self.ctx.path)?);
         let hosts = self.ctx.inventory()?;
+        let browser_error = crate::browser_lab::configure(&self.ctx.home,&self.ctx.state,&self.ctx.binary,super::browser::enabled(&self.ctx,"local")?).err().map(|e|e.to_string());
+        self.update("local",json!({"browser_error":browser_error}))?;
         let secrets_error = crate::secrets::sync_machines(&self.ctx.path, &[])
             .err()
             .map(|e| e.to_string());
@@ -1960,6 +1998,7 @@ impl Supervisor {
 
     fn authoritative(&self, value: &Value) -> crate::issues::Result<Value> {
         match value["kind"].as_str() {
+            Some("browser") => self.browser_request(value).map_err(|e|crate::issues::Error::new("browser_unavailable",e.to_string())),
             Some("agent_session") => self.agent_session(value).map_err(|e| {
                 e.downcast_ref::<crate::issues::Error>()
                     .cloned()
@@ -2079,6 +2118,7 @@ impl Supervisor {
             Some("status") => self.status_request(&request),
             Some("overview") => self.overview(),
             Some("conversation" | "takeover") => self.conversation(&request),
+            Some("browser") => self.browser_request(&request),
             Some("agent_session") => self.agent_session(&request),
             Some("broadcast") => self.broadcast(&request),
             Some("signal") => self.signal(&request),
@@ -2321,6 +2361,39 @@ fn configuration_base_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_routes_to_owning_peer_and_reports_unavailable_servers() {
+        let (_directory,mut app)=test_supervisor();
+        app.ctx.desired=app.ctx.state.join("fleet.yaml");
+        std::fs::write(&app.ctx.desired,"machines: {local: {}, dev: {browser: true}, offline: {browser: true}}\n").unwrap();
+        let (outgoing,incoming)=mpsc::sync_channel(4);
+        {
+            let mut state=app.state.lock().unwrap();
+            state.machines.insert("dev".into(),json!({"node":"dev-node","state":"connected","browser_v1":true}));
+            state.connections.insert("dev".into(),(1,outgoing));
+        }
+        let app=Arc::new(app);
+        assert!(app.browser_request(&json!({"kind":"browser","host":"local","path":"/sessions"})).is_err());
+        let client=app.clone();
+        let request=std::thread::spawn(move||client.browser_request(&json!({"kind":"browser","host":"dev","path":"/sessions","method":"POST","body":{"engine":"webkit"}})));
+        let message=incoming.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(message["node_id"],"dev-node");
+        assert_eq!(message["body"]["engine"],"webkit");
+        app.remote_reply("offline",&json!({"id":message["id"],"result":{"ok":true}}));
+        assert!(!request.is_finished());
+        app.remote_reply("dev",&json!({"id":message["id"],"result":{"ok":true,"status":201,"body":{"id":"browser-on-dev"}}}));
+        assert_eq!(request.join().unwrap().unwrap()["body"]["id"],"browser-on-dev");
+        let client=app.clone();
+        let list=std::thread::spawn(move||client.browser_request(&json!({"kind":"browser","action":"list"})));
+        let message=incoming.recv_timeout(Duration::from_secs(2)).unwrap();
+        app.remote_reply("dev",&json!({"id":message["id"],"result":{"ok":true,"status":200,"body":{"sessions":[{"id":"browser-on-dev"}],"engines":["webkit"]}}}));
+        let list=list.join().unwrap().unwrap();
+        assert_eq!(list["machines"].as_array().unwrap().len(),2);
+        assert_eq!(list["machines"][0]["host"],"dev");
+        assert_eq!(list["machines"][0]["sessions"][0]["id"],"browser-on-dev");
+        assert_eq!(list["machines"][1]["available"],false);
+    }
 
     #[test]
     fn agent_sessions_route_by_machine_without_worker_capacity() {

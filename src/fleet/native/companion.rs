@@ -249,6 +249,7 @@ impl Incoming {
     ) -> Self {
         // Session controls must not wait for filesystem discovery or replica
         // writes. Both queues remain bounded independently of bulk transfers.
+        let browsers = sessions.as_ref().map(|ctx| super::browser::queue(ctx.clone(),output.clone()));
         let sessions = sessions.map(|ctx| {
             let queue = || {
                 let (commands, incoming) = mpsc::sync_channel::<Value>(2);
@@ -308,6 +309,12 @@ impl Incoming {
                     }
                 });
                 if let Ok(Some(message)) = &frame {
+                    if message["kind"] == "browser" {
+                        if !browsers.as_ref().is_some_and(|queue| queue.try_send(message.clone()).is_ok()) {
+                            let _ = send(&mut *output.lock().unwrap(), json!({"kind":"browser","id":message["id"],"result":{"ok":false,"error":"Browser Lab request queue is busy"}}));
+                        }
+                        continue;
+                    }
                     if message["kind"] == "agent_session" {
                         let queued = sessions.as_ref().is_some_and(|(controls, discovery)| {
                             let commands = if matches!(
@@ -490,7 +497,7 @@ pub(super) fn stdio(ctx: Context, startup: super::handshake::Progress) -> Result
     let mut incremental_history = false;
     startup.phase("snapshot");
     let chief_ownership = crate::chief_ownership::read(&db)?;
-    let hello = json!({"kind":"hello","secrets_identity":crate::secrets::open_at(&ctx.path).and_then(|s| s.enrollment()).ok(),"capabilities":{"agent_sessions_v1":true,"peer_sync_v1":true,"distributed_v1":true,"utils_v1":true,"worker_history_v1":true,"job_execution":true,"pull_gzip_chunks":true,"issue_archives":true,"github_reads_v1":github.is_some()},"node":ctx.node,"hostname":crate::issues::identity::host(),"build":Context::running_build(),"projects":replica::rows(&db,"SELECT * FROM projects",&[])?,"local_config":local_config(&ctx)?,"chief_ownership":chief_ownership,"project_checkouts":super::projects::resolved(&ctx)?,"workers":workers,"cursor":replica::state_get(&db,"cursor",Value::Null)?,"revision":replica::state_get(&db,"revision",Value::Null)?,"pending":count(&db,"fleet_outbox")?});
+    let hello = json!({"kind":"hello","secrets_identity":crate::secrets::open_at(&ctx.path).and_then(|s| s.enrollment()).ok(),"capabilities":{"browser_v1":true,"agent_sessions_v1":true,"peer_sync_v1":true,"distributed_v1":true,"utils_v1":true,"worker_history_v1":true,"job_execution":true,"pull_gzip_chunks":true,"issue_archives":true,"github_reads_v1":github.is_some()},"node":ctx.node,"hostname":crate::issues::identity::host(),"build":Context::running_build(),"projects":replica::rows(&db,"SELECT * FROM projects",&[])?,"local_config":local_config(&ctx)?,"chief_ownership":chief_ownership,"project_checkouts":super::projects::resolved(&ctx)?,"workers":workers,"cursor":replica::state_get(&db,"cursor",Value::Null)?,"revision":replica::state_get(&db,"revision",Value::Null)?,"pending":count(&db,"fleet_outbox")?});
     let status = Arc::new(Mutex::new(ConnectionStatus::new(
         ctx.clone(),
         replica::state_get(&db, "last_sync", Value::Null)?,
@@ -561,6 +568,7 @@ pub(super) fn stdio(ctx: Context, startup: super::handshake::Progress) -> Result
                     reply(&output, result)?;
                 }
                 Some("configure") => {
+                    crate::browser_lab::configure(&ctx.home,&ctx.state,&ctx.binary,message["browser"] == true)?;
                     incremental_history = message["worker_history_v1"] == true;
                     relay.configure(&message);
                     let ack = control::configure_companion(&ctx, &message)?;

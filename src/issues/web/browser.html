@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark">
+<title>Browser · Hey Boss</title><link rel="icon" href="/icon.png"><link rel="stylesheet" href="/components.css"><link rel="stylesheet" href="/browser.css">
+<script src="/components.js" defer></script><script src="/quick-issue.js" defer></script><script src="/browser.js" defer></script>
+</head><body><a class="skip-link" href="#browser-main">Skip to browser</a>
+<!--app-shell-->
+<main id="browser-main" tabindex="-1">
+  <header class="browser-heading"><div><h1>Browser Lab</h1><span id="lab-summary">Connecting to your servers…</span></div><form id="launch"><label for="lab-host">Server</label><select id="lab-host" aria-label="Server for new session"></select><select id="lab-engine" aria-label="Browser engine"><option value="chromium">Chromium</option><option value="firefox">Firefox</option><option value="webkit">WebKit</option><option value="chrome">Google Chrome</option></select><button class="button primary" id="lab-new" disabled>New session</button></form></header>
+  <section class="session-dashboard" aria-label="Running browser sessions"><div class="session-heading"><strong id="session-count">Sessions</strong><span id="control-status"></span><span class="spacer"></span><button id="connect-test" class="button" disabled>Connect a service</button><button id="take-control" class="button primary" disabled>Take control</button><button id="close-session" class="button" disabled>Close session</button></div><div id="lab-machines" role="status"></div><div id="session-list" aria-label="Choose a session"></div></section>
+  <div id="browser-tabs" role="tablist" aria-label="Browser tabs"></div>
+  <form id="navigate"><button type="button" data-command="back" aria-label="Back">←</button><button type="button" data-command="forward" aria-label="Forward">→</button><button type="button" data-command="reload" aria-label="Reload">↻</button><input id="address" aria-label="Address" placeholder="Enter a URL" autocomplete="off" spellcheck="false"><button type="button" id="capture">Capture</button><button type="submit">Go</button></form>
+  <section id="browser-viewport" aria-label="Browser content"><div id="browser-welcome"><span data-icon="monitor"></span><h2>Your browser lab.</h2><p>Choose a session to watch, or open a browser on one of your servers.</p><p class="browser-note">Sessions keep running when you leave.</p></div><img id="browser-screen" tabindex="0" draggable="false" alt="Live remote browser" hidden></section>
+  <footer class="browser-footer"><span id="browser-status" role="status">Connecting…</span><span id="browser-live">Offline</span></footer>
+</main>
+<dialog id="test-connection"><h2>Connect a service</h2><p id="test-host"></p><pre id="test-command"></pre><p>Use the returned endpoint and headers with the matching Playwright engine. The service and viewer share the same browser.</p><p id="test-version"></p><form method="dialog"><button class="button">Done</button></form></dialog>
+<dialog id="browser-dialog"><form id="site-dialog-form"><h2 id="site-dialog-title">Website dialog</h2><p id="site-dialog-message"></p><input id="site-dialog-input" aria-label="Dialog response"><div><button type="button" id="site-dialog-cancel" class="button">Cancel</button><button class="button primary">OK</button></div></form></dialog>
+</body></html>

@@ -1,5 +1,6 @@
 //! Native fleet implementation. Protocol-v1 and durable filenames stay stable.
 mod agent_targets;
+mod browser;
 mod archive;
 mod authority;
 mod companion;
@@ -251,6 +252,7 @@ fn run_inner(action: &super::Action) -> Result<()> {
 }
 
 fn local_request(ctx: &Context, mut value: Value) -> Result<Value> {
+    if value["kind"] == "browser" { return browser::local(ctx, &value); }
     if value["kind"] == "agent_session" && value["action"] == "targets" {
         return agent_targets::offline(ctx);
     }

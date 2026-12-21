@@ -38,6 +38,8 @@ struct Document {
 #[serde(deny_unknown_fields)]
 struct Machine {
     #[serde(default)]
+    browser: bool,
+    #[serde(default)]
     sync_address: Option<String>,
     #[serde(default)]
     workers: Vec<Worker>,
@@ -169,6 +171,7 @@ fn parse(text: &str) -> Result<Value> {
             workers.push(row);
         }
         let mut value = json!({"workers":workers});
+        if machine.browser { value["browser"] = json!(true); }
         if let Some(address) = machine.sync_address {
             if host == "local"
                 || !super::peer_sync::valid_address(&address)
@@ -712,6 +715,15 @@ fn changes(old: &Value, new: &Value) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_is_opt_in_per_machine_and_survives_edits() {
+        let doc = super::parse("machines: {local: {}, devbox: {browser: true}, disabled: {browser: false}}\n").unwrap();
+        assert_eq!(doc["machines"]["devbox"]["browser"], true);
+        assert!(doc["machines"]["local"].get("browser").is_none());
+        assert!(doc["machines"]["disabled"].get("browser").is_none());
+        assert_eq!(super::parse(&serde_yaml_ng::to_string(&super::compact(&doc)).unwrap()).unwrap(),doc);
+        assert!(super::parse("machines: {devbox: {browser: yes}}\n").is_err());
+    }
     #[test]
     fn project_icons_set_reset_preserve_workers_and_validate_configured_targets() {
         let original=parse("machines: {local: {workers: [{id: w, intent: pause, config: {concurrency: 2}}], projects: {github.com/acme/project: {git: 'git@github.com:acme/project.git', path: '~/project', reuse_existing: true}}}, remote: {projects: {github.com/acme/project: {git: 'git@github.com:acme/project.git', path: '~/project'}}}}\n").unwrap();

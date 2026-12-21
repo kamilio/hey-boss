@@ -233,7 +233,7 @@ pub fn call_supervisor(value: &Value) -> crate::issues::Result<Value> {
 }
 
 fn supervisor_request(mut stream: UnixStream, value: &Value) -> crate::issues::Result<Value> {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(15)))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(if value["kind"] == "browser" {45} else {15})))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(15)))?;
     serde_json::to_writer(&mut stream, value)?;
     stream.write_all(b"\n")?;

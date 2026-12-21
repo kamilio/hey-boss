@@ -182,6 +182,8 @@ fn parse_icon_file(value: &str) -> Result<std::path::PathBuf, String> {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Distributed standalone browser services and Playwright sessions.
+    BrowserLab(hey_boss::browser_lab::Options),
     /// Durable fleet events: inspect history or follow newly arriving facts.
     Events(event_cli::Options),
     /// Encrypted secrets shared by every enrolled machine.
@@ -585,6 +587,7 @@ fn run() -> std::io::Result<()> {
         }
         Command::Upgrade(options) => return upgrade_cli::run(options),
         Command::Fleet { action } => return hey_boss::fleet::run(action),
+        Command::BrowserLab(options) => return hey_boss::browser_lab::run(options),
         Command::Notif(notif_cli::Action::Toast {
             title,
             message,

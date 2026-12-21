@@ -18,6 +18,8 @@ mod pages;
 #[path = "web/viewer.rs"]
 mod viewer;
 mod local_http;
+#[path = "web/browser.rs"]
+mod browser;
 
 fn parse_query(url: &str) -> Result<std::collections::HashMap<String, String>> {
     fn decode(input: &str) -> Result<String> {
@@ -660,6 +662,9 @@ fn route(request: &mut tiny_http::Request, app: &App) -> Result<(u16, &'static s
             "This interface only accepts its configured same-origin requests",
         ));
     }
+    if request.method() == &Method::Get && path == "/api/browser" {
+        return json_response(browser::sessions()?);
+    }
     if request.method() == &Method::Get && path == "/html-preview" {
         return Ok((
             200,
@@ -760,6 +765,9 @@ fn route(request: &mut tiny_http::Request, app: &App) -> Result<(u16, &'static s
             "/pages.js" => Some(("text/javascript; charset=utf-8", include_bytes!("web/pages.js"))),
             "/pages.css" => Some(("text/css; charset=utf-8", include_bytes!("web/pages.css"))),
             _ if path.starts_with("/pages/") => Some(("text/html; charset=utf-8", include_bytes!("web/page.html"))),
+            "/browser" => Some(("text/html; charset=utf-8", include_bytes!("web/browser.html"))),
+            "/browser.js" => Some(("text/javascript; charset=utf-8", include_bytes!("web/browser.js"))),
+            "/browser.css" => Some(("text/css; charset=utf-8", include_bytes!("web/browser.css"))),
             "/secrets" => Some((
                 "text/html; charset=utf-8",
                 include_bytes!("web/secrets.html"),
@@ -974,12 +982,14 @@ fn route(request: &mut tiny_http::Request, app: &App) -> Result<(u16, &'static s
                     | "/artifacts"
                     | "/prompts"
                     | "/skills"
+                    | "/browser"
                     | "/secrets"
                     | "/pages"
                     | "/admin"
             ) {
                 let issues = matches!(path.as_str(), "/" | "/issues");
                 let shell = include_str!("web/app-shell.html")
+                    .replace("<!--browser-current-->", if path == "/browser" { " aria-current=\"page\"" } else { "" })
                     .replace("<!--prompts-current-->", if path == "/prompts" { " aria-current=\"page\"" } else { "" })
                     .replace("<!--pages-current-->", if path == "/pages" { " aria-current=\"page\"" } else { "" })
                     .replace(
@@ -1123,6 +1133,7 @@ fn route(request: &mut tiny_http::Request, app: &App) -> Result<(u16, &'static s
             "/api/fleet/configuration",
             "/api/admin/preview",
             "/api/skills",
+            "/api/browser",
             "/api/pages/files",
             "/api/prompts/open",
             "/api/pages/delete",
@@ -1152,6 +1163,7 @@ fn route(request: &mut tiny_http::Request, app: &App) -> Result<(u16, &'static s
         if bytes.len() > super::WIRE_LIMIT {
             return Err(Error::invalid("Request exceeds 16 MiB"));
         }
+        if path == "/api/browser" { return json_response(browser::request(&bytes)?); }
         if path == "/api/code-reviews/diff" {
             return json_response(code_reviews::diff(app, &bytes)?);
         }

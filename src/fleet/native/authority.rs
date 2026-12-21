@@ -151,7 +151,7 @@ pub(super) fn failure(error: Error) -> Value {
 }
 
 pub(super) fn capabilities() -> Value {
-    json!({"agent_sessions_v1":true,"utils_v1":true,"scheduled_jobs":true,"exec_v1":true,"github_reads_v1":true,"authority_rpc":true,"issue_numbers":true,"issue_metadata":true,"issue_status":true,"issue_detail_compact":true,"issue_request_status":true,"issue_pr_attachments":true,"issue_draft":true,"issue_undraft":true,"issue_move":true,"issue_matching":true,"issue_reopen":true,"issue_close":true,"issue_dependencies":true,"issue_ready":true,"issue_finish_plan":true,"issue_ready_keep_draft":true,"issue_requirements_handoff":true,"issue_assignment":true,"issue_reviewed_github_handoff":true,"issue_github_refresh":true,"issue_archives":true})
+    json!({"browser_v1":true,"agent_sessions_v1":true,"utils_v1":true,"scheduled_jobs":true,"exec_v1":true,"github_reads_v1":true,"authority_rpc":true,"issue_numbers":true,"issue_metadata":true,"issue_status":true,"issue_detail_compact":true,"issue_request_status":true,"issue_pr_attachments":true,"issue_draft":true,"issue_undraft":true,"issue_move":true,"issue_matching":true,"issue_reopen":true,"issue_close":true,"issue_dependencies":true,"issue_ready":true,"issue_finish_plan":true,"issue_ready_keep_draft":true,"issue_requirements_handoff":true,"issue_assignment":true,"issue_reviewed_github_handoff":true,"issue_github_refresh":true,"issue_archives":true})
 }
 
 pub(super) fn capability_report(route: &str, capabilities: Value, build: Value) -> Value {
@@ -241,6 +241,7 @@ impl Relay {
                     if request["request"]["kind"] == "capabilities" {
                         let flags = json!({
                             "utils_v1": message["capabilities"]["utils_v1"] == true,
+                            "browser_v1": message["capabilities"]["browser_v1"] == true,
                             "agent_sessions_v1": message["capabilities"]["agent_sessions_v1"] == true,
                             "scheduled_jobs": message["capabilities"]["scheduled_jobs"] == true,
                             "authority_rpc": message["capabilities"]["authority_rpc"] == true,
@@ -329,6 +330,9 @@ impl Relay {
                     if message["capabilities"]["authority_rpc"] != true {
                         return Err(unsupported("authority_rpc", &message["build"]).into());
                     }
+                    if request["request"]["kind"] == "browser" && message["capabilities"]["browser_v1"] != true {
+                        return Err(unsupported("browser_v1", &message["build"]).into());
+                    }
                     if request["request"]["kind"] == "agent_session"
                         && message["capabilities"]["agent_sessions_v1"] != true
                     {
@@ -348,7 +352,7 @@ impl Relay {
                     if !matches!(
                         request["request"]["kind"].as_str(),
                         Some(
-                            "resource" | "status" | "overview" | "issue_numbers" | "issue_metadata" | "configuration" | "broadcast" | "worker_signal" | "chief_run" | "issue_archive" | "utils_resolve" | "utils_start" | "utils_poll" | "agent_session"
+                            "resource" | "status" | "overview" | "issue_numbers" | "issue_metadata" | "configuration" | "broadcast" | "worker_signal" | "chief_run" | "issue_archive" | "utils_resolve" | "utils_start" | "utils_poll" | "agent_session" | "browser"
                         )
                     ) {
                         return Err(Error::invalid("Unsupported authority request").into());

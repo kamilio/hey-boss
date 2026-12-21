@@ -23,6 +23,7 @@ pub mod document;
 pub mod environment;
 pub mod event_log;
 pub mod fleet;
+pub mod browser_lab;
 pub mod health;
 /// SQLite-backed project issues and durable agent ownership.
 pub mod issues;
