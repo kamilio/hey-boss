@@ -53,7 +53,7 @@ export function startLab(token: string, port = 0) {
     const socket = connect(target.socketPath);
     const state: Connection = {socket, session: found, pending: Buffer.alloc(0), closed: false, used: Date.now()};
     target.connections.add(socket);
-    socket.once("close", () => { target.connections.delete(socket); state.closed = true; });
+    socket.once("close", () => { target.connections.delete(socket); found.used = Date.now(); state.closed = true; });
     socket.on("error", () => {});
     socket.setTimeout(10_000, () => socket.destroy());
     socket.once("connect", () => socket.setTimeout(0));

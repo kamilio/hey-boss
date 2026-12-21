@@ -1,4 +1,4 @@
-import {test,expect} from "bun:test";
+import {test,expect,spyOn} from "bun:test";
 import {chromium} from "playwright-core";
 import {startLab} from "./server.ts";
 
@@ -44,4 +44,25 @@ test("service owns sessions across client disconnects and fences manual input",a
     expect((await call(`/sessions/${id}/automation`)).status).toBe(404);
     expect((await call("/sessions")).body.sessions).toHaveLength(1);
   } finally {await lab.close();}
+},30_000);
+
+test("long-running service gets a full idle period after disconnect",async () => {
+  const token="browser-lab-idle-test-token",lab=startLab(token);
+  const base=`${lab.server.url.origin}/browser/api`;
+  const headers={Authorization:`Bearer ${token}`,"Content-Type":"application/json"};
+  const now=Date.now;
+  let elapsed=0;
+  const clock=spyOn(Date,"now").mockImplementation(()=>now()+elapsed);
+  let browser;
+  try {
+    const session=await fetch(base+"/sessions",{method:"POST",headers,body:JSON.stringify({engine:"chromium"})}).then(r=>r.json());
+    const info=await fetch(`${base}/sessions/${session.id}/automation`,{headers}).then(r=>r.json());
+    browser=await chromium.connect(info.wsEndpoint,{headers});
+    await browser.contexts()[0].pages()[0].setContent("<h1>Long-running service</h1>");
+    elapsed=31*60_000;
+    await browser.close();
+    await new Promise(resolve=>setTimeout(resolve,11_000));
+    browser=await chromium.connect(info.wsEndpoint,{headers});
+    expect(await browser.contexts()[0].pages()[0].locator("h1").textContent()).toBe("Long-running service");
+  } finally {clock.mockRestore();await browser?.close();await lab.close();}
 },30_000);
