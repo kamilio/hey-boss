@@ -39,6 +39,7 @@ final class CameraStore: ObservableObject {
     init() {
         engine.onState = { [weak self] in self?.state = $0 }
         engine.onFrame = { [weak self] output, input in self?.output.frame = output; self?.input.frame = input }
+        engine.onCaptureStalled = { [weak self] in self?.refreshDevices(recovering: true) }
         refreshDevices()
         cameraUse.onStart = { [weak self] timestamp in
             guard let self, VirtualCamera.findDevice()?.uid == VirtualCamera.obsDeviceID else { return }
@@ -69,17 +70,17 @@ final class CameraStore: ObservableObject {
     }
     static func cameras() -> [AVCaptureDevice] {
         AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera], mediaType: .video, position: .unspecified)
-            .devices.filter { !VirtualCamera.isOutputDevice($0.uniqueID) }
+            .devices.filter { $0.isConnected && !$0.isSuspended && !VirtualCamera.isOutputDevice($0.uniqueID) }
     }
-    func refreshDevices() {
+    func refreshDevices(recovering: Bool = false) {
         let available = Self.cameras()
-        guard available.map(\.uniqueID) != devices.map(\.uniqueID) else { return }
+        guard recovering || available.map(\.uniqueID) != devices.map(\.uniqueID) else { return }
         devices = available
         let preferred = devices.first { $0.deviceType == .external && $0.transportType != kAudioDeviceTransportTypeVirtual }
             ?? devices.first { $0.deviceType == .builtInWideAngleCamera }
             ?? devices.first { $0.uniqueID == selectedDevice }
             ?? devices.first
-        guard selectedDevice != preferred?.uniqueID else { return }
+        guard recovering || selectedDevice != preferred?.uniqueID else { return }
         selectedDevice = preferred?.uniqueID ?? ""
         if let preferred { engine.switchLiveInput(to: preferred) }
     }

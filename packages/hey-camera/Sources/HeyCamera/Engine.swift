@@ -29,6 +29,7 @@ struct CameraState {
 /// Capture, decoding, encoding, and CMIO run on this single queue, never the UI thread.
 final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     let queue = DispatchQueue(label: "local.hey-camera.video", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    var onCaptureStalled: (() -> Void)?
     var onState: ((CameraState) -> Void)?
     var onFrame: ((CVPixelBuffer, CVPixelBuffer?) -> Void)?
     private let renderer: VideoRenderer
@@ -40,6 +41,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     var state = CameraState() // Access only on the video queue.
     private var liveFrame: CVPixelBuffer?
     private var liveTime = -Double.infinity
+    private var lastCaptureAttempt = -Double.infinity
     private var rendered: CVPixelBuffer?
     private var movie: Movie?
     private var timeline = Timeline()
@@ -124,7 +126,9 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                         self.state.mode = "live"; self.state.frozen = false; self.state.error = nil
                         self.state.sourceName = device.localizedName; self.state.duration = 0; self.state.position = 0
                         self.state.sourceURL = nil; self.state.recordedSource = false
-                        self.session.startRunning(); self.startTimer(); self.publish()
+                        self.session.startRunning()
+                        self.lastCaptureAttempt = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+                        self.startTimer(); self.publish()
                     } catch { self.stopSource(); self.fail(error.localizedDescription) }
                 }
             }
@@ -147,6 +151,7 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 self.session.addInput(input)
                 self.session.commitConfiguration()
                 if !self.session.isRunning { self.session.startRunning() }
+                self.lastCaptureAttempt = CMClockGetTime(CMClockGetHostTimeClock()).seconds
                 self.liveFrame = nil
                 self.blur.reset()
                 self.state.sourceName = device.localizedName
@@ -274,6 +279,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
     private func tick() {
         let time = CMClockGetTime(CMClockGetHostTimeClock()), now = time.seconds
+        if state.mode == "live", !state.frozen, now - liveTime >= 1, now - lastCaptureAttempt >= 3 {
+            lastCaptureAttempt = now
+            DispatchQueue.main.async { [weak self] in self?.onCaptureStalled?() }
+        }
         timeline.advance(to: now)
         do {
             do {
