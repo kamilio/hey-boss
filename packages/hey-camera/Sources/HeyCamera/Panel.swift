@@ -25,9 +25,7 @@ final class CameraStore: ObservableObject {
     let output = PreviewFeed(), input = PreviewFeed()
     @Published var state = CameraState()
     @Published var devices: [AVCaptureDevice] = []
-    @Published var selectedDevice = UserDefaults.standard.string(forKey: "selectedCamera") ?? "" {
-        didSet { UserDefaults.standard.set(selectedDevice, forKey: "selectedCamera") }
-    }
+    @Published var selectedDevice = ""
     @Published var automaticStart = UserDefaults.standard.object(forKey: "automaticStart") as? Bool ?? true {
         didSet { UserDefaults.standard.set(automaticStart, forKey: "automaticStart"); if !automaticStart { engine.cancelAutomaticStart() } }
     }
@@ -73,8 +71,16 @@ final class CameraStore: ObservableObject {
             .devices.filter { !VirtualCamera.isOutputDevice($0.uniqueID) }
     }
     func refreshDevices() {
-        devices = Self.cameras()
-        if !devices.contains(where: { $0.uniqueID == selectedDevice }) { selectedDevice = devices.first?.uniqueID ?? "" }
+        let available = Self.cameras()
+        guard available.map(\.uniqueID) != devices.map(\.uniqueID) else { return }
+        devices = available
+        let preferred = devices.first { $0.localizedName.localizedCaseInsensitiveContains("Razer") }
+            ?? devices.first { $0.deviceType == .builtInWideAngleCamera }
+            ?? devices.first { $0.uniqueID == selectedDevice }
+            ?? devices.first
+        guard selectedDevice != preferred?.uniqueID else { return }
+        selectedDevice = preferred?.uniqueID ?? ""
+        if let preferred { engine.switchLiveInput(to: preferred) }
     }
     func openMovie() {
         let panel = NSOpenPanel()

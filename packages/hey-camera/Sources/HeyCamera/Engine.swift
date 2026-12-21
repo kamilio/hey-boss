@@ -69,6 +69,11 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             state.lastRecording = url
         }
         observers.append(NotificationCenter.default.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] note in
+            if let error = note.userInfo?[AVCaptureSessionErrorKey] as? AVError,
+               error.code == .deviceWasDisconnected {
+                // Device discovery replaces the disconnected input on the same session.
+                return
+            }
             let message = (note.userInfo?[AVCaptureSessionErrorKey] as? Error)?.localizedDescription ?? "The camera stopped unexpectedly."
             self?.queue.async { [weak self] in guard let self else { return }; self.operation += 1; self.cancelLoad(); self.fail(message); self.stopSource() }
         })
@@ -123,6 +128,31 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                     } catch { self.stopSource(); self.fail(error.localizedDescription) }
                 }
             }
+        }
+    }
+
+    func switchLiveInput(to device: AVCaptureDevice) {
+        queue.async {
+            guard self.state.mode == "live" else { return }
+            do {
+                let input = try AVCaptureDeviceInput(device: device)
+                let previous = self.session.inputs.first
+                self.session.beginConfiguration()
+                if let previous { self.session.removeInput(previous) }
+                guard self.session.canAddInput(input) else {
+                    if let previous, self.session.canAddInput(previous) { self.session.addInput(previous) }
+                    self.session.commitConfiguration()
+                    throw CameraError("This camera cannot provide video.")
+                }
+                self.session.addInput(input)
+                self.session.commitConfiguration()
+                if !self.session.isRunning { self.session.startRunning() }
+                self.liveFrame = nil
+                self.blur.reset()
+                self.state.sourceName = device.localizedName
+                self.state.error = nil
+                self.publish()
+            } catch { self.fail(error.localizedDescription) }
         }
     }
 
