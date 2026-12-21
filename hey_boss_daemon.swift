@@ -5785,33 +5785,38 @@ final class AgentsOverview: NSObject, NSTableViewDataSource, NSTableViewDelegate
     }
     @available(macOS 26, *)
     func handleConversation(_ request: Request, _ reply: Reply, ui: Interface) {
-        if request.command == "selection_notice" || request.command == "selection_insert" {
-            var number: Int?
-            if let time = request.selection_time, let source = request.selection_source, let text = request.selection_text {
-                number = currentConversation().addSelection(chat: request.selection_chat, time: time, source: source, text: text)
+        if request.command == "conversation_start" || request.command == "conversation_context" {
+            // Accept before UI and microphone startup. Queue first so a subsequent Stop stays behind Start.
+            onMain {
+                if request.command == "conversation_start" { self.currentConversation().startFromPill() }
+                else { self.currentConversation().openWithContext(source: request.title, text: request.description, t3: request.link_url, t3Update: request.t3_update) }
             }
-            if request.command == "selection_insert", number == nil { reply.send(["status": "error"]); return }
-            ui.showSelection(request, number: number); reply.send(["status": "ok"]); return
-        }
-        if request.command.hasPrefix("chat_") {
-            // The owner-private socket also serves authenticated SSH companions.
-            currentConversation().handleChat(request, reply); return
-        }
-        if request.command == "conversation_pause" || request.command == "conversation_resume" {
-            reply.send(currentConversation().handleSessionRequest(request)); return
-        }
-        if request.command == "conversation_status" {
-            reply.send(["status": "ok", "conversation": conversationStatus]); return
-        }
-        if request.command == "conversation_control" {
-            reply.send(["status": controlConversation(request.title, source: request.control_source ?? "Hey Boss") ? "ok" : "unhandled", "conversation": conversationStatus]); return
-        }
-        if request.command == "conversation_start" {
-            currentConversation().startFromPill()
             reply.send(["status": "ok"]); return
         }
-        currentConversation().openWithContext(source: request.title, text: request.description, t3: request.link_url, t3Update: request.t3_update)
-        reply.send(["status": "ok"])
+        onMain { [self] in
+            if request.command == "selection_notice" || request.command == "selection_insert" {
+                var number: Int?
+                if let time = request.selection_time, let source = request.selection_source, let text = request.selection_text {
+                    number = currentConversation().addSelection(chat: request.selection_chat, time: time, source: source, text: text)
+                }
+                if request.command == "selection_insert", number == nil { reply.send(["status": "error"]); return }
+                ui.showSelection(request, number: number); reply.send(["status": "ok"]); return
+            }
+            if request.command.hasPrefix("chat_") {
+                // The owner-private socket also serves authenticated SSH companions.
+                currentConversation().handleChat(request, reply); return
+            }
+            if request.command == "conversation_pause" || request.command == "conversation_resume" {
+                reply.send(currentConversation().handleSessionRequest(request)); return
+            }
+            if request.command == "conversation_status" {
+                reply.send(["status": "ok", "conversation": conversationStatus]); return
+            }
+            if request.command == "conversation_control" {
+                reply.send(["status": controlConversation(request.title, source: request.control_source ?? "Hey Boss") ? "ok" : "unhandled", "conversation": conversationStatus]); return
+            }
+            reply.send(["status": "error", "error": "Unknown conversation command"])
+        }
     }
     @available(macOS 26, *)
     func closeConversations() -> Bool {
@@ -13497,7 +13502,7 @@ enum DesktopApplication: String {
             } }
         } else { connect() }
     }
-    private func listen(_ handle: @escaping (Request, Reply) -> Void) throws -> FileHandle {
+    func listen(_ handle: @escaping (Request, Reply) -> Void) throws -> FileHandle {
         let directory = URL(fileURLWithPath: socketPath).deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let lockFD = Darwin.open(socketPath + ".lock", O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
@@ -13521,7 +13526,7 @@ enum DesktopApplication: String {
                     let reply = Reply(client)
                     do {
                         let request = try JSONDecoder().decode(Request.self, from: readRequest(client))
-                        onMain { handle(request, reply) }
+                        handle(request, reply)
                     } catch { reply.send(["status": "error", "error": "Invalid application request"]) }
                 }
             }
@@ -13538,7 +13543,7 @@ enum DesktopApplication: String {
             switch self {
             case .editor:
                 app.delegate = ArtifactEditors.shared
-                let lock = try listen { ArtifactEditors.shared.handle($0, $1) }
+                let lock = try listen { request, reply in onMain { ArtifactEditors.shared.handle(request, reply) } }
                 ArtifactEditors.shared.restoreDrafts()
                 withExtendedLifetime(lock) { app.run() }
             case .chats:

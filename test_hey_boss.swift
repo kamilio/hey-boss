@@ -14,6 +14,49 @@ func audit() {
     setbuf(stdout, nil)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_CHAT_OPEN"] {
+        setenv("HEY_BOSS_STATE_DIR", path, 1)
+        let overview = AgentsOverview(present: false), ui = Interface(present: false)
+        let lock = try! DesktopApplication.chats.listen { overview.handleConversation($0, $1, ui: ui) }
+        var maximum = 0.0
+        // Keep the UI thread blocked throughout. Neither cold conversation creation nor a busy UI may delay acceptance.
+        withExtendedLifetime(lock) {
+            for command in ["conversation_start", "conversation_context"] {
+                for _ in 0..<20 {
+                    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+                    precondition(fd >= 0)
+                    defer { Darwin.close(fd) }
+                    var address = sockaddr_un()
+                    address.sun_family = sa_family_t(AF_UNIX); address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+                    let socketPath = DesktopApplication.chats.socketPath
+                    precondition(socketPath.utf8.count < MemoryLayout.size(ofValue: address.sun_path))
+                    withUnsafeMutableBytes(of: &address.sun_path) { bytes in socketPath.utf8CString.withUnsafeBytes { bytes.copyMemory(from: $0) } }
+                    let start = DispatchTime.now().uptimeNanoseconds
+                    precondition(withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } } == 0)
+                    let request = try! JSONSerialization.data(withJSONObject: ["command": command, "sync": false])
+                    precondition(request.withUnsafeBytes { Darwin.write(fd, $0.baseAddress, $0.count) } == request.count)
+                    shutdown(fd, SHUT_WR)
+                    var response = Data(), bytes = [UInt8](repeating: 0, count: 256)
+                    while true {
+                        let remaining = 200 - Int((DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+                        var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                        precondition(remaining > 0 && poll(&descriptor, 1, Int32(remaining)) > 0, "Opening chat must reply within 200 ms while the UI thread is busy")
+                        let count = Darwin.read(fd, &bytes, bytes.count)
+                        precondition(count >= 0)
+                        if count == 0 { break }
+                        response.append(contentsOf: bytes.prefix(count))
+                    }
+                    let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+                    precondition(elapsed < 200)
+                    precondition((try! JSONSerialization.jsonObject(with: response) as! [String: String]) == ["status": "ok"])
+                    maximum = max(maximum, elapsed)
+                }
+            }
+        }
+        precondition(overview.conversationStatus["active"] as? Bool == false, "Acceptance must not wait for conversation creation")
+        print("PASS chat open: 40 socket requests with the UI thread blocked, maximum \(maximum) ms")
+        return
+    }
     if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_CHAT_ACTIVATION"] {
         app.setActivationPolicy(.regular)
         Task { @MainActor in
