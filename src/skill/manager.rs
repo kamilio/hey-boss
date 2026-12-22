@@ -365,15 +365,17 @@ pub(super) fn transport(home: &Path, host: &str, input: &Value) -> Result<Value>
             "--",
             host,
         ]);
-        if matches!(
-            input["action"].as_str(),
-            Some("apply_copy" | "apply_copies")
-        ) {
-            c.arg(r#"exec "${SHELL:-/bin/sh}" -lic 'exec hey-boss skill apply-copy'"#);
-        } else if input["action"] == "set_enabled" {
-            c.arg(r#"exec "${SHELL:-/bin/sh}" -lic 'exec hey-boss skill apply-enabled'"#);
-        } else if input["action"] == "rename" {
-            c.arg(r#"exec "${SHELL:-/bin/sh}" -lic 'exec hey-boss skill apply-rename'"#);
+        let action = match input["action"].as_str() {
+            Some("apply_copy" | "apply_copies") => Some("apply-copy"),
+            Some("set_enabled") => Some("apply-enabled"),
+            Some("rename") => Some("apply-rename"),
+            _ => None,
+        };
+        if let Some(action) = action {
+            // Interactive startup hooks can prompt and consume the JSON on stdin.
+            c.arg(format!(
+                r#"export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"; exec hey-boss skill {action}"#
+            ));
         } else {
             c.arg(format!("python3 -c {}", quote(TRANSPORT)));
         }

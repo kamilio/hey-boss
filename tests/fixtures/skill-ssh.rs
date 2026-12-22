@@ -1,7 +1,7 @@
 //! Run the skills transport on the fixture's second machine, without a network connection.
 use std::{
     env,
-    os::unix::process::CommandExt,
+    os::unix::{fs::symlink, process::CommandExt},
     process::{Command, ExitCode},
 };
 
@@ -16,23 +16,18 @@ fn main() -> ExitCode {
         return ExitCode::from(255);
     }
     assert_eq!(host, "studio");
-    let mut cmd = if remote.starts_with("python3 -c ") {
-        let mut c = Command::new("/bin/sh");
-        c.args(["-c", remote]);
-        c
-    } else {
-        // Skip the login shell so that the remote uses the CLI under test.
-        let action = remote
-            .strip_prefix("exec \"${SHELL:-/bin/sh}\" -lic 'exec hey-boss skill ")
-            .and_then(|s| s.strip_suffix('\''))
-            .unwrap();
-        assert!(matches!(
-            action,
-            "apply-copy" | "apply-rename" | "apply-enabled"
-        ));
-        let mut c = Command::new(env::var_os("SKILL_TEST_CLI").unwrap());
-        c.args(["skill", action]);
-        c
-    };
-    panic!("{}", cmd.env("HOME", studio).exec());
+    let bin = studio.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    if let Err(error) = symlink(env::var_os("SKILL_TEST_CLI").unwrap(), bin.join("hey-boss")) {
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    }
+    // Execute the actual remote command. Starting a login/interactive shell must fail.
+    panic!(
+        "{}",
+        Command::new("/bin/sh")
+            .args(["-c", remote])
+            .env("HOME", studio)
+            .env("SHELL", "/usr/bin/false")
+            .exec()
+    );
 }
