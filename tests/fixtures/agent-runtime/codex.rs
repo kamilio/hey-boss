@@ -109,6 +109,11 @@ impl Agent {
                     model.into()
                 };
                 result = json!({"thread":{"id":self.session},"model":self.model});
+                if method == "thread/resume" && p["excludeTurns"] != true {
+                    result["thread"]["turns"] = json!([{"id":"old-turn","items":[{
+                        "type":"agentMessage","text":"x".repeat(8 * 1024 * 1024)
+                    }]}]);
+                }
             }
             "turn/start" => {
                 if let Some(e) = setting("EFFORT") {

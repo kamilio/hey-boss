@@ -86,7 +86,7 @@ impl AgentSession {
         match self.provider {
             Provider::Codex => {
                 let (method, mut params) = match &self.expected_session {
-                    Some(s) => ("thread/resume", json!({"threadId":s.id})),
+                    Some(s) => ("thread/resume", json!({"threadId":s.id,"excludeTurns":true})),
                     None => ("thread/start", json!({"ephemeral":false})),
                 };
                 if let Some(model) = &self.model {
