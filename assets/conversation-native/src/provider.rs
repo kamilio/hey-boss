@@ -60,7 +60,7 @@ pub async fn complete(
     let body = if chat {
         let mut history = vec![json!({"role":"system","content":prompt})];
         history.extend(chat_messages(messages)?);
-        let mut body = json!({"model":model,"messages":history,"stream":true,"stream_options":{"include_usage":true}});
+        let mut body = json!({"model":model,"messages":history,"thinking_level":"low","stream":true,"stream_options":{"include_usage":true}});
         if !tools.is_empty() {
             body["tools"] = json!(
                 tools
@@ -362,6 +362,7 @@ mod tests {
         assert_eq!(rx.try_recv()?["TextDelta"]["text"], "Checking ");
         let request = server.await??;
         assert_eq!(request["model"], "poe/Gemini-4-Neon");
+        assert_eq!(request["thinking_level"], "low");
         assert_eq!(
             request["messages"][1]["content"][1]["image_url"]["url"],
             "data:image/png;base64,YQ=="
