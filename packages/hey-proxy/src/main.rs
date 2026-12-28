@@ -469,7 +469,13 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let logs = std::sync::Arc::new(proxy::logs::Store::open(&config, &path)?);
+    // Only the managed process can own the request history database.
+    let restarting = matches!(args.command, Some(Command::Restart));
+    let logs = std::sync::Arc::new(if restarting {
+        proxy::logs::Store::default()
+    } else {
+        proxy::logs::Store::open(&config, &path)?
+    });
     let options = proxy::Options {
         logs: Some(logs.clone()),
         access_config: if config.mode == config::Mode::Host {
@@ -481,9 +487,8 @@ async fn main() -> Result<()> {
         ..proxy::Options::default()
     };
     let router = proxy::router_with(config, options)?;
-    if matches!(args.command, Some(Command::Restart)) {
-        restart::run(listen, router).await?;
-        return logs.flush().await;
+    if restarting {
+        return restart::run(listen, router).await;
     }
     let listener = match tokio::net::TcpListener::bind(listen).await {
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
