@@ -28,6 +28,7 @@ execFileSync('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',ke
 const files={'/':'src/conversation_web/index.html','/components.css':'src/issues/web/components.css','/brand.png':'src/issues/web/icon.png'};
 for(const file of ['app.js','transport.js','app.css','mic.js','sw.js','icon.png','manifest.webmanifest'])files['/'+file]='src/conversation_web/'+file;
 for(const file of ['tunnel.js','http.js','identity.js','pkg/hey_tunnel.js','pkg/hey_tunnel_bg.wasm'])files['/tunnel/'+file]='assets/conversation-tunnel/'+file;
+const shellAssets=Object.keys(files).filter(url=>url!=='/sw.js').concat('/connection.json');
 const chat='10000000-0000-4000-8000-000000000000';
 try {
   for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]) {
@@ -35,7 +36,8 @@ try {
     const accepted=new Map(),messages=[],devices=new Map(),delayed=[];
     async function agent(req,res,remote) {
       if(backendOffline){req.socket.destroy();return;}
-      let body='';for await(const bytes of req)body+=bytes;
+      let body='';
+      try {for await(const bytes of req)body+=bytes;} catch(error) {if(error.code==='ECONNRESET')return;throw error;}
       if(req.headers.origin!==origin){res.writeHead(403).end();return;}
       if(req.url==='/pair'){
         const ok=body==='test-pairing-code';if(ok)res.setHeader('Set-Cookie','paired=yes; HttpOnly; SameSite=Strict; Path=/');
@@ -71,11 +73,13 @@ try {
       if(['/api','/pair','/enroll'].includes(req.url)){await agent(req,res,false);return;}
       if(req.url==='/health'){res.setHeader('Content-Type','application/json');res.end('{"local":true,"enrollment":true}');return;}
       if(req.url==='/connection.json'){res.setHeader('Content-Type','application/json');res.end('{}');return;}
+      if(req.url==='/release.json'){res.setHeader('Content-Type','application/json');res.setHeader('Cache-Control','no-store');res.end(JSON.stringify({revision:'onboarding-test',assets:shellAssets}));return;}
       const file=files[req.url];if(!file){res.writeHead(404).end();return;}
       const type=req.url.endsWith('.wasm')?'application/wasm':req.url.endsWith('.js')?'text/javascript':req.url.endsWith('.css')?'text/css':req.url.endsWith('.png')?'image/png':req.url.endsWith('.webmanifest')?'application/manifest+json':'text/html';
       res.setHeader('Content-Type',type);res.setHeader('Cache-Control','no-store');
+      res.setHeader('X-Conversations-Revision','onboarding-test');
       let data=await readFile(path.join(root,file));
-      if(req.url==='/sw.js')data=Buffer.from(data.toString().replace('__REVISION__','onboarding-test'));
+      if(req.url==='/sw.js')data=Buffer.from(data.toString().replaceAll('__REVISION__','onboarding-test').replace('__ASSETS__',JSON.stringify(shellAssets)));
       res.end(data);
     });
     await new Promise(resolve=>site.listen(0,'127.0.0.1',resolve));origin='http://127.0.0.1:'+site.address().port;
@@ -152,6 +156,7 @@ try {
       assert.ok((await setPeer(false)).ok);await page.waitForFunction(()=>connected===true,{},{timeout:45000});
       lanOffline=false;await page.evaluate(()=>dispatchEvent(new Event('online')));
       await page.waitForFunction(()=>connected===true);await page.evaluate(()=>api('state'));
+      for(let i=0;i<100 && localAPI===localBefore;i++)await new Promise(resolve=>setTimeout(resolve,100));
       assert.ok(localAPI>localBefore);
       await page.reload();await page.waitForFunction(()=>connected && !document.querySelector('#pair').open);assert.equal(devices.size,2);
       console.log(name+': automatic enrollment, lost enrollment reply, two phones, cached local URL → real WireGuard HTTPS, private saved profile, cancellation, offline outbox, deduplication, bridge restart, peer revocation/recovery and LAN return passed');
