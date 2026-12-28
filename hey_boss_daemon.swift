@@ -11128,7 +11128,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         state(.thinking, "Thinking…")
         let question = messageContent(messages.last!)
         if let audio, let turn = activeTurn, !automatic {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self, weak audio] in
+            _ = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self, weak audio] _ in
                 guard let self, let audio, self.audio === audio, audio.canHearProgress,
                       self.activeTurn == turn, self.messages.last?.phoneID == turn,
                       !self.turnDone, self.phase == .thinking, self.approvalSheet == nil,
