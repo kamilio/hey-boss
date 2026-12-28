@@ -55,6 +55,12 @@ The bridge allows only the configured origin and fixed router endpoint, caps
 concurrent connections and frame sizes, and expires idle connections. Apply
 your HTTPS server's connection/rate limits at the public edge. Origin checking
 is browser isolation; WireGuard peer keys provide authentication.
+Each source IP can open ten connections per ten seconds, with eight active at
+once. A connection must receive the router's WireGuard handshake response within
+ten seconds; unauthenticated connections can forward at most four handshake
+attempts and no data packets. Pings cannot extend that authentication deadline.
+Behind a reverse proxy, these limits apply to the proxy's address; enforce
+per-client limits at that proxy too.
 
 The client generates and saves its identity in IndexedDB, atomically across
 tabs. Reloading reuses it; storage errors never silently rotate the key. Do not

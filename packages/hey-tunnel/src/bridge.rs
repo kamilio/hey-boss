@@ -1,11 +1,16 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, UdpSocket, lookup_host},
     sync::Semaphore,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_tungstenite::{
     accept_hdr_async_with_config,
@@ -27,16 +32,42 @@ pub async fn serve(
     tls: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<(), Error> {
     let slots = Arc::new(Semaphore::new(128));
+    let mut clients: HashMap<IpAddr, (Instant, u32, Weak<Semaphore>)> = HashMap::new();
     loop {
-        let (stream, _) = listener.accept().await?;
+        let (stream, address) = listener.accept().await?;
         let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let now = Instant::now();
+        clients.retain(|_, (since, _, active)| {
+            now.duration_since(*since) < Duration::from_secs(10) || active.strong_count() > 0
+        });
+        if clients.len() >= 1024 && !clients.contains_key(&address.ip()) {
+            continue;
+        }
+        let (since, attempts, active) =
+            clients.entry(address.ip()).or_insert((now, 0, Weak::new()));
+        if now.duration_since(*since) >= Duration::from_secs(10) {
+            *since = now;
+            *attempts = 0;
+        }
+        if *attempts >= 10 {
+            continue;
+        }
+        *attempts += 1;
+        let client = active.upgrade().unwrap_or_else(|| {
+            let client = Arc::new(Semaphore::new(8));
+            *active = Arc::downgrade(&client);
+            client
+        });
+        let Ok(client_slot) = client.try_acquire_owned() else {
             continue;
         };
         let origin = origin.clone();
         let router = router.clone();
         let tls = tls.clone();
         tokio::spawn(async move {
-            let _slot = slot;
+            let _slots = (slot, client_slot);
             let result: Result<(), Error> = async {
                 stream.set_nodelay(true)?;
                 if let Some(tls) = tls {
@@ -103,11 +134,25 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
     .await?;
     udp.connect(router).await?;
     let mut buffer = vec![0; 65535];
+    let authenticate_by = Instant::now() + Duration::from_secs(10);
+    let mut authenticated = false;
+    let mut handshakes = 0;
     loop {
-        let keep_open = timeout(Duration::from_secs(90), async {
+        let deadline = if authenticated {
+            Instant::now() + Duration::from_secs(90)
+        } else {
+            authenticate_by
+        };
+        let keep_open = timeout_at(deadline, async {
             tokio::select! {
                 message = websocket.next() => match message {
-                    Some(Ok(Message::Binary(bytes))) if valid_packet(&bytes) => { udp.send(&bytes).await?; },
+                    Some(Ok(Message::Binary(bytes))) if valid_packet(&bytes) => {
+                        if !authenticated {
+                            if bytes[0] != 1 || handshakes >= 4 { return Err("WireGuard authentication required".into()); }
+                            handshakes += 1;
+                        }
+                        udp.send(&bytes).await?;
+                    },
                     Some(Ok(Message::Ping(bytes))) => { websocket.send(Message::Pong(bytes)).await?; },
                     Some(Ok(Message::Pong(_))) => {},
                     Some(Ok(Message::Close(_))) => {
@@ -122,6 +167,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                 result = udp.recv(&mut buffer) => {
                     let count = result?;
                     if valid_packet(&buffer[..count]) {
+                        if buffer[0] == 2 { authenticated = true; }
                         websocket.send(Message::Binary(buffer[..count].to_vec().into())).await?;
                     }
                 }
