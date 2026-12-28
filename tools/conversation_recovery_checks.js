@@ -11,10 +11,11 @@ async page => {
     const fetch=window.fetch;
     window.fetch=async (url,init)=>{
       if(url!=='/api' || !init?.body || JSON.parse(init.body).action!=='watch')return fetch(url,init);
-      const abort=()=>{window.pushChange=null;};
+      let push;
+      const abort=()=>{if(window.pushChange===push)window.pushChange=null;};
       return new Response(new ReadableStream({
         start(controller){
-          window.pushChange=event=>controller.enqueue(new TextEncoder().encode(JSON.stringify(event)+'\n'));
+          window.pushChange=push=event=>controller.enqueue(new TextEncoder().encode(JSON.stringify(event)+'\n'));
           init.signal?.addEventListener('abort',()=>{abort();controller.error(init.signal.reason);},{once:true});
           pushChange({status:'ok',ready:true});
         },
@@ -22,9 +23,9 @@ async page => {
       }),{headers:{'Content-Type':'application/x-ndjson'}});
     };
   });
-  const notify=async()=>{
+  const notify=async(event={state:true})=>{
     await page.waitForFunction(()=>typeof window.pushChange==='function');
-    await page.evaluate(()=>pushChange({state:true}));
+    await page.evaluate(event=>pushChange(event),event);
   };
   const chatA = '10000000-0000-4000-8000-000000000000', chatB = '20000000-0000-4000-8000-000000000000';
   let chat = chatA, failed = false, denySend = true, sends = 0, revision = 1, states = 0, lists = 0;

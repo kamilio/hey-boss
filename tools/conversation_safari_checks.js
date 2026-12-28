@@ -6,16 +6,37 @@ async (page) => {
   const context=await page.context().browser().newContext({serviceWorkers:'block',ignoreHTTPSErrors:true,viewport:page.viewportSize()});
   page=await context.newPage();
   try {
-  await page.goto(origin);
+  // Playwright's route.fulfill cannot stream a response body. Keep the watch
+  // open in the page; ordinary API calls still use the network fixture.
+  await page.addInitScript(()=>{
+    const fetch=window.fetch;
+    window.fetch=async (url,init)=>{
+      if(url!=='/api' || !init?.body || JSON.parse(init.body).action!=='watch')return fetch(url,init);
+      let push;
+      const abort=()=>{if(window.pushChange===push)window.pushChange=null;};
+      return new Response(new ReadableStream({
+        start(controller){
+          window.pushChange=push=event=>controller.enqueue(new TextEncoder().encode(JSON.stringify(event)+'\n'));
+          init.signal?.addEventListener('abort',()=>{abort();controller.error(init.signal.reason);},{once:true});
+          pushChange({status:'ok',ready:true});
+        },
+        cancel:abort
+      }),{headers:{'Content-Type':'application/x-ndjson'}});
+    };
+  });
+  const notify=async(event={state:true})=>{
+    await page.waitForFunction(()=>typeof window.pushChange==='function');
+    await page.evaluate(event=>pushChange(event),event);
+  };
   let chat = "10000000-0000-4000-8000-000000000000";
   const firstChat=chat, secondChat="30000000-0000-4000-8000-000000000000";
   let active = false, muted = false, recorded = false, heard = false, stall = false;
-  let phase = 'listening', paused = false, approval = null, failStartPoll = true, interruptLabel = 'Interrupt reply', held = false;
+  let phase = 'listening', paused = false, approval = null, failStartState = true, interruptLabel = 'Interrupt reply', held = false;
   const frames = [];
   const requests = [];
   let releaseStart;
   let offline=false, continuous=false, loseReply=false, exchangesAfterLoss=[], inputAcknowledged=0;
-  let transcript='';
+  let transcript='', exchangeVoice;
   let holdMute=false, releaseMute, holdState=false, releaseState, loseMute=false, failMuteState=false;
   let backpressure=false;
   let jitter=false,jitterDrop=false,jitterCalls=0;
@@ -35,8 +56,8 @@ async (page) => {
       if (!releaseStart) await new Promise(resolve=>releaseStart=resolve);
       active = true; r.duplex=p.duplex; r.inputAcknowledged=true; inputAcknowledged=0;
     }
-    if (active && p.action === "state" && failStartPoll) {
-      failStartPoll = false;
+    if (active && p.action === "state" && failStartState) {
+      failStartState = false;
       return route.fulfill({status:503,body:''});
     }
     if (p.action === "stop") active = false;
@@ -62,6 +83,7 @@ async (page) => {
       start:0, end:0, revision:1, messages:[], tools:[], visuals:[]
     });
     if (p.action === "exchange") {
+      if(exchangeVoice){r.voiceState=exchangeVoice;exchangeVoice=null;}
       if (transcript && p.chat === firstChat) r.transcript=transcript;
       if(oldPlaybackWindow)oldWindowRequests.push(Date.now());
       if(backpressure && p.pcm){pressureAttempts.push({at:Date.now(),input:p.input,pcm:p.pcm});return route.fulfill({json:{status:'ok',generation:continuous?2:1,paused,input:inputAcknowledged}});}
@@ -246,7 +268,10 @@ async (page) => {
   await page.locator('#closeSettings').click();
   await page.evaluate(()=>{window.sessionMic=testMic;window.sessionContext=voice.ctx;window.sessionID=voice.id;});
   phase='recording';
+  exchangeVoice={chat,mine:true,voice:{phase,message:phase},muted,paused,canPause:false,passage:'',spoken:0};
+  const stateCount=requests.filter(a=>a==='state').length;
   await page.getByRole('button',{name:'Send voice message'}).waitFor();
+  if(exchangeVoice || requests.filter(a=>a==='state').length!==stateCount)throw Error('Voice phase change required a separate state request');
   transcript='A word <b>in progress</b>';
   await page.getByText(transcript,{exact:true}).waitFor();
   transcript='Corrected words '.repeat(20);
@@ -297,11 +322,11 @@ async (page) => {
   await page.waitForFunction(()=>!voice.packet && voice.input.length<3);
   continuous=true;
   await page.waitForFunction(()=>voice.gen===2 && voice.received>voice.played);
-  await page.waitForFunction(()=>voice.timer && !voice.packet && !voice.input.length && voice.segments.length);
+  await page.waitForFunction(()=>!voice.pumping && !voice.timer && !voice.packet && !voice.input.length && voice.segments.length);
   await page.evaluate(()=>{
     const port=voice.mic.port,receive=port.onmessage;
     port.onmessage=e=>{
-      const ready=voice.timer && !voice.packet && !voice.input.length && voice.segments.length;
+      const ready=!voice.pumping && !voice.timer && !voice.packet && !voice.input.length && voice.segments.length;
       receive(e);
       if(ready){window.sentOnArrival=!!voice.pumping;port.onmessage=receive;}
     };
@@ -404,7 +429,7 @@ async (page) => {
   continuous=false;
   await page.waitForFunction(()=>voice.gen===1 && voice.played===1600);
   await page.locator("#levels:visible").waitFor();
-  // Keep exchange and polling alive while the mute request is delayed.
+  // Deliver an audio event while the mute request is delayed.
   holdMute=true;
   const muteRequests=requests.filter(action=>action==='mute').length;
   await page.evaluate(()=>{
@@ -416,19 +441,20 @@ async (page) => {
   while(!releaseMute)await page.waitForTimeout(25);
   await page.evaluate(()=>refresh());
   const pendingExchanges=requests.filter(action=>action==='exchange').length;
+  await notify({audio:true});
   await page.waitForTimeout(600);
   if(!await page.evaluate(()=>voice.muted && !voice.input.length && $('mute').disabled && $('mute').hasAttribute('data-active') && $('talk').hasAttribute('data-muted'))
       || requests.filter(action=>action==='mute').length!==muteRequests+1
       || requests.filter(action=>action==='exchange').length<=pendingExchanges)
-    throw Error('Live polling or exchange reopened a pending mute');
+    throw Error('State or exchange reopened a pending mute');
   // A state response captured before confirmation must not reopen capture later.
   holdState=true;
-  await page.evaluate(()=>{window.staleMutePoll=refresh();});
+  await page.evaluate(()=>{window.staleMuteState=refresh();});
   while(!releaseState)await page.waitForTimeout(25);
   holdMute=false;releaseMute();releaseMute=null;
   await page.waitForFunction(()=>voice.muted && !voice.pendingMute);
   releaseState();releaseState=null;
-  await page.evaluate(()=>window.staleMutePoll);
+  await page.evaluate(()=>window.staleMuteState);
   if(!await page.evaluate(()=>voice.muted && snapshot.muted))throw Error('Stale state undid confirmed mute');
   holdMute=true;
   await page.getByRole('button',{name:'Resume listening'}).click();
@@ -440,18 +466,22 @@ async (page) => {
   await page.waitForFunction(()=>!voice.muted && !voice.pendingMute);
   await page.getByRole("button",{name:"Pause listening"}).click();
   await page.waitForFunction(()=>voice.muted && window.testMic.enabled);
-  const exchanges=()=>requests.filter(action=>action==='exchange').length, beforePause=exchanges();
+  await page.waitForFunction(()=>!voice.pumping && !voice.packet && !voice.nodes.size && !voice.pendingMute);
+  const exchanges=()=>requests.filter(action=>action==='exchange').length;
   await page.waitForTimeout(200);
+  const beforePause=exchanges();
   const pausedPackets=await page.evaluate(()=>window.micPackets);
   await page.waitForTimeout(1300);
   const extra=await page.evaluate(()=>window.micPackets)-pausedPackets;
   if(extra) throw Error('Paused microphone still posted '+extra+' buffers in 1.3s');
-  const heartbeats=exchanges()-beforePause;
-  if(heartbeats<1 || heartbeats>5) throw Error('Unexpected paused microphone exchange count: '+heartbeats);
+  if(exchanges()!==beforePause)throw Error('Paused microphone polled for output');
+  await notify({audio:true});
+  await page.waitForTimeout(400);
+  if(exchanges()!==beforePause+1)throw Error('Expected one exchange on audio availability');
   await page.getByRole("button",{name:"Resume listening"}).click();
   await page.waitForFunction(()=>!voice.muted && window.testMic.enabled);
   await page.waitForFunction(base=>window.micPackets>base, pausedPackets);
-  phase='speaking';
+  phase='speaking';await notify();
   await page.getByRole("button",{name:"Mute microphone",exact:true}).waitFor();
   await page.getByRole("button",{name:"Pause reply"}).click();
   await page.waitForFunction(()=>!voice.nodes.size);
@@ -471,12 +501,12 @@ async (page) => {
   await page.getByRole("button",{name:"Send voice message"}).click();
   if (!requests.includes("finish") || requests.includes("stop")) throw Error("The recording bubble discarded the unfinished turn");
   for(const [id,label] of [['one','Decline'],['two','Allow once']]) {
-    approval={id,text:'Fixture action '+id};
+    approval={id,text:'Fixture action '+id};await notify();
     await page.getByText(approval.text).waitFor();
     await page.getByRole("button",{name:label}).click();
     await page.locator('#approval').waitFor({state:'hidden'});
   }
-  phase='recording'; await page.getByRole('button',{name:'Send voice message'}).waitFor();
+  phase='recording'; await notify(); await page.getByRole('button',{name:'Send voice message'}).waitFor();
   offline=true; await page.evaluate(()=>dispatchEvent(new Event('offline')));
   await page.getByRole("button",{name:"End voice"}).click();
   await page.waitForFunction(()=>window.testMic.readyState==="ended");
@@ -494,6 +524,7 @@ async (page) => {
   await page.getByRole("button",{name:"Start voice"}).click();
   await page.waitForFunction(()=>typeof window.grantMic==='function');
   chat = "20000000-0000-4000-8000-000000000000";
+  await notify();
   await page.waitForFunction(id=>snapshot?.chat===id,chat);
   await page.evaluate(()=>window.grantMic());
   await page.waitForFunction(()=>window.testMic.readyState==="ended",null,{timeout:4000});
