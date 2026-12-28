@@ -1,4 +1,4 @@
-// First visit to a public HTTPS website; only browser WireGuard reaches the private agent.
+// Hosted HTTPS uses WireGuard, with optional same-host HTTPS LAN handoff on port 8443.
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
 import {createServer as createHTTPS} from 'node:https';
@@ -33,23 +33,45 @@ const shellAssets=Object.keys(files).filter(url=>url!=='/sw.js').concat('/connec
 const chat='10000000-0000-4000-8000-000000000000';
 try{
   for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]){
-    let origin,bridge,remoteAPI=0;
+    let origin,bridge,remoteAPI=0,localAPI=0,slowHealth=false,lanOffline=false,loseLocalReply=false,redirectHealth=false;
+    const lanRequests=[],delayed=[];
     const direct=[],websiteCredentials=[],upgrades=[],messages=[],accepted=new Map(),proxySockets=new Set();
-    const backend=createServer(async(req,res)=>{
+    const agent=async(req,res,local=false)=>{
       let body='';for await(const bytes of req)body+=bytes;
-      assert.equal(req.headers.origin,origin);remoteAPI++;
+      assert.equal(req.headers.origin,origin);local?localAPI++:remoteAPI++;
       if(req.headers.authorization!=='Bearer private-hosted-device-token'){res.writeHead(403).end();return;}
       assert.equal(req.url,'/api');
       const request=JSON.parse(body),result={status:'ok'};
+      if(request.action==='delayed')await new Promise(resolve=>delayed.push(resolve));
       if(request.action==='list')result.chats=[{id:chat,title:'Private hosted agent'}];
       if(request.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,voice:{phase:'idle',detail:'Voice off'},start:0,end:messages.length,revision:accepted.size+1,messages,tools:[],visuals:[],heading:'Private hosted agent'});
       if(request.action==='send'){
         if(!accepted.has(request.message)){accepted.set(request.message,request.text);messages.push({speaker:'You',text:request.text});}
         result.accepted=request.message;
+        if(local && loseLocalReply){loseLocalReply=false;lanOffline=true;req.socket.destroy();return;}
       }
       res.setHeader('Content-Type','application/json');res.end(JSON.stringify(result));
-    });
+    };
+    const backend=createServer((req,res)=>void agent(req,res));
     await new Promise(resolve=>backend.listen(0,'127.0.0.1',resolve));
+    const lan=createHTTPS({cert:await readFile(cert),key:await readFile(key)},async(req,res)=>{
+      lanRequests.push({path:req.url,method:req.method,authorization:req.headers.authorization,cookie:req.headers.cookie});
+      assert.equal(req.headers.cookie,undefined);
+      res.setHeader('Access-Control-Allow-Origin',origin);
+      res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type');
+      res.setHeader('Access-Control-Allow-Methods','POST, GET, OPTIONS');
+      if(req.method==='OPTIONS'){res.writeHead(204).end();return;}
+      if(lanOffline){req.socket.destroy();return;}
+      if(req.url==='/health') {
+        assert.equal(req.headers.authorization,undefined);
+        if(slowHealth)await new Promise(resolve=>setTimeout(resolve,1800));
+        if(redirectHealth){res.writeHead(302,{Location:origin+'/health'}).end();return;}
+        res.setHeader('Content-Type','application/json');res.end('{"local":true}');return;
+      }
+      assert.equal(req.url,'/api');
+      await agent(req,res,true);
+    });
+    await new Promise(resolve=>lan.listen(8443,'127.0.0.1',resolve));
     const site=createHTTPS({cert:await readFile(cert),key:await readFile(key)},async(req,res)=>{
       if(req.headers.authorization || req.headers.cookie)websiteCredentials.push(req.url);
       if(['/api','/pair','/enroll','/health'].includes(req.url)){direct.push(req.url);res.writeHead(404).end();return;}
@@ -59,7 +81,7 @@ try{
       res.setHeader('Content-Type',req.url.endsWith('.wasm')?'application/wasm':req.url.endsWith('.js')?'text/javascript':req.url.endsWith('.css')?'text/css':req.url.endsWith('.png')?'image/png':req.url.endsWith('.webmanifest')?'application/manifest+json':'text/html');
       res.setHeader('Cache-Control','no-store');
       let data=await readFile(path.join(root,file));
-      if(req.url==='/')data=data.toString().replace('<head>','<head><meta name="conversation-tunnel" content="only">');
+      if(req.url==='/')data=data.toString().replace('<head>','<head><meta name="conversation-tunnel" content="only">').replace("connect-src 'self' wss:","connect-src 'self' wss: https://*:8443");
       if(req.url==='/app.js')data=data.toString()+'\n/* Conversations-Revision: hosted-test */';
       if(req.url==='/sw.js')data=data.toString().replaceAll('__REVISION__','hosted-test').replace('__ASSETS__',JSON.stringify(shellAssets));
       res.end(data);
@@ -109,9 +131,11 @@ try{
         await page.getByLabel('Connection profile',{exact:true}).fill(JSON.stringify(value));
         await page.getByRole('button',{name:'Connect',exact:true}).click();
       };
-      for(const invalid of [{...profile,public_key:Buffer.alloc(32,1).toString('base64')},{...profile,bridge_url:'wss://127.0.0.1:1/tunnel'}]){
+      const invalidLocal=[null,42,'http://127.0.0.1:8443','https://elsewhere.example:8443','https://mac.local:8443','https://mac.local.:8443',origin,'https://127.0.0.1:8444','https://user:password@127.0.0.1:8443','https://127.0.0.1:8443/api','https://127.0.0.1:8443/?x=1','https://127.0.0.1:8443/#secret','https://127.0.0.1:8443/?','https://127.0.0.1:8443/#'];
+      for(const invalid of [{...profile,public_key:Buffer.alloc(32,1).toString('base64')},{...profile,bridge_url:'wss://127.0.0.1:1/tunnel'},...invalidLocal.map(local_url=>({...profile,local_url}))]){
         await pair(invalid);await page.locator('#pairError').filter({hasText:/\S/}).waitFor();
         assert.equal(await saved(),null);assert.equal(upgrades.length,0);assert.equal(remoteAPI,0);
+        assert.equal(lanRequests.length,0);
       }
       await pair({...profile,token:'rejected-device-token'});
       await page.locator('#pairError').filter({hasText:/\S/}).waitFor();
@@ -130,10 +154,73 @@ try{
       assert.deepEqual(direct,[]);assert.deepEqual(websiteCredentials,[]);
       assert.ok(!await page.evaluate(()=>JSON.stringify(localStorage).includes('private-hosted-device-token')));
       assert.ok((await context.cookies()).length===0);
-      console.log(name+': hosted HTTPS first launch, durable public-key command, wrong key/bridge rejection, verify-before-save, private WireGuard delivery, no direct API/credentials, saved profile and draft after reload passed');
+      assert.equal(lanRequests.length,0,'Profiles without local_url must stay tunnel-only');
+      const lanProfile={...profile,local_url:'https://127.0.0.1:8443'};
+      await page.evaluate(async profile=>{
+        window.lanFetches=[];
+        const original=window.fetch;
+        window.fetch=(url,options)=>{
+          if(new URL(url,location.href).port==='8443')lanFetches.push({path:new URL(url,location.href).pathname,credentials:options.credentials,redirect:options.redirect,cache:options.cache});
+          return original(url,options);
+        };
+        await (await import('/transport.js')).pairProfile(JSON.stringify(profile));
+      },lanProfile);
+      slowHealth=true;
+      const elapsed=await page.evaluate(async()=>{dispatchEvent(new Event('online'));const start=performance.now();await api('state');return performance.now()-start;});
+      assert.ok(elapsed<1000,'LAN probe stalled active tunnel traffic');
+      await page.waitForTimeout(1900);slowHealth=false;
+      redirectHealth=true;
+      await page.evaluate(()=>{dispatchEvent(new Event('online'));return api('state');});
+      await page.waitForTimeout(200);
+      assert.deepEqual(direct,[],'Health redirect reached the website');
+      assert.equal(localAPI,0,'Failed health probe enabled LAN API');
+      await page.evaluate(()=>{window.drainingRequest=api('delayed');});
+      for(let i=0;i<100 && !delayed.length;i++)await page.waitForTimeout(20);
+      assert.equal(delayed.length,1);
+      redirectHealth=false;
+      await page.evaluate(()=>{dispatchEvent(new Event('online'));return api('state');});
+      await page.waitForFunction(()=>document.querySelector('#connectionRoute').textContent==='Wi-Fi');
+      assert.ok(localAPI>0);
+      delayed.shift()();await page.evaluate(()=>drainingRequest);
+      assert.equal(await page.locator('#connectionRoute').textContent(),'Wi-Fi','Draining tunnel changed the active route');
+      // The failed POST may have reached the Mac; only the durable outbox may retry it.
+      lanOffline=true;
+      const remoteBefore=remoteAPI;
+      await page.evaluate(async()=>{
+        const transport=await import('/transport.js');
+        try {await transport.request('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'state'}),signal:AbortSignal.timeout(3000)});throw Error('Offline LAN request succeeded');}
+        catch(error){if(error.message==='Offline LAN request succeeded')throw error;}
+      });
+      assert.equal(remoteAPI,remoteBefore,'Transport replayed a failed LAN POST through the tunnel');
+      await page.evaluate(()=>api('state'));
+      assert.ok(remoteAPI>remoteBefore);
+      lanOffline=false;
+      await page.evaluate(()=>{dispatchEvent(new Event('online'));return api('state');});
+      await page.waitForFunction(()=>document.querySelector('#connectionRoute').textContent==='Wi-Fi');
+      loseLocalReply=true;
+      await page.getByRole('textbox',{name:'Message'}).fill('Queued across the LAN handoff.');
+      await page.getByRole('button',{name:'Send message',exact:true}).click();
+      await page.waitForFunction(()=>connected && !document.querySelector('#outbox').children.length);
+      assert.equal(messages.filter(message=>message.text==='Queued across the LAN handoff.').length,1);
+      await page.evaluate(async()=>{
+        const transport=await import('/transport.js');transport.leave('{}');
+        for(const path of ['/enroll','/pair','https://elsewhere.example/api'])
+          if((await transport.request(path,{})).status!==403)throw Error('Hosted transport allowed a non-API request');
+      });
+      assert.ok(lanRequests.every(request=>request.path==='/health' || request.path==='/api'));
+      assert.ok(lanRequests.filter(request=>request.path==='/api' && request.method==='POST').every(request=>request.authorization==='Bearer private-hosted-device-token'));
+      assert.ok(await page.evaluate(()=>lanFetches.every(request=>request.credentials==='omit' && request.redirect==='error' && request.cache==='no-store')));
+      assert.deepEqual(direct,[]);assert.deepEqual(websiteCredentials,[]);
+      assert.equal(new URL(page.url()).origin,origin);
+      lanOffline=false;
+      const upgradesBefore=upgrades.length;
+      await page.reload();await page.waitForFunction(()=>connected && document.querySelector('#connectionRoute').textContent==='Wi-Fi');
+      assert.equal(upgrades.length,upgradesBefore,'Home reload opened a tunnel before probing the LAN');
+      assert.deepEqual(await saved(),lanProfile);
+      console.log(name+': hosted pairing, strict local profile, credentialless probes, tunnel-only default, LAN handoff/drain, nonblocking probe, no POST replay, queued lost-reply deduplication and direct home reload passed');
     }finally{
-      await browser.close();for(const socket of proxySockets)socket.destroy();site.closeAllConnections();backend.closeAllConnections();
-      await Promise.all([new Promise(resolve=>site.close(resolve)),new Promise(resolve=>backend.close(resolve))]);
+      await browser.close();for(const socket of proxySockets)socket.destroy();site.closeAllConnections();backend.closeAllConnections();lan.closeAllConnections();
+      await Promise.all([new Promise(resolve=>site.close(resolve)),new Promise(resolve=>backend.close(resolve)),new Promise(resolve=>lan.close(resolve))]);
       await stop(bridge.child);await stop(peer.child);
     }
   }

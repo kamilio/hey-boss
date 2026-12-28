@@ -39,6 +39,12 @@ async function validateProfile(value) {
     throw Error('This connection profile belongs to a different website. Open the website configured on your Mac.');
   if(backend.protocol!=='https:' || backend.username || backend.password || backend.hash || backend.search || backend.pathname!=='/')
     throw Error('The Mac connection must use an HTTPS address without credentials.');
+  if(value.local_url!==undefined) {
+    const expected=new URL(location.origin);expected.port='8443';
+    if(typeof value.local_url!=='string' || ![expected.origin,expected.origin+'/'].includes(value.local_url) ||
+      expected.origin===location.origin || expected.hostname.replace(/\.$/,'').endsWith('.local'))
+      throw Error('The Wi-Fi connection must use this website’s HTTPS hostname on port 8443.');
+  }
   const address=value=>typeof value==='string' && /^\d+\.\d+\.\d+\.\d+$/.test(value) && value.split('.').every(part=>String(Number(part))===part && Number(part)<=255);
   if(!address(value.tunnel_address) || (value.backend_address!==undefined && !address(value.backend_address)) ||
     (value.dns_server!==undefined && !address(value.dns_server)) || (value.ca_certificate!==undefined && typeof value.ca_certificate!=='string'))
@@ -73,7 +79,7 @@ export async function pairProfile(text) {
       const state=JSON.parse(new TextDecoder().decode(await response.arrayBuffer()));
       if(state.status!=='ok' || typeof state.chat!=='string' || !state.chat)throw Error();
       await saved(next);
-      profile=next;loaded=Promise.resolve();tunnel=candidate;route('Private tunnel');status('Private tunnel ready');
+      profile=next;loaded=Promise.resolve();tunnel=candidate;local=false;checked=0;route('Private tunnel');status('Private tunnel ready');
     } catch {
       await candidate?.close();
       throw Error('Could not verify the connection. Keep your Mac online and paste a fresh profile copied by it.');
@@ -86,14 +92,16 @@ function route(value) {
   lastRoute=value;dispatchEvent(new CustomEvent('phone-route',{detail:value}));
 }
 async function reachable() {
+  if(tunnelOnly && local===true)return true;
   if(Date.now()-checked<5000)return local;
   const revision=networkRevision;
-  probing ??= fetch('/health',{cache:'no-store',signal:AbortSignal.timeout(1200)})
+  probing ??= fetch(tunnelOnly?new URL('/health',profile.local_url):'/health',{
+    cache:'no-store',...(tunnelOnly?{credentials:'omit',redirect:'error'}:{}),signal:AbortSignal.timeout(1200)})
     .then(async response=>{const next=response.ok && (await response.json()).local===true;if(revision===networkRevision)local=next;return local;})
     .catch(()=>{if(revision===networkRevision)local=false;return local;})
     .finally(()=>{if(revision===networkRevision){checked=Date.now();probing=null;}});
   // Once away from the LAN, probing must never stall voice or agent traffic.
-  return local===false?false:probing;
+  return tunnelOnly?(local===undefined && !tunnel && !opening?probing:local===true):local===false?false:probing;
 }
 function headers(options) {
   const headers=new Headers(options.headers);
@@ -151,9 +159,10 @@ export async function request(path, options) {
   options.signal?.throwIfAborted();
   if(tunnelOnly && (!profile || path!=='/api'))return new Response(null,{status:403});
   // Without a saved profile, ordinary local login remains available.
-  if(!tunnelOnly && (!profile || await reachable())) {
+  if(tunnelOnly ? profile.local_url && await reachable() : !profile || await reachable()) {
     try {
-      const response=await fetch(path,{...options,headers:headers(options)});
+      const response=await fetch(tunnelOnly?new URL('/api',profile.local_url):path,{...options,headers:headers(options),
+        ...(tunnelOnly?{credentials:'omit',redirect:'error',cache:'no-store'}:{})});
       if(response.ok) {
         local=true;checked=Date.now();route('Wi-Fi');openingController?.abort();
         if(tunnel){
@@ -162,8 +171,9 @@ export async function request(path, options) {
           if(requests)requests.timer=setTimeout(()=>{void previous.close();},30000);
           else void previous.close();
         }
-        void enroll();
+        if(!tunnelOnly)void enroll();
       }
+      if(tunnelOnly && !response.ok){local=false;checked=Date.now();}
       return response;
     } catch(error) {
       if(!options.signal?.aborted || options.signal.reason?.name==='TimeoutError'){local=false;checked=Date.now();}
@@ -173,7 +183,7 @@ export async function request(path, options) {
   const active=await connection(options.signal);
   options.signal?.throwIfAborted();
   // A canceled connection has not sent this request; use the recovered LAN.
-  if(!active || (!tunnelOnly && local===true && active!==tunnel))return request(path,options);
+  if(!active || ((!tunnelOnly || profile.local_url) && local===true && active!==tunnel))return request(path,options);
   let requests=pending.get(active);
   if(!requests){requests={count:0,timer:null};pending.set(active,requests);}
   requests.count++;

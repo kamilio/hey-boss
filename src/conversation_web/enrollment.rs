@@ -14,6 +14,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
     bridge_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_url: Option<String>,
     router_ssh: String,
     #[serde(default = "interface")]
     interface: String,
@@ -55,6 +57,17 @@ impl Config {
             return Err(io::Error::other(
                 "Use a WSS bridge URL, SSH host/alias and WireGuard interface name",
             ));
+        }
+        if let Some(local) = &config.local_url {
+            let host = url.host_str().unwrap();
+            if host.trim_end_matches('.').ends_with(".local")
+                || url.port() == Some(8443)
+                || local.strip_suffix('/').unwrap_or(local) != format!("https://{host}:8443")
+            {
+                return Err(io::Error::other(
+                    "Use the website hostname over HTTPS on port 8443 for local_url",
+                ));
+            }
         }
         Ok(config)
     }
@@ -404,9 +417,11 @@ impl Enrollment {
         if !router.peers.iter().any(|(peer, _)| peer == key) {
             add(key, address)?;
         }
-        Ok(
-            json!({"public_key":key,"bridge_url":self.config.bridge_url,"router_public_key":router.public_key,"tunnel_address":address,"backend_address":self.config.backend_address,"backend_url":self.backend_url,"ca_certificate":self.ca_certificate,"token":token}),
-        )
+        let mut profile = json!({"public_key":key,"bridge_url":self.config.bridge_url,"router_public_key":router.public_key,"tunnel_address":address,"backend_address":self.config.backend_address,"backend_url":self.backend_url,"ca_certificate":self.ca_certificate,"token":token});
+        if let Some(local) = &self.config.local_url {
+            profile["local_url"] = json!(local);
+        }
+        Ok(profile)
     }
     pub(super) fn reconcile(&self) -> io::Result<()> {
         let _provisioning = self.lock()?;
@@ -617,6 +632,9 @@ mod tests {
         }
         let (directory, _) = fixture();
         for (name, value) in [
+            ("local_url", "https://other.example:8443"),
+            ("local_url", "https://bridge.example:8443/api"),
+            ("local_url", "http://bridge.example:8443"),
             ("router_ssh", "-oProxyCommand=bad"),
             ("interface", "wg0;bad"),
             ("bridge_url", "ws://insecure.example/tunnel"),
@@ -628,6 +646,25 @@ mod tests {
             fs::write(&path, config.to_string()).unwrap();
             assert!(Config::read(&path).is_err());
         }
+    }
+    #[test]
+    fn lan_route_is_opt_in_and_private_backend_stays_unchanged() {
+        let (directory, mut enrollment) = fixture();
+        let profile = enrollment
+            .enroll_with(&key(2), &router(""), |_, _| Ok(()))
+            .unwrap();
+        assert!(profile.get("local_url").is_none());
+        let path = directory.path().join("router.json");
+        let mut config = serde_json::to_value(&enrollment.config).unwrap();
+        config["local_url"] = json!("https://bridge.example:8443");
+        fs::write(&path, config.to_string()).unwrap();
+        enrollment.config = Config::read(&path).unwrap();
+        let updated = enrollment
+            .enroll_with(&key(2), &router(""), |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(updated["local_url"], config["local_url"]);
+        assert_eq!(updated["backend_url"], profile["backend_url"]);
+        assert_eq!(updated["token"], profile["token"]);
     }
     #[test]
     fn device_bearer_authentication_is_bound_to_local_origin_and_private_routes() {
