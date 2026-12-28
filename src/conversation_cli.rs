@@ -127,6 +127,12 @@ pub enum Chats {
         /// Configure automatic phone enrollment from a router infrastructure JSON file.
         #[arg(long, conflicts_with_all = ["install", "pairing_code", "copy_link"])]
         tunnel_config: Option<std::path::PathBuf>,
+        /// Export the website-only static shell into a new directory.
+        #[arg(long, conflicts_with_all = ["install", "pairing_code", "copy_link", "tunnel_config", "pair_browser"])]
+        export_site: Option<std::path::PathBuf>,
+        /// Enroll this browser's public key and copy its private profile to the clipboard.
+        #[arg(long, conflicts_with_all = ["install", "pairing_code", "copy_link", "tunnel_config", "export_site"])]
+        pair_browser: Option<String>,
     },
     /// Show one page, newest first.
     List {
@@ -169,12 +175,16 @@ impl Chats {
                 pairing_code,
                 copy_link,
                 tunnel_config,
+                export_site,
+                pair_browser,
             } => {
                 return web::run(
                     *install,
                     *pairing_code,
                     *copy_link,
                     tunnel_config.as_deref(),
+                    export_site.as_deref(),
+                    pair_browser.as_deref(),
                 );
             }
             Self::List {

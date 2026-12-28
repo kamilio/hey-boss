@@ -99,14 +99,28 @@ struct Release {
     revision: String,
     manifest: Vec<u8>,
     worker: Vec<u8>,
+    index: Vec<u8>,
+    app: Vec<u8>,
 }
 
 impl Release {
-    fn new(config: &[u8]) -> Self {
+    fn new(config: &[u8], website: bool) -> Self {
+        let index = include_str!("conversation_web/index.html");
+        let index = if website {
+            index
+                .replacen(
+                    "<head>",
+                    "<head><meta name=\"conversation-tunnel\" content=\"only\">",
+                    1,
+                )
+                .into_bytes()
+        } else {
+            index.as_bytes().to_vec()
+        };
         let mut hash = Sha256::new();
         for (path, _, data) in ASSETS {
             hash.update(path.as_bytes());
-            hash.update(data);
+            hash.update(if *path == "/" { index.as_slice() } else { data });
         }
         hash.update(config);
         let revision = format!("{:x}", hash.finalize());
@@ -120,12 +134,60 @@ impl Release {
             .replace("__ASSETS__", &serde_json::to_string(&assets).unwrap())
             .into_bytes();
         let manifest = serde_json::to_vec(&json!({"revision":revision,"assets":assets})).unwrap();
+        let app = format!(
+            "{}\n/* Conversations-Revision: {revision} */\n",
+            include_str!("conversation_web/app.js")
+        )
+        .into_bytes();
         Self {
             revision,
             manifest,
             worker,
+            index,
+            app,
         }
     }
+}
+
+fn export_site(directory: &Path) -> io::Result<()> {
+    let release = Release::new(b"{}", true);
+    fs::create_dir(directory)?;
+    let result = (|| {
+        for (path, _, data) in ASSETS {
+            let name = if *path == "/" {
+                "index.html"
+            } else {
+                &path[1..]
+            };
+            let destination = directory.join(name);
+            fs::create_dir_all(destination.parent().unwrap())?;
+            let data: &[u8] = match *path {
+                "/" => &release.index,
+                "/app.js" => &release.app,
+                "/sw.js" => &release.worker,
+                _ => data,
+            };
+            fs::write(destination, data)?;
+        }
+        fs::write(directory.join("release.json"), &release.manifest)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(directory);
+    }
+    result
+}
+
+fn copy_to_clipboard(data: &[u8]) -> io::Result<()> {
+    let mut child = std::process::Command::new("/usr/bin/pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    let copied = child.stdin.take().unwrap().write_all(data);
+    let status = child.wait()?;
+    copied?;
+    if !status.success() {
+        return Err(io::Error::other("Could not copy to the clipboard"));
+    }
+    Ok(())
 }
 
 fn header(key: &str, value: &str) -> Header {
@@ -196,10 +258,11 @@ fn handle(
             );
         }
         if let Some((_, mime, data)) = ASSETS.iter().find(|(path, _, _)| *path == req.url()) {
-            let data = if req.url() == "/sw.js" {
-                release.worker.clone()
-            } else {
-                data.to_vec()
+            let data = match req.url() {
+                "/sw.js" => release.worker.clone(),
+                "/app.js" => release.app.clone(),
+                "/" => release.index.clone(),
+                _ => data.to_vec(),
             };
             let revision =
                 matches!(req.url(), "/app.js" | "/sw.js").then_some(release.revision.as_str());
@@ -220,8 +283,11 @@ fn handle(
         .strip_prefix("Bearer ")
         .unwrap_or("")
         .to_owned();
-    let authenticated = paired || (local && enrollment.is_some_and(|e| e.authenticated(&bearer)));
-    if !local || (!pair && !authenticated) {
+    let website =
+        req.url() == "/api" && enrollment.is_some_and(|e| e.website_origin(field("Origin")));
+    let authenticated =
+        paired || ((local || website) && enrollment.is_some_and(|e| e.authenticated(&bearer)));
+    if (!local && !website) || (!pair && !authenticated) {
         return reply(req, 403, "text/plain", vec![], None, None);
     }
     let limit = if pair || enroll {
@@ -321,7 +387,16 @@ pub(super) fn run(
     pairing_code: bool,
     copy_link: bool,
     tunnel_config: Option<&Path>,
+    export_site: Option<&Path>,
+    pair_browser: Option<&str>,
 ) -> io::Result<()> {
+    if let Some(directory) = export_site {
+        self::export_site(directory)?;
+        println!(
+            "Static site exported. Host its contents at the HTTPS origin of your configured WSS bridge."
+        );
+        return Ok(());
+    }
     let exe = std::env::current_exe()?.canonicalize()?;
     if !cfg!(target_os = "macos") || exe.with_file_name("hey-boss.companion").exists() {
         return Err(io::Error::other(
@@ -372,23 +447,22 @@ pub(super) fn run(
     }
     let host = fs::read_to_string(web.join("host"))?;
     if copy_link {
-        let mut child = std::process::Command::new("/usr/bin/pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .spawn()?;
-        let copied = write!(
-            child.stdin.take().unwrap(),
-            "https://{}/#pair={key}",
-            host.trim()
-        );
-        let status = child.wait()?;
-        copied?;
-        if !status.success() {
-            return Err(io::Error::other("Could not copy the sign-in link"));
-        }
+        copy_to_clipboard(format!("https://{}/#pair={key}", host.trim()).as_bytes())?;
         println!("Sign-in link copied. Paste it into Safari on your iPhone.");
         return Ok(());
     }
     let enrollment = enrollment::Enrollment::open(&web, host.trim())?;
+    if let Some(public_key) = pair_browser {
+        let enrollment = enrollment.as_ref().ok_or_else(|| {
+            io::Error::other("Configure the WireGuard router with --tunnel-config first")
+        })?;
+        let profile = enrollment.enroll(public_key)?;
+        copy_to_clipboard(&serde_json::to_vec(&profile)?)?;
+        println!(
+            "Browser profile copied. Paste it into the website in the browser that supplied this public key."
+        );
+        return Ok(());
+    }
     let listener = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
     listener.set_only_v6(false)?;
     listener.set_reuse_address(true)?;
@@ -403,7 +477,7 @@ pub(super) fn run(
     )
     .map_err(io::Error::other)?;
     let socket = state.join("daemon.sock");
-    let release = Release::new(b"{}");
+    let release = Release::new(b"{}", false);
     std::thread::scope(|scope| {
         if let Some(enrollment) = &enrollment {
             scope.spawn(|| {
@@ -440,8 +514,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn website_export_is_complete_distinct_and_refuses_existing_directories() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let site = directory.path().join("site");
+        run(false, false, false, None, Some(&site), None).unwrap();
+        let release = Release::new(b"{}", true);
+        assert_ne!(release.revision, Release::new(b"{}", false).revision);
+        let index = fs::read_to_string(site.join("index.html")).unwrap();
+        assert!(index.contains("<meta name=\"conversation-tunnel\" content=\"only\">"));
+        assert_eq!(fs::read(site.join("connection.json")).unwrap(), b"{}");
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(site.join("release.json")).unwrap()).unwrap();
+        assert_eq!(manifest["revision"], release.revision);
+        for asset in manifest["assets"].as_array().unwrap() {
+            let path = asset.as_str().unwrap();
+            assert!(
+                site.join(if path == "/" {
+                    "index.html"
+                } else {
+                    &path[1..]
+                })
+                .is_file()
+            );
+        }
+        let app = fs::read_to_string(site.join("app.js")).unwrap();
+        assert!(app.ends_with(&format!(
+            "/* Conversations-Revision: {} */\n",
+            release.revision
+        )));
+        assert_eq!(fs::read(site.join("sw.js")).unwrap(), release.worker);
+        assert_eq!(
+            export_site(&site).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read_to_string(site.join("index.html")).unwrap(), index);
+        for secret in [
+            "router.json",
+            "devices.sqlite",
+            "pairing-code",
+            "server.key",
+            "profile.json",
+        ] {
+            assert!(!site.join(secret).exists());
+        }
+    }
+
+    #[test]
     fn release_manifest_and_script_headers_match_the_worker() {
-        let release = Release::new(b"{}");
+        let release = Release::new(b"{}", false);
         let manifest: Value = serde_json::from_slice(&release.manifest).unwrap();
         assert_eq!(manifest["revision"], release.revision);
         let worker = std::str::from_utf8(&release.worker).unwrap();
@@ -504,11 +624,11 @@ mod tests {
     #[test]
     fn shell_revision_covers_connection_settings_and_all_tunnel_dependencies() {
         assert_ne!(
-            Release::new(b"{}").worker,
-            Release::new(br#"{"bridge_url":"wss://bridge.example/tunnel"}"#).worker
+            Release::new(b"{}", false).worker,
+            Release::new(br#"{"bridge_url":"wss://bridge.example/tunnel"}"#, false).worker
         );
         assert!(
-            !String::from_utf8(Release::new(b"{}").worker)
+            !String::from_utf8(Release::new(b"{}", false).worker)
                 .unwrap()
                 .contains("__REVISION__")
         );
@@ -525,7 +645,8 @@ mod tests {
                     .iter()
                     .any(|(asset, _, data)| *asset == path && !data.is_empty())
             );
-            let manifest: Value = serde_json::from_slice(&Release::new(b"{}").manifest).unwrap();
+            let manifest: Value =
+                serde_json::from_slice(&Release::new(b"{}", false).manifest).unwrap();
             assert!(
                 manifest["assets"]
                     .as_array()
@@ -538,7 +659,7 @@ mod tests {
 
     #[test]
     fn only_authenticated_uploads_may_exceed_the_small_request_limit() {
-        let release = Release::new(b"{}");
+        let release = Release::new(b"{}", false);
         let directory = tempfile::tempdir_in(".").unwrap();
         let socket = directory.path().join("absent.sock");
         for (action, size, cookie, forwarded) in [
@@ -573,7 +694,7 @@ mod tests {
 
     #[test]
     fn authentication_is_required_regardless_of_peer_network() {
-        let release = Release::new(b"{}");
+        let release = Release::new(b"{}", false);
         let directory = tempfile::tempdir_in(".").unwrap();
         let socket = directory.path().join("absent.sock");
         for peer in [
