@@ -19,6 +19,8 @@ let missingQueuedSend=false, mismatchedChat=false, holdQueue=false, queuePaused=
 const delivered=new Set(), cancelRequests=[], resumeRequests=[];
 let deferIdleState=false, verifyDelay=false;
 const verifyingReplies=[];
+let deferActions=false;
+const pendingActions=[], actionRequests=[];
 const idleResponses=[];
 let peerConfig, bridge;
 async function startBridge() {
@@ -63,6 +65,10 @@ async function handler(req,res) {
   if(req.url==='/control') {
     const input=bytes?JSON.parse(bytes):{};
     if(input.reset||input.releaseIdleState){deferIdleState=false;for(const reply of idleResponses.splice(0))reply();}
+    if(input.reset||input.releaseActions){deferActions=false;for(const pending of pendingActions.splice(0))pending.complete(!!input.failAction);}
+    if(input.releaseAction)pendingActions.shift()?.complete(!!input.failAction);
+    if('deferActions'in input)deferActions=input.deferActions;
+    if(input.reset)actionRequests.length=0;
     // Each reset starts an independent test scenario, including rate-limit state.
     if(input.reset)await resetBridge();
     if(input.reset){offline=false;remote=false;lost=false;delayedMute=false;localDown=false;localHang=false;leaveAfterSend=false;sendAttempts=0;bridgeOpens=0;session=null;muted=false;paused=false;receipts.clear();for(const chat of chats.values()){chat.messages=[];chat.queue=[];}revision++;}
@@ -83,7 +89,7 @@ async function handler(req,res) {
     if('partialInput'in input)partialInput=input.partialInput;if('noInputAcknowledgements'in input)noInputAcknowledgements=input.noInputAcknowledgements;
     if('slowInput'in input)slowInput=input.slowInput;
     if('deferIdleState'in input)deferIdleState=input.deferIdleState;
-    return json({offline,remote,localDown,receipts:receipts.size,sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,cancelRequests,resumeRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
+    return json({offline,remote,localDown,receipts:receipts.size,sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
   }
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
   if(req.url==='/test-profile' && req.socket.localPort===4787) {
@@ -103,7 +109,13 @@ async function handler(req,res) {
   if(req.url!=='/api')return json({},404);
   if(offline)return json({},503);
   const p=JSON.parse(bytes), chat=chats.get(p.chat)||chats.get(selected);
-  const reply=value=>json({status:'ok',...value});
+  const deferred=['mute','pause','model','cancel_queued','resume_queue'].includes(p.action);
+  if(deferred)actionRequests.push({action:p.action,session:p.session});
+  const reply=value=>{
+    const complete=fail=>json(fail?{status:'error',error:'Delayed action failed.'}:{status:'ok',...value});
+    if(deferActions&&deferred)pendingActions.push({action:p.action,session:p.session,complete});
+    else complete(false);
+  };
   switch(p.action) {
     case 'list':return reply({chats:[...chats.values()].map(({id,title})=>({id,title})),next:null});
     case 'state': {
@@ -134,11 +146,11 @@ async function handler(req,res) {
       return reply({chat:chat.id});
     case 'new': selected=crypto.randomUUID();chats.set(selected,{id:selected,title:'New conversation',messages:[]});revision++;return reply({chat:selected});
     case 'open':selected=p.chat;revision++;return reply({chat:selected});
-    case 'start':session=p.session;played=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();return reply({chat:chat.id,duplex:false,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
+    case 'start':session=p.session;muted=false;paused=false;played=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();return reply({chat:chat.id,duplex:false,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
     case 'stop':
       if(session!==p.session)return json({status:'error',error:'Voice session ended.'});
       session=null;return reply({});
-    case 'mute':if(delayedMute)await new Promise(resolve=>setTimeout(resolve,600));muted=!muted;return reply({});
+    case 'mute':muted=!muted;if(delayedMute)await new Promise(resolve=>setTimeout(resolve,600));return reply({});
     case 'pause':paused=!paused;return reply({});
     case 'exchange':
       if(session!==p.session)return json({status:'error',error:'Voice session ended.'});

@@ -321,13 +321,17 @@ final class ConversationStore {
             return
         }
         busy = true; defer { busy = false }
+        let currentTransport = transport
+        var currentSelection = selection
         // Reconcile an uncertain send before removing its durable local receipt.
         await sending?.value
+        guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
         do {
             var alreadySent = false
             var serverQueue = snapshot?.serverQueue == true
             if snapshot == nil {
                 let state = try await call("state", ["chat": chat])
+                guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
                 guard state["chat"] as? String == chat else { throw ConversationError("Open this chat on your Mac to remove its message.") }
                 serverQueue = state["serverQueue"] as? Bool == true
                 guard serverQueue || state["queuedSend"] as? Bool != true else {
@@ -338,32 +342,41 @@ final class ConversationStore {
             }
             if remote || serverQueue {
                 let result = try await call("cancel_queued", ["chat": chat, "message": id])
+                guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
                 guard result["chat"] as? String == chat, let cancelled = result["cancelled"] as? Bool else {
                     throw ConversationError("Your Mac has not confirmed removal. Try again.")
                 }
                 alreadySent = !cancelled
                 selection += 1 // Discard polls captured before the queue changed.
+                currentSelection = selection
             }
             var next = saved
             next.outbox.removeAll { $0.id.caseInsensitiveCompare(id) == .orderedSame && $0.chat == chat }
             try next.save(); saved = next
             if snapshot?.chat == chat { snapshot?.queue?.removeAll { $0.id.caseInsensitiveCompare(id) == .orderedSame } }
             notice = ""; await refresh()
-            if alreadySent { notice = "This message has already been sent." }
-        } catch { notice = friendly(error) }
+            if alreadySent, transport === currentTransport, selection == currentSelection { notice = "This message has already been sent." }
+        } catch {
+            if transport === currentTransport, selection == currentSelection, !Task.isCancelled { notice = friendly(error) }
+        }
     }
     func resumeQueue() async {
         guard !busy, let state = snapshot, state.serverQueue == true, state.queuePaused == true,
               state.queue?.isEmpty == false, state.chat == saved.chat else { return }
         busy = true; defer { busy = false }
+        let currentTransport = transport, currentSelection = selection
         do {
             let result = try await call("resume_queue", ["chat": state.chat])
+            guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
             guard result["chat"] as? String == state.chat else { throw ConversationError("Open this chat on your Mac to resume its queue.") }
             selection += 1
             notice = ""; await refresh()
-        } catch { notice = friendly(error) }
+        } catch {
+            if transport === currentTransport, selection == currentSelection, !Task.isCancelled { notice = friendly(error) }
+        }
     }
     func action(_ action: String, _ fields: [String: Any] = [:]) async {
+        let currentTransport = transport, currentSelection = selection, requestedSession = sessionID
         var fields = fields
         if action == "cancel" {
             guard snapshot?.canCancel == true, let turn = snapshot?.turn else { return }
@@ -373,26 +386,34 @@ final class ConversationStore {
         if action == "pause", snapshot?.canPause != true { return }
         if action == "finish", phase != "recording" { return }
         if action == "mute" {
-            guard pendingMute == nil else { return }
+            guard pendingMute == nil, voiceOn, let engine = audio, let id = requestedSession else { return }
             let muted = !(snapshot?.muted ?? false)
             pendingMute = muted
             snapshot?.muted = muted
             // Stop capture on touch, without waiting for a network round trip.
-            if muted { audio?.microphone.mute(true) }
-            defer { pendingMute = nil }
+            if muted { engine.microphone.mute(true) }
+            defer { if sessionID == id, audio === engine { pendingMute = nil } }
             do {
                 _ = try await call(action, fields)
+                guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
                 notice = ""
                 await refresh()
-                audio?.microphone.mute(muted)
+                guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
+                engine.microphone.mute(muted)
             } catch {
+                guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
                 await stopVoice()
-                notice = friendly(error)
+                if audio == nil, sessionID == nil, selection == currentSelection, transport === currentTransport { notice = friendly(error) }
             }
             return
         }
-        do { _ = try await call(action, fields); notice = ""; await refresh() }
-        catch { notice = friendly(error) }
+        do {
+            _ = try await call(action, fields)
+            guard selection == currentSelection, sessionID == requestedSession, transport === currentTransport, !Task.isCancelled else { return }
+            notice = ""; await refresh()
+        } catch {
+            if selection == currentSelection, sessionID == requestedSession, transport === currentTransport, !Task.isCancelled { notice = friendly(error) }
+        }
     }
     func startVoice() {
         guard connected, !voiceOn, !voiceStarting, let chat = saved.chat else { return }
@@ -457,6 +478,7 @@ final class ConversationStore {
     }
     func stopVoice() async {
         starting?.cancel(); starting = nil; pumping?.cancel(); pumping = nil
+        pendingMute = nil
         audio?.stop(); audio = nil; voiceStarting = false; voiceOn = false; reconnecting = false
         UIApplication.shared.isIdleTimerDisabled = false
         guard let id = sessionID else { return }; sessionID = nil

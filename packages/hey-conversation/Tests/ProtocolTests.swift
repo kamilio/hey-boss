@@ -520,6 +520,10 @@ final class ProtocolTests: XCTestCase {
         let store = ConversationStore()
         defer { store.transport?.close() }
         await store.refresh()
+        store.startVoice()
+        let deadline = Date().addingTimeInterval(5)
+        while !store.voiceOn, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(store.voiceOn, store.notice)
         XCTAssertEqual(store.snapshot?.muted, false)
         let mute = Task { await store.action("mute") }
         try await Task.sleep(for: .milliseconds(100))
@@ -528,8 +532,90 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(store.snapshot?.muted, true)
         await mute.value
         XCTAssertEqual(store.snapshot?.muted, true)
+        await store.disconnect()
         control.httpBody = try JSONSerialization.data(withJSONObject: ["reset": true])
         _ = try await URLSession.shared.data(for: control)
+    }
+    @MainActor func testLateMuteCannotAffectReplacementSessionOrClearItsPendingMute() async throws {
+        for failOld in [false, true] {
+            _ = try await fixture(["reset": true, "deferActions": true])
+            let transport = try await pairedTransport(); transport.close()
+            let store = ConversationStore(); await store.refresh(); store.startVoice()
+            var deadline = Date().addingTimeInterval(5)
+            while !store.voiceOn, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            let old = Task { await store.action("mute") }
+            var status = try await fixture()
+            deadline = Date().addingTimeInterval(3)
+            while (status["pendingActions"] as? [Any])?.count != 1, Date() < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertEqual((status["pendingActions"] as? [Any])?.count, 1)
+            let oldSession = try XCTUnwrap(status["session"] as? String)
+            if failOld { await store.select(nil) } else { await store.stopVoice() }
+            store.startVoice()
+            deadline = Date().addingTimeInterval(5)
+            while !store.voiceOn, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            status = try await fixture()
+            let newSession = try XCTUnwrap(status["session"] as? String)
+            XCTAssertNotEqual(newSession, oldSession)
+            deadline = Date().addingTimeInterval(1)
+            while (status["inputBytes"] as? Int ?? 0) == 0, Date() < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertGreaterThan(status["inputBytes"] as? Int ?? 0, 0, "The stopped session's pending mute must not silence new capture")
+            let current = Task { await store.action("mute") }
+            deadline = Date().addingTimeInterval(3)
+            status = try await fixture()
+            while (status["pendingActions"] as? [Any])?.count != 2, Date() < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertEqual((status["pendingActions"] as? [Any])?.count, 2)
+            _ = try await fixture(["releaseAction": true, "failAction": failOld])
+            await old.value
+            XCTAssertTrue(store.voiceOn, store.notice)
+            XCTAssertEqual(store.snapshot?.muted, true)
+            XCTAssertTrue(store.notice.isEmpty, store.notice)
+            let duplicate = Task { await store.action("mute") }
+            try await Task.sleep(for: .milliseconds(100))
+            status = try await fixture()
+            XCTAssertEqual((status["actionRequests"] as? [[String: Any]])?.filter { $0["action"] as? String == "mute" }.count, 2, "The old defer must not clear the new session's pending mute")
+            XCTAssertEqual(status["session"] as? String, newSession)
+            _ = try await fixture(["releaseActions": true])
+            await current.value; await duplicate.value
+            await store.disconnect()
+        }
+    }
+    @MainActor func testActionCallbacksAfterDisconnectDoNotChangeWelcomeState() async throws {
+        for operation in ["remove", "resume", "model"] {
+            _ = try await fixture(["reset": true, "holdQueue": true, "queuePaused": true])
+            let transport = try await pairedTransport(); transport.close()
+            let store = ConversationStore(); await store.refresh()
+            store.draft = "Disconnect while the queue action is pending."
+            await store.send()
+            let row = try XCTUnwrap(store.snapshot?.queue?.first), chat = try XCTUnwrap(store.saved.chat)
+            _ = try await fixture(["deferActions": true])
+            let action = Task {
+                if operation == "resume" { await store.resumeQueue() }
+                else if operation == "remove" { await store.removeQueued(row.id, chat: chat) }
+                else { await store.action("model", ["text": "default"]) }
+            }
+            var status = try await fixture()
+            let deadline = Date().addingTimeInterval(3)
+            while (status["pendingActions"] as? [Any])?.count != 1, Date() < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertEqual((status["pendingActions"] as? [Any])?.count, 1)
+            await store.disconnect()
+            _ = try await fixture(["releaseActions": true, "failAction": true])
+            await action.value
+            XCTAssertNil(store.transport)
+            XCTAssertNil(store.snapshot)
+            XCTAssertEqual(store.saved.origin, "")
+            XCTAssertTrue(store.saved.outbox.isEmpty)
+            XCTAssertTrue(store.notice.isEmpty, store.notice)
+        }
     }
     @MainActor func testRevisionOnlyRefreshKeepsConversationPresentation() async throws {
         let transport = try await pairedTransport()
