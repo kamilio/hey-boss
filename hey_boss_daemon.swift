@@ -8052,6 +8052,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     // queue and word timings, but never open the Mac's input or output device.
     var phoneSession: UUID?
     var phoneDuplex = false
+    static let phoneInputBytes = 32768
     private var phoneActivity: NSObjectProtocol?
     private var phoneHeartbeat = ProcessInfo.processInfo.systemUptime
     private var phoneWatchdog: Timer?
@@ -8067,7 +8068,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     func exchange(_ request: PhoneRequest, capture: Bool = true) throws -> [String: Any] {
         phoneHeartbeat = ProcessInfo.processInfo.systemUptime
         if let encoded = request.pcm {
-            guard let bytes = Data(base64Encoded: encoded), bytes.count <= 16384, bytes.count % (phoneDuplex ? 4 : 2) == 0 else {
+            guard let bytes = Data(base64Encoded: encoded), bytes.count <= Self.phoneInputBytes, bytes.count % (phoneDuplex ? 4 : 2) == 0 else {
                 throw StorageError(description: "Invalid microphone audio.")
             }
             if let sequence = request.input {
@@ -10189,7 +10190,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 remote.failed = { [weak self] message in self?.stop(message) }
                 do { _ = try remote.listen(cli: cli, duplex: remote.phoneDuplex) } catch { remote.stop(); state(.idle, error.localizedDescription); throw error }
                 connect(remote)
-                return ["chat":selected.uuidString, "duplex":remote.phoneDuplex, "inputAcknowledged":true]
+                return ["chat":selected.uuidString, "duplex":remote.phoneDuplex, "inputAcknowledged":true, "inputBytes":ReviewAudio.phoneInputBytes]
             } else if p.action == "send" {
                 let files = try attachmentFiles(p.files)
                 guard acceptsTypedMessage, let text = p.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || p.files?.isEmpty == false, beginSession() else {

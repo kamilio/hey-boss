@@ -5,6 +5,8 @@ final class ConversationUITests: XCTestCase {
     let app = XCUIApplication()
     func shot(_ name: String) {
         let attachment = XCTAttachment(screenshot: app.screenshot()); attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
+        // Keep each checkpoint visible in the requested 3 fps recording review.
+        Thread.sleep(forTimeInterval: 0.75)
     }
     func control(_ value: [String: Bool]) throws {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
@@ -51,6 +53,13 @@ final class ConversationUITests: XCTestCase {
         app.buttons["Connection settings"].tap()
         XCTAssertTrue(app.staticTexts.matching(identifier: "connectionRoute").matching(NSPredicate(format: "label CONTAINS %@", "Wi-Fi")).firstMatch.waitForExistence(timeout: 10))
         shot("03-connection")
+        app.buttons["Update connection"].tap()
+        XCTAssertTrue(app.secureTextFields["connectionProfile"].waitForExistence(timeout: 5))
+        shot("03a-update-connection")
+        app.secureTextFields["connectionProfile"].tap()
+        app.secureTextFields["connectionProfile"].typeText(connectionProfile)
+        app.buttons["connect"].tap()
+        XCTAssertTrue(app.secureTextFields["connectionProfile"].waitForNonExistence(timeout: 15))
         app.buttons["Done"].tap()
         app.textFields["message"].tap(); app.textFields["message"].typeText("Help me plan the rest of today.")
         app.buttons["Send message"].tap()
@@ -99,12 +108,28 @@ final class ConversationUITests: XCTestCase {
         shot("12-offline-outbox")
         app.terminate(); app.launch()
         XCTAssertTrue(app.staticTexts["Keep this while offline."].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Help me plan the rest of today."].exists)
+        XCTAssertFalse(app.staticTexts["notice"].exists)
+        shot("13-offline-relaunch")
         try control(["offline": false, "lost": true])
         let pending = app.staticTexts["Waiting to send"]
         XCTAssertTrue(pending.waitForNonExistence(timeout: 20))
         XCTAssertEqual(app.staticTexts.matching(identifier: "Keep this while offline.").count, 1)
         XCTAssertTrue(app.staticTexts["notice"].waitForNonExistence(timeout: 5))
-        shot("13-recovered-without-duplicates")
-        shot("14-finished")
+        shot("14-recovered-without-duplicates")
+        shot("15-finished")
+        app.terminate()
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Connection settings"].isHittable)
+        shot("16-large-text")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        XCTAssertTrue(app.buttons["startVoice"].isHittable)
+        XCTAssertTrue(app.buttons["Connection settings"].isHittable)
+        shot("17-large-text-landscape")
+        XCUIDevice.shared.orientation = .portrait
+        app.terminate(); app.launchArguments = []; app.launch()
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
     }
 }

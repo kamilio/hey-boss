@@ -58,6 +58,7 @@ struct ConversationView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var profile = ""
     @State private var copiedPairingCommand = false
+    @State private var updatingConnection = false
     @State private var forget = false
     @FocusState private var composerFocused: Bool
     @State private var atLatestMessage = true
@@ -98,7 +99,7 @@ struct ConversationView: View {
             VStack(alignment: .leading, spacing: 0) {
                 Image("Brand").resizable().accessibilityHidden(true).frame(width: 36, height: 36)
                     .clipShape(RoundedRectangle(cornerRadius: 9)).padding(.bottom, 16)
-                Text("Connect to your Mac").font(.system(size: titleSize, weight: .semibold)).padding(.bottom, 16)
+                Text(updatingConnection ? "Update connection" : "Connect to your Mac").font(.system(size: titleSize, weight: .semibold)).padding(.bottom, 16)
                 Button {
                     UIPasteboard.general.string = store.pairingCommand
                     copiedPairingCommand = true
@@ -115,7 +116,7 @@ struct ConversationView: View {
                     .background(ConversationColors.input, in: RoundedRectangle(cornerRadius: 8))
                     .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ConversationColors.line) }
                     .accessibilityIdentifier("connectionProfile")
-                Button { Task { await store.connect(profile); if store.transport != nil { profile = "" } } } label: {
+                Button { Task { await store.connect(profile); if store.transport != nil && store.notice.isEmpty { profile = ""; updatingConnection = false } } } label: {
                     HStack { if store.busy { ProgressView().tint(.white) }; Text(store.busy ? "Connecting…" : "Connect").fontWeight(.semibold) }
                         .frame(maxWidth: .infinity, minHeight: 44).foregroundStyle(.white)
                         .background(ConversationColors.primary, in: RoundedRectangle(cornerRadius: 9))
@@ -298,8 +299,10 @@ struct ConversationView: View {
                         Text(store.connected ? store.transport?.route ?? "Wi-Fi" : "Reconnecting")
                             .foregroundStyle(ConversationColors.muted).accessibilityIdentifier("connectionRoute")
                     }
+                    Button("Update connection") { profile = ""; copiedPairingCommand = false; updatingConnection = true }
+                        .disabled(store.voiceOn || store.voiceStarting)
                 }.listRowBackground(ConversationColors.solid)
-                Section { Button("Disconnect this iPhone", role: .destructive) { forget = true } }.listRowBackground(ConversationColors.solid)
+                Section { Button("Disconnect this iPhone", role: .destructive) { forget = true }.foregroundStyle(ConversationColors.danger) }.listRowBackground(ConversationColors.solid)
             }.font(.system(size: messageSize)).scrollContentBackground(.hidden).background(ConversationColors.background)
                 .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showSettings = false } } }
@@ -307,6 +310,12 @@ struct ConversationView: View {
                     Button("Disconnect", role: .destructive) { Task { await store.disconnect() } }
                 } message: { Text("This removes the saved connection and unsent messages from this iPhone.") }
         }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+            .sheet(isPresented: $updatingConnection) {
+                NavigationStack {
+                    welcome.background(ConversationColors.background).navigationBarTitleDisplayMode(.inline)
+                        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { updatingConnection = false } } }
+                }
+            }
     }
 }
 
