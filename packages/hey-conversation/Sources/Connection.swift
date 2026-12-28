@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import Security
+import Network
 
 struct Connection: Codable {
     var origin: URL
@@ -79,6 +80,8 @@ final class Transport {
     private var checked = Date.distantPast
     private var probing: Task<Bool, Never>?
     private var remoteRequests = 0
+    private let pathMonitor = NWPathMonitor()
+    private var networkRevision = 0
     private(set) var route = "Wi-Fi"
     init(_ connection: Connection) {
         self.connection = connection
@@ -86,8 +89,29 @@ final class Transport {
         config.httpCookieStorage = nil; config.timeoutIntervalForRequest = 6
         config.timeoutIntervalForResource = 20
         session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in self?.networkChanged(path) }
+        }
+        pathMonitor.start(queue: .global(qos: .utility))
     }
-    func close() { probing?.cancel(); tunnel?.close(); tunnel = nil; session.invalidateAndCancel() }
+    func close() { pathMonitor.cancel(); probing?.cancel(); tunnel?.close(); tunnel = nil; session.invalidateAndCancel() }
+
+    private func networkChanged(_ path: NWPath) {
+        guard connection.remote != nil else { return }
+        networkRevision += 1
+        let revision = networkRevision
+        probing?.cancel(); probing = nil; checked = .distantPast
+        guard path.status != .satisfied || path.usesInterfaceType(.cellular) else { return }
+        local = false; checked = Date()
+        // An interface change is not permission to replay an in-flight POST.
+        // Cancel it promptly; the next exchange carries only newly captured audio.
+        session.getAllTasks { [weak self] tasks in
+            Task { @MainActor in
+                guard self?.networkRevision == revision else { return }
+                for task in tasks where task.originalRequest?.url?.path == "/api" { task.cancel() }
+            }
+        }
+    }
 
     func pair() async throws {
         let result = try await direct("/pair", body: Data(connection.pairingCode.utf8))
@@ -108,12 +132,14 @@ final class Transport {
         let response: (Int, Data)
         if connection.remote != nil, Date().timeIntervalSince(checked) > 5 {
             if probing == nil {
+                let revision = networkRevision
                 probing = Task {
                     var request = URLRequest(url: connection.origin.appendingPathComponent("health")); request.timeoutInterval = 1.2
                     let reachable: Bool
                     if let (data, result) = try? await session.data(for: request), (result as? HTTPURLResponse)?.statusCode == 200,
                        let health = try? JSONSerialization.jsonObject(with: data) as? [String: Any], health["local"] as? Bool == true { reachable = true }
                     else { reachable = false }
+                    guard !Task.isCancelled, revision == networkRevision else { return false }
                     local = reachable; checked = Date(); probing = nil
                     if reachable, remoteRequests == 0 { tunnel?.close(); tunnel = nil }
                     return reachable
@@ -123,7 +149,7 @@ final class Transport {
             if local { _ = await probing?.value }
         }
         if local || connection.remote == nil {
-            do { response = try await direct("/api", body: body); route = "Wi-Fi" }
+            do { response = try await direct("/api", body: body, timeout: fields["action"] as? String == "exchange" ? 1.5 : 6); route = "Wi-Fi" }
             catch { local = false; checked = .distantPast; throw error } // Never replay microphone data or a POST here.
         } else {
             if tunnel == nil { tunnel = try NativeTunnel(connection: connection) }
@@ -146,8 +172,9 @@ final class Transport {
         guard value["status"] as? String == "ok" else { throw ConversationError(value["error"] as? String ?? "Your Mac could not complete this action.") }
         return value
     }
-    private func direct(_ path: String, body: Data) async throws -> (Int, Data) {
+    private func direct(_ path: String, body: Data, timeout: TimeInterval = 6) async throws -> (Int, Data) {
         var request = URLRequest(url: connection.origin.appendingPathComponent(String(path.dropFirst())))
+        request.timeoutInterval = timeout
         request.httpMethod = "POST"; request.httpBody = body
         request.setValue(connection.origin.absoluteString, forHTTPHeaderField: "Origin")
         request.setValue("__Host-conversations=\(connection.pairingCode)", forHTTPHeaderField: "Cookie")

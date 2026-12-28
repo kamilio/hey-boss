@@ -10,6 +10,7 @@ final class NativeTunnel {
     private var receiving: Task<Void, Never>?
     private var failure: Error?
     private var buffer = [UInt8](repeating: 0, count: 65536)
+    private var idleStreams = [UInt32]()
 
     init(connection: Connection) throws {
         self.connection = connection
@@ -35,6 +36,7 @@ final class NativeTunnel {
                     guard let core = self.core else { return }
                     guard case .data(let data) = message, !data.isEmpty else { throw ConversationError("Unexpected tunnel response.") }
                     try data.withUnsafeBytes { raw in try self.check(hc_receive(core, raw.bindMemory(to: UInt8.self).baseAddress!, data.count)) }
+                    try self.check(hc_poll(core))
                 } catch { self.failure = error; return }
             }
         }
@@ -57,6 +59,7 @@ final class NativeTunnel {
     func close() {
         ticking?.cancel(); receiving?.cancel(); ticking = nil; receiving = nil
         socket.cancel(with: .goingAway, reason: nil); session.invalidateAndCancel()
+        idleStreams.removeAll()
         if let core { hc_destroy(core); self.core = nil }
     }
     private func check(_ result: Int32) throws {
@@ -74,11 +77,29 @@ final class NativeTunnel {
         let core = try active(until: deadline)
         let remote = connection.remote!, backend = URL(string: remote.backend_url)!
         let port = backend.port ?? (backend.scheme == "https" ? 443 : 80)
-        let opened = hc_open(core, UInt16(port)); try check(opened)
-        let id = UInt32(opened)
-        defer { if self.core == core { hc_close(core, id) } }
+        var available: UInt32?
+        while let candidate = idleStreams.popLast() {
+            // Discard closed or misaligned idle streams before writing any POST bytes.
+            if hc_read(core, candidate, &buffer) == 0, hc_finished(core, candidate) == 0 {
+                available = candidate; break
+            }
+            hc_close(core, candidate)
+        }
+        let id: UInt32
+        if let available { id = available }
+        else {
+            let opened = hc_open(core, UInt16(port)); try check(opened)
+            id = UInt32(opened)
+        }
+        var reusable = false
+        defer {
+            if self.core == core {
+                if reusable, idleStreams.count < 2 { idleStreams.append(id) }
+                else { hc_close(core, id) }
+            }
+        }
         let host = backend.host! + (backend.port.map { ":\($0)" } ?? "")
-        let header = "POST /api HTTP/1.1\r\nHost: \(host)\r\nOrigin: \(connection.origin.absoluteString)\r\nAuthorization: Bearer \(remote.token)\r\nContent-Type: application/json\r\nAccept-Encoding: identity\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        let header = "POST /api HTTP/1.1\r\nHost: \(host)\r\nOrigin: \(connection.origin.absoluteString)\r\nAuthorization: Bearer \(remote.token)\r\nContent-Type: application/json\r\nAccept-Encoding: identity\r\nContent-Length: \(body.count)\r\nConnection: keep-alive\r\n\r\n"
         let request = Data(header.utf8) + body
         var written = 0, response = Data()
         while true {
@@ -87,12 +108,17 @@ final class NativeTunnel {
             if written < request.count {
                 let count = request.withUnsafeBytes { raw in hc_write(core, id, raw.bindMemory(to: UInt8.self).baseAddress!.advanced(by: written), request.count - written) }
                 try check(count); written += Int(count)
+                // Advance queued TLS bytes immediately; the timer still handles retransmissions.
+                if count > 0 { try check(hc_poll(core)) }
             }
             let count = hc_read(core, id, &buffer); try check(count)
             if count > 0 {
                 response.append(contentsOf: buffer.prefix(Int(count)))
                 guard response.count <= 8 * 1024 * 1024 else { throw ConversationError("The reply is too large.") }
-                if let result = try HTTPReply.parse(response) { return result }
+                if let result = try HTTPReply.parse(response) {
+                    reusable = result.2 && result.0 < 500 && written == request.count && hc_finished(core, id) == 0
+                    return (result.0, result.1)
+                }
             }
             let finished = hc_finished(core, id); try check(finished)
             if finished == 1 { throw ConversationError("The tunnel reply was interrupted.", retryable: true) }
@@ -104,13 +130,15 @@ final class NativeTunnel {
 // The private API sends bounded HTTP responses. Parse framing before acknowledging
 // a request so a truncated response cannot be mistaken for success.
 enum HTTPReply {
-    static func parse(_ data: Data) throws -> (Int, Data)? {
+    static func parse(_ data: Data) throws -> (Int, Data, Bool)? {
         guard let separator = data.range(of: Data("\r\n\r\n".utf8)) else {
             if data.count > 65536 { throw ConversationError("Invalid response headers.") }; return nil
         }
         guard let header = String(data: data[..<separator.lowerBound], encoding: .utf8) else { throw ConversationError("Invalid response headers.") }
         let lines = header.components(separatedBy: "\r\n")
-        guard let status = lines.first?.split(separator: " ").dropFirst().first.flatMap({ Int($0) }) else { throw ConversationError("Invalid HTTP response.") }
+        let statusLine = lines[0].split(separator: " ")
+        guard statusLine.count >= 2, statusLine[0] == "HTTP/1.0" || statusLine[0] == "HTTP/1.1",
+              let status = Int(statusLine[1]), (200...599).contains(status) else { throw ConversationError("Invalid HTTP response.") }
         var headers = [String: String]()
         for line in lines.dropFirst() {
             guard let colon = line.firstIndex(of: ":") else { throw ConversationError("Invalid response headers.") }
@@ -118,6 +146,8 @@ enum HTTPReply {
             guard headers[key] == nil else { throw ConversationError("Duplicate response header.") }
             headers[key] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
         }
+        let connection = headers["connection"]?.lowercased().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) } ?? []
+        let reusable = !connection.contains("close") && (statusLine[0] == "HTTP/1.1" || connection.contains("keep-alive"))
         if let encoding = headers["transfer-encoding"] {
             guard encoding.lowercased() == "chunked", headers["content-length"] == nil else { throw ConversationError("Unsupported HTTP framing.") }
             let body = Data(data[separator.upperBound...])
@@ -132,7 +162,8 @@ enum HTTPReply {
                 if size == 0 {
                     guard body.count >= position + 2 else { return nil }
                     guard body[position..<position+2] == Data("\r\n".utf8) else { throw ConversationError("Unsupported HTTP trailers.") }
-                    return (status, decoded)
+                    guard body.count == position + 2 else { throw ConversationError("Unexpected bytes after HTTP response.") }
+                    return (status, decoded, reusable)
                 }
                 guard body.count >= position + size + 2 else { return nil }
                 guard body[position+size..<position+size+2] == Data("\r\n".utf8) else { throw ConversationError("Invalid HTTP chunk.") }
@@ -141,6 +172,7 @@ enum HTTPReply {
         }
         guard let value = headers["content-length"], let length = Int(value), length >= 0, length <= 8 * 1024 * 1024 else { throw ConversationError("Missing response length.") }
         guard data.count - separator.upperBound >= length else { return nil }
-        return (status, Data(data[separator.upperBound..<separator.upperBound + length]))
+        guard data.count - separator.upperBound == length else { throw ConversationError("Unexpected bytes after HTTP response.") }
+        return (status, Data(data[separator.upperBound..<separator.upperBound + length]), reusable)
     }
 }

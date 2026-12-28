@@ -235,7 +235,7 @@ final class ConversationStore {
                 guard state["canSend"] as? Bool == true else { continue }
                 let result = try await call("send", ["chat": item.chat, "message": item.id, "text": item.text])
                 guard (result["accepted"] as? String)?.lowercased() == item.id.lowercased() else { throw ConversationError("Your Mac has not confirmed this message yet.") }
-                saved.outbox.removeAll { $0.id == item.id }; persist()
+                saved.outbox.removeAll { $0.id == item.id }; notice = ""; persist()
             } catch { notice = friendly(error); break }
         }
     }
@@ -295,6 +295,7 @@ final class ConversationStore {
         }
     }
     private func pump(_ engine: VoiceAudio, id: String) async {
+        var retryMilliseconds = 250
         while !Task.isCancelled && sessionID == id {
             do {
                 let nextExchange = ContinuousClock.now.advanced(by: .milliseconds(65))
@@ -306,6 +307,7 @@ final class ConversationStore {
                 try engine.playback(response)
                 engine.microphone.mute(pendingMute != nil || snapshot?.muted == true)
                 reconnecting = false; connected = true
+                retryMilliseconds = 250
                 // Network time is part of the interval, not added to it.
                 try await Task.sleep(until: nextExchange, clock: .continuous)
             } catch {
@@ -314,7 +316,8 @@ final class ConversationStore {
                     await stopVoice(); notice = friendly(error); return
                 }
                 connected = false; reconnecting = true; level = 0; engine.disconnected()
-                try? await Task.sleep(for: .seconds(1))
+                try? await Task.sleep(for: .milliseconds(retryMilliseconds))
+                retryMilliseconds = min(retryMilliseconds * 2, 2000)
             }
         }
     }

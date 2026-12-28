@@ -2,6 +2,147 @@ import XCTest
 @testable import HeyConversation
 
 final class ProtocolTests: XCTestCase {
+    private func fixture(_ fields: [String: Bool] = [:]) async throws -> [String: Any] {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
+        request.httpMethod = "POST"
+        request.httpBody = try JSONSerialization.data(withJSONObject: fields)
+        let (data, _) = try await URLSession.shared.data(for: request)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+    @MainActor func testSilentLocalLossUsesVoiceTimeoutThenRemote() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
+        defer { transport.close() }
+        try await transport.pair()
+        let enrolled = try await transport.enroll()
+        XCTAssertTrue(enrolled)
+        let state = try await transport.api(["action": "state"])
+        let chat = try XCTUnwrap(state["chat"] as? String), session = UUID().uuidString
+        _ = try await transport.api(["action": "start", "chat": chat, "session": session])
+        _ = try await fixture(["localHang": true])
+        let start = Date()
+        do {
+            _ = try await transport.api(["action": "exchange", "chat": chat, "session": session, "generation": 1, "played": 0, "received": 0])
+            XCTFail("A silent local endpoint should time out instead of replaying the exchange remotely")
+        } catch { XCTAssertEqual((error as NSError).code, NSURLErrorTimedOut) }
+        let timeout = Date().timeIntervalSince(start)
+        XCTAssertLessThan(timeout, 3, "Voice must not wait for the old six-second direct timeout")
+        _ = try await transport.api(["action": "exchange", "chat": chat, "session": session, "generation": 1, "played": 0, "received": 0])
+        XCTAssertEqual(transport.route, "Private tunnel")
+        print(String(format: "Silent local voice timeout %.3fs; fresh remote exchange completed by %.3fs", timeout, Date().timeIntervalSince(start)))
+        _ = try await fixture(["reset": true])
+    }
+    @MainActor func testVoiceHandsOffFromLocalFailureAndClosesTunnelAtHome() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
+        try await transport.pair()
+        let enrolled = try await transport.enroll()
+        XCTAssertTrue(enrolled)
+        transport.close()
+        let store = ConversationStore()
+        do {
+            await store.refresh(); store.startPolling(); store.startVoice()
+            let ready = Date().addingTimeInterval(5)
+            while !store.voiceOn, Date() < ready { try await Task.sleep(for: .milliseconds(50)) }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            let home = try await fixture()
+            XCTAssertEqual(home["tunnels"] as? Int, 0)
+            XCTAssertEqual(home["bridgeOpens"] as? Int, 0)
+            let session = try XCTUnwrap(home["session"] as? String)
+
+            _ = try await fixture(["leaveAfterSend": true])
+            let leaving = Date()
+            store.draft = "Keep this message when Wi-Fi drops."
+            await store.send()
+            let remoteDeadline = Date().addingTimeInterval(5)
+            while (store.transport?.route != "Private tunnel" || store.reconnecting || !store.saved.outbox.isEmpty), Date() < remoteDeadline {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            let handoff = Date().timeIntervalSince(leaving)
+            let away = try await fixture()
+            XCTAssertEqual(away["localDown"] as? Bool, true)
+            XCTAssertEqual(away["tunnels"] as? Int, 1)
+            XCTAssertEqual(away["session"] as? String, session)
+            XCTAssertEqual(away["receipts"] as? Int, 1)
+            XCTAssertEqual(away["sendAttempts"] as? Int, 2)
+            XCTAssertTrue(store.voiceOn, store.notice)
+            XCTAssertFalse(store.reconnecting)
+            XCTAssertTrue(store.saved.outbox.isEmpty)
+            XCTAssertTrue(store.notice.isEmpty, store.notice)
+
+            _ = try await fixture(["localDown": false])
+            let returning = Date()
+            var restored = try await fixture()
+            while (store.transport?.route != "Wi-Fi" || restored["tunnels"] as? Int != 0), Date().timeIntervalSince(returning) < 7 {
+                try await Task.sleep(for: .milliseconds(100))
+                restored = try await fixture()
+                XCTAssertTrue(store.voiceOn, store.notice)
+            }
+            XCTAssertEqual(store.transport?.route, "Wi-Fi")
+            XCTAssertEqual(restored["tunnels"] as? Int, 0)
+            XCTAssertEqual(restored["session"] as? String, session)
+            XCTAssertEqual(restored["receipts"] as? Int, 1)
+            print(String(format: "Live voice handoff: leave %.3fs, return %.3fs (actual HTTPS failure; no network-interface notification)", handoff, Date().timeIntervalSince(returning)))
+        } catch {
+            await store.disconnect()
+            throw error
+        }
+        await store.disconnect()
+    }
+    @MainActor func testConcurrentTunnelRequestsKeepRepliesSeparate() async throws {
+        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
+        defer { transport.close() }
+        try await transport.pair()
+        let enrolled = try await transport.enroll()
+        XCTAssertTrue(enrolled)
+        let tunnel = try NativeTunnel(connection: transport.connection)
+        defer { tunnel.close() }
+        for batch in 0..<4 {
+            async let first = tunnel.request(body: JSONSerialization.data(withJSONObject: ["action": "state", "probe": "first-\(batch)"]))
+            async let second = tunnel.request(body: JSONSerialization.data(withJSONObject: ["action": "state", "probe": "second-\(batch)"]))
+            async let third = tunnel.request(body: JSONSerialization.data(withJSONObject: ["action": "state", "probe": "third-\(batch)"]))
+            let replies = try await [first, second, third]
+            for (index, prefix) in ["first", "second", "third"].enumerated() {
+                XCTAssertEqual(replies[index].0, 200)
+                let value = try XCTUnwrap(JSONSerialization.jsonObject(with: replies[index].1) as? [String: Any])
+                XCTAssertEqual(value["probe"] as? String, "\(prefix)-\(batch)")
+            }
+        }
+    }
+    @MainActor func testTunnelDoesNotReplayAnUncertainPost() async throws {
+        var control = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
+        control.httpMethod = "POST"
+        control.httpBody = try JSONSerialization.data(withJSONObject: ["reset": true, "lost": true])
+        _ = try await URLSession.shared.data(for: control)
+        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
+        defer { transport.close() }
+        try await transport.pair()
+        let enrolled = try await transport.enroll()
+        XCTAssertTrue(enrolled)
+        let state = try await transport.api(["action": "state"])
+        let chat = try XCTUnwrap(state["chat"] as? String)
+        let tunnel = try NativeTunnel(connection: transport.connection)
+        defer { tunnel.close() }
+        let body = try JSONSerialization.data(withJSONObject: ["action": "send", "chat": chat, "message": UUID().uuidString, "text": "Apply exactly once."])
+        let response = try await tunnel.request(body: body)
+        // The peer returns 502 when the fixture applies a send then drops its reply.
+        // A hidden retry would instead succeed and return 200.
+        XCTAssertEqual(response.0, 502)
+        control.httpBody = Data("{}".utf8)
+        let (data, _) = try await URLSession.shared.data(for: control)
+        let status = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(status["receipts"] as? Int, 1)
+    }
+    func testHTTPReuseRequiresCompleteUnambiguousFraming() throws {
+        XCTAssertEqual(try HTTPReply.parse(Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".utf8))?.2, true)
+        XCTAssertEqual(try HTTPReply.parse(Data("HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n".utf8))?.2, false)
+        XCTAssertEqual(try HTTPReply.parse(Data("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n".utf8))?.2, true)
+        XCTAssertEqual(try HTTPReply.parse(Data("HTTP/1.1 200 OK\r\nConnection: keep-alive, Close\r\nContent-Length: 0\r\n\r\n".utf8))?.2, false)
+        for response in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nxx",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nextra"
+        ] { XCTAssertThrowsError(try HTTPReply.parse(Data(response.utf8))) }
+    }
     @MainActor func testBackgroundFlushesLatestDraftBeforeDebounce() throws {
         let store = ConversationStore()
         defer { store.transport?.close() }
