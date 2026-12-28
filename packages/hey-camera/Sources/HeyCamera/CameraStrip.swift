@@ -202,6 +202,11 @@ final class CameraStrip: NSObject, NSWindowDelegate {
         depth.path = outline; depth.shadowPath = outline
         CATransaction.commit()
     }
+    func updateVisibility(consuming: Bool, hideIdle: Bool) {
+        let visible = consuming || !hideIdle
+        guard visible != wantsVisible else { return }
+        if visible { show() } else { hide() }
+    }
     func show() { wantsVisible = true; position(); panel.orderFrontRegardless(); requestTalkFrame() }
     func hide() { wantsVisible = false; panel.orderOut(nil) }
     private func showLoopMenu(event: NSEvent? = nil) {

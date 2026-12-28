@@ -14,8 +14,9 @@ hey-camera play ~/Movies/clip.mov
 
 The installer registers login startup, like the other Hey apps. For an existing
 installation, run `packages/hey-camera/install-login.sh` without rebuilding.
-Choose **Hide Pill** or **Show Pill** from the camera menu in the menu bar.
-Hey Camera remembers this choice across launches. Hiding the pill or closing
+Choose **Hide Idle Icon** or **Show Idle Icon** from the camera menu in the menu bar.
+Hey Camera remembers this choice across launches. Controls always appear
+while an app uses the camera. Hiding the idle icon or closing
 the expanded panel keeps camera output, frozen frames, loops, and recordings running.
 
 Use **Compact** (Hyper+B) for a separate floating glass strip matching Hey Talk.

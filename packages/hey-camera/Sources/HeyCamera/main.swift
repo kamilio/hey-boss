@@ -25,7 +25,7 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         statusItem.button?.image = NSImage(systemSymbolName: "video", accessibilityDescription: "Hey Camera")
         let statusMenu = NSMenu(); statusMenu.delegate = self; statusMenu.autoenablesItems = false
         statusMenu.addItem(withTitle: "Open Hey Camera · Hyper+P", action: #selector(showExpandedPanel), keyEquivalent: "").target = self
-        pillItem = statusMenu.addItem(withTitle: "Hide Pill", action: #selector(togglePill), keyEquivalent: "")
+        pillItem = statusMenu.addItem(withTitle: "Hide Idle Icon", action: #selector(togglePill), keyEquivalent: "")
         pillItem.target = self
         freezeItem = statusMenu.addItem(withTitle: "Freeze · Hyper+F", action: #selector(toggleFreeze), keyEquivalent: ""); freezeItem.target = self
         stopItem = statusMenu.addItem(withTitle: "Disable output · Hyper+D", action: #selector(turnOff), keyEquivalent: ""); stopItem.target = self
@@ -63,7 +63,9 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         strip.onFinish = { [weak self] in self?.store.engine.recordAndLoop() }
         strip.onCancel = { [weak self] in self?.store.engine.cancelPreparation() }
         stripState = store.$state.combineLatest(store.$selectedDevice).sink { [weak self] state, device in
-            self?.strip.update(state, cameraAvailable: !device.isEmpty)
+            guard let self else { return }
+            self.strip.update(state, cameraAvailable: !device.isEmpty)
+            self.strip.updateVisibility(consuming: state.consuming, hideIdle: self.pillHidden)
         }
         showPanel()
         shortcuts = CameraShortcuts { [weak self] action in
@@ -97,7 +99,7 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         if !quitting { collapsePanel() }
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
-        pillItem.title = pillHidden ? "Show Pill" : "Hide Pill"
+        pillItem.title = pillHidden ? "Show Idle Icon" : "Hide Idle Icon"
         freezeItem.title = store.state.frozen ? "Resume · Hyper+F" : "Freeze · Hyper+F"
         freezeItem.isEnabled = store.state.mode != "off"; stopItem.isEnabled = store.state.mode != "off"
     }
@@ -110,12 +112,11 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil); NSApp.activate()
         }
-        if !pillHidden { strip.show() }
     }
     @objc private func togglePill() {
         pillHidden.toggle()
         UserDefaults.standard.set(pillHidden, forKey: "pillHidden")
-        if pillHidden { strip.hide() } else { strip.show() }
+        strip.updateVisibility(consuming: store.state.consuming, hideIdle: pillHidden)
     }
     @objc func toggleCompact() {
         if window.isVisible && !window.isMiniaturized && !NSApp.isHidden { collapsePanel() }
@@ -133,7 +134,7 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
     @objc func turnOff() { store.engine.stop() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         quitting = true
-        store.stopAutomaticStart(); strip.hide()
+        stripState?.cancel(); store.stopAutomaticStart(); strip.hide()
         store.engine.shutdown { sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }
@@ -177,7 +178,7 @@ case "--help", "-h":
     hey-camera install-extension       Activate the signed camera extension
     hey-camera remove-extension        Deactivate the camera extension
 
-    Hyper+P and Hyper+B open/close the expanded panel. Use the menu bar to hide or show the camera pill.
+    Hyper+P and Hyper+B open/close the expanded panel. Use the menu bar to hide or show the idle camera icon.
     Hyper+F freezes/resumes. Hyper+D disables output.
     Hyper = Control + Command + Option + Shift.
     Space freezes/resumes. ⌘R records/saves. ⌘O opens a video.

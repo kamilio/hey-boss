@@ -4,10 +4,25 @@ import XCTest
 
 final class StripTests: XCTestCase {
     @MainActor
+    func testHiddenIdleIconStillShowsControlsDuringCameraUse() {
+        _ = NSApplication.shared
+        let strip = CameraStrip()
+        defer { strip.hide() }
+        strip.updateVisibility(consuming: false, hideIdle: true)
+        XCTAssertFalse(strip.isVisible)
+        strip.updateVisibility(consuming: true, hideIdle: true)
+        XCTAssertTrue(strip.isVisible)
+        strip.updateVisibility(consuming: false, hideIdle: true)
+        XCTAssertFalse(strip.isVisible)
+        strip.updateVisibility(consuming: false, hideIdle: false)
+        XCTAssertTrue(strip.isVisible)
+    }
+    @MainActor
     func testPillRecoversAfterDesktopChangesButStaysHiddenWhenStopped() throws {
         let app = NSApplication.shared
+        let existing = app.windows
         let strip = CameraStrip()
-        let panel = try XCTUnwrap(app.windows.first { $0.title == "Hey Camera — Controls" })
+        let panel = try XCTUnwrap(app.windows.first { !existing.contains($0) && $0.title == "Hey Camera — Controls" })
         defer { strip.hide() }
         XCTAssertFalse(panel.canHide)
         let events: [(NotificationCenter, Notification.Name)] = [
