@@ -32,7 +32,8 @@ through Rust TLS before saving the profile.
 
 Use Settings → Update connection when the relay address changes. Updating the
 same Mac keeps drafts and queued message IDs. Recent transcript and unsent text
-remain available after an offline relaunch.
+remain available after an offline relaunch. Earlier messages are available online;
+reading history keeps the latest offline transcript intact.
 
 If the Mac reports that this device identity was revoked, touch and hold
 Copy pairing command and choose Create new pairing identity, then run the new

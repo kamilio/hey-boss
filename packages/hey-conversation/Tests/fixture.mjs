@@ -21,7 +21,7 @@ let missingQueuedSend=false, mismatchedChat=false, holdQueue=false, queuePaused=
 const delivered=new Set(), cancelRequests=[], resumeRequests=[];
 let deferIdleState=false, verifyDelay=false;
 const verifyingReplies=[];
-let deferActions=false;
+let deferActions=false, deferLifecycle=false;
 const pendingActions=[], actionRequests=[];
 const idleResponses=[];
 let peerConfig, bridge;
@@ -67,9 +67,10 @@ async function handler(req,res) {
   if(req.url==='/control') {
     const input=bytes?JSON.parse(bytes):{};
     if(input.reset||input.releaseIdleState){deferIdleState=false;for(const reply of idleResponses.splice(0))reply();}
-    if(input.reset||input.releaseActions){deferActions=false;for(const pending of pendingActions.splice(0))pending.complete(!!input.failAction);}
+    if(input.reset||input.releaseActions){deferActions=false;deferLifecycle=false;for(const pending of pendingActions.splice(0))pending.complete(!!input.failAction);}
     if(input.releaseAction)pendingActions.shift()?.complete(!!input.failAction);
     if('deferActions'in input)deferActions=input.deferActions;
+    if('deferLifecycle'in input)deferLifecycle=input.deferLifecycle;
     if(input.reset)actionRequests.length=0;
     // Each reset starts an independent test scenario, including rate-limit state.
     if(input.reset)await resetBridge();
@@ -92,6 +93,7 @@ async function handler(req,res) {
     if('partialInput'in input)partialInput=input.partialInput;if('noInputAcknowledgements'in input)noInputAcknowledgements=input.noInputAcknowledgements;
     if('slowInput'in input)slowInput=input.slowInput;
     if('deferIdleState'in input)deferIdleState=input.deferIdleState;
+    if(input.longHistory){chats.get(selected).messages=Array.from({length:80},(_,index)=>({speaker:index%2?'Hey Boss':'You',text:`History message ${index+1}.`}));revision++;}
     return json({offline,remote,localDown,receipts:receipts.size,sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
   }
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
@@ -112,18 +114,21 @@ async function handler(req,res) {
   if(req.url!=='/api')return json({},404);
   if(offline)return json({},503);
   const p=JSON.parse(bytes), chat=chats.get(p.chat)||chats.get(selected);
-  const deferred=['mute','pause','model','cancel_queued','resume_queue'].includes(p.action);
+  const action=['mute','pause','model','cancel_queued','resume_queue'].includes(p.action);
+  const lifecycle=['list','open','new','stop'].includes(p.action);
+  const deferred=action||lifecycle;
   if(deferred)actionRequests.push({action:p.action,session:p.session});
   const reply=value=>{
     const complete=fail=>json(fail?{status:'error',error:'Delayed action failed.'}:{status:'ok',...value});
-    if(deferActions&&deferred)pendingActions.push({action:p.action,session:p.session,complete});
+    if((deferActions&&action)||(deferLifecycle&&lifecycle))pendingActions.push({action:p.action,session:p.session,complete});
     else complete(false);
   };
   switch(p.action) {
     case 'list':return reply({chats:[...chats.values()].map(({id,title})=>({id,title})),next:null});
     case 'state': {
       if(verifyDelay&&req.socket.localPort===4787)await new Promise(resolve=>verifyingReplies.push(resolve));
-      const state={chat:mismatchedChat?"22222222-2222-4222-8222-222222222222":chat.id,revision,probe:p.probe,mine:session===p.session,voice:{phase:session?'listening':'idle',message:session?'Listening':'Voice off'},...(p.revision===revision?{}:{messages:chat.messages,heading:chat.title,hint:'Start voice or type a message.',placeholder:'Message Hey Boss…'}),muted,paused,canPause:!!session,canSend:true,...(missingQueuedSend?{}:{queuedSend:true}),serverQueue:!missingQueuedSend,queuePaused,canSelectModel:!session,model:'default',models:[{id:'default',name:'Hey Boss'}],start:0,queue:chat.queue||[]};
+      const end=Math.min(chat.messages.length,Math.max(0,p.before??chat.messages.length)),start=Math.max(0,end-30);
+      const state={chat:mismatchedChat?"22222222-2222-4222-8222-222222222222":chat.id,revision,probe:p.probe,mine:session===p.session,voice:{phase:session?'listening':'idle',message:session?'Listening':'Voice off'},...(p.revision===revision?{}:{messages:chat.messages.slice(start,end),heading:chat.title,hint:'Start voice or type a message.',placeholder:'Message Hey Boss…'}),muted,paused,canPause:!!session,canSend:true,...(missingQueuedSend?{}:{queuedSend:true}),serverQueue:!missingQueuedSend,queuePaused,canSelectModel:!session,model:'default',models:[{id:'default',name:'Hey Boss'}],start,end,queue:chat.queue||[]};
       if(deferIdleState&&!session){idleResponses.push(()=>reply(state));return;}
       return reply(state);
     }

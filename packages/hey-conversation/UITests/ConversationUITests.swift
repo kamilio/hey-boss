@@ -139,6 +139,64 @@ final class ConversationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
     }
 
+    @MainActor func testTranscriptRotationFlow() throws {
+        continueAfterFailure = false
+        _ = try pairFixture()
+        try control(["longHistory": true])
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
+        app.terminate()
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        defer { XCUIDevice.shared.orientation = .portrait; app.terminate(); app.launchArguments = [] }
+        app.launch()
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.isHittable)
+        shot("03-large-latest-portrait")
+        for (orientation, name) in [(UIDeviceOrientation.landscapeLeft, "04-large-latest-landscape"), (.portrait, "05-large-latest-portrait-return")] {
+            XCUIDevice.shared.orientation = orientation
+            let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                let landscape = self.app.frame.width > self.app.frame.height
+                let last = self.app.textViews["History message 80."].firstMatch
+                return landscape == (orientation == .landscapeLeft) && last.isHittable && last.frame.maxY <= self.app.textFields["message"].frame.minY
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 5), .completed)
+            shot(name)
+        }
+    }
+
+    @MainActor func testTranscriptPagingFlow() throws {
+        continueAfterFailure = false
+        _ = try pairFixture()
+        try control(["longHistory": true])
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.isHittable)
+        shot("03-latest-messages")
+        // Scroll to the top of the current page to reveal its earlier-message control.
+        app.scrollViews.firstMatch.swipeDown(velocity: .fast)
+        app.scrollViews.firstMatch.swipeDown(velocity: .fast)
+        XCTAssertTrue(app.buttons["Earlier messages"].waitForExistence(timeout: 5))
+        app.buttons["Earlier messages"].tap()
+        XCTAssertTrue(app.staticTexts["History message 21."].waitForExistence(timeout: 10))
+        shot("04-earlier-messages")
+        app.buttons["Earlier messages"].tap()
+        XCTAssertTrue(app.staticTexts["History message 1."].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Earlier messages"].exists)
+        shot("05-oldest-messages")
+        app.buttons["Latest messages"].tap()
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.isHittable)
+        shot("06-return-to-latest")
+        app.scrollViews.firstMatch.swipeDown(velocity: .fast)
+        app.scrollViews.firstMatch.swipeDown(velocity: .fast)
+        app.buttons["Earlier messages"].tap()
+        XCTAssertTrue(app.staticTexts["History message 21."].waitForExistence(timeout: 10))
+        try control(["offline": true])
+        app.terminate(); app.launch()
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.isHittable)
+        shot("07-offline-latest-cache")
+        try control(["offline": false])
+    }
+
     @MainActor func testQueueAndPairingRecoveryFlow() throws {
         continueAfterFailure = false
         let profile = try pairFixture()

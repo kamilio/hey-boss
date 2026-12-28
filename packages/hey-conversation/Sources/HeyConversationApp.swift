@@ -160,9 +160,15 @@ struct ConversationView: View {
 
     private var timeline: some View {
         ScrollViewReader { proxy in
+            VStack(spacing: 0) {
             GeometryReader { geometry in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
+                        if let start = store.snapshot?.start, start > 0 {
+                            Button("Earlier messages") { Task { await store.page(before: start) } }
+                                .font(.footnote).frame(maxWidth: .infinity, minHeight: 44)
+                                .disabled(store.busy || !store.connected)
+                        }
                         if store.messages.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && (store.snapshot?.queue?.isEmpty ?? true) && !store.voiceOn && !store.voiceStarting {
                             VStack(spacing: 12) {
                                 Image(systemName: "waveform").font(.system(size: 32)).foregroundStyle(ConversationColors.accent)
@@ -211,25 +217,44 @@ struct ConversationView: View {
                                 .id("queue-\(item.id)")
                         }
                         Color.clear.frame(height: 1).id("bottom")
-                    }.padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: 768).frame(maxWidth: .infinity)
+                    }.padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: 768).frame(maxWidth: .infinity).id("top")
                 }.scrollDismissesKeyboard(.interactively)
-                    .onScrollGeometryChange(for: Bool.self) { $0.contentSize.height - $0.visibleRect.maxY < 80 } action: { _, latest in atLatestMessage = latest }
+                    .defaultScrollAnchor(.bottom, for: .initialOffset)
+                    .onScrollPhaseChange { old, phase, context in
+                        if phase == .tracking || phase == .interacting { atLatestMessage = false }
+                        else if phase == .idle, old != .animating {
+                            atLatestMessage = context.geometry.contentSize.height - context.geometry.visibleRect.maxY < 80
+                        }
+                    }
                     .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+                    .onChange(of: geometry.size) { _, _ in
+                        if store.before == nil, atLatestMessage { proxy.scrollTo("bottom", anchor: .bottom) }
+                    }
                     .onChange(of: store.messages.count + store.saved.outbox.count + (store.snapshot?.queue?.count ?? 0)) { _, _ in
-                        if atLatestMessage { proxy.scrollTo("bottom", anchor: .bottom) }
+                        if store.before == nil, atLatestMessage { proxy.scrollTo("bottom", anchor: .bottom) }
                     }
                     .onChange(of: store.snapshot?.revision) { _, _ in
-                        if atLatestMessage { proxy.scrollTo("bottom", anchor: .bottom) }
+                        if store.before == nil, atLatestMessage { proxy.scrollTo("bottom", anchor: .bottom) }
+                    }
+                    .onChange(of: store.snapshot?.start) { _, _ in
+                        if store.before != nil || atLatestMessage {
+                            proxy.scrollTo(store.before == nil ? "bottom" : "top", anchor: store.before == nil ? .bottom : .top)
+                        }
                     }
                     .onChange(of: store.saved.chat) { _, _ in atLatestMessage = true; proxy.scrollTo("bottom", anchor: .bottom) }
                     .overlay(alignment: .bottom) {
-                        if !atLatestMessage {
-                            Button("Back to latest") { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { proxy.scrollTo("bottom", anchor: .bottom) } }
+                        if store.before != nil || !atLatestMessage {
+                            Button(store.before == nil ? "Back to latest" : "Latest messages") {
+                                atLatestMessage = true
+                                if store.before != nil { Task { await store.page(before: nil) } }
+                                else { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { proxy.scrollTo("bottom", anchor: .bottom) } }
+                            }.disabled(store.before != nil && (store.busy || !store.connected))
                                 .font(.footnote).padding(12).background(ConversationColors.solid, in: RoundedRectangle(cornerRadius: 9)).padding(8)
                         }
                     }
+            }.clipped()
+            composer
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) { composer }
         }
     }
 

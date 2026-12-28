@@ -81,6 +81,8 @@ final class ConversationStore {
     var showChats = false
     var showSettings = false
     var chatNext: String?
+    var before: Int?
+    private var renderedBefore: Int?
     private var polling: Task<Void, Never>?
     private var pumping: Task<Void, Never>?
     private var starting: Task<Void, Never>?
@@ -183,7 +185,7 @@ final class ConversationStore {
             transport?.close(); transport = candidate
             if !sameMac { saved = SavedConversation(); messages = [] }
             saved.origin = connection.storageID; persist()
-            snapshot = nil
+            snapshot = nil; before = nil; renderedBefore = nil
             await refresh(); startPolling()
         } catch is CancellationError { }
         catch { if !Task.isCancelled, currentSelection == selection { notice = friendly(error) } }
@@ -204,16 +206,20 @@ final class ConversationStore {
         return try await transport.api(request)
     }
     func refresh() async {
-        guard !refreshing, !voiceStarting else { return }; refreshing = true
+        guard transport != nil, !refreshing, !voiceStarting else { return }; refreshing = true
         defer { refreshing = false }
-        let currentSelection = selection, requestedSession = sessionID, wasVoiceOn = voiceOn
+        let currentSelection = selection, requestedSession = sessionID, wasVoiceOn = voiceOn, requestedBefore = before
         do {
             try await finishStop()
             var fields: [String: Any] = [:]
-            if let revision = snapshot?.revision { fields["revision"] = revision }
-            let value: [String: Any]
+            fields["before"] = requestedBefore
+            if renderedBefore == requestedBefore, let revision = snapshot?.revision { fields["revision"] = revision }
+            var value: [String: Any]
             do { value = try await call("state", fields) }
             catch where error.localizedDescription == "Chat not found." { value = try await call("state", ["chat": NSNull()]) }
+            if requestedBefore != nil, let chat = value["chat"] as? String, chat != saved.chat {
+                value = try await call("state", ["chat": chat])
+            }
             guard currentSelection == selection, requestedSession == sessionID, !Task.isCancelled else { return }
             var next = try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: value))
             if snapshot?.chat == next.chat {
@@ -224,18 +230,18 @@ final class ConversationStore {
             }
             if let pendingMute { next.muted = pendingMute }
             let changedChat = saved.chat != next.chat
-            if changedChat { saved.chat = next.chat; saved.messages = nil; messages = [] }
+            if changedChat { saved.chat = next.chat; saved.messages = nil; messages = []; before = nil }
             if let incoming = next.messages {
                 messages = incoming.enumerated().map { index, message in
                     var result = message; result.id = next.start + index
                     return result
                 }
-                // Match the server's latest 30-message page; don't rewrite it on idle polls.
-                saved.messages = Array(messages.suffix(30))
-                saveSoon()
+                // Reading older pages must not replace the latest offline transcript.
+                if before == nil { saved.messages = Array(messages.suffix(30)); saveSoon() }
             }
             if changedChat { persist() }
             snapshot = next
+            renderedBefore = before
             if !connected { notice = "" }
             connected = true
             if wasVoiceOn, voiceOn, requestedSession == sessionID, value["mine"] as? Bool != true { await stopVoice(); notice = "Voice ended on your Mac." }
@@ -247,25 +253,42 @@ final class ConversationStore {
             }
         }
     }
+    func page(before: Int?) async {
+        guard !busy, connected, before != self.before, before.map({ $0 > 0 }) ?? true else { return }
+        busy = true; defer { busy = false }
+        selection += 1; self.before = before
+        await refresh()
+    }
     func history(more: Bool = false) async {
+        let currentTransport = transport, currentSelection = selection
         do {
             let result = try await call("list", more ? ["after": chatNext ?? ""] : [:])
+            guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
             let loaded = try JSONDecoder().decode([Chat].self, from: JSONSerialization.data(withJSONObject: result["chats"] ?? []))
             chats = more ? chats + loaded.filter { item in !chats.contains { $0.id == item.id } } : loaded
             chatNext = result["next"] as? String
-        } catch { notice = friendly(error) }
+        } catch {
+            if transport === currentTransport, selection == currentSelection, !Task.isCancelled { notice = friendly(error) }
+        }
     }
     func select(_ chat: String?) async {
         guard !busy else { return }; busy = true; defer { busy = false }
         persist()
         selection += 1
+        let currentTransport = transport, currentSelection = selection
         await stopVoice()
+        guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
         do {
             let result = try await call(chat == nil ? "new" : "open", chat.map { ["chat": $0] } ?? [:])
+            guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
             if let id = result["chat"] as? String { saved.chat = id; saved.messages = nil; persist() }
-            snapshot = nil; messages = []; showChats = false; notice = ""
-            await refresh(); await history()
-        } catch { notice = friendly(error) }
+            snapshot = nil; before = nil; renderedBefore = nil; messages = []; showChats = false; notice = ""
+            await refresh()
+            guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
+            await history()
+        } catch {
+            if transport === currentTransport, selection == currentSelection, !Task.isCancelled { notice = friendly(error) }
+        }
     }
     func send() async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -485,23 +508,41 @@ final class ConversationStore {
         UIApplication.shared.isIdleTimerDisabled = false
         guard let id = sessionID else { return }; sessionID = nil
         let receipt = ["chat": saved.chat ?? "", "session": id]
+        let currentTransport = transport, currentSelection = selection
         stopReceipt = receipt
         do { try await finishStop() }
-        catch { notice = "Voice is off on this iPhone. Your Mac will disconnect automatically." }
+        catch {
+            if stopReceipt == receipt, sessionID == nil, !voiceStarting, transport === currentTransport, selection == currentSelection {
+                notice = "Voice is off on this iPhone. Your Mac will disconnect automatically."
+            }
+        }
     }
     private func finishStop() async throws {
         guard let receipt = stopReceipt else { return }
         do { _ = try await call("stop", receipt) }
         catch where ["Voice session ended.", "Chat not found."].contains(error.localizedDescription) { }
-        stopReceipt = nil; UserDefaults.standard.removeObject(forKey: "voiceStop")
+        guard stopReceipt == receipt else { return }
+        stopReceipt = nil
+        if UserDefaults.standard.dictionary(forKey: "voiceStop") as? [String: String] == receipt {
+            UserDefaults.standard.removeObject(forKey: "voiceStop")
+        }
     }
-    func interrupted() { Task { await stopVoice(); notice = "Voice paused by your iPhone. Tap Start voice when you’re ready." } }
+    func interrupted() {
+        guard voiceOn || voiceStarting else { return }
+        let currentTransport = transport, currentSelection = selection, requestedSession = sessionID
+        Task {
+            guard voiceOn || voiceStarting, transport === currentTransport, selection == currentSelection, sessionID == requestedSession else { return }
+            await stopVoice()
+            guard !voiceOn, !voiceStarting, sessionID == nil, transport === currentTransport, selection == currentSelection else { return }
+            notice = "Voice paused by your iPhone. Tap Start voice when you’re ready."
+        }
+    }
     func disconnect() async {
         selection += 1
         sending?.cancel()
         await stopVoice(); polling?.cancel(); polling = nil
         do {
-            try Connection.forget(); transport?.close(); transport = nil; snapshot = nil; messages = []; chats = []; connected = false
+            try Connection.forget(); transport?.close(); transport = nil; snapshot = nil; before = nil; renderedBefore = nil; messages = []; chats = []; chatNext = nil; connected = false
             saved = SavedConversation(); persist(); notice = ""; showSettings = false
         } catch { notice = friendly(error) }
     }
