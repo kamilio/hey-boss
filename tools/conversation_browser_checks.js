@@ -3,12 +3,17 @@ const fs=require('fs'),http=require('http'),path=require('path'),vm=require('vm'
 const {webkit,chromium}=require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
 const root=path.resolve(__dirname,'..');
 const assets={'/':'src/conversation_web/index.html','/components.css':'src/issues/web/components.css','/brand.png':'src/issues/web/icon.png'};
+const shellAssets=['/','/app.js','/transport.js','/connection.json','/app.css','/components.css','/brand.png','/icon.png','/manifest.webmanifest','/mic.js','/tunnel/tunnel.js','/tunnel/http.js','/tunnel/identity.js','/tunnel/pkg/hey_tunnel.js','/tunnel/pkg/hey_tunnel_bg.wasm'];
 const fixture={};
 const server=http.createServer((req,res)=>{
  if(fixture.offline){req.socket.destroy();return;}
  if(req.url==='/sw.js' && fixture.failWorker){res.writeHead(503);return res.end();}
  if(req.url===fixture.failAsset){res.writeHead(503);return res.end();}
  if(req.url==='/connection.json'){res.setHeader('Content-Type','application/json');return res.end('{}');}
+ if(req.url==='/release.json'){
+  res.setHeader('Content-Type','application/json');res.setHeader('Cache-Control','no-store');
+  return res.end(JSON.stringify({revision:fixture.release || 'fixture',assets:shellAssets}));
+ }
  if(req.url==='/pair' && fixture.pairing){
   let body='';req.on('data',b=>body+=b);req.on('end',()=>{
    fixture.paired=body==='test-pairing-code';res.writeHead(fixture.paired?200:403);res.end();
@@ -59,15 +64,19 @@ const server=http.createServer((req,res)=>{
    || (['/tunnel/tunnel.js','/tunnel/http.js','/tunnel/identity.js','/tunnel/pkg/hey_tunnel.js','/tunnel/pkg/hey_tunnel_bg.wasm'].includes(req.url)?'assets/conversation-tunnel'+req.url.slice('/tunnel'.length):null);
  if(!file){res.writeHead(404);return res.end();}
  res.setHeader('Content-Type',req.url.endsWith('.js')?'text/javascript':req.url.endsWith('.wasm')?'application/wasm':req.url.endsWith('.css')?'text/css':req.url.endsWith('.png')?'image/png':req.url.endsWith('.webmanifest')?'application/manifest+json':'text/html');
+ res.setHeader('X-Conversations-Revision',fixture.release || 'fixture');
  res.setHeader('Cache-Control','no-store');res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
- const bytes=fs.readFileSync(path.join(root,file));
- res.end(req.url==='/sw.js'?bytes.toString().replace('__REVISION__','fixture'):bytes);
+ let bytes=fs.readFileSync(path.join(root,file));
+ if(req.url==='/sw.js')bytes=bytes.toString().replaceAll('__REVISION__',fixture.release || 'fixture').replace('__ASSETS__',JSON.stringify(shellAssets));
+ if(req.url==='/app.js')bytes+='\nwindow.fixtureRelease='+JSON.stringify(fixture.release || 'fixture')+';';
+ if(req.url==='/app.css')bytes+='\nbody{--fixture-release:'+JSON.stringify(fixture.release || 'fixture')+'}';
+ res.end(bytes);
 });
 (async()=>{
  await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port;
  try {
   for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]) {
-   for(const file of ['conversation_model_checks.js','conversation_safari_checks.js','conversation_recovery_checks.js','conversation_transport_checks.js','conversation_offline_checks.js','conversation_pairing_checks.js','conversation_sidebar_checks.js','conversation_queue_checks.js','conversation_attachment_checks.js','conversation_cache_checks.js']) {
+   for(const file of ['conversation_model_checks.js','conversation_safari_checks.js','conversation_recovery_checks.js','conversation_transport_checks.js','conversation_offline_checks.js','conversation_pairing_checks.js','conversation_sidebar_checks.js','conversation_queue_checks.js','conversation_attachment_checks.js','conversation_cache_checks.js','conversation_cache_update_checks.js']) {
     const browser=await engine.launch(name==='chrome'?{channel:'chrome',headless:true}:{headless:true});
     try {
      for(const key of Object.keys(fixture))delete fixture[key];fixture.browser=name;

@@ -3,14 +3,14 @@ async (page,fixture)=>{
   Object.assign(fixture,{chat,revision:1,messages:new Map([[chat,[]]])});
   await page.reload();await page.waitForFunction(()=>connected && !!navigator.serviceWorker.controller);
   await page.evaluate(async()=>{
-    const cache=await caches.open((await caches.keys()).find(name=>name.startsWith('conversations-shell-')));
+    const cache=await caches.open((await workerRequest(navigator.serviceWorker.controller,'release-status')).cacheName);
     await cache.delete('/app.css');
   });
   await page.reload();
   await page.waitForFunction(()=>getComputedStyle(document.body).display==='flex');
   if(!await page.evaluate(async()=>!!await caches.match('/app.css')))throw Error('Missing cache entry did not repair online');
   await page.evaluate(async()=>{
-    const cache=await caches.open((await caches.keys()).find(name=>name.startsWith('conversations-shell-')));
+    const cache=await caches.open((await workerRequest(navigator.serviceWorker.controller,'release-status')).cacheName);
     await cache.delete('/mic.js');
   });
   fixture.offline=true;await page.evaluate(()=>enableOffline());
@@ -32,10 +32,27 @@ async (page,fixture)=>{
     fixture.failAsset=null;await first.locator('#retryOffline').click();
     await first.waitForFunction(()=>document.querySelector('#offlineNotice').hidden && !!navigator.serviceWorker.controller);
     const paths=await first.evaluate(async()=>{
-      const cache=await caches.open((await caches.keys()).find(name=>name.startsWith('conversations-shell-')));
+      const cache=await caches.open((await workerRequest(navigator.serviceWorker.controller,'release-status')).cacheName);
       return (await cache.keys()).map(request=>new URL(request.url).pathname);
     });
     if(!paths.includes('/tunnel/pkg/hey_tunnel_bg.wasm') || paths.includes('/api') || paths.includes('/pair'))throw Error('Offline cache omitted WASM or included private requests');
-  } finally {fixture.failAsset=null;await fresh.close();}
-  return 'Offline cache checks passed: repair, missing unused resource, cached readiness without LAN, Home Screen query, partial installation failure, retry and WASM dependencies';
+    await first.getByRole('textbox',{name:'Message'}).fill('Keep this draft during repair.');
+    await first.evaluate(async()=>{
+      const status=await workerRequest(navigator.serviceWorker.controller,'release-status');
+      const cache=await caches.open(status.cacheName);
+      await cache.put('/app.css',new Response('body{display:block}',{headers:{'Content-Type':'text/css'}}));
+    });
+    await first.reload();await first.waitForFunction(()=>connected);
+    if(await first.evaluate(()=>getComputedStyle(document.body).display)!=='block')throw Error('Fixture did not load the corrupted cached stylesheet');
+    await first.evaluate(()=>{window.beforeRepair=true;});fixture.blockState=true;
+    await first.waitForFunction(()=>!window.beforeRepair && sessionStorage.getItem('conversation-repaired-release')==='fixture',null,{timeout:45000});
+    if(await first.evaluate(()=>getComputedStyle(document.body).display)!=='flex' || await first.getByRole('textbox',{name:'Message'}).inputValue()!=='Keep this draft during repair.')
+      throw Error('Persistent API failures did not repair the cached release and preserve its draft');
+    await first.evaluate(()=>{window.afterRepair=true;});
+    await first.waitForFunction(()=>failedRequests>=4);
+    await first.evaluate(()=>checkRelease(true));
+    if(!await first.evaluate(()=>window.afterRepair))throw Error('Persistent API failure caused a reload loop');
+    fixture.blockState=false;await first.waitForFunction(()=>connected);
+  } finally {fixture.failAsset=null;fixture.blockState=false;await fresh.close();}
+  return 'Offline cache checks passed: repair, missing unused resource, cached readiness without LAN, Home Screen query, partial installation failure, retry, WASM dependencies and bounded recovery from persistent API failures';
 }
