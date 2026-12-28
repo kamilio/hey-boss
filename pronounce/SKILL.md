@@ -1,9 +1,11 @@
 ---
 name: pronounce
-description: Give concise, rolling pronunciation feedback from Hey Pronounce recordings during conversation or reading practice.
+description: Give concise, rolling pronunciation feedback from Hey Pronounce recordings when explicitly requested by the user.
 ---
 
 # Pronounce
+
+Invoke only when the user explicitly requests Pronounce. Do not start coaching automatically or add unsolicited ongoing feedback.
 
 Read [rolling feedback](references/rolling-feedback.md) when coaching pronunciation. Keep feedback in the current chat and use `hey-pronounce --help` for command details.
 

@@ -1,6 +1,8 @@
 # Rolling feedback
 
-`New recording → saved observations → one useful cue → next attempt`
+`User request → new recording observations → one useful cue → practice`
+
+Apply this workflow only within the user's explicit request; a new recording alone does not trigger feedback.
 
 - Start with `hey-pronounce feedback --limit 5`, scoped as described in the skill. Track recording IDs already discussed in this chat; write feedback for new evidence, not the same clips again.
 - Keep the reply to a few sentences: one observed pattern with a word or timestamp, one concrete mouth/sound cue, and a short practice phrase. Carry one focus forward; mention improvement only when comparable later attempts support it.
