@@ -15,8 +15,8 @@ pub(super) struct SmartTurn {
     generation: u64,
     checks: usize,
     voiced_frames: usize,
-    confidence: Option<f32>,
-    scored: usize,
+    first: Option<f32>,
+    second: Option<f32>,
 }
 
 impl SmartTurn {
@@ -65,15 +65,15 @@ impl SmartTurn {
             generation: 0,
             checks: 0,
             voiced_frames: 0,
-            confidence: None,
-            scored: 0,
+            first: None,
+            second: None,
         }
     }
     pub(super) fn clear(&mut self) {
         self.frames.clear();
         self.voiced_frames = 0;
-        self.confidence = None;
-        self.scored = 0;
+        self.first = None;
+        self.second = None;
         self.generation += 1;
         self.checks = 0;
     }
@@ -82,6 +82,9 @@ impl SmartTurn {
             self.frames.pop_front();
         }
         self.frames.push_back(frame);
+    }
+    pub(super) fn continuing(&self) -> bool {
+        self.first.is_some_and(|p| p <= 0.20) && self.second.is_some_and(|p| p <= 0.20)
     }
     pub(super) fn push(&mut self, frame: [i16; 320], speech: bool, quiet: usize) -> bool {
         #[cfg(test)]
@@ -93,13 +96,13 @@ impl SmartTurn {
         self.buffer(frame);
         if speech {
             self.voiced_frames += 1;
-            self.confidence = None;
-            self.scored = 0;
+            self.first = None;
+            self.second = None;
             self.generation += 1;
             self.checks = 0;
         } else if self.voiced_frames >= 45
             && self.checks < if old_policy { 1 } else { 2 }
-            && (self.checks == 0 || self.confidence.is_some_and(|p| p >= 0.95))
+            && (self.checks == 0 || self.first.is_some_and(|p| p >= 0.95 || p <= 0.20))
             && quiet >= 20 + self.checks * 20
         {
             // Recheck at 400 and 800 ms. Short openers keep the full thinking
@@ -127,31 +130,21 @@ impl SmartTurn {
         });
         for (generation, score) in replay_score.into_iter().chain(self.scores.try_iter()) {
             if generation == self.generation && score.is_finite() {
-                // An incomplete verdict protects this pause even if a later
-                // snapshot sounds complete.
-                self.confidence = Some(self.confidence.map_or(score, |p| p.min(score)));
-                self.scored += 1;
+                if self.first.is_none() {
+                    self.first = Some(score);
+                } else {
+                    self.second = Some(score);
+                }
                 eprintln!("Smart Turn pause={}ms score={score:.4}", quiet * 20);
             }
         }
-        let Some(confidence) = self.confidence else {
+        // Short phrases can score highly even if the speaker resumes after 1.5 s.
+        if speech || !self.first.is_some_and(|p| p >= 0.95) || self.second.is_some_and(|p| p < 0.90)
+        {
             return false;
-        };
-        // A short opening phrase in replay scored .98 twice, then continued
-        // after 1.5 s. Only shorten longer turns. A marginal second vote
-        // keeps the old deadline; a strong disagreement vetoes it.
-        !speech
-            && (confidence >= 0.95 || (self.scored == 2 && confidence >= 0.90))
-            && quiet
-                >= if !old_policy
-                    && self.voiced_frames >= 125
-                    && self.scored == 2
-                    && confidence >= 0.95
-                {
-                    60
-                } else {
-                    80
-                }
+        }
+        let fast = self.voiced_frames >= 125 && self.second.is_some_and(|p| p >= 0.95);
+        quiet >= if fast { 60 } else { 80 }
     }
 }
 
@@ -241,8 +234,8 @@ mod tests {
                 generation: 0,
                 checks: 0,
                 voiced_frames: 0,
-                confidence: None,
-                scored: 0,
+                first: None,
+                second: None,
             },
             requests,
             results,
@@ -277,6 +270,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn two_incomplete_votes_protect_a_long_pause_until_speech_resumes() {
+        let (mut detector, requests, results) = detector();
+        for _ in 0..100 {
+            detector.push([0; 320], true, 0);
+        }
+        for quiet in 1..=125 {
+            assert!(!detector.push([0; 320], false, quiet));
+            if let Ok((generation, _)) = requests.try_recv() {
+                results.send((generation, 0.05)).unwrap();
+            }
+            assert_eq!(detector.continuing(), quiet > 40);
+        }
+        detector.push([0; 320], true, 0);
+        assert!(!detector.continuing());
     }
 
     #[test]
