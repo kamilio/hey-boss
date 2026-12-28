@@ -99,7 +99,7 @@ impl SmartTurn {
             self.checks = 0;
         } else if self.voiced_frames >= 45
             && self.checks < if old_policy { 1 } else { 2 }
-            && self.confidence.is_none_or(|p| p >= 0.95)
+            && (self.checks == 0 || self.confidence.is_some_and(|p| p >= 0.95))
             && quiet >= 20 + self.checks * 20
         {
             // Recheck at 400 and 800 ms. Short openers keep the full thinking
@@ -137,12 +137,17 @@ impl SmartTurn {
         let Some(confidence) = self.confidence else {
             return false;
         };
-        // Two very confident snapshots finish after 1.2 s. Weaker evidence keeps
-        // 1.6 s; uncertain thoughts retain the ordinary 2.5 s timeout.
+        // A short opening phrase in replay scored .98 twice, then continued
+        // after 1.5 s. Only shorten longer turns. A marginal second vote
+        // keeps the old deadline; a strong disagreement vetoes it.
         !speech
-            && confidence >= 0.95
+            && (confidence >= 0.95 || (self.scored == 2 && confidence >= 0.90))
             && quiet
-                >= if !old_policy && self.scored >= 2 && confidence >= 0.97 {
+                >= if !old_policy
+                    && self.voiced_frames >= 125
+                    && self.scored == 2
+                    && confidence >= 0.95
+                {
                     60
                 } else {
                     80
@@ -246,15 +251,16 @@ mod tests {
 
     #[test]
     fn stable_confidence_shortens_only_complete_pauses() {
-        for (first, second, endpoint) in [
-            (0.999, 0.995, Some(60)),
-            (0.97, 0.98, Some(60)),
-            (0.96, 0.98, Some(80)),
-            (0.999, 0.80, None),
-            (0.80, 0.999, None),
+        for (voiced, first, second, endpoint) in [
+            (125, 0.999, 0.995, Some(60)),
+            (124, 0.99, 0.99, Some(80)),
+            (125, 0.96, 0.98, Some(60)),
+            (125, 0.98, 0.94, Some(80)),
+            (125, 0.999, 0.80, None),
+            (125, 0.80, 0.999, None),
         ] {
             let (mut detector, requests, results) = detector();
-            for _ in 0..45 {
+            for _ in 0..voiced {
                 assert!(!detector.push([0; 320], true, 0));
             }
             for quiet in 1..125 {
