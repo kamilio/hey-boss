@@ -481,8 +481,10 @@ Open the local HTTPS website and sign in once. Already-paired browsers enroll
 when they next connect. There is no key copying or per-phone configuration.
 Connection settings and a separate device credential live in IndexedDB; the
 shell and WASM are cached as one complete release. The page reports when remote
-settings are saved and when offline setup fails. Close existing tabs to activate
-an update. One tab at a time can own a browser's VPN identity.
+settings are saved and when offline setup fails. When the Mac is reachable, the app checks
+`/release.json` and downloads the complete release before replacing cached
+files. Keep older tabs closed during the first upgrade. One tab at a time can
+own a browser's VPN identity.
 
 Reopen that **same address in the same browser/Home Screen app** away from home.
 The cached app uses the saved VPN when the local server is unreachable. Drafts
@@ -497,6 +499,13 @@ test peer, run `node tools/conversation_tunnel_checks.mjs` with the same
 `PLAYWRIGHT_CORE` to test the actual browser WireGuard path.
 
 Setup trusts the server certificate in the Mac’s user keychain for local Safari and Chrome. Bypassing a browser certificate warning is insufficient: browsers still block offline setup. On iPhone, enable the certificate trust described above.
+
+**If the page opens but stays offline**, open `/health` at the same address
+in Safari on the affected phone. This check bypasses the offline cache. A reply
+with `"local":true` means HTTPS works. If Safari reports a certificate error,
+check **Settings → General → About → Certificate Trust Settings** for this Mac’s
+**Hey Boss Wi-Fi** certificate. Install the current certificate from the Mac
+if it’s missing. Keep Safari site data to preserve queued messages and drafts.
 
 After the first connected visit, the web app can reopen offline. Typed drafts and queued messages stay on that browser across reloads. Queued messages send in order when the Mac reconnects and their original chat is selected; a busy turn waits, and a rejected message stays available to retry. Keep the app open to deliver the queue—Safari does not run it continuously in the background. Voice, agent replies, and loading saved history need the Mac connection.
 
