@@ -433,7 +433,18 @@ fn handle(
     }
     let mut data = Vec::new();
     stream.read_to_end(&mut data)?;
-    if p["action"] == "state" {
+    reply(
+        req,
+        200,
+        "application/json",
+        browser_response(&p, data)?,
+        (local && device).then_some(credential),
+        None,
+    )
+}
+
+fn browser_response(p: &Value, mut data: Vec<u8>) -> io::Result<Vec<u8>> {
+    if p["action"] == "state" && p["format"] != "markdown" {
         let mut result: Value = serde_json::from_slice(&data)?;
         if let Some(messages) = result["messages"].as_array_mut() {
             for message in messages {
@@ -447,15 +458,9 @@ fn handle(
             data = serde_json::to_vec(&result)?;
         }
     }
-    reply(
-        req,
-        200,
-        "application/json",
-        data,
-        (local && device).then_some(credential),
-        None,
-    )
+    Ok(data)
 }
+
 pub(super) fn run(
     install: bool,
     pairing_code: bool,
@@ -607,6 +612,26 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_markdown_preserves_source_and_defaults_to_web_html() {
+        let source = json!({"messageStart": 8, "messages": [
+            {"speaker":"You", "text":"**question**"},
+            {"speaker":"Hey Boss", "text":"**answer**"}
+        ]});
+        let bytes = serde_json::to_vec(&source).unwrap();
+        let markdown = json!({"action":"state", "format":"markdown"});
+        assert_eq!(browser_response(&markdown, bytes.clone()).unwrap(), bytes);
+        for request in [json!({"action":"state"}), json!({"action":"state","format":"unknown"})] {
+            let data = browser_response(&request, bytes.clone()).unwrap();
+            let web: Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(web["messageStart"], 8);
+            assert_eq!(web["messages"][0], source["messages"][0]);
+            let answer = &web["messages"][1];
+            assert!(answer.get("text").is_none());
+            assert!(answer["html"].as_str().unwrap().contains("<strong>answer</strong>"));
+        }
+    }
 
     #[test]
     fn website_export_is_complete_distinct_and_refuses_existing_directories() {
