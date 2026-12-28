@@ -332,7 +332,7 @@ async (page) => {
     return {schedule:jitterSchedule,cuts:jitterCuts,lead:jitterLead};
   });
   if(jitterWindows.length<8 || jitterWindows.some(window=>window!==1500))throw Error('Playback did not negotiate a larger bounded window');
-  if(playback.cuts || playback.lead>1.71 || playback.schedule[0].at-playback.schedule[0].now<.15 || playback.schedule[0].at-playback.schedule[0].now>.25)
+  if(playback.cuts || playback.lead>1.71 || playback.schedule[0].at-playback.schedule[0].now<.03 || playback.schedule[0].at-playback.schedule[0].now>.21)
     throw Error('Playback cut on a transient failure or lost its bounded startup margin: '+JSON.stringify(playback));
   if(playback.schedule.some((item,index)=>index && Math.abs(item.at-(playback.schedule[index-1].at+playback.schedule[index-1].duration))>1/16000))
     throw Error('Jitter or retry inserted a gap between playback samples: '+JSON.stringify(playback.schedule));

@@ -654,6 +654,14 @@ function disconnect(v) {
 function play(v, r) {
   position(v);
   const now = v.ctx.currentTime;
+  // Learn from actual exchanges, including capture before the first reply.
+  // Budget half a round trip plus its variation. Raise the reserve immediately
+  // on a spike and let it decay as deliveries stabilize.
+  if (Number.isFinite(v.rtt)) {
+    const jitter = Math.abs(v.rtt-(v.previousRtt ?? v.rtt));
+    v.previousRtt = v.rtt;
+    v.reserveMs = Math.min(200,Math.max(40,v.rtt/2+jitter,(v.reserveMs || 0)*.9));
+  }
   v.output.gain.setTargetAtTime(r.volume ?? 1, now, 0.025);
   if (v.gen !== r.generation || r.paused) {
     v.expectMore=false;
@@ -667,7 +675,9 @@ function play(v, r) {
   // Only count underflows inside one contiguous response, never starts or pauses.
   if(v.expectMore && now>v.end) {
     v.gaps++;
-    v.longestGap=Math.max(v.longestGap,Math.round((now-v.end)*1000));
+    const gap=Math.round((now-v.end)*1000);
+    v.longestGap=Math.max(v.longestGap,gap);
+    v.reserveMs=Math.min(200,(v.reserveMs ?? 200)+gap);
   }
   v.expectMore=true;
   const raw = Uint8Array.from(atob(r.pcm),c=>c.charCodeAt(0)), pcm = new Int16Array(raw.buffer);
@@ -676,7 +686,7 @@ function play(v, r) {
   const n = v.ctx.createBufferSource(); n.buffer = buffer; n.connect(v.output);
   // Adjacent packets share an exact sample boundary. Only a fresh start or a
   // drained buffer needs a short margin for the next response's network jitter.
-  const at = v.end>v.ctx.currentTime ? v.end : v.ctx.currentTime+0.2;
+  const at = v.end>v.ctx.currentTime ? v.end : v.ctx.currentTime+(v.reserveMs ?? 200)/1000;
   v.segments.push({at,offset:r.offset,length:pcm.length,rate:r.rate});
   v.end = at+buffer.duration; v.received += pcm.length;
   v.nodes.add(n); n.onended = () => v.nodes.delete(n); n.start(at);

@@ -29,3 +29,35 @@ assert.equal(stopped, 1, 'A real interruption must stop already scheduled audio'
 assert.equal(v.nodes.size, 0);
 assert.equal(v.received, v.played);
 console.log('PASS phone acknowledgment ducking, restoration and interruption');
+
+// Drive the actual scheduler with a deterministic audio clock. A slow packet
+// must not move the next boundary while earlier samples are still playing.
+const packet={generation:2,rate:16000,offset:0,pcm:btoa('\0'.repeat(9600))};
+const reserve=()=>Math.round((v.segments.at(-1).at-v.ctx.currentTime)*1000);
+v.gaps=v.longestGap=0;
+v.rtt=10;
+play(v,packet);
+assert.equal(reserve(),40,'Fast LAN startup');
+const end=v.end;
+v.ctx.currentTime+=.19;
+v.rtt=190;
+play(v,{...packet,offset:v.received});
+assert.equal(v.segments.at(-1).at,end);
+assert.equal(v.gaps,0);
+v.rtt=12;
+play(v,{...packet,generation:3});
+assert.ok(reserve()>=175 && reserve()<=200,'Jitter raises the next startup reserve');
+for(let i=0;i<20;i++)play(v,{generation:3});
+play(v,{...packet,generation:4});
+assert.equal(reserve(),40,'Recovery after stable delivery');
+v.ctx.currentTime=v.end+.11;
+play(v,{...packet,generation:4,offset:v.received});
+assert.equal(v.gaps,1);
+assert.equal(reserve(),150,'A late packet increases the rebuffer margin');
+v.rtt=4200;
+play(v,{...packet,generation:5});
+assert.equal(reserve(),200,'A large spike cannot add unbounded delay');
+for(let i=0;i<20;i++){v.rtt=220;play(v,{generation:5});}
+play(v,{...packet,generation:6});
+assert.equal(reserve(),110,'Steady high latency keeps an intermediate margin');
+console.log('PASS adaptive reserve: 40ms clean, 110ms steady remote, 200ms cap, contiguous jitter playback and recovery');
