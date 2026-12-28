@@ -71,7 +71,7 @@ try{
       assert.equal(req.url,'/api');
       await agent(req,res,true);
     });
-    await new Promise(resolve=>lan.listen(8443,'127.0.0.1',resolve));
+    await new Promise(resolve=>lan.listen(8443,'::1',resolve));
     const site=createHTTPS({cert:await readFile(cert),key:await readFile(key)},async(req,res)=>{
       if(req.headers.authorization || req.headers.cookie)websiteCredentials.push(req.url);
       if(['/api','/pair','/enroll','/health'].includes(req.url)){direct.push(req.url);res.writeHead(404).end();return;}
@@ -99,7 +99,7 @@ try{
         if(head.length)upstream.write(head);socket.pipe(upstream).pipe(socket);
       });
     });
-    await new Promise(resolve=>site.listen(0,'127.0.0.1',resolve));origin='https://127.0.0.1:'+site.address().port;
+    await new Promise(resolve=>site.listen(0,'::1',resolve));origin='https://[::1]:'+site.address().port;
     const peer=await start('./packages/hey-tunnel/target/interop-peer',['-control','-agent-backend','http://127.0.0.1:'+backend.address().port],/\{"backend_url"[^\n]+\}/);
     const config=JSON.parse(peer.match[0]);
     bridge=await start('./packages/hey-tunnel/target/release/hey-tunnel',['--listen','127.0.0.1:0','--router-endpoint',config.router_endpoint,'--origin',origin],/listening on (127\.0\.0\.1:\d+)/);
@@ -131,7 +131,7 @@ try{
         await page.getByLabel('Connection profile',{exact:true}).fill(JSON.stringify(value));
         await page.getByRole('button',{name:'Connect',exact:true}).click();
       };
-      const invalidLocal=[null,42,'http://127.0.0.1:8443','https://elsewhere.example:8443','https://mac.local:8443','https://mac.local.:8443',origin,'https://127.0.0.1:8444','https://user:password@127.0.0.1:8443','https://127.0.0.1:8443/api','https://127.0.0.1:8443/?x=1','https://127.0.0.1:8443/#secret','https://127.0.0.1:8443/?','https://127.0.0.1:8443/#'];
+      const invalidLocal=[null,42,'http://127.0.0.1:8443','https://elsewhere.example:8443','https://mac.local:8443','https://mac.local.:8443',origin,'https://[::1]:8444','https://user:password@127.0.0.1:8443','https://[::1]:8443/api','https://[::1]:8443/?x=1','https://[::1]:8443/#secret','https://[::1]:8443/?','https://[::1]:8443/#'];
       for(const invalid of [{...profile,public_key:Buffer.alloc(32,1).toString('base64')},{...profile,bridge_url:'wss://127.0.0.1:1/tunnel'},...invalidLocal.map(local_url=>({...profile,local_url}))]){
         await pair(invalid);await page.locator('#pairError').filter({hasText:/\S/}).waitFor();
         assert.equal(await saved(),null);assert.equal(upgrades.length,0);assert.equal(remoteAPI,0);
@@ -180,7 +180,7 @@ try{
       assert.ok(!await page.evaluate(()=>JSON.stringify(localStorage).includes('private-hosted-device-token')));
       assert.ok((await context.cookies()).length===0);
       assert.equal(lanRequests.length,0,'Profiles without local_url must stay tunnel-only');
-      const lanProfile={...profile,local_url:'https://127.0.0.1:8443'};
+      const lanProfile={...profile,local_url:'https://[::1]:8443'};
       await page.evaluate(async profile=>{
         window.lanFetches=[];
         const original=window.fetch;
