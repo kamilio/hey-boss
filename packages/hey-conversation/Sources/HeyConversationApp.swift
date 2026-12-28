@@ -145,7 +145,7 @@ struct ConversationView: View {
         if !store.voiceOn { return "Bring a question, an idea,\nor just start talking." }
         if store.snapshot?.muted == true { return "Take a quiet moment.\nUnmute whenever you’re ready." }
         if store.phase == "recording" { return "Pause naturally when you’re done,\nor tap to send." }
-        return "You can interrupt at any time.\nThis is your space." 
+        return "You can interrupt at any time.\nThis is your space."
     }
     @ViewBuilder private var controls: some View {
         if store.voiceOn || store.voiceStarting {
