@@ -23,7 +23,7 @@ final class MicrophoneBuffer: @unchecked Sendable {
     }
     func mute(_ value: Bool) {
         lock.lock(); defer { lock.unlock() }
-        muted = value; if value { data.removeAll(keepingCapacity: true); level = 0 }
+        muted = value; if value { data.removeAll(keepingCapacity: true); overflow = false; level = 0 }
     }
 }
 

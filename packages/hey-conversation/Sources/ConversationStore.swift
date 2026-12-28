@@ -11,11 +11,15 @@ struct Message: Decodable, Identifiable {
     let speaker: String
     var text: String?
     var html: String?
-    var content: AttributedString = AttributedString()
     enum CodingKeys: String, CodingKey { case speaker, text, html }
 }
 struct Snapshot: Decodable {
-    struct Voice: Decodable { var phase: String; var message: String }
+    struct Voice: Decodable {
+        var phase: String
+        var message: String
+        var interrupt: Bool?
+        var listeningPaused: Bool?
+    }
     struct Model: Decodable, Identifiable { var id: String; var name: String }
     struct Approval: Decodable { var id: String; var text: String }
     var chat: String
@@ -23,10 +27,14 @@ struct Snapshot: Decodable {
     var revision: Int
     var messages: [Message]?
     var heading: String?
+    var hint: String?
+    var placeholder: String?
     var passage: String?
     var muted: Bool
     var paused: Bool
     var canPause: Bool
+    var canCancel: Bool?
+    var turn: String?
     var canSend: Bool
     var canSelectModel: Bool
     var model: String
@@ -67,7 +75,6 @@ final class ConversationStore {
     var level: Float = 0
     var notice = ""
     var remoteNotice = ""
-    var showTranscript = false
     var showChats = false
     var showSettings = false
     var chatNext: String?
@@ -80,24 +87,27 @@ final class ConversationStore {
     private var refreshing = false
     private var selection = 0
     private var stopReceipt: [String: String]?
+    private var pendingMute: Bool?
+    private var draftSave: Task<Void, Never>?
     var draft: String {
         get { saved.drafts[saved.chat ?? ""] ?? "" }
-        set { saved.drafts[saved.chat ?? ""] = newValue; persist() }
+        set {
+            saved.drafts[saved.chat ?? ""] = newValue
+            draftSave?.cancel()
+            draftSave = Task {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                persist()
+            }
+        }
     }
     var title: String { chats.first { $0.id == saved.chat }?.title ?? "Your conversation" }
     var phase: String { voiceStarting ? "starting" : reconnecting ? "reconnecting" : voiceOn ? snapshot?.voice.phase ?? "listening" : "idle" }
     var voiceTitle: String {
-        if voiceStarting { return "Getting ready" }
+        if voiceStarting { return "Starting…" }
         if reconnecting { return "Reconnecting" }
-        if !voiceOn { return connected ? "Space to think." : "A moment to connect." }
-        if snapshot?.muted == true { return "Mic is muted" }
-        switch phase {
-        case "listening": return "I’m listening."
-        case "recording": return "Keep going."
-        case "thinking", "decoding": return "Thinking it through."
-        case "speaking": return snapshot?.paused == true ? "Take your time." : "Let’s talk."
-        default: return "I’m here."
-        }
+        if !voiceOn { return connected ? "Start voice" : "Connecting…" }
+        if snapshot?.muted == true { return "Muted" }
+        return snapshot?.voice.message ?? "Listening"
     }
     init() {
         do {
@@ -109,7 +119,10 @@ final class ConversationStore {
             stopReceipt = UserDefaults.standard.dictionary(forKey: "voiceStop") as? [String: String]
         } catch { notice = error.localizedDescription }
     }
-    func persist() { do { try saved.save() } catch { notice = "Could not save on this iPhone. Keep your message open." } }
+    func persist() {
+        draftSave?.cancel(); draftSave = nil
+        do { try saved.save() } catch { notice = "Could not save on this iPhone. Keep your message open." }
+    }
     func startPolling() {
         guard polling == nil, transport != nil else { return }
         polling = Task { [weak self] in
@@ -122,7 +135,10 @@ final class ConversationStore {
     }
     func foreground(_ active: Bool) {
         if active { startPolling() }
-        else if !voiceOn && !voiceStarting { polling?.cancel(); polling = nil }
+        else {
+            persist()
+            if !voiceOn && !voiceStarting { polling?.cancel(); polling = nil }
+        }
     }
     func connect(_ link: String) async {
         guard !busy else { return }; busy = true; notice = ""
@@ -159,16 +175,17 @@ final class ConversationStore {
             do { value = try await call("state", fields) }
             catch where error.localizedDescription == "Chat not found." { value = try await call("state", ["chat": NSNull()]) }
             guard currentSelection == selection, !Task.isCancelled else { return }
-            let next = try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: value))
+            var next = try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: value))
+            if snapshot?.chat == next.chat {
+                // These fields are omitted when the conversation revision is unchanged.
+                next.heading = next.heading ?? snapshot?.heading
+                next.hint = next.hint ?? snapshot?.hint
+                next.placeholder = next.placeholder ?? snapshot?.placeholder
+            }
+            if let pendingMute { next.muted = pendingMute }
             if let incoming = next.messages {
-                let previous = saved.chat == next.chat ? Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) }) : [:]
                 messages = incoming.enumerated().map { index, message in
                     var result = message; result.id = next.start + index
-                    if let old = previous[result.id], old.speaker == message.speaker, old.text == message.text, old.html == message.html { return old }
-                    if let text = message.text { result.content = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text) }
-                    else if let html = message.html, let attributed = try? NSAttributedString(data: Data(html.utf8), options: [.documentType: NSAttributedString.DocumentType.html, .characterEncoding: String.Encoding.utf8.rawValue], documentAttributes: nil) {
-                        result.content = AttributedString(attributed.string)
-                    }
                     return result
                 }
             }
@@ -190,12 +207,13 @@ final class ConversationStore {
     }
     func select(_ chat: String?) async {
         guard !busy else { return }; busy = true; defer { busy = false }
+        persist()
         selection += 1
         await stopVoice()
         do {
             let result = try await call(chat == nil ? "new" : "open", chat.map { ["chat": $0] } ?? [:])
             if let id = result["chat"] as? String { saved.chat = id; persist() }
-            snapshot = nil; messages = []; showChats = false; showTranscript = false; notice = ""
+            snapshot = nil; messages = []; showChats = false; notice = ""
             await refresh(); await history()
         } catch { notice = friendly(error) }
     }
@@ -203,7 +221,10 @@ final class ConversationStore {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let chat = saved.chat, !text.isEmpty else { return }
         var next = saved; next.outbox.append(OutboxMessage(chat: chat, text: text)); next.drafts[chat] = nil
-        do { try next.save(); saved = next; notice = ""; await flush(); await refresh() }
+        do {
+            try next.save(); saved = next; draftSave?.cancel(); draftSave = nil
+            notice = ""; await flush(); await refresh()
+        }
         catch { notice = "Could not save your message. It is still in the composer." }
     }
     private func flush() async {
@@ -219,6 +240,33 @@ final class ConversationStore {
         }
     }
     func action(_ action: String, _ fields: [String: Any] = [:]) async {
+        var fields = fields
+        if action == "cancel" {
+            guard snapshot?.canCancel == true, let turn = snapshot?.turn else { return }
+            fields["message"] = turn
+        }
+        if action == "interrupt", snapshot?.voice.interrupt != true && snapshot?.interruptLabel == nil { return }
+        if action == "pause", snapshot?.canPause != true { return }
+        if action == "finish", phase != "recording" { return }
+        if action == "mute" {
+            guard pendingMute == nil else { return }
+            let muted = !(snapshot?.muted ?? false)
+            pendingMute = muted
+            snapshot?.muted = muted
+            // Stop capture on touch, without waiting for a network round trip.
+            if muted { audio?.microphone.mute(true) }
+            defer { pendingMute = nil }
+            do {
+                _ = try await call(action, fields)
+                notice = ""
+                await refresh()
+                audio?.microphone.mute(muted)
+            } catch {
+                await stopVoice()
+                notice = friendly(error)
+            }
+            return
+        }
         do { _ = try await call(action, fields); notice = ""; await refresh() }
         catch { notice = friendly(error) }
     }
@@ -249,15 +297,17 @@ final class ConversationStore {
     private func pump(_ engine: VoiceAudio, id: String) async {
         while !Task.isCancelled && sessionID == id {
             do {
+                let nextExchange = ContinuousClock.now.advanced(by: .milliseconds(65))
                 let (pcm, amplitude) = try engine.microphone.take(); level = amplitude
                 var fields: [String: Any] = ["session": id, "generation": engine.generation, "played": engine.played, "received": engine.received]
                 if !pcm.isEmpty { fields["pcm"] = pcm.base64EncodedString() }
                 let response = try await call("exchange", fields)
                 guard !Task.isCancelled, sessionID == id else { return }
                 try engine.playback(response)
-                engine.microphone.mute(snapshot?.muted == true)
+                engine.microphone.mute(pendingMute != nil || snapshot?.muted == true)
                 reconnecting = false; connected = true
-                try await Task.sleep(for: .milliseconds(65))
+                // Network time is part of the interval, not added to it.
+                try await Task.sleep(until: nextExchange, clock: .continuous)
             } catch {
                 if Task.isCancelled { return }
                 if let failure = error as? ConversationError, !failure.retryable {

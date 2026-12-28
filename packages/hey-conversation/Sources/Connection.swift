@@ -78,6 +78,7 @@ final class Transport {
     private var local = true
     private var checked = Date.distantPast
     private var probing: Task<Bool, Never>?
+    private var remoteRequests = 0
     private(set) var route = "Wi-Fi"
     init(_ connection: Connection) {
         self.connection = connection
@@ -114,6 +115,7 @@ final class Transport {
                        let health = try? JSONSerialization.jsonObject(with: data) as? [String: Any], health["local"] as? Bool == true { reachable = true }
                     else { reachable = false }
                     local = reachable; checked = Date(); probing = nil
+                    if reachable, remoteRequests == 0 { tunnel?.close(); tunnel = nil }
                     return reachable
                 }
             }
@@ -126,6 +128,12 @@ final class Transport {
         } else {
             if tunnel == nil { tunnel = try NativeTunnel(connection: connection) }
             let active = tunnel!
+            remoteRequests += 1
+            defer {
+                remoteRequests -= 1
+                // Finish in-flight requests before stopping the tunnel's 100 Hz timer.
+                if local, remoteRequests == 0, tunnel === active { active.close(); tunnel = nil }
+            }
             do { response = try await active.request(body: body); route = "Private tunnel" }
             catch {
                 if tunnel === active { active.close(); tunnel = nil }

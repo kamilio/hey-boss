@@ -8,8 +8,8 @@ import {resolve} from 'node:path';
 const root=resolve(import.meta.dirname,'..'), build=resolve(root,'.build/fixture');
 const code='0123456789abcdef0123456789abcdef';
 const origin='https://localhost:4786';
-let offline=false, remote=false, lost=false, revision=1, selected='11111111-1111-4111-8111-111111111111', session=null, muted=false, paused=false, played=0;
-const chats=new Map([[selected,{id:selected,title:'A little space to think',messages:[]}]]), receipts=new Map();
+let offline=false, remote=false, lost=false, delayedMute=false, revision=1, selected='11111111-1111-4111-8111-111111111111', session=null, muted=false, paused=false, played=0;
+const chats=new Map([[selected,{id:selected,title:'Plan for today',messages:[]}]]), receipts=new Map();
 let peerConfig, bridge;
 const peer=spawn(resolve(build,'peer'),['--control','--agent-backend','http://127.0.0.1:4787'],{stdio:['ignore','pipe','inherit']});
 createInterface({input:peer.stdout}).once('line',line=>{
@@ -22,8 +22,9 @@ async function handler(req,res) {
   const json=(value,status=200)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value));};
   if(req.url==='/control') {
     const input=bytes?JSON.parse(bytes):{};
-    if(input.reset){offline=false;remote=false;lost=false;session=null;muted=false;paused=false;receipts.clear();for(const chat of chats.values())chat.messages=[];revision++;}
+    if(input.reset){offline=false;remote=false;lost=false;delayedMute=false;session=null;muted=false;paused=false;receipts.clear();for(const chat of chats.values())chat.messages=[];revision++;}
     if('offline'in input)offline=input.offline;if('remote'in input)remote=input.remote;if('lost'in input)lost=input.lost;
+    if('delayedMute'in input)delayedMute=input.delayedMute;
     return json({offline,remote,receipts:receipts.size,session,played});
   }
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
@@ -42,9 +43,9 @@ async function handler(req,res) {
   const reply=value=>json({status:'ok',...value});
   switch(p.action) {
     case 'list':return reply({chats:[...chats.values()].map(({id,title})=>({id,title})),next:null});
-    case 'state': return reply({chat:chat.id,revision,mine:session===p.session,voice:{phase:session?'listening':'idle',message:session?'Listening':'Voice off'},messages:chat.messages,heading:chat.title,muted,paused,canPause:!!session,canSend:true,canSelectModel:!session,model:'default',models:[{id:'default',name:'Hey Boss'}],start:0,queue:[]});
+    case 'state': return reply({chat:chat.id,revision,mine:session===p.session,voice:{phase:session?'listening':'idle',message:session?'Listening':'Voice off'},...(p.revision===revision?{}:{messages:chat.messages,heading:chat.title,hint:'Start voice or type a message.',placeholder:'Message Hey Boss…'}),muted,paused,canPause:!!session,canSend:true,canSelectModel:!session,model:'default',models:[{id:'default',name:'Hey Boss'}],start:0,queue:[]});
     case 'send':
-      if(!receipts.has(p.message)){receipts.set(p.message,p.chat);chat.messages.push({speaker:'You',text:p.text},{speaker:'Hey Boss',text:'Let’s make room for that idea. What would you like to explore first?'});revision++;}
+      if(!receipts.has(p.message)){receipts.set(p.message,p.chat);chat.messages.push({speaker:'You',text:p.text},{speaker:'Hey Boss',text:'Start with the proposal while you have a clear hour.\n\n- Finish the proposal\n- Review the conversation flow\n- Leave the evening open'});revision++;}
       if(lost){lost=false;res.destroy();return;}
       return reply({accepted:p.message});
     case 'new': selected=crypto.randomUUID();chats.set(selected,{id:selected,title:'New conversation',messages:[]});revision++;return reply({chat:selected});
@@ -53,7 +54,7 @@ async function handler(req,res) {
     case 'stop':
       if(session!==p.session)return json({status:'error',error:'Voice session ended.'});
       session=null;return reply({});
-    case 'mute':muted=!muted;return reply({});
+    case 'mute':if(delayedMute)await new Promise(resolve=>setTimeout(resolve,600));muted=!muted;return reply({});
     case 'pause':paused=!paused;return reply({});
     case 'exchange':
       if(session!==p.session)return json({status:'error',error:'Voice session ended.'});

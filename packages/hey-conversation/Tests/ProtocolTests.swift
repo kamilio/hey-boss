@@ -2,6 +2,94 @@ import XCTest
 @testable import HeyConversation
 
 final class ProtocolTests: XCTestCase {
+    @MainActor func testBackgroundFlushesLatestDraftBeforeDebounce() throws {
+        let store = ConversationStore()
+        defer { store.transport?.close() }
+        store.saved = SavedConversation(origin: "https://localhost:4786", chat: "draft-chat")
+        store.draft = "First"
+        store.draft = "Latest text"
+        store.foreground(false)
+        let saved = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
+        XCTAssertEqual(saved.drafts["draft-chat"], "Latest text")
+    }
+    @MainActor func testLocalAndTunnelVoiceExchangeLatency() async throws {
+        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
+        defer { transport.close() }
+        try await transport.pair()
+        let enrolled = try await transport.enroll()
+        XCTAssertTrue(enrolled)
+        let tunnel = try NativeTunnel(connection: transport.connection)
+        defer { tunnel.close() }
+        let session = UUID().uuidString
+        let state = try await transport.api(["action": "state"])
+        let chat = try XCTUnwrap(state["chat"] as? String)
+        _ = try await transport.api(["action": "start", "chat": chat, "session": session, "duplex": false])
+        var received = 0
+        for remote in [false, true] {
+            var samples: [Double] = []
+            for _ in 0..<20 {
+                let fields: [String: Any] = ["action": "exchange", "chat": chat, "session": session,
+                    "generation": 1, "played": received, "received": received,
+                    "pcm": Data(repeating: 0, count: 2080).base64EncodedString()]
+                let start = ContinuousClock.now
+                let response: [String: Any]
+                if remote {
+                    let reply = try await tunnel.request(body: JSONSerialization.data(withJSONObject: fields))
+                    XCTAssertEqual(reply.0, 200)
+                    response = try XCTUnwrap(JSONSerialization.jsonObject(with: reply.1) as? [String: Any])
+                } else { response = try await transport.api(fields) }
+                let elapsed = start.duration(to: .now).components
+                samples.append(Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15)
+                XCTAssertEqual(response["status"] as? String, "ok")
+                received += Data(base64Encoded: try XCTUnwrap(response["pcm"] as? String))!.count / 2
+            }
+            let first = samples[0]
+            samples.sort()
+            let result = String(format: "%@ voice exchange: first %.1f ms, median %.1f ms, p95 %.1f ms (20 requests, local fixture)", remote ? "WireGuard/TLS/WSS" : "Wi-Fi HTTPS", first, samples[10], samples[18])
+            print(result)
+            let attachment = XCTAttachment(string: result)
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        _ = try await transport.api(["action": "stop", "chat": chat, "session": session])
+    }
+    @MainActor func testMuteFeedbackDoesNotWaitForNetworkOrRegressOnPoll() async throws {
+        var control = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
+        control.httpMethod = "POST"
+        control.httpBody = try JSONSerialization.data(withJSONObject: ["reset": true, "delayedMute": true])
+        _ = try await URLSession.shared.data(for: control)
+        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
+        try await transport.pair(); transport.close()
+        let store = ConversationStore()
+        defer { store.transport?.close() }
+        await store.refresh()
+        XCTAssertEqual(store.snapshot?.muted, false)
+        let mute = Task { await store.action("mute") }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(store.snapshot?.muted, true)
+        await store.refresh()
+        XCTAssertEqual(store.snapshot?.muted, true)
+        await mute.value
+        XCTAssertEqual(store.snapshot?.muted, true)
+        control.httpBody = try JSONSerialization.data(withJSONObject: ["reset": true])
+        _ = try await URLSession.shared.data(for: control)
+    }
+    @MainActor func testRevisionOnlyRefreshKeepsConversationPresentation() async throws {
+        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
+        try await transport.pair(); transport.close()
+        let store = ConversationStore()
+        defer { store.transport?.close() }
+        await store.refresh()
+        let heading = try XCTUnwrap(store.snapshot?.heading)
+        let hint = try XCTUnwrap(store.snapshot?.hint)
+        let placeholder = try XCTUnwrap(store.snapshot?.placeholder)
+        let response = try await store.call("state", ["revision": try XCTUnwrap(store.snapshot?.revision)])
+        XCTAssertNil(response["heading"])
+        await store.refresh()
+        XCTAssertEqual(store.snapshot?.heading, heading)
+        XCTAssertEqual(store.snapshot?.hint, hint)
+        XCTAssertEqual(store.snapshot?.placeholder, placeholder)
+    }
     @MainActor func testExpiredVoiceReceiptDoesNotBlockReconnection() async throws {
         let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
         try await transport.pair(); transport.close()
@@ -64,6 +152,9 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(try buffer.take().0.count, 0)
         buffer.mute(false); buffer.append(Data(repeating: 1, count: 33000), level: 0.2)
         XCTAssertThrowsError(try buffer.take())
+        XCTAssertEqual(try buffer.take().0.count, 0)
+        buffer.append(Data(repeating: 1, count: 33000), level: 0.2)
+        buffer.mute(true)
         XCTAssertEqual(try buffer.take().0.count, 0)
     }
     func testOutboxRetainsChatAndIdAcrossReload() throws {
