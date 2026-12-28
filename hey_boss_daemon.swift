@@ -8579,6 +8579,46 @@ final class ConversationMeter: NSButton {
 }
 
 @available(macOS 26, *)
+final class ConversationWaiting: NSView {
+    private let bars = (0..<3).map { _ in CALayer() }
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        for (index, bar) in bars.enumerated() {
+            bar.frame = CGRect(x: 3 + CGFloat(index) * 7, y: 6, width: 3, height: 12)
+            bar.cornerRadius = 1.5
+            layer?.addSublayer(bar)
+        }
+        NSLayoutConstraint.activate([widthAnchor.constraint(equalToConstant: 26), heightAnchor.constraint(equalToConstant: 24)])
+        setAccessibilityElement(true); setAccessibilityRole(.image); setAccessibilityLabel("Waiting for reply")
+    }
+    required init?(coder: NSCoder) { fatalError("ConversationWaiting is not archived") }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        for (index, bar) in bars.enumerated() {
+            bar.removeAllAnimations()
+            guard window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { continue }
+            let pulse = CAKeyframeAnimation(keyPath: "transform.scale.y")
+            pulse.values = [0.35, 1, 0.35]; pulse.keyTimes = [0, 0.5, 1]
+            pulse.duration = 1.2; pulse.beginTime = CACurrentMediaTime() + Double(index) * 0.14
+            pulse.repeatCount = .infinity
+            pulse.timingFunctions = [CAMediaTimingFunction(name: .easeInEaseOut), CAMediaTimingFunction(name: .easeInEaseOut)]
+            bar.add(pulse, forKey: "waiting")
+        }
+        needsLayout = true
+    }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsLayout = true }
+    override func layout() {
+        super.layout()
+        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let ink = dark ? NSColor(srgbRed: 0.63, green: 0.69, blue: 1, alpha: 1) : NSColor(srgbRed: 0.27, green: 0.33, blue: 0.71, alpha: 1)
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        for bar in bars { bar.backgroundColor = ink.cgColor }
+        CATransaction.commit()
+    }
+}
+
+@available(macOS 26, *)
 final class ConversationStatus: NSTextField {
     override var stringValue: String { didSet { toolTip = stringValue; setAccessibilityLabel(stringValue); needsDisplay = true } }
     override var intrinsicContentSize: NSSize { NSSize(width: 24, height: 32) }
@@ -9064,6 +9104,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     let queueMenu = NSPopUpButton(frame: .zero, pullsDown: true)
     let scroll = NSScrollView()
     let turns = FlippedStack()
+    private let waiting = ConversationWaiting()
     private var firstRendered = 0
     private var insertion: Int?
     private lazy var earlier = NSButton(title: "Show earlier messages", target: self, action: #selector(showEarlier))
@@ -10289,6 +10330,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     private func updateComposerActions() {
         updateBackgroundEscape()
+        updateWaiting()
         meter.show(phase, paused: playbackPaused, muted: micMuted)
         meter.isEnabled = pauseID == nil && (phase == .idle || phase == .starting || phase == .recording)
         endVoice.isHidden = pauseID != nil || (audio == nil && phase != .starting)
@@ -10703,7 +10745,17 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private func placeTurn(_ view: NSView) {
         if let index = insertion {
             turns.insertArrangedSubview(view, at: index); insertion = index + 1
+        } else if let index = turns.arrangedSubviews.firstIndex(where: { $0 === waiting }) {
+            turns.insertArrangedSubview(view, at: index)
         } else { turns.addArrangedSubview(view) }
+    }
+    private func updateWaiting() {
+        let visible = phase == .thinking && !turnDone && messageLabel == nil && lastMessage == nil
+        if visible, waiting.superview == nil {
+            let follow = atEndOfChat
+            turns.addArrangedSubview(waiting)
+            if follow { revealLatest() }
+        } else if !visible { waiting.removeFromSuperview() }
     }
     private func renderMessage(_ index: Int) -> ConversationText {
         let message = messages[index], text = message.text, speaker = message.speaker, capture = message.capture
@@ -10910,6 +10962,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let follow = atEndOfChat
         if messageLabel == nil {
             append("", from: directory == nil ? "Hey Boss" : "Codex"); messageLabel = rows.last
+            updateWaiting()
         }
         guard let label = messageLabel else { return }
         let old = label.stringValue
@@ -11289,7 +11342,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             button.imagePosition = .imageLeading; button.isBordered = false; button.contentTintColor = failed ? .systemOrange : .secondaryLabelColor
             button.lineBreakMode = .byTruncatingMiddle; button.target = self; button.action = #selector(showTool(_:))
             button.setContentCompressionResistancePriority(.init(249), for: .horizontal)
-            if tools[id] == nil { tools[id] = button; turns.addArrangedSubview(button); button.widthAnchor.constraint(lessThanOrEqualTo: turns.widthAnchor).isActive = true }
+            if tools[id] == nil { tools[id] = button; placeTurn(button); button.widthAnchor.constraint(lessThanOrEqualTo: turns.widthAnchor).isActive = true }
             let result = item["aggregatedOutput"] as? String ?? (item["result"] ?? item["changes"]).map { String(describing: $0) } ?? ""
             details[button] = title + (result.isEmpty ? "" : "\n\n" + String(result.prefix(10000)))
             if follow { revealLatest() }
