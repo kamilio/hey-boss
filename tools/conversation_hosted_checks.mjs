@@ -33,7 +33,7 @@ const shellAssets=Object.keys(files).filter(url=>url!=='/sw.js').concat('/connec
 const chat='10000000-0000-4000-8000-000000000000';
 try{
   for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]){
-    let origin,bridge,remoteAPI=0,localAPI=0,slowHealth=false,lanOffline=false,loseLocalReply=false,redirectHealth=false;
+    let origin,bridge,remoteAPI=0,localAPI=0,slowHealth=false,lanOffline=false,loseLocalReply=false,redirectHealth=false,failedStreams=0;
     const lanRequests=[],delayed=[];
     const direct=[],websiteCredentials=[],upgrades=[],messages=[],accepted=new Map(),proxySockets=new Set();
     const agent=async(req,res,local=false)=>{
@@ -43,7 +43,15 @@ try{
       assert.equal(req.url,'/api');
       const request=JSON.parse(body),result={status:'ok'};
       if(request.action==='exchange')result.input=request.input;
-      if(request.action==='delayed')await new Promise(resolve=>delayed.push(resolve));
+      if(request.action==='delayed'){
+        await new Promise(resolve=>delayed.push(resolve));
+        result.accepted=request.message;
+      }
+      if(request.action==='fail-stream'){
+        failedStreams++;
+        res.writeHead(200,{'Content-Length':'100','Connection':'close'});
+        res.end('{"status":');return;
+      }
       if(request.action==='list')result.chats=[{id:chat,title:'Private hosted agent'}];
       if(request.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,voice:{phase:'idle',detail:'Voice off'},start:0,end:messages.length,revision:accepted.size+1,messages,tools:[],visuals:[],heading:'Private hosted agent'});
       if(request.action==='send'){
@@ -144,6 +152,7 @@ try{
       const sockets=await page.evaluate(async profile=>{
         const {Tunnel}=await import('/tunnel/pkg/hey_tunnel.js');
         const client=await (await import('/tunnel/tunnel.js')).connect(profile);
+        if(client.closed)throw Error('New tunnel is already closed');
         const open=Tunnel.prototype.open;
         let opened=0;
         Tunnel.prototype.open=function(port){opened++;return open.call(this,port);};
@@ -163,11 +172,33 @@ try{
           const after=await (await client.request('/hello')).text();
           if(after!==concurrent)throw Error('Canceled response contaminated a later request');
           return {sequential,total:opened};
-        } finally {Tunnel.prototype.open=open;await client.close();}
+        } finally {Tunnel.prototype.open=open;await client.close();if(!client.closed)throw Error('Closed tunnel still reports open');}
       },profile);
       assert.deepEqual(sockets,{sequential:1,total:2});
       await pair(profile);await page.waitForFunction(()=>connected && !!snapshot?.queuedSend && !document.querySelector('#pair').open);
       assert.deepEqual(await saved(),profile);
+      const beforeStreamFailure=upgrades.length;
+      await page.evaluate(async()=>{
+        const transport=await import('/transport.js');
+        window.keptPost=transport.request('/api',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({action:'delayed',message:'accepted-before-stream-failure'})})
+          .then(response=>response.json()).catch(error=>({error:String(error)}));
+      });
+      for(let i=0;i<100 && !delayed.length;i++)await page.waitForTimeout(20);
+      assert.equal(delayed.length,1,'Concurrent POST never reached the backend');
+      assert.ok(await page.evaluate(async()=>{
+        const transport=await import('/transport.js');
+        try {
+          await transport.request('/api',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({action:'fail-stream'}),signal:AbortSignal.timeout(5000)});
+          return false;
+        } catch(error){if(error.name==='TimeoutError')throw error;return true;}
+      }),'Truncated response unexpectedly succeeded');
+      assert.equal(failedStreams,1,'Failed POST was automatically replayed');
+      await page.evaluate(()=>api('state'));
+      assert.equal(upgrades.length,beforeStreamFailure,'Isolated stream failure replaced the shared tunnel');
+      delayed.shift()();
+      assert.deepEqual(await page.evaluate(()=>keptPost),{status:'ok',accepted:'accepted-before-stream-failure'},'Isolated stream failure aborted a concurrent accepted POST');
       await page.getByRole('textbox',{name:'Message'}).fill('First message from the hosted website.');
       await page.getByRole('button',{name:'Send message',exact:true}).click();
       await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);

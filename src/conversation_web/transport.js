@@ -141,6 +141,7 @@ async function enroll() {
 }
 async function connection(signal) {
   signal?.throwIfAborted();
+  if(tunnel?.closed)tunnel=null;
   if(tunnel)return tunnel;
   if(!opening){
     const controller=openingController=new AbortController();
@@ -201,9 +202,8 @@ export async function request(path, options) {
     if(response.ok && active===tunnel)route('Private tunnel');
     return new Response(bytes,{status:response.status,headers:response.headers});
   } catch(error) {
-    if(options.signal?.aborted)throw error;
-    if(tunnel===active)tunnel=null;
-    await active.close();throw error;
+    if(active.closed && tunnel===active)tunnel=null;
+    throw error;
   } finally {
     if(!--requests.count){
       pending.delete(active);clearTimeout(requests.timer);

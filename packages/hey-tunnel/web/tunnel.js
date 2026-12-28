@@ -126,6 +126,7 @@ export async function connect(config, privateKey, signal) {
   catch (error) { await released; throw error; }
 
   return {
+    get closed() { return closed; },
     close: () => close(),
     async request(path, options = {}) {
       if (closed) throw new Error('Tunnel is closed');
