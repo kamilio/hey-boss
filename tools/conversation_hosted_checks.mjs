@@ -140,6 +140,31 @@ try{
       await pair({...profile,token:'rejected-device-token'});
       await page.locator('#pairError').filter({hasText:/\S/}).waitFor();
       assert.equal(await saved(),null);assert.ok(remoteAPI>0);assert.ok(upgrades.length>0);
+      const sockets=await page.evaluate(async profile=>{
+        const {Tunnel}=await import('/tunnel/pkg/hey_tunnel.js');
+        const client=await (await import('/tunnel/tunnel.js')).connect(profile);
+        const open=Tunnel.prototype.open;
+        let opened=0;
+        Tunnel.prototype.open=function(port){opened++;return open.call(this,port);};
+        try {
+          // Three 80 ms duplex frames encoded as base64 per voice exchange.
+          for(let i=0;i<15;i++){
+            const body=String(i).padEnd(20480,'x');
+            const reply=await client.request('/echo',{method:'POST',body});
+            if(await reply.text()!==body)throw Error('Mixed or incomplete TLS responses');
+          }
+          const sequential=opened;
+          const abort=new AbortController();
+          const pending=client.request('/slow',{signal:abort.signal}).then(()=>false,e=>e.name==='AbortError');
+          const concurrent=await (await client.request('/hello')).text();
+          abort.abort();
+          if(!await pending || concurrent!=='hello through WireGuard')throw Error('Concurrent request isolation failed');
+          const after=await (await client.request('/hello')).text();
+          if(after!==concurrent)throw Error('Canceled response contaminated a later request');
+          return {sequential,total:opened};
+        } finally {Tunnel.prototype.open=open;await client.close();}
+      },profile);
+      assert.deepEqual(sockets,{sequential:1,total:2});
       await pair(profile);await page.waitForFunction(()=>connected && !!snapshot?.queuedSend && !document.querySelector('#pair').open);
       assert.deepEqual(await saved(),profile);
       await page.getByRole('textbox',{name:'Message'}).fill('First message from the hosted website.');
