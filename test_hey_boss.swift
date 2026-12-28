@@ -37,10 +37,17 @@ func audit() {
         // A full detector pipe must retain the packet without acknowledging it.
         let filler = [UInt8](repeating:0x7f,count:Int(PIPE_BUF))
         while Darwin.write(writer.fileDescriptor, filler, filler.count) == filler.count {}
-        let first = Data((0..<15360).map { UInt8($0 % 251) })
+        let first = Data((0..<30720).map { UInt8($0 % 251) })
+        precondition(first.count <= ReviewAudio.phoneInputBytes)
         precondition(exchange(1, first) == 0)
-        precondition(!drain().isEmpty)
-        var captured = Data()
+        let capacity = drain().count
+        precondition(capacity >= 2 * filler.count)
+        // Leave exactly one atomic write free, forcing a partial packet receipt.
+        for _ in 0..<(capacity / filler.count - 1) { precondition(Darwin.write(writer.fileDescriptor, filler, filler.count) == filler.count) }
+        precondition(exchange(1, first) == 0)
+        let partial = drain()
+        precondition(partial.count == capacity && partial.suffix(filler.count) == first.prefix(filler.count))
+        var captured = Data(first.prefix(filler.count))
         for _ in 0..<64 {
             let ack = exchange(1, first); captured.append(drain())
             if ack == 1 { break }
