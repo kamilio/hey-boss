@@ -222,6 +222,15 @@ fn reply(
     }
     req.respond(response)
 }
+fn private_peer(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        std::net::IpAddr::V6(ip) => {
+            ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local()
+        }
+    }
+}
+
 fn handle(
     mut req: Request,
     host: &str,
@@ -359,7 +368,12 @@ fn handle(
                 None,
             ),
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => reply(
-                req, 403, "application/json", br#"{"error":"This browser has been revoked."}"#.to_vec(), None, None
+                req,
+                403,
+                "application/json",
+                br#"{"error":"This browser has been revoked."}"#.to_vec(),
+                None,
+                None,
             ),
             Err(error) => {
                 eprintln!("Phone enrollment: {error}");
@@ -509,12 +523,13 @@ pub(super) fn run(
     listener.set_reuse_address(true)?;
     listener.bind(&std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 4785)).into())?;
     listener.listen(128)?;
-    let server = Server::from_listener(
+    let server = Server::from_listener_filtered(
         std::net::TcpListener::from(listener),
         Some(SslConfig {
             certificate: fs::read(web.join("server.pem"))?,
             private_key: fs::read(web.join("server.key"))?,
         }),
+        private_peer,
     )
     .map_err(io::Error::other)?;
     let socket = state.join("daemon.sock");
@@ -736,6 +751,23 @@ mod tests {
             } else {
                 assert!(result.is_ok());
             }
+        }
+    }
+
+    #[test]
+    fn listener_rejects_public_peers_before_tls() {
+        for ip in [
+            "127.0.0.1",
+            "::1",
+            "192.168.0.42",
+            "::ffff:10.0.0.2",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(private_peer(ip.parse().unwrap()));
+        }
+        for ip in ["203.0.113.2", "::ffff:203.0.113.2", "2001:db8::1"] {
+            assert!(!private_peer(ip.parse().unwrap()));
         }
     }
 
