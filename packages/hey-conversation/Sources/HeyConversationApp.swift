@@ -112,7 +112,7 @@ struct ConversationView: View {
                     .contextMenu {
                         Button("Create new pairing identity", systemImage: "arrow.triangle.2.circlepath") {
                             store.replacePairingIdentity()
-                            if store.notice.isEmpty { UIPasteboard.general.string = store.pairingCommand; copiedPairingCommand = true }
+                            if store.notice.isEmpty { profile = ""; UIPasteboard.general.string = store.pairingCommand; copiedPairingCommand = true }
                         }.disabled(store.busy || store.voiceOn || store.voiceStarting)
                     }
                 Text("Run on your Mac, then paste the profile.").font(.footnote).foregroundStyle(ConversationColors.muted).padding(.top, 8).padding(.bottom, 20)
