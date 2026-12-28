@@ -335,7 +335,7 @@ async (page) => {
   });
   offline=false;
   await page.evaluate(()=>dispatchEvent(new Event('online')));
-  await page.waitForFunction(()=>voice && !voice.blocks.length && voice.input.length<3,null,{timeout:60000});
+  await page.waitForFunction(()=>voice && !voice.blocks.length && !voice.packet && !voice.input.length,null,{timeout:60000});
   if(frames.length<backlog.count || frames.some((n,i)=>n!==i+1) || requests.includes('stop') ||
      await page.evaluate(async id=>!!(await fileStore('get',id)),backlog.id))
     throw Error('Long outage lost, duplicated or retained delivered capture');
@@ -352,7 +352,7 @@ async (page) => {
   await page.waitForFunction(()=>voice?.full && $('connection').textContent.includes('Storage full'));
   const retained=await page.evaluate(()=>micPackets);
   offline=false;await page.evaluate(()=>dispatchEvent(new Event('online')));
-  await page.waitForFunction(count=>!voice.full && !voice.blocks.length && !voice.packet && voice.input.length<3 && micPackets>count,retained);
+  await page.waitForFunction(count=>!voice.full && !voice.blocks.length && !voice.packet && !voice.input.length && micPackets>count,retained);
   if(frames.length<retained || frames.some((n,i)=>n!==i+1) || requests.includes('stop'))
     throw Error('Storage pressure lost buffered speech or restarted the session');
   await page.evaluate(()=>{delete window.handoffContext;delete window.handoffMic;});
