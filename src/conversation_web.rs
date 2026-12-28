@@ -113,6 +113,10 @@ impl Release {
                     "<head><meta name=\"conversation-tunnel\" content=\"only\">",
                     1,
                 )
+                .replace(
+                    "connect-src 'self' wss:",
+                    "connect-src 'self' wss: https://*:8443",
+                )
                 .into_bytes()
         } else {
             index.as_bytes().to_vec()
@@ -522,6 +526,12 @@ mod tests {
         assert_ne!(release.revision, Release::new(b"{}", false).revision);
         let index = fs::read_to_string(site.join("index.html")).unwrap();
         assert!(index.contains("<meta name=\"conversation-tunnel\" content=\"only\">"));
+        assert!(index.contains("connect-src 'self' wss: https://*:8443"));
+        assert!(
+            !String::from_utf8(Release::new(b"{}", false).index)
+                .unwrap()
+                .contains("https://*:8443")
+        );
         assert_eq!(fs::read(site.join("connection.json")).unwrap(), b"{}");
         let manifest: Value =
             serde_json::from_slice(&fs::read(site.join("release.json")).unwrap()).unwrap();
