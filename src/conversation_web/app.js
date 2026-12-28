@@ -233,6 +233,51 @@ async function flushQueue() {
   finally { sending=false; }
 }
 function text(el, value) { if (el.textContent !== value) el.textContent = value; }
+// Keep already rendered paragraphs, selections and code scroll positions intact.
+function updateReply(row, html, streaming) {
+  const next=document.createElement('template');
+  next.innerHTML=html;
+  let tail, offset;
+  function patch(parent, incoming) {
+    let i=0;
+    for (const node of Array.from(incoming.childNodes)) {
+      const old=parent.childNodes[i++];
+      if (!old) {
+        parent.append(node);
+        if (node.nodeName==='P' && node.lastChild?.nodeType===Node.TEXT_NODE) {
+          tail=node.lastChild; offset=0;
+        }
+      } else if (!old.isEqualNode(node)) {
+        if (node.nodeType===Node.TEXT_NODE && old.nodeType===Node.TEXT_NODE && node.data.startsWith(old.data)) {
+          tail=old; offset=old.length;
+          old.appendData(node.data.slice(offset));
+        } else if (node.nodeType===Node.ELEMENT_NODE && old.nodeName===node.nodeName &&
+            old.attributes.length===node.attributes.length && Array.from(node.attributes).every(a=>old.getAttribute(a.name)===a.value)) {
+          patch(old,node);
+        } else old.replaceWith(node);
+      }
+    }
+    while (parent.childNodes.length>i) parent.lastChild.remove();
+  }
+  patch(row,next.content);
+  // The complete reply is immediately available for copying and screen readers.
+  CSS.highlights?.delete('reply-tail');
+  if (!streaming || !tail || tail.parentElement.closest('code,pre') || !CSS.highlights ||
+      matchMedia('(prefers-reduced-motion: reduce)').matches || tail.length-offset>512) return;
+  const words=Array.from(tail.data.slice(offset).matchAll(/\S+/gu),m=>offset+m.index);
+  if (!words.length) return;
+  const range=new Range();
+  range.setStart(tail,words[0]); range.setEnd(tail,tail.length);
+  const highlight=new Highlight(range), start=performance.now();
+  CSS.highlights.set('reply-tail',highlight);
+  requestAnimationFrame(function reveal(now) {
+    if (CSS.highlights.get('reply-tail')!==highlight) return;
+    const i=Math.floor(Math.max(0,now-start)*words.length/120);
+    if (i>=words.length || !tail.isConnected || words[i]>=tail.length) { CSS.highlights.delete('reply-tail'); return; }
+    range.setStart(tail,words[i]);
+    requestAnimationFrame(reveal);
+  });
+}
 function notice(e, polling = false) {
   text($('notice'), polling && !connected ? '' : e.message || String(e));
   $('notice').toggleAttribute('data-connection', polling);
@@ -411,7 +456,11 @@ async function refresh() {
         row.speaker=msg.speaker; row.content=msg.html ?? msg.text;
         row.className = msg.speaker === 'You' ? 'user' : 'markdown';
         row.setAttribute('aria-label', msg.speaker);
-        if(msg.html!=null) row.innerHTML=msg.html; else row.textContent=msg.text;
+        if(msg.html!=null) {
+          if (!entering && before==null && i===s.messages.length-1 && !msg.files?.length)
+            updateReply(row,msg.html,!s.paused && ['thinking','speaking'].includes(v.phase));
+          else row.innerHTML=msg.html;
+        } else row.textContent=msg.text;
         if(msg.files?.length) {
           const files=document.createElement('div');files.className='message-files';
           const target=chat;
