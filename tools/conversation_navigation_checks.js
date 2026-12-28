@@ -8,6 +8,7 @@ async page=>{
   const chats=Array.from({length:30},(_,i)=>({id:i===0?first:i===1?second:String(i),title:'Conversation '+i}));
   await page.route(origin+'/api',async route=>{
     const request=route.request().postDataJSON(),result={status:'ok'};
+    if(request.action==="watch")return route.fulfill({status:204});
     if(request.action==='list'){
       lists++;
       if(hold)await new Promise(resolve=>release=resolve);

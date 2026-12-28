@@ -5,6 +5,7 @@ async (page) => {
   let current=first,busy=false,fail=false;
   await page.route('**/api',async route=>{
     const p=route.request().postDataJSON(), chat=p.chat || current, r={status:'ok'};
+    if(p.action==="watch")return route.fulfill({status:204});
     if(p.action==='list')r.chats=[{id:first,title:'First chat'},{id:second,title:'Second chat'}];
     if(p.action==='open'){current=p.chat;r.chat=current;}
     if(p.action==='model'){
@@ -13,6 +14,7 @@ async (page) => {
     if(p.action==='state')Object.assign(r,{chat,model:selected.get(chat),models,canSelectModel:!busy,voice:{phase:busy?'thinking':'idle'},start:0,end:0,revision:1,messages:[],tools:[],visuals:[]});
     await route.fulfill({json:r});
   });
+  await page.reload();
   await page.waitForFunction(()=>snapshot?.models?.length===2);
   await page.getByRole('button',{name:'Conversation settings',exact:true}).click();
   await page.getByLabel('Model',{exact:true}).selectOption('poe/Gemini-4-Neon');
