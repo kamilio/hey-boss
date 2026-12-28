@@ -59,7 +59,7 @@ try {
       const p=JSON.parse(body),result={status:'ok'};
       if(p.action==='delayed')await new Promise(resolve=>delayed.push(resolve));
       if(p.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,mine:voiceSession===p.session,muted:false,voice:{phase:voiceSession?'listening':'idle',detail:'Voice off'},start:0,end:messages.length,revision:accepted.size+1,messages,tools:[],visuals:[],heading:'Private agent'});
-      if(p.action==='start'){voiceSession=p.session;voiceInput=0;Object.assign(result,{duplex:true,inputAcknowledged:true});}
+      if(p.action==='start'){voiceSession=p.session;voiceInput=0;Object.assign(result,{duplex:true,inputAcknowledged:true,inputBytes:32768});}
       if(p.action==='stop')voiceSession=null;
       if(p.action==='exchange'){
         assert.equal(p.session,voiceSession);
@@ -226,6 +226,7 @@ try {
       // The same real audio capture must survive LAN → WSS/WireGuard → LAN.
       await page.getByRole('button',{name:'Start voice',exact:true}).click();
       await page.waitForFunction(()=>voice && !voice.muted);
+      assert.equal(await page.evaluate(()=>voice.batch),6);
       await page.evaluate(()=>{
         window.handoffVoice=voice;window.captureNumber=0;
         const receive=voice.mic.port.onmessage;

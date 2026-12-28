@@ -418,16 +418,18 @@ async (page) => {
       // Leave one render quantum beyond the last 80 ms packet so it isn't on WebKit's shutdown boundary.
       const ctx=new OfflineAudioContext(1,rate*2+128,rate); await ctx.audioWorklet.addModule('/mic.js');
       const mic=new AudioWorkletNode(ctx,'conversation-mic',{numberOfInputs:2,processorOptions:{duplex}}), tone=ctx.createOscillator(), reference=ctx.createOscillator();
-      let samples=0, cycles=0, last=0, renderCycles=0, renderLast=0;
+      let peak=0, samples=0, cycles=0, last=0, renderCycles=0, renderLast=0;
       const received=new Promise(resolve=>{mic.port.onmessage=({data})=>{
         const pcm=new Int16Array(data);
-        for(let i=0;i<pcm.length;i+=duplex?2:1){const value=pcm[i];if(last<=0 && value>0)cycles++;last=value;
+        for(let i=0;i<pcm.length;i+=duplex?2:1){const value=pcm[i];peak=Math.max(peak,Math.abs(value));if(last<=0 && value>0)cycles++;last=value;
           if(duplex){if(renderLast<=0 && pcm[i+1]>0)renderCycles++;renderLast=pcm[i+1];}}
         samples+=data.byteLength/(duplex?4:2);if(samples>=32000) resolve();
       };});
-      tone.frequency.value=300; tone.connect(mic).connect(ctx.destination); tone.start();
+      const gain=ctx.createGain();gain.gain.value=duplex ? 0.01 : 1;
+      tone.frequency.value=300; tone.connect(gain).connect(mic).connect(ctx.destination); tone.start();
       reference.frequency.value=500;reference.connect(mic,0,1);reference.start();
       await ctx.startRendering(); await Promise.race([received,new Promise(r=>setTimeout(r,1500))]);
+      if(duplex ? peak<4800 || peak>5300 : peak<30000)throw Error('Unexpected microphone peak '+peak);
       if(samples!==32000 || Math.abs(cycles-600)>1) throw Error('Incorrect microphone conversion at '+rate+' Hz: '+samples+' samples, '+cycles+' cycles');
       if(duplex && Math.abs(renderCycles-1000)>1)throw Error('Playback reference lost alignment at '+rate+' Hz: '+renderCycles+' cycles');
     }

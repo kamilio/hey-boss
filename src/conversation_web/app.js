@@ -533,7 +533,7 @@ async function pump(v) {
     position(v);
     // Retain each numbered packet until acknowledged, including lost replies.
     if(!v.packet && v.input.length) {
-      const chunks=v.input.splice(0,3), bytes=new Uint8Array(chunks.length*5120);
+      const chunks=v.input.splice(0,v.batch), bytes=new Uint8Array(chunks.length*5120);
       chunks.forEach((c,i)=>bytes.set(new Uint8Array(c),i*5120));
       v.packet={input:++v.inputSequence,pcm:btoa(String.fromCharCode(...bytes)),chat};
     }
@@ -613,6 +613,7 @@ async function start() {
     const ready=await api('start',{session:v.id,chat:selected,duplex:true});
     if(!ready.duplex || !ready.inputAcknowledged)throw Error('Update Hey Boss on your Mac to use this version of voice.');
     if (v.closed) { stopping=v.id; await finishStop(); return; }
+    v.batch=ready.inputBytes>=30720 ? 6 : 3;
     voice = v; starting = null; v.lastCapture = performance.now(); pump(v);
     button('end',true,'End voice');
     $('empty').hidden=true;$('talk').disabled=true;$('talk').ariaLabel='Listening';$('talk').dataset.phase='listening';
