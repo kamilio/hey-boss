@@ -8,6 +8,7 @@ mod gemini_cli;
 #[cfg(test)]
 mod mode_tests;
 mod model_registry;
+mod oauth_refresh;
 mod proxy;
 mod restart;
 mod rollout;
