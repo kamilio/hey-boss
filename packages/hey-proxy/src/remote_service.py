@@ -68,7 +68,7 @@ def restart_macos(data, previous=None):
     # Replacing an executable/config at the same paths needs only a restart.
     # Re-registering a healthy service introduces an unnecessary outage.
     if loaded and previous is not None and plistlib.loads(data) == plistlib.loads(previous):
-        run('launchctl', 'kickstart', '-k', target)
+        run(str(home / '.cargo/bin/hey-proxy'), 'restart')
         return
     if loaded:
         run('launchctl', 'bootout', target, capture_output=True)
@@ -192,14 +192,14 @@ def _install(binary, source_config, base_url, codex_home, model, prepared, profi
             '[Unit]', 'Description=hey-proxy model routing', 'After=network.target',
             '[Service]', f'ExecStart={escape(binary_path)} --config {escape(config_path)}',
             f'Environment={escape("TMPDIR=" + str(temp_path))}',
-            'Restart=on-failure', 'RestartSec=2', 'TimeoutStopSec=15', 'UMask=0077',
+            'Restart=on-failure', 'RestartSec=2', 'TimeoutStopSec=infinity', 'UMask=0077',
             '[Install]', 'WantedBy=default.target', '',
         ])
         atomic(unit, content.encode(), 0o600)
         run('systemctl', '--user', 'daemon-reload')
         run('systemctl', '--user', 'enable', 'hey-proxy.service')
         subprocess.run(['systemctl', '--user', 'reset-failed', 'hey-proxy.service'], capture_output=True)
-        run('systemctl', '--user', 'restart', 'hey-proxy.service')
+        run(str(binary_path), 'restart')
         run('systemctl', '--user', 'is-active', '--quiet', 'hey-proxy.service')
     else:
         label = 'com.hey-proxy'

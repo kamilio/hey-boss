@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory() as directory:
     (home / '.hey-boss/proxy').mkdir(parents=True)
     with patch.object(Path, 'home', return_value=home), patch.object(service.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as run:
         service.restart_macos(data, data)
-        assert [call.args[0][1] for call in run.call_args_list] == ['print', 'kickstart']
+        assert [call.args[0][1] for call in run.call_args_list] == ['print', 'restart']
 
     for loaded, old in [(False, None), (True, previous)]:
         operations = []
