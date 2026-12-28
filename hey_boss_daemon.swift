@@ -49,7 +49,7 @@ struct PhoneRequest: Codable {
     let action: String
     let session, chat, message: UUID?
     let pcm, text: String?
-    let generation, played, received, revision, before: Int?
+    let generation, played, received, revision, before, input: Int?
     let media: UUID?
     let duplex: Bool?
     let file: ConversationFile?
@@ -7935,7 +7935,7 @@ enum ConversationPronunciation {
             #if HEY_BOSS_AUDIT
             child.environment = ProcessInfo.processInfo.environment.merging(["HOME":ProcessInfo.processInfo.environment["HEY_PRONOUNCE_TEST_HOME"]!]) { _, value in value }
             #endif
-            child.qualityOfService = .background
+            child.qualityOfService = .userInitiated
             child.standardOutput = FileHandle.nullDevice; child.standardError = FileHandle.nullDevice
             child.terminationHandler = { child in onMain {
                 guard worker === child else { return }
@@ -8058,32 +8058,60 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     private var phoneGeneration = 0
     private var phonePlayed = 0
     private var phoneSent = 0
+    private var phoneInputSequence = 0, phoneInputOffset = 0, phoneInputAcknowledged = 0
+    #if HEY_BOSS_AUDIT
+    func auditPhoneInput(_ writer: FileHandle) { detectorInput.withLock { $0 = writer } }
+    #endif
     private var phonePassage: Passage?
     private var phoneFinish: (() -> Void)?
     func exchange(_ request: PhoneRequest, capture: Bool = true) throws -> [String: Any] {
         phoneHeartbeat = ProcessInfo.processInfo.systemUptime
-        if capture, let encoded = request.pcm {
+        if let encoded = request.pcm {
             guard let bytes = Data(base64Encoded: encoded), bytes.count <= 16384, bytes.count % (phoneDuplex ? 4 : 2) == 0 else {
                 throw StorageError(description: "Invalid microphone audio.")
             }
-            if !suspended && !inputMuted && !bytes.isEmpty {
-                let ok = detectorInput.withLock { writer in
-                    guard let writer else { return false }
-                    return bytes.withUnsafeBytes { Darwin.write(writer.fileDescriptor, $0.baseAddress, $0.count) == $0.count }
+            if let sequence = request.input {
+                guard sequence > 0 else { throw StorageError(description: "Invalid microphone sequence.") }
+                if sequence > phoneInputSequence { phoneInputSequence = sequence; phoneInputOffset = 0 }
+            }
+            let fresh = request.input == nil || (request.input == phoneInputSequence && phoneInputAcknowledged < phoneInputSequence)
+            if fresh && capture && !suspended && !inputMuted && !bytes.isEmpty {
+                let offset = request.input == nil ? 0 : phoneInputOffset
+                guard offset <= bytes.count else { throw StorageError(description: "Invalid microphone retry.") }
+                let written = detectorInput.withLock { writer -> Int in
+                    guard let writer else { return -1 }
+                    return bytes.withUnsafeBytes { raw in
+                        var count = 0
+                        while offset + count < bytes.count {
+                            // Atomic pipe writes prevent a partial frame on backpressure.
+                            let size = min(Int(PIPE_BUF), bytes.count - offset - count)
+                            let next = Darwin.write(writer.fileDescriptor, raw.baseAddress! + offset + count, size)
+                            if next < 0 && (errno == EAGAIN || errno == EINTR) { break }
+                            guard next == size else { return -1 }
+                            count += next
+                        }
+                        return count
+                    }
                 }
-                guard ok else { throw StorageError(description: "Microphone stream interrupted.") }
-                bytes.withUnsafeBytes { raw in
+                guard written >= 0 else { throw StorageError(description: "Microphone stream interrupted.") }
+                if request.input != nil { phoneInputOffset += written }
+                else if written != bytes.count { throw StorageError(description: "Microphone stream interrupted.") }
+                bytes.subdata(in: offset..<offset + written).withUnsafeBytes { raw in
                     let samples = raw.bindMemory(to: Int16.self)
                     if phoneDuplex { let pcm = Array(samples); reference.withLock { $0.archive?.append(pcm) } }
                     else { _ = microphoneFrame(samples) }
                 }
+                if request.input != nil && phoneInputOffset == bytes.count { phoneInputAcknowledged = phoneInputSequence }
+            } else if fresh && request.input != nil {
+                // Muting or changing chats intentionally discards old capture.
+                phoneInputAcknowledged = phoneInputSequence
             }
         }
         if request.generation == phoneGeneration {
             phonePlayed = max(phonePlayed, min(phoneSent, request.played ?? 0))
             if let passage = phonePassage, passage.complete && phonePlayed >= passage.frames { phoneFinish?() }
         }
-        var result: [String: Any] = ["generation":phoneGeneration, "paused":paused || suspended, "volume":player.volume]
+        var result: [String: Any] = ["generation":phoneGeneration, "paused":paused || suspended, "volume":player.volume, "input":phoneInputAcknowledged]
         guard let passage = phonePassage, !paused, !suspended else { return result }
         let start = request.generation == phoneGeneration ? min(phoneSent, max(phonePlayed, request.received ?? 0)) : 0
         var offset = 0, bytes = Data()
@@ -8310,7 +8338,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
             phoneActivity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "Hey Boss phone conversation")
             phoneHeartbeat = ProcessInfo.processInfo.systemUptime
             phoneWatchdog = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-                guard let self, !self.stopped, ProcessInfo.processInfo.systemUptime - self.phoneHeartbeat >= 30 else { return }
+                guard let self, !self.stopped, ProcessInfo.processInfo.systemUptime - self.phoneHeartbeat >= 120 else { return }
                 self.phoneWatchdog?.invalidate()
                 self.failed("Phone disconnected. Start voice again to reconnect.")
             }
@@ -8371,7 +8399,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
                 }
             }
         }
-        if let readerVoice, !passage.pronunciation {
+        if let readerVoice {
             readerVoice.generate(passage.utterance.speechString, audio: { [weak self] buffer, words, final in
                 guard let self, !self.stopped, self.rendering === passage else { return }
                 guard let buffer else {
@@ -10153,7 +10181,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 remote.failed = { [weak self] message in self?.stop(message) }
                 do { _ = try remote.listen(cli: cli, duplex: remote.phoneDuplex) } catch { remote.stop(); state(.idle, error.localizedDescription); throw error }
                 connect(remote)
-                return ["chat":selected.uuidString, "duplex":remote.phoneDuplex]
+                return ["chat":selected.uuidString, "duplex":remote.phoneDuplex, "inputAcknowledged":true]
             } else if p.action == "send" {
                 let files = try attachmentFiles(p.files)
                 guard acceptsTypedMessage, let text = p.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || p.files?.isEmpty == false, beginSession() else {

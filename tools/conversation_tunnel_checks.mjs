@@ -34,6 +34,8 @@ try {
   for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]) {
     let config={},lanOffline=false,backendOffline=false,loseReply=false,loseEnrollment=true,holdSend=false,healthy,attempts=0,origin,localAPI=0,remoteAPI=0,enrollments=0;
     const accepted=new Map(),messages=[],devices=new Map(),delayed=[];
+    let voiceSession, voiceInput=0, loseVoiceReply=false, holdExchange=false;
+    const capture=[];
     async function agent(req,res,remote) {
       if(backendOffline){req.socket.destroy();return;}
       let body='';
@@ -56,7 +58,20 @@ try {
       remote?remoteAPI++:localAPI++;
       const p=JSON.parse(body),result={status:'ok'};
       if(p.action==='delayed')await new Promise(resolve=>delayed.push(resolve));
-      if(p.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,voice:{phase:'idle',detail:'Voice off'},start:0,end:messages.length,revision:accepted.size+1,messages,tools:[],visuals:[],heading:'Private agent'});
+      if(p.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,mine:voiceSession===p.session,muted:false,voice:{phase:voiceSession?'listening':'idle',detail:'Voice off'},start:0,end:messages.length,revision:accepted.size+1,messages,tools:[],visuals:[],heading:'Private agent'});
+      if(p.action==='start'){voiceSession=p.session;voiceInput=0;Object.assign(result,{duplex:true,inputAcknowledged:true});}
+      if(p.action==='stop')voiceSession=null;
+      if(p.action==='exchange'){
+        assert.equal(p.session,voiceSession);
+        if(p.pcm && p.input>voiceInput){
+          const bytes=Buffer.from(p.pcm,'base64');
+          for(let offset=0;offset<bytes.length;offset+=5120)if(bytes.readInt16LE(offset)===-31337)capture.push(bytes.readInt16LE(offset+4));
+          voiceInput=p.input;
+        }
+        Object.assign(result,{input:voiceInput,generation:1,paused:false,rate:16000,offset:p.generation===1?p.received:0,pcm:Buffer.alloc(3200).toString('base64')});
+        if(holdExchange){holdExchange=false;await new Promise(resolve=>delayed.push(resolve));}
+        if(loseVoiceReply){loseVoiceReply=false;req.socket.destroy();return;}
+      }
       if(p.action==='list')result.chats=[{id:chat,title:'Private agent'}];
       if(p.action==='send'){
         attempts++;
@@ -92,6 +107,13 @@ try {
     const browser=await engine.launch(name==='chrome'?{channel:'chrome',headless:true,args:['--ignore-certificate-errors']}:{headless:true});
     try {
       const context=await browser.newContext({viewport:{width:390,height:844},ignoreHTTPSErrors:true});
+      await context.addInitScript(()=>Object.defineProperty(MediaDevices.prototype,'getUserMedia',{value:async()=>{
+        const oscillator=starting.ctx.createOscillator(), destination=starting.ctx.createMediaStreamDestination();
+        oscillator.connect(destination);oscillator.start();
+        const track=destination.stream.getAudioTracks()[0], stop=track.stop.bind(track);
+        track.stop=()=>{oscillator.stop();oscillator.disconnect();stop();};
+        return destination.stream;
+      }}));
       const page=await context.newPage();page.setDefaultTimeout(30000);
       const sockets=[];page.on('websocket',socket=>{if(socket.url()===config.bridge_url)sockets.push(socket);});
       page.on('framenavigated',frame=>{if(frame===page.mainFrame())sockets.length=0;});
@@ -179,7 +201,10 @@ try {
       assert.ok((await setPeer(true)).ok);
       const connectingSocket=page.waitForEvent('websocket');lanOffline=true;
       const connecting=await connectingSocket;
-      const canceled=connecting.waitForEvent('close');
+      const canceled=new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>reject(Error('Opening VPN did not close')),30000);
+        connecting.once('close',()=>{clearTimeout(timer);resolve();});
+      });
       const localHealth=new Promise(resolve=>healthy=resolve);
       lanOffline=false;
       await page.evaluate(()=>{dispatchEvent(new Event('online'));window.returningPoll=api('state').then(()=>true,()=>false);});
@@ -189,6 +214,40 @@ try {
       assert.ok(sockets.every(socket=>socket.isClosed()),'An opening VPN must not survive LAN return');
       assert.ok((await setPeer(false)).ok);
       await page.reload();await page.waitForFunction(()=>connected && !document.querySelector('#pair').open);assert.equal(devices.size,2);
+      // The same real audio capture must survive LAN → WSS/WireGuard → LAN.
+      await page.getByRole('button',{name:'Start voice',exact:true}).click();
+      await page.waitForFunction(()=>voice && !voice.muted);
+      await page.evaluate(()=>{
+        window.handoffVoice=voice;window.captureNumber=0;
+        const receive=voice.mic.port.onmessage;
+        voice.mic.port.onmessage=event=>{const pcm=new Int16Array(event.data);pcm[0]=-31337;pcm[2]=++captureNumber;receive(event);};
+      });
+      await page.waitForFunction(()=>captureNumber>=20);
+      assert.ok(sockets.every(socket=>socket.isClosed()),'Voice at home opened a VPN');
+      const remoteBeforeVoice=remoteAPI;
+      lanOffline=true; // iOS can switch routes without dispatching online.
+      await page.waitForFunction(()=>route==='Private tunnel');
+      assert.ok(remoteAPI>remoteBeforeVoice);
+      loseVoiceReply=true;
+      await page.waitForFunction(()=>voice.disconnected);
+      await page.waitForFunction(()=>!voice.disconnected);
+      backendOffline=true;
+      await page.waitForFunction(()=>voice.disconnected && voice.input.length>100);
+      backendOffline=false;
+      await page.waitForFunction(()=>!voice.disconnected && voice.input.length<3);
+      holdExchange=true;
+      for(let i=0;i<100 && delayed.length===0;i++)await new Promise(resolve=>setTimeout(resolve,20));
+      assert.equal(delayed.length,1);
+      lanOffline=false;await page.evaluate(()=>dispatchEvent(new Event('online')));
+      await page.waitForFunction(()=>route==='Wi-Fi');
+      for(const finish of delayed.splice(0))finish();
+      await page.waitForFunction(()=>voice===handoffVoice && !voice.disconnected && voice.input.length<3 && voice.track.getAudioTracks()[0].readyState==='live');
+      await page.waitForTimeout(500);
+      assert.ok(sockets.every(socket=>socket.isClosed()),'Voice LAN return left VPN open');
+      assert.ok(capture.length>120);
+      assert.ok(capture.every((number,index)=>number===index+1),'Network handoff lost or duplicated microphone samples');
+      await page.getByRole('button',{name:'End voice',exact:true}).click();
+      await page.waitForFunction(()=>!voice);
       console.log(name+': automatic enrollment, lost enrollment reply, two phones, cached local URL → real WireGuard HTTPS, private saved profile, cancellation, offline outbox, deduplication, bridge restart, peer revocation/recovery and LAN return passed');
     } finally {
       await browser.close();site.closeAllConnections();backend.closeAllConnections();

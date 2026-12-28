@@ -1,10 +1,12 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const tunnelOnly=document.querySelector('meta[name="conversation-tunnel"]')?.content==='only';
-let network;
+let network, networkLoading, networkAttempt=0;
 async function transport() {
-  // A failed load must not leave every later connection attempt awaiting its rejection.
-  return network ??= await import('/transport.js');
+  // Browsers cache failed module loads; a fragment retries the same cached asset.
+  return network ??= await (networkLoading ??= import('/transport.js'+(networkAttempt?'#'+networkAttempt:'')).catch(error=>{
+    networkLoading=null;networkAttempt++;throw error;
+  }));
 }
 let chat, voice, starting, snapshot, after, refreshCount = 0, rendered, before;
 let connected = null, sending = false;
@@ -542,7 +544,7 @@ async function pump(v) {
     if (!v.closed && epoch===v.epoch) {
       v.disconnected=false; v.interrupted=false; v.setMuted(!!snapshot?.muted); connected=true; connection();
       play(v,r);
-      delay = v.input.length >= 3 ? 0 : snapshot?.voice.listeningPaused && !v.segments.length ? 450 : 65;
+      delay = v.packet ? 65 : v.input.length >= 3 ? 0 : snapshot?.voice.listeningPaused && !v.segments.length ? 450 : 65;
     }
   } catch(e) {
     if (!v.closed) {

@@ -14,8 +14,10 @@ async (page) => {
   let phase = 'listening', paused = false, approval = null, failStartPoll = true, interruptLabel = 'Interrupt reply', held = false;
   const frames = [];
   const requests = [];
-  let offline=false, continuous=false, loseReply=false, exchangesAfterLoss=[];
+  let offline=false, continuous=false, loseReply=false, exchangesAfterLoss=[], inputAcknowledged=0;
   let holdMute=false, releaseMute, holdState=false, releaseState, loseMute=false, failMuteState=false;
+  let backpressure=false;
+  const pressureAttempts=[];
   await page.route(origin + "/api", async route => {
     const p = route.request().postDataJSON();
     requests.push(p.action);
@@ -23,7 +25,7 @@ async (page) => {
     const r = {status:"ok"};
     if (p.action === "list") r.chats=[{id:firstChat,title:"Current chat"},{id:secondChat,title:"Second chat"}];
     if (p.action === 'open') {chat=p.chat;phase='listening';r.chat=chat;}
-    if (p.action === "start") { active = true; r.duplex=p.duplex; }
+    if (p.action === "start") { active = true; r.duplex=p.duplex; r.inputAcknowledged=true; inputAcknowledged=0; }
     if (active && p.action === "state" && failStartPoll) {
       failStartPoll = false;
       return route.fulfill({status:503,body:''});
@@ -51,7 +53,8 @@ async (page) => {
       start:0, end:0, revision:1, messages:[], tools:[], visuals:[]
     });
     if (p.action === "exchange") {
-      if (p.pcm) {
+      if(backpressure && p.pcm){pressureAttempts.push({at:Date.now(),input:p.input,pcm:p.pcm});return route.fulfill({json:{status:'ok',generation:continuous?2:1,paused,input:inputAcknowledged}});}
+      if (p.pcm && p.input>inputAcknowledged) {
         const audio=await page.evaluate(encoded=>{
           const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
           if(bytes.length>16384) throw Error("Microphone packet exceeds native limit");
@@ -60,10 +63,11 @@ async (page) => {
           return {numbered,nonzero:pcm.some(x=>x!==0)};
         },p.pcm);
         frames.push(...audio.numbered); recorded ||= audio.nonzero;
+        inputAcknowledged=p.input;
       }
       if (stall) { stall=false; await page.waitForTimeout(1200); }
       heard ||= p.played === 1600;
-      Object.assign(r,{generation:continuous?2:1,paused});
+      Object.assign(r,{generation:continuous?2:1,paused,input:inputAcknowledged});
       if (!paused && (continuous || !p.received)) Object.assign(r,{rate:16000,offset:p.generation===(continuous?2:1) ? p.received : 0,pcm:silence});
       if(loseReply) { loseReply=false; offline=true; return route.abort(); }
       if(continuous)exchangesAfterLoss.push(p);
@@ -232,6 +236,15 @@ async (page) => {
   const resumeDeadline=Date.now()+7000;
   while(frames.length<22 && Date.now()<resumeDeadline) await page.waitForTimeout(50);
   if(frames.length<22 || frames.some((n,i)=>n!==i+1)) throw Error("A short connection stall interrupted or lost microphone audio");
+  backpressure=true;
+  await page.waitForFunction(()=>voice.input.length>=6);
+  await page.waitForTimeout(400);
+  backpressure=false;
+  if(pressureAttempts.length<3 || pressureAttempts.some(p=>p.input!==pressureAttempts[0].input || p.pcm!==pressureAttempts[0].pcm))
+    throw Error('Backpressure changed the pending microphone packet');
+  if(pressureAttempts.at(-1).at-pressureAttempts[0].at<(pressureAttempts.length-1)*55)
+    throw Error('Backpressure spun without waiting between retries');
+  await page.waitForFunction(()=>!voice.packet && voice.input.length<3);
   continuous=true;
   await page.waitForFunction(()=>voice.gen===2 && voice.received>voice.played);
   stall=true;
@@ -239,24 +252,27 @@ async (page) => {
   offline=true;
   const frozen=await page.evaluate(()=>{
     dispatchEvent(new Event('offline'));
+    window.handoffContext=voice.ctx; window.handoffMic=testMic;
     return {id:voice.id,played:voice.played};
   });
   await page.getByText('Disconnected',{exact:true}).waitFor();
   await page.waitForTimeout(7000);
-  if(!await page.evaluate(saved=>voice?.id===saved.id && voice.played===saved.played && voice.received===saved.played && !voice.nodes.size && !voice.input.length && voice.muted && testMic.enabled,frozen) || requests.includes('stop'))
-    throw Error('Wi-Fi loss discarded the session, advanced playback, or kept recording');
+  if(!await page.evaluate(saved=>voice?.id===saved.id && voice.played===saved.played && voice.received===saved.played && !voice.nodes.size && voice.input.length>60 && !voice.muted && testMic.enabled && voice.ctx===handoffContext && testMic===handoffMic,frozen) || requests.includes('stop'))
+    throw Error('Wi-Fi loss discarded the session, advanced playback, or stopped buffering capture');
   exchangesAfterLoss=[]; offline=false;
   await page.evaluate(()=>dispatchEvent(new Event('online')));
   await page.waitForFunction(saved=>voice?.id===saved.id && !voice.disconnected && voice.played>saved.played && testMic.enabled,frozen);
-  if(exchangesAfterLoss[0].received!==frozen.played || exchangesAfterLoss[0].pcm)
-    throw Error('Reconnect skipped unheard audio or sent microphone audio captured offline');
+  if(exchangesAfterLoss[0].received!==frozen.played || !exchangesAfterLoss[0].pcm)
+    throw Error('Reconnect skipped unheard audio or discarded buffered microphone audio');
   loseReply=true;
   await page.waitForFunction(()=>voice.disconnected);
   const lost=await page.evaluate(()=>({id:voice.id,played:voice.played}));
   exchangesAfterLoss=[]; offline=false;
   await page.waitForFunction(saved=>voice?.id===saved.id && !voice.disconnected && voice.played>saved.played,lost);
   if(exchangesAfterLoss[0].received!==lost.played || requests.includes('stop'))throw Error('Lost exchange reply did not resume from the heard frame');
-  if(new Set(frames).size!==frames.length)throw Error('Reconnect sent a microphone packet twice');
+  await page.waitForFunction(()=>voice.input.length<3);
+  if(frames.some((n,i)=>n!==i+1))throw Error('Reconnect lost or duplicated microphone audio');
+  await page.evaluate(()=>{delete window.handoffContext;delete window.handoffMic;});
   continuous=false;
   await page.waitForFunction(()=>voice.gen===1 && voice.played===1600);
   await page.locator("#levels:visible").waitFor();
