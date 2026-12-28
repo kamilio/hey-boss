@@ -39,6 +39,23 @@ mod tests {
     }
 
     #[test]
+    fn playback_can_soften_a_confirmed_onset_but_cannot_start_one() {
+        let mut turn = Turn::new(true);
+        for _ in 0..12 {
+            assert_eq!(turn.push(turn.speech(0.92, true), false), None);
+        }
+        assert_eq!(turn.consecutive, 0);
+        assert_eq!(turn.push(turn.speech(0.99, true), false), None);
+        assert!(!turn.speech(0.75, false));
+        assert!(!turn.speech(0.55, true));
+        for _ in 0..6 {
+            assert_eq!(turn.push(turn.speech(0.75, true), false), None);
+        }
+        assert_eq!(turn.push(turn.speech(0.75, true), false), Some(Edge::Start));
+        assert!(turn.speech(0.55, false));
+    }
+
+    #[test]
     fn brief_noise_during_a_chat_pause_does_not_hold_the_turn_open() {
         let mut gate = Turn::new(true);
         assert_eq!(
@@ -119,6 +136,19 @@ impl Turn {
         }
     }
 
+    fn speech(&self, probability: f32, playback: bool) -> bool {
+        // Echo cancellation can soften parts of an interruption. Still require
+        // a high-confidence first estimate and the entire 160 ms speech run.
+        probability
+            >= if self.active {
+                0.5
+            } else if playback && self.consecutive > 0 {
+                0.7
+            } else {
+                0.96
+            }
+    }
+
     fn push(&mut self, speech: bool, continuing: bool) -> Option<Edge> {
         // In chat, a short burst during a pause is not enough to resume speech.
         if self.conversation && self.active && speech {
@@ -193,6 +223,7 @@ pub fn stream(
         .flatten()
         .map(|path| smart_turn::SmartTurn::new(path.into()));
     let mut elapsed_ms = 0_u64;
+    let mut playback_until = 0;
     // Keep quiet opening words as well as the detector's confirmation delay.
     let history_frames = if conversation { 75 } else { 20 }; // 1.5 s / 400 ms
     let mut history = std::collections::VecDeque::with_capacity(history_frames);
@@ -213,6 +244,9 @@ pub fn stream(
                 let render: [f32; 160] = std::array::from_fn(|i| sample(i * 4 + 2));
                 let capture: [f32; 160] = std::array::from_fn(|i| sample(i * 4));
                 heard_render |= render.iter().any(|&v| v != 0.0);
+                if render.iter().any(|v| v.abs() > 0.01) {
+                    playback_until = elapsed_ms + 300; // Include the acoustic echo tail.
+                }
                 if !heard_render {
                     for (dst, src) in mono.chunks_exact_mut(2).zip(pair.chunks_exact(4)) {
                         dst.copy_from_slice(&src[..2]);
@@ -242,7 +276,7 @@ pub fn stream(
                     .map_err(io::Error::other)?;
                 pending.drain(..n);
             }
-            probability >= if turn.active { 0.5 } else { 0.96 }
+            turn.speech(probability, elapsed_ms <= playback_until)
         } else {
             vad.is_voice_segment(&samples).expect("20 ms frame")
         };
