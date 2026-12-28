@@ -231,6 +231,40 @@ fn private_peer(ip: std::net::IpAddr) -> bool {
     }
 }
 
+// A subscription must never occupy a request worker. Flush each notification
+// explicitly; the normal chunk encoder buffers small writes until the next block.
+fn watch(req: Request, mut stream: UnixStream) -> io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(45)))?;
+    let count = ACTIVE.fetch_add(1, Ordering::Relaxed);
+    let slot = Slot;
+    if count >= 32 {
+        return reply(req, 503, "text/plain", vec![], None, None);
+    }
+    std::thread::Builder::new().name("conversation-watch".into()).spawn(move || -> io::Result<()> {
+        let _slot = slot;
+        let mut out = req.into_writer();
+        out.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nTransfer-Encoding: chunked\r\n\r\n")?;
+        let mut buf = [0;4096];
+        loop {
+            let n = stream.read(&mut buf)?;
+            write!(out, "{n:x}\r\n")?;
+            out.write_all(&buf[..n])?;
+            out.write_all(b"\r\n")?;
+            out.flush()?;
+            if n == 0 { return Ok(()); }
+        }
+    })?;
+    Ok(())
+}
+
 fn handle(
     mut req: Request,
     host: &str,
@@ -394,6 +428,9 @@ fn handle(
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     serde_json::to_writer(&mut stream, &payload)?;
     stream.shutdown(Shutdown::Write)?;
+    if p["action"] == "watch" {
+        return watch(req, stream);
+    }
     let mut data = Vec::new();
     stream.read_to_end(&mut data)?;
     if p["action"] == "state" {
@@ -754,6 +791,40 @@ mod tests {
                 assert!(result.is_ok());
             }
         }
+    }
+
+    #[test]
+    fn watch_flushes_each_event_before_eof() {
+        use std::io::{BufRead, BufReader};
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut client =
+            std::net::TcpStream::connect(server.server_addr().to_ip().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(b"POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        let (reader, mut daemon) = UnixStream::pair().unwrap();
+        watch(server.recv().unwrap(), reader).unwrap();
+        writeln!(daemon, "{{}}").unwrap();
+        let mut lines = BufReader::new(client).lines().map(Result::unwrap);
+        for line in lines.by_ref() {
+            if line.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(lines.next().unwrap(), "3");
+        assert_eq!(lines.next().unwrap(), "{}");
+        assert_eq!(lines.next().unwrap(), "");
+        for event in [r#"{"ready":true}"#, r#"{"state":true}"#] {
+            writeln!(daemon, "{event}").unwrap();
+            assert_eq!(lines.next().unwrap(), format!("{:x}", event.len() + 1));
+            assert_eq!(lines.next().unwrap(), event);
+            assert_eq!(lines.next().unwrap(), "");
+        }
+        drop(daemon);
+        assert_eq!(lines.next().unwrap(), "0");
     }
 
     #[test]

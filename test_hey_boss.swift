@@ -14,6 +14,38 @@ func audit() {
     setbuf(stdout, nil)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_WATCH"] {
+        let chat = VoiceConversation(cli:"/usr/bin/false", saveURL:URL(fileURLWithPath:root).appendingPathComponent("current.json"))
+        let sessions = VoiceConversation.Sessions(chat)
+        let session = UUID()
+        var pair = [Int32](repeating:0,count:2)
+        precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+        let request = try! JSONDecoder().decode(Request.self, from:Data("""
+        {"command":"chat_phone","sync":false,"phone":{"action":"watch","session":"\(session.uuidString)"}}
+        """.utf8))
+        chat.handleChat(request, Reply(pair[0]))
+        func receive() -> [[String:Any]] {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            var bytes = [UInt8](repeating:0,count:8192)
+            let count = recv(pair[1], &bytes, bytes.count, MSG_DONTWAIT)
+            if count < 0 { return [] }
+            return Data(bytes.prefix(count)).split(separator:10).map { try! JSONSerialization.jsonObject(with:$0) as! [String:Any] }
+        }
+        precondition(receive().first?["ready"] as? Bool == true)
+        VoiceConversation.phoneAudioChanged(UUID())
+        let state = try! JSONDecoder().decode(PhoneRequest.self, from:Data(#"{"action":"state"}"#.utf8))
+        _ = try! sessions.phone(state)
+        precondition(receive().isEmpty)
+        chat.append("hello", from:"You")
+        chat.state(.thinking,"Thinking…")
+        VoiceConversation.phoneAudioChanged(session)
+        let events = receive()
+        precondition(events.count == 1 && ["state","list","audio"].allSatisfy { events[0][$0] as? Bool == true })
+        precondition(receive().isEmpty)
+        close(pair[1])
+        print("Phone watch ready, quiet reads, coalesced chat, list and session audio passed")
+        exit(0)
+    }
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_HANDOFF"] != nil {
         let start = try! JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"start","keepRecording":true}"#.utf8))
         let legacyRequest = try! JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"exchange"}"#.utf8))

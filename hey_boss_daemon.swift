@@ -323,12 +323,13 @@ final class Reply {
         self.fd = fd
         channel = DispatchIO(type: .stream, fileDescriptor: fd, queue: .global(qos: .userInitiated)) { _ in Darwin.close(fd) }
     }
-    func event(_ response: [String: Any], final: Bool = false) {
+    func event(_ response: [String: Any], final: Bool = false, completion: ((Int32) -> Void)? = nil) {
         guard var bytes = try? JSONSerialization.data(withJSONObject: response) else { channel.close(); return }
         bytes.append(10)
         let data = bytes.withUnsafeBytes { DispatchData(bytes: $0) }
         channel.write(offset: 0, data: data, queue: .global(qos: .userInitiated)) { [self] done, _, error in
             if done && (final || error != 0) { channel.close() }
+            if done { completion?(error) }
         }
     }
     func send(_ response: [String: Any]) {
@@ -9136,7 +9137,72 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var titleField = NSTextField(labelWithString: "New Conversation")
     private(set) var media = ConversationMediaView()
     private struct Visual: Codable, Equatable { let id: UUID; let afterMessage: Int; let title: String; let kind: String; var cardHeight: CGFloat? = nil }
-    private var phoneRevision = Int.random(in: 0..<Int(Int32.max))
+    // Keep at most one write and one set of invalidations per subscriber.
+    private final class PhoneWatch {
+        let chat, session: UUID?
+        let reply: Reply
+        var pending: [String: Any] = [:]
+        var writing = false
+        var scheduled = false
+        init(_ request: PhoneRequest, _ reply: Reply) {
+            chat = request.chat; session = request.session; self.reply = reply
+        }
+        func changed(_ key: String) {
+            pending[key] = true
+            guard !writing, !scheduled else { return }
+            scheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(20)) { [weak self] in
+                self?.scheduled = false
+                self?.flush()
+            }
+        }
+        func flush(keepalive: Bool = false) {
+            guard !writing, keepalive || !pending.isEmpty else { return }
+            writing = true
+            reply.event(pending) { [weak self] error in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if error != 0 { self.close(); return }
+                    self.writing = false
+                    self.flush()
+                }
+            }
+            pending.removeAll()
+        }
+        func close() {
+            reply.channel.close(flags: .stop)
+            phoneWatches.removeAll { $0 === self }
+        }
+    }
+    private static var phoneWatches: [PhoneWatch] = []
+    private static var heartbeat: Timer?
+    private static func watch(_ request: PhoneRequest, _ reply: Reply) {
+        guard phoneWatches.count < 32 else {
+            reply.event(["status":"error","error":"Too many connected clients."], final:true); return
+        }
+        let watch = PhoneWatch(request, reply)
+        phoneWatches.append(watch)
+        watch.pending = ["status":"ok","ready":true,"state":true,"list":true]
+        watch.flush()
+        if heartbeat == nil {
+            heartbeat = Timer.scheduledTimer(withTimeInterval:15, repeats:true) { timer in
+                for watch in phoneWatches {
+                    if !watch.reply.isConnected { watch.close() }
+                    else { watch.flush(keepalive:true) }
+                }
+                if phoneWatches.isEmpty { timer.invalidate(); heartbeat = nil }
+            }
+        }
+    }
+    static func phoneAudioChanged(_ session: UUID?) {
+        guard let session else { return }
+        for watch in phoneWatches where watch.session == session { watch.changed("audio") }
+    }
+    private func phoneChanged() {
+        guard sessions != nil else { return }
+        for watch in Self.phoneWatches where watch.chat == nil || watch.chat == selected { watch.changed("state") }
+    }
+    private var phoneRevision = Int.random(in: 0..<Int(Int32.max)) { didSet { phoneChanged() } }
     private static let models = [(id: "gpt-6.2-sol", name: "GPT-6.2 Sol"), (id: "poe/Gemini-4-Neon", name: "Gemini 4 Neon")]
     private var model = "poe/Gemini-4-Neon"
     private var modelName: String { Self.models.first { $0.id == model }?.name ?? model }
@@ -9171,7 +9237,15 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         var draftSelections: [Selection]?
         var draftCapture: Capture?
         var draftText: String?
-        var chats: [Chat] = [] { didSet { dirty = true } }
+        var chats: [Chat] = [] {
+            didSet {
+                dirty = true
+                for watch in phoneWatches {
+                    watch.changed("list")
+                    if let id = watch.chat, !chats.contains(where: { $0.id == id && $0.archived != true }) { watch.changed("state") }
+                }
+            }
+        }
         var dirty = true
         enum CodingKeys: String, CodingKey { case selected, draftDirectory, draftSelections, draftCapture, draftText, chats }
     }
@@ -9336,7 +9410,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var pageChats: [Chat] = []
     private var historyScope = NSPopUpButton(frame: .zero, pullsDown: false)
     private var previousPage = NSButton(), nextPage = NSButton(), newChat = NSButton()
-    private var terminal: Reply?
+    private var terminal: Reply? { didSet { phoneChanged() } }
 
     var titleTask: Task<Void, Never>?
     private var refreshingHistory = false
@@ -9485,7 +9559,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     private var queuedMessages: [QueuedMessage] = [] { didSet { phoneRevision += 1 } }
     private var cancelledMessages: [QueuedMessage] = []
-    private var queuePaused = false
+    private var queuePaused = false { didSet { phoneChanged() } }
     private struct Saved: Codable, Equatable {
         var messages: [Message]
         var selections: [Selection]?
@@ -9574,13 +9648,19 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var closingWorkspaces: [String: Task<Void, Never>] = [:]
     var writer: FileHandle?
     var approvals: [(String, String?, [String: Any])] = []
-    var approvalSheet: NSAlert?
+    var approvalSheet: NSAlert? { didSet { phoneChanged() } }
     let cli: String
     let recognizer = SFSpeechRecognizer()
     private(set) var backgroundEscape: GlobalShortcut?
-    private var pauseID: UUID?
-    var phase: Phase = .idle
-    var audio: ReviewAudio?
+    private var pauseID: UUID? { didSet { phoneChanged() } }
+    var phase: Phase = .idle {
+        didSet {
+            if sessions != nil && oldValue != phase {
+                for watch in Self.phoneWatches { watch.changed("list") }
+            }
+        }
+    }
+    var audio: ReviewAudio? { didSet { phoneChanged() } }
     private(set) var standby: ReviewAudio?
     var recording: Data?
     private var heldReply = false {
@@ -10328,6 +10408,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 reply.send(["status":"ok", "chat":id.uuidString]); return
             }
             if request.command == "chat_phone", let p = request.phone {
+                if p.action == "watch" { Self.watch(p, reply); return }
                 reply.send(try (sessions?.phone(p) ?? phone(p)).merging(["status":"ok"]) { _, new in new }); return
             }
             if let restoreError { throw StorageError(description: restoreError) }
@@ -10589,7 +10670,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         } catch { state(.idle, error.localizedDescription); return false }
     }
     private var answering: Bool { phase == .thinking || phase == .speaking }
-    private var activeTurn: UUID?
+    private var activeTurn: UUID? { didSet { phoneChanged() } }
     private var turnAccepted = false
     private var canListenNext: Bool {
         pauseID == nil && audio != nil && answering && (turnDone || directory == nil || turnAccepted || messageLabel != nil || lastMessage?.isEmpty == false)
@@ -10607,7 +10688,16 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
         }
     }
+    private var blockingPhoneDraft = false
     private func updateComposerActions() {
+        phoneChanged()
+        let draft = !input.stringValue.isEmpty || pendingCapture != nil || !selections.isEmpty
+        if draft != blockingPhoneDraft {
+            blockingPhoneDraft = draft
+            if sessions != nil && !draft {
+                for watch in Self.phoneWatches where watch.chat != selected { watch.changed("list") }
+            }
+        }
         updateBackgroundEscape()
         updateWaiting()
         meter.show(phase, paused: playbackPaused, muted: micMuted)
