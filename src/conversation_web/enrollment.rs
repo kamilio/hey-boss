@@ -28,6 +28,18 @@ impl Config {
     pub(super) fn read(path: &Path) -> io::Result<Self> {
         let config: Self = serde_json::from_slice(&fs::read(path)?)?;
         let url = reqwest::Url::parse(&config.bridge_url).map_err(io::Error::other)?;
+        if let Some(host) = url.host_str() {
+            let public = match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(ip)) => !ip.is_private() && !ip.is_loopback(),
+                Ok(std::net::IpAddr::V6(ip)) => !ip.is_unique_local() && !ip.is_loopback(),
+                Err(_) => false,
+            };
+            if public {
+                return Err(io::Error::other(
+                    "Use a private bridge or an outbound relay hostname",
+                ));
+            }
+        }
         if url
             .host_str()
             .is_some_and(|host| host.eq_ignore_ascii_case("YOUR_BRIDGE_HOST"))
@@ -638,6 +650,8 @@ mod tests {
             ("router_ssh", "-oProxyCommand=bad"),
             ("interface", "wg0;bad"),
             ("bridge_url", "ws://insecure.example/tunnel"),
+            ("bridge_url", "wss://203.0.113.9/tunnel"),
+            ("bridge_url", "wss://[2001:db8::1]/tunnel"),
             ("bridge_url", "wss://YOUR_BRIDGE_HOST/tunnel"),
         ] {
             let mut config = json!({"bridge_url":"wss://bridge.example/tunnel","router_ssh":"root@router","backend_address":"192.168.1.20"});

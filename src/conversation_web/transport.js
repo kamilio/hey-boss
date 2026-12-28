@@ -18,8 +18,17 @@ async function saved(value) {
     transaction.onabort=transaction.onerror=()=>reject(transaction.error || request.error);
   });
 }
+// URL normalizes numeric hosts, including shortened and hexadecimal IPv4.
+function checkBridge(value) {
+  const url=new URL(value.bridge_url), host=url.hostname;
+  if(url.protocol!=='wss:' ||
+    (/^[0-9.]+$/.test(host) && !/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) ||
+    (host.startsWith('[') && host!=='[::1]' && !/^\[f[cd][a-f0-9]{2}:/.test(host)))
+    throw Error('This connection is retired. Connect through your Mac or its relay.');
+}
 async function settings() {
   loaded ??= saved().then(async value=>{
+    if(value)checkBridge(value);
     if(tunnelOnly && value)await validateProfile(value);
     profile=value;status('');
   }).catch(()=>{status(tunnelOnly?'Connect this browser using a profile from your Mac.':'Remote setup cannot be saved in this browser. Wi-Fi access is still available.');});
@@ -34,6 +43,7 @@ async function validateProfile(value) {
     ['public_key','token','bridge_url','router_public_key','tunnel_address','backend_url'].some(key=>typeof value[key]!=='string' || !value[key]) || /[\r\n]/.test(value.token))
     throw Error('Paste the complete connection profile copied by your Mac.');
   let bridge, backend;
+  checkBridge(value);
   try {bridge=new URL(value.bridge_url);backend=new URL(value.backend_url);} catch {throw Error('The connection profile has an invalid address.');}
   if(location.protocol!=='https:' || bridge.protocol!=='wss:' || bridge.origin!==location.origin.replace(/^https:/,'wss:') || bridge.username || bridge.password || bridge.hash)
     throw Error('This connection profile belongs to a different website. Open the website configured on your Mac.');
@@ -131,6 +141,7 @@ async function enroll() {
     const next=await response.json();
     if(next.configured===false){status('Wi-Fi only. Configure the WireGuard bridge on your Mac to connect away from home.');return;}
     if(!next.token || !next.bridge_url || !next.router_public_key || !next.tunnel_address || !next.backend_url)throw Error('Incomplete remote connection settings.');
+    checkBridge(next);
     await saved(next);
     const changed=profile && JSON.stringify(profile)!==JSON.stringify(next);
     profile=next;

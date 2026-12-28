@@ -121,6 +121,25 @@ try {
       await page.goto(origin);
       await page.waitForFunction(()=>document.querySelector('#pair').open && !!navigator.serviceWorker.controller);
       assert.equal(devices.size,0);
+      // A retired IP profile must never start a socket, even from an offline shell.
+      await page.evaluate(async()=>{
+        await new Promise((resolve,reject)=>{
+          const request=indexedDB.open('conversation-access',1);
+          request.onsuccess=()=>{
+            const db=request.result,tx=db.transaction('keys','readwrite');
+            tx.objectStore('keys').put({bridge_url:'wss://203.0.113.9/tunnel'},'phone');
+            tx.oncomplete=()=>{db.close();resolve();};tx.onabort=()=>reject(tx.error);
+          };
+        });
+        const module=await import('/transport.js#retired');
+        const original=window.WebSocket;
+        let opened=false;
+        window.WebSocket=class { constructor(){opened=true;throw Error('Retired endpoint');} };
+        try {
+          const response=await module.request('/api',{method:'POST',body:'{"action":"state"}'});
+          if(response.status!==403 || opened)throw Error('Retired IP profile bypassed local pairing');
+        } finally {window.WebSocket=original;}
+      });
       const pair=async(code)=>{await page.getByLabel('Pairing code',{exact:true}).fill(code);await page.getByRole('button',{name:'Connect',exact:true}).click();};
       const enrolled=async page=>{
         await page.waitForFunction(()=>connected && !!snapshot?.queuedSend);
