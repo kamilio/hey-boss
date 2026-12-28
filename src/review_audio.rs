@@ -9,20 +9,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thinking_pause_is_bounded_even_when_the_model_predicts_more() {
+        let mut gate = Turn::new(true);
+        for _ in 0..8 {
+            gate.push(true, false);
+        }
+        for _ in 0..174 {
+            assert_eq!(gate.push(false, true), None);
+        }
+        assert_eq!(gate.push(false, true), Some(Edge::End));
+    }
+
+    #[test]
     fn speech_must_persist_before_capture_starts() {
         for conversation in [false, true] {
             let mut gate = Turn::new(conversation);
             for frames in 1..8 {
                 for _ in 0..frames {
-                    assert_eq!(gate.push(true), None);
+                    assert_eq!(gate.push(true, false), None);
                 }
-                assert_eq!(gate.push(false), None);
+                assert_eq!(gate.push(false, false), None);
                 assert!(!gate.active);
             }
             for _ in 0..7 {
-                assert_eq!(gate.push(true), None);
+                assert_eq!(gate.push(true, false), None);
             }
-            assert_eq!(gate.push(true), Some(Edge::Start));
+            assert_eq!(gate.push(true, false), Some(Edge::Start));
         }
     }
 
@@ -30,19 +42,19 @@ mod tests {
     fn brief_noise_during_a_chat_pause_does_not_hold_the_turn_open() {
         let mut gate = Turn::new(true);
         assert_eq!(
-            (0..8).filter_map(|_| gate.push(true)).last(),
+            (0..8).filter_map(|_| gate.push(true, false)).last(),
             Some(Edge::Start)
         );
         for _ in 0..3 {
             for _ in 0..15 {
-                assert_eq!(gate.push(false), None);
+                assert_eq!(gate.push(false, false), None);
             }
             for _ in 0..4 {
-                assert_eq!(gate.push(true), None);
+                assert_eq!(gate.push(true, false), None);
             }
         }
         assert_eq!(
-            (0..80).filter_map(|_| gate.push(false)).last(),
+            (0..80).filter_map(|_| gate.push(false, false)).last(),
             Some(Edge::End)
         );
     }
@@ -51,11 +63,11 @@ mod tests {
     fn repeated_short_noise_counts_toward_the_chat_pause() {
         let mut gate = Turn::new(true);
         for _ in 0..8 {
-            gate.push(true);
+            gate.push(true, false);
         }
         // Brief detector false positives must not turn 2.5 seconds into 20 seconds.
         let edges = (0..128)
-            .filter_map(|frame| gate.push(frame % 8 != 7))
+            .filter_map(|frame| gate.push(frame % 8 != 7, false))
             .collect::<Vec<_>>();
         assert_eq!(edges, [Edge::End]);
         assert!(!gate.active);
@@ -67,7 +79,7 @@ mod tests {
             let mut gate = Turn::new(conversation);
             let mut advance = |frames, speech| {
                 (0..frames)
-                    .filter_map(|_| gate.push(speech))
+                    .filter_map(|_| gate.push(speech, false))
                     .collect::<Vec<_>>()
             };
             assert!(advance(3, true).is_empty());
@@ -107,7 +119,7 @@ impl Turn {
         }
     }
 
-    fn push(&mut self, speech: bool) -> Option<Edge> {
+    fn push(&mut self, speech: bool, continuing: bool) -> Option<Edge> {
         // In chat, a short burst during a pause is not enough to resume speech.
         if self.conversation && self.active && speech {
             self.speech_run += 1;
@@ -127,6 +139,7 @@ impl Turn {
             self.consecutive += 1;
             let threshold = match (self.active, self.conversation) {
                 (false, _) => 8,
+                (true, true) if continuing => 175, // Two incomplete votes allow a longer thinking pause.
                 (true, true) => 125,
                 (true, false) => 40,
             };
@@ -244,7 +257,12 @@ pub fn stream(
             }
             history.push_back(frame);
         }
-        let mut edge = turn.push(speech);
+        let mut edge = turn.push(
+            speech,
+            smart
+                .as_ref()
+                .is_some_and(smart_turn::SmartTurn::continuing),
+        );
         if let Some(model) = &mut smart {
             if edge == Some(Edge::Start) {
                 model.clear();
