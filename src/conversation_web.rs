@@ -95,16 +95,37 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
         include_bytes!("conversation_web/icon.png"),
     ),
 ];
-fn worker(config: &[u8]) -> Vec<u8> {
-    let mut hash = Sha256::new();
-    for (path, _, data) in ASSETS {
-        hash.update(path.as_bytes());
-        hash.update(data);
+struct Release {
+    revision: String,
+    manifest: Vec<u8>,
+    worker: Vec<u8>,
+}
+
+impl Release {
+    fn new(config: &[u8]) -> Self {
+        let mut hash = Sha256::new();
+        for (path, _, data) in ASSETS {
+            hash.update(path.as_bytes());
+            hash.update(data);
+        }
+        hash.update(config);
+        let revision = format!("{:x}", hash.finalize());
+        let assets: Vec<_> = ASSETS
+            .iter()
+            .map(|(path, _, _)| *path)
+            .filter(|path| *path != "/sw.js")
+            .collect();
+        let worker = include_str!("conversation_web/sw.js")
+            .replace("__REVISION__", &revision)
+            .replace("__ASSETS__", &serde_json::to_string(&assets).unwrap())
+            .into_bytes();
+        let manifest = serde_json::to_vec(&json!({"revision":revision,"assets":assets})).unwrap();
+        Self {
+            revision,
+            manifest,
+            worker,
+        }
     }
-    hash.update(config);
-    include_str!("conversation_web/sw.js")
-        .replace("__REVISION__", &format!("{:x}", hash.finalize()))
-        .into_bytes()
 }
 
 fn header(key: &str, value: &str) -> Header {
@@ -116,6 +137,7 @@ fn reply(
     mime: &str,
     data: Vec<u8>,
     cookie: Option<&str>,
+    revision: Option<&str>,
 ) -> io::Result<()> {
     let mut response = Response::from_data(data)
         .with_status_code(code)
@@ -129,6 +151,9 @@ fn reply(
     if let Some(key) = cookie {
         response.add_header(header("Set-Cookie", &format!("__Host-conversations={key}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000")));
     }
+    if let Some(revision) = revision {
+        response.add_header(header("X-Conversations-Revision", revision));
+    }
     req.respond(response)
 }
 fn handle(
@@ -137,6 +162,7 @@ fn handle(
     key: &str,
     socket: &Path,
     enrollment: Option<&enrollment::Enrollment>,
+    release: &Release,
 ) -> io::Result<()> {
     let field = |name: &'static str| {
         req.headers()
@@ -146,7 +172,7 @@ fn handle(
             .unwrap_or("")
     };
     if !field("Host").eq_ignore_ascii_case(host) {
-        return reply(req, 403, "text/plain", vec![], None);
+        return reply(req, 403, "text/plain", vec![], None, None);
     }
     if req.method() == &Method::Get && req.url() == "/health" {
         return reply(
@@ -155,20 +181,33 @@ fn handle(
             "application/json",
             serde_json::to_vec(&json!({"local":true,"enrollment":enrollment.is_some()}))?,
             None,
+            None,
         );
     }
     if req.method() == &Method::Get {
+        if req.url() == "/release.json" {
+            return reply(
+                req,
+                200,
+                "application/json",
+                release.manifest.clone(),
+                None,
+                None,
+            );
+        }
         if let Some((_, mime, data)) = ASSETS.iter().find(|(path, _, _)| *path == req.url()) {
             let data = if req.url() == "/sw.js" {
-                worker(b"{}")
+                release.worker.clone()
             } else {
                 data.to_vec()
             };
-            return reply(req, 200, mime, data, None);
+            let revision =
+                matches!(req.url(), "/app.js" | "/sw.js").then_some(release.revision.as_str());
+            return reply(req, 200, mime, data, None, revision);
         }
     }
     if req.method() != &Method::Post || !matches!(req.url(), "/pair" | "/api" | "/enroll") {
-        return reply(req, 404, "text/plain", vec![], None);
+        return reply(req, 404, "text/plain", vec![], None, None);
     }
     let pair = req.url() == "/pair";
     let local = field("Origin").eq_ignore_ascii_case(&format!("https://{host}"));
@@ -183,7 +222,7 @@ fn handle(
         .to_owned();
     let authenticated = paired || (local && enrollment.is_some_and(|e| e.authenticated(&bearer)));
     if !local || (!pair && !authenticated) {
-        return reply(req, 403, "text/plain", vec![], None);
+        return reply(req, 403, "text/plain", vec![], None, None);
     }
     let limit = if pair || enroll {
         65536
@@ -191,14 +230,14 @@ fn handle(
         8 * 1024 * 1024 - 1024
     };
     if req.body_length().is_none_or(|n| n > limit) {
-        return reply(req, 413, "text/plain", vec![], None);
+        return reply(req, 413, "text/plain", vec![], None, None);
     }
     let mut body = Vec::new();
     req.as_reader()
         .take(limit as u64 + 1)
         .read_to_end(&mut body)?;
     if body.len() > limit {
-        return reply(req, 413, "text/plain", vec![], None);
+        return reply(req, 413, "text/plain", vec![], None, None);
     }
     if pair {
         let ok = body == key.as_bytes();
@@ -208,10 +247,11 @@ fn handle(
             "text/plain",
             vec![],
             ok.then_some(key),
+            None,
         );
     }
     let Ok(p) = serde_json::from_slice::<Value>(&body) else {
-        return reply(req, 400, "text/plain", vec![], None);
+        return reply(req, 400, "text/plain", vec![], None, None);
     };
     if enroll {
         let Some(enrollment) = enrollment else {
@@ -221,13 +261,14 @@ fn handle(
                 "application/json",
                 br#"{"configured":false}"#.to_vec(),
                 None,
+                None,
             );
         };
         let Some(public_key) = p["public_key"].as_str() else {
-            return reply(req, 400, "text/plain", vec![], None);
+            return reply(req, 400, "text/plain", vec![], None, None);
         };
         if !paired && !enrollment.owns(&bearer, public_key) {
-            return reply(req, 403, "text/plain", vec![], None);
+            return reply(req, 403, "text/plain", vec![], None, None);
         }
         return match enrollment.enroll(public_key) {
             Ok(profile) => reply(
@@ -236,21 +277,22 @@ fn handle(
                 "application/json",
                 serde_json::to_vec(&profile)?,
                 None,
+                None,
             ),
             Err(error) => {
                 eprintln!("Phone enrollment: {error}");
-                reply(req, 503, "application/json", br#"{"error":"Phone setup could not reach the WireGuard router. Keep this page open on Wi-Fi and retry."}"#.to_vec(), None)
+                reply(req, 503, "application/json", br#"{"error":"Phone setup could not reach the WireGuard router. Keep this page open on Wi-Fi and retry."}"#.to_vec(), None, None)
             }
         };
     }
     if p["action"] != "upload" && body.len() > 65536 {
-        return reply(req, 413, "text/plain", vec![], None);
+        return reply(req, 413, "text/plain", vec![], None, None);
     }
     // Never forward a browser-supplied daemon command.
     let payload = match p["action"].as_str() {
         Some("list") => json!({"command":"chat_list","sync":false,"chat_id":p["after"]}),
         Some(_) => json!({"command":"chat_phone","sync":false,"phone":p}),
-        None => return reply(req, 400, "text/plain", vec![], None),
+        None => return reply(req, 400, "text/plain", vec![], None, None),
     };
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
@@ -272,7 +314,7 @@ fn handle(
             data = serde_json::to_vec(&result)?;
         }
     }
-    reply(req, 200, "application/json", data, None)
+    reply(req, 200, "application/json", data, None, None)
 }
 pub(super) fn run(
     install: bool,
@@ -361,6 +403,7 @@ pub(super) fn run(
     )
     .map_err(io::Error::other)?;
     let socket = state.join("daemon.sock");
+    let release = Release::new(b"{}");
     std::thread::scope(|scope| {
         if let Some(enrollment) = &enrollment {
             scope.spawn(|| {
@@ -375,7 +418,14 @@ pub(super) fn run(
         for _ in 0..4 {
             scope.spawn(|| {
                 for req in server.incoming_requests() {
-                    if let Err(e) = handle(req, host.trim(), key, &socket, enrollment.as_ref()) {
+                    if let Err(e) = handle(
+                        req,
+                        host.trim(),
+                        key,
+                        &socket,
+                        enrollment.as_ref(),
+                        &release,
+                    ) {
                         eprintln!("Conversation web: {e}");
                     }
                 }
@@ -390,13 +440,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn release_manifest_and_script_headers_match_the_worker() {
+        let release = Release::new(b"{}");
+        let manifest: Value = serde_json::from_slice(&release.manifest).unwrap();
+        assert_eq!(manifest["revision"], release.revision);
+        let worker = std::str::from_utf8(&release.worker).unwrap();
+        assert!(worker.contains(&release.revision));
+        assert!(worker.contains(&manifest["assets"].to_string()));
+        assert!(!worker.contains("__REVISION__"));
+        assert!(!worker.contains("__ASSETS__"));
+        assert!(
+            !manifest["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|asset| asset == "/sw.js")
+        );
+
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..3 {
+                    handle(
+                        server.recv().unwrap(),
+                        "mac.local",
+                        "secret",
+                        Path::new("absent.sock"),
+                        None,
+                        &release,
+                    )
+                    .unwrap();
+                }
+            });
+            for path in ["/release.json", "/app.js", "/sw.js"] {
+                let mut stream = std::net::TcpStream::connect(address).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                write!(
+                    stream,
+                    "GET {path} HTTP/1.1\r\nHost: mac.local\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).unwrap();
+                let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+                assert!(headers.starts_with("HTTP/1.1 200"));
+                let headers = headers.to_ascii_lowercase();
+                assert!(headers.contains("cache-control: no-store\r\n"));
+                if path == "/release.json" {
+                    assert_eq!(serde_json::from_str::<Value>(body).unwrap(), manifest);
+                } else {
+                    assert!(
+                        headers
+                            .contains(&format!("x-conversations-revision: {}", release.revision))
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
     fn shell_revision_covers_connection_settings_and_all_tunnel_dependencies() {
         assert_ne!(
-            worker(b"{}"),
-            worker(br#"{"bridge_url":"wss://bridge.example/tunnel"}"#)
+            Release::new(b"{}").worker,
+            Release::new(br#"{"bridge_url":"wss://bridge.example/tunnel"}"#).worker
         );
         assert!(
-            !String::from_utf8(worker(b"{}"))
+            !String::from_utf8(Release::new(b"{}").worker)
                 .unwrap()
                 .contains("__REVISION__")
         );
@@ -413,12 +525,20 @@ mod tests {
                     .iter()
                     .any(|(asset, _, data)| *asset == path && !data.is_empty())
             );
-            assert!(include_str!("conversation_web/sw.js").contains(path));
+            let manifest: Value = serde_json::from_slice(&Release::new(b"{}").manifest).unwrap();
+            assert!(
+                manifest["assets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|asset| asset == path)
+            );
         }
     }
 
     #[test]
     fn only_authenticated_uploads_may_exceed_the_small_request_limit() {
+        let release = Release::new(b"{}");
         let directory = tempfile::tempdir_in(".").unwrap();
         let socket = directory.path().join("absent.sock");
         for (action, size, cookie, forwarded) in [
@@ -435,7 +555,14 @@ mod tests {
                 .with_header(header("Origin", "https://mac.local:4785"))
                 .with_header(header("Cookie", &format!("__Host-conversations={cookie}")))
                 .with_body(Box::leak(body.into_boxed_str()));
-            let result = handle(request.into(), "mac.local:4785", "secret", &socket, None);
+            let result = handle(
+                request.into(),
+                "mac.local:4785",
+                "secret",
+                &socket,
+                None,
+                &release,
+            );
             if forwarded {
                 assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
             } else {
@@ -446,6 +573,7 @@ mod tests {
 
     #[test]
     fn authentication_is_required_regardless_of_peer_network() {
+        let release = Release::new(b"{}");
         let directory = tempfile::tempdir_in(".").unwrap();
         let socket = directory.path().join("absent.sock");
         for peer in [
@@ -489,7 +617,14 @@ mod tests {
                     .with_header(header("Origin", origin))
                     .with_header(header("Cookie", cookie))
                     .with_body(r#"{"action":"state"}"#);
-                let result = handle(request.into(), "mac.local:4785", "secret", &socket, None);
+                let result = handle(
+                    request.into(),
+                    "mac.local:4785",
+                    "secret",
+                    &socket,
+                    None,
+                    &release,
+                );
                 if authorized {
                     // Only an authenticated request may attempt to reach the daemon.
                     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
