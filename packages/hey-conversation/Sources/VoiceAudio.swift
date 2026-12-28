@@ -8,22 +8,38 @@ final class MicrophoneBuffer: @unchecked Sendable {
     private var muted = false
     private var overflow = false
     private var level: Float = 0
+    private var sequence = 0
+    private var pending: Data?
     func append(_ bytes: Data, level: Float) {
         lock.lock(); defer { lock.unlock() }
-        guard !muted else { return }
+        guard !muted, !overflow else { return }
         self.level = level
-        if data.count + bytes.count > 32000 { data.removeAll(keepingCapacity: true); overflow = true }
+        if data.count + (pending?.count ?? 0) + bytes.count > 3_840_000 { overflow = true }
         else { data.append(bytes) }
     }
-    func take() throws -> (Data, Float) {
+    func take() throws -> (Data, Float, Int) {
         lock.lock(); defer { lock.unlock() }
-        if overflow { overflow = false; throw ConversationError("The connection is too slow for live voice. Tap to try again.") }
-        let count = min(data.count, 7680), result = Data(data.prefix(count))
-        data.removeFirst(count); return (result, level)
+        if overflow { throw ConversationError("The connection was unavailable for two minutes. Voice stopped.") }
+        if let pending { return (pending, level, sequence) }
+        let count = min(data.count, 7680)
+        guard count > 0 else { return (Data(), level, sequence) }
+        // Copy just the packet, so capture can append without copying the entire backlog.
+        let packet = data.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: count) }
+        data.removeFirst(count); sequence += 1; pending = packet
+        return (packet, level, sequence)
+    }
+    func acknowledge(_ value: Int) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard value >= 0, value <= sequence else { throw ConversationError("Invalid microphone acknowledgement.") }
+        if value == sequence { pending = nil }
+    }
+    var queuedBytes: Int {
+        lock.lock(); defer { lock.unlock() }
+        return data.count
     }
     func mute(_ value: Bool) {
         lock.lock(); defer { lock.unlock() }
-        muted = value; if value { data.removeAll(keepingCapacity: true); overflow = false; level = 0 }
+        muted = value; if value { data.removeAll(keepingCapacity: true); pending = nil; overflow = false; level = 0 }
     }
 }
 
@@ -47,33 +63,46 @@ final class VoiceAudio {
         try session.setPreferredIOBufferDuration(0.02)
         try session.setActive(true)
         do {
-            let input = engine.inputNode
-            try input.setVoiceProcessingEnabled(true)
-            var ducking = input.voiceProcessingOtherAudioDuckingConfiguration
-            ducking.enableAdvancedDucking = false; ducking.duckingLevel = .min
-            input.voiceProcessingOtherAudioDuckingConfiguration = ducking
-            let source = input.outputFormat(forBus: 0)
-            guard source.sampleRate > 0, source.channelCount > 0,
-                  let destination = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false),
-                  let converter = AVAudioConverter(from: source, to: destination) else { throw ConversationError("No microphone is available.") }
-            let capture = microphone
-            input.installTap(onBus: 0, bufferSize: 1024, format: source) { buffer, _ in
-                let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * 16000 / source.sampleRate) + 16)
-                guard let pcm = AVAudioPCMBuffer(pcmFormat: destination, frameCapacity: capacity) else { return }
-                var supplied = false, error: NSError?
-                converter.convert(to: pcm, error: &error) { _, status in
-                    if supplied { status.pointee = .noDataNow; return nil }
-                    supplied = true; status.pointee = .haveData; return buffer
-                }
-                guard error == nil, pcm.frameLength > 0, let samples = pcm.int16ChannelData?[0] else { return }
-                var sum: Float = 0
-                for i in 0..<Int(pcm.frameLength) { let sample = Float(samples[i]) / 32768; sum += sample * sample }
-                capture.append(Data(bytes: samples, count: Int(pcm.frameLength) * 2), level: min(1, sqrt(sum / Float(pcm.frameLength)) * 8))
-            }
-            tapped = true
+            try configureInput()
             engine.attach(player); engine.connect(player, to: engine.mainMixerNode, format: output)
             engine.prepare(); try engine.start(); player.play()
         } catch { stop(); throw error }
+    }
+    private func configureInput() throws {
+        let input = engine.inputNode
+        if tapped { input.removeTap(onBus: 0); tapped = false }
+        if !input.isVoiceProcessingEnabled { try input.setVoiceProcessingEnabled(true) }
+        var ducking = input.voiceProcessingOtherAudioDuckingConfiguration
+        ducking.enableAdvancedDucking = false; ducking.duckingLevel = .min
+        input.voiceProcessingOtherAudioDuckingConfiguration = ducking
+        let source = input.outputFormat(forBus: 0)
+        guard source.sampleRate > 0, source.channelCount > 0,
+              let destination = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false),
+              let converter = AVAudioConverter(from: source, to: destination) else { throw ConversationError("No microphone is available.") }
+        let capture = microphone
+        input.installTap(onBus: 0, bufferSize: 1024, format: source) { buffer, _ in
+            let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * 16000 / source.sampleRate) + 16)
+            guard let pcm = AVAudioPCMBuffer(pcmFormat: destination, frameCapacity: capacity) else { return }
+            var supplied = false, error: NSError?
+            converter.convert(to: pcm, error: &error) { _, status in
+                if supplied { status.pointee = .noDataNow; return nil }
+                supplied = true; status.pointee = .haveData; return buffer
+            }
+            guard error == nil, pcm.frameLength > 0, let samples = pcm.int16ChannelData?[0] else { return }
+            var sum: Float = 0
+            for i in 0..<Int(pcm.frameLength) { let sample = Float(samples[i]) / 32768; sum += sample * sample }
+            capture.append(Data(bytes: samples, count: Int(pcm.frameLength) * 2), level: min(1, sqrt(sum / Float(pcm.frameLength)) * 8))
+        }
+        tapped = true
+    }
+    func recoverIfNeeded() throws -> Bool {
+        guard !engine.isRunning else { return false }
+        // Route reconfiguration can stop AVAudioEngine without ending the call.
+        // Rebuild the capture converter for its current hardware format.
+        epoch += 1; player.stop(); received = played
+        try configureInput()
+        engine.prepare(); try engine.start(); player.play()
+        return true
     }
     func playback(_ response: [String: Any]) throws {
         let next = response["generation"] as? Int ?? generation
@@ -112,14 +141,14 @@ final class VoiceAudio {
         let scheduledEpoch = epoch, end = offset + frames
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.epoch == scheduledEpoch else { return }
+                guard let self, self.epoch == scheduledEpoch, self.engine.isRunning else { return }
                 self.played = max(self.played, end)
             }
         }
         received = end
         if !player.isPlaying { player.play() }
     }
-    func disconnected() { microphone.mute(true); epoch += 1; player.stop(); received = played }
+    func disconnected() { epoch += 1; player.stop(); received = played }
     func stop() {
         microphone.mute(true); epoch += 1; player.stop()
         if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }

@@ -2,6 +2,14 @@ import XCTest
 @testable import HeyConversation
 
 final class ProtocolTests: XCTestCase {
+    @MainActor private func pairedTransport() async throws -> Transport {
+        let connection = try Connection.profile(await fixtureProfile())
+        let transport = Transport(connection)
+        do {
+            try connection.save()
+            return transport
+        } catch { transport.close(); throw error }
+    }
     private func fixture(_ fields: [String: Bool] = [:]) async throws -> [String: Any] {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
         request.httpMethod = "POST"
@@ -9,13 +17,63 @@ final class ProtocolTests: XCTestCase {
         let (data, _) = try await URLSession.shared.data(for: request)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
+    @MainActor func testAcceptedMicrophonePacketRetriesAcrossRouteWithoutDuplication() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport()
+        defer { transport.close() }
+        let state = try await transport.api(["action": "state"])
+        let chat = try XCTUnwrap(state["chat"] as? String), session = UUID().uuidString
+        let ready = try await transport.api(["action": "start", "chat": chat, "session": session, "duplex": false])
+        XCTAssertEqual(ready["inputAcknowledged"] as? Bool, true)
+        let capture = MicrophoneBuffer()
+        capture.append(Data(repeating: 1, count: 1024), level: 0.2)
+        let first = try capture.take()
+        _ = try await fixture(["leaveAfterInput": true])
+        let fields: [String: Any] = ["action": "exchange", "chat": chat, "session": session,
+            "input": first.2, "pcm": first.0.base64EncodedString(), "generation": 1, "played": 0, "received": 0]
+        do { _ = try await transport.api(fields); XCTFail("Expected the accepted packet's reply to be lost") }
+        catch { }
+        capture.append(Data(repeating: 2, count: 2048), level: 0.3)
+        let retained = try capture.take()
+        XCTAssertEqual(retained.2, first.2)
+        XCTAssertEqual(retained.0, first.0)
+        let retry = try await transport.api(fields)
+        try capture.acknowledge(try XCTUnwrap(retry["input"] as? Int))
+        let next = try capture.take()
+        XCTAssertEqual(next.2, 2)
+        let response = try await transport.api(["action": "exchange", "chat": chat, "session": session,
+            "input": next.2, "pcm": next.0.base64EncodedString(), "generation": 1, "played": 0, "received": 0])
+        try capture.acknowledge(try XCTUnwrap(response["input"] as? Int))
+        let status = try await fixture()
+        XCTAssertEqual(transport.route, "Private tunnel")
+        XCTAssertEqual(status["inputAccepted"] as? Int, 2)
+        XCTAssertEqual(status["inputBytes"] as? Int, 3072)
+        XCTAssertEqual(status["inputRetries"] as? Int, 1)
+        XCTAssertEqual(status["inputMismatches"] as? Int, 0)
+        XCTAssertTrue(try capture.take().0.isEmpty)
+        _ = try await transport.api(["action": "stop", "chat": chat, "session": session])
+        _ = try await fixture(["reset": true])
+    }
+    @MainActor func testVoiceRequiresAcknowledgedInputSupport() async throws {
+        _ = try await fixture(["reset": true, "noInputAcknowledgements": true])
+        let transport = try await pairedTransport()
+        transport.close()
+        let store = ConversationStore()
+        await store.refresh(); store.startVoice()
+        let deadline = Date().addingTimeInterval(5)
+        while (store.voiceStarting || store.notice.isEmpty), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(store.voiceOn)
+        XCTAssertFalse(store.voiceStarting)
+        XCTAssertTrue(store.notice.contains("Update Hey Boss"), store.notice)
+        let state = try await fixture()
+        XCTAssertTrue(state["session"] is NSNull)
+        await store.disconnect()
+        _ = try await fixture(["reset": true])
+    }
     @MainActor func testSilentLocalLossUsesVoiceTimeoutThenRemote() async throws {
         _ = try await fixture(["reset": true])
-        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
+        let transport = try await pairedTransport()
         defer { transport.close() }
-        try await transport.pair()
-        let enrolled = try await transport.enroll()
-        XCTAssertTrue(enrolled)
         let state = try await transport.api(["action": "state"])
         let chat = try XCTUnwrap(state["chat"] as? String), session = UUID().uuidString
         _ = try await transport.api(["action": "start", "chat": chat, "session": session])
@@ -34,20 +92,26 @@ final class ProtocolTests: XCTestCase {
     }
     @MainActor func testVoiceHandsOffFromLocalFailureAndClosesTunnelAtHome() async throws {
         _ = try await fixture(["reset": true])
-        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
-        try await transport.pair()
-        let enrolled = try await transport.enroll()
-        XCTAssertTrue(enrolled)
+        let transport = try await pairedTransport()
         transport.close()
+        let pairingOpens = try await fixture()["bridgeOpens"] as? Int
+        _ = try await fixture(["reset": true])
         let store = ConversationStore()
         do {
             await store.refresh(); store.startPolling(); store.startVoice()
             let ready = Date().addingTimeInterval(5)
             while !store.voiceOn, Date() < ready { try await Task.sleep(for: .milliseconds(50)) }
             XCTAssertTrue(store.voiceOn, store.notice)
-            let home = try await fixture()
+            var home = try await fixture()
+            let audioDeadline = Date().addingTimeInterval(3)
+            while ((home["played"] as? Int ?? 0) == 0 || (home["inputBytes"] as? Int ?? 0) == 0), Date() < audioDeadline {
+                try await Task.sleep(for: .milliseconds(100))
+                home = try await fixture()
+            }
+            XCTAssertGreaterThan(home["played"] as? Int ?? 0, 0, "The speaker must acknowledge actual playback")
+            XCTAssertGreaterThan(home["inputBytes"] as? Int ?? 0, 0, "The microphone must deliver captured frames")
             XCTAssertEqual(home["tunnels"] as? Int, 0)
-            XCTAssertEqual(home["bridgeOpens"] as? Int, 0)
+            XCTAssertEqual(home["bridgeOpens"] as? Int, pairingOpens, "Home voice must not reopen the tunnel after pairing verification")
             let session = try XCTUnwrap(home["session"] as? String)
 
             _ = try await fixture(["leaveAfterSend": true])
@@ -70,6 +134,17 @@ final class ProtocolTests: XCTestCase {
             XCTAssertTrue(store.saved.outbox.isEmpty)
             XCTAssertTrue(store.notice.isEmpty, store.notice)
 
+            _ = try await fixture(["lostInput": true, "partialInput": true])
+            let retryDeadline = Date().addingTimeInterval(3)
+            var retried = try await fixture()
+            while ((retried["inputRetries"] as? Int ?? 0) == 0 || store.reconnecting), Date() < retryDeadline {
+                try await Task.sleep(for: .milliseconds(100))
+                retried = try await fixture()
+            }
+            XCTAssertGreaterThan(retried["inputRetries"] as? Int ?? 0, 0)
+            XCTAssertEqual(retried["inputMismatches"] as? Int, 0)
+            XCTAssertTrue(store.voiceOn, store.notice)
+
             _ = try await fixture(["localDown": false])
             let returning = Date()
             var restored = try await fixture()
@@ -82,6 +157,9 @@ final class ProtocolTests: XCTestCase {
             XCTAssertEqual(restored["tunnels"] as? Int, 0)
             XCTAssertEqual(restored["session"] as? String, session)
             XCTAssertEqual(restored["receipts"] as? Int, 1)
+            XCTAssertGreaterThan(restored["played"] as? Int ?? 0, home["played"] as? Int ?? 0)
+            XCTAssertGreaterThan(restored["inputAccepted"] as? Int ?? 0, home["inputAccepted"] as? Int ?? 0)
+            XCTAssertEqual(restored["inputMismatches"] as? Int, 0)
             print(String(format: "Live voice handoff: leave %.3fs, return %.3fs (actual HTTPS failure; no network-interface notification)", handoff, Date().timeIntervalSince(returning)))
         } catch {
             await store.disconnect()
@@ -90,11 +168,8 @@ final class ProtocolTests: XCTestCase {
         await store.disconnect()
     }
     @MainActor func testConcurrentTunnelRequestsKeepRepliesSeparate() async throws {
-        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
+        let transport = try await pairedTransport()
         defer { transport.close() }
-        try await transport.pair()
-        let enrolled = try await transport.enroll()
-        XCTAssertTrue(enrolled)
         let tunnel = try NativeTunnel(connection: transport.connection)
         defer { tunnel.close() }
         for batch in 0..<4 {
@@ -114,11 +189,8 @@ final class ProtocolTests: XCTestCase {
         control.httpMethod = "POST"
         control.httpBody = try JSONSerialization.data(withJSONObject: ["reset": true, "lost": true])
         _ = try await URLSession.shared.data(for: control)
-        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
+        let transport = try await pairedTransport()
         defer { transport.close() }
-        try await transport.pair()
-        let enrolled = try await transport.enroll()
-        XCTAssertTrue(enrolled)
         let state = try await transport.api(["action": "state"])
         let chat = try XCTUnwrap(state["chat"] as? String)
         let tunnel = try NativeTunnel(connection: transport.connection)
@@ -146,7 +218,7 @@ final class ProtocolTests: XCTestCase {
     @MainActor func testBackgroundFlushesLatestDraftBeforeDebounce() throws {
         let store = ConversationStore()
         defer { store.transport?.close() }
-        store.saved = SavedConversation(origin: "https://localhost:4786", chat: "draft-chat")
+        store.saved = SavedConversation(origin: "https://localhost:4788", chat: "draft-chat")
         store.draft = "First"
         store.draft = "Latest text"
         store.foreground(false)
@@ -154,24 +226,22 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(saved.drafts["draft-chat"], "Latest text")
     }
     @MainActor func testLocalAndTunnelVoiceExchangeLatency() async throws {
-        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
+        let transport = try await pairedTransport()
         defer { transport.close() }
-        try await transport.pair()
-        let enrolled = try await transport.enroll()
-        XCTAssertTrue(enrolled)
         let tunnel = try NativeTunnel(connection: transport.connection)
         defer { tunnel.close() }
         let session = UUID().uuidString
         let state = try await transport.api(["action": "state"])
         let chat = try XCTUnwrap(state["chat"] as? String)
         _ = try await transport.api(["action": "start", "chat": chat, "session": session, "duplex": false])
-        var received = 0
+        var received = 0, input = 0
         for remote in [false, true] {
             var samples: [Double] = []
             for _ in 0..<20 {
+                input += 1
                 let fields: [String: Any] = ["action": "exchange", "chat": chat, "session": session,
                     "generation": 1, "played": received, "received": received,
-                    "pcm": Data(repeating: 0, count: 2080).base64EncodedString()]
+                    "input": input, "pcm": Data(repeating: 0, count: 2080).base64EncodedString()]
                 let start = ContinuousClock.now
                 let response: [String: Any]
                 if remote {
@@ -199,8 +269,8 @@ final class ProtocolTests: XCTestCase {
         control.httpMethod = "POST"
         control.httpBody = try JSONSerialization.data(withJSONObject: ["reset": true, "delayedMute": true])
         _ = try await URLSession.shared.data(for: control)
-        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
-        try await transport.pair(); transport.close()
+        let transport = try await pairedTransport()
+        transport.close()
         let store = ConversationStore()
         defer { store.transport?.close() }
         await store.refresh()
@@ -216,8 +286,8 @@ final class ProtocolTests: XCTestCase {
         _ = try await URLSession.shared.data(for: control)
     }
     @MainActor func testRevisionOnlyRefreshKeepsConversationPresentation() async throws {
-        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
-        try await transport.pair(); transport.close()
+        let transport = try await pairedTransport()
+        transport.close()
         let store = ConversationStore()
         defer { store.transport?.close() }
         await store.refresh()
@@ -232,8 +302,8 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(store.snapshot?.placeholder, placeholder)
     }
     @MainActor func testExpiredVoiceReceiptDoesNotBlockReconnection() async throws {
-        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
-        try await transport.pair(); transport.close()
+        let transport = try await pairedTransport()
+        transport.close()
         UserDefaults.standard.set(["chat": "11111111-1111-4111-8111-111111111111", "session": UUID().uuidString], forKey: "voiceStop")
         let store = ConversationStore()
         await store.refresh()
@@ -242,11 +312,8 @@ final class ProtocolTests: XCTestCase {
         store.transport?.close()
     }
     @MainActor func testNativeWireGuardTLSAndExpiredCertificate() async throws {
-        let transport = Transport(try Connection.parse("https://localhost:4786/#pair=0123456789abcdef0123456789abcdef"))
+        let transport = try await pairedTransport()
         defer { transport.close() }
-        try await transport.pair()
-        let enrolled = try await transport.enroll()
-        XCTAssertTrue(enrolled)
         let body = try JSONSerialization.data(withJSONObject: ["action": "state"])
         let tunnel = try NativeTunnel(connection: transport.connection)
         let response = try await tunnel.request(body: body)
@@ -260,15 +327,6 @@ final class ProtocolTests: XCTestCase {
         defer { rejected.close() }
         do { _ = try await rejected.request(body: body); XCTFail("Expired backend certificate was accepted") }
         catch { XCTAssertTrue(error.localizedDescription.lowercased().contains("certificate"), error.localizedDescription) }
-    }
-    func testSignInLinkKeepsSecretOutOfOrigin() throws {
-        let connection = try Connection.parse("https://mac.local:4785/#pair=0123456789abcdef0123456789abcdef")
-        XCTAssertEqual(connection.origin.absoluteString, "https://mac.local:4785")
-        XCTAssertEqual(connection.pairingCode.count, 32)
-        XCTAssertEqual(Data(base64Encoded: connection.privateKey)?.count, 32)
-        for link in ["http://mac.local/#pair=0123456789abcdef0123456789abcdef", "https://user:password@mac.local/#pair=0123456789abcdef0123456789abcdef", "https://mac.local/#pair=bad"] {
-            XCTAssertThrowsError(try Connection.parse(link))
-        }
     }
     func testTruncatedResponsesNeverAcknowledgeMessages() throws {
         let reply = Data("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".utf8)
@@ -291,12 +349,31 @@ final class ProtocolTests: XCTestCase {
         buffer.mute(true); XCTAssertEqual(try buffer.take().0.count, 0)
         buffer.append(Data(repeating: 1, count: 100), level: 0.5)
         XCTAssertEqual(try buffer.take().0.count, 0)
-        buffer.mute(false); buffer.append(Data(repeating: 1, count: 33000), level: 0.2)
+        buffer.mute(false); buffer.append(Data(repeating: 1, count: 3_840_001), level: 0.2)
         XCTAssertThrowsError(try buffer.take())
-        XCTAssertEqual(try buffer.take().0.count, 0)
-        buffer.append(Data(repeating: 1, count: 33000), level: 0.2)
         buffer.mute(true)
         XCTAssertEqual(try buffer.take().0.count, 0)
+    }
+    func testMicrophonePacketsStayImmutableUntilFullyAcknowledged() throws {
+        let buffer = MicrophoneBuffer()
+        buffer.append(Data(repeating: 1, count: 1024), level: 0.2)
+        let first = try buffer.take()
+        XCTAssertEqual(first.2, 1)
+        buffer.append(Data(repeating: 2, count: 2048), level: 0.3)
+        try buffer.acknowledge(0)
+        let retry = try buffer.take()
+        XCTAssertEqual(retry.0, first.0)
+        XCTAssertEqual(retry.2, first.2)
+        try buffer.acknowledge(first.2)
+        let next = try buffer.take()
+        XCTAssertEqual(next.2, 2)
+        XCTAssertEqual(next.0, Data(repeating: 2, count: 2048))
+        try buffer.acknowledge(1)
+        XCTAssertEqual(try buffer.take().0, next.0)
+        XCTAssertThrowsError(try buffer.acknowledge(3))
+        buffer.mute(true); buffer.mute(false)
+        buffer.append(Data(repeating: 3, count: 256), level: 0.1)
+        XCTAssertEqual(try buffer.take().2, 3)
     }
     func testOutboxRetainsChatAndIdAcrossReload() throws {
         var saved = SavedConversation(origin: "https://mac.local:4785", chat: "first")

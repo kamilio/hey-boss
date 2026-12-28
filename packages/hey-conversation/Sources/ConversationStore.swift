@@ -75,6 +75,7 @@ final class ConversationStore {
     var level: Float = 0
     var notice = ""
     var remoteNotice = ""
+    var pairingCommand = ""
     var showChats = false
     var showSettings = false
     var chatNext: String?
@@ -111,10 +112,11 @@ final class ConversationStore {
     }
     init() {
         do {
+            pairingCommand = try Connection.pairingCommand()
             if let connection = try Connection.load() {
                 transport = Transport(connection)
-                if let data = try? Data(contentsOf: SavedConversation.url), let cache = try? JSONDecoder().decode(SavedConversation.self, from: data), cache.origin == connection.origin.absoluteString { saved = cache }
-                else { saved.origin = connection.origin.absoluteString }
+                if let data = try? Data(contentsOf: SavedConversation.url), let cache = try? JSONDecoder().decode(SavedConversation.self, from: data), [connection.origin.absoluteString, connection.storageID].contains(cache.origin) { saved = cache }
+                else { saved.origin = connection.storageID }
             }
             stopReceipt = UserDefaults.standard.dictionary(forKey: "voiceStop") as? [String: String]
         } catch { notice = error.localizedDescription }
@@ -140,20 +142,36 @@ final class ConversationStore {
             if !voiceOn && !voiceStarting { polling?.cancel(); polling = nil }
         }
     }
-    func connect(_ link: String) async {
+    func connect(_ profile: String) async {
         guard !busy else { return }; busy = true; notice = ""
         defer { busy = false }
         do {
-            let candidate = Transport(try Connection.parse(link))
-            do { try await candidate.pair() } catch { candidate.close(); throw error }
+            let connection = try Connection.profile(profile)
+            let sameMac = transport?.connection.storageID == connection.storageID || saved.origin == connection.storageID
+            guard sameMac || (saved.outbox.isEmpty && !saved.drafts.values.contains(where: { !$0.isEmpty })) else {
+                throw ConversationError("Send or remove your saved messages before connecting to a different Mac.")
+            }
+            let candidate = Transport(connection)
+            do {
+                let value = try await candidate.verify()
+                let state = try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: value))
+                guard !state.chat.isEmpty else { throw ConversationError("Your Mac returned an invalid conversation.") }
+                try connection.save()
+            } catch { candidate.close(); throw error }
+            selection += 1
             transport?.close(); transport = candidate
-            saved = SavedConversation(origin: candidate.connection.origin.absoluteString); persist()
+            if !sameMac { saved = SavedConversation() }
+            saved.origin = connection.storageID; persist()
+            snapshot = nil; messages = []
             await refresh(); startPolling()
-            await setupRemote()
         } catch { notice = friendly(error) }
     }
     func setupRemote() async {
-        do { remoteNotice = try await transport?.enroll() == true ? "Private tunnel ready" : "Wi-Fi ready. Set up remote access on your Mac to connect away from home." }
+        do {
+            guard let transport else { return }
+            _ = try await transport.verify()
+            remoteNotice = "Connection verified"
+        }
         catch { remoteNotice = friendly(error) }
     }
     func call(_ action: String, _ fields: [String: Any] = [:]) async throws -> [String: Any] {
@@ -271,7 +289,7 @@ final class ConversationStore {
         catch { notice = friendly(error) }
     }
     func startVoice() {
-        guard connected, !voiceOn, !voiceStarting, saved.chat != nil else { return }
+        guard connected, !voiceOn, !voiceStarting, let chat = saved.chat else { return }
         voiceStarting = true; notice = ""
         starting = Task {
             let engine = VoiceAudio(); engine.microphone.mute(true); audio = engine
@@ -280,39 +298,46 @@ final class ConversationStore {
                 try await engine.start(); try Task.checkCancellation()
                 try await finishStop()
                 sessionID = id
-                UserDefaults.standard.set(["chat": saved.chat!, "session": id], forKey: "voiceStop")
-                _ = try await call("start", ["duplex": false])
+                UserDefaults.standard.set(["chat": chat, "session": id], forKey: "voiceStop")
+                let ready = try await call("start", ["chat": chat, "duplex": false])
+                guard ready["inputAcknowledged"] as? Bool == true else { throw ConversationError("Update Hey Boss on your Mac to start voice.") }
                 try Task.checkCancellation()
                 engine.microphone.mute(false); voiceStarting = false; voiceOn = true; reconnecting = false
                 UIImpactFeedbackGenerator(style: .soft).impactOccurred()
                 UIApplication.shared.isIdleTimerDisabled = true
-                pumping = Task { await pump(engine, id: id) }
+                pumping = Task { await pump(engine, id: id, chat: chat) }
                 await refresh()
             } catch {
                 guard audio === engine else { engine.stop(); return }
+                starting = nil
                 await stopVoice(); if !(error is CancellationError) { notice = friendly(error) }
             }
         }
     }
-    private func pump(_ engine: VoiceAudio, id: String) async {
+    private func pump(_ engine: VoiceAudio, id: String, chat: String) async {
         var retryMilliseconds = 250
         while !Task.isCancelled && sessionID == id {
             do {
                 let nextExchange = ContinuousClock.now.advanced(by: .milliseconds(65))
-                let (pcm, amplitude) = try engine.microphone.take(); level = amplitude
-                var fields: [String: Any] = ["session": id, "generation": engine.generation, "played": engine.played, "received": engine.received]
-                if !pcm.isEmpty { fields["pcm"] = pcm.base64EncodedString() }
+                _ = try engine.recoverIfNeeded()
+                let (pcm, amplitude, input) = try engine.microphone.take(); level = amplitude
+                var fields: [String: Any] = ["chat": chat, "session": id, "generation": engine.generation, "played": engine.played, "received": engine.received]
+                if !pcm.isEmpty { fields["pcm"] = pcm.base64EncodedString(); fields["input"] = input }
                 let response = try await call("exchange", fields)
                 guard !Task.isCancelled, sessionID == id else { return }
-                try engine.playback(response)
+                guard let acknowledged = response["input"] as? Int else { throw ConversationError("Missing microphone acknowledgement.") }
+                try engine.microphone.acknowledge(acknowledged)
+                let recovered = try engine.recoverIfNeeded()
+                if !recovered { try engine.playback(response) }
                 engine.microphone.mute(pendingMute != nil || snapshot?.muted == true)
                 reconnecting = false; connected = true
                 retryMilliseconds = 250
                 // Network time is part of the interval, not added to it.
-                try await Task.sleep(until: nextExchange, clock: .continuous)
+                if engine.microphone.queuedBytes < 7680 { try await Task.sleep(until: nextExchange, clock: .continuous) }
             } catch {
                 if Task.isCancelled { return }
                 if let failure = error as? ConversationError, !failure.retryable {
+                    pumping = nil
                     await stopVoice(); notice = friendly(error); return
                 }
                 connected = false; reconnecting = true; level = 0; engine.disconnected()
@@ -349,7 +374,7 @@ final class ConversationStore {
     func friendly(_ error: Error) -> String {
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain {
-            if [-1200, -1201, -1202, -1203].contains(ns.code) { return "Trust your Mac’s Wi-Fi certificate on this iPhone, then try again." }
+            if [-1200, -1201, -1202, -1203].contains(ns.code) { return "Could not verify the secure connection. Copy a fresh profile from your Mac." }
             return "Your Mac is out of reach. Keep it awake and check your connection."
         }
         return error.localizedDescription
