@@ -190,6 +190,7 @@ pub(crate) fn local_snapshot(config: Config, source: Option<PathBuf>) -> Result<
 
 pub fn router_with(config: Config, options: Options) -> Result<Router> {
     config.validate()?;
+    config.warn_limits();
     let client = build_client(&config)?;
     let (source, fingerprint) = match options.source {
         Some((path, fingerprint)) => (Some(path), fingerprint),
@@ -479,6 +480,7 @@ impl Service {
                         config.listen
                     );
                 }
+                config.warn_limits();
                 state.config = Arc::new(config);
                 state.client = client;
             }
@@ -973,11 +975,11 @@ fn rewrite_uri(config: &Config, uri: &axum::http::Uri, project: &mut String) -> 
 
 enum PreparedBody {
     Forward(ReplayBody),
-    Probe(Response),
+    Reply(Response),
 }
 
 async fn prepare_body(
-    config: &Config,
+    proxy: &Proxy,
     path: &str,
     content_type: &str,
     body: Body,
@@ -985,6 +987,14 @@ async fn prepare_body(
     log: (&logs::Store, u64),
     inspect_probe: bool,
 ) -> Result<PreparedBody> {
+    let config = &proxy.config;
+    let paid = config.mode != Mode::Client
+        && !config.subscription_only.is_empty()
+        && !proxy
+            .binding
+            .as_ref()
+            .is_some_and(|b| b.implementation == "codex")
+        && config::ApiShape::from_route_path(path.trim_end_matches('/')).is_some();
     let kind = content_type
         .split(';')
         .next()
@@ -999,12 +1009,21 @@ async fn prepare_body(
             serde_json::from_slice(&bytes)?
         };
         if inspect_probe && let Some(response) = probe::response(config, path, &value) {
-            return Ok(PreparedBody::Probe(response));
+            return Ok(PreparedBody::Reply(response));
         }
         let incoming = logs::value_model(&value);
         log.0.routing_value_decision(log.1, config, path, &value);
         let (mut changed, key) =
             rewrite_value(config, path, &mut value).map_err(anyhow::Error::msg)?;
+        if paid
+            && !value["model"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("gemini/"))
+            && (incoming.as_deref().is_some_and(|m| config.capped(m))
+                || logs::value_model(&value).is_none_or(|m| config.capped(&m)))
+        {
+            return Ok(PreparedBody::Reply(subscription::paid()));
+        }
         if config.mode != Mode::Client && replay::for_openai(path, &mut value) {
             changed = true;
         }
@@ -1041,6 +1060,9 @@ async fn prepare_body(
         )));
     }
 
+    if paid {
+        return Ok(PreparedBody::Reply(subscription::paid()));
+    }
     let mut original = FileBody::new().await?;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
@@ -1121,6 +1143,15 @@ async fn prepare_body(
 
 async fn forward(State(service): State<Arc<Service>>, mut request: Request) -> Response {
     let mut snapshot = service.snapshot();
+    if snapshot.config.mode != Mode::Client
+        && let Some(name) = request
+            .headers()
+            .get("x-hey-proxy-provider")
+            .and_then(|h| h.to_str().ok())
+        && let Some(response) = routes::disabled(&snapshot.config, name)
+    {
+        return response;
+    }
     match accounts::bind(&snapshot, &mut request).await {
         Ok(Some(selected)) => snapshot = selected,
         Ok(None) => {}
@@ -1282,6 +1313,11 @@ async fn forward_selected(proxy: Arc<Proxy>, request: Request) -> Response {
         && proxy.config.mode != Mode::Client
         && proxy.config.claude.as_ref().is_some_and(|c| c.routing)
     {
+        if proxy.binding.is_none()
+            && let Some(response) = routes::disabled(&proxy.config, "claude")
+        {
+            return response;
+        }
         claude::forward(proxy, request).await
     } else if chat::is_path(request.uri().path()) && proxy.config.mode != Mode::Client {
         chat::forward(proxy, request).await
@@ -1298,6 +1334,15 @@ async fn forward_request(proxy: Arc<Proxy>, request: Request) -> Response {
         .get(header::UPGRADE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
     {
+        if proxy.config.mode != Mode::Client && !proxy.config.subscription_only.is_empty() {
+            return subscription::paid();
+        }
+        if proxy.config.mode != Mode::Client
+            && proxy.binding.is_none()
+            && let Some(response) = routes::disabled(&proxy.config, "openai")
+        {
+            return response;
+        }
         return websocket::forward(proxy, request).await;
     }
     let (parts, body) = request.into_parts();
@@ -1322,7 +1367,7 @@ async fn forward_request(proxy: Arc<Proxy>, request: Request) -> Response {
         .get(header::CONTENT_ENCODING)
         .is_some_and(|v| v != "identity");
     let mut body = match prepare_body(
-        &proxy.config,
+        &proxy,
         parts.uri.path(),
         if encoded { "" } else { content_type },
         body,
@@ -1334,7 +1379,7 @@ async fn forward_request(proxy: Arc<Proxy>, request: Request) -> Response {
     .await
     {
         Ok(PreparedBody::Forward(body)) => body,
-        Ok(PreparedBody::Probe(response)) => return response,
+        Ok(PreparedBody::Reply(response)) => return response,
         Err(_) => {
             return error(
                 StatusCode::BAD_REQUEST,
@@ -1355,6 +1400,12 @@ async fn forward_request(proxy: Arc<Proxy>, request: Request) -> Response {
             body.take_json().expect("parsed Gemini request"),
         )
         .await;
+    }
+    if proxy.config.mode != Mode::Client
+        && proxy.binding.is_none()
+        && let Some(response) = routes::disabled(&proxy.config, "openai")
+    {
+        return response;
     }
     let url = format!(
         "{}{}",

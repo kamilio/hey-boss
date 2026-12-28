@@ -42,6 +42,11 @@ pub(in crate::proxy) async fn forward(proxy: Arc<Proxy>, request: Request) -> Re
             "Codex subscription does not support stored/background Responses requests",
         );
     }
+    if let Some(response) =
+        subscription::check(&proxy, "codex", input["model"].as_str().unwrap_or("")).await
+    {
+        return response;
+    }
     let streaming = input["stream"] == true;
     if !compact {
         input["store"] = json!(false);

@@ -73,6 +73,23 @@ hey-proxy codex-login --device-code     # Headless device-code login
 hey-proxy codex-login --import-codex-home # Import existing ~/.codex/auth.json into encrypted store
 ```
 
+## Limit subscription spending
+
+`hey-proxy limits` shows the current policy. Changes persist in the config and reload on the local proxy. Run `hey-proxy rollout` to sync other hosts.
+
+```sh
+hey-proxy limits --cap '*' --disable daybreak
+hey-proxy limits --cap gpt-6-astra,claude-opus-5-5
+hey-proxy limits --enable daybreak
+hey-proxy limits --uncap
+```
+
+`subscription_only: '*'` covers Claude and OpenAI-compatible model routes, including paid API accounts. A list such as `subscription_only: [gpt-6-astra]` replaces the wildcard. Unknown names still match literally and trigger a startup or reload warning through Hey Boss. Native Gemini and Bedrock are separate.
+
+The proxy checks the selected subscription's cached usage before sending inference. Exhaustion returns 429, unverifiable capacity returns 503, and paid routes return 402. Concurrent requests and delayed readings can still incur charges. Disable extra usage at the provider for a billing guarantee.
+
+`disabled_providers: [daybreak]` blocks named routes and pinned requests with 403 independently of the cap. Both settings default to empty and stay in effect until changed.
+
 ## Check remaining subscription usage and smart recommendation
 
 ```sh

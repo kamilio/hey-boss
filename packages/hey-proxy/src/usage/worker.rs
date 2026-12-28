@@ -200,6 +200,10 @@ fn applies(window: &Window, model: &str) -> Result<bool, SkipReason> {
         _ => {}
     }
     match window.group.as_deref() {
+        // Claude may report a weekly family limit without a model ID.
+        Some("weekly") if window.label == "Weekly · Fable" => {
+            Ok(model.starts_with("claude-fable-"))
+        }
         None | Some("account") => Ok(true),
         Some(scope) if scope.starts_with("model:") => Ok(scope[6..] == model),
         _ => Err(SkipReason::UnknownScope),

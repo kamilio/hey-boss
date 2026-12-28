@@ -13,6 +13,20 @@ pub(super) fn failure(status: StatusCode, code: &str, message: &str) -> Response
         .into_response()
 }
 
+pub(super) fn disabled(config: &Config, name: &str) -> Option<Response> {
+    config
+        .disabled_providers
+        .iter()
+        .any(|n| n == name)
+        .then(|| {
+            failure(
+                StatusCode::FORBIDDEN,
+                "provider_disabled",
+                &format!("Provider {name} is disabled by hey-proxy limits."),
+            )
+        })
+}
+
 pub(super) async fn access_programs(proxy: &Proxy, request: Request) -> Result<Request, Response> {
     let Some(config::accounts::AccountConfig::Openai {
         access_programs: Some(programs),
@@ -197,6 +211,14 @@ pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
         let attempts = if replayable { plan.len() } else { 1 };
         for index in 0..attempts {
             let leg = plan.resolve(index).expect("validated route snapshot");
+            if let Some(response) = disabled(&proxy.config, &leg.provider) {
+                return response;
+            }
+            let capped =
+                proxy.config.capped(&leg.source_model) || proxy.config.capped(&leg.upstream_model);
+            if capped && leg.billing_mode == BillingMode::PayPerToken {
+                return subscription::paid();
+            }
             if !proxy.config.accounts[&leg.provider]
                 .allows_model(&leg.upstream_model, parts.uri.path())
             {
@@ -265,9 +287,21 @@ pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
                 }
             };
             selected.fallback_attempt = true;
+            if capped && !selected.config.capped(&leg.upstream_model) {
+                Arc::make_mut(&mut selected.config)
+                    .subscription_only
+                    .push(leg.upstream_model.clone());
+            }
             if leg.billing_mode == BillingMode::IncludedSubscription
                 && quota::cooling_down(&selected, &leg.upstream_model).await
             {
+                if capped {
+                    return failure(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "subscription_exhausted",
+                        "Included quota exhausted. Wait for reset. Paid fallback is blocked.",
+                    );
+                }
                 if let Some(report) = &mut report {
                     report.cooldown(&leg.provider);
                 }
@@ -348,7 +382,7 @@ pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
             .await;
             // Buffering the stream prelude only serves fallback. Return it directly
             // when no further attempt is permitted, including stateful requests.
-            let can_switch = index + 1 < attempts;
+            let can_switch = !capped && index + 1 < attempts;
             let (mut response, exhausted) = if can_switch {
                 inspect::response(response).await
             } else {

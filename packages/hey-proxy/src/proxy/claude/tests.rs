@@ -683,3 +683,45 @@ async fn oauth_failures_report_authentication_or_retry_delay() {
         proxy_task.abort();
     }
 }
+
+#[tokio::test]
+async fn subscription_cap_checks_included_quota_before_native_inference() {
+    for used in [99, 100] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app=Router::new().fallback(any(move |req: Request| {
+            let seen=seen.clone();
+            async move {
+                if req.uri().path()=="/api/oauth/usage" {
+                    return axum::Json(json!({"five_hour":{"utilization":used},"extra_usage":{"is_enabled":true,"utilization":1}}));
+                }
+                seen.fetch_add(1,Ordering::SeqCst);
+                axum::Json(json!({"type":"message","content":[]}))
+            }
+        }));
+        let (upstream, task) = serve(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path(), &upstream);
+        cfg.subscription_only = vec!["*".into()];
+        let (url, server) = serve(router(cfg).unwrap()).await;
+        let response = reqwest::Client::new()
+            .post(format!("{url}/v1/messages"))
+            .body(input(false))
+            .send()
+            .await
+            .unwrap();
+        if used == 100 {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["error"]["code"],
+                "subscription_exhausted"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        } else {
+            assert!(response.status().is_success());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        server.abort();
+        task.abort();
+    }
+}

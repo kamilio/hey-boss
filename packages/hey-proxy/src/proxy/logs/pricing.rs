@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::sync::LazyLock;
 
 pub const BOOK: &str = include_str!("prices.json");
-static PRICES: LazyLock<Value> =
+pub(crate) static PRICES: LazyLock<Value> =
     LazyLock::new(|| serde_json::from_str(BOOK).expect("embedded prices"));
 
 #[derive(Default, Serialize)]
