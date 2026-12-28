@@ -8564,7 +8564,19 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     }
     private var paused = false
     var isDucked: Bool { player.volume < 1 && !paused }
-    func duck(_ quiet: Bool) { player.volume = quiet ? 0.22 : 1 }
+    private var tentativeDuck: Timer?
+    func anticipateSpeech() {
+        guard !paused, !stopped, tentativeDuck == nil, player.volume == 1 else { return }
+        // An unconfirmed onset may soften a word, but never stop the passage.
+        player.volume = 0.48
+        tentativeDuck = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: false) { [weak self] _ in
+            self?.duck(false)
+        }
+    }
+    func duck(_ quiet: Bool) {
+        tentativeDuck?.invalidate(); tentativeDuck = nil
+        player.volume = quiet ? 0.22 : 1
+    }
     func pause() {
         guard !paused else { return }
         // The native player's reported time can reset briefly when paused.
@@ -9577,6 +9589,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var interruptionPassage = ""
     private var interruptionAcknowledged = false
     private var interruptionStarted = 0.0
+    private var sustainedSpeech = 0
     private var transcriptionTask: Task<Void, Never>?
     private var liveTranscript: LiveTranscript?
     private var finishingTranscript: LiveTranscript?
@@ -10786,11 +10799,19 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     func receive(_ event: ReviewAudio.Event) {
         guard pauseID == nil, audio != nil, !micMuted, !playbackPaused else { return }
         switch event {
+        case .candidate where phase == .speaking && reading && !heldReply:
+            audio?.anticipateSpeech()
+        case .candidate where heldReply && phase == .recording && !interruptionAcknowledged:
+            // The detector sends one marker per 160 ms of continued speech.
+            // Count live voice only, never preroll, a network delay or silence.
+            sustainedSpeech += 1
+            if sustainedSpeech == 2 { audio?.pause() }
         case .began where phase == .listening || phase == .decoding || answering:
             if answering {
                 interruptionPassage = reading ? playingPassage : ""
                 interruptionAcknowledged = false
                 interruptionStarted = ProcessInfo.processInfo.systemUptime
+                sustainedSpeech = 0
                 heldReply = true
                 if Self.canAcknowledge(interruptionPassage) { audio?.duck(true) }
                 else { audio?.pause() }
@@ -10810,8 +10831,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             recording = Data(); state(.recording, "Pause or click the voice bubble to send · Esc to cancel")
         case .pcm(let pcm) where phase == .recording:
             recording!.append(pcm); meter.capture(pcm)
-            // Long speech takes the floor even if recognition has not produced words yet.
-            if heldReply && !interruptionAcknowledged && ProcessInfo.processInfo.systemUptime - interruptionStarted >= 1 { audio?.pause() }
             if let liveTranscript, let format = audio?.format, let buffer = try? recordedBuffer(pcm, format: format) {
                 liveTranscript.input.yield(AnalyzerInput(buffer: buffer))
             }

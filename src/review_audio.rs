@@ -246,7 +246,9 @@ pub fn stream(
         } else {
             vad.is_voice_segment(&samples).expect("20 ms frame")
         };
-        if speech && !turn.active && turn.consecutive == 0 {
+        // Reviews anchor the first frame. A conversation briefly lowers playback
+        // on this marker, so require 80 ms of high-confidence near-end speech.
+        if speech && !turn.active && turn.consecutive == if conversation { 3 } else { 0 } {
             output.write_all(&2u16.to_le_bytes())?;
             output.flush()?;
         }

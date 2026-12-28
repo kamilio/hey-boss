@@ -6709,13 +6709,20 @@ func auditInterruptedChat(_ root: String) {
         let row = chat.rows.last!.attributedStringValue
         return row.length > 0 && row.attribute(.backgroundColor, at: 0, effectiveRange: nil) != nil
     }
+    chat.receive(.candidate)
+    precondition(voice.player.isPlaying && voice.player.volume < 0.5 && chat.recording == nil)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
+    precondition(voice.player.volume == 1 && chat.phase == .speaking, "A false start must restore the same passage")
     chat.receive(.candidate); chat.receive(.began)
     precondition(voice.player.isPlaying && voice.player.volume < 0.3 && chat.phase == .recording,
                  "Speech onset should lower the explanation, not stop it")
     chat.receive(.pcm(Data(count: 32000)))
     precondition(voice.player.isPlaying, "Buffered preroll must not count as sustained live speech")
-    RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.05))
-    chat.receive(.pcm(Data(count: 640)))
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
+    precondition(voice.player.volume < 0.3, "A confirmed interruption must supersede tentative volume restoration")
+    chat.receive(.candidate)
+    precondition(voice.player.isPlaying, "A short acknowledgment must not pause playback")
+    chat.receive(.candidate)
     precondition(!voice.player.isPlaying, "Sustained speech must stop playback without waiting for transcription")
     chat.receive(.ended)
     wait("noise decoded") { chat.phase != .decoding }
