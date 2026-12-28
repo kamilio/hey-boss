@@ -1,7 +1,10 @@
 'use strict';
 const $ = id => document.getElementById(id);
 let network;
-const transport = import('/transport.js').then(module=>network=module);
+async function transport() {
+  // A failed load must not leave every later connection attempt awaiting its rejection.
+  return network ??= await import('/transport.js');
+}
 let chat, voice, starting, snapshot, after, refreshCount = 0, rendered, before;
 let connected = null, sending = false;
 let stopping = null;
@@ -201,7 +204,7 @@ async function api(action, fields = {}) {
     return Object.assign(Error(message),{retryable:true});
   };
   let res;
-  try { res = await (await transport).request('/api', {method:'POST', headers:{'Content-Type':'application/json'},
+  try { res = await (await transport()).request('/api', {method:'POST', headers:{'Content-Type':'application/json'},
     body:JSON.stringify({action, chat, session:voice?.id, ...fields}), signal:AbortSignal.timeout(action==='upload'?30000:6500)}); }
   catch { throw unavailable('The Mac is unavailable. Check the connection and try again.'); }
   if (res.status === 403) {
@@ -784,7 +787,7 @@ $('chats').onclick=e=>{if(wide.matches || e.target!==$('chats'))return;const r=$
 wide.addEventListener('change',()=>{$('chats').close();if(wide.matches && !$('pair').open){$('chats').show();if(connected)void list(true);}});
 async function pair(code) {try{
   $('pairForm').querySelector('button').disabled=true; $('pairError').textContent='';
-  const r=await (await transport).request('/pair',{method:'POST',body:code,signal:AbortSignal.timeout(20000)});
+  const r=await (await transport()).request('/pair',{method:'POST',body:code,signal:AbortSignal.timeout(20000)});
   if(!r.ok)throw Error(r.status===403 ? 'That code didn’t match. Copy the pairing code from your Mac and try again.' : 'Your Mac could not connect. Try again.');
   $('code').value=''; $('pair').close(); $('notice').textContent=''; await refresh().catch(e=>notice(e,true));
 }catch(e){$('pairError').textContent=e instanceof TypeError || e.name==='TimeoutError' ? 'Couldn’t reach your Mac. Check that it’s awake and on the same Wi-Fi, then try again.' : e.message;}
