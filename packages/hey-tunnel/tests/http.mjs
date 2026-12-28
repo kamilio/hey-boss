@@ -36,3 +36,12 @@ test('slow readers apply backpressure and can cancel', async () => {
   await (await result).body.cancel();
   assert.equal(parser.done, true);
 });
+
+test('canceling a completed unread body releases the TCP connection only once', async () => {
+  let parser, releases=0;
+  const result=new Promise((resolve,reject)=>{parser=new HttpResponse('GET',resolve,reject,()=>releases++);});
+  parser.push(bytes('HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc'));
+  assert.equal(releases,1);
+  await (await result).body.cancel();
+  assert.equal(releases,1);
+});

@@ -79,7 +79,7 @@ export class HttpResponse {
         const stream = noBody ? null : new ReadableStream({
           start: controller => { this.controller = controller; },
           pull: () => { try { this.parse(); } catch (error) { this.fail(error); } },
-          cancel: () => { this.done = true; this.release(); },
+          cancel: () => { if(this.done)return;this.done = true; this.release(); },
         }, {highWaterMark: 65536, size: chunk => chunk.byteLength});
         headers.delete('transfer-encoding');
         headers.delete('connection');

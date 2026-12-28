@@ -1,7 +1,8 @@
 // Load private connection settings from this origin before touching the network.
 // A failed POST is never replayed here; the app owns its durable, idempotent outbox.
 export const tunnelOnly=document.querySelector('meta[name="conversation-tunnel"]')?.content==='only';
-let database, loaded, profile, opening, tunnel, probing, local, checked=0, enrolling, enrolled=0, lastRoute;
+let database, loaded, profile, opening, openingController, tunnel, probing, local, checked=0, enrolling, enrolled=0, lastRoute, networkRevision=0;
+const pending=new Map();
 async function saved(value) {
   database ??= new Promise((resolve,reject)=>{
     const request=indexedDB.open('conversation-access',1);
@@ -60,6 +61,7 @@ export async function pairProfile(text) {
       throw Error('This browser is paired with another Mac. Use a different browser profile for that Mac.');
     if(!previous && Object.keys(localStorage).some(key=>key.startsWith('conversation-send:')))
       throw Error('Cancel the messages saved for the previous connection before pairing this browser again.');
+    openingController?.abort();
     if(opening)await opening.catch(()=>{});
     if(tunnel){const old=tunnel;tunnel=null;await old.close();}
     let candidate;
@@ -85,9 +87,11 @@ function route(value) {
 }
 async function reachable() {
   if(Date.now()-checked<5000)return local;
+  const revision=networkRevision;
   probing ??= fetch('/health',{cache:'no-store',signal:AbortSignal.timeout(1200)})
-    .then(async response=>local=response.ok && (await response.json()).local===true)
-    .catch(()=>local=false).finally(()=>{checked=Date.now();probing=null;});
+    .then(async response=>{const next=response.ok && (await response.json()).local===true;if(revision===networkRevision)local=next;return local;})
+    .catch(()=>{if(revision===networkRevision)local=false;return local;})
+    .finally(()=>{if(revision===networkRevision){checked=Date.now();probing=null;}});
   // Once away from the LAN, probing must never stall voice or agent traffic.
   return local===false?false:probing;
 }
@@ -122,10 +126,17 @@ async function enroll() {
 async function connection(signal) {
   signal?.throwIfAborted();
   if(tunnel)return tunnel;
-  opening ??= (async()=>{
-    const module=await import('/tunnel/tunnel.js');
-    tunnel=await module.connect(profile);return tunnel;
-  })().finally(()=>{opening=null;});
+  if(!opening){
+    const controller=openingController=new AbortController();
+    opening=(async()=>{
+      const module=await import('/tunnel/tunnel.js');
+      try {
+        const active=await module.connect(profile,undefined,controller.signal);
+        if(controller.signal.aborted){await active.close();return null;}
+        return tunnel=active;
+      } catch(error) {if(controller.signal.aborted)return null;throw error;}
+    })().finally(()=>{opening=null;if(openingController===controller)openingController=null;});
+  }
   if(!signal)return opening;
   return new Promise((resolve,reject)=>{
     const finish=(error,value)=>{signal.removeEventListener('abort',abort);error?reject(error):resolve(value);};
@@ -143,8 +154,16 @@ export async function request(path, options) {
   if(!tunnelOnly && (!profile || await reachable())) {
     try {
       const response=await fetch(path,{...options,headers:headers(options)});
-      if(response.ok && tunnel){const previous=tunnel;tunnel=null;await previous.close();}
-      if(response.ok) {local=true;checked=Date.now();route('Wi-Fi');void enroll();}
+      if(response.ok) {
+        local=true;checked=Date.now();route('Wi-Fi');openingController?.abort();
+        if(tunnel){
+          const previous=tunnel;tunnel=null;
+          const requests=pending.get(previous);
+          if(requests)requests.timer=setTimeout(()=>{void previous.close();},30000);
+          else void previous.close();
+        }
+        void enroll();
+      }
       return response;
     } catch(error) {
       if(!options.signal?.aborted || options.signal.reason?.name==='TimeoutError'){local=false;checked=Date.now();}
@@ -153,19 +172,28 @@ export async function request(path, options) {
   }
   const active=await connection(options.signal);
   options.signal?.throwIfAborted();
+  // A canceled connection has not sent this request; use the recovered LAN.
+  if(!active || (!tunnelOnly && local===true && active!==tunnel))return request(path,options);
+  let requests=pending.get(active);
+  if(!requests){requests={count:0,timer:null};pending.set(active,requests);}
+  requests.count++;
   try {
     const response=await active.request(path,{...options,headers:headers(options)});
     const bytes=await response.arrayBuffer();
-    if(response.ok)route('Private tunnel');
+    if(response.ok && active===tunnel)route('Private tunnel');
     return new Response(bytes,{status:response.status,headers:response.headers});
   } catch(error) {
     if(options.signal?.aborted)throw error;
     if(tunnel===active)tunnel=null;
     await active.close();throw error;
+  } finally {
+    if(!--requests.count){
+      pending.delete(active);clearTimeout(requests.timer);
+      if(active!==tunnel)await active.close();
+    }
   }
 }
 export function leave(body) {
   if(!tunnelOnly && local===true)navigator.sendBeacon('/api',body);
 }
-addEventListener('online',()=>{checked=0;});
-addEventListener('pageshow',()=>{checked=0;});
+for(const name of ['online','pageshow'])addEventListener(name,()=>{checked=0;probing=null;networkRevision++;});
