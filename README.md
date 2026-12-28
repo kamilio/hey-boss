@@ -459,6 +459,12 @@ name with port (for example `chat.example.com:4785`) in `host` alongside it.
 Keep that directory private. Run `hey-boss chat web --install` after renewal.
 Setup checks the hostname and key and leaves the managed files intact.
 
+For the private Mac certificate, run `node tools/conversation_profile.mjs`
+on the Mac and open the printed link in Safari. The setup page lasts ten
+minutes on the local Wi-Fi subnet. HTTP cannot authenticate the download.
+Compare the certificate’s SHA-256 fingerprint with the Mac before installing
+and enabling system-wide trust. If you cannot verify it, use AirDrop.
+
 Keep router WAN ports closed. Run the [bridge](packages/hey-tunnel/README.md#configure)
 on loopback on the home network, targeting the router's private WireGuard
 address. Forward only the relay's WebSocket path to the bridge over a
