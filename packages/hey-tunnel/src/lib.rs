@@ -22,7 +22,7 @@ use tls::{Connection, Tls};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 pub mod bridge;
 
 const MTU: usize = 1280;
