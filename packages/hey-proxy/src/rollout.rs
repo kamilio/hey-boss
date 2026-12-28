@@ -245,6 +245,9 @@ fn pi_models(config: &Config) -> BTreeMap<String, bool> {
         .any(|account| account.model_list().is_some())
     {
         for (name, account) in &config.accounts {
+            if config.disabled_providers.contains(name) {
+                continue;
+            }
             if let Some((ids, _)) = account.model_list() {
                 models.extend(ids.iter().map(|id| (format!("{name}/{id}"), false)));
             }
@@ -1519,6 +1522,10 @@ mod tests {
             "aliases":[{"from":"other","to":"other-model"}],
             "model_registry":{"defaults":{"context_window":128000,"max_tokens":16384,"keep_recent_tokens":20000,"reserve_tokens":16384}}
         })).unwrap();
+        config
+            .accounts
+            .insert("daybreak".into(), config.accounts["poe"].clone());
+        config.disabled_providers.push("daybreak".into());
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("models.json"), json!({"providers":{
             "other":{"models":[{"id":"other"}]},
