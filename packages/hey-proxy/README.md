@@ -84,9 +84,9 @@ hey-proxy limits --enable daybreak
 hey-proxy limits --uncap
 ```
 
-`subscription_only: '*'` covers Claude and OpenAI-compatible model routes, including paid API accounts. A list such as `subscription_only: [gpt-6-astra]` replaces the wildcard. Unknown names still match literally and trigger a startup or reload warning through Hey Boss. Native Gemini and Bedrock are separate.
+`subscription_only: '*'` stops every model served by a Claude or Codex subscription once its included quota is used up. API-key routes are never capped; use the kill switch for those. A list such as `subscription_only: [gpt-6-astra]` replaces the wildcard. Unknown names still match literally and trigger a startup or reload warning through Hey Boss.
 
-The proxy checks the selected subscription's cached usage before sending inference. Exhaustion returns 429, unverifiable capacity returns 503, and paid routes return 402. Concurrent requests and delayed readings can still incur charges. Disable extra usage at the provider for a billing guarantee.
+The proxy checks the selected subscription's cached usage before sending inference. Exhaustion returns 429 with the reset time and does not fall back to a paid route. Missing readings do not block. Concurrent requests and delayed readings can still incur charges. Disable extra usage at the provider for a billing guarantee.
 
 `disabled_providers: [daybreak]` blocks named routes and pinned requests with 403 independently of the cap. Both settings default to empty and stay in effect until changed.
 

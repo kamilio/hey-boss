@@ -214,11 +214,9 @@ pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
             if let Some(response) = disabled(&proxy.config, &leg.provider) {
                 return response;
             }
-            let capped =
-                proxy.config.capped(&leg.source_model) || proxy.config.capped(&leg.upstream_model);
-            if capped && leg.billing_mode == BillingMode::PayPerToken {
-                return subscription::paid();
-            }
+            let capped = leg.billing_mode == BillingMode::IncludedSubscription
+                && (proxy.config.capped(&leg.source_model)
+                    || proxy.config.capped(&leg.upstream_model));
             if !proxy.config.accounts[&leg.provider]
                 .allows_model(&leg.upstream_model, parts.uri.path())
             {

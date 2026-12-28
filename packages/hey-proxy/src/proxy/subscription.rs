@@ -402,45 +402,25 @@ pub(super) async fn spend(
     }
 }
 
-pub(super) fn paid() -> Response {
-    failure(
-        StatusCode::PAYMENT_REQUIRED,
-        "subscription_required",
-        "Subscription-only mode blocks paid inference. Choose a Claude or Codex subscription with included quota.",
-    )
-}
-
+/// Stops capped models only on confirmed exhaustion. An unavailable reading never blocks.
 pub(super) async fn check(proxy: &Proxy, provider: &str, model: &str) -> Option<Response> {
     if !proxy.config.capped(model) {
         return None;
     }
-    if provider == "claude"
-        && proxy.config.claude.as_ref()?.auth != crate::claude_auth::Auth::Subscription
-    {
-        return Some(paid());
-    }
     // The request already owns the selected account's token and usage cache.
-    let quota = account_usage(proxy, provider, "default")
-        .await
-        .map_err(|_| hey_proxy::usage::SkipReason::ReadingUnavailable)
-        .and_then(|usage| {
-            hey_proxy::usage::included_quota(&usage, model, crate::claude_auth::now())
-        });
-    match quota {
-        Ok(_) => None,
-        Err(hey_proxy::usage::SkipReason::IncludedExhausted) => Some(failure(
-            StatusCode::TOO_MANY_REQUESTS,
-            "subscription_exhausted",
-            &format!(
-                "{provider} included quota exhausted for {model}. Wait for reset. Paid usage is blocked."
-            ),
-        )),
-        Err(_) => Some(failure(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "subscription_unverified",
-            &format!(
-                "Cannot verify included {provider} quota for {model}. Paid usage is blocked. Check hey-proxy usage."
-            ),
-        )),
-    }
+    let usage = account_usage(proxy, provider, "default").await.ok()?;
+    let window = hey_proxy::usage::exhausted(&usage, model, crate::claude_auth::now())?;
+    let reset = window
+        .resets_at
+        .as_deref()
+        .map(|t| format!(", resets {t}"))
+        .unwrap_or_default();
+    Some(failure(
+        StatusCode::TOO_MANY_REQUESTS,
+        "subscription_exhausted",
+        &format!(
+            "{provider} subscription quota used up for {model} ({}{reset}). Paid extra usage is blocked. Run hey-proxy limits --uncap to allow it.",
+            window.label
+        ),
+    ))
 }
