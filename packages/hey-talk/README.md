@@ -189,7 +189,7 @@ bold, italic and color attributes supplied by Accessibility; it cannot reproduce
 CSS details that T3 does not expose. Use the disclosure button to collapse it,
 or the speed button to cycle from 0.75× to 2×. Playback starts at 1.25×.
 
-Pocket TTS with the Mary voice generates English audio locally while earlier chunks
+Pocket TTS 18M with the Mary voice generates English audio locally while earlier chunks
 play. Only two chunks are queued. The model warms when entering an allowed app
 and is released after ten idle minutes. Recognition supplies word timings after
 audio starts; its model loads in the background so it cannot delay first audio

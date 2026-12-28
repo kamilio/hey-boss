@@ -31,7 +31,7 @@ struct SpeechModel: Decodable {
     }()
     var directory: URL { ControlSocket.directory.appendingPathComponent("models/" + name) }
     var available: Bool {
-        ["config.yaml", "model.safetensors", "tokenizer.json", voice + ".safetensors"].allSatisfy {
+        ["config.yaml", "model.safetensors", "tokenizer.model", voice + ".safetensors"].allSatisfy {
             FileManager.default.isReadableFile(atPath: directory.appendingPathComponent($0).path)
         } && FileManager.default.isExecutableFile(atPath: ModelPaths.contents.appendingPathComponent("Helpers/pocket-tts").path)
     }

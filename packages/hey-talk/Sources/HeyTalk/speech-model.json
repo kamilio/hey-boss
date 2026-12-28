@@ -1,18 +1,18 @@
 {
-  "name": "pocket-tts-english-2026-10",
+  "name": "pocket-tts-english-18m-2026-10",
   "voice": "mary",
   "files": [
     {
-      "url": "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english/model.safetensors",
-      "sha256": "4c56cbd171c63e8a26ea61f5d48b8a0cd8f3c51f4652c0ab9a19bfcced8c931d"
+      "url": "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/a7056f505a4a8ca72d8b5fb1440071d6f1a35739/languages/english_18m_2026-10/model.safetensors",
+      "sha256": "599329dcea2f2a8d17b575e1c6e11b78822453c9073040d55c26faadf4883188"
     },
     {
-      "url": "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/00eac05ed3d16bdc3f6b5d598874019c34a89214/languages/english/tokenizer.json",
-      "sha256": "f498428e1eafee50492f7be13dc9bfafcfc12e508cd0eb1b01c92ecd5d8c6687"
+      "url": "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/08ffc58775e62aad9409511b9591c9af626270f3/languages/english_18m_2026-10/tokenizer.model",
+      "sha256": "d461765ae179566678c93091c5fa6f2984c31bbe990bf1aa62d92c64d91bc3f6"
     },
     {
-      "url": "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/a3055dcb533cf2ec90458008a01e7cef550bae2a/languages/english/embeddings/mary.safetensors",
-      "sha256": "f05824557190fe66e39837337d65c6c400aa54920bae316e1245eeb4cd447b8b"
+      "url": "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/a3055dcb533cf2ec90458008a01e7cef550bae2a/languages/english_18m_2026-10/embeddings/mary.safetensors",
+      "sha256": "d5a653c5ed4f740ad032e507c9e4b60f40cd668a10bc77526e6c720c2fded774"
     }
   ]
 }

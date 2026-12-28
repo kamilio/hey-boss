@@ -16,7 +16,7 @@
 - [Pocket TTS](https://github.com/kyutai-labs/pocket-tts), Kyutai Labs, MIT.
   The official v4.0.1 release supplies the Rust 3.3.0 executable, bundled by
   `build.sh`. License: `Licenses/PocketTTS.txt`.
-  The unmodified English 2026-10 weights and Mary preset are downloaded by
+  The unmodified English 18M 2026-10 weights and Mary preset are downloaded by
   `prepare-speech.sh` from [Kyutai](https://huggingface.co/kyutai/pocket-tts-without-voice-cloning)
   under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
   Mary is based on VCTK speaker p333. No weights are included in the app bundle.
