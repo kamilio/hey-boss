@@ -174,3 +174,87 @@ fn extra_cuts_do_not_count_as_faster_replies() {
     assert_eq!((stats.matched, stats.added, stats.missing), (2, 1, 1));
     assert_eq!((stats.faster, stats.slower, stats.saved), (1, 1, -500));
 }
+
+// Synthetic speech exercises the same Silero, Smart Turn and duplex PCM path as phones/desktops.
+#[test]
+#[ignore = "requires macOS say, ffmpeg and HEY_BOSS_TURN_RESOURCES"]
+fn synthetic_turn_boundaries() {
+    assert!(std::env::var_os("HEY_BOSS_TURN_RESOURCES").is_some());
+    let folder = tempfile::tempdir_in(".").unwrap();
+    for (name, first, pause_ms, second, maximum_quiet) in [
+        ("short thinking", "So", 2800, "What is an AWS region?", 1600),
+        (
+            "unfinished phrase",
+            "I was wondering if we could",
+            2800,
+            "move the meeting to Friday.",
+            1600,
+        ),
+        (
+            "long thinking",
+            "I want you to look through the notes and then",
+            1800,
+            "tell me what changed.",
+            2500,
+        ),
+        ("question", "What is an AWS region?", 0, "", 1600),
+        (
+            "decisive finish",
+            "Please explain how the new deployment process protects our users from downtime.",
+            0,
+            "",
+            1200,
+        ),
+        ("short answer", "Yes.", 0, "", 2500),
+        ("abandoned opener", "So", 0, "", 3500),
+    ] {
+        let mut mono = vec![0; 16000];
+        for (index, phrase) in [first, second]
+            .into_iter()
+            .enumerate()
+            .filter(|(_, text)| !text.is_empty())
+        {
+            if index == 1 {
+                mono.resize(mono.len() + pause_ms * 32, 0);
+            }
+            let audio = folder.path().join("speech.aiff");
+            assert!(
+                Command::new("say")
+                    .args(["-v", "Samantha", "-o"])
+                    .arg(&audio)
+                    .arg(phrase)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let output = Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-i"])
+                .arg(&audio)
+                .args(["-ar", "16000", "-ac", "1", "-f", "s16le", "-"])
+                .output()
+                .unwrap();
+            assert!(output.status.success() && !output.stdout.is_empty());
+            mono.extend(output.stdout);
+        }
+        mono.resize(mono.len() + 128000, 0);
+        let duplex: Vec<_> = mono
+            .chunks_exact(2)
+            .flat_map(|pair| [pair[0], pair[1], 0, 0])
+            .collect();
+        let ends = run(&duplex, true, &mut 0);
+        assert_eq!(
+            ends.len(),
+            1,
+            "{name}: thinking pauses must stay in one turn"
+        );
+        let quiet_ms = (ends[0].1 - ends[0].0) * 20;
+        println!("{name}: one turn, {quiet_ms} ms final quiet");
+        assert!(
+            quiet_ms <= maximum_quiet,
+            "{name}: ending was delayed by {quiet_ms} ms"
+        );
+        if name == "abandoned opener" {
+            assert_eq!(quiet_ms, 3500);
+        }
+    }
+}

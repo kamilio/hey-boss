@@ -84,7 +84,10 @@ impl SmartTurn {
         self.frames.push_back(frame);
     }
     pub(super) fn continuing(&self) -> bool {
-        self.first.is_some_and(|p| p <= 0.20) && self.second.is_some_and(|p| p <= 0.20)
+        // A short answer can sound tentative. Extend short openers only when
+        // both votes strongly reject completion; longer phrases use the model's midpoint.
+        let threshold = if self.voiced_frames < 45 { 0.20 } else { 0.50 };
+        self.first.is_some_and(|p| p < threshold) && self.second.is_some_and(|p| p < threshold)
     }
     pub(super) fn push(&mut self, frame: [i16; 320], speech: bool, quiet: usize) -> bool {
         #[cfg(test)]
@@ -100,13 +103,13 @@ impl SmartTurn {
             self.second = None;
             self.generation += 1;
             self.checks = 0;
-        } else if self.voiced_frames >= 45
+        } else if self.voiced_frames >= if old_policy { 45 } else { 8 }
             && self.checks < if old_policy { 1 } else { 2 }
-            && (self.checks == 0 || self.first.is_some_and(|p| p >= 0.95 || p <= 0.20))
+            && (self.checks == 0 || self.first.is_some())
             && quiet >= 20 + self.checks * 20
         {
-            // Recheck at 400 and 800 ms. Short openers keep the full thinking
-            // pause; inference stays off the microphone thread.
+            // Recheck every pause at 400 and 800 ms, including uncertain scores
+            // and short openers. Only longer phrases may end early.
             let audio = self
                 .frames
                 .iter()
@@ -139,7 +142,14 @@ impl SmartTurn {
             }
         }
         // Short phrases can score highly even if the speaker resumes after 1.5 s.
-        if speech || !self.first.is_some_and(|p| p >= 0.95) || self.second.is_some_and(|p| p < 0.90)
+        if speech
+            || self.voiced_frames < 45
+            || !self.first.is_some_and(|p| p >= 0.95)
+            || if old_policy {
+                self.second.is_some_and(|p| p < 0.90)
+            } else {
+                !self.second.is_some_and(|p| p >= 0.90)
+            }
         {
             return false;
         }
@@ -290,15 +300,44 @@ mod tests {
     }
 
     #[test]
-    fn short_openers_keep_the_full_thinking_pause() {
-        let (mut detector, requests, _) = detector();
+    fn short_openers_are_classified_but_never_end_early() {
+        let (mut detector, requests, results) = detector();
         for _ in 0..44 {
             detector.push([0; 320], true, 0);
         }
         for quiet in 1..125 {
             assert!(!detector.push([0; 320], false, quiet));
+            if let Ok((generation, _)) = requests.try_recv() {
+                results.send((generation, 1.0)).unwrap();
+            }
         }
-        assert!(requests.try_recv().is_err());
+        assert_eq!(detector.checks, 2);
+        assert!(!detector.continuing());
+    }
+
+    #[test]
+    fn uncertain_phrases_get_a_second_vote_without_delaying_short_answers() {
+        for (voiced, first, second, continuing) in [
+            (8, 0.01, 0.02, true),
+            (8, 0.26, 0.46, false),
+            (100, 0.33, 0.46, true),
+            (100, 0.33, 0.8, false),
+        ] {
+            let (mut detector, requests, results) = detector();
+            for _ in 0..voiced {
+                detector.push([0; 320], true, 0);
+            }
+            for quiet in 1..=125 {
+                assert!(!detector.push([0; 320], false, quiet));
+                if let Ok((generation, _)) = requests.try_recv() {
+                    results
+                        .send((generation, if quiet == 20 { first } else { second }))
+                        .unwrap();
+                }
+            }
+            assert_eq!(detector.checks, 2);
+            assert_eq!(detector.continuing(), continuing);
+        }
     }
 
     #[test]
@@ -325,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_worker_retries_and_one_score_never_takes_the_fast_path() {
+    fn a_busy_worker_retries_and_one_score_never_ends_a_turn() {
         let (mut detector, requests, results) = detector();
         detector.jobs.try_send((0, vec![])).unwrap();
         for _ in 0..45 {
@@ -342,6 +381,9 @@ mod tests {
         for quiet in 22..80 {
             assert!(!detector.push([0; 320], false, quiet));
         }
-        assert!(detector.push([0; 320], false, 80));
+        assert!(!detector.push([0; 320], false, 80));
+        let (generation, _) = requests.try_recv().unwrap();
+        results.send((generation, 0.99)).unwrap();
+        assert!(detector.push([0; 320], false, 81));
     }
 }
