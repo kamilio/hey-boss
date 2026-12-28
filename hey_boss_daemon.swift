@@ -1088,10 +1088,41 @@ func markdownLinkURL(_ link: URL) -> URL? {
     return URL(fileURLWithPath: link.path)
 }
 
+// Only parser-recognized HTML changes pronunciation; code and escaped examples stay literal.
+let pronunciationAttribute = NSAttributedString.Key("HeyPronounce")
+func pronunciationHTML(_ source: String, depth: inout Int) -> String {
+    var visible = "", start = source.startIndex
+    while start < source.endIndex {
+        guard source[start] == "<" else { visible.append(source[start]); start = source.index(after: start); continue }
+        if source[start...].hasPrefix("<!--"), let end = source.range(of: "-->", range: start..<source.endIndex)?.upperBound {
+            visible += source[start..<end]; start = end; continue
+        }
+        var end = source.index(after: start), quote: Character?
+        while end < source.endIndex {
+            let character = source[end]
+            if character == quote { quote = nil }
+            else if quote == nil {
+                if character == "\"" || character == "'" { quote = character }
+                else if character == ">" { break }
+            }
+            end = source.index(after: end)
+        }
+        guard end < source.endIndex else { visible += source[start...]; break }
+        let tag = source[source.index(after: start)..<end].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        end = source.index(after: end)
+        if tag == "pronounce" { depth += 1 }
+        else if tag == "/pronounce" { depth = max(0, depth - 1) }
+        else { visible += source[start..<end] }
+        start = end
+    }
+    return visible
+}
+
 func markdown(_ source: String, size: CGFloat, color: NSColor) -> NSAttributedString {
     let output = NSMutableAttributedString(string: "")
     let lines = source.components(separatedBy: "\n")
     var fence: (ticks: Int, indent: Int)?
+    var pronunciationDepth = 0
     for (index, original) in lines.enumerated() {
         let indent = original.prefix(while: { $0 == " " }).count
         let trimmed = original.dropFirst(indent)
@@ -1125,6 +1156,11 @@ func markdown(_ source: String, size: CGFloat, color: NSColor) -> NSAttributedSt
             let parsed = (try? AttributedString(markdown: line, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(line)
             for run in parsed.runs {
                 let text = String(parsed[run.range].characters)
+                if run.inlinePresentationIntent?.contains(.inlineHTML) == true {
+                    let visible = pronunciationHTML(text, depth: &pronunciationDepth)
+                    output.append(NSAttributedString(string: visible, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph]))
+                    continue
+                }
                 var runFont = font
                 if let intent = run.inlinePresentationIntent {
                     if intent.contains(.stronglyEmphasized) { runFont = .systemFont(ofSize: font.pointSize, weight: .bold) }
@@ -1132,6 +1168,7 @@ func markdown(_ source: String, size: CGFloat, color: NSColor) -> NSAttributedSt
                     if intent.contains(.code) { runFont = .monospacedSystemFont(ofSize: size - 1, weight: .regular) }
                 }
                 var attributes: [NSAttributedString.Key: Any] = [.font: runFont, .foregroundColor: color, .paragraphStyle: paragraph]
+                if pronunciationDepth > 0, run.inlinePresentationIntent?.contains(.code) != true { attributes[pronunciationAttribute] = true }
                 if let rawLink = run.link, let link = markdownLinkURL(rawLink) {
                     attributes[.link] = link
                     attributes[.foregroundColor] = NSColor.linkColor
@@ -7806,6 +7843,111 @@ final class ReaderVoice {
     }
 }
 
+// Utterances are separate from the short rolling stereo diagnostic archive.
+// One background child, suspended while any chat records/transcribes, bounds CPU
+// and isolates model failures from the microphone and conversation process.
+enum ConversationPronunciation {
+    #if HEY_BOSS_AUDIT
+    static let root = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HEY_PRONOUNCE_TEST_HOME"]!).appendingPathComponent("Library/Application Support/Hey Pronounce")
+    #else
+    static let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Hey Pronounce")
+    #endif
+    static let queue = DispatchQueue(label: "local.hey-boss.pronunciation-files", qos: .utility)
+    private static var busy: Set<UUID> = []
+    private static var pending: [(UUID, UUID)] = []
+    private static var worker: Process?
+    #if HEY_BOSS_AUDIT
+    static var analyzerPID: Int32? { worker?.processIdentifier }
+    #endif
+    private static var workingChat: UUID?
+    private static var deleted: Set<UUID> = []
+    static func folder(_ chat: UUID) -> URL { root.appending(path: "Recordings/" + chat.uuidString) }
+    static func voice() -> AVSpeechSynthesisVoice? {
+        let data = try? Data(contentsOf: root.appendingPathComponent("config.json"))
+        let settings = data.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String:Any] }
+        let name = settings?["voice"] as? String ?? "Samantha"
+        // say qualifies multilingual names ("Eddy (English (US))"); AVSpeech uses "Eddy".
+        let nativeName = name.components(separatedBy: " (").first ?? name
+        return AVSpeechSynthesisVoice.speechVoices().first { $0.name == nativeName && $0.language == "en-US" } ?? AVSpeechSynthesisVoice(language: "en-US")
+    }
+    static func transcribing(_ chat: UUID, _ active: Bool) {
+        if active { busy.insert(chat) } else { busy.remove(chat) }
+        if let worker, worker.isRunning { kill(worker.processIdentifier, busy.isEmpty ? SIGCONT : SIGSTOP) }
+        if busy.isEmpty { next() }
+    }
+    static func retain(_ samples: Data, chat: UUID, start: TimeInterval) -> UUID {
+        let id = UUID(), directory = folder(chat)
+        queue.async {
+            do {
+                let fm = FileManager.default
+                try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+                let path = directory.appendingPathComponent(id.uuidString + ".wav")
+                var wav = Data("RIFF".utf8)
+                func number<T: FixedWidthInteger>(_ n: T) { var value = n.littleEndian; withUnsafeBytes(of: &value) { wav.append(contentsOf: $0) } }
+                number(UInt32(samples.count + 36)); wav.append(Data("WAVEfmt ".utf8)); number(UInt32(16)); number(UInt16(1)); number(UInt16(1))
+                number(UInt32(16000)); number(UInt32(32000)); number(UInt16(2)); number(UInt16(16)); wav.append(Data("data".utf8)); number(UInt32(samples.count)); wav.append(samples)
+                try wav.write(to: path, options: .atomic)
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+                let metadata: [String:Any] = ["id":id.uuidString, "chat_id":chat.uuidString, "path":path.path, "recorded_at":start, "duration_seconds":Double(samples.count)/32000, "transcript":NSNull(), "transcription_status":"pending"]
+                let file = directory.appendingPathComponent(id.uuidString + ".json")
+                try JSONSerialization.data(withJSONObject: metadata).write(to: file, options: .atomic)
+                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+                let archive = root.appendingPathComponent("Recordings")
+                let chats = try fm.contentsOfDirectory(at: archive, includingPropertiesForKeys: nil)
+                let files = try chats.flatMap { try fm.contentsOfDirectory(at: $0, includingPropertiesForKeys: [.creationDateKey]) }.filter { $0.pathExtension == "wav" }
+                let ordered = try files.map { ($0, try $0.resourceValues(forKeys: [.creationDateKey]).creationDate ?? .distantPast) }.sorted { $0.1 > $1.1 }
+                for (old, _) in ordered.dropFirst(500) {
+                    for file in [old, old.deletingPathExtension().appendingPathExtension("json"), old.deletingPathExtension().appendingPathExtension("feedback.json"), old.deletingPathExtension().appendingPathExtension("analysis.lock")] { try? fm.removeItem(at: file) }
+                }
+            } catch { ReviewAudio.log.error("Pronunciation recording could not be saved: \(error.localizedDescription, privacy: .public)") }
+        }
+        return id
+    }
+    static func finish(_ id: UUID, chat: UUID, transcript: String?, status: String) {
+        let file = folder(chat).appendingPathComponent(id.uuidString + ".json")
+        queue.async {
+            do {
+                guard var metadata = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String:Any] else { throw CocoaError(.fileReadCorruptFile) }
+                metadata["transcript"] = transcript as Any? ?? NSNull(); metadata["transcription_status"] = status
+                try JSONSerialization.data(withJSONObject: metadata).write(to: file, options: .atomic)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+                onMain { guard !deleted.contains(chat) else { return }; pending.append((chat, id)); next() }
+            } catch { ReviewAudio.log.error("Pronunciation transcript could not be saved: \(error.localizedDescription, privacy: .public)") }
+        }
+    }
+    static func remove(_ chat: UUID) throws {
+        deleted.insert(chat); pending.removeAll { $0.0 == chat }; busy.remove(chat)
+        if workingChat == chat, let worker, worker.isRunning { kill(worker.processIdentifier, SIGCONT); worker.terminate() }
+        try queue.sync {
+            let directory = folder(chat)
+            if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
+        }
+    }
+    private static func next() {
+        guard worker == nil, busy.isEmpty else { return }
+        let executable = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/hey-pronounce")
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else { pending.removeAll(); return }
+        while !pending.isEmpty {
+            let (chat, id) = pending.removeFirst()
+            guard !deleted.contains(chat), FileManager.default.fileExists(atPath: folder(chat).appendingPathComponent(id.uuidString + ".json").path) else { continue }
+            let child = Process(); child.executableURL = executable; child.arguments = ["--chat", chat.uuidString, "analyze", id.uuidString]
+            #if HEY_BOSS_AUDIT
+            child.environment = ProcessInfo.processInfo.environment.merging(["HOME":ProcessInfo.processInfo.environment["HEY_PRONOUNCE_TEST_HOME"]!]) { _, value in value }
+            #endif
+            child.qualityOfService = .background
+            child.standardOutput = FileHandle.nullDevice; child.standardError = FileHandle.nullDevice
+            child.terminationHandler = { child in onMain {
+                guard worker === child else { return }
+                if child.terminationStatus != 0 { ReviewAudio.log.error("Pronunciation analysis failed for recording \(id.uuidString, privacy: .public)") }
+                worker = nil; workingChat = nil; next()
+            } }
+            do { try child.run(); worker = child; workingChat = chat; return }
+            catch { ReviewAudio.log.error("Pronunciation analyzer could not start: \(error.localizedDescription, privacy: .public)") }
+        }
+    }
+}
+
 // Local, bounded diagnostics: left is the active mic, right is the assistant mixer.
 // A slow disk may drop diagnostic frames; it must never delay the speech detector.
 final class ConversationRecording: @unchecked Sendable {
@@ -7889,12 +8031,17 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     // publishes word offsets or advances the document.
     private final class Passage {
         let utterance: AVSpeechUtterance
+        let pronunciation: Bool
         var buffers: [AVAudioPCMBuffer] = []
         var words: [(Int, NSRange)] = []
         var frames = 0
         var complete = false
         var deliver: ((AVAudioPCMBuffer?) -> Void)?
-        init(_ text: String) { utterance = AVSpeechUtterance(string: text) }
+        init(_ text: String, pronunciation: Bool) {
+            self.pronunciation = pronunciation
+            utterance = AVSpeechUtterance(string: text)
+            if pronunciation { utterance.voice = ConversationPronunciation.voice() }
+        }
         func append(_ buffer: AVAudioPCMBuffer) {
             frames += Int(buffer.frameLength)
             buffers.append(buffer)
@@ -7962,6 +8109,9 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         return result
     }
     private var passages: [Passage] = []
+    #if HEY_BOSS_AUDIT
+    var pronunciationVoices: [(Bool, String?)] { passages.map { ($0.pronunciation, $0.utterance.voice?.name) } }
+    #endif
     // Absolute PCM frame in the current passage. A route change can invalidate
     // AVAudioPlayerNode's timeline while another app has the device.
     private var playbackBase = 0, playedThrough = 0, scheduleGeneration = 0
@@ -8221,7 +8371,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
                 }
             }
         }
-        if let readerVoice {
+        if let readerVoice, !passage.pronunciation {
             readerVoice.generate(passage.utterance.speechString, audio: { [weak self] buffer, words, final in
                 guard let self, !self.stopped, self.rendering === passage else { return }
                 guard let buffer else {
@@ -8237,13 +8387,13 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
             })
         } else { systemVoice() }
     }
-    func speak(_ text: String, following: [String] = [], highlight: @escaping (NSRange) -> Void, finished: @escaping () -> Void) {
+    func speak(_ text: String, pronunciation: Bool = false, following: [(text: String, pronunciation: Bool)] = [], highlight: @escaping (NSRange) -> Void, finished: @escaping () -> Void) {
         guard !stopped else { return }
-        let window = [text] + following
-        if let first = passages.first, first.utterance.speechString != text {
+        let window = [(text: text, pronunciation: pronunciation)] + following
+        if let first = passages.first, first.utterance.speechString != text || first.pronunciation != pronunciation {
             passages.removeAll(); rendering = nil
         }
-        passages.append(contentsOf: window.dropFirst(passages.count).map(Passage.init))
+        passages.append(contentsOf: window.dropFirst(passages.count).map { Passage($0.text, pronunciation: $0.pronunciation) })
         let passage = passages[0]
         if phoneSession != nil {
             phoneGeneration += 1; phonePlayed = 0; phoneSent = 0; phonePassage = passage
@@ -9337,7 +9487,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var transcriptionTask: Task<Void, Never>?
     private var liveTranscript: LiveTranscript?
     private var finishingTranscript: LiveTranscript?
-    private var recordedClips: [(Data, LiveTranscript?, TimeInterval, AVAudioFormat)] = []
+    private var recordedClips: [(Data, LiveTranscript?, TimeInterval, AVAudioFormat, UUID)] = []
+    private var pronunciationRecording: UUID?
     private var transcripts: [String] = []
     // Wall-clock word endings, in the same clock as the selection gesture.
     private var wordEnds: [(time: TimeInterval, offset: Int)] = []
@@ -9356,7 +9507,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private let openingSentence = NLTokenizer(unit: .sentence)
     private var lastTextUpdate: TimeInterval = 0
     private var textFlush: Timer?
-    private var speech: [(label: ConversationText, span: NSRange, text: String)] = []
+    private var speech: [(label: ConversationText, span: NSRange, text: String, pronunciation: Bool)] = []
     private var narratedItems: [String: Int] = [:]
     private var reading = false, turnDone = false
     private var lit: (ConversationText, NSRange)?
@@ -9838,6 +9989,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             library.chats[i].title = title; library.chats[i].generatedTitle = true
         case "chat_archive", "chat_restore": library.chats[i].archived = action == "chat_archive"
         case "chat_delete":
+            try ConversationPronunciation.remove(id)
             let base = chatURL(id).deletingPathExtension(), root = base.deletingLastPathComponent()
             for path in ["json", "jsonl", "agent.json", "agent.jsonl"].map({ base.appendingPathExtension($0) }) +
                 [root.appending(path: "Media/" + id.uuidString), root.appending(path:"Attachments/" + id.uuidString), recordingsURL.appendingPathComponent(id.uuidString)] {
@@ -10412,7 +10564,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if !answering || turnDone { resumeQueued() }
             return
         }
-        if phase == .recording { recording = nil }
+        if phase == .recording { discardPendingSpeech() }
         interruptPlayback()
         phonePresentation = false
         input.stringValue = ""; respond(text)
@@ -10543,6 +10695,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 else { audio?.pause() }
             }
             // The detector sends the buffered opening frames immediately after began.
+            ConversationPronunciation.transcribing(selected, true)
             let onset = interruptionStarted
             liveTranscript = recognizer.map { LiveTranscript(recognizer: $0, contextualStrings: recognitionVocabulary) { [weak self] text in
                 guard let self, self.heldReply, self.interruptionStarted == onset, self.recording != nil, !text.isEmpty else { return }
@@ -10568,13 +10721,16 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): end=\(reason, privacy: .public) audioMs=\(samples.count / 32)")
         recording = nil; state(.decoding, reason == "duration limit" ? "Two-minute limit reached · Transcribing…" : "Transcribing…")
         liveTranscript?.input.finish()
-        recordedClips.append((samples, liveTranscript, Date().timeIntervalSince1970 - Double(samples.count) / 32000, format)); liveTranscript = nil
+        let start = Date().timeIntervalSince1970 - Double(samples.count) / 32000
+        let clip = ConversationPronunciation.retain(samples, chat: selected, start: start)
+        recordedClips.append((samples, liveTranscript, start, format, clip)); liveTranscript = nil
         transcribeNext()
     }
     private func transcribeNext() {
         guard transcriptionID == nil else { return }
         guard !recordedClips.isEmpty else {
             guard recording == nil else { return }
+            ConversationPronunciation.transcribing(selected, false)
             let ends = wordEnds; wordEnds.removeAll()
             let text = transcripts.joined(separator: "\n")
             transcripts.removeAll()
@@ -10602,13 +10758,19 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return
         }
         guard let recognizer else { stop("Dictation unavailable."); return }
-        let (samples, live, start, format) = recordedClips.removeFirst(), id = UUID()
+        let (samples, live, start, format, clip) = recordedClips.removeFirst(), id = UUID()
+        pronunciationRecording = clip
+        let chat = selected
         finishingTranscript = live
         transcriptionID = id
         var times: [(TimeInterval, Int)] = []
         let finish: (Result<String, Error>) -> Void = { [weak self] result in
             guard let self, self.transcriptionID == id else { return }
-            self.transcriptionID = nil; self.finishingTranscript = nil
+            self.transcriptionID = nil; self.finishingTranscript = nil; self.pronunciationRecording = nil
+            switch result {
+            case .success(let text): ConversationPronunciation.finish(clip, chat: chat, transcript: text, status: "complete")
+            case .failure: ConversationPronunciation.finish(clip, chat: chat, transcript: nil, status: "failed")
+            }
             self.timeout?.invalidate(); self.timeout = nil; self.decoding = nil
             switch result {
             case .failure(let error):
@@ -11016,12 +11178,17 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     // A generated URL or numeric identifier can repeat a digit across many passages.
                     if span.location < r.location {
                         let prefix = NSRange(location: span.location, length: r.location - span.location)
-                        speech.append((label, prefix, visible.substring(with: prefix)))
+                        speech.append((label, prefix, visible.substring(with: prefix), rendered.attribute(pronunciationAttribute, at: prefix.location, effectiveRange: nil) as? Bool == true))
                     }
                     let digit = visible.substring(with: NSRange(location: r.location, length: 1))
-                    speech.append((label, r, "\(digit) repeated \(r.length) times"))
+                    speech.append((label, r, "\(digit) repeated \(r.length) times", rendered.attribute(pronunciationAttribute, at: r.location, effectiveRange: nil) as? Bool == true))
                     offset = NSMaxRange(r); run = runs.next()?.range
-                } else { speech.append((label, span, item)) }
+                } else {
+                    rendered.enumerateAttribute(pronunciationAttribute, in: span) { value, range, _ in
+                        let text = visible.substring(with: range)
+                        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { speech.append((label, range, text, value as? Bool == true)) }
+                    }
+                }
             }
         }
         if follow { revealLatest() }
@@ -11063,7 +11230,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             let part = speech.removeFirst()
             reading = true; playingPassage = part.text; playingThrough = 0
             let speaksCount = part.text.utf16.count != part.span.length
-            audio.speak(part.text, following: speech.prefix(3).map(\.text), highlight: { [weak self] word in
+            audio.speak(part.text, pronunciation: part.pronunciation, following: speech.prefix(3).map { ($0.text, $0.pronunciation) }, highlight: { [weak self] word in
                 guard let self, NSMaxRange(word) <= part.text.utf16.count else { return }
                 if self.foreground, !self.phonePresentation, self.audio?.phoneSession == nil,
                    self.phase == .speaking, !self.playbackPaused { self.caption.display(part.text, word: word) }
@@ -11115,6 +11282,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private func startBridge(_ child: Process) throws {
         let stdin = Pipe(), stdout = Pipe()
         child.standardInput = stdin; child.standardOutput = stdout
+        var environment = child.environment ?? ProcessInfo.processInfo.environment
+        environment["HEY_PRONOUNCE_CHAT_ID"] = selected.uuidString
+        environment["PATH"] = FileManager.default.homeDirectoryForCurrentUser.path + "/.local/bin:" + (environment["PATH"] ?? "/usr/bin:/bin")
+        child.environment = environment
         try child.run(); process = child; writer = stdin.fileHandleForWriting
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let handle = stdout.fileHandleForReading
@@ -11327,7 +11498,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 } else { activities.append(activity); renderTool(activity) }
                 if isNew && kind == "ToolStarted", !quiet, audio != nil, t3Thread == nil {
                     let label = ConversationText(wrappingLabelWithString: description)
-                    speech.append((label, NSRange(location: 0, length: description.utf16.count), description)); playNext()
+                    speech.append((label, NSRange(location: 0, length: description.utf16.count), description, false)); playNext()
                 }
                 save(); return
             }
@@ -11570,6 +11741,13 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return id
     }
     private func discardPendingSpeech() {
+        if let clip = pronunciationRecording { ConversationPronunciation.finish(clip, chat: selected, transcript: nil, status: "cancelled"); pronunciationRecording = nil }
+        for clip in recordedClips { ConversationPronunciation.finish(clip.4, chat: selected, transcript: nil, status: "cancelled") }
+        if let samples = recording, !samples.isEmpty {
+            let clip = ConversationPronunciation.retain(samples, chat: selected, start: Date().timeIntervalSince1970 - Double(samples.count)/32000)
+            ConversationPronunciation.finish(clip, chat: selected, transcript: nil, status: "cancelled")
+        }
+        ConversationPronunciation.transcribing(selected, false)
         transcriptionID = nil; transcriptionTask?.cancel(); transcriptionTask = nil
         decoding?.cancel(); decoding = nil
         liveTranscript?.cancel(); liveTranscript = nil
@@ -11811,7 +11989,7 @@ final class SpokenReview {
         while following.count < 3, let next = Self.passage(in: document, from: offset) {
             following.append(document.substring(with: next)); offset = NSMaxRange(next)
         }
-        audio.speak(document.substring(with: range), following: following, highlight: { [weak self] relative in
+        audio.speak(document.substring(with: range), following: following.map { ($0, false) }, highlight: { [weak self] relative in
             guard let self, !self.holding, relative.location >= 0, NSMaxRange(relative) <= range.length else { return }
             self.word = NSRange(location: range.location + relative.location, length: relative.length)
             self.editor?.highlightReview(self.word)
