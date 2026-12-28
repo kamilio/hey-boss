@@ -268,7 +268,7 @@ async (page) => {
   await page.locator('#closeSettings').click();
   await page.evaluate(()=>{window.sessionMic=testMic;window.sessionContext=voice.ctx;window.sessionID=voice.id;});
   phase='recording';
-  exchangeVoice={chat,mine:true,voice:{phase,message:phase},muted,paused,canPause:false,passage:'',spoken:0};
+  exchangeVoice={chat,voiceStamp:1,mine:true,voice:{phase,message:phase},muted,paused,canPause:false,passage:'',spoken:0};
   const stateCount=requests.filter(a=>a==='state').length;
   await page.getByRole('button',{name:'Send voice message'}).waitFor();
   if(exchangeVoice || requests.filter(a=>a==='state').length!==stateCount)throw Error('Voice phase change required a separate state request');
@@ -395,7 +395,8 @@ async (page) => {
     dispatchEvent(new Event('offline'));
     for(let i=0;i<1560;i++)voice.mic.port.onmessage({data:new ArrayBuffer(5120)});
   });
-  await page.waitForFunction(()=>voice?.blocks.length>=12 && voice.blocks.every(b=>!b.frames));
+  // A retry can already have reloaded the head block. Verify its disk copy below.
+  await page.waitForFunction(()=>voice?.blocks.length>=12 && voice.blocks.slice(1).every(b=>!b.frames));
   const backlog=await page.evaluate(async()=>{
     if(voice.full || voice.input.length>=150 || !testMic.enabled || voice.ctx!==handoffContext ||
        !$('connection').textContent.includes('Recording'))throw Error('Long outage interrupted microphone capture');
