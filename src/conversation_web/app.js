@@ -258,6 +258,14 @@ function button(id, available, label, symbol) {
   }
   if(symbol)el.querySelector('use').setAttribute('href','#i-'+symbol);
 }
+const visibleImages=new IntersectionObserver(entries=>{
+  for(const {target,isIntersecting} of entries) {
+    if(!isIntersecting || !target.isConnected || !target.loadImage)continue;
+    visibleImages.unobserve(target);
+    void target.loadImage();
+    delete target.loadImage;
+  }
+});
 async function refresh() {
   const sequence = ++refreshCount;
   let s;
@@ -335,6 +343,7 @@ async function refresh() {
   $('approval').hidden = !s.approval;
   if (s.approval) text($('approval').querySelector('pre'),s.approval.text);
   if (s.messages) {
+    visibleImages.disconnect();
     $('empty').querySelector('h1').textContent = s.heading || 'Start a conversation';
     $('empty').querySelector('p').textContent = s.hint || '';
     $('draft').placeholder = s.placeholder || 'Message Hey Boss…';
@@ -364,13 +373,13 @@ async function refresh() {
       }
       for (const visual of s.visuals.filter(v=>v.at===at)) {
         const card=rowFor('image:'+visual.id,'figure');
-        if(card.firstChild)continue;
+        if(card.firstChild){if(card.loadImage)visibleImages.observe(card);continue;}
         card.className='visual-card';
         const b=document.createElement('button'), caption=document.createElement('figcaption');
         caption.textContent=visual.title || 'Diagram'; text(b,'Loading image…'); card.append(b,caption);
         const target=chat;
         const load=async()=>{b.disabled=true;try{
-          const r=await api('image',{chat:target,media:visual.id});
+          const r=await api('image',{chat:target,media:visual.id,preferSVG:true});
           if(!card.isConnected)return;
           const img=document.createElement('img'); img.alt=caption.textContent;
           img.src='data:image/'+(r.svg ? 'svg+xml' : 'png')+';base64,'+(r.svg || r.png);
@@ -380,8 +389,9 @@ async function refresh() {
           b.onclick=()=>openVisual(img); b.disabled=false;
           if(followImage)timeline.scrollTop=timeline.scrollHeight;
         }catch(e){text(b,'Image unavailable · retry');b.disabled=false;b.onclick=load;}};
-        // The card is inserted into the transcript below before the request resolves.
-        void load();
+        // Avoid decoding earlier diagrams on the Mac while opening the latest messages.
+        card.loadImage=load;
+        visibleImages.observe(card);
       }
     };
     inserts(s.start);

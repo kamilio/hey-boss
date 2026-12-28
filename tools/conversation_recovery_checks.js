@@ -10,6 +10,7 @@ async page => {
   let chat = chatA, failed = false, denySend = true, sends = 0, revision = 1, polls = 0, lists = 0;
   const messages = new Map([[chatA, []], [chatB, []]]);
   const tools=[], visuals=[];
+  const requestedImages=[];
   let sendAccepted, delayedReply;
   await page.route(origin+'/api', async route => {
     const p = route.request().postDataJSON(), r = {status:'ok'};
@@ -22,6 +23,8 @@ async page => {
       if (p.revision!==revision || p.chat!==chat)
         Object.assign(r,{heading:'Start a conversation',messages:messages.get(chat).slice(start,end),tools,visuals});
     } else if (p.action === 'image') {
+      requestedImages.push(p.media);
+      if(!p.preferSVG)throw Error('Browser requested redundant diagram rasterization');
       const image=await page.request.get(origin+'/brand.png');
       r.png=(await image.body()).toString('base64');
       r.svg=await page.evaluate(svg=>btoa(svg),'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600"><rect x="40" y="40" width="720" height="520" fill="#40b9aa"/><text x="80" y="300" font-size="48">Phone diagram</text></svg>');
@@ -124,6 +127,11 @@ async page => {
   if(!await page.evaluate(()=>document.querySelector('#messages details').open && !!document.querySelector('#messages img') &&
       document.activeElement===document.querySelector('#messages summary'))) throw Error('Transcript updates closed open content or displaced keyboard focus');
   messages.get(chat).push(...Array.from({length:80},(_,i)=>({speaker:'You',text:'Message '+i}))); revision++;
+  visuals.push({at:messages.get(chat).length-48,id:'older',title:'Older diagram'});
+  await page.waitForFunction(r=>rendered===r,revision);
+  if(requestedImages.includes('older'))throw Error('Opening the latest messages loaded an offscreen diagram');
+  await page.getByText('Older diagram',{exact:true}).scrollIntoViewIfNeeded();
+  await page.getByRole('img',{name:'Older diagram'}).waitFor();
   await page.getByRole('button',{name:'Earlier messages'}).click();
   await page.getByRole('button',{name:'Back to latest'}).waitFor();
   const position=await page.locator('#timeline').evaluate(el=>{el.scrollTop=160;return el.scrollTop;});

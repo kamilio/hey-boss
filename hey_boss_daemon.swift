@@ -52,6 +52,7 @@ struct PhoneRequest: Codable {
     let generation, played, received, revision, before, input: Int?
     let playbackMilliseconds: Int?
     let media: UUID?
+    let preferSVG: Bool?
     let duplex, keepRecording: Bool?
     let file: ConversationFile?
     let data: String?
@@ -10151,6 +10152,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         if p.action == "image", p.chat == selected, let id = p.media, let visual = visuals.first(where: { $0.id == id }) {
             let bytes = try Data(contentsOf: visualDirectory.appendingPathComponent(id.uuidString))
+            if visual.kind != "Image", p.preferSVG == true { return ["svg":bytes.base64EncodedString()] }
             guard let image = NSImage(data: bytes), let tiff = image.tiffRepresentation,
                   let png = NSBitmapImageRep(data:tiff)?.representation(using:.png,properties:[:]) else { throw StorageError(description:"Image unavailable.") }
             var result = ["png":png.base64EncodedString()]
@@ -14039,7 +14041,7 @@ struct Daemon {
                     } else if ["chat_phone", "chat_exec", "chat_list", "chat_sessions", "chat_stop", "chat_read", "chat_rename", "chat_delete", "chat_archive", "chat_restore", "conversation_start", "conversation_context", "conversation_status", "conversation_control", "conversation_pause", "conversation_resume"].contains(request.command) {
                         var request = request
                         var pid: pid_t = 0, length = socklen_t(MemoryLayout<pid_t>.size)
-                        if getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 { request.control_source = NSRunningApplication(processIdentifier: pid)?.localizedName }
+                        if request.command == "conversation_control", getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 { request.control_source = NSRunningApplication(processIdentifier: pid)?.localizedName }
                         DesktopApplication.chats.forward(request, reply)
                     } else if request.command == "selection_notice" || request.command == "selection_insert" {
                         if request.command == "selection_insert" || request.selection_chat != nil { DesktopApplication.chats.forward(request, reply) }

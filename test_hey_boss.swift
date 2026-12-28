@@ -6198,6 +6198,8 @@ func auditPhonePresentation(_ path: String) throws {
         let image = try call(chat, "image", ["chat":state["chat"]!, "media":images.last!["id"]!])
         precondition(image["svg"] as? String == svg && !(image["png"] as! String).isEmpty,
                      "Keep the full chart available to the phone")
+        let vector = try call(chat, "image", ["chat":state["chat"]!, "media":images.last!["id"]!, "preferSVG":true])
+        precondition(vector["svg"] as? String == svg && vector["png"] == nil)
         precondition(desktop.caption.imagePanel.isVisible && desktop.caption.isVisible,
                      "Phone activity must not dismiss another desktop conversation's panels")
     }
