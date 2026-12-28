@@ -28,7 +28,10 @@ async (page) => {
     const r = {status:"ok"};
     if (p.action === "list") r.chats=[{id:firstChat,title:"Current chat"},{id:secondChat,title:"Second chat"}];
     if (p.action === 'open') {chat=p.chat;phase='listening';r.chat=chat;}
-    if (p.action === "start") { active = true; r.duplex=p.duplex; r.inputAcknowledged=true; inputAcknowledged=0; }
+    if (p.action === "start") {
+      if(!p.keepRecording)throw Error('Voice did not request retention during outages');
+      active = true; r.duplex=p.duplex; r.inputAcknowledged=true; inputAcknowledged=0;
+    }
     if (active && p.action === "state" && failStartPoll) {
       failStartPoll = false;
       return route.fulfill({status:503,body:''});
@@ -315,6 +318,27 @@ async (page) => {
   if(exchangesAfterLoss[0].received!==lost.received || requests.includes('stop'))throw Error('Lost exchange reply skipped or replayed buffered audio');
   await page.waitForFunction(()=>voice.input.length<3);
   if(frames.some((n,i)=>n!==i+1))throw Error('Reconnect lost or duplicated microphone audio');
+  // Inject more than two minutes of actual worklet-sized frames without
+  // waiting in real time. Preserve the live microphone and exercise disk I/O.
+  offline=true;
+  await page.evaluate(()=>{
+    dispatchEvent(new Event('offline'));
+    for(let i=0;i<1560;i++)voice.mic.port.onmessage({data:new ArrayBuffer(5120)});
+  });
+  await page.waitForFunction(()=>voice?.blocks.length>=12 && voice.blocks.every(b=>!b.frames));
+  const backlog=await page.evaluate(async()=>{
+    if(voice.full || voice.input.length>=150 || !testMic.enabled || voice.ctx!==handoffContext ||
+       !$('connection').textContent.includes('Recording'))throw Error('Long outage interrupted microphone capture');
+    const id=voice.blocks[0].id;
+    if((await fileStore('get',id)).frames.length!==120)throw Error('Missing buffered audio');
+    return {id,count:micPackets};
+  });
+  offline=false;
+  await page.evaluate(()=>dispatchEvent(new Event('online')));
+  await page.waitForFunction(()=>voice && !voice.blocks.length && voice.input.length<3,null,{timeout:60000});
+  if(frames.length<backlog.count || frames.some((n,i)=>n!==i+1) || requests.includes('stop') ||
+     await page.evaluate(async id=>!!(await fileStore('get',id)),backlog.id))
+    throw Error('Long outage lost, duplicated or retained delivered capture');
   await page.evaluate(()=>{delete window.handoffContext;delete window.handoffMic;});
   continuous=false;
   await page.waitForFunction(()=>voice.gen===1 && voice.played===1600);

@@ -96,10 +96,13 @@ function queued() {
 function connection() {
   modelSettings();
   text($('connectionRoute'),connected ? route : 'Reconnecting');
-  $('connectionStatus').hidden=connected!==false && !voice?.disconnected;
-  text($('connection'), voice?.interrupted ? 'Audio paused' : voice?.disconnected ? 'Voice reconnecting…' : connected===false ? 'Offline · messages saved on this device' : '');
+  const buffered=voice && (voice.blocks.length || voice.input.length>12);
+  const capture=voice?.full ? 'Storage full · recording paused' : voice?.interrupted || voice?.track.getAudioTracks()[0]?.muted ? 'Audio paused' :
+    voice?.muted ? 'Muted' : 'Recording';
+  $('connectionStatus').hidden=connected!==false && !voice?.disconnected && !voice?.full;
+  text($('connection'), voice?.full ? capture : voice?.disconnected ? capture+' · reconnecting…' : connected===false ? 'Offline · messages saved on this device' : '');
   if(voice?.disconnected) {
-    text($('status'),voice.interrupted ? 'Paused' : 'Disconnected'); text($('voice-label'),voice.interrupted?'Resume':'');
+    text($('status'),voice.interrupted ? 'Paused' : 'Disconnected'); text($('voice-label'),voice.interrupted?'Resume':capture);
     $('talk').ariaLabel=voice.interrupted ? 'Resume voice' : 'Reconnecting'; $('talk').dataset.phase='disconnected';
     $('end').hidden=false;
   }
@@ -121,7 +124,8 @@ function connection() {
   $('statusBadge').toggleAttribute('data-alert',connected===false || !!voice?.disconnected || !!snapshot?.voice.approval);
   $('statusBadge').toggleAttribute('data-idle',phase==='idle');
   $('statusBadge').title=$('status').textContent; $('talk').title=$('status').textContent+' · '+$('talk').ariaLabel;
-  text($('pocketStatus'),voice?.disconnected ? 'Disconnected · reconnecting' : voice && !voice.wake ? 'Screen wake lock unavailable · check Low Power Mode' : snapshot?.voice.message || 'Voice stays on');
+  text($('pocketStatus'),voice?.disconnected ? $('connection').textContent : voice && !voice.wake ? 'Screen wake lock unavailable · check Low Power Mode' : snapshot?.voice.message || 'Voice stays on');
+  if(voice && !voice.disconnected && buffered && !voice.muted)text($('voice-label'),voice.full ? 'Paused' : 'Catching up…');
 }
 function outbox() {
   const list=$('outbox'), old=new Map(Array.from(list.children,el=>[el.key,el]));
@@ -423,6 +427,7 @@ async function refresh() {
 function cleanup(v) {
   if (!v || v.closed) return;
   v.closed = true; clearTimeout(v.timer);
+  clearCapture(v);
   if(navigator.audioSession)navigator.audioSession.type='auto';
   v.track?.getTracks().forEach(t => { t.onended=null; t.stop(); });
   for (const node of v.nodes) { try { node.stop(); } catch {} }
@@ -477,8 +482,28 @@ function position(v) {
   }
   v.segments = v.segments.filter(s => s.offset+s.length > v.played);
 }
+function clearCapture(v) {
+  v.input.length=0; v.packet=null; v.full=false;
+  for(const block of v.blocks)void block.saved.then(()=>fileStore('delete',block.id)).catch(()=>{});
+  v.blocks.length=0;
+}
+// Keep short stalls in RAM. Spill older audio in ordered 9.6 s blocks.
+// A block stays on disk until its last packet is acknowledged by this session.
+function captureFrame(v,frame) {
+  v.input.push(frame);
+  if(v.input.length<150)return;
+  const block={id:[v.id,++v.blockNumber],frames:v.input.splice(0,120)};
+  v.blocks.push(block);
+  block.saved=fileStore('put',{id:block.id,frames:block.frames}).then(()=>{
+    block.frames=null;
+  },()=>{
+    if(!v.blocks.includes(block))return;
+    // Retain the failed write in memory. Resume as soon as it drains.
+    block.failed=true;v.full=true;v.mic.port.postMessage(true);connection();
+  });
+}
 function resetVoiceChat(v) {
-  v.epoch++; v.input.length=0; v.packet=null; v.mic.port.postMessage(true);
+  v.epoch++; clearCapture(v); v.mic.port.postMessage(true);
   for(const node of v.nodes) { try { node.stop(); } catch {} }
   v.nodes.clear(); v.segments=[]; v.gen=-1; v.played=v.received=0; v.end=v.ctx.currentTime;
   v.muted=true;
@@ -546,12 +571,23 @@ async function pump(v) {
   try {
     if(v.switching)return;
     if (v.ctx.state !== 'running') { v.interrupted=true; disconnect(v);connection();delay=1000;return; }
-    if (v.muted) v.lastCapture = performance.now();
+    if (v.muted || v.full || v.disconnected) v.lastCapture = performance.now();
     else if (performance.now()-v.lastCapture > 8000) throw Error('No microphone audio. Tap Start voice to reconnect.');
     position(v);
     // Retain each numbered packet until acknowledged, including lost replies.
-    if(!v.packet && v.input.length) {
-      const chunks=v.input.splice(0,v.batch), bytes=new Uint8Array(chunks.length*5120);
+    const block=v.blocks[0];
+    if(!v.packet && (block || v.input.length)) {
+      if(block) {
+        await block.saved;
+        if(v.closed || v.blocks[0]!==block)return;
+        if(!block.frames) {
+          const stored=await fileStore('get',block.id).catch(()=>null);
+          if(v.closed || v.blocks[0]!==block)return;
+          if(!stored){delay=1000;notice(Error('Cannot read buffered speech. Retrying…'));return;}
+          block.frames=stored.frames;
+        }
+      }
+      const chunks=(block?.frames || v.input).splice(0,v.batch), bytes=new Uint8Array(chunks.length*5120);
       chunks.forEach((c,i)=>bytes.set(new Uint8Array(c),i*5120));
       let binary="";
       for(let i=0;i<bytes.length;i+=4096)binary+=String.fromCharCode(...bytes.subarray(i,i+4096));
@@ -561,15 +597,24 @@ async function pump(v) {
     const epoch=v.epoch;
     const r = await api('exchange',{session:v.id,generation:v.gen,played:v.played,received:v.received,playbackMilliseconds:1500,
       ...packet});
-    if(packet && r.input===packet.input && v.packet===packet)v.packet=null;
+    if(packet && r.input===packet.input && v.packet===packet) {
+      v.packet=null;
+      if(block && block===v.blocks[0] && block.frames?.length===0) {
+        v.blocks.shift();
+        if(!block.failed)void fileStore('delete',block.id).catch(()=>{});
+        if(v.full && !v.blocks.some(b=>b.failed)) {
+          v.full=false;v.lastCapture=performance.now();v.mic.port.postMessage(v.muted);
+        }
+      }
+    }
     if (!v.closed && epoch===v.epoch) {
       v.disconnected=false; v.interrupted=false; v.setMuted(!!snapshot?.muted); connected=true; connection();
       play(v,r);
-      delay = v.packet ? 65 : v.input.length >= 3 || (r.pcm && v.received-r.offset>r.rate*.08 && v.end-v.ctx.currentTime<1) ? 0 : snapshot?.voice.listeningPaused && !v.segments.length ? 450 : 65;
+      delay = v.packet ? 65 : v.blocks.length || v.input.length >= 3 || (r.pcm && v.received-r.offset>r.rate*.08 && v.end-v.ctx.currentTime<1) ? 0 : snapshot?.voice.listeningPaused && !v.segments.length ? 450 : 65;
     }
   } catch(e) {
     if (!v.closed) {
-      if(e.retryable) { disconnect(v); delay=v.end>v.ctx.currentTime ? 120 : 1000; }
+      if(e.retryable || $('pair').open) { disconnect(v); delay=v.end>v.ctx.currentTime ? 120 : 1000; }
       else { stop(v).catch(()=>{}); notice(e); }
     }
   } finally {
@@ -584,7 +629,7 @@ async function start() {
   $('notice').textContent = '';
   if (!navigator.mediaDevices?.getUserMedia) throw Error('Open the trusted HTTPS address in Safari to use the microphone.');
   if(navigator.audioSession)navigator.audioSession.type='play-and-record';
-  const ctx = new AudioContext(), v = {ctx,id:crypto.randomUUID(),nodes:new Set(),segments:[],input:[],inputSequence:0,packet:null,gen:-1,played:0,received:0,end:0,epoch:0};
+  const ctx = new AudioContext(), v = {ctx,id:crypto.randomUUID(),nodes:new Set(),segments:[],input:[],blocks:[],blockNumber:0,inputSequence:0,packet:null,gen:-1,played:0,received:0,end:0,epoch:0};
   starting = v; $('talk').disabled = true; button('end',true,'Cancel voice start');
   $('talk').dataset.phase='starting'; $('talk').ariaLabel='Starting voice';
   try {
@@ -609,16 +654,14 @@ async function start() {
       muted ||= v.switching || v.pendingMute;
       if (v.muted === !!muted) return;
       v.muted = !!muted; mic.port.postMessage(v.muted);
-      if (muted) { v.input.length=0; v.packet=null; heights.fill(4); drawMeter(); }
+      if (muted) { clearCapture(v); heights.fill(4); drawMeter(); }
       else v.lastCapture=performance.now();
     };
     mic.port.onmessage = e => {
       if (voice !== v || v.muted) return;
       if(e.data.byteLength!==5120) {void stop(v).catch(()=>{});notice(Error('Voice updated. Reload this page and start voice again.'));return;}
       v.lastCapture = performance.now();
-      // Two minutes at 16 kHz duplex is under 8 MB; never silently drop speech.
-      if(v.input.length>=1500) {void stop(v).catch(()=>{});notice(Error('The connection was unavailable for two minutes. Voice stopped.'));return;}
-      v.input.push(e.data);
+      captureFrame(v,e.data);
       if (!['listening','recording'].includes($('talk').dataset.phase)) return;
       const pcm = new Int16Array(e.data);
       let sum = 0;
@@ -630,7 +673,7 @@ async function start() {
     await finishStop();
     if(v.closed)return;
     sessionStorage.setItem('conversation-voice',v.id);
-    const ready=await api('start',{session:v.id,chat:selected,duplex:true});
+    const ready=await api('start',{session:v.id,chat:selected,duplex:true,keepRecording:true});
     if(!ready.duplex || !ready.inputAcknowledged)throw Error('Update Hey Boss on your Mac to use this version of voice.');
     if (v.closed) { stopping=v.id; await finishStop(); return; }
     v.batch=ready.inputBytes>=30720 ? 6 : 3;
