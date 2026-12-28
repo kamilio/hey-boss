@@ -492,7 +492,9 @@ pub(super) fn run(
         println!("{key}");
         return Ok(());
     }
-    let host = fs::read_to_string(web.join("host"))?;
+    let managed = web.join("https");
+    let tls = if managed.try_exists()? { &managed } else { &web };
+    let host = fs::read_to_string(tls.join("host"))?;
     if copy_link {
         copy_to_clipboard(format!("https://{}/#pair={key}", host.trim()).as_bytes())?;
         println!("Sign-in link copied. Paste it into Safari on your iPhone.");
@@ -526,8 +528,8 @@ pub(super) fn run(
     let server = Server::from_listener_filtered(
         std::net::TcpListener::from(listener),
         Some(SslConfig {
-            certificate: fs::read(web.join("server.pem"))?,
-            private_key: fs::read(web.join("server.key"))?,
+            certificate: fs::read(tls.join("server.pem"))?,
+            private_key: fs::read(tls.join("server.key"))?,
         }),
         private_peer,
     )

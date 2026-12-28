@@ -259,7 +259,7 @@ pub(super) struct Enrollment {
     db: Mutex<rusqlite::Connection>,
     provisioning: PathBuf,
     backend_url: String,
-    ca_certificate: String,
+    ca_certificate: Option<String>,
 }
 impl Enrollment {
     pub(super) fn open(web: &Path, host: &str) -> io::Result<Option<Self>> {
@@ -278,17 +278,21 @@ impl Enrollment {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let db = rusqlite::Connection::open(path).map_err(io::Error::other)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS devices (public_key TEXT PRIMARY KEY, address TEXT NOT NULL UNIQUE, token TEXT NOT NULL UNIQUE)").map_err(io::Error::other)?;
-        let ca = fs::read(web.join("Hey Boss Wi-Fi.cer"))?;
-        let encoded = STANDARD.encode(ca);
-        let ca_certificate = format!(
-            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
-            encoded
-                .as_bytes()
-                .chunks(64)
-                .map(|s| std::str::from_utf8(s).unwrap())
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
+        let ca_certificate = if web.join("https").try_exists()? {
+            None
+        } else {
+            let ca = fs::read(web.join("Hey Boss Wi-Fi.cer"))?;
+            let encoded = STANDARD.encode(ca);
+            Some(format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                encoded
+                    .as_bytes()
+                    .chunks(64)
+                    .map(|s| std::str::from_utf8(s).unwrap())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ))
+        };
         Ok(Some(Self {
             config,
             db: Mutex::new(db),
@@ -429,7 +433,10 @@ impl Enrollment {
         if !router.peers.iter().any(|(peer, _)| peer == key) {
             add(key, address)?;
         }
-        let mut profile = json!({"public_key":key,"bridge_url":self.config.bridge_url,"router_public_key":router.public_key,"tunnel_address":address,"backend_address":self.config.backend_address,"backend_url":self.backend_url,"ca_certificate":self.ca_certificate,"token":token});
+        let mut profile = json!({"public_key":key,"bridge_url":self.config.bridge_url,"router_public_key":router.public_key,"tunnel_address":address,"backend_address":self.config.backend_address,"backend_url":self.backend_url,"token":token});
+        if let Some(ca) = &self.ca_certificate {
+            profile["ca_certificate"] = json!(ca);
+        }
         if let Some(local) = &self.config.local_url {
             profile["local_url"] = json!(local);
         }
@@ -508,6 +515,21 @@ mod tests {
             key(1)
         ))
         .unwrap()
+    }
+    #[test]
+    fn managed_https_omits_legacy_private_root() {
+        let (dir, old) = fixture();
+        let router = router("");
+        let make = |e: &Enrollment| e.enroll_with(&key(2), &router, |_, _| Ok(())).unwrap();
+        assert!(make(&old)["ca_certificate"].is_string());
+        drop(old);
+        fs::create_dir(dir.path().join("https")).unwrap();
+        let new = Enrollment::open(dir.path(), "chat.example.com:4785")
+            .unwrap()
+            .unwrap();
+        let profile = make(&new);
+        assert_eq!(profile["backend_url"], "https://chat.example.com:4785/");
+        assert!(profile.get("ca_certificate").is_none());
     }
     #[test]
     fn revocation_survives_router_failure_restart_and_reenrollment() {

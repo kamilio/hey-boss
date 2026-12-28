@@ -5,8 +5,19 @@ umask 077
 binary=$1
 state=$(cat "$(dirname "$binary")/hey-boss.state")
 web="$state/conversation-web"
-host="$(scutil --get LocalHostName).local"
 mkdir -p "$web"
+if test -e "$web/https"; then
+  tls="$web/https"
+  authority=$(cat "$tls/host")
+  host=${authority%:4785}
+  [[ "$authority" == "$host:4785" && "$host" =~ ^[A-Za-z0-9.-]+$ ]] || exit 1
+  openssl x509 -in "$tls/server.pem" -checkend 0 -noout
+  cert=$(openssl x509 -in "$tls/server.pem" -pubkey -noout)
+  key=$(openssl pkey -in "$tls/server.key" -passin pass: -pubout)
+  test "$cert" = "$key"
+  security verify-cert -p ssl -n "$host" -c "$tls/server.pem"
+else
+host="$(scutil --get LocalHostName).local"
 if ! test -s "$web/server.pem" || ! test -s "$web/server.key" || ! test -s "$web/Hey Boss Wi-Fi.cer" || ! grep -Fqx "$host:4785" "$web/host" || ! openssl x509 -in "$web/server.pem" -checkend 86400 -noout >/dev/null; then
   stage=$(mktemp -d "$web/setup.XXXXXX")
   trap 'rm -rf "$stage"' EXIT
@@ -34,6 +45,7 @@ EXT
 fi
 # Trust only this server certificate locally. Chrome rejects hostname-constrained CA trust.
 security add-trusted-cert -r trustAsRoot -p ssl -k "$HOME/Library/Keychains/login.keychain-db" "$web/server.pem"
+fi
 test -s "$web/pairing-code" || openssl rand -hex 16 >"$web/pairing-code"
 label=local.hey-boss.conversation-web
 plist="$HOME/Library/LaunchAgents/$label.plist"
@@ -51,6 +63,6 @@ mv "$web/service.plist" "$plist"
 launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$plist"
 echo "Safari: https://$host:4785/"
-echo "AirDrop certificate: $web/Hey Boss Wi-Fi.cer"
+test -e "$web/https" || echo "AirDrop certificate: $web/Hey Boss Wi-Fi.cer"
 echo "Copy sign-in link: hey-boss chat web --copy-link"
 echo "Pairing code: hey-boss chat web --pairing-code"

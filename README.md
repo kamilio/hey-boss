@@ -452,6 +452,13 @@ for the PWA. A private DNS record and DNS-based certificate validation can
 keep the site entirely on the LAN. The Mac's self-signed local address alone
 cannot bootstrap an iPhone service worker without device trust settings.
 
+Before installation, put the DNS-validated certificate chain in
+`~/Library/Application Support/hey-boss/conversation-web/https/server.pem`,
+its matching unencrypted PKCS#8 key in `server.key` (mode 600), and the LAN
+name with port (for example `chat.example.com:4785`) in `host` alongside it.
+Keep that directory private. Run `hey-boss chat web --install` after renewal.
+Setup checks the hostname and key and leaves the managed files intact.
+
 Keep router WAN ports closed. Run the [bridge](packages/hey-tunnel/README.md#configure)
 on loopback on the home network, targeting the router's private WireGuard
 address. Forward only the relay's WebSocket path to the bridge over a
