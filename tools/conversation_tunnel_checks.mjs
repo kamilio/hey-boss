@@ -132,13 +132,17 @@ try {
           };
         });
         const module=await import('/transport.js#retired');
-        const original=window.WebSocket;
-        let opened=false;
+        const original=window.WebSocket,fetch=window.fetch;
+        let opened=false,probed=false;
+        window.fetch=(url,options)=>{
+          if(url==='/health'){probed=true;return Promise.reject(Error('Offline'));}
+          return fetch(url,options);
+        };
         window.WebSocket=class { constructor(){opened=true;throw Error('Retired endpoint');} };
         try {
           const response=await module.request('/api',{method:'POST',body:'{"action":"state"}'});
-          if(response.status!==403 || opened)throw Error('Retired IP profile bypassed local pairing');
-        } finally {window.WebSocket=original;}
+          if(response.status!==403 || opened || probed)throw Error('Retired IP profile bypassed local pairing');
+        } finally {window.WebSocket=original;window.fetch=fetch;}
       });
       const pair=async(code)=>{await page.getByLabel('Pairing code',{exact:true}).fill(code);await page.getByRole('button',{name:'Connect',exact:true}).click();};
       const enrolled=async page=>{
