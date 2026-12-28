@@ -4,7 +4,7 @@ import UIKit
 final class ConversationUITests: XCTestCase {
     let app = XCUIApplication()
     func shot(_ name: String) {
-        let attachment = XCTAttachment(screenshot: app.screenshot()); attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
+        let attachment = XCTAttachment(screenshot: XCUIDevice.shared.screenshot()); attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
         // Keep each checkpoint visible in the requested 3 fps recording review.
         Thread.sleep(forTimeInterval: 0.75)
     }
@@ -125,6 +125,8 @@ final class ConversationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Connection settings"].isHittable)
         shot("16-large-text")
         XCUIDevice.shared.orientation = .landscapeLeft
+        let rotated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in self.app.frame.width > self.app.frame.height }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 5), .completed)
         XCTAssertTrue(app.buttons["startVoice"].isHittable)
         XCTAssertTrue(app.buttons["Connection settings"].isHittable)
         shot("17-large-text-landscape")
