@@ -6569,6 +6569,9 @@ func auditInterruptedChat(_ root: String) {
     precondition(voice.player.isPlaying && voice.player.volume < 0.3 && chat.phase == .recording,
                  "Speech onset should lower the explanation, not stop it")
     chat.receive(.pcm(Data(count: 32000)))
+    precondition(voice.player.isPlaying, "Buffered preroll must not count as sustained live speech")
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 1.05))
+    chat.receive(.pcm(Data(count: 640)))
     precondition(!voice.player.isPlaying, "Sustained speech must stop playback without waiting for transcription")
     chat.receive(.ended)
     wait("noise decoded") { chat.phase != .decoding }
@@ -6588,6 +6591,8 @@ func auditInterruptedChat(_ root: String) {
     precondition(!VoiceConversation.acknowledgment("Okay", during: "Please confirm the deployment"))
     precondition(!VoiceConversation.acknowledgment("Yeah", during: "Which option should we use"))
     precondition(VoiceConversation.acknowledgment("Mm-hmm", during: answer))
+    precondition(VoiceConversation.acknowledgment("Yeah, exactly", during: answer))
+    precondition(VoiceConversation.acknowledgment("Exactly", during: answer))
     precondition(!VoiceConversation.acknowledgment("Okay, wait.", during: answer))
     chat.receive(.candidate)
     for name in ["first", "second"] {
@@ -6906,7 +6911,7 @@ func auditConversation(_ root: String) {
     ui.receive(.candidate)
     precondition(audio.player.isPlaying && ui.recording == nil, "Tentative noise must leave playback alone")
     feed("second", finishManually: true)
-    wait("speech interrupts playback") { ui.phase == .recording }
+    wait("speech interrupts playback") { ui.phase == .recording && !audio.player.isPlaying }
     precondition(!audio.player.isPlaying && ui.audio === audio, "Pause while the interruption is being verified")
     wait("remembered spoken reply") { ui.phase == .speaking && audio.player.isPlaying }
     precondition(ui.rows[ui.rows.count - 2].stringValue.localizedCaseInsensitiveContains("which fruit"), "Keep the opening words of an interruption")

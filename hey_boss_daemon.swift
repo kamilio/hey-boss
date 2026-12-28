@@ -9288,6 +9288,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var heldReply = false
     private var interruptionPassage = ""
     private var interruptionAcknowledged = false
+    private var interruptionStarted = 0.0
     private var transcriptionTask: Task<Void, Never>?
     private var liveTranscript: LiveTranscript?
     private var finishingTranscript: LiveTranscript?
@@ -10490,6 +10491,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if answering {
                 interruptionPassage = reading ? playingPassage : ""
                 interruptionAcknowledged = false
+                interruptionStarted = ProcessInfo.processInfo.systemUptime
                 heldReply = true
                 if reading && Self.acknowledgment("yeah", during: interruptionPassage) { audio?.duck(true) }
                 else { audio?.pause() }
@@ -10498,13 +10500,14 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             liveTranscript = recognizer.map { LiveTranscript(recognizer: $0, contextualStrings: recognitionVocabulary) { [weak self] text in
                 guard let self, self.heldReply, self.recording != nil, !text.isEmpty else { return }
                 self.interruptionAcknowledged = Self.acknowledgment(text, during: self.interruptionPassage)
-                if !self.interruptionAcknowledged { self.audio?.pause() }
+                if self.interruptionAcknowledged { self.audio?.duck(false); self.audio?.resume(); self.playNext() }
+                else { self.audio?.pause() }
             } }
             recording = Data(); state(.recording, "Pause or click the voice bubble to send · Esc to cancel")
         case .pcm(let pcm) where phase == .recording:
             recording!.append(pcm); meter.capture(pcm)
             // Long speech takes the floor even if recognition has not produced words yet.
-            if heldReply && !interruptionAcknowledged && recording!.count >= 32000 { audio?.pause() }
+            if heldReply && !interruptionAcknowledged && ProcessInfo.processInfo.systemUptime - interruptionStarted >= 1 { audio?.pause() }
             if let liveTranscript, let format = audio?.format, let buffer = try? recordedBuffer(pcm, format: format) {
                 liveTranscript.input.yield(AnalyzerInput(buffer: buffer))
             }
@@ -10604,7 +10607,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     // an explanation; any additional words (including a correction) take the floor.
     static func acknowledgment(_ text: String, during passage: String) -> Bool {
         let words = text.lowercased().split(whereSeparator: { !$0.isLetter }).joined(separator: " ")
-        guard ["mm hmm", "mhm", "mmhmm", "uh huh", "yeah", "yep", "right", "okay", "ok"].contains(words),
+        guard ["mm hmm", "mhm", "mmhmm", "uh huh", "yeah", "yeah exactly", "exactly", "yep", "right", "okay", "ok"].contains(words),
               !passage.isEmpty, !passage.contains("?") else { return false }
         let opening = passage.lowercased().split(whereSeparator: { !$0.isLetter }).prefix(3).joined(separator: " ") + " "
         return !["what", "which", "who", "where", "when", "why", "how",
@@ -10996,7 +10999,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         label.paintWord(styled)
     }
     private func playNext() {
-        guard pauseID == nil, !reading, (!heldReply || audio?.isDucked == true), !playbackPaused else { return }
+        guard pauseID == nil, !reading, (!heldReply || interruptionAcknowledged || audio?.isDucked == true), !playbackPaused else { return }
         if let audio, !speech.isEmpty {
             let part = speech.removeFirst()
             reading = true; playingPassage = part.text; playingThrough = 0
