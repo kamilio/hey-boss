@@ -46,7 +46,7 @@ connection. Restart after renewing the bridge's certificate. Without TLS,
 listeners must be on loopback. To use your existing HTTPS server instead:
 
 ```sh
-hey-tunnel --router-endpoint 203.0.113.10:51820 --origin https://app.example.com
+hey-tunnel --router-endpoint 203.0.113.10:51820 --origin https://app.example.com --proxy-limits
 ```
 
 Proxy `wss://app.example.com/tunnel` to `http://127.0.0.1:8787/tunnel`, preserving
@@ -59,8 +59,9 @@ Each source IP can open ten connections per ten seconds, with eight active at
 once. A connection must receive the router's WireGuard handshake response within
 ten seconds; unauthenticated connections can forward at most four handshake
 attempts and no data packets. Pings cannot extend that authentication deadline.
-Behind a reverse proxy, these limits apply to the proxy's address; enforce
-per-client limits at that proxy too.
+Behind a reverse proxy, enforce those per-client limits at the proxy and use
+`--proxy-limits` to avoid combining all clients into the loopback address's bucket.
+This option requires a loopback listener; global and handshake limits remain active.
 
 The client generates and saves its identity in IndexedDB, atomically across
 tabs. Reloading reuses it; storage errors never silently rotate the key. Do not

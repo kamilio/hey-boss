@@ -11,6 +11,40 @@ use tokio_tungstenite::{
 };
 
 #[tokio::test]
+async fn proxy_limits_require_loopback_and_do_not_combine_clients() {
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    assert!(
+        hey_tunnel::bridge::serve(
+            listener,
+            "127.0.0.1:9".into(),
+            "https://app.example".into(),
+            None,
+            true
+        )
+        .await
+        .is_err()
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/tunnel", listener.local_addr().unwrap());
+    let bridge = tokio::spawn(hey_tunnel::bridge::serve(
+        listener,
+        "127.0.0.1:9".into(),
+        "https://app.example".into(),
+        None,
+        true,
+    ));
+    let mut connections = Vec::new();
+    for _ in 0..12 {
+        let mut request = url.clone().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("origin", "https://app.example".parse().unwrap());
+        connections.push(connect_async(request).await.unwrap().0);
+    }
+    bridge.abort();
+}
+
+#[tokio::test]
 async fn limits_connections_per_address_and_requires_a_router_handshake() {
     let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -20,6 +54,7 @@ async fn limits_connections_per_address_and_requires_a_router_handshake() {
         router.local_addr().unwrap().to_string(),
         "https://app.example".into(),
         None,
+        false,
     ));
     let request = || {
         let mut request = url.clone().into_client_request().unwrap();
@@ -110,6 +145,7 @@ async fn isolates_peers_and_rejects_other_origins_and_non_wireguard_data() {
         router.local_addr().unwrap().to_string(),
         "https://app.example".into(),
         None,
+        false,
     ));
     let request = |origin: &str| {
         let mut request = url.clone().into_client_request().unwrap();
