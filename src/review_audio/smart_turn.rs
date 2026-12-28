@@ -13,9 +13,10 @@ pub(super) struct SmartTurn {
     jobs: SyncSender<(u64, Vec<f32>)>,
     scores: Receiver<(u64, f32)>,
     generation: u64,
-    asked: bool,
+    checks: usize,
     voiced_frames: usize,
-    confirmed: bool,
+    confidence: Option<f32>,
+    scored: usize,
 }
 
 impl SmartTurn {
@@ -62,17 +63,19 @@ impl SmartTurn {
             jobs,
             scores,
             generation: 0,
-            asked: false,
+            checks: 0,
             voiced_frames: 0,
-            confirmed: false,
+            confidence: None,
+            scored: 0,
         }
     }
     pub(super) fn clear(&mut self) {
         self.frames.clear();
         self.voiced_frames = 0;
-        self.confirmed = false;
+        self.confidence = None;
+        self.scored = 0;
         self.generation += 1;
-        self.asked = false;
+        self.checks = 0;
     }
     pub(super) fn buffer(&mut self, frame: [i16; 320]) {
         if self.frames.len() == 400 {
@@ -81,31 +84,68 @@ impl SmartTurn {
         self.frames.push_back(frame);
     }
     pub(super) fn push(&mut self, frame: [i16; 320], speech: bool, quiet: usize) -> bool {
+        #[cfg(test)]
+        let replay = super::replay::policy();
+        #[cfg(not(test))]
+        let replay: Option<bool> = None;
+        let old_policy = replay == Some(false);
+        let mut queued = false;
         self.buffer(frame);
         if speech {
             self.voiced_frames += 1;
-            self.confirmed = false;
+            self.confidence = None;
+            self.scored = 0;
             self.generation += 1;
-            self.asked = false;
-        } else if quiet >= 20 && self.voiced_frames >= 45 && !self.asked {
-            // Let short openers keep the full thinking pause. A snapshot is cheap
-            // compared with running the model on every 20 ms microphone frame.
+            self.checks = 0;
+        } else if self.voiced_frames >= 45
+            && self.checks < if old_policy { 1 } else { 2 }
+            && quiet >= 20 + self.checks * 20
+        {
+            // Recheck at 400 and 800 ms. Short openers keep the full thinking
+            // pause; inference stays off the microphone thread.
             let audio = self
                 .frames
                 .iter()
                 .flatten()
                 .map(|s| f32::from(*s) / 32768.)
                 .collect();
-            self.asked = true;
-            let _ = self.jobs.try_send((self.generation, audio));
+            match self.jobs.try_send((self.generation, audio)) {
+                Ok(()) => {
+                    self.checks += 1;
+                    queued = true;
+                }
+                Err(_) if replay.is_some() => panic!("Smart Turn replay worker unavailable"),
+                Err(mpsc::TrySendError::Disconnected(_)) => self.checks = 2,
+                Err(mpsc::TrySendError::Full(_)) => {}
+            }
         }
-        self.confirmed |= self
-            .scores
-            .try_iter()
-            .any(|(g, p)| g == self.generation && p >= 0.95);
-        // A confident score alone split a real dictation in the middle of a thought.
-        // Leave 1.6 s for the speaker to continue; the ordinary timeout is 2.5 s.
-        self.confirmed && !speech && quiet >= 80
+        let replay_score = (queued && replay.is_some()).then(|| {
+            self.scores
+                .recv()
+                .expect("Smart Turn replay inference failed")
+        });
+        for (generation, score) in replay_score.into_iter().chain(self.scores.try_iter()) {
+            if generation == self.generation && score.is_finite() {
+                // An incomplete verdict protects this pause even if a later
+                // snapshot sounds complete.
+                self.confidence = Some(self.confidence.map_or(score, |p| p.min(score)));
+                self.scored += 1;
+                eprintln!("Smart Turn pause={}ms score={score:.4}", quiet * 20);
+            }
+        }
+        let Some(confidence) = self.confidence else {
+            return false;
+        };
+        // Two very confident snapshots finish after 1 s. Weaker evidence keeps
+        // 1.6 s; uncertain thoughts retain the ordinary 2.5 s timeout.
+        !speech
+            && confidence >= 0.95
+            && quiet
+                >= if !old_policy && self.scored >= 2 && confidence >= 0.99 {
+                    50
+                } else {
+                    80
+                }
     }
 }
 
@@ -180,47 +220,110 @@ fn features(audio: &[f32]) -> Vec<f32> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_pause_score_cannot_end_resumed_speech_or_the_next_turn() {
+    fn detector() -> (
+        SmartTurn,
+        Receiver<(u64, Vec<f32>)>,
+        mpsc::Sender<(u64, f32)>,
+    ) {
         let (jobs, requests) = mpsc::sync_channel(1);
         let (results, scores) = mpsc::channel();
-        let mut detector = SmartTurn {
-            frames: VecDeque::new(),
-            jobs,
-            scores,
-            generation: 0,
-            asked: false,
-            voiced_frames: 0,
-            confirmed: false,
-        };
+        (
+            SmartTurn {
+                frames: VecDeque::new(),
+                jobs,
+                scores,
+                generation: 0,
+                checks: 0,
+                voiced_frames: 0,
+                confidence: None,
+                scored: 0,
+            },
+            requests,
+            results,
+        )
+    }
+
+    #[test]
+    fn stable_confidence_shortens_only_complete_pauses() {
+        for (first, second, endpoint) in [
+            (0.999, 0.995, Some(50)),
+            (0.97, 0.98, Some(80)),
+            (0.999, 0.80, None),
+            (0.80, 0.999, None),
+        ] {
+            let (mut detector, requests, results) = detector();
+            for _ in 0..45 {
+                assert!(!detector.push([0; 320], true, 0));
+            }
+            for quiet in 1..125 {
+                let ended = detector.push([0; 320], false, quiet);
+                if let Ok((generation, _)) = requests.try_recv() {
+                    results
+                        .send((generation, if quiet == 20 { first } else { second }))
+                        .unwrap();
+                }
+                assert_eq!(
+                    ended,
+                    endpoint.is_some_and(|end| quiet >= end),
+                    "quiet={quiet}, scores={first}/{second}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn short_openers_keep_the_full_thinking_pause() {
+        let (mut detector, requests, _) = detector();
         for _ in 0..44 {
             detector.push([0; 320], true, 0);
         }
-        for n in 1..125 {
-            assert!(!detector.push([0; 320], false, n));
+        for quiet in 1..125 {
+            assert!(!detector.push([0; 320], false, quiet));
         }
-        assert!(
-            requests.try_recv().is_err(),
-            "a short opener keeps its thinking pause"
-        );
-        detector.push([0; 320], true, 0);
-        for n in 1..40 {
-            assert!(!detector.push([0; 320], false, n));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_pause_score_cannot_end_resumed_speech_or_the_next_turn() {
+        let (mut detector, requests, results) = detector();
+        for _ in 0..45 {
+            detector.push([0; 320], true, 0);
         }
-        let (first, _) = requests.try_recv().unwrap();
-        results.send((first, 0.99)).unwrap();
+        for quiet in 1..=20 {
+            detector.push([0; 320], false, quiet);
+        }
+        let (old, _) = requests.try_recv().unwrap();
         assert!(!detector.push([0; 320], true, 0));
-        for n in 1..40 {
-            assert!(!detector.push([0; 320], false, n));
+        results.send((old, 1.)).unwrap();
+        for quiet in 1..125 {
+            assert!(!detector.push([0; 320], false, quiet));
+            if let Ok((generation, _)) = requests.try_recv() {
+                assert_ne!(generation, old);
+            }
         }
-        let (second, _) = requests.try_recv().unwrap();
-        results.send((second, 0.99)).unwrap();
-        for n in 40..80 {
-            assert!(!detector.push([0; 320], false, n));
+        detector.clear();
+        results.send((old, 1.)).unwrap();
+        assert!(!detector.push([0; 320], false, 80));
+    }
+
+    #[test]
+    fn a_busy_worker_retries_and_one_score_never_takes_the_fast_path() {
+        let (mut detector, requests, results) = detector();
+        detector.jobs.try_send((0, vec![])).unwrap();
+        for _ in 0..45 {
+            detector.push([0; 320], true, 0);
+        }
+        for quiet in 1..=20 {
+            assert!(!detector.push([0; 320], false, quiet));
+        }
+        assert_eq!(detector.checks, 0);
+        requests.try_recv().unwrap();
+        assert!(!detector.push([0; 320], false, 21));
+        let (generation, _) = requests.try_recv().unwrap();
+        results.send((generation, 1.)).unwrap();
+        for quiet in 22..80 {
+            assert!(!detector.push([0; 320], false, quiet));
         }
         assert!(detector.push([0; 320], false, 80));
-        detector.clear();
-        results.send((second, 1.)).unwrap();
-        assert!(!detector.push([0; 320], false, 41));
     }
 }

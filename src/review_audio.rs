@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod replay;
 mod smart_turn;
 use std::io::{self, Read, Write};
 use webrtc_vad::{SampleRate, Vad, VadMode};
@@ -248,6 +250,8 @@ pub fn stream(
                 history.clear(); // An early endpoint has less silence than the microphone preroll.
             }
         }
+        #[cfg(test)]
+        replay::frame(speech, edge.as_ref(), turn.consecutive);
         match edge {
             Some(Edge::Start) => {
                 if conversation {
