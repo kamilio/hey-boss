@@ -299,7 +299,7 @@ async function refresh() {
   $('talk').dataset.phase = v.phase;
   const paused = !!s.paused && !['listening','recording'].includes(v.phase);
   const muted = !!(mine && voice.pendingMute || s.muted);
-  text($('voice-label'), !mine ? '' : muted ? 'Muted' : paused ? 'Paused' : recording ? 'Send now' :
+  text($('voice-label'), !mine ? '' : muted ? 'Muted' : paused ? 'Paused' : recording ? 'Recording · Send' :
     ({listening:'Listening',decoding:'Transcribing',thinking:'Thinking',speaking:'Speaking'})[v.phase] || '');
   $('talk').toggleAttribute('data-paused',paused);
   $('talk').toggleAttribute('data-muted',muted);
@@ -313,7 +313,7 @@ async function refresh() {
   }
   button('mute', mine && v.phase !== 'starting', v.listeningPaused != null
     ? (mine && voice.pendingMute || v.listeningPaused ? 'Resume listening' : 'Pause listening') : (muted ? 'Unmute microphone' : 'Mute microphone'),
-    'muted');
+    muted ? 'muted' : 'mic');
   $('mute').toggleAttribute('data-active',muted);
   button('pause', mine && (s.canPause ?? v.phase === 'speaking'), s.paused ? 'Resume reply' : 'Pause reply',s.paused ? 'play' : 'pause');
   button('interrupt', mine && v.interrupt, 'Speak now','mic');
@@ -736,7 +736,7 @@ act('mute',async()=>{
   const muted=!snapshot.muted;
   v.pendingMute=true; v.setMuted(true); connection();
   $('mute').setAttribute('data-active',''); $('talk').setAttribute('data-muted','');
-  button('mute',true,snapshot.voice.listeningPaused!=null ? 'Resume listening' : 'Unmute microphone');
+  button('mute',true,snapshot.voice.listeningPaused!=null ? 'Resume listening' : 'Unmute microphone','muted');
   try {
     await api('mute',{session:v.id,chat:selected});
     if(v.closed)return;

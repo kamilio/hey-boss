@@ -95,6 +95,7 @@ main details.completed { color: var(--muted); font-size: 13px; line-height: 1.5 
 main details.completed summary { padding: 5px 0; cursor: pointer }
 body.voice-active #voice-label { position: static; width: auto; height: auto; clip-path: none }
 body.voice-active #talk #levels { width: 34px }
+body.voice-active #talk[data-phase=recording] #levels { width: 24px }
 body.voice-active #talk[data-phase=recording] span { background: var(--accent-soft); color: var(--accent); padding-inline: 10px; border-radius: 20px }
 body.voice-active #send:disabled { display: none }
 @media (max-width: 520px) {
