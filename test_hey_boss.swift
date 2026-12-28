@@ -6447,7 +6447,7 @@ func auditHeadphoneInterrupt(_ root: String) {
     }
     let end = Date().addingTimeInterval(1)
     while chat.phase != .recording && Date() < end { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
-    precondition(chat.phase == .recording && !audio.player.isPlaying, "A quiet 'blue' must stop a playing reply on headphones")
+    precondition(chat.phase == .recording && (audio.isDucked || !audio.player.isPlaying), "A quiet 'blue' must lower or stop headphone playback immediately")
     audio.setHeadphoneOutput(false)
     let ref: [Int16] = [10, 20], mic: [Int16] = [1, 2]
     ref.withUnsafeBufferPointer { audio.bufferPlayback($0) }
@@ -6459,7 +6459,7 @@ func auditHeadphoneInterrupt(_ root: String) {
     precondition(chat.beginSession())
     let fm = FileManager.default, root = dir.appendingPathComponent(UUID().uuidString)
     let active = UUID(), folder = root.appendingPathComponent(active.uuidString)
-    for id in [active] + (0..<5).map({ _ in UUID() }) {
+    for id in [active] + (0..<50).map({ _ in UUID() }) {
         try! fm.createDirectory(at: root.appendingPathComponent(id.uuidString), withIntermediateDirectories: true)
     }
     for i in 0..<12 { try! Data().write(to: folder.appendingPathComponent("\(i).wav")) }
@@ -6476,7 +6476,7 @@ func auditHeadphoneInterrupt(_ root: String) {
     try! file.read(into: buffer)
     precondition(Array(UnsafeBufferPointer(start: buffer.int16ChannelData![0], count: 4)) == [123, 321, -100, 200])
     let chats = try! fm.contentsOfDirectory(atPath: root.path), clips = try! fm.contentsOfDirectory(atPath: folder.path)
-    precondition(chats.count == 5 && clips.count == 12 && chats.contains(active.uuidString))
+    precondition(chats.count == 50 && clips.count == 12 && chats.contains(active.uuidString))
     print("PASS: mute and pause are independent; unmuted speech interrupts playback; upgrades wait for the session")
 }
 

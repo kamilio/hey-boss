@@ -9285,7 +9285,11 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     var audio: ReviewAudio?
     private(set) var standby: ReviewAudio?
     var recording: Data?
-    private var heldReply = false
+    private var heldReply = false {
+        didSet {
+            if !heldReply { interruptionPassage = ""; interruptionAcknowledged = false; audio?.duck(false) }
+        }
+    }
     private var interruptionPassage = ""
     private var interruptionAcknowledged = false
     private var interruptionStarted = 0.0
@@ -10493,12 +10497,13 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 interruptionAcknowledged = false
                 interruptionStarted = ProcessInfo.processInfo.systemUptime
                 heldReply = true
-                if reading && Self.acknowledgment("yeah", during: interruptionPassage) { audio?.duck(true) }
+                if Self.canAcknowledge(interruptionPassage) { audio?.duck(true) }
                 else { audio?.pause() }
             }
             // The detector sends the buffered opening frames immediately after began.
+            let onset = interruptionStarted
             liveTranscript = recognizer.map { LiveTranscript(recognizer: $0, contextualStrings: recognitionVocabulary) { [weak self] text in
-                guard let self, self.heldReply, self.recording != nil, !text.isEmpty else { return }
+                guard let self, self.heldReply, self.interruptionStarted == onset, self.recording != nil, !text.isEmpty else { return }
                 self.interruptionAcknowledged = Self.acknowledgment(text, during: self.interruptionPassage)
                 if self.interruptionAcknowledged { self.audio?.duck(false); self.audio?.resume(); self.playNext() }
                 else { self.audio?.pause() }
@@ -10532,7 +10537,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             let text = transcripts.joined(separator: "\n")
             transcripts.removeAll()
             if heldReply, let audio {
-                audio.duck(false)
                 if !audio.stopped && (text.isEmpty || Self.acknowledgment(text, during: interruptionPassage)) {
                     heldReply = false
                     ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): interruption did not take the floor; resuming reply")
@@ -10607,8 +10611,11 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     // an explanation; any additional words (including a correction) take the floor.
     static func acknowledgment(_ text: String, during passage: String) -> Bool {
         let words = text.lowercased().split(whereSeparator: { !$0.isLetter }).joined(separator: " ")
-        guard ["mm hmm", "mhm", "mmhmm", "uh huh", "yeah", "yeah exactly", "exactly", "yep", "right", "okay", "ok"].contains(words),
-              !passage.isEmpty, !passage.contains("?") else { return false }
+        guard ["mm hmm", "mhm", "mmhmm", "uh huh", "yeah", "yeah exactly", "exactly", "yep", "right", "okay", "ok"].contains(words) else { return false }
+        return canAcknowledge(passage)
+    }
+    private static func canAcknowledge(_ passage: String) -> Bool {
+        guard !passage.isEmpty, !passage.contains("?") else { return false }
         let opening = passage.lowercased().split(whereSeparator: { !$0.isLetter }).prefix(3).joined(separator: " ") + " "
         return !["what", "which", "who", "where", "when", "why", "how",
                  "do you", "did you", "are you", "would you", "could you", "can you", "can i", "should i", "should we", "shall i", "want me",
@@ -10634,7 +10641,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return words
     }
     private final class LiveTranscript {
-
         let input: AsyncStream<AnalyzerInput>.Continuation
         let result: Task<(text: String, ends: [(TimeInterval, Int)]), Error>
         let contextualStrings: [String]
