@@ -128,6 +128,7 @@ struct ConversationView: View {
                 .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(ConversationColors.line) }
                 .padding(20).frame(maxWidth: .infinity)
         }.defaultScrollAnchor(.center, for: .alignment).scrollDismissesKeyboard(.interactively)
+            .font(.system(size: messageSize)).foregroundStyle(ConversationColors.text)
     }
 
     private var header: some View {
@@ -302,7 +303,9 @@ struct ConversationView: View {
                     Button("Update connection") { profile = ""; copiedPairingCommand = false; updatingConnection = true }
                         .disabled(store.voiceOn || store.voiceStarting)
                 }.listRowBackground(ConversationColors.solid)
-                Section { Button("Disconnect this iPhone", role: .destructive) { forget = true }.foregroundStyle(ConversationColors.danger) }.listRowBackground(ConversationColors.solid)
+                Section {
+                    Button(role: .destructive) { forget = true } label: { Text("Disconnect this iPhone").foregroundStyle(ConversationColors.danger) }
+                }.listRowBackground(ConversationColors.solid)
             }.font(.system(size: messageSize)).scrollContentBackground(.hidden).background(ConversationColors.background)
                 .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showSettings = false } } }
