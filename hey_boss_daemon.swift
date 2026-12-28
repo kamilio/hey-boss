@@ -14048,11 +14048,15 @@ enum DesktopApplication: String {
                     var noSignal: Int32 = 1
                     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
                     try handle.write(contentsOf: JSONEncoder().encode(request)); shutdown(fd, SHUT_WR)
+                    // FileHandle.read(upToCount:) can wait for a full buffer or EOF.
+                    // Forward each available socket read, including small watch events.
+                    var bytes = [UInt8](repeating: 0, count: 64 * 1024)
+                    defer { try? handle.close() }
                     while true {
-                        let bytes = try handle.read(upToCount: 64 * 1024) ?? Data()
-                        if bytes.isEmpty { reply.channel.close(); return }
-                        guard reply.isConnected else { return }
-                        let data = bytes.withUnsafeBytes { DispatchData(bytes: $0) }
+                        let count = bytes.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+                        if count < 0 && errno == EINTR { continue }
+                        guard count > 0, reply.isConnected else { reply.channel.close(); return }
+                        let data = bytes.withUnsafeBytes { DispatchData(bytes: UnsafeRawBufferPointer(rebasing: $0[..<count])) }
                         let written = DispatchSemaphore(value: 0)
                         var failed = false
                         reply.channel.write(offset: 0, data: data, queue: .global(qos: .userInitiated)) { done, _, error in
