@@ -255,6 +255,7 @@ struct ConversationView: View {
             }.foregroundStyle(ConversationColors.muted).padding(.horizontal, -6)
         }.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 4)
             .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
+            .background(ConversationColors.background, in: RoundedRectangle(cornerRadius: 18))
             .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(composerFocused ? ConversationColors.accent.opacity(0.35) : ConversationColors.line) }
             .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 6).frame(maxWidth: 768).frame(maxWidth: .infinity)
     }
