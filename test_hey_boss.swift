@@ -7479,7 +7479,7 @@ func auditConversationAgent(_ root: String) {
         ui.show(); ui.window.contentView!.layoutSubtreeIfNeeded()
         precondition(ui.tools.values.allSatisfy { $0.bounds.width > 0 && $0.bounds.width <= ui.scroll.bounds.width }, "Tool descriptions fit the conversation width")
     }
-    // The real speech queue should speak a start once, not the command, result, or restored row.
+    // Tool activity stays visible and silent; only assistant prose enters the speech queue.
     let audio = ReviewAudio()
     audio.engine.attach(audio.player); audio.engine.connect(audio.player, to: audio.engine.mainMixerNode, format: nil)
     audio.engine.mainMixerNode.outputVolume = 0; try! audio.engine.start()
@@ -7491,21 +7491,27 @@ func auditConversationAgent(_ root: String) {
     let item = ["command": "printf hello > note.txt", "description": "Creating a note."]
     chat.event(["ToolStarted": ["id": "note", "input": item]])
     chat.event(["ToolStarted": ["id": "note", "input": item]])
-    wait("Tool description is spoken") { spoken == 1 }
     chat.event(["ToolCompleted": ["id": "note", "output": item.merging(["aggregatedOutput": "hello"]) { _, new in new }, "failed": false]])
     precondition(chat.tools.count == 1 && chat.tools["note"]!.title.contains("Creating a note."))
+    let inspection = ["command": "screenshot: active", "description": "Looking at the current window."]
+    chat.event(["ToolStarted": ["id": "window", "input": inspection]])
+    chat.event(["ToolCompleted": ["id": "window", "output": inspection, "failed": false]])
+    precondition(chat.tools["window"]!.title.contains("Looking at the current window."))
+    precondition(spoken == 0 && chat.speech.isEmpty && !chat.reading, "Shell and hardcoded inspection descriptions must remain silent")
+    chat.event(["Message": ["text": "This may take a minute."]])
+    wait("Assistant heads-up is spoken") { spoken == 1 }
     chat.event(["TurnCompleted": ["status": "Completed", "output": ""]])
     wait("Narration completes") { chat.phase == .listening }
-    precondition(spoken == 1, "Only the start description is spoken")
+    precondition(spoken == 1, "Only the assistant heads-up is spoken")
     layout(chat)
     chat.tools["note"]!.performClick(nil)
     layout(chat)
     chat.window.close()
     let reopened = VoiceConversation(cli: cli, saveURL: saved)
-    precondition(reopened.tools.count == 1 && reopened.details[reopened.tools["note"]!]?.contains("hello") == true)
+    precondition(reopened.tools.count == 2 && reopened.details[reopened.tools["note"]!]?.contains("hello") == true)
     precondition(spoken == 1, "Restoring tool history must not replay narration")
     reopened.window.close()
-    print("PASS native tool descriptions, one-time TTS, disclosure and persisted activity")
+    print("PASS silent native tool activity, spoken assistant heads-up, disclosure and persisted activity")
     guard ProcessInfo.processInfo.environment["HEY_BOSS_AGENT_LIVE"] == "1" else { return }
     let home = files.homeDirectoryForCurrentUser
     let sandboxHome = folder.appendingPathComponent("home")

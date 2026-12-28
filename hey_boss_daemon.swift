@@ -11566,10 +11566,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     activities[index].output = activity.output; activities[index].state = activity.state
                     renderTool(activities[index])
                 } else { activities.append(activity); renderTool(activity) }
-                if isNew && kind == "ToolStarted", !quiet, audio != nil, t3Thread == nil {
-                    let label = ConversationText(wrappingLabelWithString: description)
-                    speech.append((label, NSRange(location: 0, length: description.utf16.count), description, false)); playNext()
-                }
                 save(); return
             }
             let follow = atEndOfChat
