@@ -74,12 +74,15 @@ export class HttpResponse {
         const encoding = headers.get('content-encoding');
         if (encoding && encoding.toLowerCase() !== 'identity') throw new Error('Backend ignored Accept-Encoding: identity');
         const noBody = this.method === 'HEAD' || [204, 205, 304].includes(code);
+        this.persistent = text.startsWith('HTTP/1.1 ') &&
+          !(headers.get('connection') || '').toLowerCase().split(',').some(token => token.trim() === 'close') &&
+          (!noBody || !transfer && (this.method === 'HEAD' || code === 304 || !Number(length)));
         this.state = transfer ? 'chunk-size' : length !== null ? 'length' : 'eof';
         this.remaining = Number(length);
         const stream = noBody ? null : new ReadableStream({
           start: controller => { this.controller = controller; },
           pull: () => { try { this.parse(); } catch (error) { this.fail(error); } },
-          cancel: () => { if(this.done)return;this.done = true; this.release(); },
+          cancel: () => { this.canceled = true; if(this.done)return;this.done = true; this.release(); },
         }, {highWaterMark: 65536, size: chunk => chunk.byteLength});
         headers.delete('transfer-encoding');
         headers.delete('connection');
@@ -102,6 +105,12 @@ export class HttpResponse {
         const line = this.line();
         if (line === null) return;
         if (!line) this.finish();
+        else {
+          const colon = line.indexOf(':');
+          if (colon <= 0 || /^[ \t]/.test(line) || /^(content-length|transfer-encoding|connection|upgrade)$/i.test(line.slice(0, colon)))
+            throw new Error('Invalid HTTP trailer');
+          new Headers([[line.slice(0, colon), line.slice(colon + 1).trim()]]);
+        }
       } else {
         if (this.state !== 'eof' && this.remaining === 0) {
           if (this.state === 'length') this.finish();
@@ -128,7 +137,7 @@ export class HttpResponse {
     if (this.done) return;
     this.done = true;
     this.controller?.close();
-    this.release();
+    this.release(this.persistent && this.state !== 'eof' && this.buffer.length === 0);
   }
 
   fail(error) {

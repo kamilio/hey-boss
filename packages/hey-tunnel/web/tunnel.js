@@ -47,6 +47,7 @@ export async function connect(config, privateKey, signal) {
   } catch (error) { websocket?.close(); engine?.free(); await unlock(); throw error; }
 
   const requests = new Map();
+  const idle = new Map();
   const shutdown = new AbortController();
   let closed = false;
   let established = false;
@@ -69,16 +70,24 @@ export async function connect(config, privateKey, signal) {
     globalThis.removeEventListener('pagehide', leave);
     rejectReady(error);
     for (const request of requests.values()) request.response.fail(error);
+    idle.clear();
     websocket.close();
     engine.free();
     released = unlock();
     return released;
+  }
+  function reusable(id, since) {
+    try { return Date.now() - since < 15000 && !engine.read(id).length && !engine.finished(id); }
+    catch { return false; }
   }
   function pump() {
     if (closed) return;
     clearTimeout(timer);
     try {
       engine.poll();
+      for (const [id, saved] of idle) {
+        if (saved.response.canceled || !reusable(id, saved.since)) { idle.delete(id); engine.close(id); }
+      }
       if (!established && engine.ready()) {
         established = true;
         clearTimeout(connectTimer);
@@ -142,20 +151,29 @@ export async function connect(config, privateKey, signal) {
       const headers = new Headers(request.headers);
       headers.set('Origin', location.origin);
       for (const name of ['host', 'connection', 'content-length', 'transfer-encoding', 'accept-encoding', 'upgrade']) headers.delete(name);
-      let head = `${request.method} ${url.pathname}${url.search} HTTP/1.1\r\nHost: ${url.host}\r\nConnection: close\r\nAccept-Encoding: identity\r\nContent-Length: ${bodyLength}\r\n`;
+      let head = `${request.method} ${url.pathname}${url.search} HTTP/1.1\r\nHost: ${url.host}\r\nAccept-Encoding: identity\r\nContent-Length: ${bodyLength}\r\n`;
       for (const [name, value] of headers) head += `${name}: ${value}\r\n`;
       const prefix = new TextEncoder().encode(head + '\r\n');
       const bytes = new Uint8Array(prefix.length + bodyLength);
       bytes.set(prefix);
       let offset = prefix.length;
       for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
-      const id = engine.open(Number(backend.port || (backend.protocol === 'https:' ? 443 : 80)));
+      let id;
+      for (const [candidate, saved] of idle) {
+        idle.delete(candidate);
+        if (!saved.response.canceled && reusable(candidate, saved.since)) { id = candidate; break; }
+        engine.close(candidate);
+      }
+      id ??= engine.open(Number(backend.port || (backend.protocol === 'https:' ? 443 : 80)));
       return new Promise((resolve, reject) => {
-        const release = () => {
+        const release = (clean = false) => {
           clearTimeout(deadline);
           signal.removeEventListener('abort', abort);
+          const sent = requests.get(id)?.offset === bytes.length;
           requests.delete(id);
-          engine.close(id);
+          const now = Date.now();
+          if (clean && sent && !closed && !signal.aborted && idle.size < 2 && reusable(id, now)) idle.set(id, {since: now, response});
+          else engine.close(id);
         };
         const response = new HttpResponse(request.method, resolve, reject, release);
         const abort = () => response.fail(signal.reason);
