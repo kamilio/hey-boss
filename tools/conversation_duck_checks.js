@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync('src/conversation_web/app.js', 'utf8');
-const play = vm.runInNewContext(source.slice(source.indexOf('function play(v, r)'), source.indexOf('async function pump(v)')) + '\nplay', {Uint8Array, Int16Array, atob});
+const play = vm.runInNewContext(source.slice(source.indexOf('function position(v)'), source.indexOf('function resetVoiceChat(v)')) + source.slice(source.indexOf('function play(v, r)'), source.indexOf('async function pump(v)')) + '\nplay', {Uint8Array, Int16Array, atob});
 let stopped = 0;
 const gains = [], destinations = [];
 const v = {

@@ -7,7 +7,6 @@ async (page) => {
   page=await context.newPage();
   try {
   await page.goto(origin);
-  const silence = await page.evaluate(()=>btoa('\0'.repeat(3200)));
   let chat = "10000000-0000-4000-8000-000000000000";
   const firstChat=chat, secondChat="30000000-0000-4000-8000-000000000000";
   let active = false, muted = false, recorded = false, heard = false, stall = false;
@@ -17,6 +16,10 @@ async (page) => {
   let offline=false, continuous=false, loseReply=false, exchangesAfterLoss=[], inputAcknowledged=0;
   let holdMute=false, releaseMute, holdState=false, releaseState, loseMute=false, failMuteState=false;
   let backpressure=false;
+  let jitter=false,jitterDrop=false,jitterCalls=0;
+  const jitterWindows=[];
+  let oldPlaybackWindow=false;
+  const oldWindowRequests=[];
   const pressureAttempts=[];
   await page.route(origin + "/api", async route => {
     const p = route.request().postDataJSON();
@@ -53,6 +56,7 @@ async (page) => {
       start:0, end:0, revision:1, messages:[], tools:[], visuals:[]
     });
     if (p.action === "exchange") {
+      if(oldPlaybackWindow)oldWindowRequests.push(Date.now());
       if(backpressure && p.pcm){pressureAttempts.push({at:Date.now(),input:p.input,pcm:p.pcm});return route.fulfill({json:{status:'ok',generation:continuous?2:1,paused,input:inputAcknowledged}});}
       if (p.pcm && p.input>inputAcknowledged) {
         const audio=await page.evaluate(encoded=>{
@@ -66,9 +70,19 @@ async (page) => {
         inputAcknowledged=p.input;
       }
       if (stall) { stall=false; await page.waitForTimeout(1200); }
+      if(jitter) {
+        jitterWindows.push(p.playbackMilliseconds);
+        await page.waitForTimeout([15,160,45,220,25][jitterCalls++%5]);
+        if(jitterDrop){jitterDrop=false;return route.abort();}
+      }
       heard ||= p.played === 1600;
-      Object.assign(r,{generation:continuous?2:1,paused,input:inputAcknowledged});
-      if (!paused && (continuous || !p.received)) Object.assign(r,{rate:16000,offset:p.generation===(continuous?2:1) ? p.received : 0,pcm:silence});
+      const generation=jitter?3:continuous?2:1;
+      Object.assign(r,{generation,paused,input:inputAcknowledged});
+      if (!paused && (continuous || !p.received)) {
+        const offset=p.generation===generation?p.received:0,played=p.generation===generation?p.played:0;
+        const samples=Math.min(jitter?4800:1600,Math.max(0,16*(oldPlaybackWindow?500:p.playbackMilliseconds || 500)-(offset-played)));
+        if(samples)Object.assign(r,{rate:16000,offset,pcm:await page.evaluate(samples=>btoa('\0'.repeat(samples*2)),samples)});
+      }
       if(loseReply) { loseReply=false; offline=true; return route.abort(); }
       if(continuous)exchangesAfterLoss.push(p);
     }
@@ -246,29 +260,59 @@ async (page) => {
   await page.waitForFunction(()=>!voice.packet && voice.input.length<3);
   continuous=true;
   await page.waitForFunction(()=>voice.gen===2 && voice.received>voice.played);
+  oldPlaybackWindow=true;
+  await page.waitForTimeout(1000);
+  oldPlaybackWindow=false;
+  if(oldWindowRequests.length>25)throw Error('Small packets from the old 500ms server caused a refill request storm: '+oldWindowRequests.length);
+  await page.evaluate(()=>{
+    window.jitterSchedule=[];window.jitterCuts=0;window.jitterLead=0;
+    window.audioStart=AudioBufferSourceNode.prototype.start;window.audioStop=AudioBufferSourceNode.prototype.stop;
+    AudioBufferSourceNode.prototype.start=function(at){
+      if(voice.gen===3){jitterSchedule.push({at,now:voice.ctx.currentTime,duration:this.buffer.duration});jitterLead=Math.max(jitterLead,voice.end-voice.ctx.currentTime);}
+      return audioStart.call(this,at);
+    };
+    AudioBufferSourceNode.prototype.stop=function(...args){if(voice?.gen===3)jitterCuts++;return audioStop.apply(this,args);};
+  });
+  jitter=true;
+  await page.waitForFunction(()=>voice.gen===3 && voice.end-voice.ctx.currentTime>.8);
+  jitterDrop=true;
+  while(jitterDrop)await page.waitForTimeout(25);
+  await page.waitForTimeout(2500);
+  const playback=await page.evaluate(()=>{
+    AudioBufferSourceNode.prototype.start=audioStart;AudioBufferSourceNode.prototype.stop=audioStop;
+    delete window.audioStart;delete window.audioStop;
+    return {schedule:jitterSchedule,cuts:jitterCuts,lead:jitterLead};
+  });
+  if(jitterWindows.length<8 || jitterWindows.some(window=>window!==1500))throw Error('Playback did not negotiate a larger bounded window');
+  if(playback.cuts || playback.lead>1.71 || playback.schedule[0].at-playback.schedule[0].now<.15 || playback.schedule[0].at-playback.schedule[0].now>.25)
+    throw Error('Playback cut on a transient failure or lost its bounded startup margin: '+JSON.stringify(playback));
+  if(playback.schedule.some((item,index)=>index && Math.abs(item.at-(playback.schedule[index-1].at+playback.schedule[index-1].duration))>1/16000))
+    throw Error('Jitter or retry inserted a gap between playback samples: '+JSON.stringify(playback.schedule));
+  jitter=false;
+  await page.waitForFunction(()=>voice.gen===2);
   stall=true;
   while(stall)await page.waitForTimeout(25);
   offline=true;
   const frozen=await page.evaluate(()=>{
     dispatchEvent(new Event('offline'));
     window.handoffContext=voice.ctx; window.handoffMic=testMic;
-    return {id:voice.id,played:voice.played};
+    return {id:voice.id,played:voice.played,received:voice.received};
   });
   await page.getByText('Disconnected',{exact:true}).waitFor();
   await page.waitForTimeout(7000);
-  if(!await page.evaluate(saved=>voice?.id===saved.id && voice.played===saved.played && voice.received===saved.played && !voice.nodes.size && voice.input.length>60 && !voice.muted && testMic.enabled && voice.ctx===handoffContext && testMic===handoffMic,frozen) || requests.includes('stop'))
-    throw Error('Wi-Fi loss discarded the session, advanced playback, or stopped buffering capture');
+  if(!await page.evaluate(saved=>voice?.id===saved.id && voice.played===saved.received && voice.received===saved.received && !voice.nodes.size && voice.input.length>60 && !voice.muted && testMic.enabled && voice.ctx===handoffContext && testMic===handoffMic,frozen) || requests.includes('stop'))
+    throw Error('Wi-Fi loss cut buffered playback, discarded the session, or stopped buffering capture');
   exchangesAfterLoss=[]; offline=false;
   await page.evaluate(()=>dispatchEvent(new Event('online')));
   await page.waitForFunction(saved=>voice?.id===saved.id && !voice.disconnected && voice.played>saved.played && testMic.enabled,frozen);
-  if(exchangesAfterLoss[0].received!==frozen.played || !exchangesAfterLoss[0].pcm)
+  if(exchangesAfterLoss[0].received!==frozen.received || !exchangesAfterLoss[0].pcm)
     throw Error('Reconnect skipped unheard audio or discarded buffered microphone audio');
   loseReply=true;
   await page.waitForFunction(()=>voice.disconnected);
-  const lost=await page.evaluate(()=>({id:voice.id,played:voice.played}));
+  const lost=await page.evaluate(()=>({id:voice.id,played:voice.played,received:voice.received}));
   exchangesAfterLoss=[]; offline=false;
   await page.waitForFunction(saved=>voice?.id===saved.id && !voice.disconnected && voice.played>saved.played,lost);
-  if(exchangesAfterLoss[0].received!==lost.played || requests.includes('stop'))throw Error('Lost exchange reply did not resume from the heard frame');
+  if(exchangesAfterLoss[0].received!==lost.received || requests.includes('stop'))throw Error('Lost exchange reply skipped or replayed buffered audio');
   await page.waitForFunction(()=>voice.input.length<3);
   if(frames.some((n,i)=>n!==i+1))throw Error('Reconnect lost or duplicated microphone audio');
   await page.evaluate(()=>{delete window.handoffContext;delete window.handoffMic;});
