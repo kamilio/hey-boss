@@ -5,9 +5,29 @@ async page => {
   const context=await page.context().browser().newContext({serviceWorkers:'block',ignoreHTTPSErrors:true,viewport:{width:390,height:844}});
   page=await context.newPage();
   try {
-  await page.goto(origin);
+  // Playwright's route.fulfill cannot stream a response body. Keep the watch
+  // open in the page; ordinary API calls still use the network fixture.
+  await page.addInitScript(()=>{
+    const fetch=window.fetch;
+    window.fetch=async (url,init)=>{
+      if(url!=='/api' || !init?.body || JSON.parse(init.body).action!=='watch')return fetch(url,init);
+      const abort=()=>{window.pushChange=null;};
+      return new Response(new ReadableStream({
+        start(controller){
+          window.pushChange=event=>controller.enqueue(new TextEncoder().encode(JSON.stringify(event)+'\n'));
+          init.signal?.addEventListener('abort',()=>{abort();controller.error(init.signal.reason);},{once:true});
+          pushChange({status:'ok',ready:true});
+        },
+        cancel:abort
+      }),{headers:{'Content-Type':'application/x-ndjson'}});
+    };
+  });
+  const notify=async()=>{
+    await page.waitForFunction(()=>typeof window.pushChange==='function');
+    await page.evaluate(()=>pushChange({state:true}));
+  };
   const chatA = '10000000-0000-4000-8000-000000000000', chatB = '20000000-0000-4000-8000-000000000000';
-  let chat = chatA, failed = false, denySend = true, sends = 0, revision = 1, polls = 0, lists = 0;
+  let chat = chatA, failed = false, denySend = true, sends = 0, revision = 1, states = 0, lists = 0;
   const messages = new Map([[chatA, []], [chatB, []]]);
   const tools=[], visuals=[];
   const requestedImages=[];
@@ -15,7 +35,7 @@ async page => {
   await page.route(origin+'/api', async route => {
     const p = route.request().postDataJSON(), r = {status:'ok'};
     if (p.action === 'state') {
-      polls++;
+      states++;
       if (failed) return route.fulfill({status:503,body:''});
       if(p.chat && !messages.has(p.chat))return route.fulfill({json:{status:'error',error:'Chat not found.'}});
       const end=Math.min(p.before ?? Infinity,messages.get(chat).length), start=Math.max(0,end-50);
@@ -69,7 +89,7 @@ async page => {
   delayedReply=new Promise(resolve=>release=resolve);
   const accepted=new Promise(resolve=>sendAccepted=resolve);
   await field.fill('Another draft.'); await page.getByRole('button',{name:'Send message'}).click(); await accepted;
-  chat=chatB; revision++;
+  chat=chatB; revision++; await notify();
   await page.waitForFunction(id=>snapshot.chat===id,chatB);
   release(); await page.waitForFunction(()=>!document.querySelector('#send').disabled);
   if(await field.inputValue()!=='Another draft.') throw Error('Send acknowledgment erased the other chat’s draft');
@@ -81,22 +101,28 @@ async page => {
   if(await field.inputValue()!==multiline) throw Error('Paste or Shift+Return lost a line break');
   await field.press('Enter'); await page.waitForFunction(()=>!document.querySelector('#draft').value && !document.querySelector('#outbox').children.length);
   if(messages.get(chat).at(-1).text!==multiline || sends!==3) throw Error('Return did not send the multiline message once: '+JSON.stringify({sends,last:messages.get(chat).at(-1),expected:multiline}));
-  failed=true; await page.locator('#connection').getByText('Offline',{exact:false}).waitFor();
+  failed=true; await notify(); await page.locator('#connection').getByText('Offline',{exact:false}).waitFor();
   await field.fill('Offline draft.');
-  failed=false;
+  failed=false; await page.evaluate(()=>dispatchEvent(new Event('online')));
   await page.locator('#connection').waitFor({state:'hidden',timeout:6000});
   if(await field.inputValue()!=='Offline draft.') throw Error('Reconnect discarded the draft');
-  // A live region should announce a change, not every identical polling response.
+  // A live region should announce a change, not every duplicate notification.
   await page.evaluate(()=>{
     window.statusWrites=0;
     new MutationObserver(()=>window.statusWrites++).observe(document.querySelector('#status'),{childList:true,characterData:true,subtree:true});
   });
-  const baseline=polls, deadline=Date.now()+6000;
-  while(polls<baseline+2 && Date.now()<deadline) await page.waitForTimeout(100);
-  if(polls<baseline+2 || await page.evaluate(()=>window.statusWrites)!==0) throw Error('Unchanged status was repeatedly announced');
+  const baseline=states;
+  await page.waitForTimeout(1800);
+  if(states!==baseline)throw Error('Idle chat refreshed without a notification');
+  for(let i=0;i<2;i++){
+    const state=page.waitForResponse(r=>r.url()===origin+'/api' && r.request().postDataJSON().action==='state');
+    await notify();await state;
+  }
+  await page.evaluate(()=>new Promise(requestAnimationFrame));
+  if(await page.evaluate(()=>window.statusWrites)!==0) throw Error('Unchanged status was repeatedly announced');
   await page.setViewportSize({width:320,height:568});
   messages.get(chat).push({speaker:'Hey Boss',html:'<table><tr>'+'<th>Column</th>'.repeat(20)+'</tr></table>'});
-  revision++;
+  revision++; await notify();
   await page.getByRole('table').waitFor();
   const fits=await page.evaluate(()=>{
     const timeline=document.querySelector('#timeline'), table=timeline.querySelector('table');
@@ -105,7 +131,7 @@ async page => {
   if(!fits) throw Error('Wide Markdown table scrolls the whole conversation sideways');
   const at=messages.get(chat).length;
   tools.push({at,label:'Tool output',state:'Running',detail:'Progress'});
-  visuals.push({at,id:'preview',title:'Show preview'}); revision++;
+  visuals.push({at,id:'preview',title:'Show preview'}); revision++; await notify();
   await page.getByText('Tool output · Running').click();
   await page.getByRole('img',{name:'Show preview'}).waitFor();
   await page.getByRole('button',{name:'Open image: Show preview'}).click();
@@ -123,14 +149,14 @@ async page => {
   await page.getByRole('button',{name:'Close image'}).click();
   await page.locator('#messages summary').focus();
   tools[0].state='Completed';
-  tools.push({at,label:'Check the build',state:'Completed',detail:'OK'},{at,label:'Read logs',state:'Failed',detail:'Unavailable'}); messages.get(chat).push({speaker:'Hey Boss',html:'<p>Next paragraph</p>'}); revision++;
+  tools.push({at,label:'Check the build',state:'Completed',detail:'OK'},{at,label:'Read logs',state:'Failed',detail:'Unavailable'}); messages.get(chat).push({speaker:'Hey Boss',html:'<p>Next paragraph</p>'}); revision++; await notify();
   await page.getByText('Next paragraph').waitFor();
   for(const title of ['Tool output · Completed','Check the build · Completed','Read logs · Failed'])
     await page.getByText(title,{exact:true}).waitFor();
   if(!await page.evaluate(()=>document.querySelector('#messages details').open && !!document.querySelector('#messages img') &&
       document.activeElement===document.querySelector('#messages summary'))) throw Error('Transcript updates closed open content or displaced keyboard focus');
   messages.get(chat).push(...Array.from({length:80},(_,i)=>({speaker:'You',text:'Message '+i}))); revision++;
-  visuals.push({at:messages.get(chat).length-48,id:'older',title:'Older diagram'});
+  visuals.push({at:messages.get(chat).length-48,id:'older',title:'Older diagram'}); await notify();
   await page.waitForFunction(r=>rendered===r,revision);
   if(requestedImages.includes('older'))throw Error('Opening the latest messages loaded an offscreen diagram');
   await page.getByText('Older diagram',{exact:true}).scrollIntoViewIfNeeded();
@@ -139,7 +165,7 @@ async page => {
   await page.getByRole('button',{name:'Back to latest'}).waitFor();
   const position=await page.locator('#timeline').evaluate(el=>{el.scrollTop=160;return el.scrollTop;});
   if(position===0) throw Error('History fixture did not scroll');
-  messages.get(chat).push({speaker:'You',text:'New message while reading history'}); revision++;
+  messages.get(chat).push({speaker:'You',text:'New message while reading history'}); revision++; await notify();
   await page.waitForFunction(r=>rendered===r,revision);
   if(await page.locator('#timeline').evaluate(el=>el.scrollTop)!==position) throw Error('A new message moved the reader within earlier history');
   const missing='30000000-0000-4000-8000-000000000000', unsent='40000000-0000-4000-8000-000000000000', sent=sends;
