@@ -567,6 +567,7 @@ mod tests {
                         "secret",
                         Path::new("absent-daemon.sock"),
                         Some(&enrollment),
+                        &super::super::Release::new(b"{}"),
                     );
                 }
             });
