@@ -299,7 +299,7 @@ struct ConversationView: View {
                             .foregroundStyle(ConversationColors.muted).accessibilityIdentifier("connectionRoute")
                     }
                 }.listRowBackground(ConversationColors.solid)
-                Section { Button("Disconnect this iPhone", role: .destructive) { forget = true } }.listRowBackground(ConversationColors.solid)
+                Section { Button("Disconnect this iPhone", role: .destructive) { forget = true }.foregroundStyle(ConversationColors.danger) }.listRowBackground(ConversationColors.solid)
             }.font(.system(size: messageSize)).scrollContentBackground(.hidden).background(ConversationColors.background)
                 .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showSettings = false } } }

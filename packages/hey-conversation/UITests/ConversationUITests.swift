@@ -5,6 +5,8 @@ final class ConversationUITests: XCTestCase {
     let app = XCUIApplication()
     func shot(_ name: String) {
         let attachment = XCTAttachment(screenshot: app.screenshot()); attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
+        // Keep each checkpoint visible in the requested 3 fps recording review.
+        Thread.sleep(forTimeInterval: 0.75)
     }
     func control(_ value: [String: Bool]) throws {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
