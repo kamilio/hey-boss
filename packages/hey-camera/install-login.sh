@@ -28,4 +28,4 @@ fi
 mv "$stage" "$plist"
 launchctl enable "$domain/local.hey-camera"
 launchctl bootstrap "$domain" "$plist"
-printf 'Hey Camera starts at login. Closing the window returns to the camera pill.\n'
+printf 'Hey Camera starts at login. Use the menu bar to show or hide the camera pill.\n'

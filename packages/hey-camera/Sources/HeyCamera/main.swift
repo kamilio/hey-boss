@@ -9,6 +9,8 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
     var window: NSWindow!
     var initialMovie: URL?
     private var statusItem: NSStatusItem!
+    private var pillItem: NSMenuItem!
+    private var pillHidden = UserDefaults.standard.bool(forKey: "pillHidden")
     private var freezeItem: NSMenuItem!
     private var stopItem: NSMenuItem!
     private var compactItem: NSMenuItem!
@@ -23,6 +25,8 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         statusItem.button?.image = NSImage(systemSymbolName: "video", accessibilityDescription: "Hey Camera")
         let statusMenu = NSMenu(); statusMenu.delegate = self; statusMenu.autoenablesItems = false
         statusMenu.addItem(withTitle: "Open Hey Camera · Hyper+P", action: #selector(showExpandedPanel), keyEquivalent: "").target = self
+        pillItem = statusMenu.addItem(withTitle: "Hide Pill", action: #selector(togglePill), keyEquivalent: "")
+        pillItem.target = self
         freezeItem = statusMenu.addItem(withTitle: "Freeze · Hyper+F", action: #selector(toggleFreeze), keyEquivalent: ""); freezeItem.target = self
         stopItem = statusMenu.addItem(withTitle: "Disable output · Hyper+D", action: #selector(turnOff), keyEquivalent: ""); stopItem.target = self
         statusMenu.addItem(.separator())
@@ -35,10 +39,10 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         window.isOpaque = false; window.backgroundColor = .clear; window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 900, height: 635)
         window.delegate = self
-        window.standardWindowButton(.closeButton)?.toolTip = "Return to camera pill"
+        window.standardWindowButton(.closeButton)?.toolTip = "Hide Camera Panel"
         window.standardWindowButton(.miniaturizeButton)?.target = self
         window.standardWindowButton(.miniaturizeButton)?.action = #selector(collapsePanel)
-        window.standardWindowButton(.miniaturizeButton)?.toolTip = "Return to camera pill"
+        window.standardWindowButton(.miniaturizeButton)?.toolTip = "Hide Camera Panel"
         let host = NSHostingView(rootView: CameraPanel(store: store, toggleCompact: { [weak self] in self?.toggleCompact() }))
         host.sizingOptions = []; host.wantsLayer = true; host.layer?.backgroundColor = NSColor.clear.cgColor
         let glass = NSGlassEffectView(); glass.style = .regular; glass.cornerRadius = 20; glass.contentView = host
@@ -93,6 +97,7 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         if !quitting { collapsePanel() }
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
+        pillItem.title = pillHidden ? "Show Pill" : "Hide Pill"
         freezeItem.title = store.state.frozen ? "Resume · Hyper+F" : "Freeze · Hyper+F"
         freezeItem.isEnabled = store.state.mode != "off"; stopItem.isEnabled = store.state.mode != "off"
     }
@@ -105,7 +110,12 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil); NSApp.activate()
         }
-        strip.show()
+        if !pillHidden { strip.show() }
+    }
+    @objc private func togglePill() {
+        pillHidden.toggle()
+        UserDefaults.standard.set(pillHidden, forKey: "pillHidden")
+        if pillHidden { strip.hide() } else { strip.show() }
     }
     @objc func toggleCompact() {
         if window.isVisible && !window.isMiniaturized && !NSApp.isHidden { collapsePanel() }
@@ -136,7 +146,7 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         let app = menu("Hey Camera")
         app.addItem(withTitle: "About Hey Camera", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         app.addItem(.separator())
-        app.addItem(withTitle: "Return to Camera Pill", action: #selector(collapsePanel), keyEquivalent: "h").target = self
+        app.addItem(withTitle: "Hide Camera Panel", action: #selector(collapsePanel), keyEquivalent: "h").target = self
         app.addItem(withTitle: "Quit Hey Camera", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let file = menu("File")
         let open = file.addItem(withTitle: "Open Video…", action: #selector(openMovie), keyEquivalent: "o"); open.target = self
@@ -145,7 +155,7 @@ final class CameraApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenu
         compactItem = windows.addItem(withTitle: "Compact Mode · Hyper+B", action: #selector(toggleCompact), keyEquivalent: "")
         compactItem.target = self
         compactItem.state = store.compact ? .on : .off
-        windows.addItem(withTitle: "Return to Camera Pill", action: #selector(collapsePanel), keyEquivalent: "m").target = self
+        windows.addItem(withTitle: "Hide Camera Panel", action: #selector(collapsePanel), keyEquivalent: "m").target = self
         windows.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         NSApp.windowsMenu = windows; NSApp.mainMenu = bar
     }
@@ -167,7 +177,7 @@ case "--help", "-h":
     hey-camera install-extension       Activate the signed camera extension
     hey-camera remove-extension        Deactivate the camera extension
 
-    Hyper+P and Hyper+B open/close the expanded panel. The camera pill stays visible.
+    Hyper+P and Hyper+B open/close the expanded panel. Use the menu bar to hide or show the camera pill.
     Hyper+F freezes/resumes. Hyper+D disables output.
     Hyper = Control + Command + Option + Shift.
     Space freezes/resumes. ⌘R records/saves. ⌘O opens a video.
