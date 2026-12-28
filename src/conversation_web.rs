@@ -558,7 +558,7 @@ mod tests {
     fn website_export_is_complete_distinct_and_refuses_existing_directories() {
         let directory = tempfile::tempdir_in(".").unwrap();
         let site = directory.path().join("site");
-        run(false, false, false, None, Some(&site), None).unwrap();
+        run(false, false, false, None, Some(&site), None, None).unwrap();
         let release = Release::new(b"{}", true);
         assert_ne!(release.revision, Release::new(b"{}", false).revision);
         let index = fs::read_to_string(site.join("index.html")).unwrap();
