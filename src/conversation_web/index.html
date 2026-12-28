@@ -42,6 +42,7 @@
   <div class="bar"><h2 id="settingsTitle">Conversation settings</h2><button class="button" id="closeSettings">Done</button></div>
   <label for="model">Model</label><select class="text-input" id="model" aria-describedby="modelHint"></select>
   <p id="modelHint">Saved for this conversation.</p><p id="modelError" role="alert"></p>
+  <p>Connection: <span id="connectionRoute">Reconnecting</span></p>
 </dialog>
 <div id="workspace">
 <dialog id="chats" aria-labelledby="chatsTitle">
@@ -80,6 +81,7 @@
 </footer>
 <p id="remoteNotice" role="status" hidden></p>
 <section id="offlineNotice" role="status" hidden><span></span><button class="button" id="retryOffline">Retry</button></section>
+<p id="connectionHelp" hidden>Check Wi-Fi and that your Mac is awake. <a href="/health" target="_blank" rel="noopener">Check Mac connection</a>. If Safari reports a certificate problem, enable Hey Boss Wi-Fi in Settings → General → About → Certificate Trust Settings.</p>
 </div></div>
 <dialog id="voiceSheet" aria-label="Voice conversation">
   <div id="voiceGrab">
