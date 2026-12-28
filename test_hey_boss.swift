@@ -6294,6 +6294,7 @@ func auditPhone(_ path: String) throws {
     let pipe = Pipe(); chat.process = Process(); chat.writer = pipe.fileHandleForWriting
     var bytes = Data(count: 25600); bytes.append(try Data(contentsOf:root.appendingPathComponent("first.pcm"))); bytes.append(Data(count:128000))
     var offset = 0, answered = false, heard = false, paused = false, reconnected = false, recordingReconnected = false
+    var sawLiveWords = false
     let deadline = Date().addingTimeInterval(90)
     while Date() < deadline {
         let end = min(bytes.count, offset + 2560)
@@ -6301,6 +6302,12 @@ func auditPhone(_ path: String) throws {
             raw.bindMemory(to: Int16.self).flatMap { [$0, Int16(0)] }.withUnsafeBytes { Data($0) }
         }; offset = end
         let r = try call("exchange", ["pcm":packet.base64EncodedString()])
+        if let preview = r["transcript"] as? String, chat.phase == .recording, !sawLiveWords {
+            precondition(!preview.isEmpty && chat.conversationHistory.isEmpty)
+            let state = try call("state")
+            precondition(state["transcript"] == nil && (state["messages"] as? [[String:Any]])?.isEmpty == true)
+            sawLiveWords = true
+        }
         if generation != r["generation"] as! Int { generation = r["generation"] as! Int; received = 0; played = 0 }
         if let encoded = r["pcm"] as? String {
             precondition(r["offset"] as? Int == received)
@@ -6315,6 +6322,7 @@ func auditPhone(_ path: String) throws {
             recordingReconnected = true
         }
         if !answered, chat.phase == .thinking {
+            precondition(sawLiveWords && r["transcript"] == nil, "Live words must precede and clear on final transcription")
             precondition(chat.conversationHistory.last?["content"]?.lowercased().contains("fruit") == true)
             chat.event(["InputAccepted":["message":try call("state")["turn"] as! String]])
             chat.event(["TurnCompleted":["status":"Completed","output":"An apple."]]); answered = true
@@ -6350,6 +6358,8 @@ func auditPhone(_ path: String) throws {
                  "Switch immediately while transcription continues in its original chat")
     id = try call("state")["chat"] as! String
     precondition(id != firstID.uuidString && next.conversationHistory.isEmpty)
+    let switched = try call("exchange")
+    precondition(switched["transcript"] == nil, "An old chat's words must not follow the microphone")
     let transcriptionDeadline = Date().addingTimeInterval(30)
     while chat.phase == .decoding && Date() < transcriptionDeadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05)) }
     precondition(chat.phase == .thinking && chat.conversationHistory.filter { $0["role"] == "user" }.count == 2,

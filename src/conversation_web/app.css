@@ -97,6 +97,8 @@ body.voice-active #statusBadge:not([data-alert]), #statusBadge:not([data-alert])
 #statusBadge[data-alert] { margin-right: auto }
 #notice, #caption { margin: 5px 0; max-height: 17dvh; overflow: auto; font-size: 14px }
 #caption b { color: var(--text) }
+#transcript { margin: 0 0 10px; padding-inline-start: 10px; border-inline-start: 2px solid var(--accent); font-size: 15px; line-height: 1.4; max-height: min(4.2em, 14dvh); overflow-y: auto; overflow-wrap: anywhere }
+#transcript:empty { display: none }
 #notice, #pairError { color: var(--danger) }
 .visual-card { margin: 14px 0; width: 100%; border-radius: 14px; border: 1px solid var(--line); overflow: hidden; background: white; color: #20242d }
 .visual-card button { display: block; width: 100%; padding: 12px; text-align: center; background: transparent; color: inherit }

@@ -15,6 +15,7 @@ async (page) => {
   const requests = [];
   let releaseStart;
   let offline=false, continuous=false, loseReply=false, exchangesAfterLoss=[], inputAcknowledged=0;
+  let transcript='';
   let holdMute=false, releaseMute, holdState=false, releaseState, loseMute=false, failMuteState=false;
   let backpressure=false;
   let jitter=false,jitterDrop=false,jitterCalls=0;
@@ -61,6 +62,7 @@ async (page) => {
       start:0, end:0, revision:1, messages:[], tools:[], visuals:[]
     });
     if (p.action === "exchange") {
+      if (transcript && p.chat === firstChat) r.transcript=transcript;
       if(oldPlaybackWindow)oldWindowRequests.push(Date.now());
       if(backpressure && p.pcm){pressureAttempts.push({at:Date.now(),input:p.input,pcm:p.pcm});return route.fulfill({json:{status:'ok',generation:continuous?2:1,paused,input:inputAcknowledged}});}
       if (p.pcm && p.input>inputAcknowledged) {
@@ -237,9 +239,17 @@ async (page) => {
   await page.evaluate(()=>{window.sessionMic=testMic;window.sessionContext=voice.ctx;window.sessionID=voice.id;});
   phase='recording';
   await page.getByRole('button',{name:'Send voice message'}).waitFor();
+  transcript='A word <b>in progress</b>';
+  await page.getByText(transcript,{exact:true}).waitFor();
+  transcript='Corrected words '.repeat(20);
+  await page.waitForFunction(t=>$('transcript').textContent===t,transcript);
+  if(!await page.evaluate(()=> $('transcript').scrollTop>0 && !$('draft').value &&
+      !$('messages').textContent.includes('Corrected words') &&
+      !JSON.stringify(localStorage).includes('Corrected words')))throw Error('Preview scrolled incorrectly or leaked into chat storage');
   await page.getByRole('button',{name:'Chats',exact:true}).click();
   await page.getByRole('button',{name:'Second chat',exact:true}).click();
   await page.waitForFunction(id=>chat===id && voice?.id===sessionID && !voice.muted,secondChat);
+  if(await page.locator('#transcript').isVisible())throw Error('Live words leaked across chats');
   if(requests.includes('stop') || !await page.evaluate(()=>voice.ctx===sessionContext && testMic===sessionMic && testMic.enabled))
     throw Error('Switching chats restarted the microphone');
   await page.getByRole('button',{name:'Pocket mode',exact:true}).click();

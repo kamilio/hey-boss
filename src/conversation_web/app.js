@@ -504,6 +504,7 @@ function position(v) {
   v.segments = v.segments.filter(s => s.offset+s.length > v.played);
 }
 function clearCapture(v) {
+  text($('transcript'),'');
   v.input.length=0; v.packet=null; v.full=false;
   if(v.blocks.length) {
     const through=v.blockNumber;
@@ -559,6 +560,7 @@ function disconnect(v) {
   if(!v || v.closed)return;
   position(v);
   v.disconnected=true; v.epoch++;
+  text($('transcript'),'');
   // Let already received audio bridge brief network gaps. Suspended audio must
   // still resume from its last heard sample, after checking the Mac's state.
   if(v.ctx.state!=='running') {
@@ -646,6 +648,11 @@ async function pump(v) {
     if (!v.closed && epoch===v.epoch) {
       v.disconnected=false; v.interrupted=false; v.setMuted(!!snapshot?.muted); connected=true; connection();
       play(v,r);
+      const preview = v.muted ? '' : r.transcript || '', line = $('transcript');
+      if (line.textContent !== preview) {
+        line.textContent = preview;
+        if (preview) line.scrollTop = line.scrollHeight;
+      }
       delay = v.packet ? 65 : v.blocks.length || v.input.length >= 3 || (r.pcm && v.received-r.offset>r.rate*.08 && v.end-v.ctx.currentTime<1) ? 0 : snapshot?.voice.listeningPaused && !v.segments.length ? 450 : 65;
     }
   } catch(e) {

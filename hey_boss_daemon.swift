@@ -10144,7 +10144,13 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             guard owns, let audio else { throw StorageError(description: "Voice session ended.") }
             // No input arrives and narration cannot advance without acknowledged
             // frames while the phone is offline. Retain both until it reconnects.
-            return try audio.exchange(p, capture: p.chat == selected)
+            var result = try audio.exchange(p, capture: p.chat == selected)
+            // Volatile words belong only to this microphone, never the saved chat or a state poll.
+            if p.chat == selected, !micMuted, phase == .recording || phase == .decoding,
+               let preview = (liveTranscript ?? finishingTranscript)?.preview, !preview.isEmpty {
+                result["transcript"] = preview
+            }
+            return result
         }
         if p.action == "state" {
             let end = min(messages.count, max(0, p.before ?? messages.count)), start = max(0, end - Self.pageSize)
@@ -10792,8 +10798,11 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             // The detector sends the buffered opening frames immediately after began.
             ConversationPronunciation.transcribing(selected, true)
             let onset = interruptionStarted
-            liveTranscript = recognizer.map { LiveTranscript(recognizer: $0, contextualStrings: recognitionVocabulary) { [weak self] text in
-                guard let self, self.heldReply, self.interruptionStarted == onset, self.recording != nil, !text.isEmpty else { return }
+            let clip = UUID()
+            liveTranscript = recognizer.map { LiveTranscript(id: clip, recognizer: $0, contextualStrings: recognitionVocabulary) { [weak self] text in
+                guard let self, let live = self.liveTranscript, live.id == clip, self.recording != nil else { return }
+                live.preview = String(text.suffix(400))
+                guard self.heldReply, self.interruptionStarted == onset, !text.isEmpty else { return }
                 self.interruptionAcknowledged = Self.acknowledgment(text, during: self.interruptionPassage)
                 if self.interruptionAcknowledged { self.audio?.duck(false); self.audio?.resume(); self.playNext() }
                 else { self.audio?.pause() }
@@ -10940,10 +10949,13 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return words
     }
     private final class LiveTranscript {
+        let id: UUID
+        var preview = ""
         let input: AsyncStream<AnalyzerInput>.Continuation
         let result: Task<(text: String, ends: [(TimeInterval, Int)]), Error>
         let contextualStrings: [String]
-        init(recognizer: SFSpeechRecognizer, contextualStrings: [String], onText: @escaping (String) -> Void) {
+        init(id: UUID, recognizer: SFSpeechRecognizer, contextualStrings: [String], onText: @escaping (String) -> Void) {
+            self.id = id
             self.contextualStrings = contextualStrings
             let (stream, producer) = AsyncStream<AnalyzerInput>.makeStream()
             input = producer
