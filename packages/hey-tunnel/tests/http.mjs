@@ -87,3 +87,19 @@ test('partial chunk trailers, cancellation and errors never release a reusable s
     assert.deepEqual(releases, [false]);
   }
 });
+
+test('reading from a full stream wakes transport only when capacity returns', async () => {
+  let parser, resumed = 0;
+  const response = new Promise((resolve, reject) => {
+    parser = new HttpResponse('GET', resolve, reject, () => {}, () => resumed++);
+  });
+  parser.push(bytes('HTTP/1.1 200 OK\r\nContent-Length: 65537\r\n\r\n' + 'x'.repeat(65536)));
+  const reader = (await response).body.getReader();
+  assert.equal(resumed, 0);
+  assert.equal((await reader.read()).value.length, 65536);
+  assert.equal(resumed, 1);
+  parser.push(bytes('y'));
+  assert.equal((await reader.read()).value[0], 121);
+  assert.equal((await reader.read()).done, true);
+  assert.equal(resumed, 1);
+});

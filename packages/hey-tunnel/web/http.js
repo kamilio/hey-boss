@@ -2,11 +2,12 @@ const decoder = new TextDecoder('iso-8859-1');
 
 // Incremental HTTP/1 response parsing; TCP and WireGuard provide transport.
 export class HttpResponse {
-  constructor(method, resolve, reject, release) {
+  constructor(method, resolve, reject, release, resume) {
     this.method = method;
     this.resolve = resolve;
     this.reject = reject;
     this.release = release;
+    this.resume = resume;
     this.buffer = new Uint8Array();
     this.state = 'headers';
     this.remaining = 0;
@@ -81,7 +82,13 @@ export class HttpResponse {
         this.remaining = Number(length);
         const stream = noBody ? null : new ReadableStream({
           start: controller => { this.controller = controller; },
-          pull: () => { try { this.parse(); } catch (error) { this.fail(error); } },
+          pull: () => {
+            if (this.parsing) return;
+            try {
+              this.parse();
+              if (this.wantsData) this.resume?.();
+            } catch (error) { this.fail(error); }
+          },
           cancel: () => { this.canceled = true; if(this.done)return;this.done = true; this.release(); },
         }, {highWaterMark: 65536, size: chunk => chunk.byteLength});
         headers.delete('transfer-encoding');

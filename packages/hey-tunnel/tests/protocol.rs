@@ -33,3 +33,17 @@ fn invalid_configuration_and_untrusted_datagrams_do_not_panic() {
     assert_eq!(initiation.len(), 148);
     assert!(tunnel.read(connection).unwrap().is_empty());
 }
+
+#[test]
+fn quiet_handshake_waits_for_wireguard_retry_unless_tcp_is_due_first() {
+    let private = generate_private_key().unwrap();
+    let router = public_key(&generate_private_key().unwrap()).unwrap();
+    let mut tunnel = Tunnel::new(&private, &router, "10.0.0.2", "10.0.0.1", None).unwrap();
+    tunnel.poll().unwrap();
+    let retry = tunnel.next_delay();
+    assert!((1000..=5000).contains(&retry));
+    tunnel.open(80).unwrap();
+    assert_eq!(tunnel.next_delay(), 0);
+    tunnel.poll().unwrap();
+    assert!((1..retry).contains(&tunnel.next_delay()));
+}

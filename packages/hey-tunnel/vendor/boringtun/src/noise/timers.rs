@@ -122,7 +122,8 @@ impl Tunn {
             _ => {}
         }
 
-        let time = self.timers[TimeCurrent];
+        let time = Instant::now().duration_since(self.timers.time_started);
+        self.timers[TimeCurrent] = time;
         self.timers[timer_name] = time;
     }
 
@@ -163,6 +164,44 @@ impl Tunn {
                 *t = time_now;
             }
         }
+    }
+
+    /// Time until update_timers has work, for event-driven clients.
+    pub fn next_timer(&self) -> Duration {
+        let t = &self.timers;
+        let now = Instant::now().duration_since(t.time_started);
+        let session = t[TimeSessionEstablished];
+        let mut next = session + REJECT_AFTER_TIME * 3;
+        for (slot, started) in self.sessions.iter().zip(t.session_timers) {
+            if slot.is_some() {
+                next = next.min(started + REJECT_AFTER_TIME + Duration::from_millis(1));
+            }
+        }
+        if self.handshake.has_cookie() {
+            next = next.min(t[TimeCookieReceived] + COOKIE_EXPIRATION_TIME);
+        }
+        if let Some(sent) = self.handshake.timer() {
+            next = next.min(t[TimeLastHandshakeStarted] + REKEY_ATTEMPT_TIME);
+            return next.saturating_sub(now).min(REKEY_TIMEOUT.saturating_sub(sent.elapsed()));
+        }
+        if t.is_initiator() {
+            if session < t[TimeLastDataPacketSent] {
+                next = next.min(session + REKEY_AFTER_TIME);
+            }
+            if session < t[TimeLastDataPacketReceived] {
+                next = next.min(session + REJECT_AFTER_TIME - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT);
+            }
+        }
+        if t.want_handshake && t[TimeLastDataPacketSent] > t[TimeLastPacketReceived] {
+            next = next.min(t[TimeLastPacketReceived] + KEEPALIVE_TIMEOUT + REKEY_TIMEOUT);
+        }
+        if t.want_keepalive && t[TimeLastDataPacketReceived] > t[TimeLastPacketSent] {
+            next = next.min(t[TimeLastPacketSent] + KEEPALIVE_TIMEOUT);
+        }
+        if let Some(interval) = self.persistent_keepalive() {
+            next = next.min(t[TimePersistentKeepalive] + Duration::from_secs(interval.into()));
+        }
+        next.saturating_sub(now)
     }
 
     pub fn update_timers<'a>(&mut self, dst: &'a mut [u8]) -> TunnResult<'a> {

@@ -95,6 +95,14 @@ export class Tunnel {
         }
     }
     /**
+     * Next TCP, DNS or WireGuard deadline, in milliseconds.
+     * @returns {number}
+     */
+    next_delay() {
+        const ret = wasm.tunnel_next_delay(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * @param {number} port
      * @returns {number}
      */
@@ -114,7 +122,7 @@ export class Tunnel {
         }
     }
     /**
-     * Called on a short browser timer and after receiving or writing data.
+     * Called on I/O or a protocol deadline.
      */
     poll() {
         try {

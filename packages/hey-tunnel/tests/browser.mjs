@@ -114,7 +114,19 @@ try {
         }, config);
         assert.match(denial, /already connected in another tab/);
       } finally { await otherTab.close(); }
-      await page.evaluate(() => window.live.close());
+      await page.evaluate(async () => {
+        const {Tunnel} = await import('/pkg/hey_tunnel.js');
+        const poll = Tunnel.prototype.poll;
+        let wakes = 0;
+        Tunnel.prototype.poll = function () { wakes++; return poll.call(this); };
+        try {
+          await new Promise(resolve => setTimeout(resolve, 1250));
+          if (wakes) throw new Error(`Idle tunnel woke ${wakes} times before its first deadline`);
+        } finally {
+          Tunnel.prototype.poll = poll;
+          await window.live.close();
+        }
+      });
       const result = await page.evaluate(async config => {
         const tunnel = await window.module.connect(config, window.identity.private_key);
         try {

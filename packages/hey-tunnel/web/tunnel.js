@@ -77,8 +77,14 @@ export async function connect(config, privateKey, signal) {
     return released;
   }
   function reusable(id, since) {
-    try { return Date.now() - since < 15000 && !engine.read(id).length && !engine.finished(id); }
+    try { return performance.now() - since < 15000 && !engine.read(id).length && !engine.finished(id); }
     catch { return false; }
+  }
+  let scheduled = false;
+  function wake() {
+    if (closed || scheduled) return;
+    scheduled = true;
+    queueMicrotask(() => { scheduled = false; pump(); });
   }
   function pump() {
     if (closed) return;
@@ -94,25 +100,35 @@ export async function connect(config, privateKey, signal) {
         signal?.removeEventListener('abort', abortConnect);
         resolveReady();
       }
+      let progress = false;
       for (const [id, request] of requests) {
         try {
           if (request.offset < request.bytes.length) {
-            request.offset += engine.write(id, request.bytes.subarray(request.offset));
+            const written = engine.write(id, request.bytes.subarray(request.offset, request.offset + 65536));
+            request.offset += written;
+            if (written) progress = true;
           }
           if (request.response.wantsData) {
             const bytes = engine.read(id);
-            if (bytes.length) request.response.push(bytes);
+            if (bytes.length) {
+              request.response.push(bytes);
+              if (request.response.wantsData) progress = true;
+            }
             if (!request.response.done && request.response.wantsData && engine.finished(id)) request.response.end();
           }
         } catch (error) { request.response.fail(error instanceof Error ? error : new Error(String(error))); }
       }
-      engine.poll();
       let packet;
       while ((packet = engine.take_packet()) !== undefined) {
         if (websocket.bufferedAmount > 1024 * 1024) throw new Error('Bridge is not accepting traffic');
         websocket.send(packet);
       }
-      timer = setTimeout(pump, !established || requests.size ? 20 : 1000);
+      // Drain buffered TLS records while the reader has capacity. Once blocked,
+      // only incoming traffic, reader demand or a protocol deadline wakes us.
+      if (progress) return wake();
+      let delay = engine.next_delay();
+      for (const {since} of idle.values()) delay = Math.min(delay, since + 15000 - performance.now());
+      timer = setTimeout(pump, Math.ceil(delay));
     } catch (error) { close(error instanceof Error ? error : new Error(String(error))); }
   }
   websocket.onmessage = event => {
@@ -172,11 +188,12 @@ export async function connect(config, privateKey, signal) {
           signal.removeEventListener('abort', abort);
           const sent = requests.get(id)?.offset === bytes.length;
           requests.delete(id);
-          const now = Date.now();
+          const now = performance.now();
           if (clean && sent && !closed && !signal.aborted && idle.size < 2 && reusable(id, now)) idle.set(id, {since: now, response});
           else engine.close(id);
+          wake();
         };
-        const response = new HttpResponse(request.method, resolve, reject, release);
+        const response = new HttpResponse(request.method, resolve, reject, release, wake);
         const abort = () => response.fail(signal.reason);
         const deadline = setTimeout(() => response.fail(new Error('Backend response timed out')), 30000);
         // Once headers arrive, streaming responses may live until canceled.

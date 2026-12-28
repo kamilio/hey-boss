@@ -233,6 +233,8 @@ impl Tunnel {
             tcp::SocketBuffer::new(vec![0; 65536]),
             tcp::SocketBuffer::new(vec![0; 65536]),
         );
+        // Keep quiet response streams alive and detect a lost backend.
+        socket.set_keep_alive(Some(Duration::from_secs(20)));
         socket.set_timeout(Some(Duration::from_secs(30)));
         socket.set_nagle_enabled(false);
         socket
@@ -288,7 +290,15 @@ impl Tunnel {
         }
     }
 
-    /// Called on a short browser timer and after receiving or writing data.
+    /// Next TCP, DNS or WireGuard deadline, in milliseconds.
+    pub fn next_delay(&mut self) -> u32 {
+        let wg = self.wireguard.next_timer().as_millis() as u32;
+        self.interface
+            .poll_delay(self.now(), &self.sockets)
+            .map_or(wg, |delay| wg.min(delay.total_millis() as u32))
+    }
+
+    /// Called on I/O or a protocol deadline.
     pub fn poll(&mut self) -> Result<(), String> {
         let now = self.now();
         self.interface
