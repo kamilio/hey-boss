@@ -2391,7 +2391,7 @@ func auditNotificationReplay() {
 
 func auditCompanionNotificationReplay(page: Bool = false) {
     // Keep Unix socket paths below Darwin's 104-byte limit.
-    let root = URL(fileURLWithPath: "/tmp/hb-replay-" + UUID().uuidString)
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(".replay-" + String(UUID().uuidString.prefix(8)))
     try! FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try! FileManager.default.removeItem(at: root) }
     try! Data("1".utf8).write(to: root.appendingPathComponent("bridge-protocol"))
@@ -4490,7 +4490,8 @@ func auditPaging() {
     defer { try? FileManager.default.removeItem(at: root) }
     let path = root.appendingPathComponent("history.db").path
     let store = try! Store(path)
-    var quiet = true, shown = [String](), removed = [String]()
+    var quiet = true, shown = [String](), removed = [String](), paged = [Record]()
+    store.page = { paged.append($0) }
     store.notificationsMuted = { quiet }
     store.show = { shown.append($0.taskID) }
     store.removeMany = { removed += $0 }
@@ -4509,10 +4510,26 @@ func auditPaging() {
     _ = call(["command":"inbox_mute_agent", "task_id":ordinary.taskID, "muted":true])
     let pages = ["alert", "update", "ask"].map { send($0, page: true) }
     precondition(shown == pages.map(\.taskID), "Pages must bypass quiet hours and muted senders")
+    precondition(paged.map(\.taskID) == pages.map(\.taskID), "Only pages invoke the hook")
+    let remote: [String: Any] = ["command":"alert", "project":"Synthetic", "title":"Remote page", "question":"Quotes: ' \" $(touch unexpected)\nUnicode: ł 🏄", "page":true, "source_host":"remote.test", "task_id":"page-hook-replay"]
+    let first = call(remote)
+    precondition(call(remote)["task_id"] as? String == first["task_id"] as? String)
+    precondition(paged.count == 4, "Companion retry must not invoke the hook twice")
+    _ = call(["command":"hide", "task_id":first["task_id"]!])
+    let hook = root.appendingPathComponent("page"), received = root.appendingPathComponent("received.json")
+    try! "#!/bin/sh\nexec /bin/cat > '\(received.path)'\n".write(to: hook, atomically: true, encoding: .utf8)
+    try! FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: hook.path)
+    try! runPageHook(paged.last!, executable: hook)
+    let delivered = try! JSONDecoder().decode(Record.self, from: Data(contentsOf: received))
+    precondition(delivered.taskID == paged.last!.taskID && delivered.question == paged.last!.question)
+    try! runPageHook(paged.last!, executable: root.appendingPathComponent("absent"))
+    do { try runPageHook(paged.last!, executable: URL(fileURLWithPath: "/usr/bin/false")); preconditionFailure("Hook failure must be reported") }
+    catch {}
     quiet = false; store.mutePendingNotifications(); quiet = true; store.mutePendingNotifications()
     _ = call(["command":"inbox_mute_agent", "task_id":ordinary.taskID, "muted":true])
     precondition(pages.allSatisfy { !removed.contains($0.taskID) }, "Settings changes must not hide pages")
     let restarted = try! Store(path)
+    restarted.page = { _ in preconditionFailure("Restart must not invoke the hook") }
     restarted.notificationsMuted = { true }
     var restored = [String](); restarted.show = { restored.append($0.taskID) }; restarted.restore()
     precondition(Set(restored) == Set(pages.map(\.taskID)), "Paging must survive persistence and restart")
@@ -4523,7 +4540,7 @@ func auditPaging() {
     precondition(ui.cards.count == 2 && ui.current?.taskID == pages[2].taskID, "Native cards and questions must bypass quiet hours")
     _ = call(["command":"hide", "task_id":pages[0].taskID])
     precondition(try! store.database.get(pages[0].taskID).status == "ok", "Pages still support explicit dismissal")
-    print("PASS paging: delivery, settings changes, restart, native cards/questions, dismissal")
+    print("PASS paging: delivery, hook JSON, hook failure, deduplication, settings changes, restart, native cards/questions, dismissal")
     auditCompanionNotificationReplay(page: true)
 }
 

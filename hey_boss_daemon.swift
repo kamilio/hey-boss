@@ -533,6 +533,28 @@ final class Database {
     }
 }
 
+func runPageHook(_ row: Record, executable: URL) throws {
+    guard FileManager.default.fileExists(atPath: executable.path) else { return }
+    let input = Pipe(), process = Process()
+    process.executableURL = executable
+    process.standardInput = input
+    process.standardOutput = FileHandle.nullDevice
+    _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+    let data = try JSONEncoder().encode(row)
+    try process.run()
+    let timeout = DispatchWorkItem {
+        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+    }
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30, execute: timeout)
+    defer { input.fileHandleForWriting.closeFile(); process.waitUntilExit(); timeout.cancel() }
+    try input.fileHandleForWriting.write(contentsOf: data)
+    try input.fileHandleForWriting.close()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else {
+        throw StorageError(description: "Page hook failed for \(row.taskID) (exit \(process.terminationStatus))")
+    }
+}
+
 final class Store {
     let queue = DispatchQueue(label: "hey-boss.store", qos: .userInitiated)
     let database: Database
@@ -542,6 +564,7 @@ final class Store {
     var remove: (String) -> Void = { _ in }
     var removeMany: ([String]) -> Void = { _ in }
     var pendingChanged: (Int) -> Void = { _ in }
+    var page: (Record) -> Void = { _ in }
     func refreshPendingCount() { if let count = try? database.pendingCount() { pendingChanged(count) } }
     init(_ path: String) throws { database = try Database(path) }
     var notificationsMuted: () -> Bool = { false }
@@ -688,6 +711,7 @@ final class Store {
             if request.sync && row.status == "pending" { waiters[row.taskID, default: []].append(reply) }
             else { reply.send(created ? ["task_id": row.taskID] : row.response) }
             if created && row.quietHoursMuted != true && row.agentMuted != true { show(row) }
+            if created && row.page == true { page(row) }
             return
         }
         guard ["status", "hide", "wait"].contains(request.command) else { throw invalid("Unknown command") }
@@ -13973,6 +13997,13 @@ struct Daemon {
         let store: Store
         do { store = try Store(directory + "/history.db") }
         catch { reportFailure(error); return }
+        let pageHook = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".hey-boss/hooks/page")
+        store.page = { row in
+            DispatchQueue.global(qos: .utility).async {
+                do { try runPageHook(row, executable: pageHook) }
+                catch { reportFailure(error) }
+            }
+        }
         let quietPath = ProcessInfo.processInfo.environment["HEY_BOSS_ISSUE_DB"] ?? directory + "/issues.db"
         store.notificationsMuted = { NotificationQuietHours.load(quietPath).active() }
         overview.subscriptionQuota.notify = { id, title, message, completion in

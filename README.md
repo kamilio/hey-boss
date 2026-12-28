@@ -756,6 +756,15 @@ Add `--page` to an alert, update, image, or question to bypass quiet hours and m
 senders: `hey-boss notif alert --page --title 'Service down' 'API is unreachable'`.
 Pages appear on the Mac and remain dismissible like other notices.
 
+To add another delivery channel, install an executable at `~/.hey-boss/hooks/page`
+on the receiving Mac. Each new page runs it in the background with the native
+notification JSON on stdin, including `taskID`, `kind`, `project`, `title`,
+`question`, `description`, and `linkURL` when present. Notification text is data,
+never shell arguments. The hook runs for local and companion pages, but not for
+ordinary notifications, retries, or restored cards. It has 30 seconds to finish.
+Failures go to the daemon log and leave the normal notification intact. Delivery
+is best effort with no hook retries. Remove the executable to disable it.
+
 For a detail read without expanding commit or attachment history, use
 `hey-boss issue view NUMBER --compact --json` (also supports `--supervisor`).
 It keeps the complete requirements, lifecycle, ownership/reservation guards,
