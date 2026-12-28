@@ -16,6 +16,7 @@ fetch() {
 fetch model_int8.onnx 52103da71501481a503681ac90c6d6fcf01e08bfeeb14d155998cbf7dc6ea811 "https://huggingface.co/OpenPronounce/wav2vec2-base-phones-en/resolve/$model_revision/onnx/model_int8.onnx"
 fetch vocab.json d732ab2456c0c017930001dc9af0b41b3b93d25b2eb9740bf9d925508d7d87d0 "https://huggingface.co/OpenPronounce/wav2vec2-base-phones-en/resolve/$model_revision/vocab.json"
 fetch cmudict.dict 81917843c7f44ce2b094ac63873c2c7a4cf802040792c455ba3ca406891c3d22 'https://raw.githubusercontent.com/cmusphinx/cmudict/74790861f652b15e4ac49015a90074ad62a27690/cmudict.dict'
+fetch cosette.safetensors 55ee4a23179f2efde2c4364487597050769b778363fd9dce107772371ed4fc72 'https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/languages/english_18m_2026-10/embeddings/cosette.safetensors'
 # Reuse the runtime already shipped with Hey Boss; no Python, Torch, or service.
 runtime='/opt/homebrew/opt/hey-boss/libexec/Hey Boss.app/Contents/Frameworks/libonnxruntime.dylib'
 if [ ! -f "$runtime" ]; then

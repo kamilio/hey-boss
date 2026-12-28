@@ -14,7 +14,7 @@ final class PocketSpeech {
         child.currentDirectoryURL = directory
         child.arguments = ["serve", "--host", "127.0.0.1", "--port", "0",
             "--config", directory.appendingPathComponent("config.yaml").path,
-            "--default-voice", directory.appendingPathComponent(voice + ".safetensors").path]
+            "--default-voice", voice.hasPrefix("/") ? voice : directory.appendingPathComponent(voice + ".safetensors").path]
         child.standardInput = FileHandle.nullDevice; child.standardOutput = FileHandle.nullDevice
         child.standardError = errors
         child.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }

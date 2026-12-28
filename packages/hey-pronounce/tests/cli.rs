@@ -78,7 +78,18 @@ fn conversation_scope_is_inherited_by_all_recording_lookups() {
         value(Some("chat-b"), &["analyze", "b"])["status"],
         "pending"
     );
-    drop(lock);
+    fs::remove_file(recordings.join("chat-b/b.feedback.json")).unwrap();
+    let result_path = recordings.join("chat-b/b.feedback.json");
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        fs::write(result_path, br#"{"words":[],"analysis_seconds":0.1}"#).unwrap();
+        drop(lock);
+    });
+    let started = std::time::Instant::now();
+    let ready = value(Some("chat-b"), &["feedback", "--sync"]);
+    assert_eq!(ready[0]["feedback"]["analysis_seconds"], 0.1);
+    assert!(started.elapsed() >= std::time::Duration::from_millis(150));
+    worker.join().unwrap();
     fs::remove_file(recordings.join("chat-b/b.feedback.json")).unwrap();
     assert_eq!(
         value(Some("chat-b"), &["latest"])["feedback_status"],
