@@ -6206,6 +6206,20 @@ func auditParallelChats(_ path: String) throws {
     first.process = Process(); first.writer = wireA.fileHandleForWriting
     second.process = Process(); second.writer = wireB.fileHandleForWriting
     precondition(first.phase == .thinking && second.phase == .thinking && desktop.phase == .thinking)
+    let page = try call("state",["chat":a])
+    let known: [String:Any] = ["chat":a,"history":page["history"]!,"stableEnd":page["stableEnd"]!,"revision":page["revision"]!]
+    precondition(try! call("state",known)["messages"] == nil)
+    precondition(try! call("state",["chat":a,"controlsOnly":true])["messages"] == nil)
+    first.event(["TextDelta":["text":"First version"]])
+    let delta = try call("state",known)
+    precondition(delta["messageStart"] as? Int == 1 && delta["stableEnd"] as? Int == 1)
+    precondition((delta["messages"] as! [[String:Any]]).count == 1)
+    first.event(["Message":["text":"Corrected version"]])
+    let final = try call("state",known)
+    precondition((final["messages"] as! [[String:Any]]).first?["text"] as? String == "Corrected version")
+    precondition(final["stableEnd"] as? Int == 2)
+    let reset = try call("state",known.merging(["history":UUID().uuidString]) { _,new in new })
+    precondition(reset["messageStart"] == nil && (reset["messages"] as! [[String:Any]]).count == 2)
     precondition(try! call("state",["chat":a])["chat"] as? String == a)
     _ = try call("open",["chat":b])
     precondition(sessions.current === desktop && desktop.input.stringValue == "Keep the Mac draft")

@@ -51,6 +51,9 @@ struct PhoneRequest: Codable {
     let pcm, text: String?
     let generation, played, received, revision, before, input: Int?
     let playbackMilliseconds, voiceStamp: Int?
+    let history: UUID?
+    let stableEnd: Int?
+    let controlsOnly: Bool?
     let media: UUID?
     let compactTools: Bool?
     let toolID: String?
@@ -9659,6 +9662,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         checkpoint = Checkpoint(saved: saved, end: end + UInt64(data.count), size: end + UInt64(data.count))
     }
     private let saveURL: URL
+    private var phoneHistory = UUID()
     private var messages: [Message] = [] { didSet { phoneRevision += 1 } }
     private var thread: String?
     private var restoreError: String?
@@ -10308,11 +10312,24 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 let view = (alert.accessoryView as? NSScrollView)?.documentView as? NSTextView
                 result["approval"] = ["id":id, "text":[alert.messageText, alert.informativeText, view?.string ?? ""].joined(separator:"\n")]
             }
-            if p.revision != phoneRevision || p.chat != selected {
+            if p.controlsOnly != true && (p.revision != phoneRevision || p.chat != selected || (p.history != nil && p.history != phoneHistory)) {
                 result["heading"] = headline.stringValue
                 result["hint"] = hint.stringValue
                 result["placeholder"] = input.placeholderString
-                result["messages"] = messages[start..<end].map { ["speaker":$0.speaker, "text":$0.text, "files":($0.files ?? []).map(\.payload)] as [String:Any] }
+                // Published messages are append-only except for the streaming reply.
+                // Its full Markdown source must be rendered together, including corrections.
+                var from = start
+                if p.before == nil {
+                    let stableEnd = messageLabel == nil ? end : max(0, end - 1)
+                    result["history"] = phoneHistory.uuidString
+                    result["stableEnd"] = stableEnd
+                    if p.chat == selected, p.history == phoneHistory, p.revision != nil,
+                       let known = p.stableEnd, known > start, known <= stableEnd {
+                        from = known
+                        result["messageStart"] = from
+                    }
+                }
+                result["messages"] = messages[from..<end].map { ["speaker":$0.speaker, "text":$0.text, "files":($0.files ?? []).map(\.payload)] as [String:Any] }
                 result["tools"] = activities.filter { $0.afterMessage >= start && $0.afterMessage <= end }.map {
                     var row: [String:Any] = ["id":$0.id,"at":$0.afterMessage,"label":$0.description,"state":$0.state]
                     if p.compactTools != true { row["detail"] = toolDetail($0) }
@@ -10592,6 +10609,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return save()
     }
     func clearTurns() {
+        phoneHistory = UUID()
         model = "poe/Gemini-4-Neon"
         t3Thread = nil; t3LastUpdate = nil; t3Pending = nil; t3Processing = nil
         firstRendered = 0
@@ -12098,6 +12116,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return value
         }
         visuals = saved.visuals ?? []
+        phoneHistory = UUID()
         messages = saved.messages; firstRendered = messages.count
         showEarlier()
         if !messages.isEmpty { revealLatest() }

@@ -209,7 +209,7 @@ async function flushQueue() {
       waiting.add(item.chat);
       if(item.error) continue;
       try {
-        const state=await api('state',{chat:item.chat});
+        const state=await api('state',{chat:item.chat,controlsOnly:true});
         if(state.chat!==item.chat || !state.canSend || !state.queuedSend) continue;
         for(const file of item.files || []) {
           const stored=await fileStore('get',file.id);
@@ -365,8 +365,10 @@ const visibleImages=new IntersectionObserver(entries=>{
 async function refresh() {
   if(pendingSelection)return;
   const sequence = ++refreshCount;
+  const prior=chatCache.get(chat);
+  const known=rendered!=null && prior?.before===before && prior?.state.revision===rendered ? prior.state : null;
   let s;
-  try { s = await api('state',{revision:cachedView?null:rendered,before}); }
+  try { s = await api('state',{chat,revision:rendered,before,history:known?.history,stableEnd:known?.stableEnd}); }
   catch(e) {
     if(sequence!==refreshCount || pendingSelection)return;
     if(!chat || e.message!=='Chat not found.')throw e;
@@ -376,6 +378,21 @@ async function refresh() {
     s = await api('state',{chat:null,revision:null,before:null});
   }
   if (sequence !== refreshCount || pendingSelection) return;
+  if(s.messageStart!=null) {
+    const from=s.messageStart;
+    if(!known)throw Error('Unexpected partial conversation.');
+    if(s.chat!==known.chat || s.history!==known.history || from!==known.stableEnd ||
+       s.start<known.start || from<s.start || from>known.end || from+s.messages.length!==s.end) {
+      rendered=null;
+      return refresh();
+    }
+    s.messages=known.messages.slice(s.start-known.start,from-known.start).concat(s.messages);
+    delete s.messageStart;
+  } else if(cachedView && !s.messages && known && known.chat===s.chat && known.revision===s.revision) {
+    // Restore the confirmed tool labels without reviving cached approvals or controls.
+    const {messages,tools,visuals,heading,hint,placeholder,history,stableEnd}=known;
+    Object.assign(s,{messages,tools,visuals,heading,hint,placeholder,history,stableEnd});
+  }
   return renderState(s);
 }
 function renderVoice(s,previous) {
@@ -539,7 +556,7 @@ function renderState(s,cached=false) {
     const previous=chatCache.get(chat);
     if(s.messages || previous) {
       chatCache.delete(chat);
-      chatCache.set(chat,{state:{...previous?.state,...s},before,scroll:$('timeline').scrollTop});
+      chatCache.set(chat,{state:s.messages?s:{...previous.state,...s},before,scroll:$('timeline').scrollTop});
       if(chatCache.size>8)chatCache.delete(chatCache.keys().next().value);
     }
   }
