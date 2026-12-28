@@ -13,6 +13,8 @@ let connected = null, sending = false;
 let stopping = null;
 let listing = false;
 let choosingModel = false;
+const chatCache=new Map();
+let chatSelection=0,pendingSelection=0,cachedView=false,openingChat=Promise.resolve();
 let failedRequests=0, releaseCheck, releaseChecked=0, pendingRelease, waitingRelease=false, releasePreparing=false, releasePreparationTimer, route=tunnelOnly?'Private tunnel':'Wi-Fi';
 function modelSettings() {
   const models = snapshot?.models || [], picker = $('model');
@@ -124,9 +126,9 @@ function connection() {
   $('talk').disabled = releasePreparing || !!starting || (voice ? !voice.interrupted && (voice.disconnected || snapshot?.voice.phase!=='recording') : !connected || (!!snapshot && snapshot.voice.phase!=='idle'));
   if(starting) { $('talk').dataset.phase='starting'; $('talk').ariaLabel='Starting voice'; }
   if(!connected && !voice) text($('status'),connected===null ? 'Connecting…' : 'Offline');
-  $('fresh').disabled = !connected; $('history').disabled = !connected;
+  $('fresh').disabled = !connected; $('history').disabled = !connected && !chatCache.size;
   $('newChat').disabled = !connected;
-  for(const row of $('list').children) row.disabled=!connected;
+  for(const row of $('list').children) row.disabled=!connected && (!chatCache.has(row.dataset.chat) || !!voice || !!starting);
   $('send').disabled = addingFiles || (!$('draft').value.trim() && !draftFiles(chat).length); $('attach').disabled = !chat || addingFiles;
   const sendLabel = !connected ? 'Save message for reconnection' : snapshot?.canCancel ? 'Queue message after this reply' : 'Send message';
   $('send').ariaLabel='Send message'; $('send').setAttribute('aria-description',sendLabel); $('send').title=sendLabel;
@@ -295,6 +297,7 @@ async function api(action, fields = {}) {
     body:JSON.stringify({action, chat, session:voice?.id, ...fields}), signal:AbortSignal.timeout(action==='upload'?30000:6500)}); }
   catch { throw unavailable('The Mac is unavailable. Check the connection and try again.'); }
   if (res.status === 403) {
+    chatCache.clear();
     connected=false; connection();
     $('chats').close();
     $('settingsSheet').close();
@@ -326,16 +329,24 @@ const visibleImages=new IntersectionObserver(entries=>{
   }
 });
 async function refresh() {
+  if(pendingSelection)return;
   const sequence = ++refreshCount;
   let s;
-  try { s = await api('state',{revision:rendered,before}); }
+  try { s = await api('state',{revision:cachedView?null:rendered,before}); }
   catch(e) {
+    if(sequence!==refreshCount || pendingSelection)return;
     if(!chat || e.message!=='Chat not found.')throw e;
     // Empty or deleted chats can disappear while the phone is away.
     // Keep their drafts and queued messages tied to their original chat.
+    chatCache.delete(chat);
     s = await api('state',{chat:null,revision:null,before:null});
   }
-  if (sequence !== refreshCount) return;
+  if (sequence !== refreshCount || pendingSelection) return;
+  return renderState(s);
+}
+function renderState(s,cached=false) {
+  cachedView=cached;
+  if(cached)s={...s,queuedSend:false,canSend:false,canCancel:false,canPause:false,canSelectModel:false,queuePaused:false,approval:null,paused:false,muted:false,tools:s.tools.map(tool=>tool.state==='Running'?{...tool,state:'Last seen running'}:tool),voice:{phase:'thinking',message:'Refreshing conversation…'}};
   if ($('notice').hasAttribute('data-connection')) {
     $('notice').removeAttribute('data-connection'); text($('notice'), '');
   }
@@ -344,11 +355,10 @@ async function refresh() {
     if (voice) resetVoiceChat(voice);
     try { saveDraft(); $('draft').value=localStorage.getItem(draftKey(s.chat)) || ''; }
     catch { notice(Error('Could not save the draft on this device.')); }
-    if (before!=null) { before=null; rendered=null; chat=s.chat; return refresh(); }
+    if (before!=null && !cached) { before=null; rendered=null; chat=s.chat; return refresh(); }
   }
   const wasConnected = connected;
-  failedRequests=0;$('connectionHelp').hidden=true;
-  connected=true;
+  if(!cached){failedRequests=0;$('connectionHelp').hidden=true;connected=true;}
   const previous = snapshot;
   if(!chat) {
     try {
@@ -490,8 +500,16 @@ async function refresh() {
   let selectedRow=false;
   for(const row of $('list').children) { const selected=row.dataset.chat===chat; if(selected)row.setAttribute('aria-current','true');else row.removeAttribute('aria-current'); selectedRow ||= selected; }
   const refreshChats=previous ? (previous.chat!==chat && !selectedRow) || !wasConnected || (previous.chat===chat && !after && $('list').children.length<=30 && (previous.end!==s.end || (previous.voice.phase!=='idle' && v.phase==='idle'))) : !$('list').children.length;
-  if($('chats').open && refreshChats)void list(true);
-  try { outbox(); void flushQueue(); } catch { notice(Error('Could not read queued messages on this device.')); }
+  if(!cached && $('chats').open && refreshChats)void list(true);
+  if(!cached) {
+    const previous=chatCache.get(chat);
+    if(s.messages || previous) {
+      chatCache.delete(chat);
+      chatCache.set(chat,{state:{...previous?.state,...s},before,scroll:$('timeline').scrollTop});
+      if(chatCache.size>8)chatCache.delete(chatCache.keys().next().value);
+    }
+  }
+  try { outbox(); if(!cached)void flushQueue(); } catch { notice(Error('Could not read queued messages on this device.')); }
 }
 function cleanup(v) {
   if (!v || v.closed) return;
@@ -586,6 +604,13 @@ function resetVoiceChat(v) {
 async function switchConversation(action, fields={}) {
   const v=voice;
   if(v && (v.disconnected || v.blocks.length))throw Error('Wait for recorded audio to send before changing chats.');
+  const cached=action==='open' && !v && !starting ? chatCache.get(fields.chat) : null;
+  if(action==='open' && !connected && !cached)throw Error('Reconnect to open a conversation that is not cached.');
+  const offline=cached && !connected;
+  const selection=++chatSelection;
+  pendingSelection=selection;refreshCount++;
+  const previous=chatCache.get(chat);
+  if(previous)previous.scroll=$('timeline').scrollTop;
   if(v) {
     position(v);v.switching=true;v.epoch++;v.setMuted(true);
     for(const node of v.nodes) { try { node.stop(); } catch {} }
@@ -593,16 +618,24 @@ async function switchConversation(action, fields={}) {
   }
   try {
     saveDraft();
-    const result=await api(action,fields);
+    if(cached){before=cached.before;rendered=null;renderState(cached.state,true);$('timeline').scrollTop=cached.scroll;}
+    if(offline)return;
+    // Keep Mac selections in click order; superseded queued selections need no request.
+    const request=openingChat=openingChat.catch(()=>{}).then(()=>selection===chatSelection?api(action,fields):null);
+    const result=await request;
+    if(selection!==chatSelection)return;
     if(result.chat && result.chat!==chat) {
       chat=result.chat; $('draft').value=localStorage.getItem(draftKey(chat)) || '';
       if(v)resetVoiceChat(v);
     }
-    before=null; rendered=null;
+    if(!cached){before=null;rendered=null;}
   }
   finally {
-    if(v) v.switching=false;
-    await refresh();
+    if(selection===chatSelection) {
+      pendingSelection=0;
+      if(v)v.switching=false;
+      await refresh();
+    }
   }
 }
 function disconnect(v) {
