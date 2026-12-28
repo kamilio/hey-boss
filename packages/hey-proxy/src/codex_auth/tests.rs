@@ -173,7 +173,7 @@ async fn rejected_refresh_is_redacted_and_not_replayed_after_restart() {
 #[tokio::test]
 async fn uncertain_refresh_is_not_replayed_and_new_login_recovers() {
     use axum::{body::Body, response::IntoResponse};
-    for outcome in ["invalid_json", "lost_body", "server_error"] {
+    for outcome in ["invalid_json", "lost_body"] {
         let count = Arc::new(AtomicUsize::new(0));
         let calls = count.clone();
         let (url, server) = serve(Router::new().route(
@@ -192,11 +192,7 @@ async fn uncertain_refresh_is_not_replayed_and_new_login_recovers() {
                                 Err(std::io::Error::other("synthetic lost response")),
                             ]),
                         )),
-                        _ => (
-                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                            "private server failure",
-                        )
-                            .into_response(),
+                        _ => unreachable!(),
                     }
                 }
             }),
@@ -272,34 +268,55 @@ async fn connection_failure_does_not_poison_refresh_across_restart() {
 }
 
 #[tokio::test]
-async fn rate_limit_backs_off_without_requiring_new_login() {
-    let count = Arc::new(AtomicUsize::new(0));
-    let calls = count.clone();
-    let (url, server) = serve(Router::new().route(
-        "/oauth/token",
-        post(move || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async { axum::http::StatusCode::TOO_MANY_REQUESTS }
-        }),
-    ))
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("codex.json");
-    fixture(&path, 1);
-    let manager = TokenManager::default();
-    for _ in 0..2 {
-        let error = manager
+async fn rate_limits_and_server_errors_back_off_then_recover_after_restart() {
+    use axum::response::IntoResponse;
+    for status in [429, 500, 502, 503, 504] {
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let (url, server) = serve(Router::new().route(
+            "/oauth/token",
+            post(move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        (
+                            axum::http::StatusCode::from_u16(status).unwrap(),
+                            "private server failure",
+                        )
+                            .into_response()
+                    } else {
+                        fresh_response().into_response()
+                    }
+                }
+            }),
+        ))
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("codex.json");
+        fixture(&path, 1);
+        let manager = TokenManager::default();
+        for _ in 0..2 {
+            let error = manager
+                .credentials(&path, &reqwest::Client::new(), &url)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<RefreshError>(),
+                Some(&RefreshError::Unavailable)
+            );
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(load(&path).unwrap().refresh_error, None);
+        assert_eq!(load(&path).unwrap().refresh_token, "codex-refresh-old");
+        let credentials = TokenManager::default()
             .credentials(&path, &reqwest::Client::new(), &url)
             .await
-            .unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<RefreshError>(),
-            Some(&RefreshError::Unavailable)
-        );
+            .unwrap();
+        assert_eq!(credentials.access_token, "codex-oat-synthetic-new");
+        assert_eq!(load(&path).unwrap().refresh_token, "codex-refresh-new");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        server.abort();
     }
-    assert_eq!(count.load(Ordering::SeqCst), 1);
-    assert_eq!(load(&path).unwrap().refresh_error, None);
-    server.abort();
 }
 
 #[tokio::test]
