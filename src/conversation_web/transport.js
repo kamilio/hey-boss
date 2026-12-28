@@ -84,6 +84,7 @@ export async function request(path, options) {
   if(!profile || await reachable()) {
     try {
       const response=await fetch(path,{...options,headers:headers(options)});
+      if(response.ok && tunnel){const previous=tunnel;tunnel=null;await previous.close();}
       if(response.ok) {local=true;checked=Date.now();route('Wi-Fi');void enroll();}
       return response;
     } catch(error) {

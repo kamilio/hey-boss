@@ -92,6 +92,8 @@ try {
     try {
       const context=await browser.newContext({viewport:{width:390,height:844},ignoreHTTPSErrors:true});
       const page=await context.newPage();page.setDefaultTimeout(30000);
+      const sockets=[];page.on('websocket',socket=>{if(socket.url()===config.bridge_url)sockets.push(socket);});
+      page.on('framenavigated',frame=>{if(frame===page.mainFrame())sockets.length=0;});
       page.on('pageerror',error=>console.error(name+':',error));
       await page.goto(origin);
       await page.waitForFunction(()=>document.querySelector('#pair').open && !!navigator.serviceWorker.controller);
@@ -116,8 +118,11 @@ try {
       assert.equal(devices.size,2);await blocked.close();
       const send=async text=>{await page.getByRole('textbox',{name:'Message'}).fill(text);await page.getByRole('button',{name:'Send message',exact:true}).click();};
       await send('First local message');await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);assert.equal(accepted.size,1);
+      assert.equal(sockets.length,0,'Local access must not open a VPN connection');
       // Same URL with the whole LAN website unavailable. Only WSS remains reachable.
       lanOffline=true;
+      await page.evaluate(async()=>{dispatchEvent(new Event('online'));await api('state');});
+      assert.ok(remoteAPI>0,'Leaving the LAN must connect automatically without reloading');
       await page.goto(origin+'/?from=home',{waitUntil:'domcontentloaded'});
       await page.waitForFunction(()=>connected && !!snapshot?.queuedSend);assert.ok(remoteAPI>0);
       const localBefore=localAPI;
@@ -154,10 +159,14 @@ try {
       const setPeer=remove=>fetch(config.control_url,{method:'POST',body:JSON.stringify({public_key:publicKey,address:device.tunnel_address,remove})});
       assert.ok((await setPeer(true)).ok);await page.reload();await page.waitForFunction(()=>connected===false);
       assert.ok((await setPeer(false)).ok);await page.waitForFunction(()=>connected===true,{},{timeout:45000});
+      const activeSockets=sockets.filter(socket=>!socket.isClosed());assert.ok(activeSockets.length>0);
+      const closed=Promise.all(activeSockets.map(socket=>socket.waitForEvent('close')));
       lanOffline=false;await page.evaluate(()=>dispatchEvent(new Event('online')));
       await page.waitForFunction(()=>connected===true);await page.evaluate(()=>api('state'));
       for(let i=0;i<100 && localAPI===localBefore;i++)await new Promise(resolve=>setTimeout(resolve,100));
       assert.ok(localAPI>localBefore);
+      await closed;
+      assert.ok(sockets.every(socket=>socket.isClosed()),'Returning to the LAN must close the VPN connection');
       await page.reload();await page.waitForFunction(()=>connected && !document.querySelector('#pair').open);assert.equal(devices.size,2);
       console.log(name+': automatic enrollment, lost enrollment reply, two phones, cached local URL → real WireGuard HTTPS, private saved profile, cancellation, offline outbox, deduplication, bridge restart, peer revocation/recovery and LAN return passed');
     } finally {
