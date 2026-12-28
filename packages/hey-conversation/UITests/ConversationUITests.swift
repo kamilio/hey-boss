@@ -30,8 +30,7 @@ final class ConversationUITests: XCTestCase {
         wait(for: [done], timeout: 5)
         return try XCTUnwrap(profile)
     }
-    @MainActor func testRecordedConversationFlow() throws {
-        continueAfterFailure = false
+    @MainActor func pairFixture() throws -> String {
         try control(["reset": true])
         app.launch()
         // A previous run may have retained its Keychain connection.
@@ -50,6 +49,11 @@ final class ConversationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.buttons["startVoice"].isEnabled)
         shot("02-ready")
+        return connectionProfile
+    }
+    @MainActor func testRecordedConversationFlow() throws {
+        continueAfterFailure = false
+        let connectionProfile = try pairFixture()
         app.buttons["Connection settings"].tap()
         XCTAssertTrue(app.staticTexts.matching(identifier: "connectionRoute").matching(NSPredicate(format: "label CONTAINS %@", "Wi-Fi")).firstMatch.waitForExistence(timeout: 10))
         shot("03-connection")
@@ -133,5 +137,54 @@ final class ConversationUITests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
         app.terminate(); app.launchArguments = []; app.launch()
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+    }
+
+    @MainActor func testQueueAndPairingRecoveryFlow() throws {
+        continueAfterFailure = false
+        let profile = try pairFixture()
+        try control(["holdQueue": true, "queuePaused": true])
+        app.textFields["message"].tap(); app.textFields["message"].typeText("Remove this queued message.")
+        app.buttons["Send message"].tap()
+        XCTAssertTrue(app.staticTexts["Queued · paused"].waitForExistence(timeout: 10))
+        shot("03-queue-paused")
+        app.staticTexts["Remove this queued message."].press(forDuration: 1)
+        XCTAssertTrue(app.buttons["Remove queued message"].waitForExistence(timeout: 5))
+        shot("04-remove-queue-menu")
+        app.buttons["Remove queued message"].tap()
+        XCTAssertTrue(app.staticTexts["Remove this queued message."].waitForNonExistence(timeout: 10))
+        app.textFields["message"].tap(); app.textFields["message"].typeText("Keep this queued message.")
+        app.buttons["Send message"].tap()
+        XCTAssertTrue(app.buttons["Resume queued messages"].waitForExistence(timeout: 10))
+        app.buttons["Resume queued messages"].tap()
+        XCTAssertTrue(app.staticTexts["Queued · paused"].waitForNonExistence(timeout: 10))
+        XCTAssertEqual(app.staticTexts.matching(identifier: "Keep this queued message.").count, 1)
+        shot("05-queue-resumed")
+
+        app.buttons["Connection settings"].tap(); app.buttons["Update connection"].tap()
+        app.secureTextFields["connectionProfile"].tap(); app.secureTextFields["connectionProfile"].typeText(profile)
+        try control(["deferIdleState": true])
+        app.buttons["connect"].tap()
+        XCTAssertTrue(app.staticTexts["Connecting…"].waitForExistence(timeout: 5))
+        shot("06-pairing-in-progress")
+        app.buttons["Cancel"].tap()
+        try control(["releaseIdleState": true])
+        XCTAssertTrue(app.secureTextFields["connectionProfile"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Update connection"].waitForExistence(timeout: 5))
+        shot("07-pairing-cancelled")
+
+        app.buttons["Update connection"].tap()
+        app.buttons["copyPairingCommand"].press(forDuration: 1)
+        XCTAssertTrue(app.buttons["Create new pairing identity"].waitForExistence(timeout: 5))
+        shot("08-new-identity-menu")
+        app.buttons["Create new pairing identity"].tap()
+        let replacement = try copiedCommandProfile()
+        XCTAssertNotEqual(profile, replacement)
+        app.secureTextFields["connectionProfile"].tap(); app.secureTextFields["connectionProfile"].typeText(replacement)
+        app.buttons["connect"].tap()
+        XCTAssertTrue(app.secureTextFields["connectionProfile"].waitForNonExistence(timeout: 15))
+        app.buttons["Done"].tap()
+        XCTAssertTrue(app.staticTexts["Keep this queued message."].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["notice"].exists)
+        shot("09-repaired-with-conversation-retained")
     }
 }
