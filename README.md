@@ -448,7 +448,33 @@ On macOS 26, open **Voice conversation…** in the menu bar. With Hey Talk runni
 
 **Use Conversations on iPhone.** On the Mac with Hey Boss installed, run `hey-boss chat web --install`. It starts a paired HTTPS service at login and prints the local address and certificate path. AirDrop the **Hey Boss Wi-Fi.cer** certificate to your iPhone, install it under **Settings → General → VPN & Device Management**, then enable it under **General → About → Certificate Trust Settings**. Wake the Mac and connect both devices to the same Wi-Fi. Run `hey-boss chat web --copy-link` on the Mac and paste into Safari on your iPhone to sign in automatically. The token disappears from the address bar after opening. Keep the link private: it grants access to your agent and its tools. For a Home Screen app, choose **Share → Add to Home Screen → Open as Web App**; if it asks to connect, enter the code printed by `hey-boss chat web --pairing-code` on your Mac.
 
-**Connect through WireGuard away from home.** Configure infrastructure once on
+**Use WireGuard only inside the website.** Safari can connect from the first
+visit without a phone VPN or a locally trusted Mac certificate. The browser
+runs the same Rust tunnel core as the iPhone app.
+
+```text
+Safari → trusted HTTPS site (static files)
+       → WSS /tunnel → WireGuard router → private Mac HTTPS
+```
+
+1. Configure the router and bridge below. Use a dedicated HTTPS origin you
+   control. Its scripts have access to your conversations. Restrict browser
+   peers on the router to the Mac's TCP port 4785.
+2. Run `hey-boss chat web --export-site site` with a new directory. Serve its
+   contents at the root of the bridge's HTTPS origin, with the same host and
+   port. Proxy the WebSocket path to the bridge. Serve WASM as
+   `application/wasm` and revalidate `release.json` and `sw.js` on each visit.
+   Publish the whole directory together on upgrades. Never publish the Mac's
+   state directory, pairing codes, or device profiles.
+3. Open the site and copy the command it shows to the Mac. Check that the
+   public key is from your browser before authorizing it. Paste the private
+   profile from the Mac's clipboard into that same browser. The browser keeps
+   its WireGuard private key and verifies the Mac inside the tunnel.
+
+The hosted site and local address have separate storage. Deliver messages
+queued at the old address there before switching.
+
+**Configure WireGuard.** Configure infrastructure once on
 this Mac with `hey-boss chat web --tunnel-config phone.json`:
 
 ```json
