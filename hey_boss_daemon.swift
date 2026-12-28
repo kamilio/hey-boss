@@ -52,6 +52,8 @@ struct PhoneRequest: Codable {
     let generation, played, received, revision, before, input: Int?
     let playbackMilliseconds: Int?
     let media: UUID?
+    let compactTools: Bool?
+    let toolID: String?
     let preferSVG: Bool?
     let duplex, keepRecording: Bool?
     let file: ConversationFile?
@@ -10113,6 +10115,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         if action == "chat_delete" { sessions?.chats.removeValue(forKey:id) }
         refreshHistory()
     }
+    private func toolDetail(_ activity: ToolActivity) -> String {
+        tools[activity.id].flatMap { details[$0] } ?? activity.output
+    }
     func phone(_ p: PhoneRequest) throws -> [String: Any] {
         if let sessions, p.action == "new" || p.action == "open" || (p.chat != nil && p.chat != selected && p.action != "exchange" && p.action != "stop") {
             return try sessions.phone(p)
@@ -10148,6 +10153,12 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 guard save() else { throw StorageError(description:status.stringValue) }
             }
             return ["file":file.payload]
+        }
+        if p.action == "tool_detail" {
+            guard p.chat == selected, let id = p.toolID, let activity = activities.first(where: { $0.id == id }) else {
+                throw StorageError(description: "Tool details unavailable.")
+            }
+            return ["chat":selected.uuidString, "toolID":id, "detail":toolDetail(activity)]
         }
         if p.action == "attachment", p.chat == selected, let id = p.media {
             guard let file = messages.compactMap(\.files).flatMap({ $0 }).first(where: { $0.id == id }) else { throw StorageError(description:"Attachment not found.") }
@@ -10186,7 +10197,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 result["placeholder"] = input.placeholderString
                 result["messages"] = messages[start..<end].map { ["speaker":$0.speaker, "text":$0.text, "files":($0.files ?? []).map(\.payload)] as [String:Any] }
                 result["tools"] = activities.filter { $0.afterMessage >= start && $0.afterMessage <= end }.map {
-                    ["id":$0.id,"at":$0.afterMessage,"label":$0.description,"state":$0.state,"detail":tools[$0.id].flatMap { details[$0] } ?? $0.output] as [String:Any]
+                    var row: [String:Any] = ["id":$0.id,"at":$0.afterMessage,"label":$0.description,"state":$0.state]
+                    if p.compactTools != true { row["detail"] = toolDetail($0) }
+                    return row
                 }
                 result["visuals"] = visuals.filter { $0.afterMessage >= start && $0.afterMessage <= end }.map {
                     ["at":$0.afterMessage, "id":$0.id.uuidString,"title":$0.title] as [String:Any]

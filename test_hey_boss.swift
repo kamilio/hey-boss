@@ -7534,6 +7534,22 @@ func auditConversationAgent(_ root: String) {
     chat.event(["ToolStarted": ["id": "check", "input": ["command":"pwd"]]])
     chat.event(["ToolCompleted": ["id": "check", "output": ["aggregatedOutput":"workspace"]]])
     precondition(chat.tools["check"]!.title.contains("Run command") && chat.details[chat.tools["check"]!]!.contains("workspace"))
+    func phone(_ fields: [String:Any]) throws -> [String:Any] {
+        try chat.phone(JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject: fields)))
+    }
+    let legacy = try! phone(["action":"state"])
+    let compact = try! phone(["action":"state", "compactTools":true])
+    let rows = compact["tools"] as! [[String:Any]]
+    precondition(rows.count == 3 && rows.allSatisfy { $0["detail"] == nil })
+    let id = compact["chat"] as! String
+    let expanded = try! phone(["action":"tool_detail", "chat":id, "toolID":"note"])
+    let previous = (legacy["tools"] as! [[String:Any]])[0]["detail"] as! String
+    precondition(previous.contains("printf hello") && previous.contains("hello") && expanded["detail"] as? String == previous)
+    precondition(expanded["toolID"] as? String == "note" && expanded["chat"] as? String == id)
+    for invalid in [["toolID":"note"], ["chat":UUID().uuidString, "toolID":"note"], ["chat":id, "toolID":"missing"]] {
+        let result = try? phone(invalid.merging(["action":"tool_detail"]) { _, value in value })
+        precondition(result == nil)
+    }
     precondition(spoken == 0, "Shell and hardcoded inspection descriptions must remain silent")
     chat.event(["Message": ["text": "This may take a minute."]])
     wait("Assistant heads-up is spoken") { spoken == 1 }
