@@ -387,6 +387,7 @@ fn proxy_changed(staged: &Path, destinations: &[PathBuf]) -> bool {
 }
 
 pub(super) fn publish(
+    request: &Path,
     snapshot: &Path,
     binary: &Path,
     built: &Path,
@@ -400,6 +401,7 @@ pub(super) fn publish(
         .map(|root| Ok(home()?.join(root).join("skills/hey-boss")))
         .collect::<io::Result<Vec<_>>>()?;
     publish_to(
+        request,
         snapshot,
         binary,
         built,
@@ -427,6 +429,7 @@ struct Services {
 }
 
 fn publish_to(
+    request: &Path,
     snapshot: &Path,
     binary: &Path,
     built: &Path,
@@ -480,10 +483,10 @@ fn publish_to(
             .mode(0o700)
             .create(&folder)?;
         loop {
-            queue::current(snapshot)?;
+            queue::current(request)?;
             output(Command::new("/usr/bin/swift").arg(snapshot.join("assets/rollout-idle.swift")))?;
             let lock = conversation_lock(&folder, binary)?;
-            queue::current(snapshot)?;
+            queue::current(request)?;
             let ready = Command::new("/usr/bin/swift")
                 .arg(snapshot.join("assets/rollout-idle.swift"))
                 .arg("--check")
@@ -496,7 +499,7 @@ fn publish_to(
     } else {
         None
     };
-    queue::current(snapshot)?;
+    queue::current(request)?;
     // Schema changes precede any service restart or binary replacement.
     output(
         Command::new(built)
@@ -689,6 +692,32 @@ fn publish_to(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn superseded_queue_request_cannot_publish_from_the_shared_build_tree() {
+        let temp = Temp::new().unwrap();
+        let request = temp.0.join("old");
+        fs::write(request.with_extension("request.json"), "{}").unwrap();
+        fs::write(temp.0.join("latest"), "new").unwrap();
+        let result = publish_to(
+            &request,
+            &temp.0.join("source"),
+            &temp.0.join("bin"),
+            &temp.0.join("built"),
+            &temp.0,
+            &receipt(),
+            &Services {
+                app: None,
+                companion: false,
+                skills: vec![],
+                companion_bins: vec![],
+                harvester: None,
+                proxy_home: None,
+            },
+            |_| unreachable!(),
+        );
+        assert!(result.unwrap_err().to_string().contains("superseded"));
+    }
+
     #[test]
     fn conversation_upgrade_waits_for_every_session() {
         use std::{os::unix::net::UnixListener, sync::mpsc, thread, time::Duration};
@@ -947,6 +976,7 @@ mod tests {
             );
             let result = publish_to(
                 &temp.0,
+                &temp.0,
                 &bin,
                 &built,
                 &state,
@@ -1155,6 +1185,7 @@ esac
         fs::write(state.join("upgrade-receipt.json"), "old-receipt").unwrap();
         let result = publish_to(
             &temp.0,
+            &temp.0,
             &bin,
             &built,
             &state,
@@ -1212,6 +1243,7 @@ esac
         fs::create_dir(&state).unwrap();
         fs::write(state.join("upgrade-receipt.json"), "old-receipt").unwrap();
         let result = publish_to(
+            &temp.0,
             &temp.0,
             &bin,
             &built,
@@ -1271,6 +1303,7 @@ esac
             fs::write(state.join("upgrade-receipt.json"), "old-receipt").unwrap();
             let mut registrations = Vec::new();
             let result = publish_to(
+                &temp.0,
                 &temp.0,
                 &bin,
                 &built,
@@ -1371,6 +1404,7 @@ esac
         let skill = temp.0.join("deployed");
         let state = temp.0.join("state");
         publish_to(
+            &temp.0,
             &temp.0,
             &bin,
             &built,

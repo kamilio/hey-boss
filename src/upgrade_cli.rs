@@ -847,6 +847,7 @@ fn apply(
     }
     let state = state()?;
     let installed = ordered_install(&state, &source, observed, |previous_receipt| {
+        queue::current(snapshot)?;
         let previous = inspect_unlocked(binary, &state)?;
         if previous.matches_build(&source)
             && !force
@@ -907,7 +908,14 @@ fn apply(
         if installed_id(&built).as_deref() != Some(&source.build) {
             return Err(error("Built CLI does not match source snapshot"));
         }
-        install::publish(&target.join("source"), binary, &built, &state, &receipt)?;
+        install::publish(
+            snapshot,
+            &target.join("source"),
+            binary,
+            &built,
+            &state,
+            &receipt,
+        )?;
         inspect_unlocked(binary, &state)
     })?;
     // Release the installation lock before invoking the installed binary. This
