@@ -478,6 +478,7 @@ function disconnect(v) {
 }
 function play(v, r) {
   const now = v.ctx.currentTime;
+  v.output.gain.setTargetAtTime(r.volume ?? 1, now, 0.025);
   if (v.gen !== r.generation || r.paused) {
     for (const n of v.nodes) { try { n.stop(); } catch {} }
     v.nodes.clear();
@@ -489,8 +490,7 @@ function play(v, r) {
   const raw = Uint8Array.from(atob(r.pcm),c=>c.charCodeAt(0)), pcm = new Int16Array(raw.buffer);
   const buffer = v.ctx.createBuffer(1,pcm.length,r.rate), out = buffer.getChannelData(0);
   for (let i=0;i<pcm.length;i++) out[i] = pcm[i]/32768;
-  const n = v.ctx.createBufferSource(); n.buffer = buffer; n.connect(v.ctx.destination);
-  n.connect(v.mic,0,1);
+  const n = v.ctx.createBufferSource(); n.buffer = buffer; n.connect(v.output);
   const at = Math.max(now+0.012,v.end);
   v.segments.push({at,offset:r.offset,length:pcm.length,rate:r.rate});
   v.end = at+buffer.duration; v.received += pcm.length;
@@ -552,6 +552,7 @@ async function start() {
     if (v.closed) return;
     const source = ctx.createMediaStreamSource(v.track), mic = new AudioWorkletNode(ctx,'conversation-mic',{numberOfInputs:2,processorOptions:{duplex:true}});
     source.connect(mic); mic.connect(ctx.destination); v.mic = mic; v.source = source;
+    v.output = ctx.createGain(); v.output.connect(ctx.destination); v.output.connect(mic,0,1);
     const heights = Array(11).fill(4);
     const drawMeter = () => $('levels').firstElementChild.setAttribute('d', heights.map((h,i)=>`M${2+i*5} ${12-h/2}v${h}`).join(' '));
     drawMeter();

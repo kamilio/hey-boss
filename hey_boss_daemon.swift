@@ -7936,7 +7936,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
             phonePlayed = max(phonePlayed, min(phoneSent, request.played ?? 0))
             if let passage = phonePassage, passage.complete && phonePlayed >= passage.frames { phoneFinish?() }
         }
-        var result: [String: Any] = ["generation":phoneGeneration, "paused":paused || suspended]
+        var result: [String: Any] = ["generation":phoneGeneration, "paused":paused || suspended, "volume":player.volume]
         guard let passage = phonePassage, !paused, !suspended else { return result }
         let start = request.generation == phoneGeneration ? min(phoneSent, max(phonePlayed, request.received ?? 0)) : 0
         var offset = 0, bytes = Data()
@@ -8320,6 +8320,8 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         renderNextPassage()
     }
     private var paused = false
+    var isDucked: Bool { player.volume < 1 && !paused }
+    func duck(_ quiet: Bool) { player.volume = quiet ? 0.22 : 1 }
     func pause() {
         guard !paused else { return }
         // The native player's reported time can reset briefly when paused.
@@ -8372,6 +8374,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         inputSince.withLock { $0 = mach_absolute_time() }
     }
     func stopPlayback() {
+        duck(false)
         phoneGeneration += 1; phonePassage = nil; phoneFinish = nil; phonePlayed = 0; phoneSent = 0
         parkedFrame = nil; schedulePassage = nil; scheduleGeneration += 1
         paused = false
@@ -8454,10 +8457,12 @@ func recognizeTurn(_ buffer: AVAudioPCMBuffer, recognizer: SFSpeechRecognizer, c
 }
 
 private func recognizeRequest(_ request: SFSpeechAudioBufferRecognitionRequest, recognizer: SFSpeechRecognizer,
+                              onText: @escaping (String) -> Void = { _ in },
                               completion: @escaping (Result<ReviewTranscript, Error>) -> Void) -> SFSpeechRecognitionTask {
     var transcript = ReviewTranscript(), completed = false
     return recognizer.recognitionTask(with: request) { result, error in onMain {
         guard !completed else { return }
+        if let result { onText(result.bestTranscription.formattedString) }
         if let result, result.speechRecognitionMetadata != nil || result.isFinal {
             let transcription = result.bestTranscription
             if let first = transcription.segments.first, let last = transcription.segments.last {
@@ -9281,6 +9286,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private(set) var standby: ReviewAudio?
     var recording: Data?
     private var heldReply = false
+    private var interruptionPassage = ""
+    private var interruptionAcknowledged = false
     private var transcriptionTask: Task<Void, Never>?
     private var liveTranscript: LiveTranscript?
     private var finishingTranscript: LiveTranscript?
@@ -10481,14 +10488,23 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         switch event {
         case .began where phase == .listening || phase == .decoding || answering:
             if answering {
-                audio?.pause(); heldReply = true
-                ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): holding reply until interruption is transcribed")
+                interruptionPassage = reading ? playingPassage : ""
+                interruptionAcknowledged = false
+                heldReply = true
+                if reading && Self.acknowledgment("yeah", during: interruptionPassage) { audio?.duck(true) }
+                else { audio?.pause() }
             }
             // The detector sends the buffered opening frames immediately after began.
-            liveTranscript = recognizer.map { LiveTranscript(recognizer: $0, contextualStrings: recognitionVocabulary) }
+            liveTranscript = recognizer.map { LiveTranscript(recognizer: $0, contextualStrings: recognitionVocabulary) { [weak self] text in
+                guard let self, self.heldReply, self.recording != nil, !text.isEmpty else { return }
+                self.interruptionAcknowledged = Self.acknowledgment(text, during: self.interruptionPassage)
+                if !self.interruptionAcknowledged { self.audio?.pause() }
+            } }
             recording = Data(); state(.recording, "Pause or click the voice bubble to send · Esc to cancel")
         case .pcm(let pcm) where phase == .recording:
             recording!.append(pcm); meter.capture(pcm)
+            // Long speech takes the floor even if recognition has not produced words yet.
+            if heldReply && !interruptionAcknowledged && recording!.count >= 32000 { audio?.pause() }
             if let liveTranscript, let format = audio?.format, let buffer = try? recordedBuffer(pcm, format: format) {
                 liveTranscript.input.yield(AnalyzerInput(buffer: buffer))
             }
@@ -10513,7 +10529,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             let text = transcripts.joined(separator: "\n")
             transcripts.removeAll()
             if heldReply, let audio {
-                if !audio.stopped && (text.isEmpty || (reading && playingThrough > 0 && Self.acknowledgment(text, during: playingPassage))) {
+                audio.duck(false)
+                if !audio.stopped && (text.isEmpty || Self.acknowledgment(text, during: interruptionPassage)) {
                     heldReply = false
                     ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): interruption did not take the floor; resuming reply")
                     if playbackPaused { state(.speaking, "Paused") }
@@ -10590,7 +10607,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         guard ["mm hmm", "mhm", "mmhmm", "uh huh", "yeah", "yep", "right", "okay", "ok"].contains(words),
               !passage.isEmpty, !passage.contains("?") else { return false }
         let opening = passage.lowercased().split(whereSeparator: { !$0.isLetter }).prefix(3).joined(separator: " ") + " "
-        return !["do you", "did you", "are you", "would you", "can you", "should i", "shall i", "want me",
+        return !["what", "which", "who", "where", "when", "why", "how",
+                 "do you", "did you", "are you", "would you", "could you", "can you", "can i", "should i", "should we", "shall i", "want me",
                  "is that", "does that", "let me know", "tell me", "please confirm"].contains { opening.hasPrefix($0 + " ") }
     }
     private var recognitionVocabulary: [String] {
@@ -10617,7 +10635,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let input: AsyncStream<AnalyzerInput>.Continuation
         let result: Task<(text: String, ends: [(TimeInterval, Int)]), Error>
         let contextualStrings: [String]
-        init(recognizer: SFSpeechRecognizer, contextualStrings: [String]) {
+        init(recognizer: SFSpeechRecognizer, contextualStrings: [String], onText: @escaping (String) -> Void) {
             self.contextualStrings = contextualStrings
             let (stream, producer) = AsyncStream<AnalyzerInput>.makeStream()
             input = producer
@@ -10625,7 +10643,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 defer { producer.finish() }
                 if SpeechTranscriber.isAvailable, let locale = await SpeechTranscriber.supportedLocale(equivalentTo: recognizer.locale),
                    await SpeechTranscriber.installedLocales.contains(locale) {
-                    let module = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [.audioTimeRange])
+                    let module = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [.audioTimeRange])
                     let analyzer = SpeechAnalyzer(modules: [module])
                     let context = AnalysisContext()
                     context.contextualStrings[.general] = contextualStrings
@@ -10634,6 +10652,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                         async let text: (String, [(TimeInterval, Int)]) = {
                             var text = "", ends = [(TimeInterval, Int)](), offset = 0
                             for try await result in module.results {
+                                let partial = text + String(result.text.characters)
+                                onMain { onText(partial) }
+                                guard result.isFinal else { continue }
                                 for run in result.text.runs {
                                     let part = String(result.text[run.range].characters)
                                     text += part; offset += part.utf16.count
@@ -10651,7 +10672,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 request.requiresOnDeviceRecognition = true; request.shouldReportPartialResults = true; request.addsPunctuation = true
                 request.contextualStrings = contextualStrings
                 let (results, output) = AsyncThrowingStream<ReviewTranscript, Error>.makeStream()
-                let task = recognizeRequest(request, recognizer: recognizer) { result in
+                let task = recognizeRequest(request, recognizer: recognizer, onText: onText) { result in
                     switch result {
                     case .success(let text): output.yield(text); output.finish()
                     case .failure(let error): output.finish(throwing: error)
@@ -10975,7 +10996,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         label.paintWord(styled)
     }
     private func playNext() {
-        guard pauseID == nil, !reading, !heldReply, !playbackPaused else { return }
+        guard pauseID == nil, !reading, (!heldReply || audio?.isDucked == true), !playbackPaused else { return }
         if let audio, !speech.isEmpty {
             let part = speech.removeFirst()
             reading = true; playingPassage = part.text; playingThrough = 0
@@ -10993,7 +11014,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 self.playedPassages.append(part.text); self.playingPassage = ""; self.playingThrough = 0
                 self.highlight(part.label, nil); self.reading = false; self.playNext()
             })
-        } else if turnDone {
+        } else if turnDone && !heldReply {
             state(audio == nil ? .idle : .listening, audio != nil ? "Listening" : "Voice off")
         } else if phase == .speaking { state(.thinking, "Waiting for reply…") }
     }

@@ -6559,17 +6559,20 @@ func auditInterruptedChat(_ root: String) {
         precondition(done(), "Timed out at " + label + ": " + chat.status.stringValue)
     }
     chat.connect(voice); chat.append("Read this.", from: "You"); chat.state(.thinking, "Thinking…")
-    let answer = "First we check the device and operating system. The secret unused tail is pineapple."
+    let answer = "First we check the device and operating system, then compare browser versions and network settings before trying the same action again. The secret unused tail is pineapple."
     chat.event(["TurnCompleted": ["status": "Completed", "output": answer]])
     wait("first word in playback") {
         let row = chat.rows.last!.attributedStringValue
         return row.length > 0 && row.attribute(.backgroundColor, at: 0, effectiveRange: nil) != nil
     }
     chat.receive(.candidate); chat.receive(.began)
-    precondition(!voice.player.isPlaying && chat.phase == .recording)
-    chat.receive(.pcm(Data(count: 32000))); chat.receive(.ended)
+    precondition(voice.player.isPlaying && voice.player.volume < 0.3 && chat.phase == .recording,
+                 "Speech onset should lower the explanation, not stop it")
+    chat.receive(.pcm(Data(count: 32000)))
+    precondition(!voice.player.isPlaying, "Sustained speech must stop playback without waiting for transcription")
+    chat.receive(.ended)
     wait("noise decoded") { chat.phase != .decoding }
-    precondition(chat.phase == .speaking && voice.player.isPlaying && chat.conversationHistory.count == 2, "An empty interruption must resume the same reply")
+    precondition(chat.phase == .speaking && voice.player.isPlaying && voice.player.volume == 1 && chat.conversationHistory.count == 2, "An empty interruption must resume the same reply at full volume")
     let ack = try! Data(contentsOf: dir.appendingPathComponent("ack.pcm"))
     chat.receive(.began)
     for offset in stride(from: 0, to: ack.count, by: 640) {
@@ -6582,6 +6585,9 @@ func auditInterruptedChat(_ root: String) {
     precondition(chat.phase == .speaking && voice.player.isPlaying && chat.conversationHistory.count == 2,
                  "Yeah during an explanation must resume the same passage")
     precondition(!VoiceConversation.acknowledgment("Yeah", during: "Would you like me to continue?"))
+    precondition(!VoiceConversation.acknowledgment("Okay", during: "Please confirm the deployment"))
+    precondition(!VoiceConversation.acknowledgment("Yeah", during: "Which option should we use"))
+    precondition(VoiceConversation.acknowledgment("Mm-hmm", during: answer))
     precondition(!VoiceConversation.acknowledgment("Okay, wait.", during: answer))
     chat.receive(.candidate)
     for name in ["first", "second"] {
