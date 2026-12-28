@@ -30,7 +30,11 @@ pub async fn serve(
     router: String,
     origin: String,
     tls: Option<Arc<rustls::ServerConfig>>,
+    proxy_limits: bool,
 ) -> Result<(), Error> {
+    if proxy_limits && !listener.local_addr()?.ip().is_loopback() {
+        return Err("Proxy limits require a loopback listener".into());
+    }
     let slots = Arc::new(Semaphore::new(128));
     let mut clients: HashMap<IpAddr, (Instant, u32, Weak<Semaphore>)> = HashMap::new();
     loop {
@@ -38,30 +42,35 @@ pub async fn serve(
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
-        let now = Instant::now();
-        clients.retain(|_, (since, _, active)| {
-            now.duration_since(*since) < Duration::from_secs(10) || active.strong_count() > 0
-        });
-        if clients.len() >= 1024 && !clients.contains_key(&address.ip()) {
-            continue;
-        }
-        let (since, attempts, active) =
-            clients.entry(address.ip()).or_insert((now, 0, Weak::new()));
-        if now.duration_since(*since) >= Duration::from_secs(10) {
-            *since = now;
-            *attempts = 0;
-        }
-        if *attempts >= 10 {
-            continue;
-        }
-        *attempts += 1;
-        let client = active.upgrade().unwrap_or_else(|| {
-            let client = Arc::new(Semaphore::new(8));
-            *active = Arc::downgrade(&client);
-            client
-        });
-        let Ok(client_slot) = client.try_acquire_owned() else {
-            continue;
+        let client_slot = if proxy_limits {
+            None
+        } else {
+            let now = Instant::now();
+            clients.retain(|_, (since, _, active)| {
+                now.duration_since(*since) < Duration::from_secs(10) || active.strong_count() > 0
+            });
+            if clients.len() >= 1024 && !clients.contains_key(&address.ip()) {
+                continue;
+            }
+            let (since, attempts, active) =
+                clients.entry(address.ip()).or_insert((now, 0, Weak::new()));
+            if now.duration_since(*since) >= Duration::from_secs(10) {
+                *since = now;
+                *attempts = 0;
+            }
+            if *attempts >= 10 {
+                continue;
+            }
+            *attempts += 1;
+            let client = active.upgrade().unwrap_or_else(|| {
+                let client = Arc::new(Semaphore::new(8));
+                *active = Arc::downgrade(&client);
+                client
+            });
+            let Ok(slot) = client.try_acquire_owned() else {
+                continue;
+            };
+            Some(slot)
         };
         let origin = origin.clone();
         let router = router.clone();

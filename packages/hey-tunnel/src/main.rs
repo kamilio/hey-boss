@@ -21,6 +21,9 @@ struct Args {
     /// PEM private key; paired with --tls-cert.
     #[arg(long, requires = "tls_cert")]
     tls_key: Option<PathBuf>,
+    /// Use the reverse proxy's per-client limits. Requires a loopback listener.
+    #[arg(long)]
+    proxy_limits: bool,
 }
 
 #[tokio::main]
@@ -56,7 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     eprintln!("WireGuard bridge listening on {}", listener.local_addr()?);
     tokio::select! {
-        result = hey_tunnel::bridge::serve(listener, args.router_endpoint, args.origin, tls) => result,
+        result = hey_tunnel::bridge::serve(listener, args.router_endpoint, args.origin, tls, args.proxy_limits) => result,
         result = tokio::signal::ctrl_c() => Ok(result?),
     }
 }
