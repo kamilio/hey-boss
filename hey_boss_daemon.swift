@@ -52,7 +52,7 @@ struct PhoneRequest: Codable {
     let generation, played, received, revision, before, input: Int?
     let playbackMilliseconds: Int?
     let media: UUID?
-    let duplex: Bool?
+    let duplex, keepRecording: Bool?
     let file: ConversationFile?
     let data: String?
     let files: [UUID]?
@@ -8053,6 +8053,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     // queue and word timings, but never open the Mac's input or output device.
     var phoneSession: UUID?
     var phoneDuplex = false
+    var phoneKeepRecording = false
     static let phoneInputBytes = 32768
     private var phoneActivity: NSObjectProtocol?
     private var phoneHeartbeat = ProcessInfo.processInfo.systemUptime
@@ -8063,6 +8064,11 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     private var phoneInputSequence = 0, phoneInputOffset = 0, phoneInputAcknowledged = 0
     #if HEY_BOSS_AUDIT
     func auditPhoneInput(_ writer: FileHandle) { detectorInput.withLock { $0 = writer } }
+    var auditPhoneActive: Bool { phoneActivity != nil }
+    func auditPhoneAway(_ seconds: TimeInterval) {
+        phoneHeartbeat = ProcessInfo.processInfo.systemUptime - seconds
+        checkPhoneHeartbeat()
+    }
     func auditPhonePlayback(_ buffer: AVAudioPCMBuffer) {
         phonePassage = Passage("", pronunciation: false)
         phonePassage?.append(buffer)
@@ -8070,8 +8076,26 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     #endif
     private var phonePassage: Passage?
     private var phoneFinish: (() -> Void)?
-    func exchange(_ request: PhoneRequest, capture: Bool = true) throws -> [String: Any] {
+    private func phoneConnected() {
+        guard phoneSession != nil, !stopped else { return }
         phoneHeartbeat = ProcessInfo.processInfo.systemUptime
+        if phoneActivity == nil {
+            phoneActivity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "Hey Boss phone conversation")
+        }
+    }
+    private func checkPhoneHeartbeat() {
+        guard !stopped, ProcessInfo.processInfo.systemUptime - phoneHeartbeat >= 120 else { return }
+        if phoneKeepRecording {
+            // Leave the detector pipe and playback cursors intact while offline.
+            if let phoneActivity { ProcessInfo.processInfo.endActivity(phoneActivity); self.phoneActivity = nil }
+        } else {
+            phoneWatchdog?.invalidate()
+            failed("Phone disconnected. Start voice again to reconnect.")
+        }
+    }
+    func exchange(_ request: PhoneRequest, capture: Bool = true) throws -> [String: Any] {
+        guard !stopped else { throw StorageError(description: "Voice session ended.") }
+        phoneConnected()
         if let encoded = request.pcm {
             guard let bytes = Data(base64Encoded: encoded), bytes.count <= Self.phoneInputBytes, bytes.count % (phoneDuplex ? 4 : 2) == 0 else {
                 throw StorageError(description: "Invalid microphone audio.")
@@ -8344,13 +8368,10 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
             }
         }
         try worker.run()
-        if phoneSession != nil && phoneActivity == nil {
-            phoneActivity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "Hey Boss phone conversation")
-            phoneHeartbeat = ProcessInfo.processInfo.systemUptime
+        phoneConnected()
+        if phoneSession != nil && phoneWatchdog == nil {
             phoneWatchdog = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-                guard let self, !self.stopped, ProcessInfo.processInfo.systemUptime - self.phoneHeartbeat >= 120 else { return }
-                self.phoneWatchdog?.invalidate()
-                self.failed("Phone disconnected. Start voice again to reconnect.")
+                self?.checkPhoneHeartbeat()
             }
         }
         let writer = input.fileHandleForWriting, reader = output.fileHandleForReading
@@ -10195,6 +10216,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 guard beginSession() else { throw StorageError(description: status.stringValue) }
                 let remote = ReviewAudio(); remote.conversation = true; remote.phoneSession = session
                 remote.phoneDuplex = p.duplex == true
+                remote.phoneKeepRecording = p.keepRecording == true
                 remote.setHeadphoneOutput(!remote.phoneDuplex)
                 remote.failed = { [weak self] message in self?.stop(message) }
                 do { _ = try remote.listen(cli: cli, duplex: remote.phoneDuplex) } catch { remote.stop(); state(.idle, error.localizedDescription); throw error }

@@ -15,8 +15,15 @@ func audit() {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_HANDOFF"] != nil {
+        let start = try! JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"start","keepRecording":true}"#.utf8))
+        let legacyRequest = try! JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"exchange"}"#.utf8))
+        let disabled = try! JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"start","keepRecording":false}"#.utf8))
+        precondition(start.keepRecording == true && legacyRequest.keepRecording == nil && disabled.keepRecording == false)
         let audio = ReviewAudio(), pipe = Pipe()
         audio.phoneSession = UUID(); audio.phoneDuplex = true
+        audio.phoneKeepRecording = start.keepRecording == true
+        let session = audio.phoneSession
+        audio.failed = { message in preconditionFailure(message) }
         let writer = pipe.fileHandleForWriting, reader = pipe.fileHandleForReading
         for file in [writer, reader] { _ = fcntl(file.fileDescriptor, F_SETFL, fcntl(file.fileDescriptor, F_GETFL) | O_NONBLOCK) }
         audio.auditPhoneInput(writer)
@@ -47,16 +54,31 @@ func audit() {
         precondition(exchange(1, first) == 0)
         let partial = drain()
         precondition(partial.count == capacity && partial.suffix(filler.count) == first.prefix(filler.count))
+        precondition(audio.auditPhoneActive)
+        audio.auditPhoneAway(119)
+        precondition(audio.auditPhoneActive, "A brief gap must not release the sleep assertion")
+        for seconds in [120.0, 3600, 86400] {
+            audio.auditPhoneAway(seconds)
+            precondition(!audio.stopped && !audio.suspended && !audio.auditPhoneActive && audio.phoneSession == session)
+        }
         var captured = Data(first.prefix(filler.count))
         for _ in 0..<64 {
             let ack = exchange(1, first); captured.append(drain())
             if ack == 1 { break }
         }
+        precondition(audio.auditPhoneActive, "The returning phone must reacquire its sleep assertion")
         precondition(captured == first, "Backpressure lost or repeated capture")
+        audio.auditPhoneAway(3600)
         precondition(exchange(1, first) == 1 && drain().isEmpty, "Lost reply replayed accepted capture")
         let second = Data(repeating:0x35,count:5120)
         precondition(exchange(2, second, capture:false) == 2 && drain().isEmpty, "Old chat audio reached the new chat")
         precondition(exchange(1, first) == 2 && drain().isEmpty, "Late old packet was replayed")
+        audio.muteInput(true)
+        audio.auditPhoneAway(3600)
+        precondition(exchange(3, second) == 3 && drain().isEmpty && audio.inputMuted, "Reconnection must honor explicit mute")
+        audio.muteInput(false)
+        precondition(exchange(3, second) == 3 && drain().isEmpty, "Unmuting must not replay discarded capture")
+        precondition(exchange(4, second) == 4 && drain() == second)
         print("Phone capture survives backpressure, lost replies, chat changes and late retries")
         let format = AVAudioFormat(standardFormatWithSampleRate:16000, channels:1)!
         let buffer = AVAudioPCMBuffer(pcmFormat:format, frameCapacity:48000)!
@@ -78,8 +100,33 @@ func audit() {
         precondition(fetch(20000, 0, Int.max) == 4000)
         precondition(fetch(24000, 0, 1500) == 0)
         precondition(fetch(24000, 3200, 1500) == 3200)
+        audio.auditPhoneAway(86400)
+        precondition(fetch(3200, 3200, 1500) == 12000, "Reconnection must replay unheard frames from the retained passage")
+        audio.pause()
+        audio.auditPhoneAway(3600)
+        precondition(fetch(3200, 3200, 1500) == 0, "Reconnection must honor explicit playback pause")
+        audio.resume()
+        precondition(fetch(3200, 3200, 1500) == 12000)
         print("Phone playback reserve respects legacy, packet and heard-frame limits")
         audio.stop()
+        precondition(!audio.auditPhoneActive && audio.stopped)
+        precondition((try? audio.exchange(legacyRequest)) == nil && !audio.auditPhoneActive, "A stopped session must not reconnect")
+        for keepRecording in [legacyRequest.keepRecording, disabled.keepRecording] {
+            let legacy = ReviewAudio()
+            legacy.phoneSession = UUID(); legacy.phoneKeepRecording = keepRecording == true
+            var failures = 0
+            legacy.failed = { message in
+                precondition(message == "Phone disconnected. Start voice again to reconnect.")
+                failures += 1; legacy.stop()
+            }
+            _ = try! legacy.exchange(legacyRequest)
+            legacy.auditPhoneAway(119)
+            precondition(failures == 0 && legacy.auditPhoneActive)
+            legacy.auditPhoneAway(120)
+            precondition(failures == 1 && legacy.stopped && !legacy.auditPhoneActive)
+            legacy.failed = { _ in }
+        }
+        print("Phone opt-in survives day-long outages with partial input, deduplication, playback, mute, stop and sleep assertion recovery; legacy timeout retained")
         return
     }
     if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_CHAT_OPEN"] {
