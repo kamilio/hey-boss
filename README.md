@@ -459,6 +459,9 @@ name with port (for example `chat.example.com:4785`) in `host` alongside it.
 Keep that directory private. Run `hey-boss chat web --install` after renewal.
 Setup checks the hostname and key and leaves the managed files intact.
 
+For automatic setup help on the Mac, run `tools/conversation_profile_watch.sh --install`.
+A new certificate rejection opens a QR code on the Mac for the iPhone to scan.
+
 For the private Mac certificate, run `node tools/conversation_profile.mjs`
 on the Mac and open the printed link in Safari. The setup page lasts ten
 minutes on the local Wi-Fi subnet. HTTP cannot authenticate the download.

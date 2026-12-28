@@ -44,21 +44,49 @@ ol{padding-left:1.3em}li{padding:6px 0}small{display:block;color:GrayText;margin
 <small>This gives the certificate authority system-wide trust. If the fingerprint differs or you cannot verify it, cancel and use AirDrop.</small>
 <a href="https://${host}/">Open Conversations →</a></main></html>`;
 
+const show = process.argv[2] === '--show';
+function macPage() {
+  const qr = execFileSync('/usr/bin/osascript', ['-l', 'JavaScript'], {encoding:'utf8', input:`
+    ObjC.import('CoreImage')
+    ObjC.import('AppKit')
+    const filter = $.CIFilter.filterWithName('CIQRCodeGenerator')
+    filter.setValueForKey($('http://${authority}/').dataUsingEncoding($.NSUTF8StringEncoding),'inputMessage')
+    const bitmap = $.NSBitmapImageRep.alloc.initWithCIImage(filter.outputImage)
+    const data = bitmap.representationUsingTypeProperties($.NSBitmapImageFileTypePNG,$.NSDictionary.dictionary)
+    ObjC.unwrap(data.base64EncodedStringWithOptions(0))
+  `}).trim();
+  return `<!doctype html><meta charset="utf-8"><title>Connect your iPhone</title>
+    <style>body{font:18px/1.45 system-ui;text-align:center;margin:9vh auto;max-width:32rem}
+    img{image-rendering:pixelated;width:264px}code{display:block;overflow-wrap:anywhere;font-size:15px}</style>
+    <h1>Connect your iPhone</h1>
+    <p>A device on your network rejected the Conversations certificate.
+    If that was you, scan this code with your iPhone camera.</p>
+    <img alt="Wi-Fi setup QR code" src="data:image/png;base64,${qr}">
+    <div>http://${authority}/</div>
+    <p>Setup closes in ten minutes. Before installing, compare the certificate’s SHA-256 fingerprint with this one.</p>
+    <code>${ca.fingerprint256}</code>`;
+}
 const server = createServer((req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options','nosniff');
   res.setHeader('Referrer-Policy','no-referrer');
-  res.setHeader('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'");
-  if (!lan.check(req.socket.remoteAddress) || req.headers.host !== authority || req.method !== 'GET' || !['/', '/wifi.cer'].includes(req.url)) {
+  res.setHeader('Content-Security-Policy',"default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'");
+  if (!lan.check(req.socket.remoteAddress) || req.headers.host !== authority || req.method !== 'GET') {
     res.writeHead(404).end();
   } else if (req.url === '/wifi.cer') {
     res.writeHead(200, {'Content-Type':'application/x-x509-ca-cert',
       'Content-Disposition':'inline; filename="Hey Boss Wi-Fi.cer"'}).end(ca.raw);
-  } else {
+  } else if (req.url === '/') {
     res.writeHead(200, {'Content-Type':'text/html; charset=utf-8'}).end(page);
+  } else if (show && req.url === '/mac' && req.socket.remoteAddress === address.address) {
+    res.writeHead(200, {'Content-Type':'text/html; charset=utf-8'}).end(instructions);
+  } else {
+    res.writeHead(404).end();
   }
 });
+const instructions = show ? macPage() : '';
 server.listen(4786, address.address, () => {
+  if (show) execFileSync('/usr/bin/open', [`http://${authority}/mac`]);
   console.log(`Open http://${authority}/ in Safari within 10 minutes.
 Verify the downloaded certificate on the iPhone before installing.
 SHA-256  ${ca.fingerprint256}`);
