@@ -91,16 +91,20 @@ body.voice-active #statusBadge:not([data-alert]), #statusBadge:not([data-alert])
 .visual-card button { display: block; width: 100%; padding: 12px; text-align: center; background: transparent; color: inherit }
 .visual-card img { display: block; margin: auto; width: 100%; max-height: 45dvh; object-fit: contain }
 .visual-card figcaption { font-size: 12px; padding: 0 12px 10px; color: #626975 }
-#voiceSheet { inset: auto 0 0; margin: 0 auto; width: 100%; max-width: 48rem; height: 75dvh; max-height: 94dvh; padding: 0; border: 1px solid var(--line); border-bottom: 0; border-radius: 26px 26px 0 0; background: var(--solid); overflow: hidden; box-shadow: 0 -16px 80px #0003 }
-#voiceSheet[open] { display: flex; flex-direction: column }
-#voiceSheet #timeline { width: 100%; padding-inline: 18px }
-#voiceSheet #dock { flex: none; margin-bottom: max(10px, env(safe-area-inset-bottom)); max-height: 38dvh }
-#voiceGrab { flex: none; display: flex; height: 48px; align-items: center; padding: 0 12px; touch-action: none }
-#minimizeVoice { flex: 1; height: 44px; background: transparent; border: 0; display: grid; place-items: center; padding-left: 88px }
-#minimizeVoice span { display: block; width: 36px; height: 4px; border-radius: 4px; background: var(--muted); opacity: .45 }
-#voiceGrab > .icon-button { width: 44px; height: 44px; flex: none }
-#voiceGrab #pocket { order: 1 }
-#voiceGrab #sheetHistory { order: 2 }
+main details.completed { color: var(--muted); font-size: 13px; line-height: 1.5 }
+main details.completed summary { padding: 5px 0; cursor: pointer }
+body.voice-active #voice-label { position: static; width: auto; height: auto; clip-path: none }
+body.voice-active #talk #levels { width: 34px }
+body.voice-active #talk[data-phase=recording] #levels { width: 24px }
+body.voice-active #talk[data-phase=recording] span { background: var(--accent-soft); color: var(--accent); padding-inline: 10px; border-radius: 20px }
+body.voice-active #send:disabled { display: none }
+@media (max-width: 520px) {
+  .conversation-title strong, .conversation-title .header-divider { display: none }
+  .conversation-bar { gap: 2px; padding-inline: 10px }
+  body.voice-active .controls { flex-wrap: wrap }
+  body.voice-active #talk:not([data-phase=recording],[data-phase=listening]) span > svg { display: none }
+  main { padding-inline: 16px }
+}
 #visualViewer, #pocketLock { inset: 0; margin: 0; width: 100%; height: 100dvh; max-width: none; max-height: none; border: 0; border-radius: 0; padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom)); background: var(--solid); overflow: hidden }
 #visualViewer[open] { display: flex; flex-direction: column }
 #visualViewer .bar { flex: none; padding-left: 8px }
@@ -117,7 +121,7 @@ body.voice-active #statusBadge:not([data-alert]), #statusBadge:not([data-alert])
 #unlockVoice { width: 100%; accent-color: #8795ac; height: 44px; touch-action: pan-x }
 #unlockVoice:focus-visible { outline: none }
 #unlockVoice:focus-visible::-webkit-slider-thumb { outline: 2px solid #8795ac; outline-offset: 4px }
-@media (min-width: 800px) { #expandVoice, #pocket { display: none } }
+@media (min-width: 800px) { #pocket { display: none } }
 :empty:is(#notice, #caption, #pairError) { display: none }
 dialog { color: var(--text); width: min(92%, 34rem); padding: 20px; max-height: 78dvh }
 dialog::backdrop { background: #0005 }
@@ -143,7 +147,7 @@ body:has(#pair[open]) > #workspace, body:has(#pair[open]) .conversation-bar > bu
 #offlineNotice:not([hidden]) { display: flex; align-items: center; gap: 12px; width: min(calc(100% - 32px), 46rem); align-self: center; margin: 0 0 12px; color: var(--muted); font-size: 12px }
 #offlineNotice span { flex: 1 }
 #offlineNotice button { min-height: 44px }
-#connectionHelp { width: min(calc(100% - 32px), 46rem); align-self: center; margin: 0 0 max(12px, env(safe-area-inset-bottom)); color: var(--muted); font-size: 12px; line-height: 1.5 }
+#connectionHelp { color: var(--muted); font-size: 12px; line-height: 1.5 }
 #connectionHelp a { display: inline-block; color: var(--accent); text-decoration: underline; text-underline-offset: 2px }
 @media (max-width: 440px) { #pair[open] { padding: 26px; margin-block: auto } }
 @media (max-height: 650px) { body:has(#pair[open]) { height: auto } #pair[open] { margin-block: 24px } }
@@ -175,6 +179,9 @@ body:has(#pair[open]) > #workspace, body:has(#pair[open]) .conversation-bar > bu
 }
 
 #connection, .queued small { color: var(--muted); font-size: 12px; line-height: 1.4 }
+#connectionStatus:not([hidden]) { display: flex; align-items: center; gap: 12px }
+#connectionStatus p { flex: 1; margin: 0 }
+#retryConnection { min-height: 44px; font-size: 12px; color: var(--accent) }
 #connection:empty { display: none }
 .queued small { display: block; margin-top: 6px; white-space: normal }
 .queued .button { display: block; min-height: 44px; margin-top: 4px }
@@ -182,4 +189,4 @@ body:has(#pair[open]) > #workspace, body:has(#pair[open]) .conversation-bar > bu
 @media (max-width: 470px) { #composer .icon-button { width: 40px; min-width: 40px; padding: 10px } }
 @media (max-width: 360px) { #composer .icon-button { width: 32px; min-width: 32px; padding: 6px } #talk span { min-width: 32px; padding-inline: 4px } #talk #levels { width: 44px } }
 
-#remoteNotice { margin: 0; padding: .4rem 1rem; text-align: center; font-size: .75rem; color: var(--muted); }
+#remoteNotice { font-size: .75rem; color: var(--muted) }

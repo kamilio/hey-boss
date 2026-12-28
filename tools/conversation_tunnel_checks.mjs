@@ -59,7 +59,7 @@ try {
       const p=JSON.parse(body),result={status:'ok'};
       if(p.action==='delayed')await new Promise(resolve=>delayed.push(resolve));
       if(p.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,mine:voiceSession===p.session,muted:false,voice:{phase:voiceSession?'listening':'idle',detail:'Voice off'},start:0,end:messages.length,revision:accepted.size+1,messages,tools:[],visuals:[],heading:'Private agent'});
-      if(p.action==='start'){voiceSession=p.session;voiceInput=0;Object.assign(result,{duplex:true,inputAcknowledged:true});}
+      if(p.action==='start'){voiceSession=p.session;voiceInput=0;Object.assign(result,{duplex:true,inputAcknowledged:true,inputBytes:32768});}
       if(p.action==='stop')voiceSession=null;
       if(p.action==='exchange'){
         assert.equal(p.session,voiceSession);
@@ -122,17 +122,34 @@ try {
       await page.waitForFunction(()=>document.querySelector('#pair').open && !!navigator.serviceWorker.controller);
       assert.equal(devices.size,0);
       const pair=async(code)=>{await page.getByLabel('Pairing code',{exact:true}).fill(code);await page.getByRole('button',{name:'Connect',exact:true}).click();};
+      const enrolled=async page=>{
+        await page.waitForFunction(()=>connected && !!snapshot?.queuedSend);
+        for(let i=0;i<100;i++){
+          if(await page.evaluate(()=>new Promise((resolve,reject)=>{
+              const request=indexedDB.open('conversation-access',1);
+              request.onsuccess=()=>{
+                const db=request.result,read=db.transaction('keys').objectStore('keys').get('phone');
+                read.onsuccess=()=>{db.close();resolve(!!read.result?.token && !!read.result?.tunnel_address);};
+                read.onerror=()=>{db.close();reject(read.error);};
+              };
+              request.onerror=()=>reject(request.error);
+          })))return;
+          await page.waitForTimeout(50);
+        }
+        throw Error('Enrollment profile was not saved');
+      };
       await pair('incorrect');await page.locator('#pairError').getByText('That code didn’t match.',{exact:false}).waitFor();assert.equal(devices.size,0);
       await pair('test-pairing-code');await page.waitForFunction(()=>connected && !!snapshot?.queuedSend);
-      await page.waitForFunction(()=>!!document.querySelector('#remoteNotice').textContent);
+      for(let i=0;i<200 && loseEnrollment;i++)await page.waitForTimeout(50);
+      assert.equal(loseEnrollment,false,"The first enrollment response was not dropped");
       assert.equal(devices.size,1);const [publicKey,device]=[...devices.entries()][0];
       // Lost enrollment reply: same key/address/token, no second peer, no code re-entry.
-      await page.reload();await page.locator('#remoteNotice').getByText('Remote connection saved.',{exact:true}).waitFor();
+      await page.reload();await enrolled(page);
       assert.equal(devices.size,1);assert.ok(enrollments>=2);assert.ok(localAPI>0);assert.equal(remoteAPI,0);
       await page.waitForFunction(()=>navigator.serviceWorker.controller && document.querySelector('#offlineNotice').hidden);
       const second=await browser.newContext({ignoreHTTPSErrors:true});
       const phone=await second.newPage();await phone.goto(origin+'/#pair=test-pairing-code');
-      await phone.locator('#remoteNotice').getByText('Remote connection saved.',{exact:true}).waitFor();
+      await enrolled(phone);
       assert.equal(devices.size,2);assert.equal(new Set([...devices.values()].map(v=>v.tunnel_address)).size,2);await second.close();
       const blocked=await browser.newContext({ignoreHTTPSErrors:true});
       await blocked.addInitScript(()=>{indexedDB.open=()=>{throw new DOMException('Storage disabled','SecurityError');};});
@@ -217,6 +234,7 @@ try {
       // The same real audio capture must survive LAN → WSS/WireGuard → LAN.
       await page.getByRole('button',{name:'Start voice',exact:true}).click();
       await page.waitForFunction(()=>voice && !voice.muted);
+      assert.equal(await page.evaluate(()=>voice.batch),6);
       await page.evaluate(()=>{
         window.handoffVoice=voice;window.captureNumber=0;
         const receive=voice.mic.port.onmessage;

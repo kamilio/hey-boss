@@ -33,7 +33,7 @@ const shellAssets=Object.keys(files).filter(url=>url!=='/sw.js').concat('/connec
 const chat='10000000-0000-4000-8000-000000000000';
 try{
   for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]){
-    let origin,bridge,remoteAPI=0,localAPI=0,slowHealth=false,lanOffline=false,loseLocalReply=false,redirectHealth=false;
+    let origin,bridge,remoteAPI=0,localAPI=0,slowHealth=false,lanOffline=false,loseLocalReply=false,redirectHealth=false,failedStreams=0;
     const lanRequests=[],delayed=[];
     const direct=[],websiteCredentials=[],upgrades=[],messages=[],accepted=new Map(),proxySockets=new Set();
     const agent=async(req,res,local=false)=>{
@@ -42,7 +42,16 @@ try{
       if(req.headers.authorization!=='Bearer private-hosted-device-token'){res.writeHead(403).end();return;}
       assert.equal(req.url,'/api');
       const request=JSON.parse(body),result={status:'ok'};
-      if(request.action==='delayed')await new Promise(resolve=>delayed.push(resolve));
+      if(request.action==='exchange')result.input=request.input;
+      if(request.action==='delayed'){
+        await new Promise(resolve=>delayed.push(resolve));
+        result.accepted=request.message;
+      }
+      if(request.action==='fail-stream'){
+        failedStreams++;
+        res.writeHead(200,{'Content-Length':'100','Connection':'close'});
+        res.end('{"status":');return;
+      }
       if(request.action==='list')result.chats=[{id:chat,title:'Private hosted agent'}];
       if(request.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,voice:{phase:'idle',detail:'Voice off'},start:0,end:messages.length,revision:accepted.size+1,messages,tools:[],visuals:[],heading:'Private hosted agent'});
       if(request.action==='send'){
@@ -71,7 +80,7 @@ try{
       assert.equal(req.url,'/api');
       await agent(req,res,true);
     });
-    await new Promise(resolve=>lan.listen(8443,'127.0.0.1',resolve));
+    await new Promise(resolve=>lan.listen(8443,'::1',resolve));
     const site=createHTTPS({cert:await readFile(cert),key:await readFile(key)},async(req,res)=>{
       if(req.headers.authorization || req.headers.cookie)websiteCredentials.push(req.url);
       if(['/api','/pair','/enroll','/health'].includes(req.url)){direct.push(req.url);res.writeHead(404).end();return;}
@@ -99,7 +108,7 @@ try{
         if(head.length)upstream.write(head);socket.pipe(upstream).pipe(socket);
       });
     });
-    await new Promise(resolve=>site.listen(0,'127.0.0.1',resolve));origin='https://127.0.0.1:'+site.address().port;
+    await new Promise(resolve=>site.listen(0,'::1',resolve));origin='https://[::1]:'+site.address().port;
     const peer=await start('./packages/hey-tunnel/target/interop-peer',['-control','-agent-backend','http://127.0.0.1:'+backend.address().port],/\{"backend_url"[^\n]+\}/);
     const config=JSON.parse(peer.match[0]);
     bridge=await start('./packages/hey-tunnel/target/release/hey-tunnel',['--listen','127.0.0.1:0','--router-endpoint',config.router_endpoint,'--origin',origin],/listening on (127\.0\.0\.1:\d+)/);
@@ -131,7 +140,7 @@ try{
         await page.getByLabel('Connection profile',{exact:true}).fill(JSON.stringify(value));
         await page.getByRole('button',{name:'Connect',exact:true}).click();
       };
-      const invalidLocal=[null,42,'http://127.0.0.1:8443','https://elsewhere.example:8443','https://mac.local:8443','https://mac.local.:8443',origin,'https://127.0.0.1:8444','https://user:password@127.0.0.1:8443','https://127.0.0.1:8443/api','https://127.0.0.1:8443/?x=1','https://127.0.0.1:8443/#secret','https://127.0.0.1:8443/?','https://127.0.0.1:8443/#'];
+      const invalidLocal=[null,42,'http://127.0.0.1:8443','https://elsewhere.example:8443','https://mac.local:8443','https://mac.local.:8443',origin,'https://[::1]:8444','https://user:password@127.0.0.1:8443','https://[::1]:8443/api','https://[::1]:8443/?x=1','https://[::1]:8443/#secret','https://[::1]:8443/?','https://[::1]:8443/#'];
       for(const invalid of [{...profile,public_key:Buffer.alloc(32,1).toString('base64')},{...profile,bridge_url:'wss://127.0.0.1:1/tunnel'},...invalidLocal.map(local_url=>({...profile,local_url}))]){
         await pair(invalid);await page.locator('#pairError').filter({hasText:/\S/}).waitFor();
         assert.equal(await saved(),null);assert.equal(upgrades.length,0);assert.equal(remoteAPI,0);
@@ -140,8 +149,56 @@ try{
       await pair({...profile,token:'rejected-device-token'});
       await page.locator('#pairError').filter({hasText:/\S/}).waitFor();
       assert.equal(await saved(),null);assert.ok(remoteAPI>0);assert.ok(upgrades.length>0);
+      const sockets=await page.evaluate(async profile=>{
+        const {Tunnel}=await import('/tunnel/pkg/hey_tunnel.js');
+        const client=await (await import('/tunnel/tunnel.js')).connect(profile);
+        if(client.closed)throw Error('New tunnel is already closed');
+        const open=Tunnel.prototype.open;
+        let opened=0;
+        Tunnel.prototype.open=function(port){opened++;return open.call(this,port);};
+        try {
+          // Three 80 ms duplex frames encoded as base64 per voice exchange.
+          for(let i=0;i<15;i++){
+            const body=JSON.stringify({action:'exchange',input:i+1,pcm:'x'.repeat(20480)});
+            const reply=await client.request('/api',{method:'POST',body,headers:{Authorization:'Bearer '+profile.token,'Content-Type':'application/json'}});
+            if((await reply.json()).input!==i+1)throw Error('Mixed or incomplete TLS responses');
+          }
+          const sequential=opened;
+          const abort=new AbortController();
+          const pending=client.request('/slow',{signal:abort.signal}).then(()=>false,e=>e.name==='AbortError');
+          const concurrent=await (await client.request('/hello')).text();
+          abort.abort();
+          if(!await pending || concurrent!=='hello through WireGuard')throw Error('Concurrent request isolation failed');
+          const after=await (await client.request('/hello')).text();
+          if(after!==concurrent)throw Error('Canceled response contaminated a later request');
+          return {sequential,total:opened};
+        } finally {Tunnel.prototype.open=open;await client.close();if(!client.closed)throw Error('Closed tunnel still reports open');}
+      },profile);
+      assert.deepEqual(sockets,{sequential:1,total:2});
       await pair(profile);await page.waitForFunction(()=>connected && !!snapshot?.queuedSend && !document.querySelector('#pair').open);
       assert.deepEqual(await saved(),profile);
+      const beforeStreamFailure=upgrades.length;
+      await page.evaluate(async()=>{
+        const transport=await import('/transport.js');
+        window.keptPost=transport.request('/api',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({action:'delayed',message:'accepted-before-stream-failure'})})
+          .then(response=>response.json()).catch(error=>({error:String(error)}));
+      });
+      for(let i=0;i<100 && !delayed.length;i++)await page.waitForTimeout(20);
+      assert.equal(delayed.length,1,'Concurrent POST never reached the backend');
+      assert.ok(await page.evaluate(async()=>{
+        const transport=await import('/transport.js');
+        try {
+          await transport.request('/api',{method:'POST',headers:{'Content-Type':'application/json'},
+            body:JSON.stringify({action:'fail-stream'}),signal:AbortSignal.timeout(5000)});
+          return false;
+        } catch(error){if(error.name==='TimeoutError')throw error;return true;}
+      }),'Truncated response unexpectedly succeeded');
+      assert.equal(failedStreams,1,'Failed POST was automatically replayed');
+      await page.evaluate(()=>api('state'));
+      assert.equal(upgrades.length,beforeStreamFailure,'Isolated stream failure replaced the shared tunnel');
+      delayed.shift()();
+      assert.deepEqual(await page.evaluate(()=>keptPost),{status:'ok',accepted:'accepted-before-stream-failure'},'Isolated stream failure aborted a concurrent accepted POST');
       await page.getByRole('textbox',{name:'Message'}).fill('First message from the hosted website.');
       await page.getByRole('button',{name:'Send message',exact:true}).click();
       await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
@@ -155,7 +212,7 @@ try{
       assert.ok(!await page.evaluate(()=>JSON.stringify(localStorage).includes('private-hosted-device-token')));
       assert.ok((await context.cookies()).length===0);
       assert.equal(lanRequests.length,0,'Profiles without local_url must stay tunnel-only');
-      const lanProfile={...profile,local_url:'https://127.0.0.1:8443'};
+      const lanProfile={...profile,local_url:'https://[::1]:8443'};
       await page.evaluate(async profile=>{
         window.lanFetches=[];
         const original=window.fetch;
