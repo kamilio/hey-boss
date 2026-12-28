@@ -10166,7 +10166,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 result["placeholder"] = input.placeholderString
                 result["messages"] = messages[start..<end].map { ["speaker":$0.speaker, "text":$0.text, "files":($0.files ?? []).map(\.payload)] as [String:Any] }
                 result["tools"] = activities.filter { $0.afterMessage >= start && $0.afterMessage <= end }.map {
-                    ["at":$0.afterMessage,"label":$0.description,"state":$0.state,"detail":tools[$0.id].flatMap { details[$0] } ?? $0.output] as [String:Any]
+                    ["id":$0.id,"at":$0.afterMessage,"label":$0.description,"state":$0.state,"detail":tools[$0.id].flatMap { details[$0] } ?? $0.output] as [String:Any]
                 }
                 result["visuals"] = visuals.filter { $0.afterMessage >= start && $0.afterMessage <= end }.map {
                     ["at":$0.afterMessage, "id":$0.id.uuidString,"title":$0.title] as [String:Any]
@@ -11577,37 +11577,22 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
         case "ToolStarted", "ToolCompleted":
             guard let item = (data["input"] ?? data["output"]) as? [String:Any] else { return }
-            if let description = item["description"] as? String {
-                let isNew = !activities.contains { $0.id == id }
-                if isNew && !stream.isEmpty { finishMessage(stream) }
-                let quiet = description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                let activity = ToolActivity(id: id, afterMessage: messages.count, description: quiet ? "Delegation" : description,
-                    command: item["command"] as? String, output: item["aggregatedOutput"] as? String ?? "",
-                    state: kind == "ToolStarted" ? "Running" : data["failed"] as? Bool == true ? "Failed" : "Completed",
-                    provider: item["provider"] as? String, request: item["request"] as? String, link: item["link"] as? String)
-                if let index = activities.firstIndex(where: { $0.id == id }) {
-                    if let link = activity.link { activities[index].link = link }
-                    activities[index].output = activity.output; activities[index].state = activity.state
-                    renderTool(activities[index])
-                } else { activities.append(activity); renderTool(activity) }
-                save(); return
-            }
-            let follow = atEndOfChat
-            let button = tools[id] ?? NSButton()
             let files = (item["changes"] as? [[String:Any]])?.compactMap { $0["path"] as? String }.joined(separator: ", ")
-            let title = item["command"] as? String ?? files ?? item["tool"] as? String ?? "Tool call"
-            let failed = data["failed"] as? Bool == true, done = kind == "ToolCompleted"
-            let summary = (item["commandActions"] as? [[String:Any]])?.first?["command"] as? String ?? title
-            button.attributedTitle = NSAttributedString(string: " " + String(summary.prefix(180)), attributes: [.font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular), .foregroundColor: NSColor.secondaryLabelColor]); button.toolTip = "Show tool details"
-            button.image = NSImage(systemSymbolName: done ? (failed ? "exclamationmark.circle" : "checkmark.circle") : "terminal", accessibilityDescription: done ? (failed ? "Failed" : "Completed") : "Running")
-            button.imagePosition = .imageLeading; button.isBordered = false; button.contentTintColor = failed ? .systemOrange : .secondaryLabelColor
-            button.lineBreakMode = .byTruncatingMiddle; button.target = self; button.action = #selector(showTool(_:))
-            button.setContentCompressionResistancePriority(.init(249), for: .horizontal)
-            if tools[id] == nil { tools[id] = button; placeTurn(button); button.widthAnchor.constraint(lessThanOrEqualTo: turns.widthAnchor).isActive = true }
             let result = item["aggregatedOutput"] as? String ?? (item["result"] ?? item["changes"]).map { String(describing: $0) } ?? ""
-            details[button] = title + (result.isEmpty ? "" : "\n\n" + String(result.prefix(10000)))
-            if follow { revealLatest() }
-            if !heldReply, phase != .speaking { state(.thinking, done ? "Thinking…" : "Using tools…") }
+            let description = (item["description"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = item["provider"] != nil ? "Delegation" : files != nil ? "Edit files" : item["command"] != nil ? "Run command" : item["tool"] as? String ?? data["name"] as? String ?? "Tool call"
+            let isNew = !activities.contains { $0.id == id }
+            if isNew && !stream.isEmpty { finishMessage(stream) }
+            let activity = ToolActivity(id: id, afterMessage: messages.count, description: description.isEmpty ? fallback : description,
+                command: item["command"] as? String ?? files, output: item["description"] == nil ? String(result.prefix(10000)) : result,
+                state: kind == "ToolStarted" ? "Running" : data["failed"] as? Bool == true ? "Failed" : "Completed",
+                provider: item["provider"] as? String, request: item["request"] as? String, link: item["link"] as? String)
+            if let index = activities.firstIndex(where: { $0.id == id }) {
+                if let link = activity.link { activities[index].link = link }
+                activities[index].output = activity.output; activities[index].state = activity.state
+                renderTool(activities[index])
+            } else { activities.append(activity); renderTool(activity) }
+            save()
         case "Approval":
             guard let params = (data["payload"] as? [String:Any])?["params"] as? [String:Any] else { workspaceFailed("Incomplete approval request."); return }
             approvals.append((id,data["kind"] as? String,params)); presentApproval()

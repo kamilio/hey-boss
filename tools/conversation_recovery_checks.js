@@ -122,8 +122,11 @@ async page => {
   if(await page.locator('#visualStage').evaluate(el=>el.scrollLeft)<=beforePan)throw Error('Zoomed diagram did not pan: '+JSON.stringify(await page.evaluate(beforePan=>({beforePan,zoom,left:$('visualStage').scrollLeft,width:$('visualStage').clientWidth,scrollWidth:$('visualStage').scrollWidth,image:$('visualImage').getBoundingClientRect().width,touches:touches.size}),beforePan)));
   await page.getByRole('button',{name:'Close image'}).click();
   await page.locator('#messages summary').focus();
-  tools[0].state='Done'; messages.get(chat).push({speaker:'Hey Boss',html:'<p>Next paragraph</p>'}); revision++;
+  tools[0].state='Completed';
+  tools.push({at,label:'Check the build',state:'Completed',detail:'OK'},{at,label:'Read logs',state:'Failed',detail:'Unavailable'}); messages.get(chat).push({speaker:'Hey Boss',html:'<p>Next paragraph</p>'}); revision++;
   await page.getByText('Next paragraph').waitFor();
+  for(const title of ['Tool output · Completed','Check the build · Completed','Read logs · Failed'])
+    await page.getByText(title,{exact:true}).waitFor();
   if(!await page.evaluate(()=>document.querySelector('#messages details').open && !!document.querySelector('#messages img') &&
       document.activeElement===document.querySelector('#messages summary'))) throw Error('Transcript updates closed open content or displaced keyboard focus');
   messages.get(chat).push(...Array.from({length:80},(_,i)=>({speaker:'You',text:'Message '+i}))); revision++;

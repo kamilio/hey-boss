@@ -7514,6 +7514,9 @@ func auditConversationAgent(_ root: String) {
     chat.event(["ToolStarted": ["id": "window", "input": inspection]])
     chat.event(["ToolCompleted": ["id": "window", "output": inspection, "failed": false]])
     precondition(chat.tools["window"]!.title.contains("Looking at the current window."))
+    chat.event(["ToolStarted": ["id": "check", "input": ["command":"pwd"]]])
+    chat.event(["ToolCompleted": ["id": "check", "output": ["aggregatedOutput":"workspace"]]])
+    precondition(chat.tools["check"]!.title.contains("Run command") && chat.details[chat.tools["check"]!]!.contains("workspace"))
     precondition(spoken == 0, "Shell and hardcoded inspection descriptions must remain silent")
     chat.event(["Message": ["text": "This may take a minute."]])
     wait("Assistant heads-up is spoken") { spoken == 1 }
@@ -7525,7 +7528,7 @@ func auditConversationAgent(_ root: String) {
     layout(chat)
     chat.window.close()
     let reopened = VoiceConversation(cli: cli, saveURL: saved)
-    precondition(reopened.tools.count == 2 && reopened.details[reopened.tools["note"]!]?.contains("hello") == true)
+    precondition(reopened.tools.count == 3 && reopened.details[reopened.tools["note"]!]?.contains("hello") == true)
     precondition(spoken == 1, "Restoring tool history must not replay narration")
     reopened.window.close()
     print("PASS silent native tool activity, spoken assistant heads-up, disclosure and persisted activity")

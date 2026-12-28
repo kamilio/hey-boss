@@ -358,19 +358,13 @@ async function refresh() {
     };
     const inserts = at => {
       const tools=s.tools.filter(t=>t.at===at);
-      const done=tools.filter(t=>t.state==='Completed');
-      if(done.length) {
-        const group=rowFor('completed:'+at,'details');
-        group.className='completed';
-        if(!group.firstChild)group.append(document.createElement('summary'),document.createElement('pre'));
-        text(group.firstChild,done.length===1?'1 step':done.length+' steps');
-        text(group.lastChild,done.map(t=>[t.label,t.detail].filter(Boolean).join('\n')).join('\n\n'));
-      }
       for (const [i,tool] of tools.entries()) {
-        if(tool.state==='Completed')continue;
-        const row=rowFor('tool:'+at+':'+i,'details');
+        const row=rowFor('tool:'+(tool.id || at+':'+i),'details');
+        row.className='tool';
+        row.dataset.state=tool.state;
         if (!row.firstChild) row.append(document.createElement('summary'),document.createElement('pre'));
-        text(row.firstChild,tool.label+' · '+tool.state); text(row.lastChild,tool.detail);
+        text(row.firstChild,tool.label+' · '+tool.state);
+        text(row.lastChild,tool.detail || (tool.state==='Running'?'No output yet':'No output'));
       }
       for (const visual of s.visuals.filter(v=>v.at===at)) {
         const card=rowFor('image:'+visual.id,'figure');

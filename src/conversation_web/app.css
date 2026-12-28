@@ -100,8 +100,19 @@ body.voice-active #statusBadge:not([data-alert]), #statusBadge:not([data-alert])
 .visual-card button { display: block; width: 100%; padding: 12px; text-align: center; background: transparent; color: inherit }
 .visual-card img { display: block; margin: auto; width: 100%; max-height: 45dvh; object-fit: contain }
 .visual-card figcaption { font-size: 12px; padding: 0 12px 10px; color: #626975 }
-main details.completed { color: var(--muted); font-size: 13px; line-height: 1.5 }
-main details.completed summary { padding: 5px 0; cursor: pointer }
+main details.tool { margin: 0; font-size: 13px; color: var(--muted) }
+.tool summary { cursor: pointer; display: flex; align-items: center; gap: 9px; min-height: 36px; overflow-wrap: anywhere; list-style: none }
+.tool summary::-webkit-details-marker { display: none }
+.tool summary::before { content: '✓'; width: 14px; flex: none; text-align: center; font-weight: 600 }
+.tool summary::after { content: ''; flex: none; margin-left: auto; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1px 1px 0; transform: rotate(-45deg); margin-right: 5px }
+.tool[open] summary::after { transform: rotate(45deg) }
+.tool[data-state=Running] summary { color: var(--accent) }
+.tool[data-state=Running] summary::before { content: ''; width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50% }
+@media (prefers-reduced-motion: no-preference) { .tool[data-state=Running] summary::before { animation: tool-spin .9s linear infinite } }
+@keyframes tool-spin { to { transform: rotate(360deg) } }
+.tool:is([data-state=Failed],[data-state=Interrupted]) summary { color: var(--danger) }
+.tool:is([data-state=Failed],[data-state=Interrupted]) summary::before { content: '!' }
+.tool pre { margin: 0 0 8px; background: var(--hover); padding: 10px; border-radius: 9px; overflow-wrap: anywhere; font-size: 12px }
 body.voice-active #voice-label { position: static; width: auto; height: auto; clip-path: none }
 body.voice-active #talk #levels { width: 34px }
 body.voice-active #talk[data-phase=recording] #levels { width: 24px }
