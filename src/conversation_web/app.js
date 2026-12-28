@@ -286,6 +286,8 @@ function notice(e, background = false) {
   $('notice').toggleAttribute('data-connection', background);
 }
 function requirePair() {
+  rendered=null;
+  $("messages").replaceChildren();
   unwatch();
   chatCache.clear();
   connected=false; connection();
