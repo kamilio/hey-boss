@@ -1,5 +1,6 @@
 // Load private connection settings from this origin before touching the network.
 // A failed POST is never replayed here; the app owns its durable, idempotent outbox.
+export const tunnelOnly=document.querySelector('meta[name="conversation-tunnel"]')?.content==='only';
 let database, loaded, profile, opening, tunnel, probing, local, checked=0, enrolling, enrolled=0, lastRoute;
 async function saved(value) {
   database ??= new Promise((resolve,reject)=>{
@@ -17,8 +18,65 @@ async function saved(value) {
   });
 }
 async function settings() {
-  loaded ??= saved().then(value=>{profile=value;status(value?'Remote connection saved.':'');}).catch(()=>{status('Remote setup cannot be saved in this browser. Wi-Fi access is still available.');});
+  loaded ??= saved().then(async value=>{
+    if(tunnelOnly && value)await validateProfile(value);
+    profile=value;status(value?'Private tunnel ready':'');
+  }).catch(()=>{status(tunnelOnly?'Connect this browser using a profile from your Mac.':'Remote setup cannot be saved in this browser. Wi-Fi access is still available.');});
   await loaded;return profile;
+}
+export async function pairingCommand() {
+  const {public_key}=await (await import('/tunnel/identity.js')).getIdentity();
+  return 'hey-boss chat web --pair-browser '+public_key;
+}
+async function validateProfile(value) {
+  if(!value || typeof value!=='object' || Array.isArray(value) || 'private_key' in value ||
+    ['public_key','token','bridge_url','router_public_key','tunnel_address','backend_url'].some(key=>typeof value[key]!=='string' || !value[key]) || /[\r\n]/.test(value.token))
+    throw Error('Paste the complete connection profile copied by your Mac.');
+  let bridge, backend;
+  try {bridge=new URL(value.bridge_url);backend=new URL(value.backend_url);} catch {throw Error('The connection profile has an invalid address.');}
+  if(location.protocol!=='https:' || bridge.protocol!=='wss:' || bridge.origin!==location.origin.replace(/^https:/,'wss:') || bridge.username || bridge.password || bridge.hash)
+    throw Error('This connection profile belongs to a different website. Open the website configured on your Mac.');
+  if(backend.protocol!=='https:' || backend.username || backend.password || backend.hash || backend.search || backend.pathname!=='/')
+    throw Error('The Mac connection must use an HTTPS address without credentials.');
+  const address=value=>typeof value==='string' && /^\d+\.\d+\.\d+\.\d+$/.test(value) && value.split('.').every(part=>String(Number(part))===part && Number(part)<=255);
+  if(!address(value.tunnel_address) || (value.backend_address!==undefined && !address(value.backend_address)) ||
+    (value.dns_server!==undefined && !address(value.dns_server)) || (value.ca_certificate!==undefined && typeof value.ca_certificate!=='string'))
+    throw Error('The connection profile has invalid tunnel settings.');
+  try {
+    const key=atob(value.router_public_key);
+    if(key.length!==32 || btoa(key)!==value.router_public_key || ![...key].some(char=>char.charCodeAt(0)!==0))throw Error();
+  } catch {throw Error('The connection profile has an invalid router key.');}
+  const {public_key}=await (await import('/tunnel/identity.js')).getIdentity();
+  if(value.public_key!==public_key)throw Error('This profile belongs to a different browser. Copy this browser’s command and run it on your Mac.');
+}
+export async function pairProfile(text) {
+  if(!tunnelOnly)throw Error('Use the pairing code shown by your Mac.');
+  let next;
+  try {next=JSON.parse(text);} catch {throw Error('Paste the connection profile copied by your Mac.');}
+  await validateProfile(next);
+  return navigator.locks.request('conversation-pair',async()=>{
+    const previous=await saved();
+    if(previous && (previous.backend_url!==next.backend_url || previous.router_public_key!==next.router_public_key))
+      throw Error('This browser is paired with another Mac. Use a different browser profile for that Mac.');
+    if(!previous && Object.keys(localStorage).some(key=>key.startsWith('conversation-send:')))
+      throw Error('Cancel the messages saved for the previous connection before pairing this browser again.');
+    if(opening)await opening.catch(()=>{});
+    if(tunnel){const old=tunnel;tunnel=null;await old.close();}
+    let candidate;
+    try {
+      const module=await import('/tunnel/tunnel.js'), signal=AbortSignal.timeout(25000);
+      candidate=await module.connect(next,undefined,signal);
+      const response=await candidate.request('/api',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+next.token},body:JSON.stringify({action:'state'}),signal});
+      if(!response.ok)throw Error();
+      const state=JSON.parse(new TextDecoder().decode(await response.arrayBuffer()));
+      if(state.status!=='ok' || typeof state.chat!=='string' || !state.chat)throw Error();
+      await saved(next);
+      profile=next;loaded=Promise.resolve();tunnel=candidate;route('Private tunnel');status('Private tunnel ready');
+    } catch {
+      await candidate?.close();
+      throw Error('Could not verify the connection. Keep your Mac online and paste a fresh profile copied by it.');
+    }
+  });
 }
 function status(message) { dispatchEvent(new CustomEvent('phone-connection',{detail:message})); }
 function route(value) {
@@ -80,8 +138,9 @@ async function connection(signal) {
 export async function request(path, options) {
   await settings();
   options.signal?.throwIfAborted();
+  if(tunnelOnly && (!profile || path!=='/api'))return new Response(null,{status:403});
   // Without a saved profile, ordinary local login remains available.
-  if(!profile || await reachable()) {
+  if(!tunnelOnly && (!profile || await reachable())) {
     try {
       const response=await fetch(path,{...options,headers:headers(options)});
       if(response.ok && tunnel){const previous=tunnel;tunnel=null;await previous.close();}
@@ -106,7 +165,7 @@ export async function request(path, options) {
   }
 }
 export function leave(body) {
-  if(local===true)navigator.sendBeacon('/api',body);
+  if(!tunnelOnly && local===true)navigator.sendBeacon('/api',body);
 }
 addEventListener('online',()=>{checked=0;});
 addEventListener('pageshow',()=>{checked=0;});

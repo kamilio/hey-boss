@@ -136,6 +136,9 @@ body:has(#pair[open]) > #workspace, body:has(#pair[open]) .conversation-bar > bu
 .pair-help summary { cursor: pointer }
 .pair-help code { display: block; overflow-wrap: anywhere; color: var(--text); font-size: 11px }
 .pair-help p:last-child { margin-bottom: 0 }
+#browserPair code { display: block; margin-bottom: 12px; overflow-wrap: anywhere; color: var(--text); font-size: 11px; user-select: all }
+#browserPair .button { min-height: 44px }
+#browserPair p { font-size: 13px }
 #pairError { margin: 12px 0 0; font-size: 13px }
 #offlineNotice:not([hidden]) { display: flex; align-items: center; gap: 12px; width: min(calc(100% - 32px), 46rem); align-self: center; margin: 0 0 12px; color: var(--muted); font-size: 12px }
 #offlineNotice span { flex: 1 }
