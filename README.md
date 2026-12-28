@@ -454,7 +454,8 @@ runs the same Rust tunnel core as the iPhone app.
 
 ```text
 Safari → trusted HTTPS site (static files)
-       → WSS /tunnel → WireGuard router → private Mac HTTPS
+       → home Wi-Fi → LAN-only HTTPS proxy on 8443 → private Mac HTTPS
+       → away → WSS /tunnel → WireGuard router → private Mac HTTPS
 ```
 
 1. Configure the router and bridge below. Use a dedicated HTTPS origin you
@@ -471,8 +472,16 @@ Safari → trusted HTTPS site (static files)
    profile from the Mac's clipboard into that same browser. The browser keeps
    its WireGuard private key and verifies the Mac inside the tunnel.
 
-The hosted site and local address have separate storage. Deliver messages
-queued at the old address there before switching.
+For direct access at home, set `local_url` to the same HTTPS hostname on
+port 8443 in the Mac configuration before pairing. Restrict that listener
+to LAN ingress. Allow only the site's exact origin, credential-free
+`GET /health`, Bearer-authenticated `POST /api`, and their CORS preflights.
+Strip cookies and verify the Mac's certificate upstream. Without this
+setting the site uses the tunnel on every network.
+
+Keep opening the same site at home and away. Its outbox stays with that
+origin across network changes. A different IP or hostname has separate
+browser storage and requires pairing again.
 
 **Configure WireGuard.** Configure infrastructure once on
 this Mac with `hey-boss chat web --tunnel-config phone.json`:
