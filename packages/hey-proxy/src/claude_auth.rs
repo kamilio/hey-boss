@@ -363,6 +363,9 @@ impl TokenManager {
             if tokens.refresh_expires_at.is_some_and(|expires| expires <= now()) {
                 return Err(RefreshError::Expired.into());
             }
+            if !crate::oauth_refresh::ready().await {
+                return Err(RefreshError::Unavailable { retry_at: now() + 30 }.into());
+            }
             // Save before sending: a process exit or lost response must not replay
             // a single-use refresh token. A successful login replaces this state.
             tokens.refresh_error = Some(RefreshError::OutcomeUnknown);
