@@ -93,10 +93,23 @@ function queued() {
   return Object.keys(localStorage).filter(key=>key.startsWith(queuePrefix))
     .map(key=>JSON.parse(localStorage.getItem(key))).sort((a,b)=>a.created-b.created || a.id.localeCompare(b.id));
 }
+function audioHealth(v) {
+  $('audioHealth').hidden=false;
+  text($('audioSession'),v.closed?'Last voice session':'Voice connection');
+  text($('audioLatency'),`Round trip · ${v.rtt ?? '—'} ms · peak ${v.peak ?? '—'} ms`);
+  text($('audioCapture'),`Microphone stalls · ${v.stalls}`);
+  text($('audioPlayback'),`Playback gaps · ${v.gaps}`+(v.gaps?' · longest '+v.longestGap+' ms':''));
+}
 function connection() {
   modelSettings();
   text($('connectionRoute'),connected ? route : 'Reconnecting');
   const buffered=voice && (voice.blocks.length || voice.input.length>12);
+  if(voice) {
+    const stalled=!voice.muted && !voice.full && !voice.switching && performance.now()-voice.lastCapture>2000;
+    if(stalled && !voice.stalled)voice.stalls++;
+    voice.stalled=stalled;
+    if($('settingsSheet').open)audioHealth(voice);
+  }
   const capture=voice?.full ? 'Storage full · recording paused' : voice?.interrupted || voice?.track.getAudioTracks()[0]?.muted || (voice && performance.now()-voice.lastCapture>2000) ? 'Audio paused' :
     voice?.muted ? 'Muted' : 'Recording';
   $('connectionStatus').hidden=connected!==false && !voice?.disconnected && !voice?.full;
@@ -434,6 +447,7 @@ async function refresh() {
 function cleanup(v) {
   if (!v || v.closed) return;
   v.closed = true; clearTimeout(v.timer);
+  if(voice===v)audioHealth(v);
   clearCapture(v);
   if(navigator.audioSession)navigator.audioSession.type='auto';
   v.track?.getTracks().forEach(t => { t.onended=null; t.stop(); });
@@ -558,6 +572,7 @@ function play(v, r) {
   const now = v.ctx.currentTime;
   v.output.gain.setTargetAtTime(r.volume ?? 1, now, 0.025);
   if (v.gen !== r.generation || r.paused) {
+    v.expectMore=false;
     for (const n of v.nodes) { try { n.stop(); } catch {} }
     v.nodes.clear();
     v.received = v.gen === r.generation ? v.played : 0;
@@ -565,6 +580,12 @@ function play(v, r) {
   }
   if (!r.pcm || r.paused) return;
   if (r.offset !== v.received) throw Error('Playback lost its place. Start voice again.');
+  // Only count underflows inside one contiguous response, never starts or pauses.
+  if(v.expectMore && now>v.end) {
+    v.gaps++;
+    v.longestGap=Math.max(v.longestGap,Math.round((now-v.end)*1000));
+  }
+  v.expectMore=true;
   const raw = Uint8Array.from(atob(r.pcm),c=>c.charCodeAt(0)), pcm = new Int16Array(raw.buffer);
   const buffer = v.ctx.createBuffer(1,pcm.length,r.rate), out = buffer.getChannelData(0);
   for (let i=0;i<pcm.length;i++) out[i] = pcm[i]/32768;
@@ -607,8 +628,11 @@ async function pump(v) {
     }
     const packet=v.packet;
     const epoch=v.epoch;
+    const sentAt=performance.now();
     const r = await api('exchange',{session:v.id,generation:v.gen,played:v.played,received:v.received,playbackMilliseconds:1500,
       ...packet});
+    v.rtt=Math.round(performance.now()-sentAt);
+    v.peak=Math.max(v.peak || 0,v.rtt);
     if(packet && r.input===packet.input && v.packet===packet) {
       v.packet=null;
       if(block && block===v.blocks[0] && block.frames?.length===0) {
@@ -642,6 +666,7 @@ async function start() {
   if (!navigator.mediaDevices?.getUserMedia) throw Error('Open the trusted HTTPS address in Safari to use the microphone.');
   if(navigator.audioSession)navigator.audioSession.type='play-and-record';
   const ctx = new AudioContext(), v = {ctx,id:crypto.randomUUID(),nodes:new Set(),segments:[],input:[],blocks:[],blockNumber:0,inputSequence:0,packet:null,gen:-1,played:0,received:0,end:0,epoch:0};
+  v.gaps=v.longestGap=v.stalls=0;
   starting = v; $('talk').disabled = true; button('end',true,'Cancel voice start');
   $('talk').dataset.phase='starting'; $('talk').ariaLabel='Starting voice';
   try {
@@ -762,7 +787,7 @@ function openVisual(source) {
   img.src=source.src;$('visualViewer').showModal();if(img.complete)fitVisual();
 }
 $('closeVisual').onclick=()=>$('visualViewer').close();
-$('settings').onclick=()=>{text($('modelError'),'');modelSettings();$('settingsSheet').showModal();};
+$('settings').onclick=()=>{text($('modelError'),'');modelSettings();if(voice)audioHealth(voice);$('settingsSheet').showModal();};
 $('closeSettings').onclick=()=>$('settingsSheet').close();
 $('model').onchange=async()=>{
   const target=chat, model=$('model').value;

@@ -43,6 +43,10 @@
   <label for="model">Model</label><select class="text-input" id="model" aria-describedby="modelHint"></select>
   <p id="modelHint">Saved for this conversation.</p><p id="modelError" role="alert"></p>
   <p>Connection: <span id="connectionRoute">Reconnecting</span></p>
+  <section id="audioHealth" hidden>
+    <strong id="audioSession"></strong>
+    <p id="audioLatency"></p><p id="audioCapture"></p><p id="audioPlayback"></p>
+  </section>
   <p id="remoteNotice" role="status" hidden></p>
   <p id="connectionHelp" hidden>Check Wi-Fi and that your Mac is awake. <a href="/health" target="_blank" rel="noopener">Check Mac connection</a>. If Safari reports a certificate problem, enable Hey Boss Wi-Fi in Settings → General → About → Certificate Trust Settings.</p>
 </dialog>

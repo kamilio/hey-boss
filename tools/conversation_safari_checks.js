@@ -224,6 +224,16 @@ async (page) => {
   const deadline=Date.now()+10000;
   while (!(recorded&&heard) && Date.now()<deadline) await page.waitForTimeout(50);
   if (!recorded || !heard) throw Error("Missing microphone frames or playback acknowledgment");
+  await page.getByRole('button',{name:'Conversation settings',exact:true}).click();
+  await page.locator('#audioLatency').filter({hasText:/Round trip · \d+ ms/}).waitFor();
+  await page.evaluate(()=>{
+    const saved=voice.lastCapture, count=voice.stalls;
+    voice.lastCapture=performance.now()-2100;
+    connection();connection();
+    if(voice.stalls!==count+1)throw Error('A microphone stall must be counted exactly once');
+    voice.lastCapture=saved;connection();
+  });
+  await page.locator('#closeSettings').click();
   await page.evaluate(()=>{window.sessionMic=testMic;window.sessionContext=voice.ctx;window.sessionID=voice.id;});
   phase='recording';
   await page.getByRole('button',{name:'Send voice message'}).waitFor();
@@ -447,6 +457,8 @@ async (page) => {
   await page.getByRole("button",{name:"Start voice"}).waitFor();
   await page.getByRole("heading",{name:"Work with Codex"}).waitFor();
   if (!requests.includes("stop")) throw Error("The Mac session was left running");
+  if(!await page.evaluate(()=>$('audioSession').textContent==='Last voice session' && voice===null))
+    throw Error('Voice diagnostics were lost after stop');
   // The Mac can switch chats while Safari's microphone permission sheet is open.
   const starts = requests.filter(a=>a==="start").length;
   await page.evaluate(()=>window.holdMic=true);

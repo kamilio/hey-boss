@@ -18,6 +18,8 @@ body { height: 100dvh; display: flex; flex-direction: column; padding: env(safe-
 #model { width: 100%; min-height: 44px; font-size: 16px }
 #modelHint, #modelError { font-size: 13px; margin-bottom: 0 }
 #modelError { color: var(--danger) }
+#audioHealth { border-block-start: 1px solid var(--line); padding-top: 12px; font-size: 14px; font-variant-numeric: tabular-nums }
+#audioHealth p { margin: 5px 0 }
 main, footer { width: min(100%, 48rem); align-self: center }
 main { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 24px }
 #empty:not([hidden]) { min-height: 100%; display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center }
