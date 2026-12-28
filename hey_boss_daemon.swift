@@ -8444,10 +8444,11 @@ func recordedBuffer(_ samples: Data, format: AVAudioFormat) throws -> AVAudioPCM
     return buffer
 }
 
-func recognizeTurn(_ buffer: AVAudioPCMBuffer, recognizer: SFSpeechRecognizer,
+func recognizeTurn(_ buffer: AVAudioPCMBuffer, recognizer: SFSpeechRecognizer, contextualStrings: [String] = [],
                    completion: @escaping (Result<ReviewTranscript, Error>) -> Void) -> SFSpeechRecognitionTask {
     let request = SFSpeechAudioBufferRecognitionRequest()
     request.requiresOnDeviceRecognition = true; request.shouldReportPartialResults = true; request.addsPunctuation = true
+    request.contextualStrings = contextualStrings
     request.append(buffer); request.endAudio()
     return recognizeRequest(request, recognizer: recognizer, completion: completion)
 }
@@ -10484,7 +10485,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): holding reply until interruption is transcribed")
             }
             // The detector sends the buffered opening frames immediately after began.
-            liveTranscript = recognizer.map { LiveTranscript(recognizer: $0) }
+            liveTranscript = recognizer.map { LiveTranscript(recognizer: $0, contextualStrings: recognitionVocabulary) }
             recording = Data(); state(.recording, "Pause or click the voice bubble to send · Esc to cancel")
         case .pcm(let pcm) where phase == .recording:
             recording!.append(pcm); meter.capture(pcm)
@@ -10576,7 +10577,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             // Retry from the retained clip only when the streaming recognizer failed.
             self?.transcriptionTask = nil
             do {
-                self?.decoding = recognizeTurn(try recordedBuffer(samples, format: format), recognizer: recognizer) { result in
+                self?.decoding = recognizeTurn(try recordedBuffer(samples, format: format), recognizer: recognizer, contextualStrings: live?.contextualStrings ?? self?.recognitionVocabulary ?? []) { result in
                     finish(result.map { times = $0.ends; return $0.text })
                 }
             } catch { finish(.failure(error)) }
@@ -10592,10 +10593,32 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return !["do you", "did you", "are you", "would you", "can you", "should i", "shall i", "want me",
                  "is that", "does that", "let me know", "tell me", "please confirm"].contains { opening.hasPrefix($0 + " ") }
     }
+    private var recognitionVocabulary: [String] {
+        var sources = [directory?.lastPathComponent, library.chats.first(where: { $0.id == selected })?.title].compactMap { $0 }
+        sources += messages.suffix(6).reversed().flatMap { ($0.files ?? []).map(\.name) }
+        sources += messages.suffix(6).reversed().map { String($0.text.suffix(2000)) }
+        let tokenizer = NLTokenizer(unit: .word)
+        var words = [String](), seen = Set<String>()
+        for source in sources {
+            tokenizer.string = source
+            tokenizer.enumerateTokens(in: source.startIndex..<source.endIndex) { range, _ in
+                let word = String(source[range])
+                if word.count >= 3, word.count <= 64, word.contains(where: \.isLetter), seen.insert(word.lowercased()).inserted {
+                    words.append(word)
+                }
+                return words.count < 100
+            }
+            if words.count == 100 { break }
+        }
+        return words
+    }
     private final class LiveTranscript {
+
         let input: AsyncStream<AnalyzerInput>.Continuation
         let result: Task<(text: String, ends: [(TimeInterval, Int)]), Error>
-        init(recognizer: SFSpeechRecognizer) {
+        let contextualStrings: [String]
+        init(recognizer: SFSpeechRecognizer, contextualStrings: [String]) {
+            self.contextualStrings = contextualStrings
             let (stream, producer) = AsyncStream<AnalyzerInput>.makeStream()
             input = producer
             result = Task {
@@ -10604,6 +10627,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                    await SpeechTranscriber.installedLocales.contains(locale) {
                     let module = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [.audioTimeRange])
                     let analyzer = SpeechAnalyzer(modules: [module])
+                    let context = AnalysisContext()
+                    context.contextualStrings[.general] = contextualStrings
+                    try await analyzer.setContext(context)
                     return try await withTaskCancellationHandler {
                         async let text: (String, [(TimeInterval, Int)]) = {
                             var text = "", ends = [(TimeInterval, Int)](), offset = 0
@@ -10623,6 +10649,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 }
                 let request = SFSpeechAudioBufferRecognitionRequest()
                 request.requiresOnDeviceRecognition = true; request.shouldReportPartialResults = true; request.addsPunctuation = true
+                request.contextualStrings = contextualStrings
                 let (results, output) = AsyncThrowingStream<ReviewTranscript, Error>.makeStream()
                 let task = recognizeRequest(request, recognizer: recognizer) { result in
                     switch result {
