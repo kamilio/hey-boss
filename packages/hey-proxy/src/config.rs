@@ -1,5 +1,6 @@
 pub mod accounts;
 mod json;
+pub(crate) mod limits;
 pub mod routes;
 mod secrets;
 mod workers;
@@ -21,6 +22,8 @@ use std::{
 #[derive(Clone, Deserialize)]
 #[serde(try_from = "ConfigFile")]
 pub struct Config {
+    pub subscription_only: Vec<String>,
+    pub disabled_providers: Vec<String>,
     pub revision: String,
     pub routes: Vec<routes::Route>,
     pub worker_candidates: Vec<hey_proxy::usage::WorkerCandidate>,
@@ -70,6 +73,10 @@ pub struct Config {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
+    #[serde(default, deserialize_with = "limits::models")]
+    subscription_only: Vec<String>,
+    #[serde(default)]
+    disabled_providers: Vec<String>,
     #[serde(default)]
     auto_approve: bool,
     #[serde(default)]
@@ -180,6 +187,8 @@ impl TryFrom<ConfigFile> for Config {
         Ok(Self {
             revision: format!("{:032x}", rand::random::<u128>()),
             routes: file.routes,
+            subscription_only: file.subscription_only,
+            disabled_providers: file.disabled_providers,
             worker_candidates: file.worker_candidates,
             overrides: file.overrides,
             accounts: file.accounts,
@@ -233,6 +242,12 @@ impl Serialize for Config {
             value["proxy_url"] = serde_json::json!(url);
         }
         if self.mode != Mode::Client {
+            if !self.subscription_only.is_empty() {
+                value["subscription_only"] = serde_json::json!(self.subscription_only);
+            }
+            if !self.disabled_providers.is_empty() {
+                value["disabled_providers"] = serde_json::json!(self.disabled_providers);
+            }
             if !self.worker_candidates.is_empty() {
                 value["worker_candidates"] = serde_json::to_value(&self.worker_candidates)
                     .map_err(serde::ser::Error::custom)?;
@@ -518,6 +533,8 @@ impl Default for Config {
         Self {
             revision: format!("{:032x}", rand::random::<u128>()),
             routes: Vec::new(),
+            subscription_only: vec![],
+            disabled_providers: vec![],
             worker_candidates: Vec::new(),
             overrides: BTreeMap::new(),
             accounts: BTreeMap::new(),

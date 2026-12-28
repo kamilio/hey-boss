@@ -187,15 +187,18 @@ pub(super) fn protect(path: &Path) -> Result<super::Config> {
         *value = json!({"encrypted":format!("v1:{}", STANDARD.encode(bytes))});
         Ok(())
     })?;
+    save(&path, &original, &value)?;
+    Ok(config)
+}
+
+pub(super) fn save(path: &Path, original: &[u8], value: &Value) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
     file.write_all(serde_yaml_ng::to_string(&value)?.as_bytes())?;
     file.as_file().sync_all()?;
     // Do not overwrite an editor's changes made while encryption was running.
-    if fs::read(&path)? != original {
-        bail!("Config changed during credential migration; retry");
+    if fs::read(path)? != original {
+        bail!("Config changed during update; retry");
     }
-    file.persist(&path)
-        .context("Cannot save encrypted config")?;
-    sync_parent(&path)?;
-    Ok(config)
+    file.persist(path).context("Cannot save config")?;
+    sync_parent(path)
 }

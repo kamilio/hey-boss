@@ -59,7 +59,8 @@ impl Config {
         candidate: &WorkerCandidate,
     ) -> Option<routes::ResolvedLeg> {
         let account = self.accounts.get(&candidate.provider)?;
-        if account.auth() != "subscription" {
+        if self.disabled_providers.contains(&candidate.provider) || account.auth() != "subscription"
+        {
             return None;
         }
         let implementation = account.implementation();

@@ -38,6 +38,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Show or change subscription limits and disabled providers.
+    Limits(config::limits::Limits),
     /// Embed JSON from stdin through this proxy's configured OpenAI connection.
     Embed(embed_cli::Args),
     /// Inspect configured provider routes without credentials, requests or profile changes
@@ -278,6 +280,9 @@ async fn main() -> Result<()> {
     // Only the default config is created; a missing explicit path would start without credentials.
     let explicit = args.config.is_some();
     let path = config_path(args.config)?;
+    if let Some(Command::Limits(limits)) = args.command {
+        return limits.run(&path);
+    }
     // Fingerprint before loading so an edit racing startup is picked up by the first request.
     let fingerprint = config::fingerprint(&path);
     let config = if explicit

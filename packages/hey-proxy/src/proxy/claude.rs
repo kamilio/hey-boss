@@ -258,6 +258,9 @@ pub(super) async fn forward(proxy: Arc<Proxy>, request: Request) -> Response {
     let Some(model) = input["model"].as_str().filter(|m| !m.is_empty()) else {
         return messages::error(StatusCode::BAD_REQUEST, "model must be a nonempty string");
     };
+    if let Some(response) = subscription::check(&proxy, "claude", model).await {
+        return response;
+    }
     proxy.service.logs.route(
         proxy.log_id,
         Some(model.into()),
