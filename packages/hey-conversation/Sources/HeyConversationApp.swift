@@ -59,6 +59,7 @@ struct ConversationView: View {
     @State private var profile = ""
     @State private var copiedPairingCommand = false
     @State private var updatingConnection = false
+    @State private var pairing: Task<Void, Never>?
     @State private var forget = false
     @FocusState private var composerFocused: Bool
     @State private var atLatestMessage = true
@@ -108,6 +109,12 @@ struct ConversationView: View {
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 9))
                 }.buttonStyle(.plain).accessibilityIdentifier("copyPairingCommand")
+                    .contextMenu {
+                        Button("Create new pairing identity", systemImage: "arrow.triangle.2.circlepath") {
+                            store.replacePairingIdentity()
+                            if store.notice.isEmpty { UIPasteboard.general.string = store.pairingCommand; copiedPairingCommand = true }
+                        }.disabled(store.busy || store.voiceOn || store.voiceStarting)
+                    }
                 Text("Run on your Mac, then paste the profile.").font(.footnote).foregroundStyle(ConversationColors.muted).padding(.top, 8).padding(.bottom, 20)
                 Text("Connection profile").font(.footnote.weight(.semibold)).padding(.bottom, 8)
                 SecureField("Connection profile", text: $profile, prompt: Text("Paste profile").foregroundStyle(ConversationColors.muted))
@@ -116,7 +123,14 @@ struct ConversationView: View {
                     .background(ConversationColors.input, in: RoundedRectangle(cornerRadius: 8))
                     .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ConversationColors.line) }
                     .accessibilityIdentifier("connectionProfile")
-                Button { Task { await store.connect(profile); if store.transport != nil && store.notice.isEmpty { profile = ""; updatingConnection = false } } } label: {
+                Button {
+                    pairing = Task {
+                        await store.connect(profile)
+                        guard !Task.isCancelled else { return }
+                        if store.transport != nil && store.notice.isEmpty { profile = ""; updatingConnection = false }
+                        pairing = nil
+                    }
+                } label: {
                     HStack { if store.busy { ProgressView().tint(.white) }; Text(store.busy ? "Connecting…" : "Connect").fontWeight(.semibold) }
                         .frame(maxWidth: .infinity, minHeight: 44).foregroundStyle(.white)
                         .background(ConversationColors.primary, in: RoundedRectangle(cornerRadius: 9))
@@ -169,16 +183,30 @@ struct ConversationView: View {
                                 if message.speaker != "You" { Spacer(minLength: 0) }
                             }.accessibilityElement(children: .contain).accessibilityLabel(message.speaker)
                         }
-                        ForEach(store.saved.outbox.filter { item in item.chat == store.saved.chat && !(store.snapshot?.queue?.contains { $0.id == item.id } ?? false) }) { item in
+                        ForEach(store.saved.outbox.filter { item in item.chat == store.saved.chat && !(store.snapshot?.queue?.contains { $0.id.lowercased() == item.id.lowercased() } ?? false) }) { item in
                             VStack(alignment: .trailing, spacing: 6) {
                                 Text(item.text).font(.system(size: messageSize)).padding(.horizontal, 12).padding(.vertical, 9)
                                     .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
                                 Label("Waiting to send", systemImage: "clock").font(.footnote).foregroundStyle(ConversationColors.muted)
                             }.frame(maxWidth: .infinity, alignment: .trailing)
+                                .contextMenu {
+                                    Button("Remove queued message", systemImage: "trash", role: .destructive) {
+                                        Task { await store.removeQueued(item.id, chat: item.chat) }
+                                    }.disabled(store.busy)
+                                }
                         }
                         ForEach(store.snapshot?.queue ?? []) { item in
-                            VStack(alignment: .trailing, spacing: 6) { Text(item.text); Label("Queued", systemImage: "clock").font(.footnote).foregroundStyle(ConversationColors.muted) }
+                            VStack(alignment: .trailing, spacing: 6) {
+                                Text(item.text).padding(.horizontal, 12).padding(.vertical, 9)
+                                    .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+                                Label(store.snapshot?.queuePaused == true ? "Queued · paused" : "Queued", systemImage: "clock").font(.footnote).foregroundStyle(ConversationColors.muted)
+                            }
                                 .frame(maxWidth: .infinity, alignment: .trailing)
+                                .contextMenu {
+                                    Button("Remove queued message", systemImage: "trash", role: .destructive) {
+                                        if let chat = store.saved.chat { Task { await store.removeQueued(item.id, chat: chat) } }
+                                    }.disabled(store.busy || !store.connected)
+                                }
                         }
                         Color.clear.frame(height: 1).id("bottom")
                     }.padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: 768).frame(maxWidth: .infinity)
@@ -244,6 +272,9 @@ struct ConversationView: View {
                         .disabled(!store.connected || store.busy).accessibilityIdentifier("startVoice")
                     Spacer(minLength: 0)
                     if !store.connected { Text("Reconnecting").font(.footnote).foregroundStyle(ConversationColors.muted) }
+                }
+                if store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false {
+                    icon("Resume queued messages", "play") { Task { await store.resumeQueue() } }.disabled(!store.connected || store.busy)
                 }
                 if !store.voiceOn && store.snapshot?.canCancel == true {
                     icon("Stop reply", "stop") { Task { await store.action("cancel") } }
@@ -317,7 +348,8 @@ struct ConversationView: View {
             .sheet(isPresented: $updatingConnection) {
                 NavigationStack {
                     welcome.background(ConversationColors.background).navigationBarTitleDisplayMode(.inline)
-                        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { updatingConnection = false } } }
+                        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { pairing?.cancel(); updatingConnection = false } } }
+                        .onDisappear { pairing?.cancel(); pairing = nil; profile = "" }
                 }
             }
     }

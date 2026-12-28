@@ -34,6 +34,10 @@ Use Settings → Update connection when the public address changes. Updating the
 same Mac keeps drafts and queued message IDs. Recent transcript and unsent text
 remain available after an offline relaunch.
 
+If the Mac reports that this device identity was revoked, touch and hold
+Copy pairing command and choose Create new pairing identity, then run the new
+command on your Mac. This keeps drafts and queued messages on the iPhone.
+
 The public HTTPS site and WSS bridge use a publicly trusted certificate. The
 private backend certificate is verified inside Rust. No system VPN, certificate
 profile, or device-wide routing is installed; only Conversations traffic enters
