@@ -74,7 +74,9 @@ impl Drop for Group {
 }
 async fn shell(cwd: &Path, login: &Path, args: &Value) -> Result<String> {
     let cmd = field(args, "command")?;
-    field(args, "description")?;
+    args["description"]
+        .as_str()
+        .context("Missing description")?;
     let id = Uuid::new_v4().to_string();
     emit(json!({"ToolStarted":{"id":id,"input":args}}))?;
     let mut exit_code = None;
