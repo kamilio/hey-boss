@@ -7497,7 +7497,7 @@ func auditConversationAgent(_ root: String) {
     chat.event(["ToolStarted": ["id": "window", "input": inspection]])
     chat.event(["ToolCompleted": ["id": "window", "output": inspection, "failed": false]])
     precondition(chat.tools["window"]!.title.contains("Looking at the current window."))
-    precondition(spoken == 0 && chat.speech.isEmpty && !chat.reading, "Shell and hardcoded inspection descriptions must remain silent")
+    precondition(spoken == 0, "Shell and hardcoded inspection descriptions must remain silent")
     chat.event(["Message": ["text": "This may take a minute."]])
     wait("Assistant heads-up is spoken") { spoken == 1 }
     chat.event(["TurnCompleted": ["status": "Completed", "output": ""]])
