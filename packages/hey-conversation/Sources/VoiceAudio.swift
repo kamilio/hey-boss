@@ -15,11 +15,11 @@ final class MicrophoneBuffer: @unchecked Sendable {
         if data.count + (pending?.count ?? 0) + bytes.count > 3_840_000 { overflow = true }
         else { data.append(bytes) }
     }
-    func take() throws -> (Data, Int) {
+    func take(maxBytes: Int = 16384) throws -> (Data, Int) {
         lock.lock(); defer { lock.unlock() }
         if overflow { throw ConversationError("The connection was unavailable for two minutes. Voice stopped.") }
         if let pending { return (pending, sequence) }
-        let count = min(data.count, 7680)
+        let count = min(data.count, max(2, min(maxBytes, 32768)) / 2 * 2)
         guard count > 0 else { return (Data(), sequence) }
         // Copy just the packet, so capture can append without copying the entire backlog.
         let packet = data.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: count) }

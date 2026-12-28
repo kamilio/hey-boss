@@ -89,6 +89,66 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(saved.drafts["old-chat"], "Keep my draft")
         XCTAssertNil(saved.messages)
     }
+    @MainActor func testNegotiatedPacketsDrainBacklogOverSlowConnectionWithoutDuplicateAudio() async throws {
+        _ = try await fixture(["reset": true, "slowInput": true, "lostInput": true])
+        let transport = try await pairedTransport()
+        defer { transport.close() }
+        let state = try await transport.api(["action": "state"])
+        let chat = try XCTUnwrap(state["chat"] as? String), session = UUID().uuidString
+        let ready = try await transport.api(["action": "start", "chat": chat, "session": session])
+        let maximum = try XCTUnwrap(ready["inputBytes"] as? Int)
+        XCTAssertEqual(maximum, 32768)
+        let capture = MicrophoneBuffer()
+        var captured = Data(repeating: 1, count: 96000), delivered = Data()
+        capture.append(captured)
+        // Keep producing 16 kHz PCM16 during each real 350 ms exchange.
+        let recording = Task {
+            var value: UInt8 = 2
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
+                let bytes = Data(repeating: value, count: 640)
+                captured.append(bytes); capture.append(bytes); value &+= 1
+            }
+        }
+        defer { recording.cancel() }
+        var accepted = 0
+        let started = Date()
+        for _ in 0..<12 {
+            let packet = try capture.take(maxBytes: maximum)
+            do {
+                let reply = try await transport.api(["action": "exchange", "chat": chat, "session": session,
+                    "input": packet.1, "pcm": packet.0.base64EncodedString(), "generation": 1, "played": 0, "received": 0])
+                let acknowledgement = try XCTUnwrap(reply["input"] as? Int)
+                try capture.acknowledge(acknowledgement)
+                if acknowledgement == packet.1 { delivered.append(packet.0); accepted += 1 }
+            } catch {
+                let retry = try capture.take(maxBytes: maximum)
+                XCTAssertEqual(retry.0, packet.0)
+                XCTAssertEqual(retry.1, packet.1)
+            }
+            if capture.queuedBytes <= 16000 { break }
+        }
+        recording.cancel(); await recording.value
+        XCTAssertLessThanOrEqual(capture.queuedBytes, 16000, "Capture must catch up despite RTT exceeding the old 240 ms packet duration")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+        let tail = try capture.take(maxBytes: maximum)
+        if !tail.0.isEmpty {
+            let reply = try await transport.api(["action": "exchange", "chat": chat, "session": session,
+                "input": tail.1, "pcm": tail.0.base64EncodedString(), "generation": 1, "played": 0, "received": 0])
+            try capture.acknowledge(try XCTUnwrap(reply["input"] as? Int))
+            delivered.append(tail.0); accepted += 1
+        }
+        XCTAssertEqual(delivered, captured)
+        XCTAssertTrue(try capture.take(maxBytes: maximum).0.isEmpty)
+        let status = try await fixture()
+        XCTAssertEqual(status["inputBytes"] as? Int, captured.count)
+        XCTAssertEqual(status["inputAccepted"] as? Int, accepted)
+        XCTAssertEqual(status["inputRetries"] as? Int, 1)
+        XCTAssertEqual(status["inputMismatches"] as? Int, 0)
+        print(String(format: "350 ms RTT recovered three-second audio backlog in %.3fs without dropping or duplicating %d bytes", Date().timeIntervalSince(started), captured.count))
+        _ = try await transport.api(["action": "stop", "chat": chat, "session": session])
+        _ = try await fixture(["reset": true])
+    }
     @MainActor func testAcceptedMicrophonePacketRetriesAcrossRouteWithoutDuplication() async throws {
         _ = try await fixture(["reset": true])
         let transport = try await pairedTransport()
@@ -417,7 +477,7 @@ final class ProtocolTests: XCTestCase {
     func testAudioBackpressureAndMuteDiscardUnsentSamples() throws {
         let buffer = MicrophoneBuffer()
         buffer.append(Data(repeating: 1, count: 16000))
-        XCTAssertEqual(try buffer.take().0.count, 7680)
+        XCTAssertEqual(try buffer.take().0.count, 16000)
         buffer.mute(true); XCTAssertEqual(try buffer.take().0.count, 0)
         buffer.append(Data(repeating: 1, count: 100))
         XCTAssertEqual(try buffer.take().0.count, 0)

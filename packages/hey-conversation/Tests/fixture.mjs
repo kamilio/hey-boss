@@ -13,7 +13,7 @@ let localDown=false, localHang=false, leaveAfterSend=false, sendAttempts=0, brid
 const localSockets=new Set(), bridgeSockets=new Set();
 const chats=new Map([[selected,{id:selected,title:'Plan for today',messages:[]}]]), receipts=new Map();
 let inputSequence=0,inputAccepted=0,inputOffset=0,inputBytes=0,inputRetries=0,inputMismatches=0;
-let lostInput=false,leaveAfterInput=false,partialInput=false,noInputAcknowledgements=false;
+let lostInput=false,leaveAfterInput=false,partialInput=false,noInputAcknowledgements=false,slowInput=false;
 const inputPackets=new Map();
 let deferIdleState=false;
 const idleResponses=[];
@@ -59,7 +59,7 @@ async function handler(req,res) {
     // Each reset starts an independent test scenario, including rate-limit state.
     if(input.reset)await resetBridge();
     if(input.reset){offline=false;remote=false;lost=false;delayedMute=false;localDown=false;localHang=false;leaveAfterSend=false;sendAttempts=0;bridgeOpens=0;session=null;muted=false;paused=false;receipts.clear();for(const chat of chats.values())chat.messages=[];revision++;}
-    if(input.reset){inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;lostInput=false;leaveAfterInput=false;partialInput=false;noInputAcknowledgements=false;inputPackets.clear();}
+    if(input.reset){inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;lostInput=false;leaveAfterInput=false;partialInput=false;noInputAcknowledgements=false;slowInput=false;inputPackets.clear();}
     if('offline'in input)offline=input.offline;if('remote'in input)remote=input.remote;if('lost'in input)lost=input.lost;
     if('delayedMute'in input)delayedMute=input.delayedMute;
     if('leaveAfterSend'in input)leaveAfterSend=input.leaveAfterSend;
@@ -67,6 +67,7 @@ async function handler(req,res) {
     if('localHang'in input)localHang=input.localHang;
     if('lostInput'in input)lostInput=input.lostInput;if('leaveAfterInput'in input)leaveAfterInput=input.leaveAfterInput;
     if('partialInput'in input)partialInput=input.partialInput;if('noInputAcknowledgements'in input)noInputAcknowledgements=input.noInputAcknowledgements;
+    if('slowInput'in input)slowInput=input.slowInput;
     if('deferIdleState'in input)deferIdleState=input.deferIdleState;
     return json({offline,remote,localDown,receipts:receipts.size,sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingIdleStates:idleResponses.length});
   }
@@ -104,7 +105,7 @@ async function handler(req,res) {
       return reply({accepted:p.message});
     case 'new': selected=crypto.randomUUID();chats.set(selected,{id:selected,title:'New conversation',messages:[]});revision++;return reply({chat:selected});
     case 'open':selected=p.chat;revision++;return reply({chat:selected});
-    case 'start':session=p.session;played=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();return reply({chat:chat.id,duplex:false,inputAcknowledged:!noInputAcknowledgements});
+    case 'start':session=p.session;played=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();return reply({chat:chat.id,duplex:false,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
     case 'stop':
       if(session!==p.session)return json({status:'error',error:'Voice session ended.'});
       session=null;return reply({});
@@ -113,6 +114,7 @@ async function handler(req,res) {
     case 'exchange':
       if(session!==p.session)return json({status:'error',error:'Voice session ended.'});
       if(p.pcm){
+        if(slowInput)await new Promise(resolve=>setTimeout(resolve,350));
         const pcm=Buffer.from(p.pcm,'base64');
         if(!Number.isSafeInteger(p.input)||p.input<1)return json({status:'error',error:'Invalid microphone sequence.'});
         const previous=inputPackets.get(p.input);

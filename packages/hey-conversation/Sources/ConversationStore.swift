@@ -316,13 +316,14 @@ final class ConversationStore {
                 UserDefaults.standard.set(["chat": chat, "session": id], forKey: "voiceStop")
                 let ready = try await call("start", ["chat": chat, "duplex": false])
                 guard ready["inputAcknowledged"] as? Bool == true else { throw ConversationError("Update Hey Boss on your Mac to start voice.") }
+                let inputBytes = min(32768, max(2, ready["inputBytes"] as? Int ?? 16384)) / 2 * 2
                 try Task.checkCancellation()
                 snapshot?.voice = Snapshot.Voice(phase: "listening", message: "Listening", interrupt: false, listeningPaused: false)
                 snapshot?.muted = false; snapshot?.paused = false; snapshot?.canPause = false; snapshot?.interruptLabel = nil
                 engine.microphone.mute(false); voiceStarting = false; voiceOn = true; reconnecting = false
                 UIImpactFeedbackGenerator(style: .soft).impactOccurred()
                 UIApplication.shared.isIdleTimerDisabled = true
-                pumping = Task { await pump(engine, id: id, chat: chat) }
+                pumping = Task { await pump(engine, id: id, chat: chat, inputBytes: inputBytes) }
                 await refresh()
             } catch {
                 guard audio === engine else { engine.stop(); return }
@@ -331,13 +332,13 @@ final class ConversationStore {
             }
         }
     }
-    private func pump(_ engine: VoiceAudio, id: String, chat: String) async {
+    private func pump(_ engine: VoiceAudio, id: String, chat: String, inputBytes: Int) async {
         var retryMilliseconds = 250
         while !Task.isCancelled && sessionID == id {
             do {
                 let nextExchange = ContinuousClock.now.advanced(by: .milliseconds(65))
                 _ = try engine.recoverIfNeeded()
-                let (pcm, input) = try engine.microphone.take()
+                let (pcm, input) = try engine.microphone.take(maxBytes: inputBytes)
                 var fields: [String: Any] = ["chat": chat, "session": id, "generation": engine.generation, "played": engine.played, "received": engine.received]
                 if !pcm.isEmpty { fields["pcm"] = pcm.base64EncodedString(); fields["input"] = input }
                 let response = try await call("exchange", fields)
@@ -350,7 +351,7 @@ final class ConversationStore {
                 reconnecting = false; connected = true
                 retryMilliseconds = 250
                 // Network time is part of the interval, not added to it.
-                if engine.microphone.queuedBytes < 7680 { try await Task.sleep(until: nextExchange, clock: .continuous) }
+                if engine.microphone.queuedBytes < inputBytes { try await Task.sleep(until: nextExchange, clock: .continuous) }
             } catch {
                 if Task.isCancelled { return }
                 if let failure = error as? ConversationError, !failure.retryable {
