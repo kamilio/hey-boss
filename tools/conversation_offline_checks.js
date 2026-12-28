@@ -9,13 +9,33 @@ async (page, fixture) => {
   // WebKit simulates a lost Mac connection; Chrome also disables browser networking.
   const disconnect=async offline=>{fixture.offline=offline;if(fixture.browser==='chrome')await context.setOffline(offline);};
   const field=page.getByRole('textbox',{name:'Message'});
+  const send=async text=>{await field.fill(text);await page.getByRole('button',{name:'Send message'}).click();};
+  await page.evaluate(()=>{window.originalSet=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k.startsWith('conversation-send:'))throw new DOMException('Full','QuotaExceededError');return window.originalSet.call(this,k,v);};});
+  await send('First-use storage failure.');
+  if(await field.inputValue()!=='First-use storage failure.' || !await page.locator('#notice').textContent() || accepted.size)
+    throw Error('First-use storage failure silently lost the message');
+  await page.evaluate(()=>Storage.prototype.setItem=window.originalSet);
+  await send('Queued before knowing the chat.');
+  await page.getByText('Queued · waiting for connection',{exact:true}).waitFor();
+  if(!await page.getByRole('button',{name:'Send here',exact:true}).isDisabled())throw Error('Unassigned message can be sent without a connection');
   await field.fill('Draft before the first connection.');
+  await page.waitForFunction(()=>!!navigator.serviceWorker.controller);
+  await page.reload({waitUntil:'domcontentloaded'});
+  if(await page.locator('#outbox article').count()!==1 || await page.evaluate(()=>queued()[0].chat!==null) || await field.inputValue()!=='Draft before the first connection.')
+    throw Error('Reload before first state lost the unassigned message or draft');
   fixture.blockState=false;
   await page.waitForFunction(()=>!!snapshot?.queuedSend);
+  await page.evaluate(()=>flushQueue());
+  if(accepted.size || fixture.attempts || await page.locator('#outbox article').count()!==1)
+    throw Error('First connection silently delivered an unassigned message');
+  await page.getByRole('button',{name:'Send here',exact:true}).click();
+  await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
+  if(accepted.size!==1 || messages.get(first)[0]?.text!=='Queued before knowing the chat.' || messages.get(second).length)
+    throw Error('Explicit Send here did not bind the unassigned message to the current chat');
+  accepted.clear();messages.get(first).length=0;fixture.attempts=0;
   await page.waitForFunction(()=>!!navigator.serviceWorker.controller);
   await page.reload({waitUntil:'domcontentloaded'});
   if(await field.inputValue()!=='Draft before the first connection.') throw Error('First connection lost the draft on reload');
-  const send=async text=>{await field.fill(text);await page.getByRole('button',{name:'Send message'}).click();};
   await field.fill('Draft survives closing.');
   await disconnect(true);
   await page.reload({waitUntil:'domcontentloaded'});
@@ -60,7 +80,7 @@ async (page, fixture) => {
   // A full/unavailable browser store must keep the text visible instead of claiming success.
   await page.evaluate(()=>{window.originalSet=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k.startsWith('conversation-send:'))throw new DOMException('Full','QuotaExceededError');return window.originalSet.call(this,k,v);};});
   await send('Keep on storage failure.');
-  if(await field.inputValue()!=='Keep on storage failure.' || accepted.size!==5) throw Error('Storage failure discarded or sent the draft');
+  if(await field.inputValue()!=='Keep on storage failure.' || accepted.size!==5 || !await page.locator('#notice').textContent()) throw Error('Storage failure discarded or sent the draft without explanation');
   await page.evaluate(()=>Storage.prototype.setItem=window.originalSet);
   return 'Conversations offline checks passed: reload, ordered queue, busy Mac, lost acknowledgement, chat changes, two tabs, storage failure';
 }

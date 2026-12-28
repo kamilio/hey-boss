@@ -58,7 +58,7 @@ export async function pairProfile(text) {
     const previous=await saved();
     if(previous && (previous.backend_url!==next.backend_url || previous.router_public_key!==next.router_public_key))
       throw Error('This browser is paired with another Mac. Use a different browser profile for that Mac.');
-    if(!previous && Object.keys(localStorage).some(key=>key.startsWith('conversation-send:')))
+    if(!previous && Object.keys(localStorage).some(key=>key.startsWith('conversation-send:') && JSON.parse(localStorage.getItem(key))?.chat!==null))
       throw Error('Cancel the messages saved for the previous connection before pairing this browser again.');
     if(opening)await opening.catch(()=>{});
     if(tunnel){const old=tunnel;tunnel=null;await old.close();}

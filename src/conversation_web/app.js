@@ -108,7 +108,7 @@ function connection() {
   $('fresh').disabled = !connected; $('history').disabled = !connected;
   $('newChat').disabled = !connected;
   for(const row of $('list').children) row.disabled=!connected;
-  $('send').disabled = !chat || addingFiles || (!$('draft').value.trim() && !draftFiles(chat).length); $('attach').disabled = !chat || addingFiles;
+  $('send').disabled = addingFiles || (!$('draft').value.trim() && !draftFiles(chat).length); $('attach').disabled = !chat || addingFiles;
   const sendLabel = !connected ? 'Save message for reconnection' : snapshot?.canCancel ? 'Queue message after this reply' : 'Send message';
   $('send').ariaLabel='Send message'; $('send').setAttribute('aria-description',sendLabel); $('send').title=sendLabel;
   const phase=snapshot?.voice.phase;
@@ -134,12 +134,25 @@ function outbox() {
     }
     if(list.children[index]!==row)list.insertBefore(row,list.children[index] || null);
     text(row.firstChild,[item.text,...(item.files || []).map(f=>f.name)].filter(Boolean).join('\n'));
-    text(row.children[1],item.remote ? (snapshot.queuePaused ? 'Queued · paused' : 'Queued · waiting for this turn to finish') : item.error || (item.chat!==chat ? 'Queued in another chat' : connected ? (snapshot?.canSend ? 'Queued · ready to send' : 'Queued · waiting for this turn to finish') : 'Queued · waiting for connection'));
+    text(row.children[1],!item.chat ? (connected && chat ? 'Queued · choose Send here to send in this chat' : 'Queued · waiting for connection') : item.remote ? (snapshot.queuePaused ? 'Queued · paused' : 'Queued · waiting for this turn to finish') : item.error || (item.chat!==chat ? 'Queued in another chat' : connected ? (snapshot?.canSend ? 'Queued · ready to send' : 'Queued · waiting for this turn to finish') : 'Queued · waiting for connection'));
     const action=row.children[2];
-    action.hidden=item.remote || (!item.error && item.chat===chat);
-    text(action,item.chat!==chat ? 'Open chat' : 'Retry');
+    action.hidden=item.remote || (!item.error && !!item.chat && item.chat===chat);
+    action.disabled=!item.chat && (!connected || !chat);
+    text(action,!item.chat ? 'Send here' : item.chat!==chat ? 'Open chat' : 'Retry');
     action.onclick=async()=>{try{
-      if(item.chat!==chat) { await switchConversation('open',{chat:item.chat}); }
+      if(!item.chat) {
+        if(!connected || !chat)return;
+        const target=chat;
+        await navigator.locks.request('conversation-send',()=>{
+          const saved=JSON.parse(localStorage.getItem(queuePrefix+item.id));
+          if(!saved || saved.chat)return;
+          saved.chat=target;
+          try {localStorage.setItem(queuePrefix+item.id,JSON.stringify(saved));}
+          catch {throw Error('Could not save on this device. Your queued message has not been sent.');}
+        });
+        outbox(); await flushQueue();
+      }
+      else if(item.chat!==chat) { await switchConversation('open',{chat:item.chat}); }
       else { text($('notice'),''); delete item.error; localStorage.setItem(queuePrefix+item.id,JSON.stringify(item)); outbox(); await flushQueue(); }
     }catch(e){notice(e);}};
     const cancel=row.lastChild; text(cancel,'Cancel'); cancel.disabled=false;
@@ -147,11 +160,11 @@ function outbox() {
     cancel.onclick=async()=>{cancel.disabled=true;try{
       await navigator.locks.request('conversation-send',async()=>{
         // Wait for any in-flight send so cancelling cannot race its acknowledgement.
-        if(item.remote || !localStorage.getItem(queuePrefix+item.id)) {
+        if(item.chat && (item.remote || !localStorage.getItem(queuePrefix+item.id))) {
           const result=await api('cancel_queued',{chat:item.chat,message:item.id});
           if(result.cancelled===false)text($('notice'),'This message has already been sent.');
         } else {
-          if(connected && snapshot?.serverQueue) await api('cancel_queued',{chat:item.chat,message:item.id});
+          if(item.chat && connected && snapshot?.serverQueue) await api('cancel_queued',{chat:item.chat,message:item.id});
         }
         localStorage.removeItem(queuePrefix+item.id);
         for(const file of item.files || [])await fileStore('delete',file.id);
@@ -169,6 +182,7 @@ async function flushQueue() {
       if(!lock) return;
       const waiting=new Set();
       for(const item of queued()) {
+      if(!item.chat)continue;
       if(waiting.has(item.chat))continue;
       waiting.add(item.chat);
       if(item.error) continue;
@@ -774,10 +788,10 @@ $('composer').ondragover=e=>{if(e.dataTransfer.types.includes('Files'))e.prevent
 $('composer').ondrop=e=>{if(e.dataTransfer.files.length){e.preventDefault();void addFiles([...e.dataTransfer.files]);}};
 $('draft').oninput=()=>{connection();try{saveDraft();}catch{notice(Error('Could not save on this device. Keep this page open or copy your message.'));}};
 $('composer').onsubmit = async e => {
-  e.preventDefault(); const text=$('draft').value.trim(); if(!chat || addingFiles) return;
+  e.preventDefault(); const text=$('draft').value.trim(); if(addingFiles) return;
   try {
     const files=draftFiles(chat);if(!text && !files.length)return;
-    const item={id:crypto.randomUUID(),chat,text,files,created:Math.max(Date.now(),...queued().map(item=>item.created+1))};
+    const item={id:crypto.randomUUID(),chat:chat || null,text,files,created:Math.max(Date.now(),...queued().map(item=>item.created+1))};
     localStorage.setItem(queuePrefix+item.id,JSON.stringify(item));
     localStorage.removeItem(filesKey(chat));renderAttachments();
     $('draft').value=''; saveDraft(); $('notice').textContent=''; outbox();connection();
