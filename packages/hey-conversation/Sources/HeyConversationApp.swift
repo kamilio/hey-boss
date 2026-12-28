@@ -192,7 +192,7 @@ struct ConversationView: View {
                                 .contextMenu {
                                     Button("Remove queued message", systemImage: "trash", role: .destructive) {
                                         Task { await store.removeQueued(item.id, chat: item.chat) }
-                                    }.disabled(store.busy)
+                                    }.tint(ConversationColors.danger).disabled(store.busy)
                                 }
                                 .id("outbox-\(item.id)")
                         }
@@ -206,7 +206,7 @@ struct ConversationView: View {
                                 .contextMenu {
                                     Button("Remove queued message", systemImage: "trash", role: .destructive) {
                                         if let chat = store.saved.chat { Task { await store.removeQueued(item.id, chat: chat) } }
-                                    }.disabled(store.busy || !store.connected)
+                                    }.tint(ConversationColors.danger).disabled(store.busy || !store.connected)
                                 }
                                 .id("queue-\(item.id)")
                         }
