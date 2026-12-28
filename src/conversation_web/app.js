@@ -1,5 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
+const tunnelOnly=document.querySelector('meta[name="conversation-tunnel"]')?.content==='only';
 let network;
 async function transport() {
   // A failed load must not leave every later connection attempt awaiting its rejection.
@@ -10,7 +11,7 @@ let connected = null, sending = false;
 let stopping = null;
 let listing = false;
 let choosingModel = false;
-let failedRequests=0, releaseCheck, releaseChecked=0, pendingRelease, waitingRelease=false, releasePreparing=false, releasePreparationTimer, route='Wi-Fi';
+let failedRequests=0, releaseCheck, releaseChecked=0, pendingRelease, waitingRelease=false, releasePreparing=false, releasePreparationTimer, route=tunnelOnly?'Private tunnel':'Wi-Fi';
 function modelSettings() {
   const models = snapshot?.models || [], picker = $('model');
   if(picker.dataset.models !== JSON.stringify(models)) {
@@ -205,7 +206,7 @@ async function api(action, fields = {}) {
     failedRequests++;
     connected=false;
     connection();
-    if(failedRequests>=3){$('connectionHelp').hidden=false;void checkRelease();}
+    if(failedRequests>=3){$('connectionHelp').hidden=tunnelOnly;void checkRelease();}
     return Object.assign(Error(message),{retryable:true});
   };
   let res;
@@ -217,6 +218,7 @@ async function api(action, fields = {}) {
     $('chats').close();
     $('settingsSheet').close();
     if (!$('pair').open) $('pair').show();
+    if(tunnelOnly)void prepareBrowserPair();
     throw Error('Pair this device to continue.');
   }
   if(res.status===413)throw Error('This attachment is too large. Choose a file up to 5 MB.');
@@ -794,11 +796,29 @@ $('chats').onclick=e=>{if(wide.matches || e.target!==$('chats'))return;const r=$
 wide.addEventListener('change',()=>{$('chats').close();if(wide.matches && !$('pair').open){$('chats').show();if(connected)void list(true);}});
 async function pair(code) {try{
   $('pairForm').querySelector('button').disabled=true; $('pairError').textContent='';
-  const r=await (await transport()).request('/pair',{method:'POST',body:code,signal:AbortSignal.timeout(20000)});
-  if(!r.ok)throw Error(r.status===403 ? 'That code didn’t match. Copy the pairing code from your Mac and try again.' : 'Your Mac could not connect. Try again.');
+  if(tunnelOnly)await (await transport()).pairProfile(code);
+  else {
+    const r=await (await transport()).request('/pair',{method:'POST',body:code,signal:AbortSignal.timeout(20000)});
+    if(!r.ok)throw Error(r.status===403 ? 'That code didn’t match. Copy the pairing code from your Mac and try again.' : 'Your Mac could not connect. Try again.');
+  }
   $('code').value=''; $('pair').close(); $('notice').textContent=''; await refresh().catch(e=>notice(e,true));
-}catch(e){$('pairError').textContent=e instanceof TypeError || e.name==='TimeoutError' ? 'Couldn’t reach your Mac. Check that it’s awake and on the same Wi-Fi, then try again.' : e.message;}
+}catch(e){$('pairError').textContent=e instanceof TypeError || e.name==='TimeoutError' ? (tunnelOnly?'Couldn’t reach your Mac. Check its connection and try again.':'Couldn’t reach your Mac. Check that it’s awake and on the same Wi-Fi, then try again.') : e.message;}
 finally{$('pairForm').querySelector('button').disabled=false;}}
+async function prepareBrowserPair() {
+  try {
+    text($('browserPairCommand'),await (await transport()).pairingCommand());
+    $('copyBrowserPair').disabled=false;
+  } catch {$('pairError').textContent='Could not prepare this browser’s secure connection. Allow website storage and try again.';}
+}
+if(tunnelOnly) {
+  $('browserPair').hidden=false;$('localPairHelp').hidden=true;
+  text($('pairHint'),'Connect privately to your Mac from anywhere.');
+  text($('pairForm').querySelector('label'),'Connection profile');
+  $('copyBrowserPair').onclick=async()=>{
+    try {await navigator.clipboard.writeText($('browserPairCommand').textContent);text($('copyBrowserPair'),'Copied');}
+    catch {$('pairError').textContent='Select the command above and copy it to your Mac.';}
+  };
+}
 $('pairForm').onsubmit=e=>{e.preventDefault();void pair($('code').value.trim());};
 function leave() {
   const v=voice || starting; if(!v)return;
@@ -912,7 +932,7 @@ async function enableOffline() {
   catch(e) {
     console.warn('Offline setup failed:',e);
     $('offlineNotice').hidden=false;
-    text($('offlineNotice').querySelector('span'),e.name==='SecurityError'
+    text($('offlineNotice').querySelector('span'),!tunnelOnly && e.name==='SecurityError'
       ? 'Trust your Mac’s certificate to enable offline opening, then retry.'
       : 'Offline opening is unavailable. You can still use Conversations while connected.');
   } finally { $('retryOffline').disabled=false; }
@@ -936,6 +956,7 @@ async function observe(){if(!document.hidden && !$('pair').open){try{await finis
   setTimeout(observe,!voice?.disconnected && (voice || snapshot?.voice.phase==='thinking') ? 450 : 1400);
 }
 async function pairFromLink() {
+  if(tunnelOnly){if(location.hash)history.replaceState(null,'',location.pathname+location.search);return;}
   const code=new URLSearchParams(location.hash.slice(1)).get('pair');
   if(code===null)return;
   history.replaceState(null,'',location.pathname+location.search);

@@ -19,7 +19,8 @@ async function release() {
 async function fill(cache) {
   await release();
   await cache.addAll(assets.map(url=>new Request(url,{cache:'reload',signal:AbortSignal.timeout(20000)})));
-  if((await cache.match('/app.js')).headers.get('X-Conversations-Revision')!==revision)throw Error('App release does not match');
+  const app=await cache.match('/app.js'), header=app.headers.get('X-Conversations-Revision');
+  if(header ? header!==revision : !(await app.text()).trimEnd().endsWith('/* Conversations-Revision: '+revision+' */'))throw Error('App release does not match');
   await release();
 }
 self.addEventListener('install', event => {
