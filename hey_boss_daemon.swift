@@ -7835,7 +7835,7 @@ final class ConversationRecording: @unchecked Sendable {
                     self.file = nil
                     try fm.createDirectory(at: self.folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                     let root = self.folder.deletingLastPathComponent()
-                    try self.prune(root, keeping: 4) { $0.lastPathComponent != self.folder.lastPathComponent && UUID(uuidString: $0.lastPathComponent) != nil }
+                    try self.prune(root, keeping: 49) { $0.lastPathComponent != self.folder.lastPathComponent && UUID(uuidString: $0.lastPathComponent) != nil }
                     try self.prune(self.folder, keeping: 11) { $0.pathExtension == "wav" }
                     let stamp = UInt64(Date().timeIntervalSince1970 * 1000)
                     let path = self.folder.appendingPathComponent("\(stamp).wav")
