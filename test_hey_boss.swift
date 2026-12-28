@@ -6741,11 +6741,16 @@ func auditInterruptedChat(_ root: String) {
     let dir = URL(fileURLWithPath: root)
     let path = dir.appendingPathComponent(UUID().uuidString).appendingPathComponent("current.json")
     let cli = ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"]!
-    let chat = VoiceConversation(cli: cli, saveURL: path), voice = ReviewAudio()
-    voice.engine.attach(voice.player)
-    voice.engine.connect(voice.player, to: voice.engine.mainMixerNode, format: nil)
-    voice.engine.mainMixerNode.outputVolume = 0
-    try! voice.engine.start()
+    let chat = VoiceConversation(cli: cli, saveURL: path)
+    func playback() -> ReviewAudio {
+        let voice = ReviewAudio()
+        voice.engine.attach(voice.player)
+        voice.engine.connect(voice.player, to: voice.engine.mainMixerNode, format: nil)
+        voice.engine.mainMixerNode.outputVolume = 0
+        try! voice.engine.start()
+        return voice
+    }
+    let voice = playback()
     func wait(_ label: String, _ done: () -> Bool) {
         let deadline = Date().addingTimeInterval(90)
         while !done(), Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
@@ -6823,7 +6828,7 @@ func auditInterruptedChat(_ root: String) {
         }
     }
     chat.stop("Done")
-    chat.connect(ReviewAudio())
+    chat.connect(playback())
     chat.respond("First correction before acceptance."); chat.receive(.began)
     chat.receive(.pcm(try! Data(contentsOf: dir.appendingPathComponent("second.pcm")))); chat.receive(.ended)
     wait("new speech before previous turn was accepted") { chat.conversationHistory.last?["content"]?.contains("Previous user turn:") == true }
