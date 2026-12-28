@@ -505,14 +505,19 @@ async function switchConversation(action, fields={}) {
   }
 }
 function disconnect(v) {
-  if(!v || v.closed || v.disconnected)return;
+  if(!v || v.closed)return;
   position(v);
   v.disconnected=true; v.epoch++;
-  for(const n of v.nodes) { try { n.stop(); } catch {} }
-  v.nodes.clear(); v.segments=[]; v.received=v.played; v.end=v.ctx.currentTime;
+  // Let already received audio bridge brief network gaps. Suspended audio must
+  // still resume from its last heard sample, after checking the Mac's state.
+  if(v.ctx.state!=='running') {
+    for(const n of v.nodes) { try { n.stop(); } catch {} }
+    v.nodes.clear(); v.segments=[]; v.received=v.played; v.end=v.ctx.currentTime;
+  }
   connection();
 }
 function play(v, r) {
+  position(v);
   const now = v.ctx.currentTime;
   v.output.gain.setTargetAtTime(r.volume ?? 1, now, 0.025);
   if (v.gen !== r.generation || r.paused) {
@@ -527,7 +532,9 @@ function play(v, r) {
   const buffer = v.ctx.createBuffer(1,pcm.length,r.rate), out = buffer.getChannelData(0);
   for (let i=0;i<pcm.length;i++) out[i] = pcm[i]/32768;
   const n = v.ctx.createBufferSource(); n.buffer = buffer; n.connect(v.output);
-  const at = Math.max(now+0.012,v.end);
+  // Adjacent packets share an exact sample boundary. Only a fresh start or a
+  // drained buffer needs a short margin for the next response's network jitter.
+  const at = v.end>v.ctx.currentTime ? v.end : v.ctx.currentTime+0.2;
   v.segments.push({at,offset:r.offset,length:pcm.length,rate:r.rate});
   v.end = at+buffer.duration; v.received += pcm.length;
   v.nodes.add(n); n.onended = () => v.nodes.delete(n); n.start(at);
@@ -552,17 +559,17 @@ async function pump(v) {
     }
     const packet=v.packet;
     const epoch=v.epoch;
-    const r = await api('exchange',{session:v.id,generation:v.gen,played:v.played,received:v.received,
+    const r = await api('exchange',{session:v.id,generation:v.gen,played:v.played,received:v.received,playbackMilliseconds:1500,
       ...packet});
     if(packet && r.input===packet.input && v.packet===packet)v.packet=null;
     if (!v.closed && epoch===v.epoch) {
       v.disconnected=false; v.interrupted=false; v.setMuted(!!snapshot?.muted); connected=true; connection();
       play(v,r);
-      delay = v.packet ? 65 : v.input.length >= 3 ? 0 : snapshot?.voice.listeningPaused && !v.segments.length ? 450 : 65;
+      delay = v.packet ? 65 : v.input.length >= 3 || (r.pcm && v.received-r.offset>r.rate*.08 && v.end-v.ctx.currentTime<1) ? 0 : snapshot?.voice.listeningPaused && !v.segments.length ? 450 : 65;
     }
   } catch(e) {
     if (!v.closed) {
-      if(e.retryable) { disconnect(v); delay=1000; }
+      if(e.retryable) { disconnect(v); delay=v.end>v.ctx.currentTime ? 120 : 1000; }
       else { stop(v).catch(()=>{}); notice(e); }
     }
   } finally {
