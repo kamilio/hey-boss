@@ -8,6 +8,7 @@ import {readFile,mkdtemp,rm} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
+import {watchFixture} from './conversation_watch_fixture.mjs';
 const require=createRequire(import.meta.url);
 const {webkit,chromium}=require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
 const root=fileURLToPath(new URL('..',import.meta.url)),work=await mkdtemp(path.join(root,'.phone-hosted-'));
@@ -33,15 +34,18 @@ const shellAssets=Object.keys(files).filter(url=>url!=='/sw.js').concat('/connec
 const chat='10000000-0000-4000-8000-000000000000';
 try{
   for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]){
-    let origin,bridge,remoteAPI=0,localAPI=0,slowHealth=false,lanOffline=false,loseLocalReply=false,redirectHealth=false,failedStreams=0;
+    let origin,bridge,remoteAPI=0,localAPI=0,slowHealth=false,lanOffline=false,loseLocalReply=false,redirectHealth=false,failedStreams=0,ambiguousReplays=0;
     const lanRequests=[],delayed=[];
     const direct=[],websiteCredentials=[],upgrades=[],messages=[],accepted=new Map(),proxySockets=new Set();
+    const watch=watchFixture();
     const agent=async(req,res,local=false)=>{
       let body='';for await(const bytes of req)body+=bytes;
       assert.equal(req.headers.origin,origin);local?localAPI++:remoteAPI++;
       if(req.headers.authorization!=='Bearer private-hosted-device-token'){res.writeHead(403).end();return;}
       assert.equal(req.url,'/api');
       const request=JSON.parse(body),result={status:'ok'};
+      if(watch.handle(request.action,res,local))return;
+      if(request.action==='ambiguous' && !local)ambiguousReplays++;
       if(request.action==='exchange')result.input=request.input;
       if(request.action==='delayed'){
         await new Promise(resolve=>delayed.push(resolve));
@@ -53,11 +57,11 @@ try{
         res.end('{"status":');return;
       }
       if(request.action==='list')result.chats=[{id:chat,title:'Private hosted agent'}];
-      if(request.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,voice:{phase:'idle',detail:'Voice off'},start:0,end:messages.length,revision:accepted.size+1,messages,tools:[],visuals:[],heading:'Private hosted agent'});
+      if(request.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,voice:{phase:'idle',detail:'Voice off'},start:0,end:messages.length,revision:messages.length+1,messages,tools:[],visuals:[],heading:'Private hosted agent'});
       if(request.action==='send'){
-        if(!accepted.has(request.message)){accepted.set(request.message,request.text);messages.push({speaker:'You',text:request.text});}
+        if(!accepted.has(request.message)){accepted.set(request.message,request.text);messages.push({speaker:'You',text:request.text});watch.notify({state:true});}
         result.accepted=request.message;
-        if(local && loseLocalReply){loseLocalReply=false;lanOffline=true;req.socket.destroy();return;}
+        if(local && loseLocalReply){loseLocalReply=false;lanOffline=true;watch.disconnect(true);req.socket.destroy();return;}
       }
       res.setHeader('Content-Type','application/json');res.end(JSON.stringify(result));
     };
@@ -177,6 +181,7 @@ try{
       assert.deepEqual(sockets,{sequential:1,total:2});
       await pair(profile);await page.waitForFunction(()=>connected && !!snapshot?.queuedSend && !document.querySelector('#pair').open);
       assert.deepEqual(await saved(),profile);
+      await watch.checkPush(page,messages,false);
       const beforeStreamFailure=upgrades.length;
       await page.evaluate(async()=>{
         const transport=await import('/transport.js');
@@ -245,11 +250,11 @@ try{
       const remoteBefore=remoteAPI;
       await page.evaluate(async()=>{
         const transport=await import('/transport.js');
-        try {await transport.request('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'state'}),signal:AbortSignal.timeout(3000)});throw Error('Offline LAN request succeeded');}
+        try {await transport.request('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'ambiguous'}),signal:AbortSignal.timeout(3000)});throw Error('Offline LAN request succeeded');}
         catch(error){if(error.message==='Offline LAN request succeeded')throw error;}
       });
-      assert.equal(remoteAPI,remoteBefore,'Transport replayed a failed LAN POST through the tunnel');
       await page.evaluate(()=>api('state'));
+      assert.equal(ambiguousReplays,0,'Transport replayed a failed LAN POST through the tunnel');
       assert.ok(remoteAPI>remoteBefore);
       lanOffline=false;
       await page.evaluate(()=>{dispatchEvent(new Event('online'));return api('state');});
@@ -274,6 +279,7 @@ try{
       await page.reload();await page.waitForFunction(()=>connected && document.querySelector('#connectionRoute').textContent==='Wi-Fi');
       assert.equal(upgrades.length,upgradesBefore,'Home reload opened a tunnel before probing the LAN');
       assert.deepEqual(await saved(),lanProfile);
+      await watch.checkPush(page,messages,true);
       console.log(name+': hosted pairing, strict local profile, credentialless probes, tunnel-only default, LAN handoff/drain, nonblocking probe, no POST replay, queued lost-reply deduplication and direct home reload passed');
     }finally{
       await browser.close();for(const socket of proxySockets)socket.destroy();site.closeAllConnections();backend.closeAllConnections();lan.closeAllConnections();

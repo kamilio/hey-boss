@@ -6,6 +6,7 @@ import {readFile, mkdtemp, rm} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
+import {watchFixture} from './conversation_watch_fixture.mjs';
 const require=createRequire(import.meta.url);
 const {webkit,chromium}=require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
 const root=fileURLToPath(new URL('..',import.meta.url));
@@ -36,6 +37,7 @@ try {
     const accepted=new Map(),messages=[],devices=new Map(),delayed=[];
     let voiceSession, voiceInput=0, loseVoiceReply=false, holdExchange=false;
     const capture=[];
+    const watch=watchFixture();
     async function agent(req,res,remote) {
       if(backendOffline){req.socket.destroy();return;}
       let body='';
@@ -57,8 +59,9 @@ try {
       }
       remote?remoteAPI++:localAPI++;
       const p=JSON.parse(body),result={status:'ok'};
+      if(watch.handle(p.action,res,!remote))return;
       if(p.action==='delayed')await new Promise(resolve=>delayed.push(resolve));
-      if(p.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,mine:voiceSession===p.session,muted:false,voice:{phase:voiceSession?'listening':'idle',detail:'Voice off'},start:0,end:messages.length,revision:accepted.size+1,messages,tools:[],visuals:[],heading:'Private agent'});
+      if(p.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,mine:voiceSession===p.session,muted:false,voice:{phase:voiceSession?'listening':'idle',detail:'Voice off'},start:0,end:messages.length,revision:messages.length+1,messages,tools:[],visuals:[],heading:'Private agent'});
       if(p.action==='start'){voiceSession=p.session;voiceInput=0;Object.assign(result,{duplex:true,inputAcknowledged:true,inputBytes:32768});}
       if(p.action==='stop')voiceSession=null;
       if(p.action==='exchange'){
@@ -75,10 +78,10 @@ try {
       if(p.action==='list')result.chats=[{id:chat,title:'Private agent'}];
       if(p.action==='send'){
         attempts++;
-        if(!accepted.has(p.message)){accepted.set(p.message,p.text);messages.push({speaker:'You',text:p.text});}
+        if(!accepted.has(p.message)){accepted.set(p.message,p.text);messages.push({speaker:'You',text:p.text});watch.notify({state:true});}
         result.accepted=p.message;
         if(holdSend){holdSend=false;await new Promise(resolve=>delayed.push(resolve));}
-        if(loseReply){loseReply=false;backendOffline=true;req.socket.destroy();return;}
+        if(loseReply){loseReply=false;backendOffline=true;watch.disconnect(false);req.socket.destroy();return;}
       }
       res.setHeader('Content-Type','application/json');res.end(JSON.stringify(result));
     }
@@ -183,11 +186,14 @@ try {
       await send('First local message');await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);assert.equal(accepted.size,1);
       assert.equal(sockets.length,0,'Local access must not open a VPN connection');
       // Same URL with the whole LAN website unavailable. Only WSS remains reachable.
-      lanOffline=true;
-      await page.evaluate(async()=>{dispatchEvent(new Event('online'));await api('state');});
+      await watch.checkPush(page,messages,true);
+      lanOffline=true;watch.disconnect(true);
+      await page.evaluate(()=>dispatchEvent(new Event('online')));
+      await watch.ready(false);
       assert.ok(remoteAPI>0,'Leaving the LAN must connect automatically without reloading');
       await page.goto(origin+'/?from=home',{waitUntil:'domcontentloaded'});
       await page.waitForFunction(()=>connected && !!snapshot?.queuedSend);assert.ok(remoteAPI>0);
+      await watch.checkPush(page,messages,false);
       const localBefore=localAPI;
       await page.evaluate(async()=>{
         const transport=await import('/transport.js');
@@ -239,7 +245,8 @@ try {
       assert.ok(sockets.every(socket=>socket.isClosed()),'Returning to the LAN must close the VPN connection');
       // Wi-Fi can disappear without an online event, and return during a handshake.
       assert.ok((await setPeer(true)).ok);
-      const connectingSocket=page.waitForEvent('websocket');lanOffline=true;
+      await watch.ready(true);
+      const connectingSocket=page.waitForEvent('websocket');lanOffline=true;watch.disconnect(true);
       const connecting=await connectingSocket;
       const canceled=new Promise((resolve,reject)=>{
         const timer=setTimeout(()=>reject(Error('Opening VPN did not close')),30000);
@@ -247,9 +254,9 @@ try {
       });
       const localHealth=new Promise(resolve=>healthy=resolve);
       lanOffline=false;
-      await page.evaluate(()=>{dispatchEvent(new Event('online'));window.returningPoll=api('state').then(()=>true,()=>false);});
+      await page.evaluate(()=>{dispatchEvent(new Event('online'));window.returningRequest=api('state').then(()=>true,()=>false);});
       await localHealth;await page.evaluate(()=>api('state'));
-      assert.equal(await page.evaluate(()=>returningPoll),true,'A canceled opening must use the recovered LAN');
+      assert.equal(await page.evaluate(()=>returningRequest),true,'A canceled opening must use the recovered LAN');
       await canceled;
       assert.ok(sockets.every(socket=>socket.isClosed()),'An opening VPN must not survive LAN return');
       assert.ok((await setPeer(false)).ok);
@@ -266,13 +273,13 @@ try {
       await page.waitForFunction(()=>captureNumber>=20);
       assert.ok(sockets.every(socket=>socket.isClosed()),'Voice at home opened a VPN');
       const remoteBeforeVoice=remoteAPI;
-      lanOffline=true; // iOS can switch routes without dispatching online.
+      lanOffline=true;watch.disconnect(true); // iOS can switch routes without dispatching online.
       await page.waitForFunction(()=>route==='Private tunnel');
       assert.ok(remoteAPI>remoteBeforeVoice);
       loseVoiceReply=true;
       await page.waitForFunction(()=>voice.disconnected);
       await page.waitForFunction(()=>!voice.disconnected);
-      backendOffline=true;
+      backendOffline=true;watch.disconnect(false);
       await page.waitForFunction(()=>voice.disconnected && voice.input.length>100);
       backendOffline=false;
       await page.waitForFunction(()=>!voice.disconnected && voice.input.length<3);
