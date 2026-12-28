@@ -3,6 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     net::Ipv4Addr,
     os::unix::fs::PermissionsExt,
+    path::PathBuf,
     process::{Command, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
@@ -121,6 +122,14 @@ impl Config {
         ))
         .map(|_| ())
     }
+    fn remove(&self, key: &str) -> io::Result<()> {
+        valid_key(key)?;
+        self.ssh(&format!(
+            "wg set {} peer '{}' remove\n",
+            self.interface, key
+        ))
+        .map(|_| ())
+    }
 }
 fn valid_key(key: &str) -> io::Result<()> {
     if STANDARD.decode(key).is_ok_and(|bytes| {
@@ -223,7 +232,7 @@ impl Router {
 pub(super) struct Enrollment {
     config: Config,
     db: Mutex<rusqlite::Connection>,
-    provisioning: Mutex<()>,
+    provisioning: PathBuf,
     backend_url: String,
     ca_certificate: String,
 }
@@ -258,13 +267,47 @@ impl Enrollment {
         Ok(Some(Self {
             config,
             db: Mutex::new(db),
-            provisioning: Mutex::new(()),
+            provisioning: web.join("devices.lock"),
             backend_url: format!("https://{host}/"),
             ca_certificate,
         }))
     }
     pub(super) fn website_origin(&self, origin: &str) -> bool {
         origin == self.config.website_origin()
+    }
+    fn lock(&self) -> io::Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&self.provisioning)?;
+        file.lock()?;
+        Ok(file)
+    }
+    pub(super) fn revoke(&self, key: &str) -> io::Result<()> {
+        self.revoke_with(key, || self.config.remove(key))
+    }
+    fn revoke_with(&self, key: &str, remove: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        valid_key(key)?;
+        let _provisioning = self.lock()?;
+        let changed = self
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE devices SET token=?1 WHERE public_key=?2",
+                [format!("revoked:{key}"), key.to_owned()],
+            )
+            .map_err(io::Error::other)?;
+        if changed == 0 {
+            return Err(io::Error::other("This browser is not enrolled"));
+        }
+        remove().map_err(|error| {
+            io::Error::other(format!(
+                "Browser credential revoked; router peer removal will retry: {error}"
+            ))
+        })
     }
     pub(super) fn authenticated(&self, token: &str) -> bool {
         if token.len() != 64 {
@@ -289,7 +332,7 @@ impl Enrollment {
     }
     pub(super) fn enroll(&self, key: &str) -> io::Result<Value> {
         valid_key(key)?;
-        let _provisioning = self.provisioning.lock().unwrap();
+        let _provisioning = self.lock()?;
         let router = self.config.snapshot()?;
         self.enroll_with(key, &router, |key, address| self.config.add(key, address))
     }
@@ -310,6 +353,12 @@ impl Enrollment {
             .optional()
             .map_err(io::Error::other)?;
         let (address, token) = if let Some((address, token)) = saved {
+            if token.starts_with("revoked:") {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "This browser has been revoked",
+                ));
+            }
             (
                 address.parse::<Ipv4Addr>().map_err(io::Error::other)?,
                 token,
@@ -360,14 +409,18 @@ impl Enrollment {
         )
     }
     pub(super) fn reconcile(&self) -> io::Result<()> {
-        let _provisioning = self.provisioning.lock().unwrap();
+        let _provisioning = self.lock()?;
         let db = self.db.lock().unwrap();
         let mut statement = db
-            .prepare("SELECT public_key, address FROM devices")
+            .prepare("SELECT public_key, address, token FROM devices")
             .map_err(io::Error::other)?;
         let devices = statement
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })
             .map_err(io::Error::other)?
             .collect::<Result<Vec<_>, _>>()
@@ -379,8 +432,15 @@ impl Enrollment {
         }
         let router = self.config.snapshot()?;
         let mut failures = Vec::new();
-        for (key, address) in devices {
+        for (key, address, token) in devices {
             let result = (|| {
+                if token.starts_with("revoked:") {
+                    return if router.peers.iter().any(|(peer, _)| peer == &key) {
+                        self.config.remove(&key)
+                    } else {
+                        Ok(())
+                    };
+                }
                 let address = address.parse().map_err(io::Error::other)?;
                 router.check(address, &key)?;
                 if !router.peers.iter().any(|(peer, _)| peer == &key) {
@@ -421,6 +481,40 @@ mod tests {
             key(1)
         ))
         .unwrap()
+    }
+    #[test]
+    fn revocation_survives_router_failure_restart_and_reenrollment() {
+        let (directory, enrollment) = fixture();
+        let router = router("");
+        let first = enrollment
+            .enroll_with(&key(2), &router, |_, _| Ok(()))
+            .unwrap();
+        let second = enrollment
+            .enroll_with(&key(3), &router, |_, _| Ok(()))
+            .unwrap();
+        assert!(
+            enrollment
+                .revoke_with(&key(2), || Err(io::Error::other("Router offline")))
+                .is_err()
+        );
+        assert!(!enrollment.authenticated(first["token"].as_str().unwrap()));
+        assert!(enrollment.authenticated(second["token"].as_str().unwrap()));
+        drop(enrollment);
+        let reopened = Enrollment::open(directory.path(), "mac.local:4785")
+            .unwrap()
+            .unwrap();
+        let error = reopened
+            .enroll_with(&key(2), &router, |_, _| panic!("Revoked peer restored"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        reopened.revoke_with(&key(2), || Ok(())).unwrap();
+        reopened.revoke_with(&key(3), || Ok(())).unwrap();
+        assert!(!reopened.authenticated(second["token"].as_str().unwrap()));
+        assert!(
+            reopened
+                .revoke_with(&key(4), || panic!("Unmanaged peer removed"))
+                .is_err()
+        );
     }
     #[test]
     fn durable_enrollment_reuses_identity_after_router_failure_and_restart() {
@@ -542,10 +636,38 @@ mod tests {
             .enroll_with(&key(2), &router(""), |_, _| Ok(()))
             .unwrap();
         let bearer = format!("Bearer {}", profile["token"].as_str().unwrap());
+        let cookie = format!(
+            "__Host-conversations={}",
+            profile["token"].as_str().unwrap()
+        );
+        let revoked = enrollment
+            .enroll_with(&key(4), &router(""), |_, _| Ok(()))
+            .unwrap();
+        enrollment.revoke_with(&key(4), || Ok(())).unwrap();
+        let revoked_cookie = format!(
+            "__Host-conversations={}",
+            revoked["token"].as_str().unwrap()
+        );
         assert_eq!(profile["public_key"], key(2));
         let server = Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}", server.server_addr());
         let cases = [
+            ("/api", "https://mac.local:4785", "", cookie.as_str(), 500),
+            (
+                "/api",
+                "https://mac.local:4785",
+                "",
+                revoked_cookie.as_str(),
+                403,
+            ),
+            ("/api", "https://bridge.example", "", cookie.as_str(), 403),
+            (
+                "/api",
+                "https://mac.local:4785",
+                "Bearer wrong",
+                "__Host-conversations=secret",
+                403,
+            ),
             (
                 "/enroll",
                 "https://mac.local:4785",
