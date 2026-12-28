@@ -204,6 +204,7 @@ async function flushQueue() {
         }
         const result=await api('send',{chat:item.chat,text:item.text,message:item.id,files:(item.files || []).map(f=>f.id)});
         if(result.accepted?.toLowerCase()!==item.id) throw Error('The Mac did not confirm this queued message. Update Hey Boss before retrying.');
+        clearTimeout(observeTimer); observeTimer=setTimeout(observe,160);
         localStorage.removeItem(queuePrefix+item.id);
         for(const file of item.files || [])await fileStore('delete',file.id);
       } catch(e) {
@@ -1058,10 +1059,14 @@ document.addEventListener('visibilitychange',()=>{
   if(!document.hidden && voice) {holdScreen(voice);voice.ctx.resume().catch(()=>{});pump(voice);}
   if(!document.hidden){void checkRelease(true);void refresh().catch(e=>notice(e,true));}
 });
+let observeTimer;
 async function observe(){if(!document.hidden && !$('pair').open){try{await finishStop();await refresh();}catch(e){notice(e,true);}}
   if(pendingRelease)reloadRelease(pendingRelease);
   if(waitingRelease && releaseSafe())void checkRelease();
-  setTimeout(observe,!voice?.disconnected && (voice || snapshot?.voice.phase==='thinking') ? 450 : 1400);
+  // Follow streaming text closely without competing with microphone uploads.
+  const replying=connected && !document.hidden && !snapshot?.paused && snapshot?.voice.phase==='thinking';
+  clearTimeout(observeTimer);
+  observeTimer=setTimeout(observe,replying && !voice ? 160 : !voice?.disconnected && (voice || replying) ? 450 : 1400);
 }
 async function pairFromLink() {
   if(tunnelOnly){if(location.hash)history.replaceState(null,'',location.pathname+location.search);return;}

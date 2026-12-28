@@ -81,6 +81,15 @@ body.voice-active #statusBadge:not([data-alert]), #statusBadge:not([data-alert])
 #talk:is([data-paused], [data-muted]) #voiceState { display: block }
 #talk:is([data-phase=thinking], [data-phase=decoding], [data-phase=starting]) span { box-shadow: inset 0 0 0 1px var(--line) }
 #talk:disabled { opacity: 1; cursor: default }
+@media (prefers-reduced-motion: no-preference) {
+  .icon-button:enabled, #talk:enabled { transition: scale 120ms ease-out }
+  .icon-button:enabled:active, #talk:enabled:active { scale: .92; transition-duration: 40ms }
+  #statusBadge:has(use[href="#i-thinking"]):not([data-alert]),
+  body.voice-active #talk:is([data-phase=thinking],[data-phase=decoding]):not([data-muted],[data-paused]) #voice-label {
+    animation: thinking 1.35s ease-in-out infinite alternate
+  }
+}
+@keyframes thinking { from { opacity: .65 } to { opacity: 1; color: var(--accent) } }
 .controls:has(#talk[data-phase=disconnected]) :is(#mute, #pause, #interrupt) { display: none }
 .controls:has(#statusBadge[data-alert]) #talk { margin-right: 0 }
 #statusBadge[data-alert] { margin-right: auto }
