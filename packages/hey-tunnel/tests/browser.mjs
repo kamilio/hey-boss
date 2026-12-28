@@ -100,7 +100,8 @@ try {
       if (kernel) { kernels.add(kernel); await kernel.verifyIsolation(); }
       const peer = kernel ? null : await start('./target/interop-peer', ['-client-key', publicKey], /\{"backend_url"[^\n]+\}/);
       const config = kernel ? kernel.config : JSON.parse(peer.match[0]);
-      const bridge = kernel ? null : await start('./target/release/hey-tunnel', ['--listen', '127.0.0.1:0', '--router-endpoint', config.router_endpoint, '--origin', origin], /listening on (127\.0\.0\.1:\d+)/);
+      // The loopback test proxy multiplexes more than ten scenarios per client.
+      const bridge = kernel ? null : await start('./target/release/hey-tunnel', ['--listen', '127.0.0.1:0', '--router-endpoint', config.router_endpoint, '--origin', origin, '--proxy-limits'], /listening on (127\.0\.0\.1:\d+)/);
       bridgePort = Number((kernel ? kernel.address : bridge.match[1]).split(':')[1]);
       bridgeTLS = !!kernel;
       config.bridge_url = origin.replace('https:', 'wss:') + '/tunnel';
