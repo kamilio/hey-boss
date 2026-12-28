@@ -656,9 +656,7 @@ async function start() {
       // Send the actual playback reference to the Mac's echo canceller instead.
       navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}}).then(track=>{
         if (v.closed) track.getTracks().forEach(t=>t.stop()); else v.track=track;
-      })]);
-    if (v.closed) return;
-    await ctx.audioWorklet.addModule('/mic.js');
+      }),ctx.audioWorklet.addModule('/mic.js')]);
     if (v.closed) return;
     const source = ctx.createMediaStreamSource(v.track), mic = new AudioWorkletNode(ctx,'conversation-mic',{numberOfInputs:2,processorOptions:{duplex:true}});
     source.connect(mic); mic.connect(ctx.destination); v.mic = mic; v.source = source;
@@ -675,11 +673,12 @@ async function start() {
       else v.lastCapture=performance.now();
     };
     mic.port.onmessage = e => {
-      if (voice !== v || v.muted) return;
+      // Keep the first words locally while the Mac acknowledges this start.
+      if ((voice !== v && starting !== v) || v.muted || v.closed) return;
       if(e.data.byteLength!==5120) {void stop(v).catch(()=>{});notice(Error('Voice updated. Reload this page and start voice again.'));return;}
       v.lastCapture = performance.now();
       captureFrame(v,e.data);
-      if (!['listening','recording'].includes($('talk').dataset.phase)) return;
+      if (!['starting','listening','recording'].includes($('talk').dataset.phase)) return;
       const pcm = new Int16Array(e.data);
       let sum = 0;
       for (let i=0;i<pcm.length;i+=2) sum += pcm[i]*pcm[i];

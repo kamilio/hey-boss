@@ -13,6 +13,7 @@ async (page) => {
   let phase = 'listening', paused = false, approval = null, failStartPoll = true, interruptLabel = 'Interrupt reply', held = false;
   const frames = [];
   const requests = [];
+  let releaseStart;
   let offline=false, continuous=false, loseReply=false, exchangesAfterLoss=[], inputAcknowledged=0;
   let holdMute=false, releaseMute, holdState=false, releaseState, loseMute=false, failMuteState=false;
   let backpressure=false;
@@ -30,6 +31,7 @@ async (page) => {
     if (p.action === 'open') {chat=p.chat;phase='listening';r.chat=chat;}
     if (p.action === "start") {
       if(!p.keepRecording)throw Error('Voice did not request retention during outages');
+      if (!releaseStart) await new Promise(resolve=>releaseStart=resolve);
       active = true; r.duplex=p.duplex; r.inputAcknowledged=true; inputAcknowledged=0;
     }
     if (active && p.action === "state" && failStartPoll) {
@@ -175,6 +177,10 @@ async (page) => {
     }}});
   });
   await page.getByRole("button",{name:"Start voice"}).click();
+  await page.waitForFunction(()=>starting?.input.length>=2);
+  if(requests.includes('exchange') || !await page.locator('#levels').isVisible())
+    throw Error('Microphone feedback or pre-acknowledgment buffering failed');
+  releaseStart();
   await page.getByRole("button",{name:"End voice"}).waitFor();
   await page.waitForFunction(()=>voice && snapshot?.mine && !$('empty').checkVisibility());
   if(await page.getByRole("heading",{name:"Work with Codex"}).isVisible()) throw Error("An active conversation still offered to start one");

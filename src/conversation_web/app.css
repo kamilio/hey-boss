@@ -74,8 +74,8 @@ body.voice-active #statusBadge:not([data-alert]), #statusBadge:not([data-alert])
 #talk svg { width: 16px; height: 18px; stroke-width: 2 }
 #talk #levels, #talk #speaker, #talk #voiceState { display: none }
 #talk:is([data-phase=listening], [data-phase=recording]) { color: var(--active) }
-#talk:is([data-phase=listening], [data-phase=recording]) #levels { display: block; width: 54px; height: 24px }
-#talk:is([data-phase=listening], [data-phase=recording], [data-phase=speaking]) svg:first-child { display: none }
+#talk:is([data-phase=starting], [data-phase=listening], [data-phase=recording]) #levels { display: block; width: 54px; height: 24px }
+#talk:is([data-phase=starting], [data-phase=listening], [data-phase=recording], [data-phase=speaking]) svg:first-child { display: none }
 #talk[data-phase=speaking] #speaker { display: block }
 #talk:is([data-paused], [data-muted]) :is(svg:first-child, #levels, #speaker) { display: none }
 #talk:is([data-paused], [data-muted]) #voiceState { display: block }
