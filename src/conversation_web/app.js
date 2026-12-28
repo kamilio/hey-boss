@@ -397,6 +397,7 @@ function cleanup(v) {
   v.track?.getTracks().forEach(t => { t.onended=null; t.stop(); });
   for (const node of v.nodes) { try { node.stop(); } catch {} }
   v.nodes.clear();
+  v.output?.disconnect();
   v.wake?.release().catch(()=>{});
   let closing;
   const closeAudio = () => {
