@@ -194,7 +194,7 @@ async (page) => {
   phase='listening';paused=false;muted=false;held=false;approval=null;
   await page.emulateMedia({colorScheme:'light'});await page.setViewportSize({width:390,height:844});
   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-  await page.evaluate(async()=>{await refresh();voiceExpanded(true);});
+  await page.evaluate(()=>refresh());
   await page.getByRole("button",{name:"Chats",exact:true}).click();
   await page.getByRole("button",{name:"Current chat"}).click();
   if (requests.includes("open") || requests.includes("stop")) throw Error("Selecting the current chat interrupted voice");
@@ -204,7 +204,7 @@ async (page) => {
   await page.evaluate(()=>{window.sessionMic=testMic;window.sessionContext=voice.ctx;window.sessionID=voice.id;});
   phase='recording';
   await page.getByRole('button',{name:'Send voice message'}).waitFor();
-  await page.getByRole('button',{name:'Switch conversation'}).click();
+  await page.getByRole('button',{name:'Chats',exact:true}).click();
   await page.getByRole('button',{name:'Second chat',exact:true}).click();
   await page.waitForFunction(id=>chat===id && voice?.id===sessionID && !voice.muted,secondChat);
   if(requests.includes('stop') || !await page.evaluate(()=>voice.ctx===sessionContext && testMic===sessionMic && testMic.enabled))
@@ -217,10 +217,9 @@ async (page) => {
   await page.mouse.move(slider.x+8,slider.y+slider.height/2);await page.mouse.down();
   await page.mouse.move(slider.x+slider.width-4,slider.y+slider.height/2,{steps:12});await page.mouse.up();
   await page.locator('#pocketLock').waitFor({state:'hidden'});
-  await page.getByRole('button',{name:'Minimize voice'}).click();
-  await page.locator('#voiceSheet').waitFor({state:'hidden'});
-  await page.getByRole('button',{name:'Expand voice'}).click();
-  await page.locator('#voiceSheet').waitFor();
+  if(!await page.evaluate(()=>$('timeline').parentElement===$('conversation') && $('dock').parentElement===$('conversation') &&
+    $('timeline').getBoundingClientRect().top<100 && $('voice-label').getBoundingClientRect().width>20))
+    throw Error('Voice controls must stay in the full conversation with a visible label');
   await page.evaluate(()=>voice.ctx.suspend());
   await page.getByRole('button',{name:'Resume voice',exact:true}).waitFor();
   await page.getByRole('button',{name:'Resume voice',exact:true}).click();

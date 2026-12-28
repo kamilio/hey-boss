@@ -99,7 +99,7 @@ function connection() {
   $('connectionStatus').hidden=connected!==false && !voice?.disconnected;
   text($('connection'), voice?.interrupted ? 'Audio paused' : voice?.disconnected ? 'Voice reconnecting…' : connected===false ? 'Offline · messages saved on this device' : '');
   if(voice?.disconnected) {
-    text($('status'),voice.interrupted ? 'Paused' : 'Disconnected'); text($('voice-label'),'End voice');
+    text($('status'),voice.interrupted ? 'Paused' : 'Disconnected'); text($('voice-label'),voice.interrupted?'Resume':'');
     $('talk').ariaLabel=voice.interrupted ? 'Resume voice' : 'Reconnecting'; $('talk').dataset.phase='disconnected';
     $('end').hidden=false;
   }
@@ -296,10 +296,11 @@ async function refresh() {
   text($('status'), v.approval ? (mine ? 'Approval needed' : 'Approve on your Mac') : v.phase === 'idle' ? (v.detail || 'Ready') : v.message);
   const recording = mine && v.phase === 'recording';
   $('talk').ariaLabel = recording ? 'Send voice message' : mine ? v.message || 'Voice active' : 'Start voice';
-  text($('voice-label'), recording ? 'Send now' : v.phase === 'idle' ? 'Start voice' : '');
   $('talk').dataset.phase = v.phase;
   const paused = !!s.paused && !['listening','recording'].includes(v.phase);
   const muted = !!(mine && voice.pendingMute || s.muted);
+  text($('voice-label'), !mine ? '' : muted ? 'Muted' : paused ? 'Paused' : recording ? 'Send now' :
+    ({listening:'Listening',decoding:'Transcribing',thinking:'Thinking',speaking:'Speaking'})[v.phase] || '');
   $('talk').toggleAttribute('data-paused',paused);
   $('talk').toggleAttribute('data-muted',muted);
   $('voiceState').querySelector('use').setAttribute('href',paused ? '#i-pause' : '#i-muted');
@@ -341,7 +342,17 @@ async function refresh() {
       const el=old.get(key) || document.createElement(tag); el.key=key; nodes.push(el); return el;
     };
     const inserts = at => {
-      for (const [i,tool] of s.tools.filter(t=>t.at===at).entries()) {
+      const tools=s.tools.filter(t=>t.at===at);
+      const done=tools.filter(t=>t.state==='Completed');
+      if(done.length) {
+        const group=rowFor('completed:'+at,'details');
+        group.className='completed';
+        if(!group.firstChild)group.append(document.createElement('summary'),document.createElement('pre'));
+        text(group.firstChild,done.length===1?'1 step':done.length+' steps');
+        text(group.lastChild,done.map(t=>[t.label,t.detail].filter(Boolean).join('\n')).join('\n\n'));
+      }
+      for (const [i,tool] of tools.entries()) {
+        if(tool.state==='Completed')continue;
         const row=rowFor('tool:'+at+':'+i,'details');
         if (!row.firstChild) row.append(document.createElement('summary'),document.createElement('pre'));
         text(row.firstChild,tool.label+' · '+tool.state); text(row.lastChild,tool.detail);
@@ -441,8 +452,8 @@ function cleanup(v) {
   } else closeAudio();
   if (voice === v) voice = null;
   if (starting === v) starting = null;
-  voiceExpanded(false); document.body.classList.remove('voice-active');
-  button('expandVoice',false);button('pocket',false);$('pocketLock').close();
+  document.body.classList.remove('voice-active');
+  button('pocket',false);$('pocketLock').close();
   $('talk').disabled = false; $('talk').ariaLabel = 'Start voice'; $('talk').dataset.phase = 'idle';
   text($('voice-label'), 'Start voice'); button('end', false);
 }
@@ -622,7 +633,7 @@ async function start() {
       if(ctx.state!=='running') {v.interrupted=true;disconnect(v);connection();}
       else {v.lastCapture=performance.now();pump(v);}
     };
-    document.body.classList.add('voice-active');button('pocket',true);voiceExpanded(true);holdScreen(v);
+    document.body.classList.add('voice-active');button('pocket',true);holdScreen(v);
     await refresh().catch(e=>notice(e,true));
   } catch(e) {
     const closed=v.closed;
@@ -645,33 +656,6 @@ async function holdScreen(v) {
     v.wake=lock;lock.onrelease=()=>{v.wake=null;};
   }catch {} finally {v.waking=false;}
 }
-function voiceExpanded(expanded) {
-  const sheet=$('voiceSheet'), timeline=$('timeline'), dock=$('dock');
-  if(expanded && voice && !wide.matches) {
-    const focused=document.activeElement;
-    $('voiceGrab').insertBefore($('pocket'),$('sheetHistory'));
-    sheet.append(timeline,dock);if(!sheet.open)sheet.show();
-    (focused===document.body || focused===$('expandVoice') ? $('talk') : focused).focus({preventScroll:true});
-  }else{
-    $('conversation').prepend(timeline,dock);sheet.close();
-  }
-  button('expandVoice',!!voice && !wide.matches && !sheet.open);
-}
-$('expandVoice').onclick=()=>voiceExpanded(true);
-$('minimizeVoice').onclick=()=>voiceExpanded(false);
-$('sheetHistory').onclick=()=>$('history').click();
-let dragVoice;
-$('voiceGrab').onpointerdown=e=>{
-  if(e.target.closest('#sheetHistory, #pocket'))return;
-  dragVoice=e.clientY;$('voiceGrab').setPointerCapture(e.pointerId);
-};
-$('voiceGrab').onpointermove=e=>{if(dragVoice!=null)$('voiceSheet').style.transform=`translateY(${Math.max(0,e.clientY-dragVoice)}px)`;};
-$('voiceGrab').onpointerup=e=>{
-  if(dragVoice!=null && (e.clientY-dragVoice>65 || Math.abs(e.clientY-dragVoice)<6))voiceExpanded(false);
-  dragVoice=null;$('voiceSheet').style.transform='';
-};
-$('voiceGrab').onpointercancel=()=>{dragVoice=null;$('voiceSheet').style.transform='';};
-wide.addEventListener('change',()=>voiceExpanded(false));
 $('pocket').onclick=async()=>{
   if(!voice)return;
   await holdScreen(voice);$('unlockVoice').value=0;$('pocketLock').showModal();
