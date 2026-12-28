@@ -339,6 +339,22 @@ async (page) => {
   if(frames.length<backlog.count || frames.some((n,i)=>n!==i+1) || requests.includes('stop') ||
      await page.evaluate(async id=>!!(await fileStore('get',id)),backlog.id))
     throw Error('Long outage lost, duplicated or retained delivered capture');
+  offline=true;
+  await page.evaluate(()=>{
+    dispatchEvent(new Event('offline'));
+    const put=IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put=function(...args){
+      IDBObjectStore.prototype.put=put;
+      throw new DOMException('No space','QuotaExceededError');
+    };
+    for(let i=0;i<160;i++)voice.mic.port.onmessage({data:new ArrayBuffer(5120)});
+  });
+  await page.waitForFunction(()=>voice?.full && $('connection').textContent.includes('Storage full'));
+  const retained=await page.evaluate(()=>micPackets);
+  offline=false;await page.evaluate(()=>dispatchEvent(new Event('online')));
+  await page.waitForFunction(count=>!voice.full && !voice.blocks.length && !voice.packet && voice.input.length<3 && micPackets>count,retained);
+  if(frames.length<retained || frames.some((n,i)=>n!==i+1) || requests.includes('stop'))
+    throw Error('Storage pressure lost buffered speech or restarted the session');
   await page.evaluate(()=>{delete window.handoffContext;delete window.handoffMic;});
   continuous=false;
   await page.waitForFunction(()=>voice.gen===1 && voice.played===1600);

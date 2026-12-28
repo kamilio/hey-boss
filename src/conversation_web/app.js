@@ -97,7 +97,7 @@ function connection() {
   modelSettings();
   text($('connectionRoute'),connected ? route : 'Reconnecting');
   const buffered=voice && (voice.blocks.length || voice.input.length>12);
-  const capture=voice?.full ? 'Storage full · recording paused' : voice?.interrupted || voice?.track.getAudioTracks()[0]?.muted ? 'Audio paused' :
+  const capture=voice?.full ? 'Storage full · recording paused' : voice?.interrupted || voice?.track.getAudioTracks()[0]?.muted || (voice && performance.now()-voice.lastCapture>2000) ? 'Audio paused' :
     voice?.muted ? 'Muted' : 'Recording';
   $('connectionStatus').hidden=connected!==false && !voice?.disconnected && !voice?.full;
   text($('connection'), voice?.full ? capture : voice?.disconnected ? capture+' · reconnecting…' : connected===false ? 'Offline · messages saved on this device' : '');
@@ -484,7 +484,11 @@ function position(v) {
 }
 function clearCapture(v) {
   v.input.length=0; v.packet=null; v.full=false;
-  for(const block of v.blocks)void block.saved.then(()=>fileStore('delete',block.id)).catch(()=>{});
+  if(v.blocks.length) {
+    const through=v.blockNumber;
+    void Promise.all(v.blocks.map(block=>block.saved)).then(()=>
+      fileStore('delete',IDBKeyRange.bound([v.id,0],[v.id,through]))).catch(()=>{});
+  }
   v.blocks.length=0;
 }
 // Keep short stalls in RAM. Spill older audio in ordered 9.6 s blocks.
@@ -510,6 +514,7 @@ function resetVoiceChat(v) {
 }
 async function switchConversation(action, fields={}) {
   const v=voice;
+  if(v && (v.disconnected || v.blocks.length))throw Error('Wait for recorded audio to send before changing chats.');
   if(v) {
     position(v);v.switching=true;v.epoch++;v.setMuted(true);
     for(const node of v.nodes) { try { node.stop(); } catch {} }
@@ -571,8 +576,8 @@ async function pump(v) {
   try {
     if(v.switching)return;
     if (v.ctx.state !== 'running') { v.interrupted=true; disconnect(v);connection();delay=1000;return; }
-    if (v.muted || v.full || v.disconnected) v.lastCapture = performance.now();
-    else if (performance.now()-v.lastCapture > 8000) throw Error('No microphone audio. Tap Start voice to reconnect.');
+    if (!v.muted && !v.full && !v.disconnected && !v.blocks.length && !v.input.length && !v.packet &&
+        performance.now()-v.lastCapture > 8000) throw Error('No microphone audio. Tap Start voice to reconnect.');
     position(v);
     // Retain each numbered packet until acknowledged, including lost replies.
     const block=v.blocks[0];
@@ -669,6 +674,7 @@ async function start() {
       heights.shift(); heights.push(4 + 18 * Math.min(1, Math.sqrt(sum/(pcm.length/2))/4096)**0.75);
       drawMeter();
     };
+    track.onmute=track.onunmute=()=>{if(!v.closed)connection();};
     track.onended = () => { if (!v.closed) { stop(v).catch(()=>{}); notice(Error('Microphone disconnected.')); } };
     await finishStop();
     if(v.closed)return;
