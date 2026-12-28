@@ -1283,9 +1283,9 @@ addEventListener('phone-connection',event=>{
 });
 addEventListener('phone-route',event=>{route=event.detail;text($('connectionRoute'),connected ? route : 'Reconnecting');});
 $('retryOffline').onclick=()=>{void enableOffline();void checkRelease(true);};
-void enableOffline();
-void checkRelease();
-addEventListener('pageshow',()=>{if(away){away=false;void reconnect();}void checkRelease(true);});
+// Give the first chat and sidebar priority over downloading the offline shell.
+requestAnimationFrame(()=>requestAnimationFrame(()=>{void enableOffline();void checkRelease();}));
+addEventListener('pageshow',()=>{if(away){away=false;void reconnect();void checkRelease(true);}});
 document.addEventListener('visibilitychange',()=>{
   if(!document.hidden && voice) {holdScreen(voice);voice.ctx.resume().catch(()=>{});pump(voice);}
   if(!document.hidden && !away){void checkRelease(true);if(!watch)void reconnect();}
