@@ -1,7 +1,7 @@
 // Load private connection settings from this origin before touching the network.
 // A failed POST is never replayed here; the app owns its durable, idempotent outbox.
 export const tunnelOnly=document.querySelector('meta[name="conversation-tunnel"]')?.content==='only';
-let database, loaded, profile, opening, openingController, tunnel, probing, local, checked=0, enrolling, enrolled=0, lastRoute, networkRevision=0;
+let database, loaded, profile, opening, openingController, tunnel, probing, local, enrolling, enrolled=false, enrollmentChecked=false, lastRoute, networkRevision=0;
 const pending=new Map();
 async function saved(value) {
   database ??= new Promise((resolve,reject)=>{
@@ -89,7 +89,7 @@ export async function pairProfile(text) {
       const state=JSON.parse(new TextDecoder().decode(await response.arrayBuffer()));
       if(state.status!=='ok' || typeof state.chat!=='string' || !state.chat)throw Error();
       await saved(next);
-      profile=next;loaded=Promise.resolve();tunnel=candidate;local=false;checked=0;route('Private tunnel');status('');
+      profile=next;loaded=Promise.resolve();tunnel=candidate;local=undefined;route('Private tunnel');status('');
     } catch {
       await candidate?.close();
       throw Error('Could not verify the connection. Keep your Mac online and paste a fresh profile copied by it.');
@@ -102,8 +102,7 @@ function route(value) {
   lastRoute=value;dispatchEvent(new CustomEvent('phone-route',{detail:value}));
 }
 async function reachable() {
-  if(tunnelOnly && local===true)return true;
-  if(Date.now()-checked<5000)return local;
+  if(local!==undefined)return local;
   const revision=networkRevision;
   probing ??= fetch(tunnelOnly?new URL('/health',profile.local_url):'/health',{
     cache:'no-store',...(tunnelOnly?{credentials:'omit',redirect:'error'}:{}),signal:AbortSignal.timeout(1200)})
@@ -111,15 +110,16 @@ async function reachable() {
       const next=response.ok && (await response.json()).local===true;
       if(revision===networkRevision){
         local=next;
-        // Wake requests waiting on an unfinished handshake even if no new poll arrives.
+        // A healthy LAN can take over even while the remote stream is idle.
+        if(local && tunnel)dispatchEvent(new Event('phone-lan-ready'));
         if(local && !tunnel)openingController?.abort();
       }
       return local;
     })
     .catch(()=>{if(revision===networkRevision)local=false;return local;})
-    .finally(()=>{if(revision===networkRevision){checked=Date.now();probing=null;}});
+    .finally(()=>{if(revision===networkRevision)probing=null;});
   // Once away from the LAN, probing must never stall voice or agent traffic.
-  return tunnelOnly?(local===undefined && !tunnel && !opening?probing:local===true):local===false?false:probing;
+  return tunnel || opening ? false : probing;
 }
 function headers(options) {
   const headers=new Headers(options.headers);
@@ -127,7 +127,8 @@ function headers(options) {
   return headers;
 }
 async function enroll() {
-  if(enrolling || Date.now()-enrolled<60000)return;
+  if(enrolling || enrolled || enrollmentChecked)return;
+  enrollmentChecked=true;
   enrolling=(async()=>{
     const health=await fetch('/health',{cache:'no-store',signal:AbortSignal.timeout(1200)});
     if(health.status===404)return;
@@ -146,8 +147,8 @@ async function enroll() {
     const changed=profile && JSON.stringify(profile)!==JSON.stringify(next);
     profile=next;
     if(changed && tunnel){const previous=tunnel;tunnel=null;await previous.close();}
-    enrolled=Infinity;status('');
-  })().catch(error=>status(error.message)).finally(()=>{if(enrolled!==Infinity)enrolled=Date.now();enrolling=null;});
+    enrolled=true;status('');
+  })().catch(error=>status(error.message)).finally(()=>{enrolling=null;});
   return enrolling;
 }
 async function connection(signal) {
@@ -184,7 +185,7 @@ export async function request(path, options) {
       const response=await fetch(tunnelOnly?new URL('/api',profile.local_url):path,{...options,headers:headers(options),
         ...(tunnelOnly?{credentials:'omit',redirect:'error',cache:'no-store'}:{})});
       if(response.ok) {
-        local=true;checked=Date.now();route('Wi-Fi');openingController?.abort();
+        local=true;route('Wi-Fi');openingController?.abort();
         if(tunnel){
           const previous=tunnel;tunnel=null;
           const requests=pending.get(previous);
@@ -193,10 +194,10 @@ export async function request(path, options) {
         }
         if(!tunnelOnly)void enroll();
       }
-      if(tunnelOnly && !response.ok){local=false;checked=Date.now();}
+      if(tunnelOnly && !response.ok){local=false;}
       return response;
     } catch(error) {
-      if(!options.signal?.aborted || options.signal.reason?.name==='TimeoutError'){local=false;checked=Date.now();}
+      if(!options.signal?.aborted || options.signal.reason?.name==='TimeoutError'){local=false;}
       throw error;
     }
   }
@@ -225,4 +226,13 @@ export async function request(path, options) {
 export function leave(body) {
   if(!tunnelOnly && local===true)navigator.sendBeacon('/api',body);
 }
-for(const name of ['online','pageshow'])addEventListener(name,()=>{checked=0;probing=null;networkRevision++;});
+export function networkChanged() {
+  networkRevision++;probing=null;enrollmentChecked=false;
+  if(!profile || (tunnelOnly && !profile.local_url))return;
+  local=undefined;
+  if(tunnel || opening)void reachable();
+}
+addEventListener('online',networkChanged);
+addEventListener('pageshow',event=>{if(event.persisted)networkChanged();});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)networkChanged();});
+navigator.connection?.addEventListener('change',networkChanged);
