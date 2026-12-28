@@ -25,6 +25,14 @@ impl Config {
     pub(super) fn read(path: &Path) -> io::Result<Self> {
         let config: Self = serde_json::from_slice(&fs::read(path)?)?;
         let url = reqwest::Url::parse(&config.bridge_url).map_err(io::Error::other)?;
+        if url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("YOUR_BRIDGE_HOST"))
+        {
+            return Err(io::Error::other(
+                "Replace YOUR_BRIDGE_HOST with your actual WSS bridge hostname",
+            ));
+        }
         if url.scheme() != "wss"
             || url.host_str().is_none()
             || !url.username().is_empty()
@@ -48,6 +56,11 @@ impl Config {
             ));
         }
         Ok(config)
+    }
+    pub(super) fn website_origin(&self) -> String {
+        let mut url = reqwest::Url::parse(&self.bridge_url).unwrap();
+        url.set_scheme("https").unwrap();
+        url.origin().ascii_serialization()
     }
     fn ssh(&self, script: &str) -> io::Result<String> {
         let mut child = Command::new("ssh")
@@ -250,6 +263,9 @@ impl Enrollment {
             ca_certificate,
         }))
     }
+    pub(super) fn website_origin(&self, origin: &str) -> bool {
+        origin == self.config.website_origin()
+    }
     pub(super) fn authenticated(&self, token: &str) -> bool {
         if token.len() != 64 {
             return false;
@@ -340,7 +356,7 @@ impl Enrollment {
             add(key, address)?;
         }
         Ok(
-            json!({"bridge_url":self.config.bridge_url,"router_public_key":router.public_key,"tunnel_address":address,"backend_address":self.config.backend_address,"backend_url":self.backend_url,"ca_certificate":self.ca_certificate,"token":token}),
+            json!({"public_key":key,"bridge_url":self.config.bridge_url,"router_public_key":router.public_key,"tunnel_address":address,"backend_address":self.config.backend_address,"backend_url":self.backend_url,"ca_certificate":self.ca_certificate,"token":token}),
         )
     }
     pub(super) fn reconcile(&self) -> io::Result<()> {
@@ -510,6 +526,7 @@ mod tests {
             ("router_ssh", "-oProxyCommand=bad"),
             ("interface", "wg0;bad"),
             ("bridge_url", "ws://insecure.example/tunnel"),
+            ("bridge_url", "wss://YOUR_BRIDGE_HOST/tunnel"),
         ] {
             let mut config = json!({"bridge_url":"wss://bridge.example/tunnel","router_ssh":"root@router","backend_address":"192.168.1.20"});
             config[name] = value.into();
@@ -525,6 +542,7 @@ mod tests {
             .enroll_with(&key(2), &router(""), |_, _| Ok(()))
             .unwrap();
         let bearer = format!("Bearer {}", profile["token"].as_str().unwrap());
+        assert_eq!(profile["public_key"], key(2));
         let server = Server::http("127.0.0.1:0").unwrap();
         let url = format!("http://{}", server.server_addr());
         let cases = [
@@ -553,6 +571,51 @@ mod tests {
             ),
             ("/api", "https://mac.local:4785", bearer.as_str(), "", 500),
             ("/api", "https://wrong.example", bearer.as_str(), "", 403),
+            ("/api", "https://bridge.example", bearer.as_str(), "", 500),
+            (
+                "/api",
+                "https://bridge.example",
+                "",
+                "__Host-conversations=secret",
+                403,
+            ),
+            (
+                "/api",
+                "https://bridge.example",
+                "Bearer wrong",
+                "__Host-conversations=secret",
+                403,
+            ),
+            ("/api", "https://bridge.example/", bearer.as_str(), "", 403),
+            (
+                "/api",
+                "https://bridge.example:444",
+                bearer.as_str(),
+                "",
+                403,
+            ),
+            ("/api", "http://bridge.example", bearer.as_str(), "", 403),
+            (
+                "/api",
+                "https://bridge.example.attacker.test",
+                bearer.as_str(),
+                "",
+                403,
+            ),
+            (
+                "/enroll",
+                "https://bridge.example",
+                bearer.as_str(),
+                "__Host-conversations=secret",
+                403,
+            ),
+            (
+                "/pair",
+                "https://bridge.example",
+                bearer.as_str(),
+                "__Host-conversations=secret",
+                403,
+            ),
         ];
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -567,7 +630,7 @@ mod tests {
                         "secret",
                         Path::new("absent-daemon.sock"),
                         Some(&enrollment),
-                        &super::super::Release::new(b"{}"),
+                        &super::super::Release::new(b"{}", false),
                     );
                 }
             });
