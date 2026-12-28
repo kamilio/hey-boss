@@ -147,6 +147,14 @@ body:has(#pair[open]) > #workspace, body:has(#pair[open]) .conversation-bar > bu
 #connectionHelp a { display: inline-block; color: var(--accent); text-decoration: underline; text-underline-offset: 2px }
 @media (max-width: 440px) { #pair[open] { padding: 26px; margin-block: auto } }
 @media (max-height: 650px) { body:has(#pair[open]) { height: auto } #pair[open] { margin-block: 24px } }
+@media (max-height: 740px) {
+  #pair[open]:has(#browserPair:not([hidden])) {
+    margin-block: auto; padding: 18px;
+    .pair-icon { display: none }
+    h2 { font-size: 20px }
+    #pairHint { margin: 8px 0 12px; font-size: 13px }
+  }
+}
 
 #chats { inset: 0 auto 0 0; width: min(86%, 320px); height: 100dvh; max-height: none; margin: 0; padding: max(16px, env(safe-area-inset-top)) 12px max(16px, env(safe-area-inset-bottom)); border: 0; border-right: 1px solid var(--line); border-radius: 0 18px 18px 0; background: var(--solid); color: var(--text) }
 #chats[open] { display: flex; flex-direction: column; gap: 12px }
