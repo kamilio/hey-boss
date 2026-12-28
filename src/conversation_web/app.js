@@ -796,7 +796,10 @@ $('chats').onclick=e=>{if(wide.matches || e.target!==$('chats'))return;const r=$
 wide.addEventListener('change',()=>{$('chats').close();if(wide.matches && !$('pair').open){$('chats').show();if(connected)void list(true);}});
 async function pair(code) {try{
   $('pairForm').querySelector('button').disabled=true; $('pairError').textContent='';
-  if(tunnelOnly)await (await transport()).pairProfile(code);
+  if(tunnelOnly) {
+    $('code').value='';
+    await (await transport()).pairProfile(code);
+  }
   else {
     const r=await (await transport()).request('/pair',{method:'POST',body:code,signal:AbortSignal.timeout(20000)});
     if(!r.ok)throw Error(r.status===403 ? 'That code didn’t match. Copy the pairing code from your Mac and try again.' : 'Your Mac could not connect. Try again.');
@@ -812,7 +815,7 @@ async function prepareBrowserPair() {
 }
 if(tunnelOnly) {
   $('browserPair').hidden=false;$('localPairHelp').hidden=true;
-  text($('pairHint'),'Connect privately to your Mac from anywhere.');
+  text($('pairHint'),'Run this command in Terminal on your Mac.');
   text($('pairForm').querySelector('label'),'Connection profile');
   $('copyBrowserPair').onclick=async()=>{
     try {await navigator.clipboard.writeText($('browserPairCommand').textContent);text($('copyBrowserPair'),'Copied');}

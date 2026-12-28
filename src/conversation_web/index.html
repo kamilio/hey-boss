@@ -101,7 +101,7 @@
   <div class="pair-icon" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M4 13v6m6-11v16m6-21v26m6-18v14m6-12v6"/></svg></div>
   <h2 id="pairTitle">Connect to your Mac</h2>
   <p id="pairHint">Your Hey Boss conversations, with voice and messages on this device.</p>
-  <section id="browserPair" hidden><p>Run this command in Terminal on your Mac:</p><code id="browserPairCommand">Preparing secure connection…</code><button type="button" class="button" id="copyBrowserPair" disabled>Copy command</button><p>Paste the connection profile copied by your Mac below.</p></section>
+  <section id="browserPair" hidden><code id="browserPairCommand">Preparing secure connection…</code><button type="button" class="button" id="copyBrowserPair" disabled>Copy command</button><p>Paste the profile your Mac copies to the clipboard.</p></section>
   <form id="pairForm"><label for="code">Pairing code</label><input class="text-input" id="code" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" required><button class="button primary">Connect</button></form>
   <p role="alert" id="pairError"></p>
   <details class="pair-help" id="localPairHelp"><summary>Where do I find the code?</summary><p>Run this in Terminal on your Mac:</p><code>hey-boss chat web --pairing-code</code><p>Paste the code above. You only need to connect once per browser.</p></details>
