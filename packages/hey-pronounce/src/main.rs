@@ -37,8 +37,11 @@ enum Action {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Saved recent feedback, ready for the current conversation to discuss
+    /// Complete pending analysis and return recent concise feedback in one call
     Feedback {
+        /// Wait for or complete pending analysis in this call
+        #[arg(long)]
+        sync: bool,
         #[arg(long, default_value_t = 5)]
         limit: usize,
     },
@@ -104,15 +107,15 @@ fn recordings(scope: Option<&str>) -> Result<Vec<(PathBuf, Value)>> {
             if path.extension().is_some_and(|x| x == "json")
                 && !path.to_string_lossy().ends_with(".feedback.json")
                 && let Ok(value) = read_json(&path)
-                    && value["id"].is_string()
-                        && scope.is_none_or(|chat| {
-                            value["chat_id"]
-                                .as_str()
-                                .is_some_and(|id| id.eq_ignore_ascii_case(chat))
-                        })
-                    {
-                        clips.push((path, value));
-                    }
+                && value["id"].is_string()
+                && scope.is_none_or(|chat| {
+                    value["chat_id"]
+                        .as_str()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(chat))
+                })
+            {
+                clips.push((path, value));
+            }
         }
     }
     clips.sort_by(|a, b| {
@@ -146,10 +149,17 @@ fn voices() -> Result<Vec<Value>> {
     if !output.status.success() {
         return Err("Could not list installed voices".into());
     }
-    Ok(String::from_utf8(output.stdout)?.lines().filter_map(|line| {
+    let mut voices: Vec<Value> = String::from_utf8(output.stdout)?.lines().filter_map(|line| {
         let (name, rest) = line.split_once("en_US")?;
         Some(json!({"voice":name.trim(),"accent":"en-US","sample":rest.trim().trim_start_matches('#').trim()}))
-    }).collect())
+    }).collect();
+    if root().join("cosette.safetensors").exists() {
+        voices.insert(
+            0,
+            json!({"voice":"Pocket Cosette","accent":"en-US","engine":"pocket-tts"}),
+        );
+    }
+    Ok(voices)
 }
 // Standard RIFF PCM; recordings use mono 16 kHz s16le. No decoder dependency or shell.
 fn waveform(path: &Path) -> Result<Vec<f32>> {
@@ -184,7 +194,9 @@ fn waveform(path: &Path) -> Result<Vec<f32>> {
                     return Err("Incomplete PCM sample".into());
                 }
                 samples = Some(
-                    data.as_chunks::<2>().0.iter()
+                    data.as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|x| f32::from(i16::from_le_bytes([x[0], x[1]])) / 32768.)
                         .collect::<Vec<_>>(),
                 );
@@ -252,7 +264,7 @@ fn infer(samples: &[f32]) -> Result<(Vec<Phone>, String)> {
     let library = [root().join("libonnxruntime.dylib"), PathBuf::from("/opt/homebrew/opt/hey-boss/libexec/Hey Boss.app/Contents/Frameworks/libonnxruntime.dylib")].into_iter().find(|x| x.exists()).ok_or("Install hey-pronounce first: ONNX Runtime is missing")?;
     ort::init_from(library)?.commit();
     let mut session = Session::builder()?
-        .with_intra_threads(1)?
+        .with_intra_threads(2)?
         .with_inter_threads(1)?
         .commit_from_file(root().join("model_int8.onnx"))?;
     let vocabulary = read_json(&root().join("vocab.json"))?;
@@ -556,18 +568,20 @@ fn analyze(recording: &str, reference: Option<&str>, scope: Option<&str>) -> Res
         })
         .transpose()?;
     if let Some(lock) = &lock
-        && unsafe { flock(lock.as_raw_fd(), 2 | 4) } != 0 {
-            return Ok(
-                json!({"status":"pending","path":path,"message":"This recording is already being analyzed; retrieve feedback shortly."}),
-            );
-        }
+        && unsafe { flock(lock.as_raw_fd(), 2 | 4) } != 0
+    {
+        return Ok(
+            json!({"status":"pending","path":path,"message":"This recording is already being analyzed; retrieve feedback shortly."}),
+        );
+    }
     let cached = saved
         .as_ref()
         .and_then(|(metadata, _)| read_json(&metadata.with_extension("feedback.json")).ok());
     if reference.is_none()
-        && let Some(value) = &cached {
-            return Ok(value.clone());
-        }
+        && let Some(value) = &cached
+    {
+        return Ok(value.clone());
+    }
     let samples = waveform(&path)?;
     if samples.iter().map(|x| x * x).sum::<f32>() / (samples.len() as f32) < 1e-8 {
         return Err("Recording is silent; no pronunciation can be assessed".into());
@@ -624,9 +638,11 @@ fn analyze(recording: &str, reference: Option<&str>, scope: Option<&str>) -> Res
         None
     });
     if let Some((metadata, _)) = saved
-        && reference.is_none() && metadata.exists() {
-            write_json(&metadata.with_extension("feedback.json"), &value)?;
-        }
+        && reference.is_none()
+        && metadata.exists()
+    {
+        write_json(&metadata.with_extension("feedback.json"), &value)?;
+    }
     Ok(value)
 }
 fn run() -> Result<Value> {
@@ -651,34 +667,66 @@ fn run() -> Result<Value> {
                 .map(|(_, v)| v)
                 .collect::<Vec<_>>()
         )),
-        Action::Feedback { limit } => Ok(json!(
-            recordings(scope)?
+        Action::Feedback { limit, sync } => {
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            for (path, value) in recordings(scope)?
                 .into_iter()
-                .take(limit)
-                .map(|(path, value)| {
-                    let mut value = show(&path, value);
-                    if let Some(feedback) = value["feedback"].as_object_mut() {
-                        feedback.remove("phones");
-                        if let Some(words) = feedback.get_mut("words").and_then(Value::as_array_mut) {
-                            let count = words.len();
-                            words.retain(|word| word["status"] != "no_difference_detected");
-                            feedback.insert("word_count".into(), json!(count));
+                .take(if sync { limit } else { 0 })
+            {
+                if value["transcription_status"] == "pending" {
+                    continue;
+                }
+                while !path.with_extension("feedback.json").exists() && Instant::now() < deadline {
+                    match analyze(
+                        value["id"].as_str().ok_or("Missing recording ID")?,
+                        None,
+                        scope,
+                    ) {
+                        Ok(result) if result["status"] == "pending" => {
+                            std::thread::sleep(std::time::Duration::from_millis(100))
+                        }
+                        Ok(_) => break,
+                        Err(error) => {
+                            let mut metadata = read_json(&path)?;
+                            metadata["analysis_error"] = json!(error.to_string());
+                            write_json(&path, &metadata)?;
+                            break;
                         }
                     }
-                    value
-                })
-                .collect::<Vec<_>>()
-        )),
+                }
+            }
+            Ok(json!(
+                recordings(scope)?
+                    .into_iter()
+                    .take(limit)
+                    .map(|(path, value)| {
+                        let mut value = show(&path, value);
+                        if let Some(feedback) = value["feedback"].as_object_mut() {
+                            feedback.remove("phones");
+                            if let Some(words) =
+                                feedback.get_mut("words").and_then(Value::as_array_mut)
+                            {
+                                let count = words.len();
+                                words.retain(|word| word["status"] != "no_difference_detected");
+                                feedback.insert("word_count".into(), json!(count));
+                            }
+                        }
+                        value
+                    })
+                    .collect::<Vec<_>>()
+            ))
+        }
         Action::Analyze {
             recording,
             reference,
         } => {
             let result = analyze(&recording, reference.as_deref(), scope);
             if let Err(error) = &result
-                && let Ok((path, mut metadata)) = find(&recording, scope) {
-                    metadata["analysis_error"] = json!(error.to_string());
-                    let _ = write_json(&path, &metadata);
-                }
+                && let Ok((path, mut metadata)) = find(&recording, scope)
+            {
+                metadata["analysis_error"] = json!(error.to_string());
+                let _ = write_json(&path, &metadata);
+            }
             result
         }
         Action::Config { accent, voice } => {
@@ -710,6 +758,44 @@ fn run() -> Result<Value> {
                     "The configured voice is unavailable; choose one from hey-pronounce voices"
                         .into(),
                 );
+            }
+            if settings["voice"] == "Pocket Cosette" {
+                let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME missing")?);
+                let model = home.join(
+                    "Library/Application Support/hey-talk/models/pocket-tts-english-18m-2026-10",
+                );
+                let output = root().join(format!("demonstration-{}.wav", std::process::id()));
+                let result = (|| -> Result<()> {
+                    let status = Command::new(
+                        home.join("Applications/Hey Talk.app/Contents/Helpers/pocket-tts"),
+                    )
+                    .current_dir(&model)
+                    .arg("generate")
+                    .arg("--quiet")
+                    .arg("--config")
+                    .arg(model.join("config.yaml"))
+                    .arg("--voice")
+                    .arg(root().join("cosette.safetensors"))
+                    .arg("--text")
+                    .arg(&text)
+                    .arg("--output-path")
+                    .arg(&output)
+                    .status()?;
+                    if !status.success() {
+                        return Err("Neural speech synthesis failed".into());
+                    }
+                    if !Command::new("/usr/bin/afplay")
+                        .arg(&output)
+                        .status()?
+                        .success()
+                    {
+                        return Err("Speech playback failed".into());
+                    }
+                    Ok(())
+                })();
+                let _ = fs::remove_file(output);
+                result?;
+                return Ok(json!({"spoken":true,"settings":settings}));
             }
             // say interprets embedded [[...]] commands. A demonstration is plain text.
             let text = text.replace("[[", "[");

@@ -28,6 +28,7 @@ pub fn schemas() -> Vec<Value> {
     [
         ("yield_to_user",include_str!("../../conversation-tools/yield_to_user.md"),object(json!({}),&[])),
         ("delegate",include_str!("../../conversation-tools/delegate.md"),object(json!({"request":s,"description":s,"provider":{"type":"string","enum":["poe","t3","claude","codex","pi"],"default":"poe"},"fork":{"type":"boolean"}}),&["request"])),
+        ("pronunciation_feedback",include_str!("../../conversation-tools/pronunciation_feedback.md"),object(json!({}),&[])),
         ("shell",include_str!("../../conversation-tools/shell.md"),cmd.clone()),
         ("batch",include_str!("../../conversation-tools/batch.md"),object(json!({"commands":{"type":"array","items":cmd,"minItems":1,"maxItems":8}}),&["commands"])),
         ("inspect_window",include_str!("../../conversation-tools/inspect_window.md"),object(json!({"target":s,"mode":{"type":"string","enum":["accessibility","screenshot","both"]}}),&["target","mode"])),
@@ -173,6 +174,28 @@ impl Plugins<'_> {
                 )
                 .await??;
                 Ok(json!("Pasted without submitting."))
+            }
+            "pronunciation_feedback" => {
+                ensure!(
+                    std::env::var("HEY_PRONOUNCE_CHAT_ID").is_ok(),
+                    "No current conversation for pronunciation feedback"
+                );
+                let executable = std::path::PathBuf::from(std::env::var("HOME")?)
+                    .join(".local/bin/hey-pronounce");
+                let result = timeout(
+                    Duration::from_secs(60),
+                    Command::new(executable)
+                        .args(["feedback", "--sync", "--limit", "5"])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await??;
+                ensure!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                Ok(json!(String::from_utf8_lossy(&result.stdout)))
             }
             "shell" => Ok(json!(shell(self.cwd, self.login, args).await?)),
             "batch" => {
