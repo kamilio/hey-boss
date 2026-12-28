@@ -2,6 +2,7 @@ import Foundation
 import CryptoKit
 import Security
 import Network
+import Darwin
 
 struct Connection: Codable {
     var origin: URL
@@ -82,6 +83,8 @@ struct Connection: Codable {
               remote.ca_certificate.map({ !$0.isEmpty }) ?? true else {
             throw ConversationError("The connection profile has invalid tunnel settings.")
         }
+        try checkEndpointHost(remote.bridge_url)
+        if let local = remote.local_url { try checkEndpointHost(local) }
         guard var bridge = URLComponents(string: remote.bridge_url), bridge.scheme == "wss",
               let host = bridge.host, !host.isEmpty, bridge.user == nil, bridge.password == nil,
               bridge.query == nil, bridge.fragment == nil, (1...65535).contains(bridge.port ?? 443),
@@ -115,6 +118,41 @@ struct Connection: Codable {
         return url
     }
 
+    private static func checkEndpointHost(_ value: String) throws {
+        guard let components = URLComponents(string: value), let rawHost = components.host,
+              rawHost.unicodeScalars.allSatisfy({ $0.value > 32 && $0.value < 127 }),
+              let host = components.url?.host, permittedEndpointHost(host) else {
+            throw ConversationError("Paste a new connection profile using your relay’s DNS name. Public IP endpoints are no longer supported; your saved messages are kept.")
+        }
+    }
+    private static func permittedEndpointHost(_ value: String) -> Bool {
+        var host = value.lowercased()
+        if host.hasPrefix("["), host.hasSuffix("]") { host.removeFirst(); host.removeLast() }
+        while host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty, !host.contains("%") else { return false }
+        var address = in_addr()
+        let octets: [UInt8]
+        // inet_aton also recognizes the platform's shortened, octal, hex and integer IPv4 forms.
+        if inet_aton(host, &address) == 1 {
+            octets = withUnsafeBytes(of: address.s_addr) { Array($0) }
+        } else if let address = IPv6Address(host) {
+            let bytes = Array(address.rawValue)
+            if bytes.prefix(10).allSatisfy({ $0 == 0 }), bytes[10] == 255, bytes[11] == 255 {
+                octets = Array(bytes.suffix(4))
+            } else {
+                return bytes[0] & 0xfe == 0xfc || (bytes.prefix(15).allSatisfy({ $0 == 0 }) && bytes[15] == 1)
+            }
+        } else {
+            if host.contains(":") { return false }
+            // Reject malformed or overflowing numeric literals instead of treating them as DNS.
+            return !host.split(separator: ".").allSatisfy { part in
+                part.allSatisfy(\.isNumber) || (part.hasPrefix("0x") && part.dropFirst(2).allSatisfy(\.isHexDigit))
+            }
+        }
+        return octets[0] == 127 || octets[0] == 10 ||
+            (octets[0] == 172 && (16...31).contains(octets[1])) || (octets[0] == 192 && octets[1] == 168)
+    }
+
     static let keychain: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: "local.hey-conversation", kSecAttrAccount as String: "connection"]
     static func load() throws -> Connection? {
@@ -123,7 +161,10 @@ struct Connection: Codable {
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = item as? Data else { throw ConversationError("Could not open the saved connection.") }
-        return try JSONDecoder().decode(Connection.self, from: data)
+        let connection = try JSONDecoder().decode(Connection.self, from: data)
+        try checkEndpointHost(connection.remote?.bridge_url ?? connection.origin.absoluteString)
+        if let local = connection.remote?.local_url { try checkEndpointHost(local) }
+        return connection
     }
     func save() throws {
         let data = try JSONEncoder().encode(self)

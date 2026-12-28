@@ -15,6 +15,8 @@ const chats=new Map([[selected,{id:selected,title:'Plan for today',messages:[]}]
 let inputSequence=0,inputAccepted=0,inputOffset=0,inputBytes=0,inputRetries=0,inputMismatches=0;
 let lostInput=false,leaveAfterInput=false,partialInput=false,noInputAcknowledgements=false,slowInput=false;
 const inputPackets=new Map();
+let outputSent=0, maxPlaybackLead=0;
+const playbackRequests=[];
 let missingQueuedSend=false, mismatchedChat=false, holdQueue=false, queuePaused=false, lostQueued=false, delayedSend=false;
 const delivered=new Set(), cancelRequests=[], resumeRequests=[];
 let deferIdleState=false, verifyDelay=false;
@@ -72,6 +74,7 @@ async function handler(req,res) {
     // Each reset starts an independent test scenario, including rate-limit state.
     if(input.reset)await resetBridge();
     if(input.reset){offline=false;remote=false;lost=false;delayedMute=false;localDown=false;localHang=false;leaveAfterSend=false;sendAttempts=0;bridgeOpens=0;session=null;muted=false;paused=false;receipts.clear();for(const chat of chats.values()){chat.messages=[];chat.queue=[];}revision++;}
+    if(input.reset){outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;}
     if(input.reset){inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;lostInput=false;leaveAfterInput=false;partialInput=false;noInputAcknowledgements=false;slowInput=false;inputPackets.clear();}
     if(input.reset||input.releaseVerifyingStates){verifyDelay=false;for(const release of verifyingReplies.splice(0))release();}
     if('verifyDelay'in input)verifyDelay=input.verifyDelay;
@@ -89,7 +92,7 @@ async function handler(req,res) {
     if('partialInput'in input)partialInput=input.partialInput;if('noInputAcknowledgements'in input)noInputAcknowledgements=input.noInputAcknowledgements;
     if('slowInput'in input)slowInput=input.slowInput;
     if('deferIdleState'in input)deferIdleState=input.deferIdleState;
-    return json({offline,remote,localDown,receipts:receipts.size,sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
+    return json({offline,remote,localDown,receipts:receipts.size,sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
   }
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
   if(req.url==='/test-profile' && req.socket.localPort===4787) {
@@ -146,7 +149,7 @@ async function handler(req,res) {
       return reply({chat:chat.id});
     case 'new': selected=crypto.randomUUID();chats.set(selected,{id:selected,title:'New conversation',messages:[]});revision++;return reply({chat:selected});
     case 'open':selected=p.chat;revision++;return reply({chat:selected});
-    case 'start':session=p.session;muted=false;paused=false;played=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();return reply({chat:chat.id,duplex:false,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
+    case 'start':session=p.session;muted=false;paused=false;played=0;outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();return reply({chat:chat.id,duplex:false,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
     case 'stop':
       if(session!==p.session)return json({status:'error',error:'Voice session ended.'});
       session=null;return reply({});
@@ -154,6 +157,8 @@ async function handler(req,res) {
     case 'pause':paused=!paused;return reply({});
     case 'exchange':
       if(session!==p.session)return json({status:'error',error:'Voice session ended.'});
+      playbackRequests.push({input:p.input||0,generation:p.generation,played:p.played,received:p.received,window:p.playbackMilliseconds??500});
+      if(playbackRequests.length>32)playbackRequests.shift();
       if(p.pcm){
         if(slowInput)await new Promise(resolve=>setTimeout(resolve,350));
         const pcm=Buffer.from(p.pcm,'base64');
@@ -173,9 +178,13 @@ async function handler(req,res) {
         if(lostInput&&inputAccepted===p.input){lostInput=false;res.destroy();return;}
         if(leaveAfterInput&&inputAccepted===p.input&&req.socket.localPort===8443){leaveAfterInput=false;localDown=true;for(const socket of localSockets)socket.destroy();return;}
       }
-      played=p.played;
-      // A quiet deterministic tone exercises the actual native speaker path.
-      const offset=p.generation===1?p.received:0, count=Math.max(0,Math.min(1560,played+12000-offset)), pcm=Buffer.alloc(count*2);
+      if(p.generation===1)played=Math.max(played,Math.min(outputSent,p.played??0));
+      if(paused)return reply({generation:1,paused,volume:0.1,input:inputAccepted});
+      // Match the audited daemon contract: first500ms, later750ms, total500–1500ms.
+      const window=Math.min(1500,Math.max(500,p.playbackMilliseconds??500));
+      const offset=p.generation===1?Math.min(outputSent,Math.max(played,p.received??0)):0;
+      const count=Math.max(0,Math.min(offset===0?12000:18000,played+24*window-offset)), pcm=Buffer.alloc(count*2);
+      outputSent=Math.max(outputSent,offset+count);maxPlaybackLead=Math.max(maxPlaybackLead,offset+count-played);
       for(let i=0;i<count;i++)pcm.writeInt16LE(Math.round(Math.sin((offset+i)*2*Math.PI*220/24000)*100),i*2);
       return reply({generation:1,paused,volume:0.1,offset,rate:24000,pcm:pcm.toString('base64'),input:inputAccepted});
     default:return reply({});

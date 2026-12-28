@@ -510,6 +510,74 @@ final class ProtocolTests: XCTestCase {
         }
         _ = try await transport.api(["action": "stop", "chat": chat, "session": session])
     }
+    @MainActor func testPlaybackWindowKeepsLegacyLimitAndCapsNegotiatedReserve() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport()
+        defer { transport.close() }
+        let state = try await transport.api(["action": "state"])
+        let chat = try XCTUnwrap(state["chat"] as? String), session = UUID().uuidString
+        _ = try await transport.api(["action": "start", "chat": chat, "session": session])
+        func frames(_ received: Int, _ played: Int, _ window: Int?) async throws -> Int {
+            var fields: [String: Any] = ["action": "exchange", "chat": chat, "session": session,
+                "generation": 1, "played": played, "received": received]
+            fields["playbackMilliseconds"] = window
+            let reply = try await transport.api(fields)
+            XCTAssertEqual(reply["offset"] as? Int, received)
+            return try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(reply["pcm"] as? String))).count / 2
+        }
+        let first = try await frames(0, 0, 1500)
+        let legacy = try await frames(first, 0, nil)
+        let second = try await frames(first, 0, 1500)
+        let capped = try await frames(first + second, 0, Int.max)
+        let full = try await frames(first + second + capped, 0, 1500)
+        let advanced = try await frames(first + second + capped, 4800, 1500)
+        XCTAssertEqual(first, 12000, "The first response remains 500 ms")
+        XCTAssertEqual(legacy, 0, "Clients without negotiation retain their 500 ms window")
+        XCTAssertEqual(second, 18000, "Later packets are at most 750 ms")
+        XCTAssertEqual(capped, 6000)
+        XCTAssertEqual(full, 0, "Receiving does not acknowledge hearing")
+        XCTAssertEqual(advanced, 4800, "Only played frames make room for more output")
+        let status = try await fixture()
+        XCTAssertEqual(status["maxPlaybackLead"] as? Int, 36000)
+        _ = try await transport.api(["action": "stop", "chat": chat, "session": session])
+    }
+    @MainActor func testNativePlaybackReserveAndRetryUseCurrentHeardPositions() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport(); transport.close()
+        let store = ConversationStore(); await store.refresh(); store.startVoice()
+        var deadline = Date().addingTimeInterval(5), status = try await fixture()
+        while (!store.voiceOn || (status["played"] as? Int ?? 0) == 0), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+        }
+        XCTAssertTrue(store.voiceOn, store.notice)
+        XCTAssertGreaterThan(status["played"] as? Int ?? 0, 0)
+        XCTAssertGreaterThan(status["maxPlaybackLead"] as? Int ?? 0, 12000, "Native playback must build a reserve beyond the legacy half second")
+        _ = try await fixture(["lostInput": true])
+        deadline = Date().addingTimeInterval(3)
+        repeat {
+            try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+        } while ((status["inputRetries"] as? Int ?? 0) == 0 || store.reconnecting) && Date() < deadline
+        let requests = try XCTUnwrap(status["playbackRequests"] as? [[String: Int]])
+        let retryIndex = try XCTUnwrap(requests.indices.dropFirst().first { index in
+            requests[index]["input"] != 0 && requests[..<index].contains { $0["input"] == requests[index]["input"] }
+        })
+        let retried = requests[retryIndex]
+        let original = try XCTUnwrap(requests[..<retryIndex].first { $0["input"] == retried["input"] })
+        XCTAssertEqual(retried["generation"], original["generation"])
+        XCTAssertGreaterThanOrEqual(retried["played"] ?? -1, original["played"] ?? 0)
+        XCTAssertEqual(retried["received"], retried["played"], "Dropped scheduled audio must restart at the current heard frame")
+        XCTAssertLessThan(retried["received"] ?? 0, original["received"] ?? 0, "Do not replay the stale received cursor with retained microphone PCM")
+        for request in requests {
+            XCTAssertEqual(request["window"], 1500)
+            XCTAssertGreaterThanOrEqual(request["received"] ?? -1, request["played"] ?? 0)
+            XCTAssertLessThanOrEqual((request["received"] ?? 0) - (request["played"] ?? 0), 36000)
+        }
+        XCTAssertLessThanOrEqual(status["maxPlaybackLead"] as? Int ?? Int.max, 36000)
+        XCTAssertEqual(status["inputMismatches"] as? Int, 0)
+        XCTAssertTrue(store.voiceOn, store.notice)
+        XCTAssertFalse(store.reconnecting)
+        await store.disconnect()
+    }
     @MainActor func testMuteFeedbackDoesNotWaitForNetworkOrRegressOnPoll() async throws {
         var control = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
         control.httpMethod = "POST"

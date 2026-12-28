@@ -108,17 +108,19 @@ final class ConversationStore {
         return snapshot?.voice.message ?? "Listening"
     }
     init() {
+        if let data = try? Data(contentsOf: SavedConversation.url), let cache = try? JSONDecoder().decode(SavedConversation.self, from: data) {
+            saved = cache
+            messages = (cache.chat == nil ? [] : cache.messages ?? []).enumerated().map { index, message in
+                var message = message; message.id = index; return message
+            }
+        }
         do {
             pairingCommand = try Connection.pairingCommand()
             if let connection = try Connection.load() {
                 transport = Transport(connection)
-                if let data = try? Data(contentsOf: SavedConversation.url), let cache = try? JSONDecoder().decode(SavedConversation.self, from: data), [connection.origin.absoluteString, connection.storageID].contains(cache.origin) {
-                    saved = cache
-                    messages = (cache.chat == nil ? [] : cache.messages ?? []).enumerated().map { index, message in
-                        var message = message; message.id = index; return message
-                    }
+                if ![connection.origin.absoluteString, connection.storageID].contains(saved.origin) {
+                    saved = SavedConversation(); saved.origin = connection.storageID; messages = []
                 }
-                else { saved.origin = connection.storageID }
             }
             stopReceipt = UserDefaults.standard.dictionary(forKey: "voiceStop") as? [String: String]
         } catch { notice = error.localizedDescription }
@@ -451,7 +453,7 @@ final class ConversationStore {
                 let nextExchange = ContinuousClock.now.advanced(by: .milliseconds(65))
                 _ = try engine.recoverIfNeeded()
                 let (pcm, input) = try engine.microphone.take(maxBytes: inputBytes)
-                var fields: [String: Any] = ["chat": chat, "session": id, "generation": engine.generation, "played": engine.played, "received": engine.received]
+                var fields: [String: Any] = ["chat": chat, "session": id, "generation": engine.generation, "played": engine.played, "received": engine.received, "playbackMilliseconds": 1500]
                 if !pcm.isEmpty { fields["pcm"] = pcm.base64EncodedString(); fields["input"] = input }
                 let response = try await call("exchange", fields)
                 guard !Task.isCancelled, sessionID == id else { return }
