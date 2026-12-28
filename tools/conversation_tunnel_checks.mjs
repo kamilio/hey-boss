@@ -32,7 +32,7 @@ const shellAssets=Object.keys(files).filter(url=>url!=='/sw.js').concat('/connec
 const chat='10000000-0000-4000-8000-000000000000';
 try {
   for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]) {
-    let config={},lanOffline=false,backendOffline=false,loseReply=false,loseEnrollment=true,attempts=0,origin,localAPI=0,remoteAPI=0,enrollments=0;
+    let config={},lanOffline=false,backendOffline=false,loseReply=false,loseEnrollment=true,holdSend=false,healthy,attempts=0,origin,localAPI=0,remoteAPI=0,enrollments=0;
     const accepted=new Map(),messages=[],devices=new Map(),delayed=[];
     async function agent(req,res,remote) {
       if(backendOffline){req.socket.destroy();return;}
@@ -62,6 +62,7 @@ try {
         attempts++;
         if(!accepted.has(p.message)){accepted.set(p.message,p.text);messages.push({speaker:'You',text:p.text});}
         result.accepted=p.message;
+        if(holdSend){holdSend=false;await new Promise(resolve=>delayed.push(resolve));}
         if(loseReply){loseReply=false;backendOffline=true;req.socket.destroy();return;}
       }
       res.setHeader('Content-Type','application/json');res.end(JSON.stringify(result));
@@ -71,7 +72,7 @@ try {
     const site=createServer(async(req,res)=>{
       if(lanOffline){if(req.url==='/health')await new Promise(resolve=>setTimeout(resolve,2000));req.socket.destroy();return;}
       if(['/api','/pair','/enroll'].includes(req.url)){await agent(req,res,false);return;}
-      if(req.url==='/health'){res.setHeader('Content-Type','application/json');res.end('{"local":true,"enrollment":true}');return;}
+      if(req.url==='/health'){healthy?.();healthy=null;res.setHeader('Content-Type','application/json');res.end('{"local":true,"enrollment":true}');return;}
       if(req.url==='/connection.json'){res.setHeader('Content-Type','application/json');res.end('{}');return;}
       if(req.url==='/release.json'){res.setHeader('Content-Type','application/json');res.setHeader('Cache-Control','no-store');res.end(JSON.stringify({revision:'onboarding-test',assets:shellAssets}));return;}
       const file=files[req.url];if(!file){res.writeHead(404).end();return;}
@@ -159,14 +160,34 @@ try {
       const setPeer=remove=>fetch(config.control_url,{method:'POST',body:JSON.stringify({public_key:publicKey,address:device.tunnel_address,remove})});
       assert.ok((await setPeer(true)).ok);await page.reload();await page.waitForFunction(()=>connected===false);
       assert.ok((await setPeer(false)).ok);await page.waitForFunction(()=>connected===true,{},{timeout:45000});
+      const beforeHandoff=attempts;holdSend=true;await send('Accepted during LAN return');
+      for(let i=0;i<100 && delayed.length===0;i++)await new Promise(resolve=>setTimeout(resolve,20));
+      assert.equal(delayed.length,1);
       const activeSockets=sockets.filter(socket=>!socket.isClosed());assert.ok(activeSockets.length>0);
       const closed=Promise.all(activeSockets.map(socket=>socket.waitForEvent('close')));
       lanOffline=false;await page.evaluate(()=>dispatchEvent(new Event('online')));
       await page.waitForFunction(()=>connected===true);await page.evaluate(()=>api('state'));
       for(let i=0;i<100 && localAPI===localBefore;i++)await new Promise(resolve=>setTimeout(resolve,100));
       assert.ok(localAPI>localBefore);
+      assert.ok(activeSockets.some(socket=>!socket.isClosed()),'In-flight requests must drain before the old VPN closes');
+      for(const finish of delayed.splice(0))finish();
+      await page.waitForFunction(()=>!document.querySelector('#outbox').children.length);
+      assert.equal(attempts,beforeHandoff+1,'LAN return must not interrupt or replay an accepted send');
       await closed;
       assert.ok(sockets.every(socket=>socket.isClosed()),'Returning to the LAN must close the VPN connection');
+      // Wi-Fi can disappear without an online event, and return during a handshake.
+      assert.ok((await setPeer(true)).ok);
+      const connectingSocket=page.waitForEvent('websocket');lanOffline=true;
+      const connecting=await connectingSocket;
+      const canceled=connecting.waitForEvent('close');
+      const localHealth=new Promise(resolve=>healthy=resolve);
+      lanOffline=false;
+      await page.evaluate(()=>{dispatchEvent(new Event('online'));window.returningPoll=api('state').then(()=>true,()=>false);});
+      await localHealth;await page.evaluate(()=>api('state'));
+      assert.equal(await page.evaluate(()=>returningPoll),true,'A canceled opening must use the recovered LAN');
+      await canceled;
+      assert.ok(sockets.every(socket=>socket.isClosed()),'An opening VPN must not survive LAN return');
+      assert.ok((await setPeer(false)).ok);
       await page.reload();await page.waitForFunction(()=>connected && !document.querySelector('#pair').open);assert.equal(devices.size,2);
       console.log(name+': automatic enrollment, lost enrollment reply, two phones, cached local URL → real WireGuard HTTPS, private saved profile, cancellation, offline outbox, deduplication, bridge restart, peer revocation/recovery and LAN return passed');
     } finally {
