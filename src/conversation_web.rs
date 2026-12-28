@@ -459,7 +459,7 @@ pub(super) fn run(
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(&serde_json::to_vec_pretty(&config)?)?;
         println!(
-            "Router settings saved. Restart the Conversations web service, then sign in at the local HTTPS address to enroll each phone automatically."
+            "Router settings saved. Restart the Conversations web service. For a hosted site, open it and run the pairing command shown in the browser."
         );
         return Ok(());
     }

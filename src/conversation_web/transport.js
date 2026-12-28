@@ -97,7 +97,15 @@ async function reachable() {
   const revision=networkRevision;
   probing ??= fetch(tunnelOnly?new URL('/health',profile.local_url):'/health',{
     cache:'no-store',...(tunnelOnly?{credentials:'omit',redirect:'error'}:{}),signal:AbortSignal.timeout(1200)})
-    .then(async response=>{const next=response.ok && (await response.json()).local===true;if(revision===networkRevision)local=next;return local;})
+    .then(async response=>{
+      const next=response.ok && (await response.json()).local===true;
+      if(revision===networkRevision){
+        local=next;
+        // Wake requests waiting on an unfinished handshake even if no new poll arrives.
+        if(local && !tunnel)openingController?.abort();
+      }
+      return local;
+    })
     .catch(()=>{if(revision===networkRevision)local=false;return local;})
     .finally(()=>{if(revision===networkRevision){checked=Date.now();probing=null;}});
   // Once away from the LAN, probing must never stall voice or agent traffic.
