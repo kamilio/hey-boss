@@ -124,7 +124,7 @@ elif command.startswith('exec '):
         log.close()
         pidfile.write_text(str(process.pid))
     def managed_run(argv, **kwargs):
-        if argv[0] not in ('launchctl','systemctl'):
+        if argv[0] not in ('launchctl','systemctl') and 'restart' not in argv:
             return original_run(argv, **kwargs)
         if 'bootout' in argv: stop()
         if 'bootstrap' in argv or 'restart' in argv or 'kickstart' in argv:

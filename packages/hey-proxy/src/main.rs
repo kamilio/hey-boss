@@ -9,6 +9,7 @@ mod gemini_cli;
 mod mode_tests;
 mod model_registry;
 mod proxy;
+mod restart;
 mod rollout;
 mod spend;
 mod usage_cli;
@@ -38,6 +39,8 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve traffic while the managed proxy drains, then hand back to the service manager.
+    Restart,
     /// Show or change subscription limits and disabled providers.
     Limits(config::limits::Limits),
     /// Embed JSON from stdin through this proxy's configured OpenAI connection.
@@ -279,6 +282,12 @@ async fn main() -> Result<()> {
     }
     // Only the default config is created; a missing explicit path would start without credentials.
     let explicit = args.config.is_some();
+    if matches!(args.command, Some(Command::Restart)) {
+        anyhow::ensure!(
+            !explicit && args.listen.is_none(),
+            "Restart uses the managed service config and listen address"
+        );
+    }
     let path = config_path(args.config)?;
     if let Some(Command::Limits(limits)) = args.command {
         return limits.run(&path);
@@ -439,11 +448,6 @@ async fn main() -> Result<()> {
     }
     let config = config::protect(&path)?;
     let listen = args.listen.unwrap_or(config.listen);
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
-        .with_context(|| format!("Cannot listen on {listen}"))?;
-    println!("hey-proxy listening on http://{}", listener.local_addr()?);
-    println!("Request overview: http://{}/logs", listener.local_addr()?);
     println!("Config: {} (changes apply to new requests)", path.display());
     let pi_key = if config.mode == config::Mode::Host {
         access::ensure(&path, &[])?.local
@@ -476,7 +480,23 @@ async fn main() -> Result<()> {
         source: Some((path, fingerprint)),
         ..proxy::Options::default()
     };
-    axum::serve(listener, proxy::router_with(config, options)?)
+    let router = proxy::router_with(config, options)?;
+    if matches!(args.command, Some(Command::Restart)) {
+        restart::run(listen, router).await?;
+        return logs.flush().await;
+    }
+    let listener = match tokio::net::TcpListener::bind(listen).await {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            // launchd can start the replacement just before the handoff listener closes.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::net::TcpListener::bind(listen).await
+        }
+        result => result,
+    }
+    .with_context(|| format!("Cannot listen on {listen}"))?;
+    println!("hey-proxy listening on http://{}", listener.local_addr()?);
+    println!("Request overview: http://{}/logs", listener.local_addr()?);
+    axum::serve(listener, router)
         .with_graceful_shutdown(async {
             #[cfg(unix)]
             {
