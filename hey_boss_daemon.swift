@@ -8082,6 +8082,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     static let phoneInputBytes = 32768
     private var phoneActivity: NSObjectProtocol?
     private var phoneHeartbeat = ProcessInfo.processInfo.systemUptime
+    var canHearProgress: Bool { phoneSession == nil || ProcessInfo.processInfo.systemUptime - phoneHeartbeat < 3 }
     private var phoneWatchdog: Timer?
     private var phoneGeneration = 0
     private var phonePlayed = 0
@@ -11095,6 +11096,21 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         guard save() else { state(.idle, status.stringValue); return false }
         state(.thinking, "Thinking…")
         let question = messageContent(messages.last!)
+        if let audio, let turn = activeTurn, !automatic {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self, weak audio] in
+                guard let self, let audio, self.audio === audio, audio.canHearProgress,
+                      self.activeTurn == turn, self.messages.last?.phoneID == turn,
+                      !self.turnDone, self.phase == .thinking, self.approvalSheet == nil,
+                      self.pauseID == nil, !self.playbackPaused, !self.micMuted, !self.heldReply,
+                      self.stream.isEmpty, self.lastMessage == nil, self.playedPassages.isEmpty,
+                      !self.reading, self.speech.isEmpty else { return }
+                // Ephemeral reassurance only. Never insert a message into the chat.
+                let line = "I’m still working on it."
+                let label = ConversationText(wrappingLabelWithString: line)
+                self.speech.append((label, NSRange(location: 0, length: line.utf16.count), line, false))
+                self.playNext()
+            }
+        }
         if let directory {
             let payload = process == nil && thread == nil ? instructions + "\n\n" + question : question
             if process == nil, let thread, let closing = closingWorkspaces[thread] {

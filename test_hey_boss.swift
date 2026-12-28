@@ -7523,13 +7523,20 @@ func auditConversationAgent(_ root: String) {
     chat.event(["TurnCompleted": ["status": "Completed", "output": ""]])
     wait("Narration completes") { chat.phase == .listening }
     precondition(spoken == 1, "Only the assistant heads-up is spoken")
+    chat.respond("Wait for the slow operation."); chat.reply!.cancel(); chat.reply = nil
+    let beganWaiting = ProcessInfo.processInfo.systemUptime
+    wait("A silent long turn gets one heads-up", seconds: 25) { spoken == 2 }
+    precondition(ProcessInfo.processInfo.systemUptime - beganWaiting >= 14.5)
+    chat.event(["TurnCompleted": ["status": "Completed", "output": ""]])
+    wait("Progress speech ends") { chat.phase == .listening }
+    precondition(spoken == 2 && !(try! String(contentsOf: saved, encoding: .utf8)).contains("I’m still working on it."))
     layout(chat)
     chat.tools["note"]!.performClick(nil)
     layout(chat)
     chat.window.close()
     let reopened = VoiceConversation(cli: cli, saveURL: saved)
     precondition(reopened.tools.count == 3 && reopened.details[reopened.tools["note"]!]?.contains("hello") == true)
-    precondition(spoken == 1, "Restoring tool history must not replay narration")
+    precondition(spoken == 2, "Restoring tool history must not replay narration")
     reopened.window.close()
     print("PASS silent native tool activity, spoken assistant heads-up, disclosure and persisted activity")
     guard ProcessInfo.processInfo.environment["HEY_BOSS_AGENT_LIVE"] == "1" else { return }
