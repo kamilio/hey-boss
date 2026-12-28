@@ -15,7 +15,10 @@ const chats=new Map([[selected,{id:selected,title:'Plan for today',messages:[]}]
 let inputSequence=0,inputAccepted=0,inputOffset=0,inputBytes=0,inputRetries=0,inputMismatches=0;
 let lostInput=false,leaveAfterInput=false,partialInput=false,noInputAcknowledgements=false,slowInput=false;
 const inputPackets=new Map();
-let deferIdleState=false;
+let missingQueuedSend=false, mismatchedChat=false, holdQueue=false, queuePaused=false, lostQueued=false, delayedSend=false;
+const delivered=new Set(), cancelRequests=[], resumeRequests=[];
+let deferIdleState=false, verifyDelay=false;
+const verifyingReplies=[];
 const idleResponses=[];
 let peerConfig, bridge;
 async function startBridge() {
@@ -48,6 +51,10 @@ createInterface({input:peer.stdout}).once('line',async line=>{
   await startBridge();
   console.log('Fixture ready: native HTTPS + real WireGuard over WSS.');
 });
+function deliver(chat,text,id){
+  delivered.add(id);
+  chat.messages.push({speaker:'You',text},{speaker:'Hey Boss',text:'Start with the proposal while you have a clear hour.\n\n- Finish the proposal\n- Review the conversation flow\n- Leave the evening open'});revision++;
+}
 async function handler(req,res) {
   if(localDown&&req.socket.localPort===8443){req.socket.destroy();return;}
   if(localHang&&req.socket.localPort===8443)return;
@@ -58,8 +65,15 @@ async function handler(req,res) {
     if(input.reset||input.releaseIdleState){deferIdleState=false;for(const reply of idleResponses.splice(0))reply();}
     // Each reset starts an independent test scenario, including rate-limit state.
     if(input.reset)await resetBridge();
-    if(input.reset){offline=false;remote=false;lost=false;delayedMute=false;localDown=false;localHang=false;leaveAfterSend=false;sendAttempts=0;bridgeOpens=0;session=null;muted=false;paused=false;receipts.clear();for(const chat of chats.values())chat.messages=[];revision++;}
+    if(input.reset){offline=false;remote=false;lost=false;delayedMute=false;localDown=false;localHang=false;leaveAfterSend=false;sendAttempts=0;bridgeOpens=0;session=null;muted=false;paused=false;receipts.clear();for(const chat of chats.values()){chat.messages=[];chat.queue=[];}revision++;}
     if(input.reset){inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;lostInput=false;leaveAfterInput=false;partialInput=false;noInputAcknowledgements=false;slowInput=false;inputPackets.clear();}
+    if(input.reset||input.releaseVerifyingStates){verifyDelay=false;for(const release of verifyingReplies.splice(0))release();}
+    if('verifyDelay'in input)verifyDelay=input.verifyDelay;
+    if(input.reset){missingQueuedSend=false;mismatchedChat=false;holdQueue=false;queuePaused=false;lostQueued=false;delayedSend=false;delivered.clear();cancelRequests.length=0;resumeRequests.length=0;}
+    if('missingQueuedSend'in input)missingQueuedSend=input.missingQueuedSend;
+    if('mismatchedChat'in input)mismatchedChat=input.mismatchedChat;
+    if('holdQueue'in input)holdQueue=input.holdQueue;if('queuePaused'in input)queuePaused=input.queuePaused;
+    if('lostQueued'in input)lostQueued=input.lostQueued;if('delayedSend'in input)delayedSend=input.delayedSend;
     if('offline'in input)offline=input.offline;if('remote'in input)remote=input.remote;if('lost'in input)lost=input.lost;
     if('delayedMute'in input)delayedMute=input.delayedMute;
     if('leaveAfterSend'in input)leaveAfterSend=input.leaveAfterSend;
@@ -69,7 +83,7 @@ async function handler(req,res) {
     if('partialInput'in input)partialInput=input.partialInput;if('noInputAcknowledgements'in input)noInputAcknowledgements=input.noInputAcknowledgements;
     if('slowInput'in input)slowInput=input.slowInput;
     if('deferIdleState'in input)deferIdleState=input.deferIdleState;
-    return json({offline,remote,localDown,receipts:receipts.size,sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingIdleStates:idleResponses.length});
+    return json({offline,remote,localDown,receipts:receipts.size,sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,cancelRequests,resumeRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
   }
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
   if(req.url==='/test-profile' && req.socket.localPort===4787) {
@@ -93,16 +107,31 @@ async function handler(req,res) {
   switch(p.action) {
     case 'list':return reply({chats:[...chats.values()].map(({id,title})=>({id,title})),next:null});
     case 'state': {
-      const state={chat:chat.id,revision,probe:p.probe,mine:session===p.session,voice:{phase:session?'listening':'idle',message:session?'Listening':'Voice off'},...(p.revision===revision?{}:{messages:chat.messages,heading:chat.title,hint:'Start voice or type a message.',placeholder:'Message Hey Boss…'}),muted,paused,canPause:!!session,canSend:true,canSelectModel:!session,model:'default',models:[{id:'default',name:'Hey Boss'}],start:0,queue:[]};
+      if(verifyDelay&&req.socket.localPort===4787)await new Promise(resolve=>verifyingReplies.push(resolve));
+      const state={chat:mismatchedChat?"22222222-2222-4222-8222-222222222222":chat.id,revision,probe:p.probe,mine:session===p.session,voice:{phase:session?'listening':'idle',message:session?'Listening':'Voice off'},...(p.revision===revision?{}:{messages:chat.messages,heading:chat.title,hint:'Start voice or type a message.',placeholder:'Message Hey Boss…'}),muted,paused,canPause:!!session,canSend:true,...(missingQueuedSend?{}:{queuedSend:true}),serverQueue:!missingQueuedSend,queuePaused,canSelectModel:!session,model:'default',models:[{id:'default',name:'Hey Boss'}],start:0,queue:chat.queue||[]};
       if(deferIdleState&&!session){idleResponses.push(()=>reply(state));return;}
       return reply(state);
     }
     case 'send':
       sendAttempts++;
-      if(!receipts.has(p.message)){receipts.set(p.message,p.chat);chat.messages.push({speaker:'You',text:p.text},{speaker:'Hey Boss',text:'Start with the proposal while you have a clear hour.\n\n- Finish the proposal\n- Review the conversation flow\n- Leave the evening open'});revision++;}
+      if(!receipts.has(p.message)){
+        receipts.set(p.message,p.chat);
+        if(holdQueue){chat.queue??=[];chat.queue.push({id:p.message,text:p.text});revision++;}
+        else deliver(chat,p.text,p.message);
+      }
+      if(lostQueued){lostQueued=false;offline=true;res.destroy();return;}
+      if(delayedSend)await new Promise(resolve=>setTimeout(resolve,300));
       if(lost){lost=false;res.destroy();return;}
       if(leaveAfterSend&&req.socket.localPort===8443){leaveAfterSend=false;localDown=true;for(const socket of localSockets)socket.destroy();return;}
       return reply({accepted:p.message});
+    case 'cancel_queued':
+      cancelRequests.push({chat:p.chat,message:p.message});
+      chat.queue=(chat.queue||[]).filter(item=>item.id.toLowerCase()!==p.message.toLowerCase());revision++;
+      return reply({chat:chat.id,cancelled:!delivered.has(p.message)});
+    case 'resume_queue':
+      resumeRequests.push({chat:p.chat});queuePaused=false;holdQueue=false;
+      for(const item of chat.queue||[])deliver(chat,item.text,item.id);chat.queue=[];revision++;
+      return reply({chat:chat.id});
     case 'new': selected=crypto.randomUUID();chats.set(selected,{id:selected,title:'New conversation',messages:[]});revision++;return reply({chat:selected});
     case 'open':selected=p.chat;revision++;return reply({chat:selected});
     case 'start':session=p.session;played=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();return reply({chat:chat.id,duplex:false,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});

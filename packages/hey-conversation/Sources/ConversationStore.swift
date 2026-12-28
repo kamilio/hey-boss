@@ -36,6 +36,9 @@ struct Snapshot: Decodable {
     var canCancel: Bool?
     var turn: String?
     var canSend: Bool
+    var queuedSend: Bool?
+    var serverQueue: Bool?
+    var queuePaused: Bool?
     var canSelectModel: Bool
     var model: String
     var models: [Model]
@@ -83,7 +86,7 @@ final class ConversationStore {
     private var starting: Task<Void, Never>?
     private var audio: VoiceAudio?
     private var sessionID: String?
-    private var sending = false
+    private var sending: Task<Void, Never>?
     private var refreshing = false
     private var selection = 0
     private var stopReceipt: [String: String]?
@@ -154,17 +157,24 @@ final class ConversationStore {
     func connect(_ profile: String) async {
         guard !busy else { return }; busy = true; notice = ""
         defer { busy = false }
+        let currentSelection = selection
         do {
             let connection = try Connection.profile(profile)
-            let sameMac = transport?.connection.storageID == connection.storageID || saved.origin == connection.storageID
+            var sameMac = transport?.connection.storageID == connection.storageID || saved.origin == connection.storageID
             guard sameMac || (saved.outbox.isEmpty && !saved.drafts.values.contains(where: { !$0.isEmpty })) else {
                 throw ConversationError("Send or remove your saved messages before connecting to a different Mac.")
             }
             let candidate = Transport(connection)
             do {
                 let value = try await candidate.verify()
+                try Task.checkCancellation()
+                guard currentSelection == selection else { throw CancellationError() }
                 let state = try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: value))
                 guard !state.chat.isEmpty else { throw ConversationError("Your Mac returned an invalid conversation.") }
+                sameMac = transport?.connection.storageID == connection.storageID || saved.origin == connection.storageID
+                guard sameMac || (saved.outbox.isEmpty && !saved.drafts.values.contains(where: { !$0.isEmpty })) else {
+                    throw ConversationError("Send or remove your saved messages before connecting to a different Mac.")
+                }
                 try connection.save()
             } catch { candidate.close(); throw error }
             selection += 1
@@ -173,6 +183,15 @@ final class ConversationStore {
             saved.origin = connection.storageID; persist()
             snapshot = nil
             await refresh(); startPolling()
+        } catch is CancellationError { }
+        catch { if !Task.isCancelled, currentSelection == selection { notice = friendly(error) } }
+    }
+    func replacePairingIdentity() {
+        guard !busy, !voiceOn, !voiceStarting else { return }
+        do {
+            try Connection.replaceIdentity()
+            pairingCommand = try Connection.pairingCommand()
+            notice = ""
         } catch { notice = friendly(error) }
     }
     func call(_ action: String, _ fields: [String: Any] = [:]) async throws -> [String: Any] {
@@ -257,20 +276,92 @@ final class ConversationStore {
         catch { notice = "Could not save your message. It is still in the composer." }
     }
     private func flush() async {
-        guard connected, !sending else { return }; sending = true; defer { sending = false }
-        for item in saved.outbox where item.error == nil {
-            do {
-                let state = try await call("state", ["chat": item.chat])
-                guard state["canSend"] as? Bool == true else { continue }
-                let result = try await call("send", ["chat": item.chat, "message": item.id, "text": item.text])
-                guard (result["accepted"] as? String)?.lowercased() == item.id.lowercased() else { throw ConversationError("Your Mac has not confirmed this message yet.") }
-                saved.outbox.removeAll { $0.id == item.id }; notice = ""; persist()
-            } catch {
-                if retryableTransportError(error) { connected = false }
-                else { notice = friendly(error) }
-                break
+        guard connected, !busy, sending == nil, !saved.outbox.isEmpty, let currentTransport = transport else { return }
+        guard snapshot?.queuedSend == true else {
+            notice = "Update Hey Boss on your Mac to send saved messages."
+            return
+        }
+        let task = Task {
+            for item in saved.outbox where item.error == nil {
+                if busy || Task.isCancelled { break }
+                do {
+                    let state = try await call("state", ["chat": item.chat])
+                    guard transport === currentTransport, !Task.isCancelled else { break }
+                    guard state["chat"] as? String == item.chat else {
+                        notice = "Open the message’s chat on your Mac to send it."
+                        continue
+                    }
+                    guard state["queuedSend"] as? Bool == true else {
+                        notice = "Update Hey Boss on your Mac to send saved messages."
+                        continue
+                    }
+                    guard state["canSend"] as? Bool == true else { continue }
+                    if busy || Task.isCancelled { break }
+                    let result = try await call("send", ["chat": item.chat, "message": item.id, "text": item.text])
+                    guard transport === currentTransport, !Task.isCancelled else { break }
+                    guard (result["accepted"] as? String)?.lowercased() == item.id.lowercased() else { throw ConversationError("Your Mac has not confirmed this message yet.") }
+                    saved.outbox.removeAll { $0.id == item.id }; notice = ""; persist()
+                } catch {
+                    guard transport === currentTransport, !Task.isCancelled else { break }
+                    if retryableTransportError(error) { connected = false }
+                    else { notice = friendly(error) }
+                    break
+                }
             }
         }
+        sending = task; await task.value; sending = nil
+    }
+    func removeQueued(_ id: String, chat: String) async {
+        guard !busy else { return }
+        let local = saved.outbox.contains { $0.id.caseInsensitiveCompare(id) == .orderedSame && $0.chat == chat }
+        let remote = snapshot?.chat == chat && snapshot?.queue?.contains { $0.id.caseInsensitiveCompare(id) == .orderedSame } == true
+        guard local || remote else { return }
+        guard connected || (snapshot != nil && snapshot?.queuedSend != true) else {
+            notice = "Reconnect to remove this message."
+            return
+        }
+        busy = true; defer { busy = false }
+        // Reconcile an uncertain send before removing its durable local receipt.
+        await sending?.value
+        do {
+            var alreadySent = false
+            var serverQueue = snapshot?.serverQueue == true
+            if snapshot == nil {
+                let state = try await call("state", ["chat": chat])
+                guard state["chat"] as? String == chat else { throw ConversationError("Open this chat on your Mac to remove its message.") }
+                serverQueue = state["serverQueue"] as? Bool == true
+                guard serverQueue || state["queuedSend"] as? Bool != true else {
+                    throw ConversationError("Update Hey Boss on your Mac to remove saved messages safely.")
+                }
+            } else if !serverQueue, snapshot?.queuedSend == true {
+                throw ConversationError("Update Hey Boss on your Mac to remove saved messages safely.")
+            }
+            if remote || serverQueue {
+                let result = try await call("cancel_queued", ["chat": chat, "message": id])
+                guard result["chat"] as? String == chat, let cancelled = result["cancelled"] as? Bool else {
+                    throw ConversationError("Your Mac has not confirmed removal. Try again.")
+                }
+                alreadySent = !cancelled
+                selection += 1 // Discard polls captured before the queue changed.
+            }
+            var next = saved
+            next.outbox.removeAll { $0.id.caseInsensitiveCompare(id) == .orderedSame && $0.chat == chat }
+            try next.save(); saved = next
+            if snapshot?.chat == chat { snapshot?.queue?.removeAll { $0.id.caseInsensitiveCompare(id) == .orderedSame } }
+            notice = ""; await refresh()
+            if alreadySent { notice = "This message has already been sent." }
+        } catch { notice = friendly(error) }
+    }
+    func resumeQueue() async {
+        guard !busy, let state = snapshot, state.serverQueue == true, state.queuePaused == true,
+              state.queue?.isEmpty == false, state.chat == saved.chat else { return }
+        busy = true; defer { busy = false }
+        do {
+            let result = try await call("resume_queue", ["chat": state.chat])
+            guard result["chat"] as? String == state.chat else { throw ConversationError("Open this chat on your Mac to resume its queue.") }
+            selection += 1
+            notice = ""; await refresh()
+        } catch { notice = friendly(error) }
     }
     func action(_ action: String, _ fields: [String: Any] = [:]) async {
         var fields = fields
@@ -383,6 +474,7 @@ final class ConversationStore {
     func interrupted() { Task { await stopVoice(); notice = "Voice paused by your iPhone. Tap Start voice when you’re ready." } }
     func disconnect() async {
         selection += 1
+        sending?.cancel()
         await stopVoice(); polling?.cancel(); polling = nil
         do {
             try Connection.forget(); transport?.close(); transport = nil; snapshot = nil; messages = []; chats = []; connected = false

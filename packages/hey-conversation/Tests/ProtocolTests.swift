@@ -17,6 +17,120 @@ final class ProtocolTests: XCTestCase {
         let (data, _) = try await URLSession.shared.data(for: request)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
+    @MainActor func testMissingQueuedSendPreservesPendingIDsWithoutSending() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport(); transport.close()
+        let store = ConversationStore(); await store.refresh()
+        XCTAssertEqual(store.snapshot?.queuedSend, true)
+        _ = try await fixture(["missingQueuedSend": true])
+        store.draft = "Keep this until the Mac supports safe sends."
+        await store.send()
+        let first = try XCTUnwrap(store.saved.outbox.first)
+        XCTAssertNil(store.snapshot?.queuedSend)
+        store.draft = "Keep this second message too."
+        await store.send()
+        let status = try await fixture()
+        XCTAssertEqual(status["sendAttempts"] as? Int, 0)
+        XCTAssertEqual(store.saved.outbox.first?.id, first.id)
+        XCTAssertEqual(store.saved.outbox.count, 2)
+        XCTAssertTrue(store.notice.contains("Update Hey Boss"), store.notice)
+        let saved = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
+        XCTAssertEqual(saved.outbox.map(\.id), store.saved.outbox.map(\.id))
+        await store.removeQueued(first.id, chat: first.chat)
+        XCTAssertEqual(store.saved.outbox.count, 1)
+        XCTAssertNotEqual(store.saved.outbox.first?.id, first.id)
+        await store.disconnect()
+    }
+    @MainActor func testMismatchedChatNeverReceivesPendingText() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport(); transport.close()
+        let store = ConversationStore(); await store.refresh()
+        let chat = try XCTUnwrap(store.saved.chat)
+        _ = try await fixture(["mismatchedChat": true])
+        store.draft = "Only send this to its original conversation."
+        await store.send()
+        let status = try await fixture()
+        XCTAssertEqual(status["sendAttempts"] as? Int, 0)
+        XCTAssertEqual(store.saved.outbox.count, 1)
+        XCTAssertEqual(store.saved.outbox.first?.chat, chat)
+        XCTAssertTrue(store.notice.contains("Open the message’s chat"), store.notice)
+        await store.disconnect()
+    }
+    @MainActor func testRemovingLostAcknowledgementReconcilesServerQueueBeforeLocalDeletion() async throws {
+        _ = try await fixture(["reset": true, "holdQueue": true, "queuePaused": true, "lostQueued": true])
+        let transport = try await pairedTransport(); transport.close()
+        let store = ConversationStore(); await store.refresh()
+        store.draft = "Remove the accepted message whose reply was lost."
+        await store.send()
+        let pending = try XCTUnwrap(store.saved.outbox.first)
+        store.foreground(false)
+        let relaunched = ConversationStore()
+        await relaunched.removeQueued(pending.id, chat: pending.chat)
+        XCTAssertEqual(relaunched.saved.outbox.first?.id, pending.id, "An offline relaunch has no fresh cancellation capabilities")
+        XCTAssertEqual(relaunched.notice, "Reconnect to remove this message.")
+        relaunched.transport?.close()
+        await store.removeQueued(pending.id, chat: pending.chat)
+        XCTAssertEqual(store.saved.outbox.first?.id, pending.id, "Offline cancellation must not silently discard an uncertain server receipt")
+        _ = try await fixture(["offline": false])
+        await store.refresh()
+        await store.removeQueued(pending.id, chat: pending.chat)
+        XCTAssertTrue(store.saved.outbox.isEmpty)
+        let saved = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
+        XCTAssertTrue(saved.outbox.isEmpty)
+        let status = try await fixture()
+        let cancellations = try XCTUnwrap(status["cancelRequests"] as? [[String: String]])
+        XCTAssertEqual(cancellations, [["chat": pending.chat, "message": pending.id]])
+        XCTAssertEqual((status["queued"] as? [Any])?.count, 0)
+        XCTAssertEqual(status["sendAttempts"] as? Int, 2)
+        XCTAssertEqual(status["receipts"] as? Int, 1)
+        XCTAssertEqual(status["delivered"] as? Int, 0)
+        // A delayed retry of the same receipt remains cancelled on the server.
+        _ = try await store.call("send", ["chat": pending.chat, "message": pending.id, "text": pending.text])
+        let finalStatus = try await fixture()
+        XCTAssertEqual(finalStatus["delivered"] as? Int, 0)
+        await store.disconnect()
+    }
+    @MainActor func testRemovalWaitsForInflightSendBeforeCancellingExactReceipt() async throws {
+        _ = try await fixture(["reset": true, "holdQueue": true, "delayedSend": true])
+        let transport = try await pairedTransport(); transport.close()
+        let store = ConversationStore(); await store.refresh()
+        store.draft = "Cancel while acknowledgement is in flight."
+        let send = Task { await store.send() }
+        var status = try await fixture(), deadline = Date().addingTimeInterval(3)
+        while status["sendAttempts"] as? Int == 0, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10)); status = try await fixture()
+        }
+        let pending = try XCTUnwrap(store.saved.outbox.first)
+        await store.removeQueued(pending.id, chat: pending.chat)
+        await send.value
+        status = try await fixture()
+        XCTAssertEqual(status["cancelRequests"] as? [[String: String]], [["chat": pending.chat, "message": pending.id]])
+        XCTAssertEqual(status["sendAttempts"] as? Int, 1)
+        XCTAssertEqual((status["queued"] as? [Any])?.count, 0)
+        XCTAssertTrue(store.saved.outbox.isEmpty)
+        XCTAssertTrue(store.snapshot?.queue?.isEmpty ?? true)
+        await store.disconnect()
+    }
+    @MainActor func testResumePausedServerQueueUsesExactExistingActionAndChat() async throws {
+        _ = try await fixture(["reset": true, "holdQueue": true, "queuePaused": true])
+        let transport = try await pairedTransport(); transport.close()
+        let store = ConversationStore(); await store.refresh()
+        store.draft = "Resume this paused message."
+        await store.send()
+        let chat = try XCTUnwrap(store.saved.chat)
+        XCTAssertTrue(store.saved.outbox.isEmpty)
+        XCTAssertEqual(store.snapshot?.queue?.count, 1)
+        XCTAssertEqual(store.snapshot?.queuePaused, true)
+        await store.resumeQueue()
+        let status = try await fixture()
+        XCTAssertEqual(status["resumeRequests"] as? [[String: String]], [["chat": chat]])
+        XCTAssertEqual(status["delivered"] as? Int, 1)
+        XCTAssertEqual(store.snapshot?.queuePaused, false)
+        XCTAssertTrue(store.snapshot?.queue?.isEmpty ?? false)
+        XCTAssertEqual(store.messages.filter { $0.text == "Resume this paused message." }.count, 1)
+        XCTAssertEqual(store.snapshot?.paused, false)
+        await store.disconnect()
+    }
     @MainActor func testVoiceStartRejectsAnEarlierIdleSnapshot() async throws {
         _ = try await fixture(["reset": true])
         let transport = try await pairedTransport()

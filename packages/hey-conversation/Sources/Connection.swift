@@ -50,6 +50,18 @@ struct Connection: Codable {
         "hey-boss chat web --pair-browser " + (try identity()).publicKey.rawRepresentation.base64EncodedString()
     }
 
+    static func replaceIdentity() throws {
+        let key = Curve25519.KeyAgreement.PrivateKey()
+        var query = keychain
+        query[kSecAttrAccount as String] = "identity"
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: key.rawRepresentation] as CFDictionary)
+        if status == errSecItemNotFound {
+            query[kSecValueData as String] = key.rawRepresentation
+            query[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            guard SecItemAdd(query as CFDictionary, nil) == errSecSuccess else { throw ConversationError("Could not replace this iPhone’s pairing identity.") }
+        } else if status != errSecSuccess { throw ConversationError("Could not replace this iPhone’s pairing identity.") }
+    }
+
     static func profile(_ text: String) throws -> Connection {
         guard text.utf8.count <= 65536, let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],

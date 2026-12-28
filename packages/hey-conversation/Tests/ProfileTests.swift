@@ -20,10 +20,18 @@ final class ProfileTests: XCTestCase {
          "tunnel_address": "10.42.0.2", "backend_url": "https://backend.internal:4785/", "backend_address": "10.42.0.1",
          "token": "test-token", "local_url": "https://conversation.example:8443"]
     }
-    @MainActor private func resetFixture() async throws {
+    @MainActor private func control(_ fields: [String: Any]) async throws -> [String: Any] {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
-        request.httpMethod = "POST"; request.httpBody = Data("{\"reset\":true}".utf8)
-        _ = try await URLSession.shared.data(for: request)
+        request.httpMethod = "POST"; request.httpBody = try JSONSerialization.data(withJSONObject: fields)
+        let (data, _) = try await URLSession.shared.data(for: request)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+    @MainActor private func waitForVerification() async throws {
+        for _ in 0..<100 {
+            if try await control([:])["verifyingStates"] as? Int == 1 { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw ConversationError("Pairing verification did not reach the fixture.")
     }
     func testProfileUsesPersistentLocalIdentityAndSeparateOrigins() throws {
         let first = try Connection.identity()
@@ -81,7 +89,7 @@ final class ProfileTests: XCTestCase {
         catch { XCTAssertTrue(error is CancellationError) }
     }
     @MainActor func testProfileMustAuthenticateAndValidateRustTLSBeforeSave() async throws {
-        try await resetFixture()
+        _ = try await control(["reset": true])
         let text = try await fixtureProfile()
         let store = ConversationStore()
         await store.disconnect()
@@ -103,7 +111,7 @@ final class ProfileTests: XCTestCase {
         await store.disconnect()
     }
     @MainActor func testRePairPreservesSameMacQueueAndRejectsAnotherMac() async throws {
-        try await resetFixture()
+        _ = try await control(["reset": true])
         let text = try await fixtureProfile()
         let store = ConversationStore()
         await store.disconnect()
@@ -124,6 +132,116 @@ final class ProfileTests: XCTestCase {
         XCTAssertTrue(store.notice.contains("saved messages"), store.notice)
         XCTAssertEqual(store.saved.outbox.map(\.id), [message.id])
         XCTAssertEqual(try Connection.load()?.remote?.backend_url, "https://backend.internal:8443/")
+        await store.disconnect()
+    }
+    @MainActor func testDisconnectInvalidatesPendingPairingVerification() async throws {
+        _ = try await control(["reset": true])
+        let text = try await fixtureProfile()
+        let store = ConversationStore()
+        await store.disconnect()
+        _ = try await control(["verifyDelay": true])
+        let pairing = Task { await store.connect(text) }
+        defer { pairing.cancel(); store.transport?.close() }
+        try await waitForVerification()
+        await store.disconnect()
+        _ = try await control(["releaseVerifyingStates": true])
+        await pairing.value
+        XCTAssertNil(try Connection.load())
+        XCTAssertNil(store.transport)
+        XCTAssertEqual(store.saved.origin, "")
+        XCTAssertFalse(store.connected)
+        XCTAssertFalse(store.busy)
+        XCTAssertEqual(store.notice, "")
+    }
+    @MainActor func testCancelledPairingKeepsCurrentConnectionWithoutNotice() async throws {
+        _ = try await control(["reset": true])
+        let text = try await fixtureProfile()
+        let connection = try Connection.profile(text)
+        try connection.save()
+        let store = ConversationStore()
+        let original = store.transport
+        _ = try await control(["verifyDelay": true])
+        let pairing = Task { await store.connect(text) }
+        defer { pairing.cancel(); store.transport?.close() }
+        try await waitForVerification()
+        pairing.cancel()
+        _ = try await control(["releaseVerifyingStates": true])
+        await pairing.value
+        XCTAssertTrue(store.transport === original)
+        XCTAssertEqual(try Connection.load()?.storageID, connection.storageID)
+        XCTAssertFalse(store.busy)
+        XCTAssertEqual(store.notice, "")
+        await store.disconnect()
+    }
+    @MainActor func testDifferentMacPairingRechecksNewPendingDataAfterVerification() async throws {
+        _ = try await control(["reset": true])
+        let text = try await fixtureProfile()
+        var previous = try Connection.profile(text)
+        previous.remote?.backend_url = "https://previous.internal:8443/"
+        let store = ConversationStore()
+        await store.disconnect()
+        try previous.save()
+        store.transport = Transport(previous)
+        store.saved.origin = previous.storageID
+        await store.refresh()
+        let chat = try XCTUnwrap(store.saved.chat)
+        let original = store.transport
+        _ = try await control(["verifyDelay": true])
+        let pairing = Task { await store.connect(text) }
+        defer { pairing.cancel(); store.transport?.close() }
+        try await waitForVerification()
+        let message = OutboxMessage(chat: chat, text: "Written while pairing.")
+        store.saved.outbox = [message]
+        store.draft = "Draft written while pairing."
+        store.persist()
+        _ = try await control(["releaseVerifyingStates": true])
+        await pairing.value
+        XCTAssertTrue(store.transport === original)
+        XCTAssertEqual(try Connection.load()?.storageID, previous.storageID)
+        XCTAssertEqual(store.saved.origin, previous.storageID)
+        XCTAssertEqual(store.saved.outbox.map(\.id), [message.id])
+        XCTAssertEqual(store.saved.drafts[chat], "Draft written while pairing.")
+        XCTAssertTrue(store.notice.contains("saved messages"))
+        await store.disconnect()
+    }
+    @MainActor func testReplacementIdentityPreservesConnectionAndQueueUntilVerified() async throws {
+        _ = try await control(["reset": true])
+        let oldProfile = try await fixtureProfile()
+        let store = ConversationStore()
+        await store.disconnect()
+        await store.connect(oldProfile)
+        store.foreground(false)
+        XCTAssertTrue(store.connected, store.notice)
+        let oldConnection = try XCTUnwrap(Connection.load())
+        let oldKey = try Connection.identity().publicKey.rawRepresentation
+        let original = store.transport
+        let chat = try XCTUnwrap(store.saved.chat)
+        let message = OutboxMessage(chat: chat, text: "Keep across identity replacement.", error: "Held for test")
+        store.saved.outbox = [message]
+        store.saved.drafts[chat] = "Keep this draft."
+        store.persist()
+        store.busy = true; store.replacePairingIdentity(); store.busy = false
+        XCTAssertTrue(try Connection.identity().publicKey.rawRepresentation == oldKey)
+        store.voiceOn = true; store.replacePairingIdentity(); store.voiceOn = false
+        XCTAssertTrue(try Connection.identity().publicKey.rawRepresentation == oldKey)
+        store.voiceStarting = true; store.replacePairingIdentity(); store.voiceStarting = false
+        XCTAssertTrue(try Connection.identity().publicKey.rawRepresentation == oldKey)
+        store.replacePairingIdentity()
+        let replacement = try Connection.identity()
+        XCTAssertTrue(replacement.publicKey.rawRepresentation != oldKey)
+        XCTAssertEqual(store.pairingCommand, try Connection.pairingCommand())
+        XCTAssertTrue(store.transport === original)
+        XCTAssertTrue(try Connection.load()?.privateKey == oldConnection.privateKey)
+        XCTAssertEqual(store.saved.outbox.map(\.id), [message.id])
+        XCTAssertEqual(store.saved.drafts[chat], "Keep this draft.")
+        XCTAssertThrowsError(try Connection.profile(oldProfile))
+        let newProfile = try await fixtureProfile()
+        await store.connect(newProfile)
+        XCTAssertTrue(store.connected, store.notice)
+        XCTAssertTrue(try Connection.load()?.privateKey == replacement.rawRepresentation.base64EncodedString())
+        XCTAssertEqual(store.saved.origin, oldConnection.storageID)
+        XCTAssertEqual(store.saved.outbox.map(\.id), [message.id])
+        XCTAssertEqual(store.saved.drafts[chat], "Keep this draft.")
         await store.disconnect()
     }
 }
