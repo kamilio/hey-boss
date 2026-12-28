@@ -15,6 +15,7 @@ async (page) => {
   const frames = [];
   const requests = [];
   let offline=false, continuous=false, loseReply=false, exchangesAfterLoss=[];
+  let holdMute=false, releaseMute, holdState=false, releaseState, loseMute=false, failMuteState=false;
   await page.route(origin + "/api", async route => {
     const p = route.request().postDataJSON();
     requests.push(p.action);
@@ -28,7 +29,12 @@ async (page) => {
       return route.fulfill({status:503,body:''});
     }
     if (p.action === "stop") active = false;
-    if (p.action === "mute") muted = !muted;
+    if(p.action==='state' && active && failMuteState)return route.fulfill({status:503,body:''});
+    if (p.action === "mute") {
+      if(holdMute)await new Promise(resolve=>releaseMute=resolve);
+      muted = !muted;
+      if(loseMute) {loseMute=false;return route.abort();}
+    }
     if (p.action === "pause") paused = !paused;
     if (p.action === "interrupt") phase = 'recording';
     if (p.action === "finish") phase = 'thinking';
@@ -61,6 +67,10 @@ async (page) => {
       if (!paused && (continuous || !p.received)) Object.assign(r,{rate:16000,offset:p.generation===(continuous?2:1) ? p.received : 0,pcm:silence});
       if(loseReply) { loseReply=false; offline=true; return route.abort(); }
       if(continuous)exchangesAfterLoss.push(p);
+    }
+    if(p.action==='state' && holdState) {
+      holdState=false;
+      await new Promise(resolve=>releaseState=resolve);
     }
     await route.fulfill({json:r});
   });
@@ -250,6 +260,40 @@ async (page) => {
   continuous=false;
   await page.waitForFunction(()=>voice.gen===1 && voice.played===1600);
   await page.locator("#levels:visible").waitFor();
+  // Keep exchange and polling alive while the mute request is delayed.
+  holdMute=true;
+  const muteRequests=requests.filter(action=>action==='mute').length;
+  await page.evaluate(()=>{
+    voice.input.push(new ArrayBuffer(5120));
+    $('mute').click(); $('mute').click();
+    if(!voice.muted || voice.input.length || !$('mute').disabled || !$('mute').hasAttribute('data-active') || !$('talk').hasAttribute('data-muted'))
+      throw Error('Mute did not immediately gate capture and update controls');
+  });
+  while(!releaseMute)await page.waitForTimeout(25);
+  await page.evaluate(()=>refresh());
+  const pendingExchanges=requests.filter(action=>action==='exchange').length;
+  await page.waitForTimeout(600);
+  if(!await page.evaluate(()=>voice.muted && !voice.input.length && $('mute').disabled && $('mute').hasAttribute('data-active') && $('talk').hasAttribute('data-muted'))
+      || requests.filter(action=>action==='mute').length!==muteRequests+1
+      || requests.filter(action=>action==='exchange').length<=pendingExchanges)
+    throw Error('Live polling or exchange reopened a pending mute');
+  // A state response captured before confirmation must not reopen capture later.
+  holdState=true;
+  await page.evaluate(()=>{window.staleMutePoll=refresh();});
+  while(!releaseState)await page.waitForTimeout(25);
+  holdMute=false;releaseMute();releaseMute=null;
+  await page.waitForFunction(()=>voice.muted && !voice.pendingMute);
+  releaseState();releaseState=null;
+  await page.evaluate(()=>window.staleMutePoll);
+  if(!await page.evaluate(()=>voice.muted && snapshot.muted))throw Error('Stale state undid confirmed mute');
+  holdMute=true;
+  await page.getByRole('button',{name:'Resume listening'}).click();
+  while(!releaseMute)await page.waitForTimeout(25);
+  await page.evaluate(()=>refresh());
+  await page.waitForTimeout(600);
+  if(!await page.evaluate(()=>voice.muted && !voice.input.length))throw Error('Resume captured before confirmation');
+  holdMute=false;releaseMute();releaseMute=null;
+  await page.waitForFunction(()=>!voice.muted && !voice.pendingMute);
   await page.getByRole("button",{name:"Pause listening"}).click();
   await page.waitForFunction(()=>voice.muted && window.testMic.enabled);
   const exchanges=()=>requests.filter(action=>action==='exchange').length, beforePause=exchanges();
@@ -324,6 +368,34 @@ async (page) => {
   if(requests.filter(a=>a==='start').length!==beforeLoad || await page.evaluate(()=>!!cancelledCall.mic || testMic.readyState!=='ended'))
     throw Error('Leaving while the worklet loaded created a microphone after hangup');
   await page.evaluate(()=>{window.leaveDuringLoad=false; delete window.cancelledCall;});
+  for(const ending of ['failure','confirmation','switch','hangup']) {
+    failMuteState=false;
+    muted=false;
+    await page.getByRole('button',{name:'Start voice'}).click();
+    await page.waitForFunction(()=>voice && snapshot.mine && !voice.muted);
+    holdMute=true;
+    await page.locator('#mute').click();
+    while(!releaseMute)await page.waitForTimeout(25);
+    if(ending==='switch') {
+      await page.evaluate(id=>switchConversation('open',{chat:id}),firstChat);
+      if(!await page.evaluate(()=>voice.muted && !voice.input.length))throw Error('Switch reopened a pending mute');
+    } else if(ending==='hangup') {
+      await page.getByRole('button',{name:'End voice',exact:true}).click();
+      muted=false;
+      await page.getByRole('button',{name:'Start voice'}).click();
+      await page.waitForFunction(()=>voice && !voice.muted);
+    } else if(ending==='failure')loseMute=true;
+    else failMuteState=true;
+    holdMute=false;releaseMute();releaseMute=null;
+    if(ending==='hangup') {
+      await page.waitForTimeout(600);
+      if(!await page.evaluate(()=>voice && !voice.closed))throw Error('Old mute completion ended a new session');
+      await page.getByRole('button',{name:'End voice',exact:true}).click();
+    } else {
+      await page.waitForFunction(()=>!voice && testMic.readyState==='ended');
+      await page.evaluate(()=>refresh());
+    }
+  }
   // Two seconds of input must reach the Mac at the same duration and pitch at 16 kHz.
   await page.evaluate(async()=>{
     for (const rate of [8000,11025,44100,48000]) for(const duplex of [false,true]) {
