@@ -544,10 +544,14 @@ function renderState(s,cached=false) {
       }
       inserts(s.start+i+1);
     }
-    for (const [i,node] of nodes.entries()) if (list.children[i]!==node) list.insertBefore(node,list.children[i] || null);
-    while (list.children.length>nodes.length) list.lastElementChild.remove();
+    if(previous?.chat!==s.chat)list.replaceChildren(...nodes);
+    else {
+      for (const [i,node] of nodes.entries()) if (list.children[i]!==node) list.insertBefore(node,list.children[i] || null);
+      while (list.children.length>nodes.length) list.lastElementChild.remove();
+    }
     rendered = s.revision;
-    if (before!=null) { if (entering) timeline.scrollTop=0; }
+    if(cached)timeline.scrollTop=chatCache.get(chat).scroll;
+    else if (before!=null) { if (entering) timeline.scrollTop=0; }
     else if (follow) timeline.scrollTop = timeline.scrollHeight;
   }
   connection();
@@ -677,7 +681,7 @@ async function switchConversation(action, fields={}) {
   }
   try {
     saveDraft();
-    if(cached){before=cached.before;rendered=null;renderState(cached.state,true);$('timeline').scrollTop=cached.scroll;}
+    if(cached){before=cached.before;rendered=null;renderState(cached.state,true);}
     if(offline)return;
     // Keep Mac selections in click order; superseded queued selections need no request.
     const request=openingChat=openingChat.catch(()=>{}).then(()=>selection===chatSelection?api(action,fields):null);
