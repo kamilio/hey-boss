@@ -38,7 +38,7 @@ private func conversationMarkdown(_ source: String, traits: UITraitCollection) -
     let paragraph = NSMutableParagraphStyle()
     let metrics = UIFontMetrics(forTextStyle: .body)
     paragraph.lineSpacing = metrics.scaledValue(for: 4, compatibleWith: traits)
-    let regular = metrics.scaledFont(for: .systemFont(ofSize: 15), compatibleWith: traits)
+    let regular = metrics.scaledFont(for: .systemFont(ofSize: 16), compatibleWith: traits)
     let base: [NSAttributedString.Key: Any] = [
         .font: regular, .foregroundColor: UIColor(ConversationColors.text), .paragraphStyle: paragraph,
     ]
@@ -98,7 +98,7 @@ private func conversationMarkdown(_ source: String, traits: UITraitCollection) -
         let inline = run.inlinePresentationIntent
         let monospaced = code || inline?.contains(.code) == true
         let weight: UIFont.Weight = heading != nil || tableHeader || inline?.contains(.stronglyEmphasized) == true ? .semibold : .regular
-        let size: CGFloat = heading.map { $0 == 1 ? 24 : ($0 == 2 ? 19 : ($0 == 3 ? 16 : 15)) } ?? (monospaced ? 13 : 15)
+        let size: CGFloat = heading.map { $0 == 1 ? 24 : ($0 == 2 ? 19 : 16) } ?? (monospaced ? 13 : 16)
         var font = monospaced ? UIFont.monospacedSystemFont(ofSize: size, weight: weight) : UIFont.systemFont(ofSize: size, weight: weight)
         if inline?.contains(.emphasized) == true,
            let descriptor = font.fontDescriptor.withSymbolicTraits(font.fontDescriptor.symbolicTraits.union(.traitItalic)) {

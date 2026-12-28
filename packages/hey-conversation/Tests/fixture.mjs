@@ -2,7 +2,7 @@ import https from 'node:https';
 import http from 'node:http';
 import net from 'node:net';
 import {readFileSync} from 'node:fs';
-import {spawn} from 'node:child_process';
+import {spawn, execFileSync} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {resolve} from 'node:path';
 
@@ -69,7 +69,11 @@ async function handler(req,res) {
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
   if(req.url==='/test-profile' && req.socket.localPort===4787) {
     if(!peerConfig)return json({},503);
-    const {public_key}=JSON.parse(bytes);
+    const input=JSON.parse(bytes);
+    // Read the simulator's copied public command without a second app's paste prompt.
+    const public_key=input.copiedCommand
+      ? execFileSync('xcrun',['simctl','pbpaste','booted'],{encoding:'utf8'}).trim().match(/^hey-boss chat web --pair-browser ([A-Za-z0-9+/]{43}=)$/)?.[1]
+      : input.public_key;
     const key=Buffer.from(public_key||'','base64');
     if(key.length!==32 || key.toString('base64')!==public_key)return json({},400);
     const enrolled=await fetch(peerConfig.control_url,{method:'POST',body:JSON.stringify({public_key,address:'10.254.254.2'})});

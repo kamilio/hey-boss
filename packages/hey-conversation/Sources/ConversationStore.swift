@@ -74,7 +74,6 @@ final class ConversationStore {
     var reconnecting = false
     var level: Float = 0
     var notice = ""
-    var remoteNotice = ""
     var pairingCommand = ""
     var showChats = false
     var showSettings = false
@@ -165,14 +164,6 @@ final class ConversationStore {
             snapshot = nil; messages = []
             await refresh(); startPolling()
         } catch { notice = friendly(error) }
-    }
-    func setupRemote() async {
-        do {
-            guard let transport else { return }
-            _ = try await transport.verify()
-            remoteNotice = "Connection verified"
-        }
-        catch { remoteNotice = friendly(error) }
     }
     func call(_ action: String, _ fields: [String: Any] = [:]) async throws -> [String: Any] {
         guard let transport else { throw ConversationError("Connect to your Mac first.") }
@@ -368,7 +359,7 @@ final class ConversationStore {
         await stopVoice(); polling?.cancel(); polling = nil
         do {
             try Connection.forget(); transport?.close(); transport = nil; snapshot = nil; messages = []; chats = []; connected = false
-            saved = SavedConversation(); persist(); notice = ""; remoteNotice = ""; showSettings = false
+            saved = SavedConversation(); persist(); notice = ""; showSettings = false
         } catch { notice = friendly(error) }
     }
     func friendly(_ error: Error) -> String {

@@ -4,8 +4,8 @@ A native SwiftUI voice app for the existing Mac conversations. Native audio,
 Keychain sign-in, durable text outbox, and the shared Rust WireGuard core.
 
 ```text
-iPhone ── HTTPS on Wi-Fi ─────────────────────── Mac
-   └──── WireGuard over WSS ── bridge ── router ──┘
+iPhone ── trusted LAN HTTPS ── router ── private Mac
+   └──── Rust WireGuard over trusted WSS ───────┘
 ```
 
 ## Install and renew
@@ -25,14 +25,17 @@ Apple developer account normally permits longer development provisioning.
 
 ## Connect
 
-Run `hey-boss chat web --copy-link` on the Mac and paste the link into the app.
-Use the website’s trusted Wi-Fi certificate: install its certificate profile on
-the iPhone, then enable it under Settings → General → About → Certificate Trust
-Settings. The app never bypasses certificate verification.
+Copy the pairing command from the app, run it on your Mac, then paste the returned
+connection profile into the app. The iPhone generates its own WireGuard identity;
+its private key stays in Keychain. The app verifies the authenticated conversation
+through Rust TLS before saving the profile.
 
-Remote access uses the same `hey-boss chat web --tunnel-config` enrollment as the
-website. Configure the Mac’s real WireGuard router and WSS bridge first; the app
-then enrolls its own key. No system VPN entitlement or VPN app is needed.
+The public HTTPS site and WSS bridge use a publicly trusted certificate. The
+private backend certificate is verified inside Rust. No system VPN, certificate
+profile, or device-wide routing is installed; only Conversations traffic enters
+the tunnel. An optional trusted LAN endpoint is preferred while reachable; the
+tunnel connects automatically when local access drops and closes on return.
+
 Voice continues in the background; a call or disconnected headset ends capture.
 
 ## Local checks

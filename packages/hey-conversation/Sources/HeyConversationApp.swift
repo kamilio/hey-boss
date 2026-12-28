@@ -10,6 +10,7 @@ enum ConversationColors {
     static let active = color(0x168179, 0x80cfca)
     static let danger = color(0xb64559, 0xf298a9)
     static let solid = color(0xffffff, 0x232b38)
+    static let header = color(0xffffff, 0x141b27, lightAlpha: 53 / 255, darkAlpha: 69 / 255)
     static let surface = color(0xffffff, 0x202733, lightAlpha: 223 / 255, darkAlpha: 237 / 255)
     static let line = color(0x798ba9, 0xffffff, lightAlpha: 31 / 255, darkAlpha: 18 / 255)
     static let accentSoft = color(0x5367c3, 0xa1afff, lightAlpha: 19 / 255, darkAlpha: 22 / 255)
@@ -32,6 +33,9 @@ struct HeyConversationApp: App {
     @Environment(\.scenePhase) private var scenePhase
     var body: some Scene {
         WindowGroup {
+            if NSClassFromString("XCTestCase") != nil {
+                Color.clear
+            } else {
             ConversationView(store: store)
                 .tint(ConversationColors.accent)
                 .task { store.startPolling() }
@@ -43,6 +47,7 @@ struct HeyConversationApp: App {
                     if notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue { store.interrupted() }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)) { _ in store.interrupted() }
+            }
         }
     }
 }
@@ -51,18 +56,20 @@ struct ConversationView: View {
     @Bindable var store: ConversationStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @State private var link = ""
+    @State private var profile = ""
+    @State private var copiedPairingCommand = false
     @State private var forget = false
     @FocusState private var composerFocused: Bool
     @State private var atLatestMessage = true
-    @ScaledMetric(relativeTo: .body) private var messageSize = 15.0
+    @ScaledMetric(relativeTo: .body) private var messageSize = 16.0
+    @ScaledMetric(relativeTo: .headline) private var titleSize = 17.0
     private var wide: Bool { sizeClass == .regular }
 
     var body: some View {
         ZStack(alignment: .leading) {
             ConversationColors.background.ignoresSafeArea()
-                .overlay { RadialGradient(colors: [ConversationColors.blueGlow, .clear], center: .topTrailing, startRadius: 0, endRadius: 650).ignoresSafeArea() }
-                .overlay { RadialGradient(colors: [ConversationColors.greenGlow, .clear], center: .bottomLeading, startRadius: 0, endRadius: 600).ignoresSafeArea() }
+                .overlay { RadialGradient(colors: [ConversationColors.blueGlow, .clear], center: UnitPoint(x: 1, y: -0.18), startRadius: 0, endRadius: 650).ignoresSafeArea() }
+                .overlay { RadialGradient(colors: [ConversationColors.greenGlow, .clear], center: UnitPoint(x: -0.15, y: 0.95), startRadius: 0, endRadius: 600).ignoresSafeArea() }
             if store.transport == nil { welcome }
             else {
                 HStack(spacing: 0) {
@@ -80,56 +87,58 @@ struct ConversationView: View {
             }
         }
         .foregroundStyle(ConversationColors.text)
+        .font(.system(size: messageSize))
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.showChats)
         .sheet(isPresented: $store.showSettings) { settings }
         .task(id: wide) { if wide && store.transport != nil { await store.history() } }
     }
 
     private var welcome: some View {
-        GeometryReader { geometry in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    Image("Brand").resizable().frame(width: 52, height: 52).clipShape(RoundedRectangle(cornerRadius: 15)).padding(.bottom, 24)
-                    Text("Connect to your Mac").font(.system(size: 26, weight: .semibold)).padding(.bottom, 24)
-                    Text("Sign-in link").font(.system(size: 12, weight: .semibold)).padding(.bottom, 8)
-                    SecureField("Sign-in link", text: $link, prompt: Text("Paste your sign-in link").foregroundStyle(ConversationColors.muted))
-                        .font(.body).textContentType(.password).autocorrectionDisabled().textInputAutocapitalization(.never)
-                        .padding(.horizontal, 12).frame(minHeight: 46)
-                        .background(ConversationColors.input, in: RoundedRectangle(cornerRadius: 8))
-                        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ConversationColors.line) }
-                        .accessibilityIdentifier("signInLink")
-                    Button { Task { await store.connect(link); if store.transport != nil { link = "" } } } label: {
-                        HStack { if store.busy { ProgressView().tint(.white) }; Text(store.busy ? "Connecting…" : "Connect").font(.system(size: 15, weight: .semibold)) }
-                            .frame(maxWidth: .infinity, minHeight: 44).foregroundStyle(.white)
-                            .background(ConversationColors.primary, in: RoundedRectangle(cornerRadius: 9))
-                    }.buttonStyle(.plain).disabled(link.isEmpty || store.busy).opacity(link.isEmpty ? 0.55 : 1)
-                        .padding(.top, 14).accessibilityIdentifier("connect")
-                    if !store.notice.isEmpty { notice(store.notice).padding(.top, 12) }
-                    Divider().padding(.vertical, 20)
-                    DisclosureGroup("Get your sign-in link") {
-                        Text("hey-boss chat web --copy-link").font(.system(.footnote, design: .monospaced)).textSelection(.enabled).padding(.top, 10)
-                    }.font(.footnote).foregroundStyle(ConversationColors.muted)
-                }.padding(26).frame(maxWidth: 400)
-                    .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
-                    .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(ConversationColors.line) }
-                    .padding(20).frame(maxWidth: .infinity).frame(minHeight: geometry.size.height)
-            }.scrollDismissesKeyboard(.interactively)
-        }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                Image("Brand").resizable().accessibilityHidden(true).frame(width: 36, height: 36)
+                    .clipShape(RoundedRectangle(cornerRadius: 9)).padding(.bottom, 16)
+                Text("Connect to your Mac").font(.system(size: titleSize, weight: .semibold)).padding(.bottom, 16)
+                Button {
+                    UIPasteboard.general.string = store.pairingCommand
+                    copiedPairingCommand = true
+                } label: {
+                    Label(copiedPairingCommand ? "Command copied" : "Copy pairing command", systemImage: copiedPairingCommand ? "checkmark" : "doc.on.doc")
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 9))
+                }.buttonStyle(.plain).accessibilityIdentifier("copyPairingCommand")
+                Text("Run on your Mac, then paste the profile.").font(.footnote).foregroundStyle(ConversationColors.muted).padding(.top, 8).padding(.bottom, 20)
+                Text("Connection profile").font(.footnote.weight(.semibold)).padding(.bottom, 8)
+                SecureField("Connection profile", text: $profile, prompt: Text("Paste profile").foregroundStyle(ConversationColors.muted))
+                    .font(.system(size: messageSize)).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .padding(.horizontal, 12).frame(minHeight: 46)
+                    .background(ConversationColors.input, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ConversationColors.line) }
+                    .accessibilityIdentifier("connectionProfile")
+                Button { Task { await store.connect(profile); if store.transport != nil { profile = "" } } } label: {
+                    HStack { if store.busy { ProgressView().tint(.white) }; Text(store.busy ? "Connecting…" : "Connect").fontWeight(.semibold) }
+                        .frame(maxWidth: .infinity, minHeight: 44).foregroundStyle(.white)
+                        .background(ConversationColors.primary, in: RoundedRectangle(cornerRadius: 9))
+                }.buttonStyle(.plain).disabled(profile.isEmpty || store.busy)
+                    .padding(.top, 14).accessibilityIdentifier("connect")
+                if !store.notice.isEmpty { notice(store.notice).padding(.top, 12) }
+            }.padding(20).frame(maxWidth: 400)
+                .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
+                .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(ConversationColors.line) }
+                .padding(20).frame(maxWidth: .infinity)
+        }.defaultScrollAnchor(.center, for: .alignment).scrollDismissesKeyboard(.interactively)
     }
 
     private var header: some View {
         HStack(spacing: 4) {
-            Image("Brand").resizable().accessibilityHidden(true).frame(width: 28, height: 28).clipShape(RoundedRectangle(cornerRadius: 7)).padding(.trailing, 6)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Hey Boss").font(.system(size: 17, weight: .semibold))
-                Text("Conversations").font(.system(size: 12)).foregroundStyle(ConversationColors.muted)
-            }
+            Image("Brand").resizable().accessibilityHidden(true).frame(width: 24, height: 24).clipShape(RoundedRectangle(cornerRadius: 6)).padding(.trailing, 4)
+            Text("Conversations").font(.system(size: titleSize, weight: .semibold)).lineLimit(1)
             Spacer(minLength: 0)
             if !wide { icon("Chats", "sidebar.left") { composerFocused = false; store.showChats = true; Task { await store.history() } } }
             icon("New conversation", "square.and.pencil") { composerFocused = false; Task { await store.select(nil) } }.disabled(store.busy || !store.connected)
             icon("Connection settings", "ellipsis") { composerFocused = false; store.showSettings = true }
-        }.padding(.horizontal, 16).padding(.vertical, 4)
-            .background(ConversationColors.surface)
+        }.padding(.horizontal, 12)
+            .background(ConversationColors.header)
             .overlay(alignment: .bottom) { Rectangle().fill(ConversationColors.line).frame(height: 0.5) }
     }
 
@@ -141,9 +150,9 @@ struct ConversationView: View {
                         if store.messages.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && !store.voiceOn && !store.voiceStarting {
                             VStack(spacing: 12) {
                                 Image(systemName: "waveform").font(.system(size: 32)).foregroundStyle(ConversationColors.accent)
-                                Text(store.snapshot?.heading ?? "Start a conversation").font(.system(size: 21, weight: .semibold))
-                                if let hint = store.snapshot?.hint, !hint.isEmpty { Text(hint).font(.system(size: 13)).foregroundStyle(ConversationColors.muted) }
-                            }.multilineTextAlignment(.center).frame(maxWidth: .infinity).frame(minHeight: max(0, geometry.size.height - 49))
+                                Text(store.snapshot?.heading ?? "Start a conversation").font(.system(size: titleSize, weight: .semibold))
+                                if let hint = store.snapshot?.hint, !hint.isEmpty { Text(hint).font(.footnote).foregroundStyle(ConversationColors.muted) }
+                            }.multilineTextAlignment(.center).frame(maxWidth: .infinity).frame(minHeight: max(0, geometry.size.height - 41))
                         }
                         ForEach(store.messages) { message in
                             HStack(alignment: .top, spacing: 0) {
@@ -156,21 +165,21 @@ struct ConversationView: View {
                                     ConversationMessage(text: message.text ?? "")
                                 }
                                 if message.speaker != "You" { Spacer(minLength: 0) }
-                            }
+                            }.accessibilityElement(children: .contain).accessibilityLabel(message.speaker)
                         }
-                        ForEach(store.saved.outbox.filter { $0.chat == store.saved.chat }) { item in
+                        ForEach(store.saved.outbox.filter { item in item.chat == store.saved.chat && !(store.snapshot?.queue?.contains { $0.id == item.id } ?? false) }) { item in
                             VStack(alignment: .trailing, spacing: 6) {
-                                Text(item.text).font(.system(size: 16)).padding(.horizontal, 12).padding(.vertical, 9)
+                                Text(item.text).font(.system(size: messageSize)).padding(.horizontal, 12).padding(.vertical, 9)
                                     .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
-                                Label("Waiting to send", systemImage: "clock").font(.caption).foregroundStyle(ConversationColors.muted)
+                                Label("Waiting to send", systemImage: "clock").font(.footnote).foregroundStyle(ConversationColors.muted)
                             }.frame(maxWidth: .infinity, alignment: .trailing)
                         }
                         ForEach(store.snapshot?.queue ?? []) { item in
-                            VStack(alignment: .trailing, spacing: 6) { Text(item.text); Label("Queued", systemImage: "clock").font(.caption).foregroundStyle(ConversationColors.muted) }
+                            VStack(alignment: .trailing, spacing: 6) { Text(item.text); Label("Queued", systemImage: "clock").font(.footnote).foregroundStyle(ConversationColors.muted) }
                                 .frame(maxWidth: .infinity, alignment: .trailing)
                         }
                         Color.clear.frame(height: 1).id("bottom")
-                    }.padding(.horizontal, 20).padding(.vertical, 16).frame(maxWidth: 768).frame(maxWidth: .infinity)
+                    }.padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: 768).frame(maxWidth: .infinity)
                 }.scrollDismissesKeyboard(.interactively)
                     .onScrollGeometryChange(for: Bool.self) { $0.contentSize.height - $0.visibleRect.maxY < 80 } action: { _, latest in atLatestMessage = latest }
                     .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -193,7 +202,7 @@ struct ConversationView: View {
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             if let approval = store.snapshot?.approval {
                 ScrollView { Text(approval.text).font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 160)
                 HStack {
@@ -205,7 +214,7 @@ struct ConversationView: View {
             }
             if !store.notice.isEmpty { notice(store.notice) }
             TextField("Message", text: $store.draft, prompt: Text(store.snapshot?.placeholder ?? "Message Hey Boss…").foregroundStyle(ConversationColors.muted), axis: .vertical)
-                .font(.body).lineLimit(1...6).frame(minHeight: 36, alignment: .topLeading).focused($composerFocused).accessibilityIdentifier("message")
+                .font(.system(size: messageSize)).lineLimit(1...6).frame(minHeight: 24, alignment: .topLeading).focused($composerFocused).accessibilityIdentifier("message")
             HStack(spacing: 0) {
                 if store.voiceOn || store.voiceStarting {
                     VoiceIndicator(store: store)
@@ -232,7 +241,7 @@ struct ConversationView: View {
                     icon("Start voice", "waveform") { composerFocused = false; store.startVoice() }
                         .disabled(!store.connected || store.busy).accessibilityIdentifier("startVoice")
                     Spacer(minLength: 0)
-                    if !store.connected { Text("Reconnecting").font(.caption).foregroundStyle(ConversationColors.muted) }
+                    if !store.connected { Text("Reconnecting").font(.footnote).foregroundStyle(ConversationColors.muted) }
                 }
                 if !store.voiceOn && store.snapshot?.canCancel == true {
                     icon("Stop reply", "stop") { Task { await store.action("cancel") } }
@@ -242,16 +251,16 @@ struct ConversationView: View {
                 }.buttonStyle(ConversationButtonStyle()).foregroundStyle(ConversationColors.text)
                     .disabled(store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.saved.chat == nil).accessibilityLabel("Send message")
             }.foregroundStyle(ConversationColors.muted).padding(.horizontal, -6)
-        }.padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 8)
+        }.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 4)
             .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
             .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(composerFocused ? ConversationColors.accent.opacity(0.35) : ConversationColors.line) }
-            .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 10).frame(maxWidth: 768).frame(maxWidth: .infinity)
+            .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 6).frame(maxWidth: 768).frame(maxWidth: .infinity)
     }
 
     private var history: some View {
         VStack(spacing: 0) {
-            HStack { Text("Chats").font(.headline); Spacer(); if !wide { Button("Done") { store.showChats = false }.frame(minHeight: 44) } }.padding(.horizontal, 20).padding(.vertical, 6)
-            Button { Task { await store.select(nil) } } label: { Label("New chat", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: 44) }.padding(.horizontal, 20)
+            HStack { Text("Chats").font(.system(size: titleSize, weight: .semibold)); Spacer(); if !wide { Button("Done") { store.showChats = false }.frame(minHeight: 44) } }.frame(minHeight: 44).padding(.horizontal, 20)
+            Button { store.showChats = false; Task { await store.select(nil) } } label: { Label("New chat", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: 44) }.padding(.horizontal, 20)
             List {
                 ForEach(store.chats) { chat in
                     Button { store.showChats = false; if chat.id != store.saved.chat { Task { await store.select(chat.id) } } } label: {
@@ -259,16 +268,16 @@ struct ConversationView: View {
                             Text(chat.title).lineLimit(2).foregroundStyle(ConversationColors.text)
                             Spacer(minLength: 4)
                             if chat.id == store.saved.chat { Circle().fill(ConversationColors.accent).frame(width: 6, height: 6) }
-                        }.frame(minHeight: 44)
-                    }.listRowBackground(chat.id == store.saved.chat ? ConversationColors.accentSoft : .clear).listRowSeparator(.hidden)
+                        }
+                    }.listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 8, trailing: 20)).listRowBackground(chat.id == store.saved.chat ? ConversationColors.accentSoft : .clear).listRowSeparator(.hidden)
                 }
                 if store.chatNext != nil { Button("More chats") { Task { await store.history(more: true) } }.listRowBackground(Color.clear) }
-            }.listStyle(.plain).scrollContentBackground(.hidden).refreshable { await store.history() }
+            }.environment(\.defaultMinListRowHeight, 44).listStyle(.plain).scrollContentBackground(.hidden).refreshable { await store.history() }
         }.background(ConversationColors.solid).accessibilityIdentifier("chatDrawer")
     }
 
     private func icon(_ label: String, _ symbol: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Image(systemName: symbol).font(.system(size: 19, weight: .regular)).frame(width: 44, height: 44) }
+        Button(action: action) { Image(systemName: symbol).font(.system(size: 18, weight: .regular)).frame(width: 44, height: 44) }
             .buttonStyle(ConversationButtonStyle()).accessibilityLabel(label)
     }
     private func notice(_ text: String) -> some View {
@@ -284,21 +293,20 @@ struct ConversationView: View {
                         }.disabled(!snapshot.canSelectModel)
                     }.listRowBackground(ConversationColors.solid)
                 }
-                Section("Connection") {
-                    Label(store.transport?.connection.origin.host ?? "Your Mac", systemImage: "laptopcomputer")
-                    LabeledContent("Connection") { Text(store.connected ? store.transport?.route ?? "Wi-Fi" : "Reconnecting").accessibilityIdentifier("connectionRoute") }
-                    LabeledContent("Private tunnel", value: store.transport?.connection.remote == nil ? "Not configured" : "Ready")
-                    if !store.remoteNotice.isEmpty && store.transport?.connection.remote == nil { Text(store.remoteNotice).font(.footnote).foregroundStyle(ConversationColors.muted) }
-                    Button("Check remote access") { Task { await store.setupRemote() } }
+                Section {
+                    LabeledContent("Connection") {
+                        Text(store.connected ? store.transport?.route ?? "Wi-Fi" : "Reconnecting")
+                            .foregroundStyle(ConversationColors.muted).accessibilityIdentifier("connectionRoute")
+                    }
                 }.listRowBackground(ConversationColors.solid)
                 Section { Button("Disconnect this iPhone", role: .destructive) { forget = true } }.listRowBackground(ConversationColors.solid)
-            }.scrollContentBackground(.hidden).background(ConversationColors.background)
-                .navigationTitle("Conversation settings").navigationBarTitleDisplayMode(.inline)
+            }.font(.system(size: messageSize)).scrollContentBackground(.hidden).background(ConversationColors.background)
+                .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showSettings = false } } }
                 .confirmationDialog("Disconnect this iPhone?", isPresented: $forget, titleVisibility: .visible) {
                     Button("Disconnect", role: .destructive) { Task { await store.disconnect() } }
                 } message: { Text("This removes the saved connection and unsent messages from this iPhone.") }
-        }.presentationDragIndicator(.visible)
+        }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
     }
 }
 
@@ -315,7 +323,7 @@ private struct VoiceIndicator: View {
         HStack(spacing: 6) {
             if store.voiceStarting { ProgressView().controlSize(.small) }
             else { Image(systemName: store.snapshot?.muted == true ? "mic.slash" : store.phase == "speaking" ? "speaker.wave.2" : "waveform").font(.system(size: 18)) }
-            Text(store.voiceTitle).font(.system(size: 12)).lineLimit(1)
+            Text(store.voiceTitle).font(.footnote).lineLimit(1)
         }.foregroundStyle(store.reconnecting || store.snapshot?.muted == true ? ConversationColors.muted : ConversationColors.active)
             .frame(minHeight: 44).padding(.horizontal, 6).accessibilityIdentifier("voiceTitle")
     }
