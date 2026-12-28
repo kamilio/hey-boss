@@ -99,6 +99,7 @@ impl SmartTurn {
             self.checks = 0;
         } else if self.voiced_frames >= 45
             && self.checks < if old_policy { 1 } else { 2 }
+            && self.confidence.is_none_or(|p| p >= 0.95)
             && quiet >= 20 + self.checks * 20
         {
             // Recheck at 400 and 800 ms. Short openers keep the full thinking
@@ -136,13 +137,13 @@ impl SmartTurn {
         let Some(confidence) = self.confidence else {
             return false;
         };
-        // Two very confident snapshots finish after 1 s. Weaker evidence keeps
+        // Two very confident snapshots finish after 1.2 s. Weaker evidence keeps
         // 1.6 s; uncertain thoughts retain the ordinary 2.5 s timeout.
         !speech
             && confidence >= 0.95
             && quiet
-                >= if !old_policy && self.scored >= 2 && confidence >= 0.99 {
-                    50
+                >= if !old_policy && self.scored >= 2 && confidence >= 0.97 {
+                    60
                 } else {
                     80
                 }
@@ -246,8 +247,9 @@ mod tests {
     #[test]
     fn stable_confidence_shortens_only_complete_pauses() {
         for (first, second, endpoint) in [
-            (0.999, 0.995, Some(50)),
-            (0.97, 0.98, Some(80)),
+            (0.999, 0.995, Some(60)),
+            (0.97, 0.98, Some(60)),
+            (0.96, 0.98, Some(80)),
             (0.999, 0.80, None),
             (0.80, 0.999, None),
         ] {

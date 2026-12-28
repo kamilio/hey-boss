@@ -160,6 +160,13 @@ pub fn stream(
     } else {
         None
     };
+    // A headset supplies a silent reference. Running its quiet mic through
+    // the echo suppressor can erase short answers before Silero hears them.
+    let mut heard_render = !conversation;
+    #[cfg(test)]
+    if replay::policy() == Some(false) {
+        heard_render = true;
+    }
     let mut vad = Vad::new_with_rate_and_mode(SampleRate::Rate16kHz, VadMode::Aggressive);
     let mut chat_vad = conversation
         .then(silero_vad_crs::SileroVad::new)
@@ -192,6 +199,13 @@ pub fn stream(
                 let sample = |i| f32::from(i16::from_le_bytes([pair[i], pair[i + 1]])) / 32768.0;
                 let render: [f32; 160] = std::array::from_fn(|i| sample(i * 4 + 2));
                 let capture: [f32; 160] = std::array::from_fn(|i| sample(i * 4));
+                heard_render |= render.iter().any(|&v| v != 0.0);
+                if !heard_render {
+                    for (dst, src) in mono.chunks_exact_mut(2).zip(pair.chunks_exact(4)) {
+                        dst.copy_from_slice(&src[..2]);
+                    }
+                    continue;
+                }
                 let mut clean = [0.0; 160];
                 echo.handle_render_frame(&render)
                     .map_err(io::Error::other)?;
@@ -251,7 +265,7 @@ pub fn stream(
             }
         }
         #[cfg(test)]
-        replay::frame(speech, edge.as_ref(), turn.consecutive);
+        replay::frame(speech, edge.as_ref());
         match edge {
             Some(Edge::Start) => {
                 if conversation {
