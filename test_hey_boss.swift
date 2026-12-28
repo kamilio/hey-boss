@@ -122,6 +122,9 @@ func audit() {
             fields["playbackMilliseconds"] = window
             let request = try! JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:fields))
             let reply = try! audio.exchange(request)
+            let room = played + 16 * min(1500, max(500, window ?? 500))
+            let packetEnd = received + (received == 0 ? 8000 : 12000)
+            precondition((reply["moreAudio"] as? Bool == true) == (packetEnd < min(48000, room) && reply["paused"] as? Bool != true))
             guard let encoded = reply["pcm"] as? String else { return 0 }
             precondition(reply["offset"] as? Int == received)
             return Data(base64Encoded:encoded)!.count / 2

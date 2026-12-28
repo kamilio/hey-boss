@@ -378,6 +378,39 @@ async function refresh() {
   if (sequence !== refreshCount || pendingSelection) return;
   return renderState(s);
 }
+function renderVoice(s,previous) {
+  const v = s.voice, mine = !!voice && s.mine;
+  $('empty').hidden = v.phase!=='idle' || s.end>0;
+  text($('status'), v.approval ? (mine ? 'Approval needed' : 'Approve on your Mac') : v.phase === 'idle' ? (v.detail || 'Ready') : v.message);
+  const recording = mine && v.phase === 'recording';
+  $('talk').ariaLabel = recording ? 'Send voice message' : mine ? v.message || 'Voice active' : 'Start voice';
+  $('talk').dataset.phase = v.phase;
+  const paused = !!s.paused && !['listening','recording'].includes(v.phase);
+  const muted = !!(mine && voice.pendingMute || s.muted);
+  text($('voice-label'), !mine ? '' : muted ? 'Muted' : paused ? 'Paused' : recording ? 'Recording · Send' :
+    ({listening:'Listening',decoding:'Transcribing',thinking:'Thinking',speaking:'Speaking'})[v.phase] || '');
+  $('talk').toggleAttribute('data-paused',paused);
+  $('talk').toggleAttribute('data-muted',muted);
+  $('voiceState').querySelector('use').setAttribute('href',paused ? '#i-pause' : '#i-muted');
+  $('talk').disabled = !!starting || (!mine && v.phase !== 'idle');
+  if (mine) voice.setMuted(s.muted);
+  button('mute', mine && v.phase !== 'starting', v.listeningPaused != null
+    ? (mine && voice.pendingMute || v.listeningPaused ? 'Resume listening' : 'Pause listening') : (muted ? 'Unmute microphone' : 'Mute microphone'),
+    muted ? 'muted' : 'mic');
+  $('mute').toggleAttribute('data-active',muted);
+  button('pause', mine && (s.canPause ?? v.phase === 'speaking'), s.paused ? 'Resume reply' : 'Pause reply',s.paused ? 'play' : 'pause');
+  button('interrupt', mine && v.interrupt, 'Speak now','mic');
+  button('end', !!voice || !!starting, starting ? 'Cancel voice start' : 'End voice');
+  button('cancel', !!s.canCancel);
+  button('resumeQueue', !!s.queuePaused && !!s.queue?.length);
+  if (previous?.passage !== s.passage || previous?.spoken !== s.spoken) {
+    $('caption').replaceChildren();
+    if (s.passage) {
+      const heard = document.createElement('b'); heard.textContent = s.passage.slice(0,s.spoken);
+      $('caption').append(heard,s.passage.slice(s.spoken));
+    }
+  }
+}
 function renderState(s,cached=false) {
   cachedView=cached;
   if(cached)s={...s,queuedSend:false,canSend:false,canCancel:false,canPause:false,canSelectModel:false,queuePaused:false,approval:null,paused:false,muted:false,tools:s.tools.map(tool=>tool.state==='Running'?{...tool,state:'Last seen running'}:tool),voice:{phase:'thinking',message:'Refreshing conversation…'}};
@@ -402,47 +435,14 @@ function renderState(s,cached=false) {
     }
     catch { notice(Error('Could not read the saved draft on this device.')); }
   }
+  if(s.mine && voice?.delta?.chat===s.chat && voice.delta.voiceStamp>s.voiceStamp)s={...s,...voice.delta};
   chat = s.chat; snapshot = s;
   if(previous?.chat!==chat) {
     renderAttachments();
     try { sessionStorage.setItem('conversation-chat',chat); localStorage.setItem('conversation-chat',chat); } catch { notice(Error('Could not save on this device.')); }
   }
-  const v = s.voice, mine = !!voice && s.mine;
-  $('empty').hidden = v.phase!=='idle' || s.end>0;
-  text($('status'), v.approval ? (mine ? 'Approval needed' : 'Approve on your Mac') : v.phase === 'idle' ? (v.detail || 'Ready') : v.message);
-  const recording = mine && v.phase === 'recording';
-  $('talk').ariaLabel = recording ? 'Send voice message' : mine ? v.message || 'Voice active' : 'Start voice';
-  $('talk').dataset.phase = v.phase;
-  const paused = !!s.paused && !['listening','recording'].includes(v.phase);
-  const muted = !!(mine && voice.pendingMute || s.muted);
-  text($('voice-label'), !mine ? '' : muted ? 'Muted' : paused ? 'Paused' : recording ? 'Recording · Send' :
-    ({listening:'Listening',decoding:'Transcribing',thinking:'Thinking',speaking:'Speaking'})[v.phase] || '');
-  $('talk').toggleAttribute('data-paused',paused);
-  $('talk').toggleAttribute('data-muted',muted);
-  $('voiceState').querySelector('use').setAttribute('href',paused ? '#i-pause' : '#i-muted');
-  $('talk').disabled = !!starting || (!mine && v.phase !== 'idle');
-  if (mine) {
-    voice.setMuted(s.muted);
-    if (previous?.voice.listeningPaused && !v.listeningPaused && voice.timer) {
-      clearTimeout(voice.timer); pump(voice);
-    }
-  }
-  button('mute', mine && v.phase !== 'starting', v.listeningPaused != null
-    ? (mine && voice.pendingMute || v.listeningPaused ? 'Resume listening' : 'Pause listening') : (muted ? 'Unmute microphone' : 'Mute microphone'),
-    muted ? 'muted' : 'mic');
-  $('mute').toggleAttribute('data-active',muted);
-  button('pause', mine && (s.canPause ?? v.phase === 'speaking'), s.paused ? 'Resume reply' : 'Pause reply',s.paused ? 'play' : 'pause');
-  button('interrupt', mine && v.interrupt, 'Speak now','mic');
-  button('end', !!voice || !!starting, starting ? 'Cancel voice start' : 'End voice');
-  button('cancel', !!s.canCancel);
-  button('resumeQueue', !!s.queuePaused && !!s.queue?.length);
-  if (previous?.passage !== s.passage || previous?.spoken !== s.spoken) {
-    $('caption').replaceChildren();
-    if (s.passage) {
-      const heard = document.createElement('b'); heard.textContent = s.passage.slice(0,s.spoken);
-      $('caption').append(heard,s.passage.slice(s.spoken));
-    }
-  }
+  const v = s.voice;
+  renderVoice(s,previous);
   $('approval').hidden = !s.approval;
   if (s.approval) text($('approval').querySelector('pre'),s.approval.text);
   if (s.messages) {
@@ -547,7 +547,7 @@ function renderState(s,cached=false) {
 }
 function cleanup(v) {
   if (!v || v.closed) return;
-  v.closed = true; clearTimeout(v.timer);
+  v.closed = true; clearTimeout(v.timer); clearTimeout(v.stall);
   if(voice===v)audioHealth(v);
   clearCapture(v);
   if(navigator.audioSession)navigator.audioSession.type='auto';
@@ -667,7 +667,7 @@ async function switchConversation(action, fields={}) {
   finally {
     if(selection===chatSelection) {
       pendingSelection=0;
-      if(v)v.switching=false;
+      if(v){v.switching=false;wakeVoice();}
       await refresh();
     }
   }
@@ -723,17 +723,41 @@ function play(v, r) {
   const at = v.end>v.ctx.currentTime ? v.end : v.ctx.currentTime+(v.reserveMs ?? 200)/1000;
   v.segments.push({at,offset:r.offset,length:pcm.length,rate:r.rate});
   v.end = at+buffer.duration; v.received += pcm.length;
-  v.nodes.add(n); n.onended = () => v.nodes.delete(n); n.start(at);
+  const through=v.received;
+  v.nodes.add(n);
+  n.onended = () => {
+    if(!v.nodes.delete(n) || v.closed)return;
+    v.played=Math.max(v.played,through);
+    position(v);
+    if(v.muted || v.full || !v.nodes.size)wakeVoice();
+  };
+  n.start(at);
+}
+function wakeVoice() {
+  const v=voice;
+  if(!v || v.closed || v.switching)return;
+  v.pendingAudio=true;
+  if(!v.timer)void pump(v);
+}
+function captureActive(v) {
+  v.lastCapture=performance.now();
+  clearTimeout(v.stall);
+  v.stall=setTimeout(()=>{
+    if(v.closed || v.muted || v.full || v.ctx.state!=='running')return;
+    connection();
+    v.stall=setTimeout(()=>{
+      if(v.closed || v.muted || v.full || v.disconnected || v.ctx.state!=='running' ||
+          v.blocks.length || v.input.length || v.packet || voice!==v)return;
+      void stop(v).catch(()=>{});
+      notice(Error('No microphone audio. Tap Start voice to reconnect.'));
+    },6000);
+  },2100);
 }
 async function pump(v) {
-  if (v.closed || v.pumping) return;
-  clearTimeout(v.timer); v.timer = null; v.pumping=true;
-  let delay=65;
+  if (v.closed || v.pumping || v.switching || v.ctx.state!=='running') return;
+  clearTimeout(v.timer); v.timer = null; v.pumping=true; v.pendingAudio=false;
+  let delay;
   try {
-    if(v.switching)return;
-    if (v.ctx.state !== 'running') { v.interrupted=true; disconnect(v);connection();delay=1000;return; }
-    if (!v.muted && !v.full && !v.disconnected && !v.blocks.length && !v.input.length && !v.packet &&
-        performance.now()-v.lastCapture > 8000) throw Error('No microphone audio. Tap Start voice to reconnect.');
     position(v);
     // Retain each numbered packet until acknowledged, including lost replies.
     const block=v.blocks[0];
@@ -757,7 +781,7 @@ async function pump(v) {
     const packet=v.packet;
     const epoch=v.epoch;
     const sentAt=performance.now();
-    const r = await api('exchange',{session:v.id,generation:v.gen,played:v.played,received:v.received,playbackMilliseconds:1500,
+    const r = await api('exchange',{session:v.id,generation:v.gen,played:v.played,received:v.received,playbackMilliseconds:1500,voiceStamp:snapshot?.voiceStamp ?? -1,
       ...packet});
     v.rtt=Math.round(performance.now()-sentAt);
     v.peak=Math.max(v.peak || 0,v.rtt);
@@ -767,21 +791,33 @@ async function pump(v) {
         v.blocks.shift();
         if(!block.failed)void fileStore('delete',block.id).catch(()=>{});
         if(v.full && !v.blocks.some(b=>b.failed)) {
-          v.full=false;v.lastCapture=performance.now();v.mic.port.postMessage(v.muted);
+          v.full=false;captureActive(v);v.mic.port.postMessage(v.muted);
         }
       }
     }
     if (!v.closed && epoch===v.epoch) {
-      v.disconnected=false; v.interrupted=false; v.setMuted(!!snapshot?.muted); connected=true; connection();
+      const recovered=!connected || v.disconnected || v.interrupted;
+      v.disconnected=false; v.interrupted=false; v.setMuted(!!snapshot?.muted); connected=true;
       play(v,r);
+      const delta=r.voiceState;
+      const buffered=!!(v.blocks.length || v.input.length>12);
+      const changed=delta && snapshot?.mine && delta.chat===chat && !v.pendingMute && delta.voiceStamp>(snapshot.voiceStamp ?? -1);
+      if(changed) {
+        const previous=snapshot;
+        v.delta=delta;
+        snapshot={...snapshot,...delta};
+        renderVoice(snapshot,previous);
+      } else if((recovered || v.buffered && !buffered) && snapshot?.mine)renderVoice(snapshot,snapshot);
+      if(changed || recovered || buffered!==v.buffered || v.stalled)connection();
+      else if($('settingsSheet').open)audioHealth(v);
+      v.buffered=buffered;
       const preview = v.muted ? '' : r.transcript || '', line = $('transcript');
       if (line.textContent !== preview) {
         line.textContent = preview;
         if (preview) line.scrollTop = line.scrollHeight;
       }
-      delay = v.packet ? 65 : v.blocks.length || v.input.length >= 3 || (r.pcm && v.received-r.offset>r.rate*.08 && v.end-v.ctx.currentTime<1) ? 0 : snapshot?.voice.listeningPaused && !v.segments.length ? 450 : 65;
-      // Capture wakes the pump every 80 ms. Keep a fallback if the mic stalls.
-      if (delay===65 && !v.packet && !v.muted && !v.input.length && v.end-v.ctx.currentTime>.3) delay=100;
+      if(v.packet)delay=65;
+      if(r.moreAudio)v.pendingAudio=true;
     }
   } catch(e) {
     if (!v.closed) {
@@ -790,7 +826,10 @@ async function pump(v) {
     }
   } finally {
     v.pumping=false;
-    if(!v.closed)v.timer=setTimeout(()=>pump(v),delay);
+    if(!v.closed && !v.switching) {
+      if(delay)v.timer=setTimeout(()=>{v.timer=null;void pump(v);},delay);
+      else if(v.pendingAudio || v.packet || v.blocks.length || v.input.length)void pump(v);
+    }
   }
 }
 async function start() {
@@ -824,18 +863,16 @@ async function start() {
       muted ||= v.switching || v.pendingMute;
       if (v.muted === !!muted) return;
       v.muted = !!muted; mic.port.postMessage(v.muted);
-      if (muted) { clearCapture(v); heights.fill(4); drawMeter(); }
-      else v.lastCapture=performance.now();
+      if (muted) { clearTimeout(v.stall); clearCapture(v); heights.fill(4); drawMeter(); }
+      else captureActive(v);
     };
     mic.port.onmessage = e => {
       // Keep the first words locally while the Mac acknowledges this start.
       if ((voice !== v && starting !== v) || v.muted || v.closed) return;
       if(e.data.byteLength!==5120) {void stop(v).catch(()=>{});notice(Error('Voice updated. Reload this page and start voice again.'));return;}
-      v.lastCapture = performance.now();
+      captureActive(v);
       captureFrame(v,e.data);
-      // While the reply plays, send a fresh duplex frame on arrival. A pending
-      // packet or failed exchange keeps its own backoff and exact payload.
-      if (v.timer && v.segments.length && !v.disconnected && !v.packet && !v.blocks.length) pump(v);
+      if(voice===v && !v.timer)void pump(v);
       if (!['starting','listening','recording'].includes($('talk').dataset.phase)) return;
       const pcm = new Int16Array(e.data);
       let sum = 0;
@@ -852,13 +889,13 @@ async function start() {
     if(!ready.duplex || !ready.inputAcknowledged)throw Error('Update Hey Boss on your Mac to use this version of voice.');
     if (v.closed) { stopping=v.id; await finishStop(); return; }
     v.batch=ready.inputBytes>=30720 ? 6 : 3;
-    voice = v; starting = null; v.lastCapture = performance.now(); pump(v);
+    voice = v; starting = null; captureActive(v); pump(v);
     button('end',true,'End voice');
     $('empty').hidden=true;$('talk').disabled=true;$('talk').ariaLabel='Listening';$('talk').dataset.phase='listening';
     ctx.onstatechange=()=>{
       if(v.closed)return;
       if(ctx.state!=='running') {v.interrupted=true;disconnect(v);connection();}
-      else {v.lastCapture=performance.now();pump(v);}
+      else {captureActive(v);pump(v);}
     };
     document.body.classList.add('voice-active');button('pocket',true);holdScreen(v);
     await refresh().catch(e=>notice(e,true));
@@ -971,8 +1008,8 @@ act('mute',async()=>{
     if(v.closed)return;
     if(chat!==selected || state.chat!==selected || !state.mine || state.muted!==muted)
       throw Error('Microphone state could not be confirmed. Start voice again.');
-    // Ignore polls started before confirmation, including ones still in flight.
-    refreshCount++; snapshot.muted=muted;
+    // Ignore reads started before confirmation, including ones still in flight.
+    refreshCount++; snapshot.muted=muted; snapshot.voiceStamp=state.voiceStamp;
     v.pendingMute=false; v.setMuted(muted); connection();
   } catch(e) {
     if(!v.closed)await stop(v).catch(()=>{});

@@ -50,7 +50,7 @@ struct PhoneRequest: Codable {
     let session, chat, message: UUID?
     let pcm, text: String?
     let generation, played, received, revision, before, input: Int?
-    let playbackMilliseconds: Int?
+    let playbackMilliseconds, voiceStamp: Int?
     let media: UUID?
     let compactTools: Bool?
     let toolID: String?
@@ -8105,9 +8105,23 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     #endif
     private var phonePassage: Passage?
     private var phoneFinish: (() -> Void)?
+    private var phoneProgress: (() -> Void)?
+    private var audioPending = false
+    private func notifyPhone() {
+        guard let phoneSession, !audioPending, !stopped else { return }
+        audioPending = true
+        if #available(macOS 26, *) { VoiceConversation.phoneAudioChanged(phoneSession) }
+    }
     private func phoneConnected() {
         guard phoneSession != nil, !stopped else { return }
         phoneHeartbeat = ProcessInfo.processInfo.systemUptime
+        if let phoneWatchdog, phoneWatchdog.isValid {
+            phoneWatchdog.fireDate = Date(timeIntervalSinceNow: 120)
+        } else {
+            phoneWatchdog = Timer.scheduledTimer(withTimeInterval: 120, repeats: false) { [weak self] _ in
+                self?.checkPhoneHeartbeat()
+            }
+        }
         if phoneActivity == nil {
             phoneActivity = ProcessInfo.processInfo.beginActivity(options: .idleSystemSleepDisabled, reason: "Hey Boss phone conversation")
         }
@@ -8166,14 +8180,16 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
                 phoneInputAcknowledged = phoneInputSequence
             }
         }
+        audioPending = false
         if request.generation == phoneGeneration {
             phonePlayed = max(phonePlayed, min(phoneSent, request.played ?? 0))
+            phoneProgress?()
             if let passage = phonePassage, passage.complete && phonePlayed >= passage.frames { phoneFinish?() }
         }
         var result: [String: Any] = ["generation":phoneGeneration, "paused":paused || suspended, "volume":player.volume, "input":phoneInputAcknowledged]
         guard let passage = phonePassage, !paused, !suspended else { return result }
         let start = request.generation == phoneGeneration ? min(phoneSent, max(phonePlayed, request.received ?? 0)) : 0
-        // Keep the first response small. Subsequent polls can build a reserve
+        // Keep the first response small. Subsequent exchanges can build a reserve
         // across network stalls without advancing the heard-frame cursor.
         let window = min(1500, max(500, request.playbackMilliseconds ?? 500))
         var offset = 0, bytes = Data()
@@ -8195,7 +8211,11 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         }
         if !bytes.isEmpty {
             result["offset"] = start; result["pcm"] = bytes.base64EncodedString()
-            phoneSent = max(phoneSent, start + bytes.count / 2)
+            let through = start + bytes.count / 2
+            phoneSent = max(phoneSent, through)
+            if let rate = result["rate"] as? Int, through < min(passage.frames, phonePlayed + rate * window / 1000) {
+                result["moreAudio"] = true
+            }
         }
         return result
     }
@@ -8398,11 +8418,6 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         }
         try worker.run()
         phoneConnected()
-        if phoneSession != nil && phoneWatchdog == nil {
-            phoneWatchdog = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-                self?.checkPhoneHeartbeat()
-            }
-        }
         let writer = input.fileHandleForWriting, reader = output.fileHandleForReading
         _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
         // Never wait on a child process in the audio callback.
@@ -8493,13 +8508,15 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         let passage = passages[0]
         if phoneSession != nil {
             phoneGeneration += 1; phonePlayed = 0; phoneSent = 0; phonePassage = passage
+            passage.deliver = { [weak self] _ in self?.notifyPhone() }
+            notifyPhone()
             var nextWord = 0, announced = false
             phoneFinish = { [weak self] in
                 guard let self else { return }
-                self.timer?.invalidate(); self.phonePassage = nil; self.phoneFinish = nil
+                self.phoneProgress = nil; self.phonePassage = nil; self.phoneFinish = nil
                 self.passages.removeFirst(); finished()
             }
-            timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            phoneProgress = { [weak self] in
                 guard let self, !self.paused, self.phonePlayed > 0 else { return }
                 if !announced { announced = true; self.playbackStarted() }
                 while nextWord < passage.words.count, passage.words[nextWord].0 <= self.phonePlayed {
@@ -8571,26 +8588,27 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     func anticipateSpeech() {
         guard !paused, !stopped, tentativeDuck == nil, player.volume == 1 else { return }
         // An unconfirmed onset may soften a word, but never stop the passage.
-        player.volume = 0.48
+        player.volume = 0.48; notifyPhone()
         tentativeDuck = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: false) { [weak self] _ in
             self?.duck(false)
         }
     }
     func duck(_ quiet: Bool) {
         tentativeDuck?.invalidate(); tentativeDuck = nil
-        player.volume = quiet ? 0.22 : 1
+        let volume: Float = quiet ? 0.22 : 1
+        if player.volume != volume { player.volume = volume; notifyPhone() }
     }
     func pause() {
         guard !paused else { return }
         // The native player's reported time can reset briefly when paused.
         if schedulePassage != nil { parkedFrame = playbackFrame }
-        paused = true
+        paused = true; notifyPhone()
         if player.engine != nil { player.pause() }
     }
     func resume() {
         guard paused else { return }
         if let parkedFrame { playedThrough = max(playedThrough, parkedFrame); self.parkedFrame = nil }
-        paused = false
+        paused = false; notifyPhone()
         if engine.isRunning && passages.first?.deliver != nil { player.play() }
     }
     func suspend() {
@@ -8634,6 +8652,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     func stopPlayback() {
         duck(false)
         phoneGeneration += 1; phonePassage = nil; phoneFinish = nil; phonePlayed = 0; phoneSent = 0
+        phoneProgress = nil; notifyPhone()
         parkedFrame = nil; schedulePassage = nil; scheduleGeneration += 1
         paused = false
         passages.forEach { $0.deliver = nil }; passages.removeAll(); rendering = nil
@@ -10198,6 +10217,21 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private func toolDetail(_ activity: ToolActivity) -> String {
         tools[activity.id].flatMap { details[$0] } ?? activity.output
     }
+    private var lastVoiceState: NSDictionary?
+    private var voiceStamp = 0
+    private func phoneVoiceState(owns: Bool) -> [String: Any] {
+        var state: [String: Any] = ["chat":selected.uuidString, "voice":voiceStatus, "mine":owns,
+            "passage":owns && reading ? playingPassage : "", "spoken":playingThrough,
+            "paused":playbackPaused || heldReply, "canPause":canPausePlayback || canResumeHeldReply, "muted":micMuted]
+        if owns {
+            if lastVoiceState?.isEqual(to: state) != true {
+                lastVoiceState = state as NSDictionary
+                voiceStamp += 1
+            }
+            state["voiceStamp"] = voiceStamp
+        }
+        return state
+    }
     func phone(_ p: PhoneRequest) throws -> [String: Any] {
         if let sessions, p.action == "new" || p.action == "open" || (p.chat != nil && p.chat != selected && p.action != "exchange" && p.action != "stop") {
             return try sessions.phone(p)
@@ -10249,7 +10283,11 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             // No input arrives and narration cannot advance without acknowledged
             // frames while the phone is offline. Retain both until it reconnects.
             var result = try audio.exchange(p, capture: p.chat == selected)
-            // Volatile words belong only to this microphone, never the saved chat or a state poll.
+            if p.chat == selected, let stamp = p.voiceStamp {
+                let state = phoneVoiceState(owns: true)
+                if stamp != voiceStamp { result["voiceState"] = state }
+            }
+            // Volatile words belong only to this microphone, never the saved chat.
             if p.chat == selected, !micMuted, phase == .recording || phase == .decoding,
                let preview = (liveTranscript ?? finishingTranscript)?.preview, !preview.isEmpty {
                 result["transcript"] = preview
@@ -10258,14 +10296,13 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         if p.action == "state" {
             let end = min(messages.count, max(0, p.before ?? messages.count)), start = max(0, end - Self.pageSize)
-            var result: [String:Any] = ["chat":selected.uuidString, "voice":voiceStatus, "mine":owns,
-                "passage":owns && reading ? playingPassage : "", "spoken":playingThrough,
-                "paused":playbackPaused || heldReply, "canPause":canPausePlayback || canResumeHeldReply, "muted":micMuted, "revision":phoneRevision, "start":start, "end":end,
+            var result: [String:Any] = ["revision":phoneRevision, "start":start, "end":end,
                 "model":model, "models":directory == nil ? Self.models.map { ["id":$0.id,"name":$0.name] } : [], "canSelectModel":canSelectModel,
                 "queuedSend":true, "serverQueue":true, "queuePaused":queuePaused, "turn":activeTurn?.uuidString ?? NSNull(),
                 "queue":queuedMessages.map { ["id":$0.id.uuidString,"text":$0.text,"files":($0.files ?? []).map(\.payload)] as [String:Any] },
                 "canCancel":restoreError == nil && pauseID == nil && terminal == nil && (owns || audio == nil) && (answering || approvalSheet != nil), "canSend":restoreError == nil && pauseID == nil && terminal == nil &&
                     (owns || audio == nil) && (acceptsTypedMessage || answering) && input.stringValue.isEmpty && pendingCapture == nil && selections.isEmpty]
+            result.merge(phoneVoiceState(owns: owns)) { _, new in new }
             if owns && canListenNext { result["interruptLabel"] = turnDone ? "Skip reading" : "Interrupt reply" }
             if let alert = approvalSheet, let id = approvals.first?.0 {
                 let view = (alert.accessoryView as? NSScrollView)?.documentView as? NSTextView
