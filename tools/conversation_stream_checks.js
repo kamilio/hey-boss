@@ -20,13 +20,12 @@ async (page,fixture)=>{
   await page.evaluate(async html=>{
     // Drive only the reveal callback deterministically, even on a throttled test tab.
     const raf=window.requestAnimationFrame;
-    let frame;
-    window.requestAnimationFrame=cb=>{frame=cb;};
+    let frame, start;
+    window.requestAnimationFrame=cb=>{if(cb.name==='reveal'){frame=cb; start ??= performance.now();}else return raf(cb);};
     await refresh();
     const row=document.querySelector('article');
     if(row.innerHTML!==html || row.querySelector('a')!==firstLink || row.querySelector('pre')!==firstCode ||
        firstCode.scrollTop!==30 || getSelection().toString()!=='short')throw Error('Stream update replaced existing content or selection');
-    const start=performance.now();
     const tail=()=>CSS.highlights.get('reply-tail')?.values().next().value.toString();
     const initial=tail();
     if(initial!=='reply with more words. 👩‍💻')throw Error('Incorrect tail: '+initial);
