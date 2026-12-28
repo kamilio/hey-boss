@@ -106,5 +106,18 @@ final class ConversationUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["notice"].waitForNonExistence(timeout: 5))
         shot("13-recovered-without-duplicates")
         shot("14-finished")
+        app.terminate()
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Connection settings"].isHittable)
+        shot("15-large-text")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        XCTAssertTrue(app.buttons["startVoice"].isHittable)
+        XCTAssertTrue(app.buttons["Connection settings"].isHittable)
+        shot("16-large-text-landscape")
+        XCUIDevice.shared.orientation = .portrait
+        app.terminate(); app.launchArguments = []; app.launch()
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
     }
 }
