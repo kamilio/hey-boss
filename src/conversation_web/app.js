@@ -546,7 +546,9 @@ async function pump(v) {
     if(!v.packet && v.input.length) {
       const chunks=v.input.splice(0,v.batch), bytes=new Uint8Array(chunks.length*5120);
       chunks.forEach((c,i)=>bytes.set(new Uint8Array(c),i*5120));
-      v.packet={input:++v.inputSequence,pcm:btoa(String.fromCharCode(...bytes)),chat};
+      let binary="";
+      for(let i=0;i<bytes.length;i+=4096)binary+=String.fromCharCode(...bytes.subarray(i,i+4096));
+      v.packet={input:++v.inputSequence,pcm:btoa(binary),chat};
     }
     const packet=v.packet;
     const epoch=v.epoch;

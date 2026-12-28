@@ -122,7 +122,10 @@ try {
       await page.waitForFunction(()=>document.querySelector('#pair').open && !!navigator.serviceWorker.controller);
       assert.equal(devices.size,0);
       const pair=async(code)=>{await page.getByLabel('Pairing code',{exact:true}).fill(code);await page.getByRole('button',{name:'Connect',exact:true}).click();};
-      const enrolled=page=>page.waitForFunction(()=>new Promise((resolve,reject)=>{
+      const enrolled=async page=>{
+        await page.waitForFunction(()=>connected && !!snapshot?.queuedSend);
+        for(let i=0;i<100;i++){
+          if(await page.evaluate(()=>new Promise((resolve,reject)=>{
         const request=indexedDB.open('conversation-access',1);
         request.onsuccess=()=>{
           const db=request.result,read=db.transaction('keys').objectStore('keys').get('phone');
@@ -130,7 +133,11 @@ try {
           read.onerror=()=>{db.close();reject(read.error);};
         };
         request.onerror=()=>reject(request.error);
-      }));
+          })))return;
+          await page.waitForTimeout(50);
+        }
+        throw Error('Enrollment profile was not saved');
+      };
       await pair('incorrect');await page.locator('#pairError').getByText('That code didn’t match.',{exact:false}).waitFor();assert.equal(devices.size,0);
       await pair('test-pairing-code');await page.waitForFunction(()=>connected && !!snapshot?.queuedSend);
       await page.waitForFunction(()=>!!document.querySelector('#remoteNotice').textContent);
