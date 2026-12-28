@@ -292,9 +292,10 @@ async function refresh() {
     catch { notice(Error('Could not read the saved draft on this device.')); }
   }
   chat = s.chat; snapshot = s;
-  modelSettings();
-  if(previous?.chat!==chat)renderAttachments();
-  try { sessionStorage.setItem('conversation-chat',chat); localStorage.setItem('conversation-chat',chat); } catch { notice(Error('Could not save on this device.')); }
+  if(previous?.chat!==chat) {
+    renderAttachments();
+    try { sessionStorage.setItem('conversation-chat',chat); localStorage.setItem('conversation-chat',chat); } catch { notice(Error('Could not save on this device.')); }
+  }
   const v = s.voice, mine = !!voice && s.mine;
   $('empty').hidden = v.phase!=='idle' || s.end>0;
   text($('status'), v.approval ? (mine ? 'Approval needed' : 'Approve on your Mac') : v.phase === 'idle' ? (v.detail || 'Ready') : v.message);
@@ -421,7 +422,8 @@ async function refresh() {
   }
   let selectedRow=false;
   for(const row of $('list').children) { const selected=row.dataset.chat===chat; if(selected)row.setAttribute('aria-current','true');else row.removeAttribute('aria-current'); selectedRow ||= selected; }
-  if($('chats').open && (!previous || (previous.chat!==chat && !selectedRow) || !wasConnected || (previous.chat===chat && !after && $('list').children.length<=30 && (previous.end!==s.end || (previous.voice.phase!=='idle' && v.phase==='idle'))))) void list(true);
+  const refreshChats=previous ? (previous.chat!==chat && !selectedRow) || !wasConnected || (previous.chat===chat && !after && $('list').children.length<=30 && (previous.end!==s.end || (previous.voice.phase!=='idle' && v.phase==='idle'))) : !$('list').children.length;
+  if($('chats').open && refreshChats)void list(true);
   try { outbox(); void flushQueue(); } catch { notice(Error('Could not read queued messages on this device.')); }
 }
 function cleanup(v) {
@@ -1061,4 +1063,7 @@ async function pairFromLink() {
   await pair(code);
 }
 addEventListener('hashchange',pairFromLink);
-void pairFromLink().then(observe);
+void pairFromLink().then(()=>{
+  if(wide.matches && !$('pair').open && !$('list').children.length)void list(true);
+  void observe();
+});
