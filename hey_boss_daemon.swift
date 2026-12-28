@@ -7670,12 +7670,12 @@ final class ReaderVoice {
     private let child = Process(), input = Pipe(), output = Pipe()
     private let queue = DispatchQueue(label: "reader.speech", qos: .userInitiated)
     private var ready = false
-    init?() {
+    init?(voice: String? = nil) {
         let files = FileManager.default, home = files.homeDirectoryForCurrentUser
         let apps = [home.appendingPathComponent("Applications/Hey Talk.app"), URL(fileURLWithPath: "/Applications/Hey Talk.app")]
         guard let app = apps.first(where: { files.isExecutableFile(atPath: $0.appendingPathComponent("Contents/Helpers/hey-talk-inference").path) }) else { return nil }
         child.executableURL = app.appendingPathComponent("Contents/Helpers/hey-talk-inference")
-        child.arguments = ["--speech-worker"]
+        child.arguments = ["--speech-worker"] + (voice.map { ["--voice", $0] } ?? [])
         child.standardInput = input; child.standardOutput = output; child.standardError = FileHandle.nullDevice
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         do { try child.run() } catch { return nil }
@@ -8379,6 +8379,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     }
 
     var readerVoice: ReaderVoice?
+    private var pronunciationReader: ReaderVoice?
     var playbackStarted: () -> Void = {}
     private func renderNextPassage() {
         guard !stopped, rendering == nil, let passage = passages.first(where: { !$0.complete }) else { return }
@@ -8399,11 +8400,16 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
                 }
             }
         }
-        if let readerVoice {
+        if passage.pronunciation, pronunciationReader == nil,
+           let data = try? Data(contentsOf: ConversationPronunciation.root.appendingPathComponent("config.json")),
+           let settings = (try? JSONSerialization.jsonObject(with: data)) as? [String:Any], settings["voice"] as? String == "Pocket Cosette" {
+            pronunciationReader = ReaderVoice(voice: ConversationPronunciation.root.appendingPathComponent("cosette.safetensors").path)
+        }
+        if let readerVoice = passage.pronunciation ? pronunciationReader : readerVoice {
             readerVoice.generate(passage.utterance.speechString, audio: { [weak self] buffer, words, final in
                 guard let self, !self.stopped, self.rendering === passage else { return }
                 guard let buffer else {
-                    readerVoice.stop(); self.readerVoice = nil
+                    readerVoice.stop(); if passage.pronunciation { self.pronunciationReader = nil } else { self.readerVoice = nil }
                     if passage.frames == 0 { systemVoice() } else { complete() }
                     return
                 }
@@ -8569,7 +8575,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
             self.outputChanged = nil
         }
         NotificationCenter.default.removeObserver(self, name: .AVAudioEngineConfigurationChange, object: engine)
-        stopPlayback(); readerVoice?.stop(); readerVoice = nil; micWatch?.invalidate()
+        stopPlayback(); readerVoice?.stop(); readerVoice = nil; pronunciationReader?.stop(); pronunciationReader = nil; micWatch?.invalidate()
         engine.stop()
         removeTaps()
         reference.withLock { $0.archive?.finish(); $0.archive = nil }
