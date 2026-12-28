@@ -158,7 +158,14 @@ func main() {
 		w.Header().Set("X-Private-Backend", marker)
 		fmt.Fprint(w, "hello through WireGuard")
 	})
-	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) { io.Copy(w, r.Body) })
+	mux.HandleFunc("/echo", func(w http.ResponseWriter, r *http.Request) {
+		// HTTP/1 otherwise discards unread request bytes when the first response chunk flushes.
+		if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		io.Copy(w, r.Body)
+	})
 	var commits atomic.Uint64
 	mux.HandleFunc("/commits", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
