@@ -14,6 +14,46 @@ func audit() {
     setbuf(stdout, nil)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_HANDOFF"] != nil {
+        let audio = ReviewAudio(), pipe = Pipe()
+        audio.phoneSession = UUID(); audio.phoneDuplex = true
+        let writer = pipe.fileHandleForWriting, reader = pipe.fileHandleForReading
+        for file in [writer, reader] { _ = fcntl(file.fileDescriptor, F_SETFL, fcntl(file.fileDescriptor, F_GETFL) | O_NONBLOCK) }
+        audio.auditPhoneInput(writer)
+        func exchange(_ sequence: Int, _ bytes: Data, capture: Bool = true) -> Int {
+            let data = try! JSONSerialization.data(withJSONObject: ["action":"exchange", "input":sequence, "pcm":bytes.base64EncodedString()])
+            let request = try! JSONDecoder().decode(PhoneRequest.self, from:data)
+            return try! audio.exchange(request, capture:capture)["input"] as! Int
+        }
+        func drain() -> Data {
+            var output = Data(), buffer = [UInt8](repeating:0,count:16384)
+            while true {
+                let count = Darwin.read(reader.fileDescriptor, &buffer, buffer.count)
+                if count <= 0 { break }
+                output.append(contentsOf:buffer.prefix(count))
+            }
+            return output
+        }
+        // A full detector pipe must retain the packet without acknowledging it.
+        let filler = [UInt8](repeating:0x7f,count:Int(PIPE_BUF))
+        while Darwin.write(writer.fileDescriptor, filler, filler.count) == filler.count {}
+        let first = Data((0..<15360).map { UInt8($0 % 251) })
+        precondition(exchange(1, first) == 0)
+        precondition(!drain().isEmpty)
+        var captured = Data()
+        for _ in 0..<64 {
+            let ack = exchange(1, first); captured.append(drain())
+            if ack == 1 { break }
+        }
+        precondition(captured == first, "Backpressure lost or repeated capture")
+        precondition(exchange(1, first) == 1 && drain().isEmpty, "Lost reply replayed accepted capture")
+        let second = Data(repeating:0x35,count:5120)
+        precondition(exchange(2, second, capture:false) == 2 && drain().isEmpty, "Old chat audio reached the new chat")
+        precondition(exchange(1, first) == 2 && drain().isEmpty, "Late old packet was replayed")
+        print("Phone capture survives backpressure, lost replies, chat changes and late retries")
+        audio.stop()
+        return
+    }
     if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_CHAT_OPEN"] {
         setenv("HEY_BOSS_STATE_DIR", path, 1)
         let overview = AgentsOverview(present: false), ui = Interface(present: false)
