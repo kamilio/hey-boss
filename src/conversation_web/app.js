@@ -858,6 +858,7 @@ $('composer').onsubmit = async e => {
 async function list(reset=false) {
   if(listing) return;
   listing=true; $('more').disabled=true; $('retryChats').hidden=true;
+  if(!$('list').children.length)text($('chatStatus'),'Loading chats…');
   try {
   const data=await api('list',{after:reset ? null : after});
   after=data.next;
@@ -885,8 +886,9 @@ async function list(reset=false) {
     text($('chatStatus'),'Couldn’t load chats. Check your Mac’s connection and retry.'); $('retryChats').hidden=false;
   } finally { listing=false; $('more').disabled=false; }
 }
-act('history',async()=>{await list(true);if(!$('pair').open && !$('chats').open)$('chats').showModal();$('history').ariaExpanded=String($('chats').open);});
-act('more',()=>list()); act('retryChats',()=>list(true)); act('close',()=>$('chats').close());
+act('history',async()=>{if(!$('pair').open && !$('chats').open)$('chats').showModal();$('history').ariaExpanded=String($('chats').open);await list(true);});
+act('more',()=>list()); act('retryChats',()=>list(true));
+$('close').onclick=e=>{if(e.detail<2)$('chats').close();};
 $('chats').addEventListener('close',()=>{$('history').ariaExpanded=String($('chats').open);});
 $('chats').onclick=e=>{if(wide.matches || e.target!==$('chats'))return;const r=$('chats').getBoundingClientRect();if(e.clientX<r.left || e.clientX>r.right || e.clientY<r.top || e.clientY>r.bottom)$('chats').close();};
 wide.addEventListener('change',()=>{$('chats').close();if(wide.matches && !$('pair').open){$('chats').show();if(connected)void list(true);}});
