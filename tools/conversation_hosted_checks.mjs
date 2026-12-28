@@ -181,7 +181,8 @@ try{
       assert.deepEqual(sockets,{sequential:1,total:2});
       await pair(profile);await page.waitForFunction(()=>connected && !!snapshot?.queuedSend && !document.querySelector('#pair').open);
       assert.deepEqual(await saved(),profile);
-      await watch.checkPush(page,messages,false);
+      await watch.ready(false);
+      const originalWatch=await page.evaluateHandle(()=>watch);
       const beforeStreamFailure=upgrades.length;
       await page.evaluate(async()=>{
         const transport=await import('/transport.js');
@@ -200,7 +201,9 @@ try{
         } catch(error){if(error.name==='TimeoutError')throw error;return true;}
       }),'Truncated response unexpectedly succeeded');
       assert.equal(failedStreams,1,'Failed POST was automatically replayed');
-      await page.evaluate(()=>api('state'));
+      await watch.checkPush(page,messages,false);
+      assert.ok(await page.evaluate(previous=>previous===watch,originalWatch),'Isolated stream failure replaced the watch');
+      await originalWatch.dispose();
       assert.equal(upgrades.length,beforeStreamFailure,'Isolated stream failure replaced the shared tunnel');
       delayed.shift()();
       assert.deepEqual(await page.evaluate(()=>keptPost),{status:'ok',accepted:'accepted-before-stream-failure'},'Isolated stream failure aborted a concurrent accepted POST');
