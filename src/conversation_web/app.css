@@ -111,6 +111,7 @@ main details.tool { margin: 0; font-size: 13px; color: var(--muted) }
 .tool summary::before { content: '✓'; width: 14px; flex: none; text-align: center; font-weight: 600 }
 .tool summary::after { content: ''; flex: none; margin-left: auto; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1px 1px 0; transform: rotate(-45deg); margin-right: 5px }
 .tool[open] summary::after { transform: rotate(45deg) }
+.tool[data-state="Last seen running"] summary::before { content: "◷" }
 .tool[data-state=Running] summary { color: var(--accent) }
 .tool[data-state=Running] summary::before { content: ''; width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50% }
 @media (prefers-reduced-motion: no-preference) { .tool[data-state=Running] summary::before { animation: tool-spin .9s linear infinite } }
