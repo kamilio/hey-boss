@@ -4,6 +4,7 @@ use std::error::Error;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// A wrapper around an owned Rustls connection and corresponding stream.
@@ -39,10 +40,34 @@ impl Clone for RustlsStream {
 
 impl Read for RustlsStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .expect("Failed to lock SSL stream mutex")
-            .read(buf)
+        let mut stream = self.0.lock().expect("Failed to lock SSL stream mutex");
+        let result = stream.read(buf);
+        if let Err(error) = &result {
+            if let Some(rustls::Error::AlertReceived(
+                alert @ (rustls::AlertDescription::CertificateUnknown
+                | rustls::AlertDescription::UnknownCA
+                | rustls::AlertDescription::BadCertificate
+                | rustls::AlertDescription::CertificateExpired
+                | rustls::AlertDescription::CertificateRevoked
+                | rustls::AlertDescription::UnsupportedCertificate),
+            )) = error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<rustls::Error>())
+            {
+                // TLS negotiation happens on the first read, before an HTTP request exists.
+                // stderr also works for services that have no log facade subscriber.
+                static LAST_WARNING: Mutex<Option<Instant>> = Mutex::new(None);
+                let mut last_warning = LAST_WARNING.lock().unwrap();
+                if last_warning.map_or(true, |last| last.elapsed() >= Duration::from_secs(60)) {
+                    *last_warning = Some(Instant::now());
+                    eprintln!(
+                        "TLS client {:?} rejected the server certificate ({alert:?}); check certificate validity and install/trust the current issuing CA on the client. Further certificate rejection warnings suppressed for 60 seconds.",
+                        stream.sock.peer_addr().ok().flatten()
+                    );
+                }
+            }
+        }
+        result
     }
 }
 
