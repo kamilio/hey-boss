@@ -559,6 +559,10 @@ async fn login_shell_loads_interactive_startup_and_preserves_quoting() -> Result
     };
     let output=p.call("shell",&json!({"command":"wire_fixture; printf '%s' ' quoted $HOME; $(false)'","description":"Checking terminal commands."})).await?;
     assert_eq!(output, "terminal-yes quoted $HOME; $(false)");
+    let silent = p
+        .call("shell", &json!({"command":"printf skill","description":""}))
+        .await?;
+    assert_eq!(silent, "skill");
     Ok(())
 }
 
