@@ -4,6 +4,16 @@ async (page, fixture) => {
   Object.assign(fixture,{chat,serverQueue:true,busy:true,queuePaused:false,queue:[],revision:1,attempts:0,
     accepted:new Map(),messages:new Map([[chat,[{speaker:'You',text:'Working turn'}]]])});
   await page.waitForFunction(()=>snapshot?.serverQueue);
+  // Each fragment arrives just after a refresh. Four updates should take less
+  // than one old idle interval, including local HTTP and browser rendering.
+  const started=Date.now();
+  for(let i=1;i<=4;i++) {
+    fixture.messages.get(chat)[0].text='Working turn '+i;
+    fixture.revision++;
+    await page.waitForFunction(i=>document.querySelector('article.user')?.textContent==='Working turn '+i,i);
+  }
+  const elapsed=Date.now()-started;
+  if(elapsed>=1400)throw Error('Slow streaming text: '+elapsed+'ms for four updates');
   const send=async text=>{await page.getByRole('textbox',{name:'Message'}).fill(text);await page.getByRole('button',{name:'Send message',exact:true}).click();};
   await send('First saved message');
   await page.waitForFunction(()=>snapshot?.queue?.length===1);
@@ -40,5 +50,5 @@ async (page, fixture) => {
   fixture.offline=false;
   await page.waitForFunction(()=>connected===true);
   if(fixture.queue.length!==0)throw Error('Cancelled offline message was sent on reconnect');
-  return 'Conversation queue checks passed: server persistence, reload, per-message cancellation, Stop, Resume and offline cancellation';
+  return 'Four text updates in '+elapsed+'ms. Queue persistence, reload, cancellation, Stop and Resume passed';
 }
