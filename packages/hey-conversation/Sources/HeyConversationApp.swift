@@ -163,7 +163,7 @@ struct ConversationView: View {
             GeometryReader { geometry in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
-                        if store.messages.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && !store.voiceOn && !store.voiceStarting {
+                        if store.messages.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && (store.snapshot?.queue?.isEmpty ?? true) && !store.voiceOn && !store.voiceStarting {
                             VStack(spacing: 12) {
                                 Image(systemName: "waveform").font(.system(size: 32)).foregroundStyle(ConversationColors.accent)
                                 Text(store.snapshot?.heading ?? "Start a conversation").font(.system(size: titleSize, weight: .semibold))
@@ -197,7 +197,7 @@ struct ConversationView: View {
                         }
                         ForEach(store.snapshot?.queue ?? []) { item in
                             VStack(alignment: .trailing, spacing: 6) {
-                                Text(item.text).padding(.horizontal, 12).padding(.vertical, 9)
+                                Text(item.text).font(.system(size: messageSize)).padding(.horizontal, 12).padding(.vertical, 9)
                                     .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
                                 Label(store.snapshot?.queuePaused == true ? "Queued · paused" : "Queued", systemImage: "clock").font(.footnote).foregroundStyle(ConversationColors.muted)
                             }
@@ -213,7 +213,7 @@ struct ConversationView: View {
                 }.scrollDismissesKeyboard(.interactively)
                     .onScrollGeometryChange(for: Bool.self) { $0.contentSize.height - $0.visibleRect.maxY < 80 } action: { _, latest in atLatestMessage = latest }
                     .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
-                    .onChange(of: store.messages.count + store.saved.outbox.count) { _, _ in
+                    .onChange(of: store.messages.count + store.saved.outbox.count + (store.snapshot?.queue?.count ?? 0)) { _, _ in
                         if atLatestMessage { proxy.scrollTo("bottom", anchor: .bottom) }
                     }
                     .onChange(of: store.snapshot?.revision) { _, _ in
