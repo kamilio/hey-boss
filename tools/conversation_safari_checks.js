@@ -234,6 +234,14 @@ async (page) => {
     connection();connection();
     if(voice.stalls!==count+1)throw Error('A microphone stall must be counted exactly once');
     voice.lastCapture=saved;connection();
+    const sample={ctx:voice.ctx,output:voice.ctx.createGain(),segments:[],nodes:new Set(),gaps:0,longestGap:0};
+    const packet={generation:1,offset:0,rate:16000,pcm:btoa('\0'.repeat(320))};
+    play(sample,packet);
+    sample.end=voice.ctx.currentTime-.12;
+    play(sample,{...packet,offset:160});
+    play(sample,{...packet,generation:2});
+    if(sample.gaps!==1 || sample.longestGap<120)throw Error('A new reply must not count as a playback gap');
+    for(const node of sample.nodes)node.stop();
   });
   await page.locator('#closeSettings').click();
   await page.evaluate(()=>{window.sessionMic=testMic;window.sessionContext=voice.ctx;window.sessionID=voice.id;});
