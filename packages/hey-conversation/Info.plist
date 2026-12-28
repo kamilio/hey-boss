@@ -10,7 +10,7 @@
 <key>CFBundleVersion</key><string>1</string>
 <key>LSRequiresIPhoneOS</key><true/>
 <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
-<key>UILaunchScreen</key><dict/>
+<key>UILaunchScreen</key><dict><key>UIColorName</key><string>LaunchBackground</string></dict>
 <key>UIBackgroundModes</key><array><string>audio</string></array>
 <key>NSMicrophoneUsageDescription</key><string>Talk with Hey Boss. Microphone audio is sent securely to your Mac while voice is on.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Connect to Hey Boss on your Mac over Wi-Fi.</string>

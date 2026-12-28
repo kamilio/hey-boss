@@ -25,7 +25,7 @@ cleanup() {
 trap cleanup EXIT
 xcodebuild -project HeyConversation.xcodeproj -scheme HeyConversation \
   -destination "platform=iOS Simulator,id=$device" -derivedDataPath .build \
-  CODE_SIGNING_ALLOWED=NO build-for-testing > .build/build-tests.log 2>&1
+  build-for-testing > .build/build-tests.log 2>&1
 xcrun simctl install "$device" .build/Build/Products/Debug-iphonesimulator/HeyConversation.app
 xcrun simctl privacy "$device" grant microphone local.hey-boss.conversation
 xcrun simctl status_bar "$device" override --time '9:41' --dataNetwork wifi --wifiMode active --wifiBars 3 --batteryState charged --batteryLevel 100
@@ -34,4 +34,4 @@ recording=$!
 xcodebuild -project HeyConversation.xcodeproj -scheme HeyConversation \
   -destination "platform=iOS Simulator,id=$device" -derivedDataPath .build \
   -resultBundlePath ".build/review/check-$(date +%s).xcresult" \
-  -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test-without-building
+  -parallel-testing-enabled NO test-without-building

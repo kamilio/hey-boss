@@ -1,6 +1,31 @@
 import SwiftUI
 import AVFoundation
 
+// The shared Conversations tokens in src/issues/web/components.css.
+enum ConversationColors {
+    static let background = color(0xeef0f4, 0x11151d)
+    static let text = color(0x202938, 0xe3e9f2)
+    static let muted = color(0x59677c, 0xa2afc1)
+    static let accent = color(0x4655b5, 0xa1afff)
+    static let active = color(0x168179, 0x80cfca)
+    static let danger = color(0xb64559, 0xf298a9)
+    static let solid = color(0xffffff, 0x232b38)
+    static let surface = color(0xffffff, 0x202733, lightAlpha: 223 / 255, darkAlpha: 237 / 255)
+    static let line = color(0x798ba9, 0xffffff, lightAlpha: 31 / 255, darkAlpha: 18 / 255)
+    static let accentSoft = color(0x5367c3, 0xa1afff, lightAlpha: 19 / 255, darkAlpha: 22 / 255)
+    static let input = color(0xffffff, 0xffffff, lightAlpha: 166 / 255, darkAlpha: 5 / 255)
+    static let blueGlow = color(0xc4d4f4, 0x294679, lightAlpha: 135 / 255, darkAlpha: 69 / 255)
+    static let greenGlow = color(0xbedcd5, 0x255a4d, lightAlpha: 72 / 255, darkAlpha: 32 / 255)
+    static let primary = color(0x4655b5, 0x5868c6)
+    private static func color(_ light: UInt, _ dark: UInt, lightAlpha: Double = 1, darkAlpha: Double = 1) -> Color {
+        Color(uiColor: UIColor { traits in
+            let value = traits.userInterfaceStyle == .dark ? dark : light
+            return UIColor(red: Double((value >> 16) & 255) / 255, green: Double((value >> 8) & 255) / 255,
+                           blue: Double(value & 255) / 255, alpha: traits.userInterfaceStyle == .dark ? darkAlpha : lightAlpha)
+        })
+    }
+}
+
 @main
 struct HeyConversationApp: App {
     @State private var store = ConversationStore()
@@ -8,7 +33,7 @@ struct HeyConversationApp: App {
     var body: some Scene {
         WindowGroup {
             ConversationView(store: store)
-                .tint(.mint)
+                .tint(ConversationColors.accent)
                 .task { store.startPolling() }
                 .onChange(of: scenePhase) { _, phase in store.foreground(phase == .active) }
                 .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
@@ -24,291 +49,274 @@ struct HeyConversationApp: App {
 
 struct ConversationView: View {
     @Bindable var store: ConversationStore
-    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var link = ""
     @State private var forget = false
     @FocusState private var composerFocused: Bool
     @State private var atLatestMessage = true
-    private var background: Color { scheme == .dark ? Color(red: 0.055, green: 0.071, blue: 0.10) : Color(red: 0.945, green: 0.954, blue: 0.967) }
-    private var accent: Color { scheme == .dark ? Color(red: 0.60, green: 0.89, blue: 0.80) : Color(red: 0.13, green: 0.40, blue: 0.36) }
+    @ScaledMetric(relativeTo: .body) private var messageSize = 15.0
+    private var wide: Bool { sizeClass == .regular }
 
     var body: some View {
-        ZStack {
-            background.ignoresSafeArea()
+        ZStack(alignment: .leading) {
+            ConversationColors.background.ignoresSafeArea()
+                .overlay { RadialGradient(colors: [ConversationColors.blueGlow, .clear], center: .topTrailing, startRadius: 0, endRadius: 650).ignoresSafeArea() }
+                .overlay { RadialGradient(colors: [ConversationColors.greenGlow, .clear], center: .bottomLeading, startRadius: 0, endRadius: 600).ignoresSafeArea() }
             if store.transport == nil { welcome }
-            else { conversation }
-        }
-        .tint(accent)
-        .sheet(isPresented: $store.showChats) { history }
-        .sheet(isPresented: $store.showTranscript) { transcript }
-        .sheet(isPresented: $store.showSettings) { settings }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: store.voiceOn)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: store.connected)
-    }
-    private var welcome: some View {
-        ScrollView {
-            VStack(spacing: 28) {
-                brand.padding(.top, 30)
-                VoiceMark(active: false, level: 0, accent: accent).frame(height: 210).padding(.top, 28)
-                VStack(spacing: 14) {
-                    Text("A little space.\nA real conversation.")
-                        .font(.system(size: 36, weight: .medium, design: .serif)).multilineTextAlignment(.center).tracking(-1)
-                    Text("Talk things through with Hey Boss.\nYour conversations, connected to your Mac.")
-                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).lineSpacing(4)
+            else {
+                HStack(spacing: 0) {
+                    if wide { history.frame(width: 290); Divider() }
+                    VStack(spacing: 0) { header; timeline }
+                }.accessibilityHidden(store.showChats && !wide)
+                if store.showChats && !wide {
+                    Color.black.opacity(0.22).ignoresSafeArea().onTapGesture { store.showChats = false }.accessibilityLabel("Close chats")
+                    history.frame(maxWidth: 320).background(ConversationColors.solid)
+                        .clipShape(UnevenRoundedRectangle(bottomTrailingRadius: 18, topTrailingRadius: 18))
+                        .transition(.move(edge: .leading))
+                        .simultaneousGesture(DragGesture().onEnded { if $0.translation.width < -60 && abs($0.translation.width) > abs($0.translation.height) { store.showChats = false } })
+                        .accessibilityAction(.escape) { store.showChats = false }
                 }
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("CONNECT YOUR MAC").font(.caption2.weight(.semibold)).tracking(2).foregroundStyle(.secondary)
-                    SecureField("Paste your sign-in link", text: $link)
-                        .textContentType(.password).autocorrectionDisabled().textInputAutocapitalization(.never)
-                        .padding(18).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 18))
+            }
+        }
+        .foregroundStyle(ConversationColors.text)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.showChats)
+        .sheet(isPresented: $store.showSettings) { settings }
+        .task(id: wide) { if wide && store.transport != nil { await store.history() } }
+    }
+
+    private var welcome: some View {
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Image("Brand").resizable().frame(width: 52, height: 52).clipShape(RoundedRectangle(cornerRadius: 15)).padding(.bottom, 24)
+                    Text("Connect to your Mac").font(.system(size: 26, weight: .semibold)).padding(.bottom, 24)
+                    Text("Sign-in link").font(.system(size: 12, weight: .semibold)).padding(.bottom, 8)
+                    SecureField("Sign-in link", text: $link, prompt: Text("Paste your sign-in link").foregroundStyle(ConversationColors.muted))
+                        .font(.body).textContentType(.password).autocorrectionDisabled().textInputAutocapitalization(.never)
+                        .padding(.horizontal, 12).frame(minHeight: 46)
+                        .background(ConversationColors.input, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ConversationColors.line) }
                         .accessibilityIdentifier("signInLink")
                     Button { Task { await store.connect(link); if store.transport != nil { link = "" } } } label: {
-                        HStack(spacing: 10) {
-                            if store.busy { ProgressView().tint(background) }
-                            Text(store.busy ? "Connecting…" : "Connect to your Mac").fontWeight(.semibold)
-                            if !store.busy { Image(systemName: "arrow.right") }
-                        }.frame(maxWidth: .infinity).padding(.vertical, 19)
-                    }.buttonStyle(.plain).foregroundStyle(background).background(accent, in: Capsule())
-                        .disabled(link.isEmpty || store.busy).opacity(link.isEmpty ? 0.55 : 1).accessibilityIdentifier("connect")
-                    if !store.notice.isEmpty { notice(store.notice) }
+                        HStack { if store.busy { ProgressView().tint(.white) }; Text(store.busy ? "Connecting…" : "Connect").font(.system(size: 15, weight: .semibold)) }
+                            .frame(maxWidth: .infinity, minHeight: 44).foregroundStyle(.white)
+                            .background(ConversationColors.primary, in: RoundedRectangle(cornerRadius: 9))
+                    }.buttonStyle(.plain).disabled(link.isEmpty || store.busy).opacity(link.isEmpty ? 0.55 : 1)
+                        .padding(.top, 14).accessibilityIdentifier("connect")
+                    if !store.notice.isEmpty { notice(store.notice).padding(.top, 12) }
+                    Divider().padding(.vertical, 20)
                     DisclosureGroup("Get your sign-in link") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("On your Mac, run:")
-                            Text("hey-boss chat web --copy-link").font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
-                            Text("Paste the copied link above while you’re on the same Wi-Fi. Use the same trusted Wi-Fi certificate as the website.")
-                        }.font(.footnote).foregroundStyle(.secondary).padding(.top, 12)
-                    }.font(.subheadline).padding(.horizontal, 4)
-                }.padding(.top, 8)
-                Label("Private by design. Connected to your Mac.", systemImage: "lock.shield")
-                    .font(.caption).foregroundStyle(.tertiary).padding(.bottom, 20)
-            }.padding(.horizontal, 30).frame(maxWidth: 520).frame(maxWidth: .infinity)
-        }.scrollDismissesKeyboard(.interactively)
-    }
-    private var brand: some View {
-        VStack(spacing: 4) {
-            Text("HEY CONVERSATION").font(.system(size: 11, weight: .semibold)).tracking(3.5)
-            Text(store.transport == nil ? "A voice for your thoughts" : store.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-        }.accessibilityElement(children: .combine)
-    }
-    private var conversation: some View {
-        VStack(spacing: 0) {
-            HStack {
-                circle("Conversations", "sidebar.left") { store.showChats = true; Task { await store.history() } }
-                Spacer(); brand; Spacer()
-                circle("Connection settings", "ellipsis") { store.showSettings = true }
-            }.padding(.horizontal, 22).padding(.top, 8)
-            ScrollView {
-                VStack(spacing: 0) {
-                    HStack(spacing: 7) {
-                        Circle().fill(store.connected ? accent : .orange).frame(width: 5, height: 5)
-                        Text(store.connected ? store.transport?.route ?? "Connected" : "Connecting to your Mac")
-                            .accessibilityIdentifier("connectionRoute")
-                    }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14).padding(.vertical, 9)
-                        .background(.primary.opacity(0.035), in: Capsule()).padding(.top, 38)
-                    VoiceMark(active: store.voiceOn && !store.reconnecting && store.snapshot?.muted != true,
-                              level: store.level, accent: accent).frame(height: 250).padding(.top, 8)
-                    VStack(spacing: 14) {
-                        Text(store.voiceTitle).font(.system(size: 34, weight: .medium, design: .serif)).tracking(-0.8)
-                            .multilineTextAlignment(.center).accessibilityIdentifier("voiceTitle")
-                        Text(subtitle).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                            .lineSpacing(4).frame(maxWidth: 310).frame(minHeight: 44)
-                    }.padding(.horizontal, 28)
-                    if let passage = store.snapshot?.passage, !passage.isEmpty, store.voiceOn {
-                        Text(passage).font(.body).lineSpacing(5).multilineTextAlignment(.center).lineLimit(4)
-                            .padding(22).frame(maxWidth: 420).transition(.opacity)
-                    }
-                    if let approval = store.snapshot?.approval {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Label("Your approval", systemImage: "hand.raised").font(.headline)
-                            Text(approval.text).font(.footnote).lineLimit(8)
-                            HStack {
-                                Button("Decline") { Task { await store.action("decline", ["text": approval.id]) } }
-                                Spacer()
-                                Button("Allow once") { Task { await store.action("allow", ["text": approval.id]) } }.buttonStyle(.borderedProminent)
-                            }
-                        }.padding(20).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22)).padding(22)
-                    }
-                    if !store.notice.isEmpty { notice(store.notice).padding(.horizontal, 28).padding(.top, 20) }
-                }.frame(maxWidth: 600).frame(maxWidth: .infinity)
-            }.scrollIndicators(.hidden)
-            controls.padding(.horizontal, 28).padding(.top, 16)
-            Button { store.showTranscript = true } label: {
-                Label(store.messages.isEmpty ? "Or write a message" : "View conversation", systemImage: "text.bubble")
-                    .font(.subheadline.weight(.medium)).foregroundStyle(.secondary).frame(minHeight: 54)
-            }.buttonStyle(.plain).padding(.top, 8).padding(.bottom, 8).accessibilityIdentifier("transcript")
+                        Text("hey-boss chat web --copy-link").font(.system(.footnote, design: .monospaced)).textSelection(.enabled).padding(.top, 10)
+                    }.font(.footnote).foregroundStyle(ConversationColors.muted)
+                }.padding(26).frame(maxWidth: 400)
+                    .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
+                    .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(ConversationColors.line) }
+                    .padding(20).frame(maxWidth: .infinity).frame(minHeight: geometry.size.height)
+            }.scrollDismissesKeyboard(.interactively)
         }
     }
-    private var subtitle: String {
-        if store.voiceStarting { return "Opening your microphone and connecting to your Mac." }
-        if store.reconnecting { return "Your microphone is paused while the connection returns." }
-        if !store.voiceOn { return "Bring a question, an idea,\nor just start talking." }
-        if store.snapshot?.muted == true { return "Take a quiet moment.\nUnmute whenever you’re ready." }
-        if store.phase == "recording" { return "Pause naturally when you’re done,\nor tap to send." }
-        return "You can interrupt at any time.\nThis is your space."
+
+    private var header: some View {
+        HStack(spacing: 4) {
+            Image("Brand").resizable().accessibilityHidden(true).frame(width: 28, height: 28).clipShape(RoundedRectangle(cornerRadius: 7)).padding(.trailing, 6)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Hey Boss").font(.system(size: 17, weight: .semibold))
+                Text("Conversations").font(.system(size: 12)).foregroundStyle(ConversationColors.muted)
+            }
+            Spacer(minLength: 0)
+            if !wide { icon("Chats", "sidebar.left") { composerFocused = false; store.showChats = true; Task { await store.history() } } }
+            icon("New conversation", "square.and.pencil") { composerFocused = false; Task { await store.select(nil) } }.disabled(store.busy || !store.connected)
+            icon("Connection settings", "ellipsis") { composerFocused = false; store.showSettings = true }
+        }.padding(.horizontal, 16).padding(.vertical, 4)
+            .background(ConversationColors.surface)
+            .overlay(alignment: .bottom) { Rectangle().fill(ConversationColors.line).frame(height: 0.5) }
     }
-    @ViewBuilder private var controls: some View {
-        if store.voiceOn || store.voiceStarting {
-            HStack(spacing: 24) {
-                VStack(spacing: 8) {
-                    circle(store.snapshot?.muted == true ? "Unmute microphone" : "Mute microphone", store.snapshot?.muted == true ? "mic.slash.fill" : "mic.fill", size: 60) {
-                        Task { await store.action("mute"); store.notice = "" }
-                    }.disabled(store.voiceStarting)
-                    Text(store.snapshot?.muted == true ? "Unmute" : "Mute").font(.caption).foregroundStyle(.secondary)
-                }
-                VStack(spacing: 8) {
-                    Button { Task { await store.stopVoice() } } label: {
-                        Image(systemName: "phone.down.fill").font(.title2).frame(width: 82, height: 64)
-                            .foregroundStyle(Color(red: 0.95, green: 0.49, blue: 0.44))
-                            .background(Color.red.opacity(0.10), in: Capsule())
-                    }.buttonStyle(.plain).accessibilityLabel("End voice").accessibilityIdentifier("endVoice")
-                    Text("End").font(.caption).foregroundStyle(.secondary)
-                }
-                VStack(spacing: 8) {
-                    circle(store.phase == "recording" ? "Send voice message" : store.snapshot?.canPause == true ? "Pause or resume reply" : "Interrupt reply",
-                           store.phase == "recording" ? "arrow.up" : store.snapshot?.paused == true ? "play.fill" : store.snapshot?.canPause == true ? "pause.fill" : "waveform", size: 60) {
-                        Task { await store.action(store.phase == "recording" ? "finish" : store.snapshot?.canPause == true ? "pause" : "interrupt") }
-                    }.disabled(store.voiceStarting || (store.phase != "recording" && store.snapshot?.canPause != true && store.snapshot?.interruptLabel == nil))
-                    Text(store.phase == "recording" ? "Send" : store.snapshot?.paused == true ? "Resume" : store.snapshot?.canPause == true ? "Pause" : "Interrupt")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }.frame(maxWidth: .infinity)
-        } else {
-            Button { store.startVoice() } label: {
-                HStack(spacing: 12) { Image(systemName: "waveform").font(.title3); Text("Start voice").font(.headline) }
-                    .frame(maxWidth: .infinity).padding(.vertical, 22)
-                    .foregroundStyle(background).background(accent, in: Capsule())
-            }.buttonStyle(.plain).disabled(!store.connected || store.busy).opacity(store.connected ? 1 : 0.5).accessibilityIdentifier("startVoice")
-        }
-    }
-    private func circle(_ label: String, _ symbol: String, size: CGFloat = 44, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Image(systemName: symbol).font(.system(size: size == 44 ? 18 : 22, weight: .medium))
-            .frame(width: size, height: size).background(.primary.opacity(0.045), in: Circle()) }
-            .buttonStyle(.plain).accessibilityLabel(label)
-    }
-    private func notice(_ text: String) -> some View {
-        HStack(alignment: .top, spacing: 9) { Image(systemName: "info.circle"); Text(text).fixedSize(horizontal: false, vertical: true) }
-            .font(.footnote).foregroundStyle(.secondary).accessibilityIdentifier("notice")
-    }
-    private var history: some View {
-        NavigationStack {
-            List {
-                Button { Task { await store.select(nil) } } label: { Label("New conversation", systemImage: "plus") }.padding(.vertical, 8)
-                if store.chats.isEmpty {
-                    ContentUnavailableView("Your conversations", systemImage: "bubble.left.and.bubble.right", description: Text("The conversations you start appear here."))
-                }
-                ForEach(store.chats) { chat in
-                    Button { Task { await store.select(chat.id) } } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: chat.id == store.saved.chat ? "waveform.circle.fill" : "bubble.left").foregroundStyle(accent)
-                            Text(chat.title).foregroundStyle(.primary).lineLimit(2)
-                            Spacer()
-                            if chat.id == store.saved.chat { Image(systemName: "checkmark").font(.caption.weight(.semibold)) }
-                        }.padding(.vertical, 10)
-                    }
-                }
-                if store.chatNext != nil { Button("Earlier conversations") { Task { await store.history(more: true) } } }
-                if !store.notice.isEmpty { notice(store.notice) }
-            }.navigationTitle("Conversations").scrollContentBackground(.hidden).background(background)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showChats = false } } }
-                .refreshable { await store.history() }
-        }.presentationDragIndicator(.visible)
-    }
-    private var transcript: some View {
-        NavigationStack {
-            ScrollViewReader { proxy in
+
+    private var timeline: some View {
+        ScrollViewReader { proxy in
+            GeometryReader { geometry in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 28) {
-                        if store.messages.isEmpty { ContentUnavailableView("A fresh conversation", systemImage: "text.bubble", description: Text("Speak your mind, or write your first message.")) }
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        if store.messages.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && !store.voiceOn && !store.voiceStarting {
+                            VStack(spacing: 12) {
+                                Image(systemName: "waveform").font(.system(size: 32)).foregroundStyle(ConversationColors.accent)
+                                Text(store.snapshot?.heading ?? "Start a conversation").font(.system(size: 21, weight: .semibold))
+                                if let hint = store.snapshot?.hint, !hint.isEmpty { Text(hint).font(.system(size: 13)).foregroundStyle(ConversationColors.muted) }
+                            }.multilineTextAlignment(.center).frame(maxWidth: .infinity).frame(minHeight: max(0, geometry.size.height - 49))
+                        }
                         ForEach(store.messages) { message in
-                            VStack(alignment: .leading, spacing: 9) {
-                                Text(message.speaker == "You" ? "YOU" : "HEY BOSS").font(.caption2.weight(.semibold)).tracking(2).foregroundStyle(.secondary)
-                                Text(message.content).font(.body).lineSpacing(5).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                            }.padding(message.speaker == "You" ? 18 : 0)
-                                .background(message.speaker == "You" ? accent.opacity(0.07) : .clear, in: RoundedRectangle(cornerRadius: 20))
+                            HStack(alignment: .top, spacing: 0) {
+                                if message.speaker == "You" { Spacer(minLength: geometry.size.width * 0.16) }
+                                if message.speaker == "You" {
+                                    Text(message.text ?? "").font(.system(size: messageSize)).lineSpacing(4).textSelection(.enabled)
+                                        .padding(.horizontal, 12).padding(.vertical, 9)
+                                        .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+                                } else {
+                                    ConversationMessage(text: message.text ?? "")
+                                }
+                                if message.speaker != "You" { Spacer(minLength: 0) }
+                            }
                         }
                         ForEach(store.saved.outbox.filter { $0.chat == store.saved.chat }) { item in
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(item.text).font(.body)
-                                Label("Saved on this iPhone · waiting to send", systemImage: "clock").font(.caption).foregroundStyle(.secondary)
-                            }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 20))
+                            VStack(alignment: .trailing, spacing: 6) {
+                                Text(item.text).font(.system(size: 16)).padding(.horizontal, 12).padding(.vertical, 9)
+                                    .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+                                Label("Waiting to send", systemImage: "clock").font(.caption).foregroundStyle(ConversationColors.muted)
+                            }.frame(maxWidth: .infinity, alignment: .trailing)
                         }
                         ForEach(store.snapshot?.queue ?? []) { item in
-                            VStack(alignment: .leading, spacing: 8) { Text(item.text); Label("Queued on your Mac", systemImage: "clock").font(.caption).foregroundStyle(.secondary) }
+                            VStack(alignment: .trailing, spacing: 6) { Text(item.text); Label("Queued", systemImage: "clock").font(.caption).foregroundStyle(ConversationColors.muted) }
+                                .frame(maxWidth: .infinity, alignment: .trailing)
                         }
                         Color.clear.frame(height: 1).id("bottom")
-                    }.padding(24)
-                }.onAppear { proxy.scrollTo("bottom") }
-                    .scrollDismissesKeyboard(.interactively)
-                    .onScrollGeometryChange(for: Bool.self) { geometry in geometry.contentSize.height - geometry.visibleRect.maxY < 80 } action: { _, latest in atLatestMessage = latest }
-                    .onChange(of: store.messages.count) { _, _ in
-                        if atLatestMessage { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) } }
+                    }.padding(.horizontal, 20).padding(.vertical, 16).frame(maxWidth: 768).frame(maxWidth: .infinity)
+                }.scrollDismissesKeyboard(.interactively)
+                    .onScrollGeometryChange(for: Bool.self) { $0.contentSize.height - $0.visibleRect.maxY < 80 } action: { _, latest in atLatestMessage = latest }
+                    .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+                    .onChange(of: store.messages.count + store.saved.outbox.count) { _, _ in
+                        if atLatestMessage { proxy.scrollTo("bottom", anchor: .bottom) }
                     }
-                    .safeAreaInset(edge: .bottom) {
-                        HStack(alignment: .bottom, spacing: 12) {
-                            TextField("Message Hey Boss…", text: $store.draft, axis: .vertical).lineLimit(1...6).padding(14).focused($composerFocused).accessibilityIdentifier("message")
-                            Button { composerFocused = false; Task { await store.send() } } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 36)).padding(7) }
-                                .disabled(store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.saved.chat == nil).accessibilityLabel("Send message")
-                        }.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26)).padding(.horizontal, 18).padding(.vertical, 10)
+                    .onChange(of: store.snapshot?.revision) { _, _ in
+                        if atLatestMessage { proxy.scrollTo("bottom", anchor: .bottom) }
                     }
-            }.background(background).navigationTitle("Conversation").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showTranscript = false } } }
-        }.presentationDragIndicator(.visible)
+                    .onChange(of: store.saved.chat) { _, _ in atLatestMessage = true; proxy.scrollTo("bottom", anchor: .bottom) }
+                    .overlay(alignment: .bottom) {
+                        if !atLatestMessage {
+                            Button("Back to latest") { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { proxy.scrollTo("bottom", anchor: .bottom) } }
+                                .font(.footnote).padding(12).background(ConversationColors.solid, in: RoundedRectangle(cornerRadius: 9)).padding(8)
+                        }
+                    }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) { composer }
+        }
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let approval = store.snapshot?.approval {
+                ScrollView { Text(approval.text).font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 160)
+                HStack {
+                    Button("Decline") { Task { await store.action("decline", ["text": approval.id]) } }.frame(minHeight: 44)
+                    Spacer()
+                    Button("Allow once") { Task { await store.action("allow", ["text": approval.id]) } }.buttonStyle(.borderedProminent)
+                }
+                Divider()
+            }
+            if !store.notice.isEmpty { notice(store.notice) }
+            TextField("Message", text: $store.draft, prompt: Text(store.snapshot?.placeholder ?? "Message Hey Boss…").foregroundStyle(ConversationColors.muted), axis: .vertical)
+                .font(.body).lineLimit(1...6).frame(minHeight: 36, alignment: .topLeading).focused($composerFocused).accessibilityIdentifier("message")
+            HStack(spacing: 0) {
+                if store.voiceOn || store.voiceStarting {
+                    VoiceIndicator(store: store)
+                    Spacer(minLength: 0)
+                    icon(store.snapshot?.muted == true ? "Unmute microphone" : "Mute microphone", store.snapshot?.muted == true ? "mic.slash" : "mic") { Task { await store.action("mute") } }
+                        .foregroundStyle(store.snapshot?.muted == true ? ConversationColors.danger : ConversationColors.muted).disabled(store.voiceStarting)
+                    if store.phase == "recording" {
+                        icon("Send voice message", "arrow.up") { Task { await store.action("finish") } }
+                    } else if store.snapshot?.canPause == true {
+                        icon(store.snapshot?.paused == true ? "Resume reply" : "Pause reply", store.snapshot?.paused == true ? "play" : "pause") { Task { await store.action("pause") } }
+                    }
+                    if store.snapshot?.interruptLabel != nil || store.snapshot?.voice.interrupt == true || store.snapshot?.canCancel == true {
+                        Menu {
+                            if store.snapshot?.interruptLabel != nil || store.snapshot?.voice.interrupt == true {
+                                Button("Speak now", systemImage: "mic") { Task { await store.action("interrupt") } }
+                            }
+                            if store.snapshot?.canCancel == true {
+                                Button("Stop reply", systemImage: "stop") { Task { await store.action("cancel") } }
+                            }
+                        } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }.accessibilityLabel("Reply controls")
+                    }
+                    icon("End voice", "xmark") { Task { await store.stopVoice() } }.accessibilityIdentifier("endVoice")
+                } else {
+                    icon("Start voice", "waveform") { composerFocused = false; store.startVoice() }
+                        .disabled(!store.connected || store.busy).accessibilityIdentifier("startVoice")
+                    Spacer(minLength: 0)
+                    if !store.connected { Text("Reconnecting").font(.caption).foregroundStyle(ConversationColors.muted) }
+                }
+                if !store.voiceOn && store.snapshot?.canCancel == true {
+                    icon("Stop reply", "stop") { Task { await store.action("cancel") } }
+                }
+                Button { Task { await store.send() } } label: {
+                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 27)).frame(width: 44, height: 44)
+                }.buttonStyle(ConversationButtonStyle()).foregroundStyle(ConversationColors.text)
+                    .disabled(store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.saved.chat == nil).accessibilityLabel("Send message")
+            }.foregroundStyle(ConversationColors.muted).padding(.horizontal, -6)
+        }.padding(.horizontal, 14).padding(.top, 14).padding(.bottom, 8)
+            .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
+            .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(composerFocused ? ConversationColors.accent.opacity(0.35) : ConversationColors.line) }
+            .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 10).frame(maxWidth: 768).frame(maxWidth: .infinity)
+    }
+
+    private var history: some View {
+        VStack(spacing: 0) {
+            HStack { Text("Chats").font(.headline); Spacer(); if !wide { Button("Done") { store.showChats = false }.frame(minHeight: 44) } }.padding(.horizontal, 20).padding(.vertical, 6)
+            Button { Task { await store.select(nil) } } label: { Label("New chat", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: 44) }.padding(.horizontal, 20)
+            List {
+                ForEach(store.chats) { chat in
+                    Button { store.showChats = false; if chat.id != store.saved.chat { Task { await store.select(chat.id) } } } label: {
+                        HStack {
+                            Text(chat.title).lineLimit(2).foregroundStyle(ConversationColors.text)
+                            Spacer(minLength: 4)
+                            if chat.id == store.saved.chat { Circle().fill(ConversationColors.accent).frame(width: 6, height: 6) }
+                        }.frame(minHeight: 44)
+                    }.listRowBackground(chat.id == store.saved.chat ? ConversationColors.accentSoft : .clear).listRowSeparator(.hidden)
+                }
+                if store.chatNext != nil { Button("More chats") { Task { await store.history(more: true) } }.listRowBackground(Color.clear) }
+            }.listStyle(.plain).scrollContentBackground(.hidden).refreshable { await store.history() }
+        }.background(ConversationColors.solid).accessibilityIdentifier("chatDrawer")
+    }
+
+    private func icon(_ label: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: symbol).font(.system(size: 19, weight: .regular)).frame(width: 44, height: 44) }
+            .buttonStyle(ConversationButtonStyle()).accessibilityLabel(label)
+    }
+    private func notice(_ text: String) -> some View {
+        Text(text).font(.footnote).foregroundStyle(ConversationColors.danger).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("notice")
     }
     private var settings: some View {
         NavigationStack {
             Form {
-                Section("Connected Mac") {
-                    Label(store.transport?.connection.origin.host ?? "Your Mac", systemImage: "laptopcomputer")
-                    LabeledContent("Connection", value: store.connected ? store.transport?.route ?? "Wi-Fi" : "Reconnecting")
-                    LabeledContent("Private tunnel", value: store.transport?.connection.remote == nil ? "Not configured" : "Ready")
-                    if !store.remoteNotice.isEmpty { Text(store.remoteNotice).font(.footnote).foregroundStyle(.secondary) }
-                    Button("Check remote access") { Task { await store.setupRemote() } }
-                }
                 if let snapshot = store.snapshot, !snapshot.models.isEmpty {
-                    Section("Conversation") {
+                    Section {
                         Picker("Model", selection: Binding(get: { store.snapshot?.model ?? "" }, set: { model in Task { await store.action("model", ["text": model]) } })) {
                             ForEach(snapshot.models) { model in Text(model.name).tag(model.id) }
                         }.disabled(!snapshot.canSelectModel)
-                    }
+                    }.listRowBackground(ConversationColors.solid)
                 }
-                Section {
-                    Label("Your microphone is on only during voice.", systemImage: "mic")
-                    Label("Credentials stay in this iPhone’s Keychain.", systemImage: "lock.shield")
-                }.font(.footnote).foregroundStyle(.secondary)
-                Section {
-                    Button("Disconnect this iPhone", role: .destructive) { forget = true }
-                } footer: { Text("With a free Apple account, reconnect to your Mac and reinstall every 7 days. Reinstall over the existing app to keep your connection and drafts.") }
-            }.navigationTitle("Connection").navigationBarTitleDisplayMode(.inline)
+                Section("Connection") {
+                    Label(store.transport?.connection.origin.host ?? "Your Mac", systemImage: "laptopcomputer")
+                    LabeledContent("Connection") { Text(store.connected ? store.transport?.route ?? "Wi-Fi" : "Reconnecting").accessibilityIdentifier("connectionRoute") }
+                    LabeledContent("Private tunnel", value: store.transport?.connection.remote == nil ? "Not configured" : "Ready")
+                    if !store.remoteNotice.isEmpty && store.transport?.connection.remote == nil { Text(store.remoteNotice).font(.footnote).foregroundStyle(ConversationColors.muted) }
+                    Button("Check remote access") { Task { await store.setupRemote() } }
+                }.listRowBackground(ConversationColors.solid)
+                Section { Button("Disconnect this iPhone", role: .destructive) { forget = true } }.listRowBackground(ConversationColors.solid)
+            }.scrollContentBackground(.hidden).background(ConversationColors.background)
+                .navigationTitle("Conversation settings").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showSettings = false } } }
                 .confirmationDialog("Disconnect this iPhone?", isPresented: $forget, titleVisibility: .visible) {
                     Button("Disconnect", role: .destructive) { Task { await store.disconnect() } }
-                } message: { Text("This removes the saved connection and unsent messages from this iPhone. Your Mac’s conversations stay saved.") }
+                } message: { Text("This removes the saved connection and unsent messages from this iPhone.") }
         }.presentationDragIndicator(.visible)
     }
 }
 
-struct VoiceMark: View {
-    var active: Bool
-    var level: Float
-    var accent: Color
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+private struct ConversationButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.contentShape(Rectangle()).background(configuration.isPressed ? ConversationColors.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 9)).opacity(enabled ? 1 : 0.35)
+    }
+}
+
+private struct VoiceIndicator: View {
+    var store: ConversationStore
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !active || reduceMotion)) { context in
-            let time = active && !reduceMotion ? context.date.timeIntervalSinceReferenceDate : 0
-            ZStack {
-                Circle().fill(RadialGradient(colors: [accent.opacity(0.12), accent.opacity(0.025), .clear], center: .center, startRadius: 25, endRadius: 125)).frame(width: 250, height: 250)
-                Circle().strokeBorder(accent.opacity(0.08), lineWidth: 1).frame(width: 174, height: 174)
-                Circle().fill(accent.opacity(0.055)).frame(width: 140, height: 140)
-                HStack(spacing: 7) {
-                    ForEach(0..<7) { index in
-                        let center = 1 - abs(Double(index) - 3) / 4
-                        let motion = active ? (sin(time * 3.2 + Double(index) * 0.8) + 1) * 9 + Double(level) * 36 : 0
-                        Capsule().fill(accent.opacity(0.65 + center * 0.35))
-                            .frame(width: 6, height: 14 + center * 35 + motion * center)
-                    }
-                }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }.accessibilityHidden(true)
+        HStack(spacing: 6) {
+            if store.voiceStarting { ProgressView().controlSize(.small) }
+            else { Image(systemName: store.snapshot?.muted == true ? "mic.slash" : store.phase == "speaking" ? "speaker.wave.2" : "waveform").font(.system(size: 18)) }
+            Text(store.voiceTitle).font(.system(size: 12)).lineLimit(1)
+        }.foregroundStyle(store.reconnecting || store.snapshot?.muted == true ? ConversationColors.muted : ConversationColors.active)
+            .frame(minHeight: 44).padding(.horizontal, 6).accessibilityIdentifier("voiceTitle")
     }
 }

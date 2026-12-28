@@ -13,6 +13,7 @@
 		84D32C2A830EC4DAF4AC9A2A /* HeyConversationApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCB8ED5554E048DC907B864A /* HeyConversationApp.swift */; };
 		8932FBD1045D3F8B9CA90723 /* VoiceAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F1128703FB107A9FAA0385B /* VoiceAudio.swift */; };
 		A7CA939C4D5EC4F629AC3CDA /* fixture.mjs in Resources */ = {isa = PBXBuildFile; fileRef = C0B64F4A57EDDE554003033F /* fixture.mjs */; };
+		B519A24729E2F6428659680E /* ConversationMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B8B6B19BDE862731E09C247 /* ConversationMessage.swift */; };
 		D59C8C774BE25D449C1AA487 /* Connection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 76D18B83E4B65E317D91AC07 /* Connection.swift */; };
 		E19B1CA20B5A4A6E66F5B24A /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 0D152081064ABD7FB3ADDBCF /* Assets.xcassets */; };
 		F798243AF87D507DC091F923 /* ProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 080F8898795B58C7F9B36E08 /* ProtocolTests.swift */; };
@@ -39,6 +40,7 @@
 		080F8898795B58C7F9B36E08 /* ProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtocolTests.swift; sourceTree = "<group>"; };
 		088D50A937736000357F46E9 /* HeyConversation.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = HeyConversation.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		0D152081064ABD7FB3ADDBCF /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		1B8B6B19BDE862731E09C247 /* ConversationMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationMessage.swift; sourceTree = "<group>"; };
 		2AFE96EECE57DA22535F6D16 /* HeyConversationTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = HeyConversationTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		6F1128703FB107A9FAA0385B /* VoiceAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceAudio.swift; sourceTree = "<group>"; };
 		76D18B83E4B65E317D91AC07 /* Connection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Connection.swift; sourceTree = "<group>"; };
@@ -65,6 +67,7 @@
 			isa = PBXGroup;
 			children = (
 				76D18B83E4B65E317D91AC07 /* Connection.swift */,
+				1B8B6B19BDE862731E09C247 /* ConversationMessage.swift */,
 				C41CE05F72EE1D6C4E26C3D5 /* ConversationStore.swift */,
 				DCB8ED5554E048DC907B864A /* HeyConversationApp.swift */,
 				7A8AA5E00D1A1ED8B8343FBF /* NativeTunnel.swift */,
@@ -251,6 +254,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				D59C8C774BE25D449C1AA487 /* Connection.swift in Sources */,
+				B519A24729E2F6428659680E /* ConversationMessage.swift in Sources */,
 				3D93052D22131D12BB38AB6F /* ConversationStore.swift in Sources */,
 				84D32C2A830EC4DAF4AC9A2A /* HeyConversationApp.swift in Sources */,
 				4480C6727EAAEE3F72B60348 /* NativeTunnel.swift in Sources */,
@@ -379,6 +383,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = HeyConversation.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -425,6 +430,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = HeyConversation.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
