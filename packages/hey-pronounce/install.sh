@@ -30,10 +30,3 @@ binary=$(cargo metadata --no-deps --format-version 1 | ruby -rjson -e 'puts JSON
 install -m 755 "$binary/release/hey-pronounce" "$HOME/.local/bin/hey-pronounce.new"
 mv "$HOME/.local/bin/hey-pronounce.new" "$HOME/.local/bin/hey-pronounce"
 printf 'Installed %s\n' "$HOME/.local/bin/hey-pronounce"
-
-skill="$HOME/.agents/skills/pronounce"
-mkdir -p "$skill/agents" "$skill/references"
-cp ../../skills/pronounce/SKILL.md "$skill/"
-cp ../../skills/pronounce/agents/openai.yaml "$skill/agents/"
-cp ../../skills/pronounce/references/rolling-feedback.md "$skill/references/"
-printf 'Installed %s\n' "$skill"
