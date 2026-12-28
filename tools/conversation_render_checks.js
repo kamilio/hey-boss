@@ -3,6 +3,12 @@ async (page,fixture)=>{
   const origin=new URL(page.url()).origin,chat='10000000-0000-4000-8000-000000000000';
   const messages=Array.from({length:50},(_,i)=>i%2 ? {speaker:'Hey Boss',html:'<h3>Result '+i+'</h3><p>A complete response with <strong>useful detail</strong>, a link and several lines to read.</p><pre><code>const result = await conversation.refresh();</code></pre>'} : {speaker:'You',text:'Explain the next step for conversation '+i+'.'});
   Object.assign(fixture,{chat,revision:1,messages:new Map([[chat,messages]]),chats:Array.from({length:30},(_,i)=>({id:i?String(i):chat,title:'Conversation '+i}))});
+  // The first API call always needs transport. Discover it before app.js can execute.
+  const transport=page.waitForRequest('**/transport.js',{timeout:5000});
+  await page.route('**/app.js',async route=>{
+    try { await transport; } finally { await route.continue(); }
+  },{times:1});
+  await Promise.all([page.reload(),transport]);
   const results={};
   for(const [layout,viewport] of [['phone',{width:390,height:844}],['desktop',{width:1440,height:900}]]) {
     const cold=[],cached=[];
