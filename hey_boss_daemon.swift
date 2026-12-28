@@ -7867,7 +7867,7 @@ enum ConversationPronunciation {
         let settings = data.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String:Any] }
         let name = settings?["voice"] as? String ?? "Samantha"
         // say qualifies multilingual names ("Eddy (English (US))"); AVSpeech uses "Eddy".
-        let nativeName = name.components(separatedBy: " (").first ?? name
+        let nativeName = name == "Pocket Cosette" ? "Samantha" : name.components(separatedBy: " (").first ?? name
         return AVSpeechSynthesisVoice.speechVoices().first { $0.name == nativeName && $0.language == "en-US" } ?? AVSpeechSynthesisVoice(language: "en-US")
     }
     static func transcribing(_ chat: UUID, _ active: Bool) {
@@ -8400,10 +8400,12 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
                 }
             }
         }
-        if passage.pronunciation, pronunciationReader == nil,
-           let data = try? Data(contentsOf: ConversationPronunciation.root.appendingPathComponent("config.json")),
-           let settings = (try? JSONSerialization.jsonObject(with: data)) as? [String:Any], settings["voice"] as? String == "Pocket Cosette" {
-            pronunciationReader = ReaderVoice(voice: ConversationPronunciation.root.appendingPathComponent("cosette.safetensors").path)
+        if passage.pronunciation {
+            let data = try? Data(contentsOf: ConversationPronunciation.root.appendingPathComponent("config.json"))
+            let settings = data.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String:Any] }
+            if settings?["voice"] as? String == "Pocket Cosette" {
+                if pronunciationReader == nil { pronunciationReader = ReaderVoice(voice: ConversationPronunciation.root.appendingPathComponent("cosette.safetensors").path) }
+            } else { pronunciationReader?.stop(); pronunciationReader = nil }
         }
         if let readerVoice = passage.pronunciation ? pronunciationReader : readerVoice {
             readerVoice.generate(passage.utterance.speechString, audio: { [weak self] buffer, words, final in
