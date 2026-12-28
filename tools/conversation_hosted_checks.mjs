@@ -42,6 +42,7 @@ try{
       if(req.headers.authorization!=='Bearer private-hosted-device-token'){res.writeHead(403).end();return;}
       assert.equal(req.url,'/api');
       const request=JSON.parse(body),result={status:'ok'};
+      if(request.action==='exchange')result.input=request.input;
       if(request.action==='delayed')await new Promise(resolve=>delayed.push(resolve));
       if(request.action==='list')result.chats=[{id:chat,title:'Private hosted agent'}];
       if(request.action==='state')Object.assign(result,{chat,queuedSend:true,canSend:true,voice:{phase:'idle',detail:'Voice off'},start:0,end:messages.length,revision:accepted.size+1,messages,tools:[],visuals:[],heading:'Private hosted agent'});
@@ -149,9 +150,9 @@ try{
         try {
           // Three 80 ms duplex frames encoded as base64 per voice exchange.
           for(let i=0;i<15;i++){
-            const body=String(i).padEnd(20480,'x');
-            const reply=await client.request('/echo',{method:'POST',body});
-            if(await reply.text()!==body)throw Error('Mixed or incomplete TLS responses');
+            const body=JSON.stringify({action:'exchange',input:i+1,pcm:'x'.repeat(20480)});
+            const reply=await client.request('/api',{method:'POST',body,headers:{Authorization:'Bearer '+profile.token,'Content-Type':'application/json'}});
+            if((await reply.json()).input!==i+1)throw Error('Mixed or incomplete TLS responses');
           }
           const sequential=opened;
           const abort=new AbortController();
