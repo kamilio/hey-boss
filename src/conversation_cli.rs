@@ -133,6 +133,9 @@ pub enum Chats {
         /// Enroll this browser's public key and copy its private profile to the clipboard.
         #[arg(long, conflicts_with_all = ["install", "pairing_code", "copy_link", "tunnel_config", "export_site"])]
         pair_browser: Option<String>,
+        /// Revoke a browser public key and remove its router peer permanently.
+        #[arg(long, conflicts_with_all = ["install", "pairing_code", "copy_link", "tunnel_config", "export_site", "pair_browser"])]
+        revoke_browser: Option<String>,
     },
     /// Show one page, newest first.
     List {
@@ -177,6 +180,7 @@ impl Chats {
                 tunnel_config,
                 export_site,
                 pair_browser,
+                revoke_browser,
             } => {
                 return web::run(
                     *install,
@@ -185,6 +189,7 @@ impl Chats {
                     tunnel_config.as_deref(),
                     export_site.as_deref(),
                     pair_browser.as_deref(),
+                    revoke_browser.as_deref(),
                 );
             }
             Self::List {

@@ -490,6 +490,8 @@ and one IPv4 subnet (/16–/30) on `wg0` (set `interface` if yours differs).
 The Mac allocates unused addresses and installs each browser's public key;
 private keys stay in that browser. Keep this interface's phone addresses managed
 by Conversations; the Mac restores its registered peers after router reboots.
+Revoke a lost browser with `hey-boss chat web --revoke-browser PUBLIC_KEY`;
+its credential stops working immediately and its peer stays revoked across restarts.
 The [WSS bridge](packages/hey-tunnel/README.md#configure) must allow the local
 website's exact origin, such as `https://my-mac.local:4785`. Router forwarding,
 firewall rules, and return routes must allow its phone subnet to reach the Mac's

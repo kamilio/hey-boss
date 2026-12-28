@@ -275,18 +275,27 @@ fn handle(
     let pair = req.url() == "/pair";
     let local = field("Origin").eq_ignore_ascii_case(&format!("https://{host}"));
     let enroll = req.url() == "/enroll";
-    let paired = local
-        && field("Cookie")
-            .split(';')
-            .any(|s| s.trim().strip_prefix("__Host-conversations=") == Some(key));
+    let cookie = field("Cookie")
+        .split(';')
+        .find_map(|s| s.trim().strip_prefix("__Host-conversations="))
+        .unwrap_or("")
+        .to_owned();
+    let paired = local && cookie == key;
     let bearer = field("Authorization")
         .strip_prefix("Bearer ")
         .unwrap_or("")
         .to_owned();
     let website =
         req.url() == "/api" && enrollment.is_some_and(|e| e.website_origin(field("Origin")));
-    let authenticated =
-        paired || ((local || website) && enrollment.is_some_and(|e| e.authenticated(&bearer)));
+    let credential = if !bearer.is_empty() {
+        bearer.as_str()
+    } else if local {
+        cookie.as_str()
+    } else {
+        ""
+    };
+    let device = (local || website) && enrollment.is_some_and(|e| e.authenticated(credential));
+    let authenticated = (paired && bearer.is_empty()) || device;
     if (!local && !website) || (!pair && !authenticated) {
         return reply(req, 403, "text/plain", vec![], None, None);
     }
@@ -333,7 +342,7 @@ fn handle(
         let Some(public_key) = p["public_key"].as_str() else {
             return reply(req, 400, "text/plain", vec![], None, None);
         };
-        if !paired && !enrollment.owns(&bearer, public_key) {
+        if !paired && !enrollment.owns(credential, public_key) {
             return reply(req, 403, "text/plain", vec![], None, None);
         }
         return match enrollment.enroll(public_key) {
@@ -342,8 +351,11 @@ fn handle(
                 200,
                 "application/json",
                 serde_json::to_vec(&profile)?,
+                profile["token"].as_str(),
                 None,
-                None,
+            ),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => reply(
+                req, 403, "application/json", br#"{"error":"This browser has been revoked."}"#.to_vec(), None, None
             ),
             Err(error) => {
                 eprintln!("Phone enrollment: {error}");
@@ -380,7 +392,14 @@ fn handle(
             data = serde_json::to_vec(&result)?;
         }
     }
-    reply(req, 200, "application/json", data, None, None)
+    reply(
+        req,
+        200,
+        "application/json",
+        data,
+        (local && device).then_some(credential),
+        None,
+    )
 }
 pub(super) fn run(
     install: bool,
@@ -389,6 +408,7 @@ pub(super) fn run(
     tunnel_config: Option<&Path>,
     export_site: Option<&Path>,
     pair_browser: Option<&str>,
+    revoke_browser: Option<&str>,
 ) -> io::Result<()> {
     if let Some(directory) = export_site {
         self::export_site(directory)?;
@@ -422,9 +442,18 @@ pub(super) fn run(
     let state = Path::new(state.trim());
     let web = state.join("conversation-web");
     if let Some(source) = tunnel_config {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let config = enrollment::Config::read(source)?;
         fs::create_dir_all(&web)?;
-        fs::write(web.join("router.json"), serde_json::to_vec_pretty(&config)?)?;
+        let path = web.join("router.json");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(&serde_json::to_vec_pretty(&config)?)?;
         println!(
             "Router settings saved. Restart the Conversations web service, then sign in at the local HTTPS address to enroll each phone automatically."
         );
@@ -452,6 +481,14 @@ pub(super) fn run(
         return Ok(());
     }
     let enrollment = enrollment::Enrollment::open(&web, host.trim())?;
+    if let Some(public_key) = revoke_browser {
+        enrollment
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Configure the WireGuard router first"))?
+            .revoke(public_key)?;
+        println!("Browser access revoked and router peer removed.");
+        return Ok(());
+    }
     if let Some(public_key) = pair_browser {
         let enrollment = enrollment.as_ref().ok_or_else(|| {
             io::Error::other("Configure the WireGuard router with --tunnel-config first")
