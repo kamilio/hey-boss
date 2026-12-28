@@ -15,6 +15,8 @@ Change prompts only when the user explicitly requests a prompt change; task or q
 
 ## Notifications and questions
 
+Use `--page` only when specifically requested by the user. Otherwise paging is off limits.
+
 Use `hey-boss notif ask --sync` to wait, or `hey-boss notif ask --async` then `hey-boss notif wait TASK_ID`. Cancellation is never approval; do not automatically re-ask. Remote `pending` does not confirm delivery.
 
 Add `--issue NUMBER` to link the current project's issue; use
