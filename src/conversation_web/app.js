@@ -10,6 +10,7 @@ let connected = null, sending = false;
 let stopping = null;
 let listing = false;
 let choosingModel = false;
+let failedRequests=0, releaseCheck, releaseChecked=0, pendingRelease, waitingRelease=false, releasePreparing=false, releasePreparationTimer, route='Wi-Fi';
 function modelSettings() {
   const models = snapshot?.models || [], picker = $('model');
   if(picker.dataset.models !== JSON.stringify(models)) {
@@ -91,6 +92,7 @@ function queued() {
 }
 function connection() {
   modelSettings();
+  text($('connectionRoute'),connected ? route : 'Reconnecting');
   text($('connection'), voice?.interrupted ? 'Audio paused · tap voice to resume.' : voice?.disconnected ? 'Disconnected · voice paused. Reconnecting automatically…' : connected ? '' : connected===null ? 'Connecting to your Mac…' : 'Offline · messages stay on this device until your Mac reconnects.');
   if(voice?.disconnected) {
     text($('status'),voice.interrupted ? 'Paused' : 'Disconnected'); text($('voice-label'),'End voice');
@@ -98,7 +100,7 @@ function connection() {
     $('end').hidden=false;
   }
   for(const id of ['mute','pause','interrupt']) $(id).disabled=!!voice?.disconnected;
-  $('talk').disabled = !!starting || (voice ? !voice.interrupted && (voice.disconnected || snapshot?.voice.phase!=='recording') : !connected || (!!snapshot && snapshot.voice.phase!=='idle'));
+  $('talk').disabled = releasePreparing || !!starting || (voice ? !voice.interrupted && (voice.disconnected || snapshot?.voice.phase!=='recording') : !connected || (!!snapshot && snapshot.voice.phase!=='idle'));
   if(starting) { $('talk').dataset.phase='starting'; $('talk').ariaLabel='Starting voice'; }
   if(!connected && !voice) text($('status'),connected===null ? 'Connecting…' : 'Offline');
   $('fresh').disabled = !connected; $('history').disabled = !connected;
@@ -200,7 +202,10 @@ function notice(e, polling = false) {
 }
 async function api(action, fields = {}) {
   const unavailable = message => {
-    connected=false; connection();
+    failedRequests++;
+    connected=false;
+    connection();
+    if(failedRequests>=3){$('connectionHelp').hidden=false;void checkRelease();}
     return Object.assign(Error(message),{retryable:true});
   };
   let res;
@@ -251,6 +256,7 @@ async function refresh() {
     if (before!=null) { before=null; rendered=null; chat=s.chat; return refresh(); }
   }
   const wasConnected = connected;
+  failedRequests=0;$('connectionHelp').hidden=true;
   connected=true;
   const previous = snapshot;
   if(!chat) {
@@ -534,6 +540,7 @@ async function pump(v) {
   }
 }
 async function start() {
+  if(releasePreparing)return;
   if (starting || voice || !chat) return;
   const selected = chat;
   $('notice').textContent = '';
@@ -799,7 +806,7 @@ function leave() {
 }
 addEventListener('pagehide',leave);
 addEventListener('offline',()=>{connected=false;disconnect(voice);connection();outbox();});
-addEventListener('online',()=>{if(voice)pump(voice);void refresh().catch(e=>notice(e,true));});
+addEventListener('online',()=>{if(voice)pump(voice);void refresh().catch(e=>notice(e,true));void checkRelease(true);});
 addEventListener('storage',e=>{if(e.key===filesKey(chat))renderAttachments();outbox();void flushQueue();});
 try {
   stopping=sessionStorage.getItem('conversation-voice');
@@ -807,19 +814,89 @@ try {
   $('draft').value=localStorage.getItem(draftKey(chat)) || '';
   renderAttachments();connection(); outbox();
 } catch { notice(Error('Could not read saved messages on this device.')); }
+function workerRequest(worker,type,timeout=35000) {
+  return new Promise((resolve,reject)=>{
+    const channel=new MessageChannel();
+    const timer=setTimeout(()=>{channel.port1.close();reject(Error('App refresh timed out'));},timeout);
+    channel.port1.onmessage=event=>{
+      clearTimeout(timer);channel.port1.close();
+      event.data?.error?reject(Error(event.data.error)):resolve(event.data);
+    };
+    worker.postMessage({type},[channel.port2]);
+  });
+}
+function releaseSafe() {return !voice && !starting && !stopping && !sending && !addingFiles && !choosingModel && !$('pair').open;}
+function reloadRelease(revision) {
+  pendingRelease=revision;
+  if(!releaseSafe())return;
+  try {
+    if(sessionStorage.getItem('conversation-reloaded-release')===revision){pendingRelease=null;releasePreparing=false;connection();return;}
+    saveDraft();
+    sessionStorage.setItem('conversation-reloaded-release',revision);
+    location.reload();
+  } catch {releasePreparing=false;connection();}
+}
+async function checkRelease(force=false) {
+  if(releaseCheck || (!force && Date.now()-releaseChecked<30000))return releaseCheck;
+  releaseChecked=Date.now();
+  return releaseCheck=(async()=>{
+    const response=await fetch('/release.json',{cache:'no-store',signal:AbortSignal.timeout(4000)});
+    if(!response.ok)return;
+    const latest=await response.json();
+    if(typeof latest.revision!=='string' || !Array.isArray(latest.assets))return;
+    if(!('serviceWorker' in navigator))return;
+    const registration=await navigator.serviceWorker.getRegistration();
+    if(!registration?.active)return;
+    const installed=await workerRequest(registration.active,'release-status',3000).catch(()=>({}));
+    waitingRelease=installed.revision!==latest.revision || !!registration.waiting;
+    if(installed.revision!==latest.revision) {
+      await Promise.race([registration.update(),new Promise((_,reject)=>setTimeout(()=>reject(Error('App update timed out')),25000))]);
+      if(registration.installing)await new Promise((resolve,reject)=>{
+        const worker=registration.installing;
+        const timer=setTimeout(()=>finish(Error('App download timed out')),25000);
+        const finish=error=>{clearTimeout(timer);worker.removeEventListener('statechange',changed);error?reject(error):resolve();};
+        const changed=()=>{if(worker.state==='installed')finish();else if(worker.state==='redundant')finish(Error('App download incomplete'));};
+        worker.addEventListener('statechange',changed);changed();
+      });
+    } else if((!installed.complete || failedRequests>=3) && releaseSafe() && sessionStorage.getItem('conversation-repaired-release')!==latest.revision) {
+      await workerRequest(registration.active,'repair-release');
+      sessionStorage.setItem('conversation-repaired-release',latest.revision);
+      reloadRelease(latest.revision);
+      return;
+    }
+    if(registration.waiting)await workerRequest(registration.waiting,'activate-release',5000);
+  })().catch(()=>{}).finally(()=>{releaseCheck=null;});
+}
+if('serviceWorker' in navigator) {
+  let controlled=!!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('message',event=>{
+    if(event.data?.type==='prepare-release') {
+      const ready=releaseSafe();
+      if(ready){
+        releasePreparing=true;connection();clearTimeout(releasePreparationTimer);
+        releasePreparationTimer=setTimeout(()=>{releasePreparing=false;connection();},6000);
+      }
+      event.ports[0]?.postMessage(ready);
+    } else if(event.data?.type==='release-deferred') {clearTimeout(releasePreparationTimer);releasePreparing=false;connection();}
+  });
+  navigator.serviceWorker.addEventListener('controllerchange',async()=>{
+    const wasControlled=controlled;controlled=!!navigator.serviceWorker.controller;
+    if(!wasControlled || !controlled)return;
+    try {reloadRelease((await workerRequest(navigator.serviceWorker.controller,'release-status',3000)).revision);} catch {releasePreparing=false;connection();}
+  });
+}
 async function enableOffline() {
   if(!('serviceWorker' in navigator)) return;
   $('retryOffline').disabled=true;
   try {
     let registration=await navigator.serviceWorker.getRegistration();
-    if(registration)void registration.update().catch(()=>{});
-    else registration=await navigator.serviceWorker.register('/sw.js',{updateViaCache:'none'});
+    if(!registration?.active)registration=await navigator.serviceWorker.register('/sw.js',{updateViaCache:'none'});
     if(!registration.active)await new Promise((resolve,reject)=>{
       const worker=registration.installing || registration.waiting;
-      if(!worker)return reject(Error('Offline installation did not start'));
       const timer=setTimeout(()=>finish(Error('Offline installation timed out')),20000);
-      const finish=error=>{clearTimeout(timer);worker.removeEventListener('statechange',changed);error?reject(error):resolve();};
+      const finish=error=>{clearTimeout(timer);worker?.removeEventListener('statechange',changed);error?reject(error):resolve();};
       const changed=()=>{if(worker.state==='activated')finish();else if(worker.state==='redundant')finish(Error('Offline installation failed'));};
+      if(!worker){navigator.serviceWorker.ready.then(value=>{registration=value;finish();},finish);return;}
       worker.addEventListener('statechange',changed);changed();
     });
     await new Promise((resolve,reject)=>{
@@ -830,6 +907,7 @@ async function enableOffline() {
     });
     void navigator.storage?.persist?.().catch(()=>{});
     $('offlineNotice').hidden=true;
+    void checkRelease();
   }
   catch(e) {
     console.warn('Offline setup failed:',e);
@@ -843,12 +921,18 @@ addEventListener('phone-connection',event=>{
   $('remoteNotice').textContent=event.detail;
   $('remoteNotice').hidden=!event.detail;
 });
-$('retryOffline').onclick=enableOffline;
+addEventListener('phone-route',event=>{route=event.detail;text($('connectionRoute'),connected ? route : 'Reconnecting');});
+$('retryOffline').onclick=()=>{void enableOffline();void checkRelease(true);};
 void enableOffline();
+void checkRelease();
+addEventListener('pageshow',()=>{void checkRelease(true);});
 document.addEventListener('visibilitychange',()=>{
   if(!document.hidden && voice) {holdScreen(voice);voice.ctx.resume().catch(()=>{});pump(voice);}
+  if(!document.hidden){void checkRelease(true);void refresh().catch(e=>notice(e,true));}
 });
 async function observe(){if(!document.hidden && !$('pair').open){try{await finishStop();await refresh();}catch(e){notice(e,true);}}
+  if(pendingRelease)reloadRelease(pendingRelease);
+  if(waitingRelease && releaseSafe())void checkRelease();
   setTimeout(observe,!voice?.disconnected && (voice || snapshot?.voice.phase==='thinking') ? 450 : 1400);
 }
 async function pairFromLink() {

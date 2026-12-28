@@ -1,6 +1,6 @@
 // Load private connection settings from this origin before touching the network.
 // A failed POST is never replayed here; the app owns its durable, idempotent outbox.
-let database, loaded, profile, opening, tunnel, probing, local, checked=0, enrolling, enrolled=0;
+let database, loaded, profile, opening, tunnel, probing, local, checked=0, enrolling, enrolled=0, lastRoute;
 async function saved(value) {
   database ??= new Promise((resolve,reject)=>{
     const request=indexedDB.open('conversation-access',1);
@@ -21,6 +21,10 @@ async function settings() {
   await loaded;return profile;
 }
 function status(message) { dispatchEvent(new CustomEvent('phone-connection',{detail:message})); }
+function route(value) {
+  if(lastRoute===value)return;
+  lastRoute=value;dispatchEvent(new CustomEvent('phone-route',{detail:value}));
+}
 async function reachable() {
   if(Date.now()-checked<5000)return local;
   probing ??= fetch('/health',{cache:'no-store',signal:AbortSignal.timeout(1200)})
@@ -80,7 +84,7 @@ export async function request(path, options) {
   if(!profile || await reachable()) {
     try {
       const response=await fetch(path,{...options,headers:headers(options)});
-      if(response.ok) {local=true;checked=Date.now();void enroll();}
+      if(response.ok) {local=true;checked=Date.now();route('Wi-Fi');void enroll();}
       return response;
     } catch(error) {
       if(!options.signal?.aborted || options.signal.reason?.name==='TimeoutError'){local=false;checked=Date.now();}
@@ -92,6 +96,7 @@ export async function request(path, options) {
   try {
     const response=await active.request(path,{...options,headers:headers(options)});
     const bytes=await response.arrayBuffer();
+    if(response.ok)route('Private tunnel');
     return new Response(bytes,{status:response.status,headers:response.headers});
   } catch(error) {
     if(options.signal?.aborted)throw error;
