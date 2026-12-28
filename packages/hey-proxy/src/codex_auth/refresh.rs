@@ -86,7 +86,7 @@ pub(super) async fn exchange_refresh(
             }
         })?;
     let status = response.status();
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
         return Err(RefreshError::Unavailable);
     }
     let rejected = matches!(status.as_u16(), 400 | 401 | 403);

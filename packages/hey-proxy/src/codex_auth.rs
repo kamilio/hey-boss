@@ -453,6 +453,10 @@ impl TokenManager {
             {
                 return Err(RefreshError::Unavailable.into());
             }
+            if !crate::oauth_refresh::ready().await {
+                *gate = Some((path.clone(), Instant::now() + Duration::from_secs(30)));
+                return Err(RefreshError::Unavailable.into());
+            }
             // Record uncertainty before sending: a lost response or process exit
             // must not cause the same rotating refresh token to be sent again.
             tokens.refresh_error = Some(RefreshError::OutcomeUnknown);
