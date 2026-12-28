@@ -1,0 +1,55 @@
+name: HeyConversation
+options:
+  bundleIdPrefix: local.hey-boss
+  deploymentTarget:
+    iOS: '18.0'
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    TARGETED_DEVICE_FAMILY: '1,2'
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    SWIFT_OBJC_BRIDGING_HEADER: Sources/Tunnel.h
+targets:
+  HeyConversation:
+    type: application
+    platform: iOS
+    sources: [Sources, Assets.xcassets]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.hey-boss.conversation
+        PRODUCT_NAME: HeyConversation
+        INFOPLIST_FILE: Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        OTHER_LDFLAGS: ['$(inherited)', '-lhey_conversation_native', '-framework', 'Security', '-framework', 'SystemConfiguration', '-lc++']
+        'LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]': '$(SRCROOT)/rust/target/aarch64-apple-ios-sim/release'
+        'LIBRARY_SEARCH_PATHS[sdk=iphoneos*]': '$(SRCROOT)/rust/target/aarch64-apple-ios/release'
+    preBuildScripts:
+      - name: Build shared Rust tunnel
+        script: '"$SRCROOT/build-rust.sh"'
+        basedOnDependencyAnalysis: false
+  HeyConversationTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies: [{target: HeyConversation}]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_OBJC_BRIDGING_HEADER: ''
+  HeyConversationUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies: [{target: HeyConversation}]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_OBJC_BRIDGING_HEADER: ''
+schemes:
+  HeyConversation:
+    build:
+      targets:
+        HeyConversation: all
+    test:
+      targets: [HeyConversationTests, HeyConversationUITests]

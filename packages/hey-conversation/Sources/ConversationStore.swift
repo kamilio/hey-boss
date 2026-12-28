@@ -1,0 +1,304 @@
+import SwiftUI
+import AVFoundation
+
+struct Chat: Decodable, Identifiable {
+    let id: String
+    let title: String
+    var phase: String?
+}
+struct Message: Decodable, Identifiable {
+    var id: Int = 0
+    let speaker: String
+    var text: String?
+    var html: String?
+    var content: AttributedString = AttributedString()
+    enum CodingKeys: String, CodingKey { case speaker, text, html }
+}
+struct Snapshot: Decodable {
+    struct Voice: Decodable { var phase: String; var message: String }
+    struct Model: Decodable, Identifiable { var id: String; var name: String }
+    struct Approval: Decodable { var id: String; var text: String }
+    var chat: String
+    var voice: Voice
+    var revision: Int
+    var messages: [Message]?
+    var heading: String?
+    var passage: String?
+    var muted: Bool
+    var paused: Bool
+    var canPause: Bool
+    var canSend: Bool
+    var canSelectModel: Bool
+    var model: String
+    var models: [Model]
+    var interruptLabel: String?
+    var approval: Approval?
+    var start: Int
+    var queue: [Queued]?
+    struct Queued: Decodable, Identifiable { var id: String; var text: String }
+}
+struct OutboxMessage: Codable, Identifiable {
+    var id = UUID().uuidString
+    var chat: String
+    var text: String
+    var error: String?
+}
+struct SavedConversation: Codable {
+    var origin = ""
+    var chat: String?
+    var drafts: [String: String] = [:]
+    var outbox: [OutboxMessage] = []
+    static var url: URL { URL.documentsDirectory.appendingPathComponent("conversations.json") }
+    func save() throws { try JSONEncoder().encode(self).write(to: Self.url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]) }
+}
+
+@MainActor @Observable
+final class ConversationStore {
+    var transport: Transport?
+    var snapshot: Snapshot?
+    var messages = [Message]()
+    var chats = [Chat]()
+    var saved = SavedConversation()
+    var connected = false
+    var busy = false
+    var voiceStarting = false
+    var voiceOn = false
+    var reconnecting = false
+    var level: Float = 0
+    var notice = ""
+    var remoteNotice = ""
+    var showTranscript = false
+    var showChats = false
+    var showSettings = false
+    var chatNext: String?
+    private var polling: Task<Void, Never>?
+    private var pumping: Task<Void, Never>?
+    private var starting: Task<Void, Never>?
+    private var audio: VoiceAudio?
+    private var sessionID: String?
+    private var sending = false
+    private var refreshing = false
+    private var selection = 0
+    private var stopReceipt: [String: String]?
+    var draft: String {
+        get { saved.drafts[saved.chat ?? ""] ?? "" }
+        set { saved.drafts[saved.chat ?? ""] = newValue; persist() }
+    }
+    var title: String { chats.first { $0.id == saved.chat }?.title ?? "Your conversation" }
+    var phase: String { voiceStarting ? "starting" : reconnecting ? "reconnecting" : voiceOn ? snapshot?.voice.phase ?? "listening" : "idle" }
+    var voiceTitle: String {
+        if voiceStarting { return "Getting ready" }
+        if reconnecting { return "Reconnecting" }
+        if !voiceOn { return connected ? "Space to think." : "A moment to connect." }
+        if snapshot?.muted == true { return "Mic is muted" }
+        switch phase {
+        case "listening": return "I’m listening."
+        case "recording": return "Keep going."
+        case "thinking", "decoding": return "Thinking it through."
+        case "speaking": return snapshot?.paused == true ? "Take your time." : "Let’s talk."
+        default: return "I’m here."
+        }
+    }
+    init() {
+        do {
+            if let connection = try Connection.load() {
+                transport = Transport(connection)
+                if let data = try? Data(contentsOf: SavedConversation.url), let cache = try? JSONDecoder().decode(SavedConversation.self, from: data), cache.origin == connection.origin.absoluteString { saved = cache }
+                else { saved.origin = connection.origin.absoluteString }
+            }
+            stopReceipt = UserDefaults.standard.dictionary(forKey: "voiceStop") as? [String: String]
+        } catch { notice = error.localizedDescription }
+    }
+    func persist() { do { try saved.save() } catch { notice = "Could not save on this iPhone. Keep your message open." } }
+    func startPolling() {
+        guard polling == nil, transport != nil else { return }
+        polling = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await self.refresh()
+                try? await Task.sleep(for: .milliseconds(self.connected ? 900 : 2000))
+            }
+        }
+    }
+    func foreground(_ active: Bool) {
+        if active { startPolling() }
+        else if !voiceOn && !voiceStarting { polling?.cancel(); polling = nil }
+    }
+    func connect(_ link: String) async {
+        guard !busy else { return }; busy = true; notice = ""
+        defer { busy = false }
+        do {
+            let candidate = Transport(try Connection.parse(link))
+            do { try await candidate.pair() } catch { candidate.close(); throw error }
+            transport?.close(); transport = candidate
+            saved = SavedConversation(origin: candidate.connection.origin.absoluteString); persist()
+            await refresh(); startPolling()
+            await setupRemote()
+        } catch { notice = friendly(error) }
+    }
+    func setupRemote() async {
+        do { remoteNotice = try await transport?.enroll() == true ? "Private tunnel ready" : "Wi-Fi ready. Set up remote access on your Mac to connect away from home." }
+        catch { remoteNotice = friendly(error) }
+    }
+    func call(_ action: String, _ fields: [String: Any] = [:]) async throws -> [String: Any] {
+        guard let transport else { throw ConversationError("Connect to your Mac first.") }
+        var request: [String: Any] = ["action": action]
+        request["chat"] = saved.chat; request["session"] = sessionID
+        request.merge(fields) { _, new in new }
+        return try await transport.api(request)
+    }
+    func refresh() async {
+        guard !refreshing else { return }; refreshing = true
+        defer { refreshing = false }
+        let currentSelection = selection, requestedSession = sessionID, wasVoiceOn = voiceOn
+        do {
+            try await finishStop()
+            var fields: [String: Any] = [:]
+            if let revision = snapshot?.revision { fields["revision"] = revision }
+            let value: [String: Any]
+            do { value = try await call("state", fields) }
+            catch where error.localizedDescription == "Chat not found." { value = try await call("state", ["chat": NSNull()]) }
+            guard currentSelection == selection, !Task.isCancelled else { return }
+            let next = try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: value))
+            if let incoming = next.messages {
+                let previous = saved.chat == next.chat ? Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) }) : [:]
+                messages = incoming.enumerated().map { index, message in
+                    var result = message; result.id = next.start + index
+                    if let old = previous[result.id], old.speaker == message.speaker, old.text == message.text, old.html == message.html { return old }
+                    if let text = message.text { result.content = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text) }
+                    else if let html = message.html, let attributed = try? NSAttributedString(data: Data(html.utf8), options: [.documentType: NSAttributedString.DocumentType.html, .characterEncoding: String.Encoding.utf8.rawValue], documentAttributes: nil) {
+                        result.content = AttributedString(attributed.string)
+                    }
+                    return result
+                }
+            }
+            if saved.chat != next.chat { saved.chat = next.chat; persist() }
+            snapshot = next
+            if !connected { notice = "" }
+            connected = true
+            if wasVoiceOn, voiceOn, requestedSession == sessionID, value["mine"] as? Bool != true { await stopVoice(); notice = "Voice ended on your Mac." }
+            await flush()
+        } catch { if currentSelection == selection, !Task.isCancelled { connected = false; if !voiceOn { notice = friendly(error) } } }
+    }
+    func history(more: Bool = false) async {
+        do {
+            let result = try await call("list", more ? ["after": chatNext ?? ""] : [:])
+            let loaded = try JSONDecoder().decode([Chat].self, from: JSONSerialization.data(withJSONObject: result["chats"] ?? []))
+            chats = more ? chats + loaded.filter { item in !chats.contains { $0.id == item.id } } : loaded
+            chatNext = result["next"] as? String
+        } catch { notice = friendly(error) }
+    }
+    func select(_ chat: String?) async {
+        guard !busy else { return }; busy = true; defer { busy = false }
+        selection += 1
+        await stopVoice()
+        do {
+            let result = try await call(chat == nil ? "new" : "open", chat.map { ["chat": $0] } ?? [:])
+            if let id = result["chat"] as? String { saved.chat = id; persist() }
+            snapshot = nil; messages = []; showChats = false; showTranscript = false; notice = ""
+            await refresh(); await history()
+        } catch { notice = friendly(error) }
+    }
+    func send() async {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let chat = saved.chat, !text.isEmpty else { return }
+        var next = saved; next.outbox.append(OutboxMessage(chat: chat, text: text)); next.drafts[chat] = nil
+        do { try next.save(); saved = next; notice = ""; await flush(); await refresh() }
+        catch { notice = "Could not save your message. It is still in the composer." }
+    }
+    private func flush() async {
+        guard connected, !sending else { return }; sending = true; defer { sending = false }
+        for item in saved.outbox where item.error == nil {
+            do {
+                let state = try await call("state", ["chat": item.chat])
+                guard state["canSend"] as? Bool == true else { continue }
+                let result = try await call("send", ["chat": item.chat, "message": item.id, "text": item.text])
+                guard (result["accepted"] as? String)?.lowercased() == item.id.lowercased() else { throw ConversationError("Your Mac has not confirmed this message yet.") }
+                saved.outbox.removeAll { $0.id == item.id }; persist()
+            } catch { notice = friendly(error); break }
+        }
+    }
+    func action(_ action: String, _ fields: [String: Any] = [:]) async {
+        do { _ = try await call(action, fields); notice = ""; await refresh() }
+        catch { notice = friendly(error) }
+    }
+    func startVoice() {
+        guard connected, !voiceOn, !voiceStarting, saved.chat != nil else { return }
+        voiceStarting = true; notice = ""
+        starting = Task {
+            let engine = VoiceAudio(); engine.microphone.mute(true); audio = engine
+            let id = UUID().uuidString
+            do {
+                try await engine.start(); try Task.checkCancellation()
+                try await finishStop()
+                sessionID = id
+                UserDefaults.standard.set(["chat": saved.chat!, "session": id], forKey: "voiceStop")
+                _ = try await call("start", ["duplex": false])
+                try Task.checkCancellation()
+                engine.microphone.mute(false); voiceStarting = false; voiceOn = true; reconnecting = false
+                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+                UIApplication.shared.isIdleTimerDisabled = true
+                pumping = Task { await pump(engine, id: id) }
+                await refresh()
+            } catch {
+                guard audio === engine else { engine.stop(); return }
+                await stopVoice(); if !(error is CancellationError) { notice = friendly(error) }
+            }
+        }
+    }
+    private func pump(_ engine: VoiceAudio, id: String) async {
+        while !Task.isCancelled && sessionID == id {
+            do {
+                let (pcm, amplitude) = try engine.microphone.take(); level = amplitude
+                var fields: [String: Any] = ["session": id, "generation": engine.generation, "played": engine.played, "received": engine.received]
+                if !pcm.isEmpty { fields["pcm"] = pcm.base64EncodedString() }
+                let response = try await call("exchange", fields)
+                guard !Task.isCancelled, sessionID == id else { return }
+                try engine.playback(response)
+                engine.microphone.mute(snapshot?.muted == true)
+                reconnecting = false; connected = true
+                try await Task.sleep(for: .milliseconds(65))
+            } catch {
+                if Task.isCancelled { return }
+                if let failure = error as? ConversationError, !failure.retryable {
+                    await stopVoice(); notice = friendly(error); return
+                }
+                connected = false; reconnecting = true; level = 0; engine.disconnected()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+    func stopVoice() async {
+        starting?.cancel(); starting = nil; pumping?.cancel(); pumping = nil
+        audio?.stop(); audio = nil; voiceStarting = false; voiceOn = false; reconnecting = false; level = 0
+        UIApplication.shared.isIdleTimerDisabled = false
+        guard let id = sessionID else { return }; sessionID = nil
+        let receipt = ["chat": saved.chat ?? "", "session": id]
+        stopReceipt = receipt
+        do { try await finishStop() }
+        catch { notice = "Voice is off on this iPhone. Your Mac will disconnect automatically." }
+    }
+    private func finishStop() async throws {
+        guard let receipt = stopReceipt else { return }
+        do { _ = try await call("stop", receipt) }
+        catch where ["Voice session ended.", "Chat not found."].contains(error.localizedDescription) { }
+        stopReceipt = nil; UserDefaults.standard.removeObject(forKey: "voiceStop")
+    }
+    func interrupted() { Task { await stopVoice(); notice = "Voice paused by your iPhone. Tap Start voice when you’re ready." } }
+    func disconnect() async {
+        selection += 1
+        await stopVoice(); polling?.cancel(); polling = nil
+        do {
+            try Connection.forget(); transport?.close(); transport = nil; snapshot = nil; messages = []; chats = []; connected = false
+            saved = SavedConversation(); persist(); notice = ""; remoteNotice = ""; showSettings = false
+        } catch { notice = friendly(error) }
+    }
+    func friendly(_ error: Error) -> String {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain {
+            if [-1200, -1201, -1202, -1203].contains(ns.code) { return "Trust your Mac’s Wi-Fi certificate on this iPhone, then try again." }
+            return "Your Mac is out of reach. Keep it awake and check your connection."
+        }
+        return error.localizedDescription
+    }
+}
