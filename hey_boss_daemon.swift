@@ -50,6 +50,7 @@ struct PhoneRequest: Codable {
     let session, chat, message: UUID?
     let pcm, text: String?
     let generation, played, received, revision, before, input: Int?
+    let playbackMilliseconds: Int?
     let media: UUID?
     let duplex: Bool?
     let file: ConversationFile?
@@ -8062,6 +8063,10 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     private var phoneInputSequence = 0, phoneInputOffset = 0, phoneInputAcknowledged = 0
     #if HEY_BOSS_AUDIT
     func auditPhoneInput(_ writer: FileHandle) { detectorInput.withLock { $0 = writer } }
+    func auditPhonePlayback(_ buffer: AVAudioPCMBuffer) {
+        phonePassage = Passage("", pronunciation: false)
+        phonePassage?.append(buffer)
+    }
     #endif
     private var phonePassage: Passage?
     private var phoneFinish: (() -> Void)?
@@ -8115,13 +8120,17 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         var result: [String: Any] = ["generation":phoneGeneration, "paused":paused || suspended, "volume":player.volume, "input":phoneInputAcknowledged]
         guard let passage = phonePassage, !paused, !suspended else { return result }
         let start = request.generation == phoneGeneration ? min(phoneSent, max(phonePlayed, request.received ?? 0)) : 0
+        // Keep the first response small. Subsequent polls can build a reserve
+        // across network stalls without advancing the heard-frame cursor.
+        let window = min(1500, max(500, request.playbackMilliseconds ?? 500))
         var offset = 0, bytes = Data()
         for buffer in passage.buffers {
             let rate = Int(buffer.format.sampleRate)
             let end = offset + Int(buffer.frameLength)
             defer { offset = end }
             let from = max(0, start - offset)
-            let count = min(end - offset - from, phonePlayed + rate / 2 - max(start, offset))
+            let limit = min(phonePlayed + rate * window / 1000, start + (start == 0 ? rate / 2 : rate * 3 / 4))
+            let count = min(end - offset - from, limit - max(start, offset))
             if count <= 0 { if end <= start { continue }; break }
             if let samples = buffer.floatChannelData {
                 let pcm = (from..<from+count).map { Int16(max(-1, min(1, samples[0][$0])) * 32767) }

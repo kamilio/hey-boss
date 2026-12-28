@@ -243,6 +243,15 @@ impl Server {
         listener: L,
         ssl_config: Option<SslConfig>,
     ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
+        Self::from_listener_filtered(listener, ssl_config, |_| true)
+    }
+
+    /// Drop rejected TCP peers before starting TLS or allocating a request worker.
+    pub fn from_listener_filtered<L: Into<Listener>>(
+        listener: L,
+        ssl_config: Option<SslConfig>,
+        allow: fn(std::net::IpAddr) -> bool,
+    ) -> Result<Server, Box<dyn Error + Send + Sync + 'static>> {
         let listener = listener.into();
         // building the "close" variable
         let close_trigger = Arc::new(AtomicBool::new(false));
@@ -292,6 +301,7 @@ impl Server {
             log::debug!("Running accept thread");
             while !inside_close_trigger.load(Relaxed) {
                 let new_client = match server.accept() {
+                    Ok((_, Some(peer))) if !allow(peer.ip()) => continue,
                     Ok((sock, _)) => {
                         use util::RefinedTcpStream;
                         let (read_closable, write_closable) = match ssl {

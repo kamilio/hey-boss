@@ -58,6 +58,27 @@ func audit() {
         precondition(exchange(2, second, capture:false) == 2 && drain().isEmpty, "Old chat audio reached the new chat")
         precondition(exchange(1, first) == 2 && drain().isEmpty, "Late old packet was replayed")
         print("Phone capture survives backpressure, lost replies, chat changes and late retries")
+        let format = AVAudioFormat(standardFormatWithSampleRate:16000, channels:1)!
+        let buffer = AVAudioPCMBuffer(pcmFormat:format, frameCapacity:48000)!
+        buffer.frameLength = 48000
+        buffer.floatChannelData![0].initialize(repeating:0, count:48000)
+        audio.auditPhonePlayback(buffer)
+        func fetch(_ received: Int, _ played: Int, _ window: Int? = nil) -> Int {
+            var fields: [String:Any] = ["action":"exchange","generation":0,"received":received,"played":played]
+            fields["playbackMilliseconds"] = window
+            let request = try! JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:fields))
+            let reply = try! audio.exchange(request)
+            guard let encoded = reply["pcm"] as? String else { return 0 }
+            precondition(reply["offset"] as? Int == received)
+            return Data(base64Encoded:encoded)!.count / 2
+        }
+        precondition(fetch(0, 0, 1500) == 8000)
+        precondition(fetch(8000, 0) == 0)
+        precondition(fetch(8000, 0, 1500) == 12000)
+        precondition(fetch(20000, 0, Int.max) == 4000)
+        precondition(fetch(24000, 0, 1500) == 0)
+        precondition(fetch(24000, 3200, 1500) == 3200)
+        print("Phone playback reserve respects legacy, packet and heard-frame limits")
         audio.stop()
         return
     }
