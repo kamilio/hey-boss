@@ -164,6 +164,19 @@ pub fn included_quota(
     })
 }
 
+/// First used-up limit covering this model that has not reset yet.
+pub fn exhausted<'a>(usage: &'a AccountUsage, model: &str, now: u64) -> Option<&'a Window> {
+    usage.reading.data.as_ref()?.windows.iter().find(|window| {
+        applies(window, model) == Ok(true)
+            && remaining_percent(window).is_some_and(|left| left <= 0.0)
+            && window
+                .resets_at
+                .as_deref()
+                .and_then(parse_timestamp)
+                .is_none_or(|reset| reset > now)
+    })
+}
+
 pub(super) fn remaining_percent(window: &Window) -> Option<f64> {
     let remaining = window.remaining_percent;
     let used = window.used_percent;

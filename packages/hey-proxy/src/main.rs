@@ -448,6 +448,23 @@ async fn main() -> Result<()> {
     }
     let config = config::protect(&path)?;
     let listen = args.listen.unwrap_or(config.listen);
+    let restarting = matches!(args.command, Some(Command::Restart));
+    let listener = if restarting {
+        None
+    } else {
+        let listener = match tokio::net::TcpListener::bind(listen).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                // launchd can start the replacement just before the handoff listener closes.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                tokio::net::TcpListener::bind(listen).await
+            }
+            result => result,
+        }
+        .with_context(|| format!("Cannot listen on {listen}"))?;
+        println!("hey-proxy listening on http://{}", listener.local_addr()?);
+        println!("Request overview: http://{}/logs", listener.local_addr()?);
+        Some(listener)
+    };
     println!("Config: {} (changes apply to new requests)", path.display());
     let pi_key = if config.mode == config::Mode::Host {
         access::ensure(&path, &[])?.local
@@ -470,7 +487,6 @@ async fn main() -> Result<()> {
         None
     };
     // Only the managed process can own the request history database.
-    let restarting = matches!(args.command, Some(Command::Restart));
     let logs = std::sync::Arc::new(if restarting {
         proxy::logs::Store::default()
     } else {
@@ -487,20 +503,9 @@ async fn main() -> Result<()> {
         ..proxy::Options::default()
     };
     let router = proxy::router_with(config, options)?;
-    if restarting {
+    let Some(listener) = listener else {
         return restart::run(listen, router).await;
-    }
-    let listener = match tokio::net::TcpListener::bind(listen).await {
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            // launchd can start the replacement just before the handoff listener closes.
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            tokio::net::TcpListener::bind(listen).await
-        }
-        result => result,
-    }
-    .with_context(|| format!("Cannot listen on {listen}"))?;
-    println!("hey-proxy listening on http://{}", listener.local_addr()?);
-    println!("Request overview: http://{}/logs", listener.local_addr()?);
+    };
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             #[cfg(unix)]

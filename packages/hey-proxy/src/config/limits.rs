@@ -3,7 +3,7 @@ use serde_json::json;
 
 #[derive(clap::Args)]
 pub(crate) struct Limits {
-    /// Require included subscription usage for these models (comma-separated or '*').
+    /// Stop these models when their subscription quota runs out (comma-separated or '*').
     #[arg(long, value_delimiter = ',', conflicts_with = "uncap")]
     cap: Vec<String>,
     /// Remove the subscription cap.

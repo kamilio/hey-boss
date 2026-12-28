@@ -979,7 +979,7 @@ enum PreparedBody {
 }
 
 async fn prepare_body(
-    proxy: &Proxy,
+    config: &Config,
     path: &str,
     content_type: &str,
     body: Body,
@@ -987,14 +987,6 @@ async fn prepare_body(
     log: (&logs::Store, u64),
     inspect_probe: bool,
 ) -> Result<PreparedBody> {
-    let config = &proxy.config;
-    let paid = config.mode != Mode::Client
-        && !config.subscription_only.is_empty()
-        && !proxy
-            .binding
-            .as_ref()
-            .is_some_and(|b| b.implementation == "codex")
-        && config::ApiShape::from_route_path(path.trim_end_matches('/')).is_some();
     let kind = content_type
         .split(';')
         .next()
@@ -1015,15 +1007,6 @@ async fn prepare_body(
         log.0.routing_value_decision(log.1, config, path, &value);
         let (mut changed, key) =
             rewrite_value(config, path, &mut value).map_err(anyhow::Error::msg)?;
-        if paid
-            && !value["model"]
-                .as_str()
-                .is_some_and(|m| m.starts_with("gemini/"))
-            && (incoming.as_deref().is_some_and(|m| config.capped(m))
-                || logs::value_model(&value).is_none_or(|m| config.capped(&m)))
-        {
-            return Ok(PreparedBody::Reply(subscription::paid()));
-        }
         if config.mode != Mode::Client && replay::for_openai(path, &mut value) {
             changed = true;
         }
@@ -1060,9 +1043,6 @@ async fn prepare_body(
         )));
     }
 
-    if paid {
-        return Ok(PreparedBody::Reply(subscription::paid()));
-    }
     let mut original = FileBody::new().await?;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
@@ -1334,9 +1314,6 @@ async fn forward_request(proxy: Arc<Proxy>, request: Request) -> Response {
         .get(header::UPGRADE)
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
     {
-        if proxy.config.mode != Mode::Client && !proxy.config.subscription_only.is_empty() {
-            return subscription::paid();
-        }
         if proxy.config.mode != Mode::Client
             && proxy.binding.is_none()
             && let Some(response) = routes::disabled(&proxy.config, "openai")
@@ -1367,7 +1344,7 @@ async fn forward_request(proxy: Arc<Proxy>, request: Request) -> Response {
         .get(header::CONTENT_ENCODING)
         .is_some_and(|v| v != "identity");
     let mut body = match prepare_body(
-        &proxy,
+        &proxy.config,
         parts.uri.path(),
         if encoded { "" } else { content_type },
         body,

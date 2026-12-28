@@ -1152,7 +1152,7 @@ async fn inference_and_model_probe_skip_subscription_usage() {
 }
 
 #[tokio::test]
-async fn limits_block_disabled_paid_and_unverified_routes_before_inference() {
+async fn limits_block_disabled_routes_but_not_api_or_unverified_subscriptions() {
     let mut f = Fixture::new().await;
     let mut config = (*f.proxy.config).clone();
     config.disabled_providers.push("ultima".into());
@@ -1164,22 +1164,11 @@ async fn limits_block_disabled_paid_and_unverified_routes_before_inference() {
     );
     config.disabled_providers.clear();
     f.proxy = Arc::new(local_snapshot(config.clone(), f.proxy.service.source.clone()).unwrap());
-    assert_eq!(
-        f.request(json!({"model":"gpt-6-astra"})).await.status(),
-        StatusCode::PAYMENT_REQUIRED
-    );
-    assert_eq!(
-        f.request(json!({"model":"gpt-6.1-sol"})).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    for model in ["gpt-6-astra", "gpt-6.1-sol"] {
+        assert_eq!(
+            f.request(json!({"model":model})).await.status(),
+            StatusCode::OK
+        );
+    }
     assert_eq!(f.usage_calls.load(Ordering::SeqCst), 1);
-    assert!(f.seen.lock().unwrap().is_empty());
-    config.subscription_only = vec!["gpt-6.1-sol".into()];
-    f.proxy = Arc::new(local_snapshot(config, f.proxy.service.source.clone()).unwrap());
-    assert!(
-        f.request(json!({"model":"gpt-6-astra"}))
-            .await
-            .status()
-            .is_success()
-    );
 }
