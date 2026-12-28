@@ -101,6 +101,7 @@ function connection() {
     $('end').hidden=false;
   }
   for(const id of ['mute','pause','interrupt']) $(id).disabled=!!voice?.disconnected;
+  $('mute').disabled ||= !!voice?.pendingMute;
   $('talk').disabled = releasePreparing || !!starting || (voice ? !voice.interrupted && (voice.disconnected || snapshot?.voice.phase!=='recording') : !connected || (!!snapshot && snapshot.voice.phase!=='idle'));
   if(starting) { $('talk').dataset.phase='starting'; $('talk').ariaLabel='Starting voice'; }
   if(!connected && !voice) text($('status'),connected===null ? 'Connecting…' : 'Offline');
@@ -281,8 +282,9 @@ async function refresh() {
   text($('voice-label'), recording ? 'Send now' : v.phase === 'idle' ? 'Start voice' : '');
   $('talk').dataset.phase = v.phase;
   const paused = !!s.paused && !['listening','recording'].includes(v.phase);
+  const muted = !!(mine && voice.pendingMute || s.muted);
   $('talk').toggleAttribute('data-paused',paused);
-  $('talk').toggleAttribute('data-muted',!!s.muted);
+  $('talk').toggleAttribute('data-muted',muted);
   $('voiceState').querySelector('use').setAttribute('href',paused ? '#i-pause' : '#i-muted');
   $('talk').disabled = !!starting || (!mine && v.phase !== 'idle');
   if (mine) {
@@ -292,9 +294,9 @@ async function refresh() {
     }
   }
   button('mute', mine && v.phase !== 'starting', v.listeningPaused != null
-    ? (v.listeningPaused ? 'Resume listening' : 'Pause listening') : (s.muted ? 'Unmute microphone' : 'Mute microphone'),
+    ? (mine && voice.pendingMute || v.listeningPaused ? 'Resume listening' : 'Pause listening') : (muted ? 'Unmute microphone' : 'Mute microphone'),
     'muted');
-  $('mute').toggleAttribute('data-active',!!s.muted);
+  $('mute').toggleAttribute('data-active',muted);
   button('pause', mine && (s.canPause ?? v.phase === 'speaking'), s.paused ? 'Resume reply' : 'Pause reply',s.paused ? 'play' : 'pause');
   button('interrupt', mine && v.interrupt, 'Speak now','mic');
   button('end', !!voice || !!starting, starting ? 'Cancel voice start' : 'End voice');
@@ -571,7 +573,7 @@ async function start() {
     drawMeter();
     const track = v.track.getAudioTracks()[0];
     v.setMuted = muted => {
-      muted ||= v.disconnected || v.switching;
+      muted ||= v.disconnected || v.switching || v.pendingMute;
       if (v.muted === !!muted) return;
       v.muted = !!muted; mic.port.postMessage(v.muted);
       if (muted) { v.input.length=0; heights.fill(4); drawMeter(); }
@@ -728,7 +730,30 @@ $('talk').onclick = () => {
 act('cancel',async()=>{await api('cancel',{message:snapshot.turn});await refresh();});
 act('resumeQueue',async()=>{await api('resume_queue');await refresh();});
 act('end',async()=>{if (voice || starting) await stop(voice || starting); await refresh();});
-for (const id of ['mute','pause','interrupt']) act(id,async()=>{await api(id); await refresh();});
+act('mute',async()=>{
+  const v=voice, selected=chat;
+  if(!v || v.pendingMute || v.disconnected || v.switching)return;
+  const muted=!snapshot.muted;
+  v.pendingMute=true; v.setMuted(true); connection();
+  $('mute').setAttribute('data-active',''); $('talk').setAttribute('data-muted','');
+  button('mute',true,snapshot.voice.listeningPaused!=null ? 'Resume listening' : 'Unmute microphone');
+  try {
+    await api('mute',{session:v.id,chat:selected});
+    if(v.closed)return;
+    const state=await api('state',{session:v.id,chat:selected,revision:rendered,before});
+    if(v.closed)return;
+    if(chat!==selected || state.chat!==selected || !state.mine || state.muted!==muted)
+      throw Error('Microphone state could not be confirmed. Start voice again.');
+    // Ignore polls started before confirmation, including ones still in flight.
+    refreshCount++; snapshot.muted=muted;
+    v.pendingMute=false; v.setMuted(muted); connection();
+  } catch(e) {
+    if(!v.closed)await stop(v).catch(()=>{});
+    throw e;
+  }
+  await refresh();
+});
+for (const id of ['pause','interrupt']) act(id,async()=>{await api(id); await refresh();});
 act('earlier',async()=>{before=snapshot.start;rendered=null;await refresh();});
 act('latest',async()=>{before=null;rendered=null;await refresh();});
 for (const action of ['allow','decline']) act(action,async()=>{await api(action,{text:snapshot.approval.id});await refresh();});
