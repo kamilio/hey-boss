@@ -285,6 +285,7 @@ function notice(e, polling = false) {
   $('notice').toggleAttribute('data-connection', polling);
 }
 async function api(action, fields = {}) {
+  if(action==='state')fields={...fields,compactTools:true};
   const unavailable = message => {
     failedRequests++;
     connected=false;
@@ -298,6 +299,8 @@ async function api(action, fields = {}) {
   catch { throw unavailable('The Mac is unavailable. Check the connection and try again.'); }
   if (res.status === 403) {
     chatCache.clear();
+    rendered=null;
+    $('messages').replaceChildren();
     connected=false; connection();
     $('chats').close();
     $('settingsSheet').close();
@@ -311,6 +314,37 @@ async function api(action, fields = {}) {
   try { data=await res.json(); } catch { throw unavailable('The Mac’s reply was interrupted. Reconnecting…'); }
   if (data.status !== 'ok') throw Error(data.error || 'The Mac could not complete this action.');
   return data;
+}
+function toolDetails(row,tool,target) {
+  const body=row.lastChild, empty=tool.state==='Running'?'No output yet':'No output';
+  row.ontoggle=null;
+  if(typeof tool.detail==='string' || typeof tool.id!=='string') {
+    text(body,tool.detail || empty);
+    return;
+  }
+  body.replaceChildren();
+  let loading=false;
+  const current=()=>row.isConnected && chat===target && row.ontoggle===load;
+  async function load() {
+    if(!current() || !row.open || loading)return;
+    loading=true;
+    text(body,'Loading details…');
+    try {
+      const result=await api('tool_detail',{chat:target,toolID:tool.id});
+      if(!current())return;
+      if(result.chat!==target || result.toolID!==tool.id || typeof result.detail!=='string')
+        throw Error('Invalid tool response');
+      row.ontoggle=null;
+      text(body,result.detail || empty);
+    } catch {
+      if(!current())return;
+      const retry=document.createElement('button');
+      retry.className='button';retry.textContent='Retry';retry.onclick=load;
+      body.replaceChildren('Details unavailable. ',retry);
+    } finally { loading=false; }
+  }
+  row.ontoggle=load;
+  if(row.open)void load();
 }
 function button(id, available, label, symbol) {
   const el = $(id); el.hidden = !available;
@@ -429,10 +463,10 @@ function renderState(s,cached=false) {
       for (const [i,tool] of tools.entries()) {
         const row=rowFor('tool:'+(tool.id || at+':'+i),'details');
         row.className='tool';
-        row.dataset.state=tool.state;
         if (!row.firstChild) row.append(document.createElement('summary'),document.createElement('pre'));
         text(row.firstChild,tool.label+' · '+tool.state);
-        text(row.lastChild,tool.detail || (tool.state==='Running'?'No output yet':'No output'));
+        if(row.dataset.state!==tool.state || tool.detail!==undefined)toolDetails(row,tool,chat);
+        row.dataset.state=tool.state;
       }
       for (const visual of s.visuals.filter(v=>v.at===at)) {
         const card=rowFor('image:'+visual.id,'figure');
