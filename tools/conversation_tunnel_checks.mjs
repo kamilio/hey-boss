@@ -126,13 +126,13 @@ try {
         await page.waitForFunction(()=>connected && !!snapshot?.queuedSend);
         for(let i=0;i<100;i++){
           if(await page.evaluate(()=>new Promise((resolve,reject)=>{
-        const request=indexedDB.open('conversation-access',1);
-        request.onsuccess=()=>{
-          const db=request.result,read=db.transaction('keys').objectStore('keys').get('phone');
-          read.onsuccess=()=>{db.close();resolve(!!read.result?.token && !!read.result?.tunnel_address);};
-          read.onerror=()=>{db.close();reject(read.error);};
-        };
-        request.onerror=()=>reject(request.error);
+              const request=indexedDB.open('conversation-access',1);
+              request.onsuccess=()=>{
+                const db=request.result,read=db.transaction('keys').objectStore('keys').get('phone');
+                read.onsuccess=()=>{db.close();resolve(!!read.result?.token && !!read.result?.tunnel_address);};
+                read.onerror=()=>{db.close();reject(read.error);};
+              };
+              request.onerror=()=>reject(request.error);
           })))return;
           await page.waitForTimeout(50);
         }
@@ -140,7 +140,8 @@ try {
       };
       await pair('incorrect');await page.locator('#pairError').getByText('That code didn’t match.',{exact:false}).waitFor();assert.equal(devices.size,0);
       await pair('test-pairing-code');await page.waitForFunction(()=>connected && !!snapshot?.queuedSend);
-      await page.waitForFunction(()=>!!document.querySelector('#remoteNotice').textContent);
+      for(let i=0;i<200 && loseEnrollment;i++)await page.waitForTimeout(50);
+      assert.equal(loseEnrollment,false,"The first enrollment response was not dropped");
       assert.equal(devices.size,1);const [publicKey,device]=[...devices.entries()][0];
       // Lost enrollment reply: same key/address/token, no second peer, no code re-entry.
       await page.reload();await enrolled(page);
