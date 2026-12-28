@@ -21,7 +21,7 @@ async function saved(value) {
 async function settings() {
   loaded ??= saved().then(async value=>{
     if(tunnelOnly && value)await validateProfile(value);
-    profile=value;status(value?'Private tunnel ready':'');
+    profile=value;status('');
   }).catch(()=>{status(tunnelOnly?'Connect this browser using a profile from your Mac.':'Remote setup cannot be saved in this browser. Wi-Fi access is still available.');});
   await loaded;return profile;
 }
@@ -79,7 +79,7 @@ export async function pairProfile(text) {
       const state=JSON.parse(new TextDecoder().decode(await response.arrayBuffer()));
       if(state.status!=='ok' || typeof state.chat!=='string' || !state.chat)throw Error();
       await saved(next);
-      profile=next;loaded=Promise.resolve();tunnel=candidate;local=false;checked=0;route('Private tunnel');status('Private tunnel ready');
+      profile=next;loaded=Promise.resolve();tunnel=candidate;local=false;checked=0;route('Private tunnel');status('');
     } catch {
       await candidate?.close();
       throw Error('Could not verify the connection. Keep your Mac online and paste a fresh profile copied by it.');
@@ -135,7 +135,7 @@ async function enroll() {
     const changed=profile && JSON.stringify(profile)!==JSON.stringify(next);
     profile=next;
     if(changed && tunnel){const previous=tunnel;tunnel=null;await previous.close();}
-    enrolled=Infinity;status('Remote connection saved.');
+    enrolled=Infinity;status('');
   })().catch(error=>status(error.message)).finally(()=>{if(enrolled!==Infinity)enrolled=Date.now();enrolling=null;});
   return enrolling;
 }

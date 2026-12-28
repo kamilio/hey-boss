@@ -143,7 +143,7 @@ body:has(#pair[open]) > #workspace, body:has(#pair[open]) .conversation-bar > bu
 #offlineNotice:not([hidden]) { display: flex; align-items: center; gap: 12px; width: min(calc(100% - 32px), 46rem); align-self: center; margin: 0 0 12px; color: var(--muted); font-size: 12px }
 #offlineNotice span { flex: 1 }
 #offlineNotice button { min-height: 44px }
-#connectionHelp { width: min(calc(100% - 32px), 46rem); align-self: center; margin: 0 0 max(12px, env(safe-area-inset-bottom)); color: var(--muted); font-size: 12px; line-height: 1.5 }
+#connectionHelp { color: var(--muted); font-size: 12px; line-height: 1.5 }
 #connectionHelp a { display: inline-block; color: var(--accent); text-decoration: underline; text-underline-offset: 2px }
 @media (max-width: 440px) { #pair[open] { padding: 26px; margin-block: auto } }
 @media (max-height: 650px) { body:has(#pair[open]) { height: auto } #pair[open] { margin-block: 24px } }
@@ -175,6 +175,9 @@ body:has(#pair[open]) > #workspace, body:has(#pair[open]) .conversation-bar > bu
 }
 
 #connection, .queued small { color: var(--muted); font-size: 12px; line-height: 1.4 }
+#connectionStatus:not([hidden]) { display: flex; align-items: center; gap: 12px }
+#connectionStatus p { flex: 1; margin: 0 }
+#retryConnection { min-height: 44px; font-size: 12px; color: var(--accent) }
 #connection:empty { display: none }
 .queued small { display: block; margin-top: 6px; white-space: normal }
 .queued .button { display: block; min-height: 44px; margin-top: 4px }
@@ -182,4 +185,4 @@ body:has(#pair[open]) > #workspace, body:has(#pair[open]) .conversation-bar > bu
 @media (max-width: 470px) { #composer .icon-button { width: 40px; min-width: 40px; padding: 10px } }
 @media (max-width: 360px) { #composer .icon-button { width: 32px; min-width: 32px; padding: 6px } #talk span { min-width: 32px; padding-inline: 4px } #talk #levels { width: 44px } }
 
-#remoteNotice { margin: 0; padding: .4rem 1rem; text-align: center; font-size: .75rem; color: var(--muted); }
+#remoteNotice { font-size: .75rem; color: var(--muted) }

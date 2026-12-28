@@ -122,17 +122,26 @@ try {
       await page.waitForFunction(()=>document.querySelector('#pair').open && !!navigator.serviceWorker.controller);
       assert.equal(devices.size,0);
       const pair=async(code)=>{await page.getByLabel('Pairing code',{exact:true}).fill(code);await page.getByRole('button',{name:'Connect',exact:true}).click();};
+      const enrolled=page=>page.waitForFunction(()=>new Promise((resolve,reject)=>{
+        const request=indexedDB.open('conversation-access',1);
+        request.onsuccess=()=>{
+          const db=request.result,read=db.transaction('keys').objectStore('keys').get('phone');
+          read.onsuccess=()=>{db.close();resolve(!!read.result?.token && !!read.result?.tunnel_address);};
+          read.onerror=()=>{db.close();reject(read.error);};
+        };
+        request.onerror=()=>reject(request.error);
+      }));
       await pair('incorrect');await page.locator('#pairError').getByText('That code didn’t match.',{exact:false}).waitFor();assert.equal(devices.size,0);
       await pair('test-pairing-code');await page.waitForFunction(()=>connected && !!snapshot?.queuedSend);
       await page.waitForFunction(()=>!!document.querySelector('#remoteNotice').textContent);
       assert.equal(devices.size,1);const [publicKey,device]=[...devices.entries()][0];
       // Lost enrollment reply: same key/address/token, no second peer, no code re-entry.
-      await page.reload();await page.locator('#remoteNotice').getByText('Remote connection saved.',{exact:true}).waitFor();
+      await page.reload();await enrolled(page);
       assert.equal(devices.size,1);assert.ok(enrollments>=2);assert.ok(localAPI>0);assert.equal(remoteAPI,0);
       await page.waitForFunction(()=>navigator.serviceWorker.controller && document.querySelector('#offlineNotice').hidden);
       const second=await browser.newContext({ignoreHTTPSErrors:true});
       const phone=await second.newPage();await phone.goto(origin+'/#pair=test-pairing-code');
-      await phone.locator('#remoteNotice').getByText('Remote connection saved.',{exact:true}).waitFor();
+      await enrolled(phone);
       assert.equal(devices.size,2);assert.equal(new Set([...devices.values()].map(v=>v.tunnel_address)).size,2);await second.close();
       const blocked=await browser.newContext({ignoreHTTPSErrors:true});
       await blocked.addInitScript(()=>{indexedDB.open=()=>{throw new DOMException('Storage disabled','SecurityError');};});

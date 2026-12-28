@@ -96,7 +96,8 @@ function queued() {
 function connection() {
   modelSettings();
   text($('connectionRoute'),connected ? route : 'Reconnecting');
-  text($('connection'), voice?.interrupted ? 'Audio paused · tap voice to resume.' : voice?.disconnected ? 'Disconnected · voice paused. Reconnecting automatically…' : connected ? '' : connected===null ? 'Connecting to your Mac…' : 'Offline · messages stay on this device until your Mac reconnects.');
+  $('connectionStatus').hidden=connected!==false && !voice?.disconnected;
+  text($('connection'), voice?.interrupted ? 'Audio paused' : voice?.disconnected ? 'Voice reconnecting…' : connected===false ? 'Offline · messages saved on this device' : '');
   if(voice?.disconnected) {
     text($('status'),voice.interrupted ? 'Paused' : 'Disconnected'); text($('voice-label'),'End voice');
     $('talk').ariaLabel=voice.interrupted ? 'Resume voice' : 'Reconnecting'; $('talk').dataset.phase='disconnected';
@@ -869,7 +870,17 @@ function leave() {
 }
 addEventListener('pagehide',leave);
 addEventListener('offline',()=>{connected=false;disconnect(voice);connection();outbox();});
-addEventListener('online',()=>{if(voice)pump(voice);void refresh().catch(e=>notice(e,true));void checkRelease(true);});
+addEventListener('online',async()=>{
+  if($('retryConnection').disabled)return;
+  $('retryConnection').disabled=true;
+  try {
+    if(voice){if(voice.interrupted)await voice.ctx.resume();void pump(voice);}
+    await finishStop();await refresh();
+  } catch(e){notice(e,true);}
+  finally {$('retryConnection').disabled=false;}
+  void checkRelease(true);
+});
+$('retryConnection').onclick=()=>dispatchEvent(new Event('online'));
 addEventListener('storage',e=>{if(e.key===filesKey(chat))renderAttachments();outbox();void flushQueue();});
 try {
   stopping=sessionStorage.getItem('conversation-voice');
