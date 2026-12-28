@@ -108,7 +108,7 @@ function connection() {
   $('fresh').disabled = !connected; $('history').disabled = !connected;
   $('newChat').disabled = !connected;
   for(const row of $('list').children) row.disabled=!connected;
-  $('send').disabled = !chat || addingFiles || (!$('draft').value.trim() && !draftFiles(chat).length); $('attach').disabled = !chat || addingFiles;
+  $('send').disabled = addingFiles || (!$('draft').value.trim() && !draftFiles(chat).length); $('attach').disabled = !chat || addingFiles;
   const sendLabel = !connected ? 'Save message for reconnection' : snapshot?.canCancel ? 'Queue message after this reply' : 'Send message';
   $('send').ariaLabel='Send message'; $('send').setAttribute('aria-description',sendLabel); $('send').title=sendLabel;
   const phase=snapshot?.voice.phase;
@@ -134,12 +134,25 @@ function outbox() {
     }
     if(list.children[index]!==row)list.insertBefore(row,list.children[index] || null);
     text(row.firstChild,[item.text,...(item.files || []).map(f=>f.name)].filter(Boolean).join('\n'));
-    text(row.children[1],item.remote ? (snapshot.queuePaused ? 'Queued · paused' : 'Queued · waiting for this turn to finish') : item.error || (item.chat!==chat ? 'Queued in another chat' : connected ? (snapshot?.canSend ? 'Queued · ready to send' : 'Queued · waiting for this turn to finish') : 'Queued · waiting for connection'));
+    text(row.children[1],!item.chat ? (connected && chat ? 'Queued · choose Send here to send in this chat' : 'Queued · waiting for connection') : item.remote ? (snapshot.queuePaused ? 'Queued · paused' : 'Queued · waiting for this turn to finish') : item.error || (item.chat!==chat ? 'Queued in another chat' : connected ? (snapshot?.canSend ? 'Queued · ready to send' : 'Queued · waiting for this turn to finish') : 'Queued · waiting for connection'));
     const action=row.children[2];
-    action.hidden=item.remote || (!item.error && item.chat===chat);
-    text(action,item.chat!==chat ? 'Open chat' : 'Retry');
+    action.hidden=item.remote || (!item.error && !!item.chat && item.chat===chat);
+    action.disabled=!item.chat && (!connected || !chat);
+    text(action,!item.chat ? 'Send here' : item.chat!==chat ? 'Open chat' : 'Retry');
     action.onclick=async()=>{try{
-      if(item.chat!==chat) { await switchConversation('open',{chat:item.chat}); }
+      if(!item.chat) {
+        if(!connected || !chat)return;
+        const target=chat;
+        await navigator.locks.request('conversation-send',()=>{
+          const saved=JSON.parse(localStorage.getItem(queuePrefix+item.id));
+          if(!saved || saved.chat)return;
+          saved.chat=target;
+          try {localStorage.setItem(queuePrefix+item.id,JSON.stringify(saved));}
+          catch {throw Error('Could not save on this device. Your queued message has not been sent.');}
+        });
+        outbox(); await flushQueue();
+      }
+      else if(item.chat!==chat) { await switchConversation('open',{chat:item.chat}); }
       else { text($('notice'),''); delete item.error; localStorage.setItem(queuePrefix+item.id,JSON.stringify(item)); outbox(); await flushQueue(); }
     }catch(e){notice(e);}};
     const cancel=row.lastChild; text(cancel,'Cancel'); cancel.disabled=false;
@@ -147,11 +160,11 @@ function outbox() {
     cancel.onclick=async()=>{cancel.disabled=true;try{
       await navigator.locks.request('conversation-send',async()=>{
         // Wait for any in-flight send so cancelling cannot race its acknowledgement.
-        if(item.remote || !localStorage.getItem(queuePrefix+item.id)) {
+        if(item.chat && (item.remote || !localStorage.getItem(queuePrefix+item.id))) {
           const result=await api('cancel_queued',{chat:item.chat,message:item.id});
           if(result.cancelled===false)text($('notice'),'This message has already been sent.');
         } else {
-          if(connected && snapshot?.serverQueue) await api('cancel_queued',{chat:item.chat,message:item.id});
+          if(item.chat && connected && snapshot?.serverQueue) await api('cancel_queued',{chat:item.chat,message:item.id});
         }
         localStorage.removeItem(queuePrefix+item.id);
         for(const file of item.files || [])await fileStore('delete',file.id);
@@ -169,6 +182,7 @@ async function flushQueue() {
       if(!lock) return;
       const waiting=new Set();
       for(const item of queued()) {
+      if(!item.chat)continue;
       if(waiting.has(item.chat))continue;
       waiting.add(item.chat);
       if(item.error) continue;
@@ -450,7 +464,7 @@ function position(v) {
   v.segments = v.segments.filter(s => s.offset+s.length > v.played);
 }
 function resetVoiceChat(v) {
-  v.epoch++; v.input.length=0; v.mic.port.postMessage(true);
+  v.epoch++; v.input.length=0; v.packet=null; v.mic.port.postMessage(true);
   for(const node of v.nodes) { try { node.stop(); } catch {} }
   v.nodes.clear(); v.segments=[]; v.gen=-1; v.played=v.received=0; v.end=v.ctx.currentTime;
   v.muted=true;
@@ -479,15 +493,9 @@ async function switchConversation(action, fields={}) {
 function disconnect(v) {
   if(!v || v.closed || v.disconnected)return;
   position(v);
-  v.disconnected=true; v.epoch++; v.setMuted(true); v.input.length=0;
+  v.disconnected=true; v.epoch++;
   for(const n of v.nodes) { try { n.stop(); } catch {} }
   v.nodes.clear(); v.segments=[]; v.received=v.played; v.end=v.ctx.currentTime;
-  if(v.ctx.state==='running') {
-    const tone=v.ctx.createOscillator(), gain=v.ctx.createGain(), at=v.ctx.currentTime;
-    tone.frequency.value=520; gain.gain.setValueAtTime(0.06,at); gain.gain.exponentialRampToValueAtTime(0.001,at+0.18);
-    tone.connect(gain).connect(v.ctx.destination); tone.start(); tone.stop(at+0.2);
-    tone.onended=()=>{tone.disconnect();gain.disconnect();};
-  }
   connection();
 }
 function play(v, r) {
@@ -520,15 +528,17 @@ async function pump(v) {
     if (v.muted) v.lastCapture = performance.now();
     else if (performance.now()-v.lastCapture > 8000) throw Error('No microphone audio. Tap Start voice to reconnect.');
     position(v);
-    // Keep brief stalls in order; discard unsent microphone audio when offline.
-    // A failed request may already have reached the Mac, so never resend its input.
-    if (v.input.length > 60) disconnect(v);
-    const chunks = v.input.splice(0,3);
-    const bytes = new Uint8Array(chunks.length*5120);
-    chunks.forEach((c,i)=>bytes.set(new Uint8Array(c),i*5120));
+    // Retain each numbered packet until acknowledged, including lost replies.
+    if(!v.packet && v.input.length) {
+      const chunks=v.input.splice(0,3), bytes=new Uint8Array(chunks.length*5120);
+      chunks.forEach((c,i)=>bytes.set(new Uint8Array(c),i*5120));
+      v.packet={input:++v.inputSequence,pcm:btoa(String.fromCharCode(...bytes)),chat};
+    }
+    const packet=v.packet;
     const epoch=v.epoch;
     const r = await api('exchange',{session:v.id,generation:v.gen,played:v.played,received:v.received,
-      pcm:bytes.length ? btoa(String.fromCharCode(...bytes)) : undefined});
+      ...packet});
+    if(packet && r.input===packet.input && v.packet===packet)v.packet=null;
     if (!v.closed && epoch===v.epoch) {
       v.disconnected=false; v.interrupted=false; v.setMuted(!!snapshot?.muted); connected=true; connection();
       play(v,r);
@@ -551,7 +561,7 @@ async function start() {
   $('notice').textContent = '';
   if (!navigator.mediaDevices?.getUserMedia) throw Error('Open the trusted HTTPS address in Safari to use the microphone.');
   if(navigator.audioSession)navigator.audioSession.type='play-and-record';
-  const ctx = new AudioContext(), v = {ctx,id:crypto.randomUUID(),nodes:new Set(),segments:[],input:[],gen:-1,played:0,received:0,end:0,epoch:0};
+  const ctx = new AudioContext(), v = {ctx,id:crypto.randomUUID(),nodes:new Set(),segments:[],input:[],inputSequence:0,packet:null,gen:-1,played:0,received:0,end:0,epoch:0};
   starting = v; $('talk').disabled = true; button('end',true,'Cancel voice start');
   $('talk').dataset.phase='starting'; $('talk').ariaLabel='Starting voice';
   try {
@@ -573,17 +583,19 @@ async function start() {
     drawMeter();
     const track = v.track.getAudioTracks()[0];
     v.setMuted = muted => {
-      muted ||= v.disconnected || v.switching || v.pendingMute;
+      muted ||= v.switching || v.pendingMute;
       if (v.muted === !!muted) return;
       v.muted = !!muted; mic.port.postMessage(v.muted);
-      if (muted) { v.input.length=0; heights.fill(4); drawMeter(); }
+      if (muted) { v.input.length=0; v.packet=null; heights.fill(4); drawMeter(); }
       else v.lastCapture=performance.now();
     };
     mic.port.onmessage = e => {
       if (voice !== v || v.muted) return;
       if(e.data.byteLength!==5120) {void stop(v).catch(()=>{});notice(Error('Voice updated. Reload this page and start voice again.'));return;}
       v.lastCapture = performance.now();
-      if (v.input.length <= 60) v.input.push(e.data);
+      // Two minutes at 16 kHz duplex is under 8 MB; never silently drop speech.
+      if(v.input.length>=1500) {void stop(v).catch(()=>{});notice(Error('The connection was unavailable for two minutes. Voice stopped.'));return;}
+      v.input.push(e.data);
       if (!['listening','recording'].includes($('talk').dataset.phase)) return;
       const pcm = new Int16Array(e.data);
       let sum = 0;
@@ -596,7 +608,7 @@ async function start() {
     if(v.closed)return;
     sessionStorage.setItem('conversation-voice',v.id);
     const ready=await api('start',{session:v.id,chat:selected,duplex:true});
-    if(!ready.duplex)throw Error('Update Hey Boss on your Mac to use this version of voice.');
+    if(!ready.duplex || !ready.inputAcknowledged)throw Error('Update Hey Boss on your Mac to use this version of voice.');
     if (v.closed) { stopping=v.id; await finishStop(); return; }
     voice = v; starting = null; v.lastCapture = performance.now(); pump(v);
     button('end',true,'End voice');
@@ -774,10 +786,10 @@ $('composer').ondragover=e=>{if(e.dataTransfer.types.includes('Files'))e.prevent
 $('composer').ondrop=e=>{if(e.dataTransfer.files.length){e.preventDefault();void addFiles([...e.dataTransfer.files]);}};
 $('draft').oninput=()=>{connection();try{saveDraft();}catch{notice(Error('Could not save on this device. Keep this page open or copy your message.'));}};
 $('composer').onsubmit = async e => {
-  e.preventDefault(); const text=$('draft').value.trim(); if(!chat || addingFiles) return;
+  e.preventDefault(); const text=$('draft').value.trim(); if(addingFiles) return;
   try {
     const files=draftFiles(chat);if(!text && !files.length)return;
-    const item={id:crypto.randomUUID(),chat,text,files,created:Math.max(Date.now(),...queued().map(item=>item.created+1))};
+    const item={id:crypto.randomUUID(),chat:chat || null,text,files,created:Math.max(Date.now(),...queued().map(item=>item.created+1))};
     localStorage.setItem(queuePrefix+item.id,JSON.stringify(item));
     localStorage.removeItem(filesKey(chat));renderAttachments();
     $('draft').value=''; saveDraft(); $('notice').textContent=''; outbox();connection();
