@@ -654,6 +654,8 @@ async function pump(v) {
         if (preview) line.scrollTop = line.scrollHeight;
       }
       delay = v.packet ? 65 : v.blocks.length || v.input.length >= 3 || (r.pcm && v.received-r.offset>r.rate*.08 && v.end-v.ctx.currentTime<1) ? 0 : snapshot?.voice.listeningPaused && !v.segments.length ? 450 : 65;
+      // Capture wakes the pump every 80 ms. Keep a fallback if the mic stalls.
+      if (delay===65 && !v.packet && !v.muted && !v.input.length && v.end-v.ctx.currentTime>.3) delay=100;
     }
   } catch(e) {
     if (!v.closed) {
@@ -705,6 +707,9 @@ async function start() {
       if(e.data.byteLength!==5120) {void stop(v).catch(()=>{});notice(Error('Voice updated. Reload this page and start voice again.'));return;}
       v.lastCapture = performance.now();
       captureFrame(v,e.data);
+      // While the reply plays, send a fresh duplex frame on arrival. A pending
+      // packet or failed exchange keeps its own backoff and exact payload.
+      if (v.timer && v.segments.length && !v.disconnected && !v.packet && !v.blocks.length) pump(v);
       if (!['starting','listening','recording'].includes($('talk').dataset.phase)) return;
       const pcm = new Int16Array(e.data);
       let sum = 0;

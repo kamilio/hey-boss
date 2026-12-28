@@ -289,6 +289,17 @@ async (page) => {
   await page.waitForFunction(()=>!voice.packet && voice.input.length<3);
   continuous=true;
   await page.waitForFunction(()=>voice.gen===2 && voice.received>voice.played);
+  await page.waitForFunction(()=>voice.timer && !voice.packet && !voice.input.length && voice.segments.length);
+  await page.evaluate(()=>{
+    const port=voice.mic.port,receive=port.onmessage;
+    port.onmessage=e=>{
+      const ready=voice.timer && !voice.packet && !voice.input.length && voice.segments.length;
+      receive(e);
+      if(ready){window.sentOnArrival=!!voice.pumping;port.onmessage=receive;}
+    };
+  });
+  await page.waitForFunction(()=>window.sentOnArrival!==undefined);
+  if (!await page.evaluate(()=>window.sentOnArrival)) throw Error('Microphone frame waited for a playback poll');
   oldPlaybackWindow=true;
   await page.waitForTimeout(1000);
   oldPlaybackWindow=false;
