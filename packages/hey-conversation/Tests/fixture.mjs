@@ -15,6 +15,8 @@ const chats=new Map([[selected,{id:selected,title:'Plan for today',messages:[]}]
 let inputSequence=0,inputAccepted=0,inputOffset=0,inputBytes=0,inputRetries=0,inputMismatches=0;
 let lostInput=false,leaveAfterInput=false,partialInput=false,noInputAcknowledgements=false;
 const inputPackets=new Map();
+let deferIdleState=false;
+const idleResponses=[];
 let peerConfig, bridge;
 async function startBridge() {
   bridge=spawn(resolve(root,'../hey-tunnel/target/release/hey-tunnel'),['--listen','127.0.0.1:4789','--router-endpoint',peerConfig.router_endpoint,'--origin',origin,'--tls-cert',resolve(build,'server.pem'),'--tls-key',resolve(build,'server.key')],{stdio:['ignore','ignore','pipe']});
@@ -53,6 +55,7 @@ async function handler(req,res) {
   const json=(value,status=200)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value));};
   if(req.url==='/control') {
     const input=bytes?JSON.parse(bytes):{};
+    if(input.reset||input.releaseIdleState){deferIdleState=false;for(const reply of idleResponses.splice(0))reply();}
     // Each reset starts an independent test scenario, including rate-limit state.
     if(input.reset)await resetBridge();
     if(input.reset){offline=false;remote=false;lost=false;delayedMute=false;localDown=false;localHang=false;leaveAfterSend=false;sendAttempts=0;bridgeOpens=0;session=null;muted=false;paused=false;receipts.clear();for(const chat of chats.values())chat.messages=[];revision++;}
@@ -64,7 +67,8 @@ async function handler(req,res) {
     if('localHang'in input)localHang=input.localHang;
     if('lostInput'in input)lostInput=input.lostInput;if('leaveAfterInput'in input)leaveAfterInput=input.leaveAfterInput;
     if('partialInput'in input)partialInput=input.partialInput;if('noInputAcknowledgements'in input)noInputAcknowledgements=input.noInputAcknowledgements;
-    return json({offline,remote,localDown,receipts:receipts.size,sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches});
+    if('deferIdleState'in input)deferIdleState=input.deferIdleState;
+    return json({offline,remote,localDown,receipts:receipts.size,sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingIdleStates:idleResponses.length});
   }
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
   if(req.url==='/test-profile' && req.socket.localPort===4787) {
@@ -87,7 +91,11 @@ async function handler(req,res) {
   const reply=value=>json({status:'ok',...value});
   switch(p.action) {
     case 'list':return reply({chats:[...chats.values()].map(({id,title})=>({id,title})),next:null});
-    case 'state': return reply({chat:chat.id,revision,probe:p.probe,mine:session===p.session,voice:{phase:session?'listening':'idle',message:session?'Listening':'Voice off'},...(p.revision===revision?{}:{messages:chat.messages,heading:chat.title,hint:'Start voice or type a message.',placeholder:'Message Hey Boss…'}),muted,paused,canPause:!!session,canSend:true,canSelectModel:!session,model:'default',models:[{id:'default',name:'Hey Boss'}],start:0,queue:[]});
+    case 'state': {
+      const state={chat:chat.id,revision,probe:p.probe,mine:session===p.session,voice:{phase:session?'listening':'idle',message:session?'Listening':'Voice off'},...(p.revision===revision?{}:{messages:chat.messages,heading:chat.title,hint:'Start voice or type a message.',placeholder:'Message Hey Boss…'}),muted,paused,canPause:!!session,canSend:true,canSelectModel:!session,model:'default',models:[{id:'default',name:'Hey Boss'}],start:0,queue:[]};
+      if(deferIdleState&&!session){idleResponses.push(()=>reply(state));return;}
+      return reply(state);
+    }
     case 'send':
       sendAttempts++;
       if(!receipts.has(p.message)){receipts.set(p.message,p.chat);chat.messages.push({speaker:'You',text:p.text},{speaker:'Hey Boss',text:'Start with the proposal while you have a clear hour.\n\n- Finish the proposal\n- Review the conversation flow\n- Leave the evening open'});revision++;}
