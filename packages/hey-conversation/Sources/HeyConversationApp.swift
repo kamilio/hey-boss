@@ -192,8 +192,9 @@ struct ConversationView: View {
                                 .contextMenu {
                                     Button("Remove queued message", systemImage: "trash", role: .destructive) {
                                         Task { await store.removeQueued(item.id, chat: item.chat) }
-                                    }.disabled(store.busy)
+                                    }.tint(ConversationColors.danger).disabled(store.busy)
                                 }
+                                .id("outbox-\(item.id)")
                         }
                         ForEach(store.snapshot?.queue ?? []) { item in
                             VStack(alignment: .trailing, spacing: 6) {
@@ -205,8 +206,9 @@ struct ConversationView: View {
                                 .contextMenu {
                                     Button("Remove queued message", systemImage: "trash", role: .destructive) {
                                         if let chat = store.saved.chat { Task { await store.removeQueued(item.id, chat: chat) } }
-                                    }.disabled(store.busy || !store.connected)
+                                    }.tint(ConversationColors.danger).disabled(store.busy || !store.connected)
                                 }
+                                .id("queue-\(item.id)")
                         }
                         Color.clear.frame(height: 1).id("bottom")
                     }.padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: 768).frame(maxWidth: .infinity)

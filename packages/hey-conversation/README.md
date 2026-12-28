@@ -4,8 +4,8 @@ A native SwiftUI voice app for the existing Mac conversations. Native audio,
 Keychain sign-in, durable text outbox, and the shared Rust WireGuard core.
 
 ```text
-iPhone ── trusted LAN HTTPS ── router ── private Mac
-   └──── Rust WireGuard over trusted WSS ───────┘
+iPhone ── trusted LAN HTTPS ───────── private Conversations service
+   └──── Rust WireGuard over relay WSS ────────┘
 ```
 
 ## Install and renew
@@ -30,7 +30,7 @@ connection profile into the app. The iPhone generates its own WireGuard identity
 its private key stays in Keychain. The app verifies the authenticated conversation
 through Rust TLS before saving the profile.
 
-Use Settings → Update connection when the public address changes. Updating the
+Use Settings → Update connection when the relay address changes. Updating the
 same Mac keeps drafts and queued message IDs. Recent transcript and unsent text
 remain available after an offline relaunch.
 
@@ -38,11 +38,13 @@ If the Mac reports that this device identity was revoked, touch and hold
 Copy pairing command and choose Create new pairing identity, then run the new
 command on your Mac. This keeps drafts and queued messages on the iPhone.
 
-The public HTTPS site and WSS bridge use a publicly trusted certificate. The
+The HTTPS site and outbound relay WSS use a publicly trusted certificate. The
 private backend certificate is verified inside Rust. No system VPN, certificate
 profile, or device-wide routing is installed; only Conversations traffic enters
-the tunnel. An optional trusted LAN endpoint is preferred while reachable; the
-tunnel connects automatically when local access drops and closes on return.
+the tunnel. Public IP literals are rejected in bridge and LAN URLs, including
+saved profiles, without discarding drafts or the local identity. No home router
+ports need exposure. Omit `local_url` until trusted private DNS is available;
+then the app prefers LAN while reachable and closes the tunnel on return.
 
 Voice continues in the background; a call or disconnected headset ends capture.
 

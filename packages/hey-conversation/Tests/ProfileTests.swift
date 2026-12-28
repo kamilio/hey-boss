@@ -1,4 +1,5 @@
 import XCTest
+import Security
 @testable import HeyConversation
 
 @MainActor func fixtureProfile() async throws -> String {
@@ -32,6 +33,14 @@ final class ProfileTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         throw ConversationError("Pairing verification did not reach the fixture.")
+    }
+    private func savedCredentialData() throws -> Data {
+        var query = Connection.keychain
+        query[kSecReturnData as String] = true
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { throw ConversationError("Saved test credential missing.") }
+        return data
     }
     func testProfileUsesPersistentLocalIdentityAndSeparateOrigins() throws {
         let first = try Connection.identity()
@@ -79,6 +88,41 @@ final class ProfileTests: XCTestCase {
             XCTAssertThrowsError(try Connection.profile(encoded(next)), field)
         }
         XCTAssertThrowsError(try Connection.profile("https://mac.local:4785/#pair=0123456789abcdef0123456789abcdef"))
+    }
+    func testEndpointLiteralPolicyIncludesNormalizedAndMappedAddresses() throws {
+        let rejected = ["203.0.113.7", "203.0.113.7.", "203.1", "3405803783", "0xcb007107", "0313.0.0161.07",
+            "%32%30%33.0.113.7", "２０３.０.１１３.７", "4294967296", "0.0.0.0", "169.254.1.1", "172.15.0.1", "172.32.0.1",
+            "224.0.0.1", "[2001:db8::1]", "[fe80::1]", "[::]", "[::ffff:203.0.113.7]", "[::ffff:cb00:7107]"]
+        for host in rejected {
+            var next = try profile(); next["bridge_url"] = "wss://\(host)/tunnel"; next["local_url"] = nil
+            XCTAssertThrowsError(try Connection.profile(encoded(next)), host)
+            next = try profile(); next["local_url"] = "https://\(host):8443"
+            XCTAssertThrowsError(try Connection.profile(encoded(next)), host)
+        }
+        let permitted = ["relay.example", "localhost", "127.0.0.1", "127.1", "2130706433", "10.2.3.4", "172.16.0.1", "172.31.255.254",
+            "192.168.1.1", "0xc0a80101", "[::1]", "[fc00::1]", "[fd12:3456::1]", "[::ffff:127.0.0.1]", "[::ffff:192.168.1.1]"]
+        for host in permitted {
+            var next = try profile(); next["bridge_url"] = "wss://\(host)/tunnel"; next["local_url"] = "https://\(host):8443"
+            XCTAssertNoThrow(try Connection.profile(encoded(next)), host)
+        }
+    }
+    func testPersistedPublicEndpointsAreBlockedWithoutDeletingCredentialsOrIdentity() throws {
+        let previous = try Connection.load()
+        defer { if let previous { try? previous.save() } else { try? Connection.forget() } }
+        let identity = try Connection.identity().publicKey.rawRepresentation
+        let hosts = ["203.0.113.7", "3405803783", "0xcb007107", "[2001:db8::1]", "[::ffff:203.0.113.7]"]
+        for host in hosts {
+            for local in [false, true] {
+                var connection = try Connection.profile(encoded(profile()))
+                if local { connection.remote?.local_url = "https://\(host):8443" }
+                else { connection.remote?.bridge_url = "wss://\(host)/tunnel" }
+                try connection.save() // Simulate a profile persisted by an older app.
+                let before = try savedCredentialData()
+                XCTAssertThrowsError(try Connection.load(), host)
+                XCTAssertTrue(try savedCredentialData() == before)
+                XCTAssertTrue(try Connection.identity().publicKey.rawRepresentation == identity)
+            }
+        }
     }
     @MainActor func testClosedTransportCannotReconnect() async throws {
         let transport = Transport(try Connection.profile(encoded(profile())))
@@ -242,6 +286,40 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(store.saved.origin, oldConnection.storageID)
         XCTAssertEqual(store.saved.outbox.map(\.id), [message.id])
         XCTAssertEqual(store.saved.drafts[chat], "Keep this draft.")
+        await store.disconnect()
+    }
+    @MainActor func testBlockedSavedEndpointPreservesDraftsUntilRelayProfileVerified() async throws {
+        _ = try await control(["reset": true])
+        let text = try await fixtureProfile()
+        var blocked = try Connection.profile(text)
+        blocked.origin = URL(string: "https://203.0.113.7")!
+        blocked.remote?.bridge_url = "wss://203.0.113.7/tunnel"
+        blocked.remote?.local_url = "https://203.0.113.7:8443"
+        try blocked.save()
+        let identity = try Connection.identity().publicKey.rawRepresentation
+        let originalCredential = try savedCredentialData()
+        let chat = "11111111-1111-4111-8111-111111111111"
+        let message = OutboxMessage(chat: chat, text: "Keep while replacing the endpoint.", error: "Held for test")
+        var saved = SavedConversation()
+        saved.origin = blocked.storageID; saved.chat = chat
+        saved.outbox = [message]; saved.drafts[chat] = "Keep the draft."
+        try saved.save()
+        let store = ConversationStore()
+        XCTAssertNil(store.transport)
+        XCTAssertTrue(store.notice.contains("relay’s DNS name"))
+        XCTAssertEqual(store.saved.origin, blocked.storageID)
+        XCTAssertEqual(store.saved.outbox.map(\.id), [message.id])
+        store.foreground(false)
+        let persisted = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
+        XCTAssertEqual(persisted.outbox.map(\.id), [message.id])
+        XCTAssertEqual(persisted.drafts[chat], "Keep the draft.")
+        XCTAssertTrue(try savedCredentialData() == originalCredential)
+        XCTAssertTrue(try Connection.identity().publicKey.rawRepresentation == identity)
+        await store.connect(text) // Only the isolated localhost fixture is contacted.
+        XCTAssertTrue(store.connected, store.notice)
+        XCTAssertEqual(try Connection.load()?.origin.absoluteString, "https://localhost:4788")
+        XCTAssertEqual(store.saved.outbox.map(\.id), [message.id])
+        XCTAssertEqual(store.saved.drafts[chat], "Keep the draft.")
         await store.disconnect()
     }
 }
