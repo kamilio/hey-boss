@@ -210,8 +210,9 @@ export async function request(path, options) {
   requests.count++;
   try {
     const response=await active.request(path,{...options,headers:headers(options)});
-    const bytes=await response.arrayBuffer();
     if(response.ok && active===tunnel)route('Private tunnel');
+    if(response.headers.get('Content-Type')?.includes('application/x-ndjson'))return response;
+    const bytes=await response.arrayBuffer();
     return new Response(bytes,{status:response.status,headers:response.headers});
   } catch(error) {
     if(active.closed && tunnel===active)tunnel=null;

@@ -4,7 +4,16 @@ const {webkit,chromium}=require(process.env.PLAYWRIGHT_CORE || 'playwright-core'
 const root=path.resolve(__dirname,'..');
 const assets={'/':'src/conversation_web/index.html','/components.css':'src/issues/web/components.css','/brand.png':'src/issues/web/icon.png'};
 const shellAssets=['/','/app.js','/transport.js','/connection.json','/app.css','/components.css','/brand.png','/icon.png','/manifest.webmanifest','/mic.js','/tunnel/tunnel.js','/tunnel/http.js','/tunnel/identity.js','/tunnel/pkg/hey_tunnel.js','/tunnel/pkg/hey_tunnel_bg.wasm'];
-const fixture={};
+const watchers=new Set();
+const fixture=new Proxy({},{
+ set(target,key,value){
+  target[key]=value;
+  if(key==='offline' && value)for(const res of watchers)res.destroy();
+  if(!target.manual && ['busy','revision','blockState'].includes(key))
+   for(const res of watchers)res.write('{"state":true}\n');
+  return true;
+ }
+});
 const server=http.createServer((req,res)=>{
  if(fixture.offline){req.socket.destroy();return;}
  if(req.url==='/sw.js' && fixture.failWorker){res.writeHead(503);return res.end();}
@@ -20,9 +29,19 @@ const server=http.createServer((req,res)=>{
   });return;
  }
  if(req.url==='/api' && fixture.pairing && !fixture.paired){res.writeHead(403);return res.end();}
- if(req.url==='/api' && fixture.messages){
+ if(req.url==='/api'){
   let body='';req.on('data',b=>body+=b);req.on('end',()=>{
    const p=JSON.parse(body),r={status:'ok'},chat=p.chat || fixture.chat;
+   if(p.action==='watch'){
+    if(!fixture.messages){res.writeHead(204);return res.end();}
+    watchers.add(res);res.once('close',()=>watchers.delete(res));
+    fixture.subscriptions=(fixture.subscriptions || 0)+1;fixture.stream=res;
+    res.writeHead(200,{'Content-Type':'application/x-ndjson'});
+    res.write('{"status":"ok","ready":true,"state":true,"list":true}\n');
+    return;
+   }
+   if(!fixture.messages){res.writeHead(404);return res.end();}
+   if(p.action==='state')fixture.reads=(fixture.reads || 0)+1;
    if(p.action==='list'){
     if(fixture.failList){res.writeHead(503);res.end();return;}
     const chats=fixture.chats || [...fixture.messages.keys()].map(id=>({id,title:'Saved conversation'}));
@@ -76,7 +95,7 @@ const server=http.createServer((req,res)=>{
  await new Promise(r=>server.listen(0,'127.0.0.1',r));const origin='http://127.0.0.1:'+server.address().port;
  try {
   for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]) {
-   for(const file of ['conversation_render_checks.js','conversation_stream_checks.js','conversation_model_checks.js','conversation_safari_checks.js','conversation_recovery_checks.js','conversation_navigation_checks.js','conversation_cached_chats_checks.js','conversation_transport_checks.js','conversation_offline_checks.js','conversation_pairing_checks.js','conversation_sidebar_checks.js','conversation_queue_checks.js','conversation_attachment_checks.js','conversation_cache_checks.js','conversation_cache_update_checks.js']) {
+   for(const file of ['conversation_render_checks.js','conversation_stream_checks.js','conversation_push_checks.js','conversation_model_checks.js','conversation_safari_checks.js','conversation_recovery_checks.js','conversation_tool_checks.js','conversation_navigation_checks.js','conversation_cached_chats_checks.js','conversation_transport_checks.js','conversation_offline_checks.js','conversation_pairing_checks.js','conversation_sidebar_checks.js','conversation_queue_checks.js','conversation_attachment_checks.js','conversation_cache_checks.js','conversation_cache_update_checks.js']) {
     const browser=await engine.launch(name==='chrome'?{channel:'chrome',headless:true}:{headless:true});
     try {
      for(const key of Object.keys(fixture))delete fixture[key];fixture.browser=name;

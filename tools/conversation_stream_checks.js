@@ -3,11 +3,10 @@ async (page,fixture)=>{
   const chat='10000000-0000-4000-8000-000000000000';
   const prefix='<p>Keep <strong>this</strong> link <a href="/first">open</a>.</p>\n<pre><code>'+('example\n'.repeat(80))+'</code></pre>\n';
   const reply={speaker:'Hey Boss',html:prefix+'<p>A short</p>\n'};
-  Object.assign(fixture,{busy:true,chat,revision:1,messages:new Map([[chat,[reply]]])});
+  Object.assign(fixture,{manual:true,busy:true,chat,revision:1,messages:new Map([[chat,[reply]]])});
   await page.reload();
   await page.getByRole('article',{name:'Hey Boss'}).waitFor();
   await page.evaluate(()=>{
-    clearTimeout(observeTimer);
     const row=document.querySelector('article');
     window.firstLink=row.querySelector('a');
     window.firstCode=row.querySelector('pre');

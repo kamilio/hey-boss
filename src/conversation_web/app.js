@@ -9,7 +9,7 @@ async function transport() {
   }));
 }
 let chat, voice, starting, snapshot, after, refreshCount = 0, rendered, before;
-let connected = null, sending = false;
+let connected = null, sending = false, sendAgain=false;
 let stopping = null;
 let listing = false;
 let choosingModel = false;
@@ -89,7 +89,7 @@ async function addFiles(files) {
       try {localStorage.setItem(filesKey(target),JSON.stringify([...draftFiles(target),file]));}
       catch(e){await fileStore('delete',file.id);throw e;}
     }
-  }catch(e){notice(e);}finally{addingFiles=false;if(chat===target)renderAttachments();connection();}
+  }catch(e){notice(e);}finally{addingFiles=false;resumeRelease();if(chat===target)renderAttachments();connection();}
 }
 function queued() {
   return Object.keys(localStorage).filter(key=>key.startsWith(queuePrefix))
@@ -197,12 +197,13 @@ function outbox() {
   for(const row of old.values())row.remove();
 }
 async function flushQueue() {
-  if(sending || !connected || !snapshot?.queuedSend || $('pair').open) return;
+  if(!connected || !snapshot?.queuedSend || $('pair').open || !queued().length)return;
+  if(sending){sendAgain=true;return;}
   sending=true;
   try {
-    await navigator.locks.request('conversation-send',{ifAvailable:true},async lock=>{
-      if(!lock) return;
+    await navigator.locks.request('conversation-send',async()=>{
       const waiting=new Set();
+      let sent=false;
       for(const item of queued()) {
       if(!item.chat)continue;
       if(waiting.has(item.chat))continue;
@@ -219,20 +220,20 @@ async function flushQueue() {
         }
         const result=await api('send',{chat:item.chat,text:item.text,message:item.id,files:(item.files || []).map(f=>f.id)});
         if(result.accepted?.toLowerCase()!==item.id) throw Error('The Mac did not confirm this queued message. Update Hey Boss before retrying.');
-        clearTimeout(observeTimer); observeTimer=setTimeout(observe,160);
+        sent=true;waiting.delete(item.chat);
         localStorage.removeItem(queuePrefix+item.id);
         for(const file of item.files || [])await fileStore('delete',file.id);
       } catch(e) {
         if(connected && !$('pair').open) { item.error=e.message; localStorage.setItem(queuePrefix+item.id,JSON.stringify(item)); }
         notice(e,!connected);
       }
-      await refresh().catch(e=>notice(e,true));
       outbox();
-      break;
+      if(!connected)break;
       }
+      if(connected && sent)await refresh().catch(e=>notice(e,true));
     });
   } catch(e) { notice(e); }
-  finally { sending=false; }
+  finally { sending=false;if(sendAgain){sendAgain=false;void flushQueue();} resumeRelease(); }
 }
 function text(el, value) { if (el.textContent !== value) el.textContent = value; }
 // Keep already rendered paragraphs, selections and code scroll positions intact.
@@ -280,17 +281,27 @@ function updateReply(row, html, streaming) {
     requestAnimationFrame(reveal);
   });
 }
-function notice(e, polling = false) {
-  text($('notice'), polling && !connected ? '' : e.message || String(e));
-  $('notice').toggleAttribute('data-connection', polling);
+function notice(e, background = false) {
+  text($('notice'), background && !connected ? '' : e.message || String(e));
+  $('notice').toggleAttribute('data-connection', background);
+}
+function requirePair() {
+  unwatch();
+  chatCache.clear();
+  connected=false; connection();
+  $('chats').close();
+  $('settingsSheet').close();
+  if (!$('pair').open) $('pair').show();
+  if(tunnelOnly)void prepareBrowserPair();
 }
 async function api(action, fields = {}) {
   if(action==='state')fields={...fields,compactTools:true};
   const unavailable = message => {
+    disconnected();
     failedRequests++;
     connected=false;
     connection();
-    if(failedRequests>=3){$('connectionHelp').hidden=tunnelOnly;void checkRelease();}
+    if(failedRequests>=3){$('connectionHelp').hidden=tunnelOnly;void checkRelease(failedRequests===3);}
     return Object.assign(Error(message),{retryable:true});
   };
   let res;
@@ -298,14 +309,7 @@ async function api(action, fields = {}) {
     body:JSON.stringify({action, chat, session:voice?.id, ...fields}), signal:AbortSignal.timeout(action==='upload'?30000:6500)}); }
   catch { throw unavailable('The Mac is unavailable. Check the connection and try again.'); }
   if (res.status === 403) {
-    chatCache.clear();
-    rendered=null;
-    $('messages').replaceChildren();
-    connected=false; connection();
-    $('chats').close();
-    $('settingsSheet').close();
-    if (!$('pair').open) $('pair').show();
-    if(tunnelOnly)void prepareBrowserPair();
+    requirePair();
     throw Error('Pair this device to continue.');
   }
   if(res.status===413)throw Error('This attachment is too large. Choose a file up to 5 MB.');
@@ -560,6 +564,7 @@ function renderState(s,cached=false) {
       if(chatCache.size>8)chatCache.delete(chatCache.keys().next().value);
     }
   }
+  if(!cached)ensureWatch();
   try { outbox(); if(!cached)void flushQueue(); } catch { notice(Error('Could not read queued messages on this device.')); }
 }
 function cleanup(v) {
@@ -606,6 +611,7 @@ async function stop(v, tell = true) {
   cleanup(v);
   if (tell) { stopping=v.id; await finishStop(); }
   else sessionStorage.removeItem('conversation-voice');
+  resumeRelease();
 }
 async function finishStop() {
   const id=stopping; if(!id)return;
@@ -986,7 +992,7 @@ $('model').onchange=async()=>{
   choosingModel=true;modelSettings();text($('modelError'),'');
   try {await api('model',{chat:target,text:model});await refresh();}
   catch(e){text($('modelError'),e.message);}
-  finally{choosingModel=false;modelSettings();}
+  finally{choosingModel=false;modelSettings();resumeRelease();}
 };
 $('visualViewer').onclose=()=>{touches.clear();$('visualImage').removeAttribute('src');};
 $('zoomIn').onclick=()=>zoomVisual(zoom*1.5);$('zoomOut').onclick=()=>zoomVisual(zoom/1.5);$('fitVisual').onclick=fitVisual;
@@ -1133,13 +1139,15 @@ if(tunnelOnly) {
 }
 $('pairForm').onsubmit=e=>{e.preventDefault();void pair($('code').value.trim());};
 function leave() {
+  away=true;unwatch();
   const v=voice || starting; if(!v)return;
   stopping=v.id; cleanup(v); network?.leave(JSON.stringify({action:'stop',chat,session:v.id}));
 }
 addEventListener('pagehide',leave);
-addEventListener('offline',()=>{connected=false;disconnect(voice);connection();outbox();});
+addEventListener('offline',()=>{unwatch();connected=false;disconnect(voice);connection();outbox();});
 addEventListener('online',async()=>{
   if($('retryConnection').disabled)return;
+  unwatch();
   $('retryConnection').disabled=true;
   try {
     if(voice){if(voice.interrupted)await voice.ctx.resume();void pump(voice);}
@@ -1166,6 +1174,10 @@ function workerRequest(worker,type,timeout=35000) {
     };
     worker.postMessage({type},[channel.port2]);
   });
+}
+function resumeRelease() {
+  if(pendingRelease)reloadRelease(pendingRelease);
+  else if(waitingRelease && releaseSafe())void checkRelease(true);
 }
 function releaseSafe() {return !voice && !starting && !stopping && !sending && !addingFiles && !choosingModel && !$('pair').open;}
 function reloadRelease(revision) {
@@ -1267,20 +1279,101 @@ addEventListener('phone-route',event=>{route=event.detail;text($('connectionRout
 $('retryOffline').onclick=()=>{void enableOffline();void checkRelease(true);};
 void enableOffline();
 void checkRelease();
-addEventListener('pageshow',()=>{void checkRelease(true);});
+addEventListener('pageshow',()=>{if(away){away=false;void reconnect();}void checkRelease(true);});
 document.addEventListener('visibilitychange',()=>{
   if(!document.hidden && voice) {holdScreen(voice);voice.ctx.resume().catch(()=>{});pump(voice);}
-  if(!document.hidden){void checkRelease(true);void refresh().catch(e=>notice(e,true));}
+  if(!document.hidden && !away){void checkRelease(true);if(!watch)void reconnect();}
 });
-let observeTimer;
-async function observe(){if(!document.hidden && !$('pair').open){try{await finishStop();await refresh();}catch(e){notice(e,true);}}
-  if(pendingRelease)reloadRelease(pendingRelease);
-  if(waitingRelease && releaseSafe())void checkRelease();
-  // Follow streaming text closely without competing with microphone uploads.
-  const replying=connected && !document.hidden && !snapshot?.paused && snapshot?.voice.phase==='thinking';
-  clearTimeout(observeTimer);
-  observeTimer=setTimeout(observe,replying && !voice ? 160 : !voice?.disconnected && (voice || replying) ? 450 : 1400);
+// A single subscription follows the selected chat and microphone session.
+// Only retry a broken connection. Healthy idle streams send no requests.
+let watch, retryTimer, retryDelay=500, away=false;
+function unwatch() {
+  clearTimeout(retryTimer);retryTimer=null;
+  if(!watch)return;
+  clearTimeout(watch.timeout);
+  watch.controller.abort();
+  watch=null;
 }
+function disconnected() {
+  if(retryTimer || away || $('pair').open)return;
+  unwatch();
+  connected=false;connection();
+  if(!navigator.onLine)return;
+  retryTimer=setTimeout(reconnect,retryDelay);
+  retryDelay=Math.min(15000,retryDelay*2);
+}
+async function reconnect() {
+  unwatch();
+  if(away || $('pair').open)return;
+  try {await finishStop();await refresh();}
+  catch(e){notice(e,true);}
+}
+function ensureWatch() {
+  if(away || !connected || !chat || $('pair').open)return;
+  if(watch?.chat===chat && watch.session===voice?.id)return;
+  unwatch();
+  watch={chat,session:voice?.id,controller:new AbortController()};
+  void subscribe(watch);
+}
+async function changed(stream) {
+  if(stream.updating)return;
+  stream.updating=true;
+  try {
+    while(watch===stream && (stream.state || stream.list)) {
+      const {state,list:library}=stream;
+      if(library && !state)void flushQueue();
+      stream.state=stream.list=false;
+      await Promise.all([state && refresh(),library && $('chats').open && $('list').children.length<=30 && list(true)]);
+    }
+  } catch(e){notice(e,true);}
+  finally {stream.updating=false;}
+}
+async function subscribe(stream) {
+  const deadline=ms=>{
+    clearTimeout(stream.timeout);
+    stream.timeout=setTimeout(()=>stream.controller.abort(),ms);
+  };
+  try {
+    deadline(15000);
+    const response=await (await transport()).request('/api',{method:'POST',
+      headers:{'Content-Type':'application/json',Accept:'application/x-ndjson'},
+      body:JSON.stringify({action:'watch',chat:stream.chat,session:stream.session,revision:rendered}),
+      signal:stream.controller.signal});
+    if(watch!==stream)return;
+    if(response.status===403){requirePair();return;}
+    if(!response.ok)throw Error();
+    if(response.status===204 || !response.headers.get('Content-Type')?.includes('application/x-ndjson'))return;
+    const reader=response.body.getReader(),decoder=new TextDecoder();
+    let pending='';
+    while(watch===stream) {
+      const {done,value}=await reader.read();
+      if(watch!==stream)return;
+      if(done)throw Error();
+      pending+=decoder.decode(value,{stream:true});
+      const lines=pending.split('\n');
+      pending=lines.pop();
+      if(pending.length>8192)throw Error();
+      for(const line of lines) {
+        if(!line)continue;
+        const event=JSON.parse(line);
+        deadline(45000);
+        if(event.ready) {
+          if(retryDelay>500)void checkRelease(true);
+          retryDelay=500;
+        }
+        if(voice && (event.ready || event.audio))wakeVoice();
+        stream.state ||= event.state;
+        stream.list ||= event.list;
+      }
+      if(stream.state || stream.list)void changed(stream);
+    }
+  } catch {
+    if(watch!==stream)return;
+    network?.networkChanged?.();
+    disconnected();
+  } finally {clearTimeout(stream.timeout);}
+}
+addEventListener('phone-lan-ready',()=>{if(watch){unwatch();ensureWatch();}});
 async function pairFromLink() {
   if(tunnelOnly){if(location.hash)history.replaceState(null,'',location.pathname+location.search);return;}
   const code=new URLSearchParams(location.hash.slice(1)).get('pair');
@@ -1292,5 +1385,5 @@ async function pairFromLink() {
 addEventListener('hashchange',pairFromLink);
 void pairFromLink().then(()=>{
   if(wide.matches && !$('pair').open && !$('list').children.length)void list(true);
-  void observe();
+  void reconnect();
 });
