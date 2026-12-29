@@ -290,6 +290,11 @@ final class ConversationUITests: XCTestCase {
                 XCTAssertTrue(app.buttons["Stop reply"].isHittable)
                 shot("reply-menu-edge-tap")
                 app.tap()
+                XCTAssertTrue(app.buttons["Speak now"].waitForNonExistence(timeout: 5))
+                let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    self.app.buttons["End voice"].isHittable
+                }, object: nil)
+                XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
             } else { XCTAssertTrue(control.isHittable, name) }
             XCTAssertGreaterThanOrEqual(control.frame.minX, app.frame.minX, name)
             XCTAssertLessThanOrEqual(control.frame.maxX, app.frame.maxX, name)
