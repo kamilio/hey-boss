@@ -262,7 +262,4 @@ body:has(#pair[open]) > #workspace, body:has(#pair[open]) .conversation-bar > bu
 .queued small { display: block; margin-top: 6px; white-space: normal }
 .queued .button { display: block; min-height: 44px; margin-top: 4px }
 
-@media (max-width: 470px) { #composer .icon-button { width: 40px; min-width: 40px; padding: 10px } }
-@media (max-width: 360px) { #composer .icon-button { width: 32px; min-width: 32px; padding: 6px } #talk span { min-width: 32px; padding-inline: 4px } #talk #levels { width: 44px } }
-
 #remoteNotice { font-size: .75rem; color: var(--muted) }
