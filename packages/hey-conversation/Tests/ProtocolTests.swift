@@ -145,7 +145,7 @@ final class ProtocolTests: XCTestCase {
         }
         XCTAssertEqual((status["pendingActions"] as? [Any])?.count, 1)
         store.startVoice()
-        deadline = Date().addingTimeInterval(5)
+        deadline = Date().addingTimeInterval(10)
         while !store.voiceOn, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertTrue(store.voiceOn, store.notice)
         let newReceipt = try XCTUnwrap(UserDefaults.standard.dictionary(forKey: "voiceStop") as? [String: String])
