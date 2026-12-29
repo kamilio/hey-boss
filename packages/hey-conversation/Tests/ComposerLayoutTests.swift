@@ -242,6 +242,168 @@ final class ComposerLayoutTests: XCTestCase {
         XCTAssertEqual(store.saved.drafts[identicalChat], pending)
     }
 
+    @MainActor func testLiveTextSizeChangesPreserveComposerGlyphsAndCaret() throws {
+        continueAfterFailure = false
+        let previousCache = try FileManager.default.fileExists(atPath: SavedConversation.url.path)
+            ? Data(contentsOf: SavedConversation.url) : nil
+        var identityQuery = Connection.keychain
+        identityQuery[kSecAttrAccount as String] = "identity"
+        let identityStatus = SecItemCopyMatching(identityQuery as CFDictionary, nil)
+        guard identityStatus == errSecSuccess || identityStatus == errSecItemNotFound else {
+            throw ConversationError("Could not preserve the test pairing identity.")
+        }
+        defer {
+            if let previousCache { XCTAssertNoThrow(try previousCache.write(to: SavedConversation.url, options: .atomic)) }
+            else if FileManager.default.fileExists(atPath: SavedConversation.url.path) {
+                XCTAssertNoThrow(try FileManager.default.removeItem(at: SavedConversation.url))
+            }
+            if identityStatus == errSecItemNotFound { XCTAssertEqual(SecItemDelete(identityQuery as CFDictionary), errSecSuccess) }
+        }
+        try SavedConversation().save()
+        let store = ConversationStore()
+        store.transport?.close()
+        store.transport = Transport(Connection(origin: URL(string: "https://localhost:4788")!, privateKey: ""))
+        defer { store.transport?.close() }
+        var draft = "Keep this thought while I decide."
+        let chat = UUID().uuidString
+        store.saved = SavedConversation()
+        store.saved.chat = chat
+        store.saved.drafts[chat] = draft
+        store.messages = []
+        store.connected = true
+        store.notice = ""
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        XCTAssertEqual(scene.interfaceOrientation, .portrait)
+        let previousWindow = scene.windows.first { $0.isKeyWindow }
+        // Let UIKit's live trait change reach SwiftUI instead of pinning its environment at launch.
+        let host = UIHostingController(rootView: ConversationView(store: store)
+            .environment(\.horizontalSizeClass, .compact))
+        host.traitOverrides.preferredContentSizeCategory = .large
+        host.traitOverrides.horizontalSizeClass = .compact
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = host
+        let keyboardGuide = host.view.keyboardLayoutGuide
+        window.makeKeyAndVisible()
+        defer {
+            window.endEditing(true)
+            host.traitOverrides.preferredContentSizeCategory = .large
+            let deadline = Date().addingTimeInterval(5)
+            var previous = CGRect.null, stable = 0
+            while Date() < deadline {
+                host.view.layoutIfNeeded()
+                let frame = keyboardGuide.layoutFrame
+                stable = frame.height <= host.view.safeAreaInsets.bottom + 1 && frame == previous ? stable + 1 : 0
+                if stable >= 3 { break }
+                previous = frame
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            window.isHidden = true
+            previousWindow?.makeKeyAndVisible()
+            XCTAssertGreaterThanOrEqual(stable, 3, "Finish hiding the keyboard before the next mounted test.")
+        }
+        func descendants(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(descendants) }
+        func editor() -> UITextView? {
+            descendants(host.view).compactMap { $0 as? UITextView }.first { $0.accessibilityIdentifier == "message" }
+        }
+        let mountDeadline = Date().addingTimeInterval(5)
+        while editor() == nil && Date() < mountDeadline {
+            host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        let view = try XCTUnwrap(editor())
+        var selection = NSRange(location: draft.utf16.count, length: 0)
+        view.selectedRange = selection
+        func settle(_ stage: String, maximum: Bool, focused: Bool) {
+            let deadline = Date().addingTimeInterval(5)
+            var previous = [CGRect](), stable = 0
+            while Date() < deadline {
+                host.view.setNeedsLayout()
+                host.view.layoutIfNeeded()
+                let fontSize = view.font?.pointSize ?? 0
+                let keyboard = keyboardGuide.layoutFrame
+                let keyboardReady = focused ? keyboard.height > 0 && keyboard.minY < host.view.bounds.maxY - 44 :
+                    keyboard.height <= host.view.safeAreaInsets.bottom + 1
+                let fontReady = maximum ? fontSize > 40 : abs(fontSize - 16) < 0.5
+                let geometry = [window.bounds, host.view.bounds, keyboard, view.frame, view.bounds,
+                    CGRect(origin: .zero, size: view.contentSize), CGRect(x: 0, y: 0, width: fontSize, height: 0)]
+                stable = keyboardReady && fontReady && view.isFirstResponder == focused && geometry == previous ? stable + 1 : 0
+                if stable >= 3 { break }
+                previous = geometry
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            XCTAssertGreaterThanOrEqual(stable, 3, "\(stage): wait for the live font, keyboard and editor layout: \(previous)")
+        }
+        func inspect(_ stage: String, focused: Bool, textToInspect: String) throws {
+            XCTAssertTrue(try XCTUnwrap(editor()) === view, "\(stage): the mounted editor must survive the trait change.")
+            XCTAssertEqual(view.isFirstResponder, focused, stage)
+            XCTAssertEqual(view.text, draft, stage)
+            XCTAssertEqual(store.draft, draft, stage)
+            XCTAssertEqual(view.selectedRange, selection, stage)
+            let range = (draft as NSString).range(of: textToInspect)
+            XCTAssertNotEqual(range.location, NSNotFound)
+            var glyphs = CGRect.null
+            for offset in range.location..<NSMaxRange(range) {
+                let start = try XCTUnwrap(view.position(from: view.beginningOfDocument, offset: offset))
+                let end = try XCTUnwrap(view.position(from: start, offset: 1))
+                glyphs = glyphs.union(view.firstRect(for: try XCTUnwrap(view.textRange(from: start, to: end))))
+            }
+            var visible = view.bounds.intersection(host.view.convert(host.view.bounds, to: view))
+                .intersection(window.convert(window.bounds, to: view))
+            var parent = view.superview
+            while let ancestor = parent {
+                if ancestor.clipsToBounds { visible = visible.intersection(ancestor.convert(ancestor.bounds, to: view)) }
+                parent = ancestor.superview
+            }
+            var rectangles = [("glyphs", glyphs)]
+            if focused {
+                let keyboard = keyboardGuide.layoutFrame
+                XCTAssertGreaterThan(keyboard.height, 0)
+                XCTAssertLessThan(keyboard.minY, host.view.bounds.maxY - 44)
+                visible = visible.intersection(host.view.convert(CGRect(x: 0, y: 0,
+                    width: host.view.bounds.width, height: max(0, keyboard.minY)), to: view))
+                rectangles.append(("caret", view.caretRect(for: try XCTUnwrap(view.selectedTextRange).end)))
+            }
+            XCTAssertFalse(visible.isNull, "\(stage): editor=\(view.bounds), host=\(host.view.bounds), keyboard=\(keyboardGuide.layoutFrame)")
+            for (name, rect) in rectangles {
+                XCTAssertGreaterThan(rect.width, 0, "\(stage): \(name)")
+                XCTAssertGreaterThan(rect.height, 0, "\(stage): \(name)")
+                XCTAssertGreaterThanOrEqual(rect.minX, visible.minX - 1, "\(stage): \(name)")
+                XCTAssertLessThanOrEqual(rect.maxX, visible.maxX + 1, "\(stage): \(name)")
+                XCTAssertGreaterThanOrEqual(rect.minY, visible.minY - 1, "\(stage): \(name)")
+                XCTAssertLessThanOrEqual(rect.maxY, visible.maxY + 1, "\(stage): complete \(name) must remain visible.")
+            }
+        }
+        for focused in [false, true] {
+            if focused {
+                let keyboardShown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
+                XCTAssertTrue(view.becomeFirstResponder())
+                XCTAssertEqual(XCTWaiter.wait(for: [keyboardShown], timeout: 5), .completed)
+            }
+            for maximum in [false, true, false] {
+                let stage = "short draft, focused=\(focused), maximum=\(maximum)"
+                host.traitOverrides.preferredContentSizeCategory = maximum ? .accessibilityExtraExtraExtraLarge : .large
+                settle(stage, maximum: maximum, focused: focused)
+                try inspect(stage, focused: focused, textToInspect: draft)
+            }
+        }
+
+        draft = (1...8).map { "Draft line \($0)." }.joined(separator: "\n")
+        store.draft = draft
+        settle("long draft mounted", maximum: false, focused: true)
+        selection = NSRange(location: draft.utf16.count, length: 0)
+        view.selectedRange = selection
+        view.scrollRectToVisible(view.caretRect(for: view.endOfDocument), animated: false) // Establish only the initial end-caret baseline.
+        for maximum in [false, true, false] {
+            let stage = "long draft, maximum=\(maximum)"
+            host.traitOverrides.preferredContentSizeCategory = maximum ? .accessibilityExtraExtraExtraLarge : .large
+            settle(stage, maximum: maximum, focused: true)
+            try inspect(stage, focused: true, textToInspect: "Draft line 8.")
+        }
+    }
+
     @MainActor func testShortLandscapeDraftFitsAtLargestTextSizeAfterVoiceEnds() throws {
         let previousCache = try FileManager.default.fileExists(atPath: SavedConversation.url.path)
             ? Data(contentsOf: SavedConversation.url) : nil
