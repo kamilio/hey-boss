@@ -79,3 +79,35 @@ fn cli_requires_a_thread_instead_of_guessing() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("--thread"));
 }
+
+#[test]
+fn invalid_config_reports_the_cause_without_a_stale_socket() {
+    // macOS limits Unix socket addresses to 104 bytes, including the test HOME.
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix(".ap")
+        .tempdir_in(workspace)
+        .unwrap();
+    let root = dir.path().join(".hey-boss/airplay");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("threads.json"), "broken").unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_hey-airplay"))
+        .args(["status", "--thread", "test"])
+        .env("HOME", dir.path())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("expected value"),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!root.join("control.sock").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("threads.json")).unwrap(),
+        "broken"
+    );
+}

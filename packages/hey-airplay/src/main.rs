@@ -84,6 +84,9 @@ fn run() -> io::Result<()> {
         }
         Action::Pair { target } => {
             hey_airplay::private_directory(&root)?;
+            let devices = tvpipe::discover_with(&options(&root), Duration::from_secs(3))
+                .map_err(io::Error::other)?;
+            let target = hey_airplay::select(&devices, &target)?.name;
             let mut input_error = None;
             let paired = tvpipe::pair_with(&target, &options(&root), |pin| {
                 eprintln!(
@@ -172,6 +175,9 @@ fn run() -> io::Result<()> {
                         return Ok(());
                     }
                     hey_airplay::private_directory(&root)?;
+                    // Surface invalid saved configuration before detaching a service whose
+                    // stderr is intentionally closed.
+                    let _ = hey_airplay::Controller::open(&root)?;
                     let mut child = Command::new(std::env::current_exe()?)
                         .arg("serve")
                         .process_group(0)

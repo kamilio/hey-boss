@@ -72,8 +72,13 @@ pub fn select(devices: &[tvpipe::Device], name: &str) -> io::Result<Target> {
     })
 }
 
+struct Update {
+    frame: Vec<u8>,
+    reply: mpsc::Sender<Result<(), String>>,
+}
+
 struct Projection {
-    frames: mpsc::SyncSender<Vec<u8>>,
+    frames: mpsc::SyncSender<Update>,
     stop: tvpipe::Stopper,
     worker: Option<JoinHandle<()>>,
     error: Arc<Mutex<Option<String>>>,
@@ -97,14 +102,24 @@ impl Projection {
                 io::Error::other(e)
             }
         })?;
+        if stream
+            .write_video(&frame, stream.elapsed())
+            .map_err(io::Error::other)?
+            != tvpipe::Written::Queued
+        {
+            return Err(io::Error::other(
+                "Receiver stopped accepting video before the first image",
+            ));
+        }
         let stop = stream.stopper();
         let error = Arc::new(Mutex::new(None));
         let errors = error.clone();
-        let (frames, receiver) = mpsc::sync_channel(1);
+        let (frames, receiver) = mpsc::sync_channel::<Update>(1);
         let worker = thread::Builder::new()
             .name("airplay-image".into())
             .spawn(move || {
                 let mut frame = frame;
+                let mut pending: Option<mpsc::Sender<Result<(), String>>> = None;
                 let result: io::Result<()> = (|| {
                     loop {
                         if stream.stopper().stopped()
@@ -112,11 +127,19 @@ impl Projection {
                         {
                             break;
                         }
-                        let _ = stream
+                        let written = stream
                             .write_video(&frame, stream.elapsed())
                             .map_err(io::Error::other)?;
+                        if written == tvpipe::Written::Queued
+                            && let Some(reply) = pending.take()
+                        {
+                            let _ = reply.send(Ok(()));
+                        }
                         match receiver.recv_timeout(Duration::from_millis(500)) {
-                            Ok(next) => frame = next,
+                            Ok(update) => {
+                                frame = update.frame;
+                                pending = Some(update.reply);
+                            }
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
@@ -124,10 +147,14 @@ impl Projection {
                     stream.stop().map_err(io::Error::other)?;
                     Ok(())
                 })();
-                *errors.lock().unwrap() = Some(match result {
+                let error = match result {
                     Ok(()) => "Projection ended; send another image to reconnect".into(),
                     Err(e) => e.to_string(),
-                });
+                };
+                *errors.lock().unwrap() = Some(error.clone());
+                if let Some(reply) = pending {
+                    let _ = reply.send(Err(error));
+                }
             })?;
         Ok(Self {
             frames,
@@ -138,7 +165,23 @@ impl Projection {
     }
 
     fn error(&self) -> Option<String> {
-        self.error.lock().unwrap().clone()
+        self.error.lock().unwrap().clone().or_else(|| {
+            self.worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
+                .then(|| "Projection worker stopped unexpectedly".into())
+        })
+    }
+
+    fn update(&self, frame: Vec<u8>) -> io::Result<()> {
+        let (reply, received) = mpsc::channel();
+        self.frames
+            .send(Update { frame, reply })
+            .map_err(io::Error::other)?;
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)
     }
 }
 
@@ -219,7 +262,13 @@ impl Controller {
     }
 
     pub fn disable(&mut self, thread: &str) -> io::Result<Value> {
-        self.configure(thread, None)
+        // A full disk must not keep the TV projecting when the user asks to stop.
+        self.sessions.remove(thread);
+        self.configure(thread, None).map_err(|e| {
+            io::Error::other(format!(
+                "Projection stopped, but the saved target could not be disabled: {e}"
+            ))
+        })
     }
 
     pub fn status(&self, thread: &str) -> Value {
@@ -242,9 +291,9 @@ impl Controller {
             self.sessions.remove(thread);
         }
         if let Some(session) = self.sessions.get(thread) {
-            session.frames.send(frame).map_err(io::Error::other)?;
+            session.update(frame)?;
         } else {
-            // Re-resolve by identity so a renamed or replaced receiver never receives a thread's images.
+            // Check the saved identity against fresh discovery before connecting.
             let devices = tvpipe::discover_with(&options(&self.root), Duration::from_secs(3))
                 .map_err(io::Error::other)?;
             let current = select(&devices, &target.name)?;
@@ -316,8 +365,8 @@ pub fn serve(root: &Path) -> io::Result<()> {
     if path.exists() {
         fs::remove_file(&path)?;
     }
-    let listener = UnixListener::bind(&path)?;
     let mut controller = Controller::open(root)?;
+    let listener = UnixListener::bind(&path)?;
     let result = (|| {
         for socket in listener.incoming() {
             let mut socket = socket?;

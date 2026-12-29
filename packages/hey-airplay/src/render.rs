@@ -1,8 +1,12 @@
-use std::io::{self, Cursor};
+use std::{
+    io::{self, Cursor},
+    sync::{Arc, OnceLock},
+};
 
 pub const WIDTH: u32 = 1920;
 pub const HEIGHT: u32 = 1080;
 pub const LIMIT: usize = 12 * 1024 * 1024;
+static FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
 
 /// Fit PNG, JPEG or SVG on an opaque white 1080p canvas without cropping.
 /// Mermaid and Graphviz use the conversation's existing SVG renderer first.
@@ -34,8 +38,16 @@ pub fn render(bytes: &[u8]) -> io::Result<Vec<u8>> {
             }
         }
     } else {
-        let mut options = resvg::usvg::Options::default();
-        options.fontdb_mut().load_system_fonts();
+        let mut options = resvg::usvg::Options {
+            fontdb: FONTS
+                .get_or_init(|| {
+                    let mut fonts = resvg::usvg::fontdb::Database::new();
+                    fonts.load_system_fonts();
+                    Arc::new(fonts)
+                })
+                .clone(),
+            ..resvg::usvg::Options::default()
+        };
         // SVG must be self-contained: never read local files referenced by an image.
         options.image_href_resolver.resolve_string = Box::new(|_, _| None);
         let tree = resvg::usvg::Tree::from_data(bytes, &options).map_err(io::Error::other)?;
@@ -81,5 +93,36 @@ mod tests {
     fn rejects_invalid_and_oversized_data() {
         assert!(render(b"not an image").is_err());
         assert!(render(&vec![0; LIMIT + 1]).is_err());
+    }
+
+    #[test]
+    fn jpeg_is_decoded_and_fitted() {
+        let img = image::RgbImage::from_pixel(1, 2, image::Rgb([0, 255, 0]));
+        let mut jpeg = Cursor::new(Vec::new());
+        img.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        let frame = render(jpeg.get_ref()).unwrap();
+        assert_eq!(&frame[..4], &[255; 4]);
+        let center = ((HEIGHT / 2 * WIDTH + WIDTH / 2) * 4) as usize;
+        assert!(frame[center] < 5 && frame[center + 1] > 250 && frame[center + 2] < 5);
+        assert_eq!(frame[center + 3], 255);
+    }
+
+    #[test]
+    fn svg_cannot_load_local_images() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = dir.path().join("private.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([255, 0, 0]))
+            .save(&path)
+            .unwrap();
+        let svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'><image href='{}' width='100' height='100'/></svg>",
+            path.display()
+        );
+        assert!(
+            render(svg.as_bytes())
+                .unwrap()
+                .iter()
+                .all(|&channel| channel == 255)
+        );
     }
 }
