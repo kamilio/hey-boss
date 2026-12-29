@@ -112,6 +112,109 @@ extension ConversationUITests {
     @MainActor func testRandomizedFlowSeed73() async throws { try await randomizedFlow(seed: 73) }
     @MainActor func testRandomizedFlowSeed829() async throws { try await randomizedFlow(seed: 829) }
     @MainActor func testRandomizedFlowSeed912() async throws { try await randomizedFlow(seed: 912) }
+    @MainActor func testRandomizedMaximumTextFlowSeed48271() async throws {
+        try await randomizedFlow(seed: 48271, largeText: true)
+    }
+    @MainActor func testRandomizedHundredActionFlowSeed104729() async throws {
+        try await randomizedFlow(seed: 104729, rounds: 10)
+    }
+
+    @MainActor func testMaximumTextTranscriptRotationAfterRelaunch() async throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        defer {
+            app.terminate()
+            XCUIDevice.shared.orientation = .portrait
+            app.launchArguments = []
+        }
+        _ = try pairFixture()
+        let state = try await randomFixtureState()
+        let chat = try XCTUnwrap(state["chat"] as? String)
+        let text = "Seed 48271, step 5, message for chat 0."
+        try replaceRandomDraft(text)
+        app.buttons["Send message"].tap()
+        try await randomDelivered(text, chat: chat, context: "The rotation fixture must contain exactly one sent message.")
+        app.buttons["Connection settings"].tap()
+        app.buttons["Done"].tap()
+        let keyboardHidden = app.keyboards.firstMatch.waitForNonExistence(timeout: 5)
+        XCTAssertTrue(keyboardHidden)
+        guard keyboardHidden else { return }
+        let reply = app.textViews.matching(NSPredicate(format: "identifier != %@", "message")).firstMatch
+        let replyExists = reply.waitForExistence(timeout: 10)
+        XCTAssertTrue(replyExists)
+        guard replyExists else { return }
+        let replyText = try XCTUnwrap(reply.value as? String)
+        XCTAssertFalse(replyText.isEmpty)
+        randomDraft("", context: "Sending must leave an empty draft before rotation.")
+        shot("max-text-rotation-01-populated-portrait")
+
+        XCUIDevice.shared.press(.home)
+        app.terminate()
+        app.launch()
+        let composerExists = messageField.waitForExistence(timeout: 10)
+        XCTAssertTrue(composerExists)
+        guard composerExists else { return }
+        randomOnline()
+        randomDraft("", context: "Relaunch must preserve the empty draft.")
+        let restoredReplyExists = reply.waitForExistence(timeout: 10)
+        XCTAssertTrue(restoredReplyExists)
+        guard restoredReplyExists else { return }
+        XCTAssertEqual(reply.value as? String, replyText)
+        func latestEndVisible(_ landscape: Bool, _ stage: String) -> Bool {
+            let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                let screen = self.app.frame
+                guard (screen.width > screen.height) == landscape, reply.exists else { return false }
+                let frame = reply.frame
+                let viewport = self.app.scrollViews.firstMatch.frame
+                let composer = self.messageField.frame
+                return frame.height > 0 && viewport.height > 0 && composer.height > 0 &&
+                    frame.maxY >= viewport.minY - 1 && frame.maxY <= composer.minY + 1
+            }, object: nil)
+            let result = XCTWaiter.wait(for: [settled], timeout: 5)
+            XCTAssertEqual(result, .completed, "\(stage): the actual end of the reply must remain visible above the composer.")
+            return result == .completed
+        }
+        guard latestEndVisible(false, "Restored portrait") else { return }
+        shot("max-text-rotation-02-restored-portrait")
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        guard latestEndVisible(true, "Landscape") else { return }
+        XCTAssertTrue(app.buttons["Connection settings"].isHittable)
+        XCTAssertTrue(app.buttons["startVoice"].isHittable)
+        randomDraft("", context: "Rotation must not alter the draft.")
+        XCTAssertEqual(reply.value as? String, replyText)
+        shot("max-text-rotation-03-landscape")
+        app.buttons["Connection settings"].tap()
+        let settingsOpened = app.staticTexts["connectionRoute"].waitForExistence(timeout: 5)
+        XCTAssertTrue(settingsOpened)
+        guard settingsOpened else { return }
+        app.buttons["Done"].tap()
+        let settingsClosed = app.buttons["startVoice"].waitForExistence(timeout: 5)
+        XCTAssertTrue(settingsClosed)
+        guard settingsClosed else { return }
+        try await randomDelivered(text, chat: chat, context: "Rotation and relaunch must preserve the transcript without redelivery.")
+        shot("max-text-rotation-04-responsive-after-settings")
+
+        XCUIDevice.shared.orientation = .portrait
+        guard latestEndVisible(false, "Portrait return") else { return }
+        XCTAssertTrue(app.buttons["Connection settings"].isHittable)
+        XCTAssertTrue(app.buttons["startVoice"].isHittable)
+        randomDraft("", context: "Returning to portrait must preserve the empty draft.")
+        XCTAssertEqual(reply.value as? String, replyText)
+        app.buttons["Connection settings"].tap()
+        let portraitSettingsOpened = app.staticTexts["connectionRoute"].waitForExistence(timeout: 5)
+        XCTAssertTrue(portraitSettingsOpened)
+        guard portraitSettingsOpened else { return }
+        app.buttons["Done"].tap()
+        let portraitSettingsClosed = app.buttons["startVoice"].waitForExistence(timeout: 5)
+        XCTAssertTrue(portraitSettingsClosed)
+        guard portraitSettingsClosed else { return }
+        guard latestEndVisible(false, "Portrait after settings") else { return }
+        XCTAssertEqual(reply.value as? String, replyText)
+        randomDraft("", context: "Portrait settings interaction must not change the draft.")
+        shot("max-text-rotation-05-responsive-portrait-return")
+    }
 
     @MainActor func testFailedOfflineChatOpenKeepsDraftAndQueueOwnership() async throws {
         continueAfterFailure = false
@@ -315,13 +418,12 @@ extension ConversationUITests {
         shot("replace-06-short-replacement")
     }
 
-    @MainActor private func randomizedFlow(seed: UInt64) async throws {
+    @MainActor private func randomizedFlow(seed: UInt64, rounds: Int = 2, largeText: Bool = false) async throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
-        app.launchArguments = []
-        _ = try pairFixture()
+        app.launchArguments = largeText ? ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] : []
         defer {
-            try? control(["offline": false, "localDown": false])
+            try? control(["offline": false, "localDown": false, "lost": false])
             XCUIDevice.shared.orientation = .portrait
             if app.buttons["Done"].exists { app.buttons["Done"].tap() }
             if app.buttons["endVoice"].exists {
@@ -329,7 +431,10 @@ extension ConversationUITests {
                 _ = app.buttons["startVoice"].waitForExistence(timeout: 10)
             }
             app.terminate()
+            app.launchArguments = []
+            try? control(["reset": true])
         }
+        _ = try pairFixture()
         let initial = try await randomFixtureState()
         var current = try XCTUnwrap(initial["chat"] as? String)
         var chats = [current], drafts = [String: String](), messages = [String: [String]]()
@@ -337,12 +442,12 @@ extension ConversationUITests {
         var trace = [Int]()
         var landscape = false
 
-        for round in 0..<2 {
+        for round in 0..<rounds {
             var operations = Array(0..<10)
             operations.shuffle(using: &random)
             for operation in operations {
                 trace.append(operation)
-                let context = "Seed \(seed), operations \(trace), chat \(current)"
+                let context = "Seed \(seed), round \(round + 1)/\(rounds), largeText \(largeText), operations \(trace), chat \(current)"
                 let text = "Seed \(seed), step \(trace.count), message for chat \(chats.firstIndex(of: current)!)."
                 randomDraft(drafts[current] ?? "", context: context)
                 switch operation {

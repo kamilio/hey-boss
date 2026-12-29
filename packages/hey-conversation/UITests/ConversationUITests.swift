@@ -48,7 +48,19 @@ final class ConversationUITests: XCTestCase {
         app.buttons["copyPairingCommand"].tap()
         let connectionProfile = try copiedCommandProfile(copyToSimulator: true)
         let field = app.secureTextFields["connectionProfile"]
-        field.tap(); field.press(forDuration: 1)
+        field.tap()
+        let keyboardReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let keyboard = self.app.keyboards.firstMatch
+            guard keyboard.exists else { return false }
+            let frame = field.frame
+            return frame.height > 0 && frame.minY >= self.app.frame.minY && frame.maxY <= keyboard.frame.minY
+        }, object: nil)
+        let settled = XCTWaiter.wait(for: [keyboardReady], timeout: 5)
+        XCTAssertEqual(settled, .completed, "The pairing field must be fully above the keyboard before opening Paste.")
+        guard settled == .completed else {
+            throw NSError(domain: "ConversationUITests.Keyboard", code: 1, userInfo: [NSLocalizedDescriptionKey: "Pairing field did not clear the keyboard."])
+        }
+        field.press(forDuration: 1)
         let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
         XCTAssertTrue(paste.waitForExistence(timeout: 5))
         paste.tap()
@@ -431,6 +443,52 @@ final class ConversationUITests: XCTestCase {
             app.scrollViews.firstMatch.swipeUp(velocity: .fast)
         }
         shot("04-scroll-finished")
+    }
+
+    @MainActor func testRichPageScrollPerformance() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = []
+        _ = try pairFixture()
+        try control(["richHistory": true])
+        let last = app.textViews.matching(NSPredicate(format: "value CONTAINS %@", "Rich history message 80 complete.")).firstMatch
+        XCTAssertTrue(last.waitForExistence(timeout: 15))
+        let scroll = app.scrollViews.firstMatch
+        let latest = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let frame = last.frame
+            return frame.height > 0 && frame.maxY >= scroll.frame.minY && frame.maxY <= self.messageField.frame.minY + 1
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [latest], timeout: 5), .completed)
+        shot("03-rich-page-scroll-baseline")
+        var metrics: [XCTMetric] = [XCTOSSignpostMetric.scrollingAndDecelerationMetric,
+            XCTCPUMetric(application: app), XCTMemoryMetric(application: app)]
+        if #available(iOS 26.0, *) { metrics.append(XCTHitchMetric(application: app)) }
+        let options = XCTMeasureOptions(); options.iterationCount = 5
+        measure(metrics: metrics, options: options) {
+            scroll.swipeDown(velocity: .fast)
+            scroll.swipeUp(velocity: .fast)
+        }
+        shot("04-rich-page-scroll-finished")
+    }
+
+    @MainActor func testRichPageCachedLaunchPerformance() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = []
+        _ = try pairFixture()
+        try control(["richHistory": true])
+        let last = app.textViews.matching(NSPredicate(format: "value CONTAINS %@", "Rich history message 80 complete.")).firstMatch
+        XCTAssertTrue(last.waitForExistence(timeout: 15))
+        shot("03-rich-page-cached-transcript-ready")
+        try control(["offline": true])
+        defer { try? control(["offline": false]) }
+        app.terminate()
+        let options = XCTMeasureOptions(); options.iterationCount = 5
+        measure(metrics: [XCTApplicationLaunchMetric(waitUntilResponsive: true)], options: options) {
+            app.launch()
+            XCTAssertTrue(last.waitForExistence(timeout: 5))
+            app.terminate()
+        }
     }
 
     @MainActor func testPastePairingProfileFlow() throws {

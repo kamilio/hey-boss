@@ -201,7 +201,7 @@ struct ConversationView: View {
         VStack(spacing: 0) {
             GeometryReader { geometry in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 16) {
+                    VStack(alignment: .leading, spacing: 16) {
                         if let start = store.snapshot?.start, start > 0 {
                             Button("Earlier messages") { Task { await store.page(before: start) } }
                                 .font(.footnote).frame(maxWidth: .infinity, minHeight: 44)
@@ -283,6 +283,7 @@ struct ConversationView: View {
                 }.scrollDismissesKeyboard(.interactively)
                     .scrollPosition($scrollPosition)
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
+                    .defaultScrollAnchor(store.before == nil && atLatestMessage ? .bottom : nil, for: .sizeChanges)
                     .onScrollPhaseChange { old, phase, context in
                         if phase == .tracking || phase == .interacting { atLatestMessage = false }
                         else if phase == .idle, old != .animating {

@@ -116,6 +116,10 @@ async function handler(req,res) {
     if('blockedInput'in input)blockedInput=input.blockedInput;
     if('deferIdleState'in input)deferIdleState=input.deferIdleState;
     if(input.longHistory){chats.get(selected).messages=Array.from({length:80},(_,index)=>({speaker:index%2?'Hey Boss':'You',text:`History message ${index+1}.`}));revision++;}
+    if(input.richHistory){
+      const content=readFileSync(resolve(root,'Tests/rich-content.md'),'utf8');
+      chats.get(selected).messages=Array.from({length:80},(_,index)=>({speaker:'Hey Boss',text:`${content}\n\nRich history message ${index+1} complete.`}));revision++;
+    }
     if(input.tableContent){chats.get(selected).messages=[{speaker:'Hey Boss',text:readFileSync(resolve(root,'Tests/table.md'),'utf8')}];revision++;}
     if(input.richContent){chats.get(selected).messages=[{speaker:'Hey Boss',text:readFileSync(resolve(root,'Tests/rich-content.md'),'utf8')}];revision++;}
     if(input.listContent){chats.get(selected).messages=[{speaker:'Hey Boss',text:readFileSync(resolve(root,'Tests/lists.md'),'utf8')}];revision++;}
