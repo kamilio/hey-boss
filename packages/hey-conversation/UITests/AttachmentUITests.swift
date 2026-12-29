@@ -12,7 +12,7 @@ extension ConversationUITests {
         XCTAssertTrue(attachment.waitForExistence(timeout: 10))
         XCTAssertTrue(attachment.label.contains("Conversation notes.txt"))
         let draft = "Keep this draft while I read."
-        app.textFields["message"].tap(); app.textFields["message"].typeText(draft)
+        messageField.tap(); messageField.typeText(draft)
         app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
         shot("attachment-03-file-only-message")
         attachment.tap()
@@ -24,7 +24,7 @@ extension ConversationUITests {
         let close = app.buttons["QLOverlayDoneButtonAccessibilityIdentifier"]
         if close.exists { close.tap() } else { app.buttons["Done"].tap() }
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 5))
-        XCTAssertEqual(app.textFields["message"].value as? String, draft)
+        XCTAssertEqual(messageField.value as? String, draft)
         shot("attachment-05-draft-retained")
         XCTAssertTrue(body.waitForNonExistence(timeout: 5))
         attachment.tap()
@@ -40,7 +40,7 @@ extension ConversationUITests {
         try control(["queuedAttachment": true])
         XCTAssertTrue(attachment.waitForNonExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["Conversation notes.txt"].waitForExistence(timeout: 5))
-        XCTAssertEqual(app.textFields["message"].value as? String, draft)
+        XCTAssertEqual(messageField.value as? String, draft)
         shot("attachment-06-queued-file-metadata")
     }
 

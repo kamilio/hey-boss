@@ -42,17 +42,17 @@ extension ConversationUITests {
         }
         _ = try pairFixture()
         let draft = "Keep this thought while I decide."
-        app.textFields["message"].tap(); app.textFields["message"].typeText(draft)
+        messageField.tap(); messageField.typeText(draft)
         XCTAssertTrue(app.keyboards.firstMatch.exists)
         _ = try approvalFixture(["longApproval": true])
         XCTAssertTrue(app.buttons["Allow once"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
-        XCTAssertFalse(app.textFields["message"].exists)
+        XCTAssertFalse(messageField.exists)
         approvalControlsRemainAccessible()
         shot("approval-typing-03-decision-replaces-keyboard")
         app.buttons["Decline"].tap()
-        XCTAssertTrue(app.textFields["message"].waitForExistence(timeout: 10))
-        XCTAssertEqual(app.textFields["message"].value as? String, draft)
+        XCTAssertTrue(messageField.waitForExistence(timeout: 10))
+        XCTAssertEqual(messageField.value as? String, draft)
         app.buttons["startVoice"].tap()
         XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 10))
         _ = try approvalFixture(["longApproval": true])
@@ -70,8 +70,8 @@ extension ConversationUITests {
         XCTAssertTrue(app.buttons["endVoice"].waitForNonExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Allow once"].isHittable)
         app.buttons["Allow once"].tap()
-        XCTAssertTrue(app.textFields["message"].waitForExistence(timeout: 10))
-        XCTAssertEqual(app.textFields["message"].value as? String, draft)
+        XCTAssertTrue(messageField.waitForExistence(timeout: 10))
+        XCTAssertEqual(messageField.value as? String, draft)
         shot("approval-voice-06-draft-retained")
     }
 
@@ -82,7 +82,7 @@ extension ConversationUITests {
         defer { try? control(["longApproval": false]); XCUIDevice.shared.orientation = .portrait; app.terminate(); app.launchArguments = [] }
         _ = try pairFixture()
         let draft = "Keep my draft while I review."
-        app.textFields["message"].tap(); app.textFields["message"].typeText(draft)
+        messageField.tap(); messageField.typeText(draft)
         app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
         let status = try approvalFixture(["longApproval": true])
@@ -129,7 +129,7 @@ extension ConversationUITests {
         XCTAssertGreaterThanOrEqual(content.frame.maxY - lineHeight, scroller.frame.minY,
                                    "The full final line must fit inside the landscape viewport.")
         approvalControlsRemainAccessible()
-        XCTAssertFalse(app.textFields["message"].exists, "The saved draft must not squeeze the active decision's reading space.")
+        XCTAssertFalse(messageField.exists, "The saved draft must not squeeze the active decision's reading space.")
         XCUIDevice.shared.orientation = .portrait
         let portrait = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in self.app.frame.height > self.app.frame.width }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [portrait], timeout: 5), .completed)
@@ -138,7 +138,7 @@ extension ConversationUITests {
         let declined = try XCTUnwrap(approvalFixture()["approvalDecisions"] as? [[String: String]])
         XCTAssertEqual(declined.map { $0["action"] }, ["decline"])
         XCTAssertEqual(declined.map { $0["text"] }, [firstID])
-        XCTAssertEqual(app.textFields["message"].value as? String, draft)
+        XCTAssertEqual(messageField.value as? String, draft)
 
         let next = try XCTUnwrap(approvalFixture(["longApproval": true])["approval"] as? [String: String])
         let secondID = try XCTUnwrap(next["id"])
@@ -150,7 +150,7 @@ extension ConversationUITests {
         let decisions = try XCTUnwrap(approvalFixture()["approvalDecisions"] as? [[String: String]])
         XCTAssertEqual(decisions.map { $0["action"] }, ["decline", "allow"])
         XCTAssertEqual(decisions.map { $0["text"] }, [firstID, secondID])
-        XCTAssertEqual(app.textFields["message"].value as? String, draft)
+        XCTAssertEqual(messageField.value as? String, draft)
         shot("approval-07-draft-preserved")
     }
 }

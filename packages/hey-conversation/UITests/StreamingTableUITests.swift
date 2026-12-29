@@ -28,7 +28,7 @@ extension ConversationUITests {
         XCTAssertTrue(copy.isHittable)
         copy.tap()
 
-        let composer = app.textFields["message"]
+        let composer = messageField
         composer.tap(); composer.press(forDuration: 1)
         let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
         XCTAssertTrue(paste.waitForExistence(timeout: 5))

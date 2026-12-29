@@ -9,7 +9,7 @@ extension ConversationUITests {
         defer { app.terminate() }
         _ = try pairFixture()
         let firstID = "chat-11111111-1111-4111-8111-111111111111"
-        let field = app.textFields["message"]
+        let field = messageField
         let firstDraft = "Draft in the first conversation."
         let secondDraft = "Draft in the second conversation."
         field.tap(); field.typeText(firstDraft)
@@ -51,7 +51,7 @@ extension ConversationUITests {
         _ = try pairFixture()
         let message = "Keep this conversation through sidebar rotation."
         let draft = "First draft line.\nSecond draft line.\nThird draft line."
-        let field = app.textFields["message"]
+        let field = messageField
         field.tap(); field.typeText(message)
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts[message].waitForExistence(timeout: 10))

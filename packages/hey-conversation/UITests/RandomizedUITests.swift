@@ -55,7 +55,7 @@ extension ConversationUITests {
     }
 
     @MainActor private func randomDraft(_ expected: String, context: String) {
-        let field = app.textFields["message"]
+        let field = messageField
         let matches = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             let actual = field.value as? String ?? ""
             return actual == expected || (expected.isEmpty && actual == "Message Hey Boss…")
@@ -64,7 +64,7 @@ extension ConversationUITests {
     }
 
     @MainActor private func replaceRandomDraft(_ text: String) throws {
-        let field = app.textFields["message"]
+        let field = messageField
         field.tap()
         guard app.keyboards.firstMatch.waitForExistence(timeout: 5) else {
             XCTFail("The composer did not obtain keyboard focus before replacement.")
@@ -374,7 +374,7 @@ extension ConversationUITests {
                 case 4:
                     XCUIDevice.shared.press(.home)
                     app.terminate(); app.launch()
-                    XCTAssertTrue(app.textFields["message"].waitForExistence(timeout: 10), context)
+                    XCTAssertTrue(messageField.waitForExistence(timeout: 10), context)
                     randomOnline()
                 case 5:
                     landscape.toggle()

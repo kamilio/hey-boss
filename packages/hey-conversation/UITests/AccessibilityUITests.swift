@@ -42,7 +42,7 @@ extension ConversationUITests {
         accessibilityCheckpoint("accessibility-03-empty-conversation")
 
         let message = "Compare the two plans and give me one clear next step."
-        app.textFields["message"].tap(); app.textFields["message"].typeText(message)
+        messageField.tap(); messageField.typeText(message)
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts[message].waitForExistence(timeout: 10))
         app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()

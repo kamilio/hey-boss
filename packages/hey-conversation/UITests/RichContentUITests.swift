@@ -11,7 +11,7 @@ extension ConversationUITests {
         try control(["richContent": true])
 
         let lastLink = app.links["complete"]
-        let composer = app.textFields["message"]
+        let composer = messageField
         for phase in ["normal", "cached-accessibility"] {
             if phase == "cached-accessibility" {
                 app.terminate()
@@ -60,7 +60,7 @@ extension ConversationUITests {
             XCTAssertGreaterThan(firstLink.frame.height, 0)
             XCTAssertGreaterThanOrEqual(firstLink.frame.minY, scroll.frame.minY - 1)
             XCTAssertTrue(app.buttons["Chats"].isHittable)
-            XCTAssertTrue(app.textFields["message"].isHittable)
+            XCTAssertTrue(messageField.isHittable)
         }
 
         readBackToBeginning("rich-portrait")

@@ -25,7 +25,7 @@ extension ConversationUITests {
                 app.launch()
             }
             let scroll = app.scrollViews.firstMatch
-            let composer = app.textFields["message"]
+            let composer = messageField
             func visible(_ link: XCUIElement) -> Bool {
                 link.exists && link.isHittable && link.frame.width > 0 && link.frame.height > 0 &&
                     link.frame.minY >= scroll.frame.minY - 1 && link.frame.maxY <= composer.frame.minY &&

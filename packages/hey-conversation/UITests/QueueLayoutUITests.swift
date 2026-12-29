@@ -11,7 +11,7 @@ extension ConversationUITests {
         try control(["offline": true])
         XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10))
         let message = "Keep this queued message in exactly the same place when the connection returns, without changing its wrapping."
-        app.textFields["message"].tap(); app.textFields["message"].typeText(message)
+        messageField.tap(); messageField.typeText(message)
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts["Waiting to send"].waitForExistence(timeout: 10))
         app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()

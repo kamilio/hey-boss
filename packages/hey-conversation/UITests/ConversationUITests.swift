@@ -3,6 +3,8 @@ import UIKit
 
 final class ConversationUITests: XCTestCase {
     let app = XCUIApplication()
+    // iOS 18 exposes the multiline composer as a TextView; newer iOS uses TextField.
+    var messageField: XCUIElement { app.descendants(matching: .any).matching(identifier: "message").firstMatch }
     func shot(_ name: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot()); attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
         // Keep each checkpoint visible in the requested 3 fps recording review.
@@ -72,7 +74,7 @@ final class ConversationUITests: XCTestCase {
         app.buttons["connect"].tap()
         XCTAssertTrue(app.secureTextFields["connectionProfile"].waitForNonExistence(timeout: 15))
         app.buttons["Done"].tap()
-        app.textFields["message"].tap(); app.textFields["message"].typeText("Help me plan the rest of today.")
+        messageField.tap(); messageField.typeText("Help me plan the rest of today.")
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts["Help me plan the rest of today."].waitForExistence(timeout: 10))
         shot("04-transcript")
@@ -113,7 +115,7 @@ final class ConversationUITests: XCTestCase {
         app.buttons["endVoice"].tap()
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
         try control(["offline": true])
-        app.textFields["message"].tap(); app.textFields["message"].typeText("Keep this while offline.")
+        messageField.tap(); messageField.typeText("Keep this while offline.")
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts["Waiting to send"].waitForExistence(timeout: 10))
         shot("12-offline-outbox")
@@ -163,7 +165,7 @@ final class ConversationUITests: XCTestCase {
             let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
                 let landscape = self.app.frame.width > self.app.frame.height
                 let last = self.app.textViews["History message 80."].firstMatch
-                return landscape == (orientation == .landscapeLeft) && last.isHittable && last.frame.maxY <= self.app.textFields["message"].frame.minY
+                return landscape == (orientation == .landscapeLeft) && last.isHittable && last.frame.maxY <= self.messageField.frame.minY
             }, object: nil)
             XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 5), .completed)
             shot(name)
@@ -208,7 +210,7 @@ final class ConversationUITests: XCTestCase {
         continueAfterFailure = false
         let profile = try pairFixture()
         try control(["holdQueue": true, "queuePaused": true])
-        app.textFields["message"].tap(); app.textFields["message"].typeText("Remove this queued message.")
+        messageField.tap(); messageField.typeText("Remove this queued message.")
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts["Queued · paused"].waitForExistence(timeout: 10))
         shot("03-queue-paused")
@@ -217,7 +219,7 @@ final class ConversationUITests: XCTestCase {
         shot("04-remove-queue-menu")
         app.buttons["Remove queued message"].tap()
         XCTAssertTrue(app.staticTexts["Remove this queued message."].waitForNonExistence(timeout: 10))
-        app.textFields["message"].tap(); app.textFields["message"].typeText("Keep this queued message.")
+        messageField.tap(); messageField.typeText("Keep this queued message.")
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.buttons["Resume queued messages"].waitForExistence(timeout: 10))
         app.buttons["Resume queued messages"].tap()
@@ -268,8 +270,8 @@ final class ConversationUITests: XCTestCase {
         continueAfterFailure = false
         _ = try pairFixture()
         try control(["holdQueue": true, "queuePaused": true])
-        app.textFields["message"].tap()
-        app.textFields["message"].typeText("Keep this queued while speaking.")
+        messageField.tap()
+        messageField.typeText("Keep this queued while speaking.")
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.buttons["Resume queued messages"].waitForExistence(timeout: 10))
         app.buttons["startVoice"].tap()
@@ -305,8 +307,8 @@ final class ConversationUITests: XCTestCase {
         defer { XCUIDevice.shared.orientation = .portrait; app.terminate(); app.launchArguments = [] }
         _ = try pairFixture()
         let draft = (1...8).map { "Draft line \($0)." }.joined(separator: "\n")
-        app.textFields["message"].tap()
-        app.textFields["message"].typeText(draft)
+        messageField.tap()
+        messageField.typeText(draft)
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         shot("03-long-draft-keyboard")
         for (orientation, name) in [(UIDeviceOrientation.landscapeLeft, "04-draft-landscape"), (.portrait, "05-draft-portrait-return")] {
@@ -324,7 +326,7 @@ final class ConversationUITests: XCTestCase {
         }
         XCUIDevice.shared.press(.home)
         app.launch()
-        XCTAssertEqual(app.textFields["message"].value as? String, draft)
+        XCTAssertEqual(messageField.value as? String, draft)
         shot("06-draft-after-background")
     }
 
@@ -360,7 +362,7 @@ final class ConversationUITests: XCTestCase {
         XCTAssertTrue(copy.waitForExistence(timeout: 5))
         shot("05-table-selection-menu")
         copy.tap()
-        let composer = app.textFields["message"]
+        let composer = messageField
         composer.tap(); composer.press(forDuration: 1)
         let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
         XCTAssertTrue(paste.waitForExistence(timeout: 5))
@@ -455,8 +457,8 @@ final class ConversationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["startVoice"].isEnabled)
         XCTAssertFalse(app.buttons["endVoice"].exists)
         shot("03-microphone-denied")
-        app.textFields["message"].tap()
-        app.textFields["message"].typeText("Text still works when microphone permission is denied.")
+        messageField.tap()
+        messageField.typeText("Text still works when microphone permission is denied.")
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts["Text still works when microphone permission is denied."].waitForExistence(timeout: 5))
         shot("04-text-without-microphone")
