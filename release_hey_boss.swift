@@ -32,6 +32,7 @@ func releaseHeyBoss(_ version: String, _ repository: String) {
       def install
         system "cargo", "install", *std_cargo_args(root: libexec)
         system "cargo", "install", "--locked", "--path", "packages/hey-proxy", "--root", libexec
+        system "cargo", "install", "--locked", "--path", "packages/hey-airplay", "--root", libexec
         system "swift", "package_hey_boss.swift", "--cli", libexec/"bin/hey-boss"
         system "xcrun", "swiftc", "-target", "#{Hardware::CPU.arch}-apple-macos15.0", "-O", "-whole-module-optimization", "-parse-as-library",
                "hey_boss_daemon.swift", "-o", "hey-boss-daemon"
@@ -41,6 +42,7 @@ func releaseHeyBoss(_ version: String, _ repository: String) {
         bin.install_symlink libexec/"bin/hey-boss"
         bin.install_symlink libexec/"bin/hb"
         bin.install_symlink libexec/"bin/hey-proxy"
+        bin.install_symlink libexec/"bin/hey-airplay"
         pkgshare.install "skills"
       end
 
