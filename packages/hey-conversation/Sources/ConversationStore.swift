@@ -322,6 +322,7 @@ final class ConversationStore {
         do {
             let result = try await call(chat == nil ? "new" : "open", chat.map { ["chat": $0] } ?? [:])
             guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
+            refreshing = nil // Discard polls started before the newly opened chat was known.
             if let id = result["chat"] as? String { saved.chat = id; saved.messages = nil; persist() }
             snapshot = nil; before = nil; renderedBefore = nil; messages = []; showChats = false; notice = ""
             await refresh()

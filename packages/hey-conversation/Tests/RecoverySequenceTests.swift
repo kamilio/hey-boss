@@ -62,6 +62,69 @@ final class RecoverySequenceTests: XCTestCase {
         XCTAssertEqual(store.messages.compactMap(\.text), loadedMessages)
     }
 
+    @MainActor func testSelectingChatDiscardsStateRequestedWhileOpenWaits() async throws {
+        _ = try await fixture(["reset": true])
+        let connection = try Connection.profile(await fixtureProfile())
+        try connection.save(); try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        await store.refresh()
+        let first = try XCTUnwrap(store.saved.chat)
+        let firstDraft = "Keep the first chat's draft after opening it."
+        store.draft = firstDraft
+        await store.select(nil)
+        let second = try XCTUnwrap(store.saved.chat)
+        XCTAssertNotEqual(first, second)
+        let secondDraft = "Keep the second chat's draft when its late state arrives."
+        store.draft = secondDraft; store.persist()
+
+        _ = try await fixture(["deferLifecycle": true])
+        let selecting = Task { await store.select(first) }
+        var olderRead: Task<Void, Never>?
+        defer { selecting.cancel(); olderRead?.cancel() }
+        do {
+            var status = try await fixture()
+            var deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while (status["pendingActions"] as? [Any])?.count != 1, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertEqual((status["pendingActions"] as? [Any])?.count, 1)
+            XCTAssertEqual((status["pendingActions"] as? [[String: Any]])?.first?["action"] as? String, "open")
+            XCTAssertEqual(store.saved.chat, second)
+
+            // The selection has advanced, but the held open has not replaced the old chat yet.
+            _ = try await fixture(["deferIdleState": true])
+            olderRead = Task { await store.refresh() }
+            status = try await fixture()
+            deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while status["pendingIdleStates"] as? Int != 1, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertEqual(status["pendingIdleStates"] as? Int, 1)
+            _ = try await fixture(["deferIdleState": false])
+            _ = try await fixture(["releaseActions": true])
+            await selecting.value
+            status = try await fixture()
+            XCTAssertEqual(status["pendingIdleStates"] as? Int, 1, "The old chat's state must remain held until selection finishes.")
+            XCTAssertEqual(store.saved.chat, first)
+            XCTAssertEqual(store.snapshot?.chat, first, "Opening a chat must fetch its state despite a poll started while open waited.")
+            XCTAssertEqual(store.draft, firstDraft)
+
+            _ = try await fixture(["releaseIdleState": true])
+            await olderRead?.value
+            XCTAssertEqual(store.saved.chat, first, "A poll started while open waited must not restore the old chat.")
+            XCTAssertEqual(store.snapshot?.chat, first)
+            XCTAssertEqual(store.draft, firstDraft)
+            XCTAssertEqual(store.saved.drafts[first], firstDraft)
+            XCTAssertEqual(store.saved.drafts[second], secondDraft)
+        } catch {
+            _ = try? await fixture(["releaseActions": true, "releaseIdleState": true])
+            selecting.cancel(); olderRead?.cancel()
+            await selecting.value; await olderRead?.value
+            throw error
+        }
+    }
+
     @MainActor func testPairingOvertakesDisconnectWaitingForOldVoiceStop() async throws {
         _ = try await fixture(["reset": true])
         let profile = try await fixtureProfile()
