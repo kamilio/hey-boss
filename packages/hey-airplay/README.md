@@ -16,21 +16,21 @@ show_media → existing Mermaid/Graphviz renderer → image on the Mac/phone
 ## Use
 
 Build with `cargo build --release -p hey-airplay`; install that binary alongside
-`hey-boss` or on PATH. `hey-boss airplay` forwards to the standalone CLI. Normal
+`hey-boss` or on PATH. `hey-boss chat airplay` forwards to the standalone CLI. Normal
 Hey Boss upgrades include the binary. Run on the Mac hosting the conversation,
 on the receiver's local network.
 
 ```sh
-hey-boss airplay discover
-hey-boss airplay pair 'Living Room TV'
-hey-boss airplay on 'Living Room TV' --thread CHAT_ID
-hey-boss airplay status --thread CHAT_ID
-hey-boss airplay on 'Bedroom TV' --thread CHAT_ID
-hey-boss airplay off --thread CHAT_ID
+hey-boss chat airplay discover
+hey-boss chat airplay pair 'Living Room TV'
+hey-boss chat airplay on 'Living Room TV' --thread CHAT_ID
+hey-boss chat airplay status --thread CHAT_ID
+hey-boss chat airplay on 'Bedroom TV' --thread CHAT_ID
+hey-boss chat airplay off --thread CHAT_ID
 ```
 
 Inside a Hey Boss conversation, `HEY_BOSS_CHAT_ID` supplies `--thread`, so the
-assistant can run `hey-boss airplay on 'Living Room TV'`. Outside a conversation,
+assistant can run `hey-boss chat airplay on 'Living Room TV'`. Outside a conversation,
 an explicit ID is required. Names must match discovery exactly (ignoring case);
 ambiguous names and audio-only receivers are rejected. A receiver belongs to
 one enabled thread at a time. Switching targets tears down the previous session.

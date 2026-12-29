@@ -193,6 +193,7 @@ enum Command {
     /// Run the separately installed proxy (all arguments pass through to hey-proxy).
     Proxy,
     /// Project diagrams to an AirPlay TV, enabled separately for each thread.
+    #[command(hide = true)]
     Airplay,
     /// Configure or diagnose this machine's Git identity and commit signing.
     Environment(hey_boss::environment::Options),
@@ -501,6 +502,9 @@ fn run() -> std::io::Result<()> {
     }
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "airplay") {
         return airplay_cli::run(std::env::args_os().skip(2));
+    }
+    if std::env::args_os().skip(1).take(2).eq(["chat", "airplay"]) {
+        return airplay_cli::run(std::env::args_os().skip(3));
     }
     if let Some(result) = utils_cli::configured() {
         return result;

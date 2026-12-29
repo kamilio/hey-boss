@@ -102,6 +102,8 @@ impl Exec {
 
 #[derive(Subcommand)]
 pub enum Chats {
+    /// Project diagrams to an AirPlay TV, enabled separately for each thread.
+    Airplay,
     /// Get or change speech speed for this conversation or the global default.
     Speech {
         /// Conversation ID. Defaults to HEY_BOSS_CHAT_ID, then the selected chat.
@@ -193,6 +195,7 @@ pub enum Chats {
 impl Chats {
     pub fn run(&self) -> io::Result<()> {
         let body = match self {
+            Self::Airplay => return super::airplay_cli::run(std::env::args_os().skip(3)),
             Self::Speech {
                 thread,
                 global,

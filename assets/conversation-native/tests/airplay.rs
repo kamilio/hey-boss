@@ -57,9 +57,9 @@ fn airplay_media_tool_integration() {
         } else {
             let command = fs::read_to_string(called).unwrap_or_else(|e| panic!("{mode}: {e}; stdout={} stderr={}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr)));
             assert!(command.starts_with(if mode == "hide" {
-                "airplay\nhide\n"
+                "chat\nairplay\nhide\n"
             } else {
-                "airplay\nshow\n-\n"
+                "chat\nairplay\nshow\n-\n"
             }));
             assert!(command.ends_with("--thread\nthis-thread\n"));
             if mode != "hide" {

@@ -33,15 +33,43 @@ fn homebrew_symlinks_find_the_companion_and_preserve_arguments() {
 }
 
 fn assert_forwarded(binary: &Path, path: &str) {
-    let output = Command::new(binary)
-        .args(["airplay", "on", "Living Room TV", "--thread", "thread-id"])
-        .env("PATH", path)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout, b"on\nLiving Room TV\n--thread\nthread-id\n");
+    for prefix in [&["chat", "airplay"][..], &["airplay"][..]] {
+        let output = Command::new(binary)
+            .args(prefix)
+            .args(["on", "Living Room TV", "--thread", "thread-id"])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"on\nLiving Room TV\n--thread\nthread-id\n");
+        let help = Command::new(binary)
+            .args(prefix)
+            .arg("--help")
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        assert_eq!(help.stdout, b"--help\n");
+    }
+}
+
+#[test]
+fn airplay_help_is_nested_under_chat() {
+    for (args, visible) in [(&["--help"][..], false), (&["chat", "--help"][..], true)] {
+        let output = Command::new(env!("CARGO_BIN_EXE_hey-boss"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("  airplay "),
+            visible
+        );
+    }
 }

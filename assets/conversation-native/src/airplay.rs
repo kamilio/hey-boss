@@ -25,7 +25,7 @@ pub async fn project(data: &Value, home: &Path) -> Result<Option<String>> {
     );
     let cli = std::env::var_os("HEY_BOSS_CLI_PATH").context("HEY_BOSS_CLI_PATH is missing")?;
     let mut command = Command::new(cli);
-    command.arg("airplay");
+    command.args(["chat", "airplay"]);
     let bytes = if let Some(encoded) = data["data"].as_str() {
         command.args(["show", "-"]);
         STANDARD.decode(encoded)?
