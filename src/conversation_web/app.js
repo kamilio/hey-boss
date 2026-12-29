@@ -141,11 +141,17 @@ function connection() {
   const sendLabel = !connected ? 'Save message for reconnection' : snapshot?.canCancel ? 'Queue message after this reply' : 'Send message';
   $('send').ariaLabel='Send message'; $('send').setAttribute('aria-description',sendLabel); $('send').title=sendLabel;
   const phase=snapshot?.voice.phase;
-  const symbol=voice?.disconnected || connected===false ? 'offline' : snapshot?.voice.approval ? 'alert' : snapshot?.paused || snapshot?.muted ? 'pause'
-    : phase==='speaking' ? 'speaker' : phase==='listening' || phase==='recording' ? 'mic' : phase==='idle' ? 'ready' : 'thinking';
+  const streaming=phase==='thinking' && snapshot?.canCancel && ['Hey Boss','Codex'].includes($('messages').querySelector('article:last-of-type')?.speaker);
+  $('talk').toggleAttribute('data-streaming',!!streaming);
+  if(connected && !voice?.disconnected && !snapshot?.voice.approval) {
+    const label=$('talk').hasAttribute('data-paused') ? 'Paused' : $('talk').hasAttribute('data-muted') ? 'Muted' : streaming ? 'Streaming reply' :
+      starting ? 'Starting voice' : phase==='idle' ? snapshot.voice.detail || 'Ready' : snapshot?.voice.message || ({starting:'Starting voice',listening:'Listening',recording:'Recording',decoding:'Transcribing',thinking:'Thinking',speaking:'Speaking',paused:'Paused'})[phase];
+    if(label)text($('status'),label);
+  }
+  const symbol=voice?.disconnected || connected===false ? 'offline' : snapshot?.voice.approval ? 'alert' : 'thinking';
   $('statusBadge').querySelector('use').setAttribute('href','#i-'+symbol);
   $('statusBadge').toggleAttribute('data-alert',connected===false || !!voice?.disconnected || !!snapshot?.voice.approval);
-  $('statusBadge').toggleAttribute('data-idle',phase==='idle');
+  $('statusBadge').toggleAttribute('data-idle',!!connected);
   $('statusBadge').title=$('status').textContent; $('talk').title=$('status').textContent+' · '+$('talk').ariaLabel;
   text($('pocketStatus'),voice?.disconnected ? $('connection').textContent : voice && !voice.wake ? 'Screen wake lock unavailable · check Low Power Mode' : snapshot?.voice.message || 'Voice stays on');
   if(voice && !voice.disconnected && buffered && !voice.muted)text($('voice-label'),voice.full ? 'Paused' : 'Catching up…');
@@ -415,7 +421,7 @@ function renderVoice(s,previous) {
   const recording = mine && v.phase === 'recording';
   $('talk').ariaLabel = recording ? 'Send voice message' : mine ? v.message || 'Voice active' : 'Start voice';
   $('talk').dataset.phase = v.phase;
-  const paused = !!s.paused && !['listening','recording'].includes(v.phase);
+  const paused = v.phase==='paused' || !!s.paused && !['listening','recording'].includes(v.phase);
   const muted = !!(mine && voice.pendingMute || s.muted);
   text($('voice-label'), !mine ? '' : muted ? 'Muted' : paused ? 'Paused' : recording ? 'Recording · Send' :
     ({listening:'Listening',decoding:'Transcribing',thinking:'Thinking',speaking:'Speaking'})[v.phase] || '');
@@ -1093,7 +1099,7 @@ function updatePresentation(s) {
     reply.toggleAttribute('data-html',!!source?.querySelector('p, h1, h2, h3, pre, ul, ol, table'));
     presentationWord='';if(follow)pane.scrollTop=pane.scrollHeight;
   }
-  text($('presentationStatus'),content?'':s.voice.message || s.voice.detail || 'Start a conversation');
+  text($('presentationStatus'),!content && s.voice.phase==='idle'?'Start a conversation':'');
   const passage=s.passage || '', end=Math.min(passage.length,s.spoken || 0);
   // Older Macs provide only the end of the current word.
   const word=s.word || {location:end-(passage.slice(0,end).match(/\S+\s*$/u)?.[0].length || 0),length:0};

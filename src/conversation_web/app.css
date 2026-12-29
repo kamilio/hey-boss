@@ -117,31 +117,37 @@ footer:has(#draft:focus-visible) { box-shadow: 0 0 0 1px color-mix(in srgb, var(
 body.voice-active #statusBadge:not([data-alert]), #statusBadge:not([data-alert])[data-idle] { display: none }
 .controls button, .bar button, #pairForm button, #approval button, #earlier, #latest, #more { min-height: 44px }
 .controls .button { padding-inline: 9px }
-#talk { padding: 0; color: var(--muted); background: transparent; border-radius: 8px; margin-right: auto }
-#composer #talk { width: auto }
+#talk { padding: 0; color: var(--accent); background: transparent; border-radius: 8px; margin-right: auto }
+#composer #talk { width: auto; min-width: 44px }
 #mute[data-active] { color: var(--danger); background: var(--hover) }
-#talk span { display: flex; align-items: center; justify-content: center; gap: 6px; min-width: 40px; height: 36px; padding: 0 6px; border-radius: 8px }
+#talk span { position: relative; display: flex; align-items: center; justify-content: center; min-width: 36px; height: 36px; padding: 0 6px; border-radius: 8px }
 #voice-label { font-size: 12px; font-weight: 600 }
 #voice-label:empty { display: none }
 #talk svg { width: 16px; height: 18px; stroke-width: 2 }
-#talk #levels, #talk #speaker, #talk #voiceState { display: none }
+#talk #levels, #talk #speaker, #talk #voiceState, #talk #waiting { display: none }
+#talk #speaker, #talk #voiceState { width: 18px }
 #talk:is([data-phase=listening], [data-phase=recording]) { color: var(--active) }
 #talk:is([data-phase=starting], [data-phase=listening], [data-phase=recording]) #levels { display: block; width: 54px; height: 24px }
 #talk:is([data-phase=starting], [data-phase=listening], [data-phase=recording], [data-phase=speaking]) svg:first-child { display: none }
+#talk[data-phase=listening] #levels { opacity: .5 }
 #talk[data-phase=speaking] #speaker { display: block }
-#talk:is([data-paused], [data-muted]) :is(svg:first-child, #levels, #speaker) { display: none }
+#talk[data-streaming] svg:first-child { display: none }
+#talk[data-streaming] #waiting { display: block; width: 26px; height: 24px; fill: currentColor; stroke: none }
+#talk:is([data-paused], [data-muted]) { color: var(--accent) }
+#talk:is([data-paused], [data-muted]) :is(svg:first-child, #levels, #speaker, #waiting) { display: none }
 #talk:is([data-paused], [data-muted]) #voiceState { display: block }
-#talk:is([data-phase=thinking], [data-phase=decoding], [data-phase=starting]) span { box-shadow: inset 0 0 0 1px var(--line) }
+#talk:is([data-phase=thinking], [data-phase=decoding], [data-phase=starting]):not([data-paused],[data-muted],[data-streaming]) span::after { content: ''; position: absolute; inset: 1px; border: 1px solid currentColor; border-radius: 18px; opacity: .7 }
 #talk:disabled { opacity: 1; cursor: default }
 @media (prefers-reduced-motion: no-preference) {
   .icon-button:enabled, #talk:enabled { transition: scale 120ms ease-out }
   .icon-button:enabled:active, #talk:enabled:active { scale: .92; transition-duration: 40ms }
-  #statusBadge:has(use[href="#i-thinking"]):not([data-alert]),
-  body.voice-active #talk:is([data-phase=thinking],[data-phase=decoding]):not([data-muted],[data-paused]) #voice-label {
-    animation: thinking 1.35s ease-in-out infinite alternate
-  }
+  #talk span::after { animation: thinking .95s ease-in-out infinite alternate }
+  #talk[data-streaming]:not([data-paused],[data-muted]) #waiting rect { transform-origin: center; animation-name: waiting; animation-duration: 1.2s; animation-timing-function: ease-in-out; animation-iteration-count: infinite }
+  #waiting rect:nth-child(2) { animation-delay: .14s }
+  #waiting rect:nth-child(3) { animation-delay: .28s }
 }
-@keyframes thinking { from { opacity: .65 } to { opacity: 1; color: var(--accent) } }
+@keyframes thinking { from { opacity: .35 } to { opacity: 1 } }
+@keyframes waiting { 0%, 100% { transform: scaleY(.35) } 50% { transform: scaleY(1) } }
 .controls:has(#talk[data-phase=disconnected]) :is(#mute, #pause, #interrupt) { display: none }
 .controls:has(#statusBadge[data-alert]) #talk { margin-right: 0 }
 #statusBadge[data-alert] { margin-right: auto }
@@ -168,16 +174,11 @@ main details.tool { margin: 0; font-size: 13px; color: var(--muted) }
 .tool:is([data-state=Failed],[data-state=Interrupted]) summary { color: var(--danger) }
 .tool:is([data-state=Failed],[data-state=Interrupted]) summary::before { content: '!' }
 .tool pre { margin: 0 0 8px; background: var(--hover); padding: 10px; border-radius: 9px; overflow-wrap: anywhere; font-size: 12px }
-body.voice-active #voice-label { position: static; width: auto; height: auto; clip-path: none }
-body.voice-active #talk #levels { width: 34px }
-body.voice-active #talk[data-phase=recording] #levels { width: 24px }
-body.voice-active #talk[data-phase=recording] span { background: var(--accent-soft); color: var(--accent); padding-inline: 10px; border-radius: 20px }
 body.voice-active #send:disabled { display: none }
 @media (max-width: 520px) {
   .conversation-title strong, .conversation-title .header-divider { display: none }
   .conversation-bar { gap: 2px; padding-inline: 10px }
   body.voice-active .controls { flex-wrap: wrap }
-  body.voice-active #talk:not([data-phase=recording],[data-phase=listening]) span > svg { display: none }
   main { padding-inline: 16px }
 }
 #visualViewer, #pocketLock { inset: 0; margin: 0; width: 100%; height: 100dvh; max-width: none; max-height: none; border: 0; border-radius: 0; padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom)); background: var(--solid); overflow: hidden }

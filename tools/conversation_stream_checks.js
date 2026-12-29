@@ -7,7 +7,7 @@ async (page,fixture)=>{
   await page.reload();
   await page.getByRole('article',{name:'Hey Boss'}).waitFor();
   await page.evaluate(()=>{
-    const row=document.querySelector('article');
+    const row=document.querySelector('#messages article');
     window.firstLink=row.querySelector('a');
     window.firstCode=row.querySelector('pre');
     firstCode.scrollTop=30;
@@ -22,7 +22,7 @@ async (page,fixture)=>{
     let frame, start;
     window.requestAnimationFrame=cb=>{if(cb.name==='reveal'){frame=cb; start ??= performance.now();}else return raf(cb);};
     await refresh();
-    const row=document.querySelector('article');
+    const row=document.querySelector('#messages article');
     if(row.innerHTML!==html || row.querySelector('a')!==firstLink || row.querySelector('pre')!==firstCode ||
        firstCode.scrollTop!==30 || getSelection().toString()!=='short')throw Error('Stream update replaced existing content or selection');
     const tail=()=>CSS.highlights.get('reply-tail')?.values().next().value.toString();
@@ -42,7 +42,7 @@ async (page,fixture)=>{
   fixture.revision++;fixture.busy=false;
   await page.evaluate(async html=>{
     await refresh();
-    if(document.querySelector('article').innerHTML!==html)throw Error('Final Markdown did not reconcile');
+    if(document.querySelector('#messages article').innerHTML!==html)throw Error('Final Markdown did not reconcile');
   },reply.html);
   return 'Incremental reply highlight; preserved selection, link, code scroll, reduced motion and final Markdown';
 }

@@ -5,7 +5,7 @@ async (page,fixture={})=>{
   const errors=[];page.on('pageerror',e=>errors.push(e.message));
   const first='10000000-0000-4000-8000-000000000000',second='20000000-0000-4000-8000-000000000000';
   let passage='The highlighted queue keeps each message in order. Playback follows the current word while the diagram stays in place.';
-  let chat=first,revision=1,spoken=21,word={location:16,length:5},paused=false,failImage=false;
+  let chat=first,revision=1,spoken=21,word={location:16,length:5},paused=false,failImage=false,phase='speaking';
   let messages=[{speaker:'You',text:'Explain how the conversation stays in sync.'},{speaker:'Hey Boss',html:'<h2>One conversation, on every screen</h2><p>'+passage+'</p><p>Messages stream into the reply as they arrive.</p>'}];
   let visuals=[{id:'diagram-1',at:1,title:'Conversation flow',kind:'Mermaid'}];
   const images=[];
@@ -15,7 +15,7 @@ async (page,fixture={})=>{
     if(p.action==='list')r.chats=[{id:first,title:'Conversation flow'},{id:second,title:'Empty conversation'}];
     if(p.action==='open'){chat=p.chat;revision++;r.chat=chat;}
     if(p.action==='state'){
-      Object.assign(r,{chat,revision,start:0,end:chat===first?messages.length:0,canSend:true,passage:chat===first?passage:'',spoken,word,paused,voice:{phase:chat===first?'speaking':'idle',message:paused?'Paused':'Speaking',detail:'Voice off'}});
+      Object.assign(r,{chat,revision,start:0,end:chat===first?messages.length:0,canSend:true,canCancel:phase==='thinking',passage:chat===first?passage:'',spoken,word,paused,voice:{phase:chat===first?phase:'idle',message:paused?'Paused':phase==='thinking'?'Thinking':'Speaking',detail:'Voice off'}});
       if(p.revision!==revision)Object.assign(r,{messages:chat===first?messages:[],visuals:chat===first?visuals:[],tools:[]});
     }
     if(p.action==='image'){
@@ -46,6 +46,7 @@ async (page,fixture={})=>{
         return innerHeight>innerWidth || innerWidth<=600?reply.top>=media.bottom:reply.left>=media.right;
       },name+': wrong orientation layout');
       await check(()=>$('spokenText').querySelector('mark')?.textContent==='queue' && $('liveReply').querySelector('mark')?.textContent==='queue','Current word must match native UTF-16 range');
+      await check(()=>$('speaker').checkVisibility() && $('status').textContent==='Speaking' && !$('presentationStatus').textContent,'Speaking must show the native speaker icon without a visible activity label');
       if(width>=800 && height>=500)await page.locator('#chats').waitFor({state:'visible'});
       else {
         await page.getByRole('button',{name:'Chats',exact:true}).click();
@@ -60,9 +61,35 @@ async (page,fixture={})=>{
       await page.getByRole('button',{name:'Minimize conversation',exact:true}).click();
       await page.locator('#timeline').waitFor({state:'visible'});
       await check(()=>!$('presentation').checkVisibility() && $('maximize').ariaExpanded==='false' && !document.fullscreenElement,'Minimize must restore the timeline');
+      await check(()=>$('speaker').checkVisibility(),'Minimizing lost the current status icon');
       if(fixture.screenshots)await page.screenshot({path:fixture.screenshots+'/'+(fixture.browser || 'browser')+'-'+scheme+'-'+name+'-minimized.png'});
       if(!image.width)throw Error('Diagram did not render');
     }
+    // Text-only streaming keeps a native waiting indicator beside the controls,
+    // including when a reply already fills the presentation.
+    for(const [width,height] of [[390,844],[844,390]]) {
+      await page.setViewportSize({width,height});
+      for(const maximized of [false,true]) {
+        if(maximized)await page.getByRole('button',{name:'Maximize conversation',exact:true}).click();
+        phase='thinking';await page.evaluate(()=>refresh());
+        await check(()=>$('waiting').checkVisibility() && $('status').textContent==='Streaming reply' && $('talk').title.includes('Streaming reply'),'Streaming status missing with an existing reply');
+        await page.emulateMedia({reducedMotion:'reduce'});
+        await check(()=>getComputedStyle($('waiting').firstElementChild).animationName==='none','Reduced motion must stop waiting bars');
+        await page.emulateMedia({reducedMotion:'no-preference'});
+        await check(()=>getComputedStyle($('waiting').firstElementChild).animationName==='waiting','Streaming bars must animate');
+        paused=true;await page.evaluate(()=>refresh());
+        await check(()=>$('voiceState').checkVisibility() && !$('waiting').checkVisibility() && $('status').textContent==='Paused','Paused stream must show pause instead of waiting');
+        paused=false;phase='speaking';await page.evaluate(()=>refresh());
+        if(maximized)await page.getByRole('button',{name:'Minimize conversation',exact:true}).click();
+      }
+    }
+    const replyMessages=messages;messages=[messages[0]];phase='thinking';revision++;
+    await page.evaluate(()=>refresh());
+    await check(()=>$('talk').querySelector('svg:first-child').checkVisibility() && !$('waiting').checkVisibility() && getComputedStyle($('talk').firstElementChild,'::after').animationName==='thinking','Thinking before a reply must show the breathing native identity');
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await check(()=>getComputedStyle($('talk').firstElementChild,'::after').animationName==='none','Reduced motion must stop the processing rim');
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    messages=replyMessages;phase='speaking';revision++;await page.evaluate(()=>refresh());
     await page.setViewportSize({width:390,height:844});
     await page.getByRole('button',{name:'Maximize conversation',exact:true}).click();
     const rect=await page.locator('#presentationMedia').boundingBox();

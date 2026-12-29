@@ -1,6 +1,6 @@
 // Run with Playwright WebKit on the Conversations page. All chat API calls
 // below stay in the fixture; capture and playback use real Web Audio.
-async (page) => {
+async (page,fixture={}) => {
   const origin = await page.evaluate(()=>location.origin);
   // These fixtures intercept app scripts/API calls; a live worker would bypass them.
   const context=await page.context().browser().newContext({serviceWorkers:'block',ignoreHTTPSErrors:true,viewport:page.viewportSize()});
@@ -212,29 +212,40 @@ async (page) => {
   // Exercise the actual composer with the crowded voice states, not only the empty page.
   for(const colorScheme of ['light','dark']) {
     await page.emulateMedia({colorScheme});
-    for(const width of [320,390,768,1440]) {
-      await page.setViewportSize({width,height:844});
-      for(const state of ['starting','listening','recording','decoding','thinking','speaking','paused','muted','held','approval']) {
-        phase=['paused','muted','approval'].includes(state)?'speaking':state==='held'?'listening':state;
-        paused=state==='paused'||state==='held'; muted=state==='muted'; held=state==='held';
-        approval=state==='approval'?{id:'layout',text:'Allow this action?'}:null;
-        await page.evaluate(()=>refresh());
-        await page.locator('#draft').fill(state==='recording'?'First line\nA longer follow-up question\nThird line':'');
-        const problem=await page.evaluate(()=>{
-          const dock=$('dock').getBoundingClientRect();
-          const controls=[...$('composer').querySelectorAll('button')].filter(el=>el.getClientRects().length);
-          const rects=controls.map(el=>el.getBoundingClientRect());
-          if(document.documentElement.scrollWidth>innerWidth || dock.bottom>innerHeight+1)return 'overflow';
-          for(let i=0;i<rects.length;i++) {
-            const r=rects[i];
-            if(r.left<dock.left || r.right>dock.right || r.height<44)return 'clipped '+controls[i].id;
-            if(rects.slice(i+1).some(b=>r.left<b.right && r.right>b.left && r.top<b.bottom && r.bottom>b.top))return 'overlap '+controls[i].id;
-          }
-          if($('send').disabled!==!$('draft').value.trim())return 'empty send';
-          if(snapshot.paused && $('pause').ariaLabel!=='Resume reply')return 'missing resume';
-        });
-        if(problem)throw Error(`Notebook ${state}, ${width}px, ${colorScheme}: ${problem}`);
-        if(typeof process!=='undefined' && process.env.CONVERSATION_SCREENSHOTS && width===390)await page.locator('#dock').screenshot({path:process.env.CONVERSATION_SCREENSHOTS+'/'+colorScheme+'-'+state+'.png'});
+    for(const [width,height] of [[320,568],[390,844],[844,390],[768,1024],[1024,768],[1440,900]]) {
+      await page.setViewportSize({width,height});
+      for(const maximized of [false,true]) {
+        if(maximized)await page.getByRole('button',{name:'Maximize conversation',exact:true}).click();
+        for(const state of ['starting','listening','recording','decoding','thinking','speaking','paused','muted','held','approval']) {
+          phase=['paused','muted','approval'].includes(state)?'speaking':state==='held'?'listening':state;
+          paused=state==='paused'||state==='held'; muted=state==='muted'; held=state==='held';
+          approval=state==='approval'?{id:'layout',text:'Allow this action?'}:null;
+          await page.evaluate(()=>refresh());
+          await page.locator('#draft').fill(state==='recording'?'First line\nA longer follow-up question\nThird line':'');
+          const problem=await page.evaluate(state=>{
+            const dock=$('dock').getBoundingClientRect();
+            const controls=[...$('composer').querySelectorAll('button')].filter(el=>el.getClientRects().length);
+            const rects=controls.map(el=>el.getBoundingClientRect());
+            if(document.documentElement.scrollWidth>innerWidth || dock.bottom>innerHeight+1)return 'overflow';
+            for(let i=0;i<rects.length;i++) {
+              const r=rects[i];
+              if(r.left<dock.left || r.right>dock.right || r.height<44 || r.width<44)return 'clipped '+controls[i].id;
+              if(rects.slice(i+1).some(b=>r.left<b.right && r.right>b.left && r.top<b.bottom && r.bottom>b.top))return 'overlap '+controls[i].id;
+            }
+            if($('send').disabled!==!$('draft').value.trim())return 'empty send';
+            if(snapshot.paused && $('pause').ariaLabel!=='Resume reply')return 'missing resume';
+            const visible=['paused','muted'].includes(state) ? $('voiceState') :
+              ['starting','recording','listening','held'].includes(state) ? $('levels') : ['speaking','approval'].includes(state) ? $('speaker') : $('talk').querySelector('svg:first-child');
+            if(['paused','muted'].includes(state) && $('voiceState').querySelector('use').getAttribute('href')!==(state==='paused'?'#i-pause':'#i-muted'))return 'wrong override icon';
+            if(!visible.checkVisibility() || visible.getBoundingClientRect().width<16)return 'missing status icon';
+            if($('voice-label').getBoundingClientRect().width>1)return 'visible activity label';
+            if(!$('status').textContent || !$('talk').title.includes($('status').textContent))return 'missing accessible status';
+            if(snapshot.voice.approval && (!$('statusBadge').checkVisibility() || $('statusBadge').querySelector('use').getAttribute('href')!=='#i-alert'))return 'missing approval icon';
+          },state);
+          if(problem)throw Error(`Notebook ${state}, ${width}×${height}, ${colorScheme}, maximized=${maximized}: ${problem}`);
+          if(typeof process!=='undefined' && process.env.CONVERSATION_SCREENSHOTS && [390,844].includes(width))await page.screenshot({path:process.env.CONVERSATION_SCREENSHOTS+'/'+(fixture.browser || 'browser')+'-'+colorScheme+'-'+state+'-'+width+'-'+maximized+'.png'});
+        }
+        if(maximized)await page.getByRole('button',{name:'Minimize conversation',exact:true}).click();
       }
     }
   }
@@ -277,6 +288,7 @@ async (page) => {
   exchangeVoice={chat,voiceStamp:1,mine:true,voice:{phase,message:phase},muted,paused,canPause:false,passage:'',spoken:0};
   const stateCount=requests.filter(a=>a==='state').length;
   await page.getByRole('button',{name:'Send voice message'}).waitFor();
+  if(!await page.locator('#levels').isVisible() || await page.locator('#status').textContent()!=='recording')throw Error('Voice delta did not update the recording indicator');
   if(exchangeVoice || requests.filter(a=>a==='state').length!==stateCount)throw Error('Voice phase change required a separate state request');
   transcript='A word <b>in progress</b>';
   await page.getByText(transcript,{exact:true}).waitFor();
@@ -300,8 +312,8 @@ async (page) => {
   await page.mouse.move(slider.x+slider.width-4,slider.y+slider.height/2,{steps:12});await page.mouse.up();
   await page.locator('#pocketLock').waitFor({state:'hidden'});
   if(!await page.evaluate(()=>$('timeline').parentElement===$('conversation') && $('dock').parentElement===$('conversation') &&
-    $('timeline').getBoundingClientRect().top<100 && $('voice-label').getBoundingClientRect().width>20))
-    throw Error('Voice controls must stay in the full conversation with a visible label');
+    $('timeline').getBoundingClientRect().top<100 && $('levels').checkVisibility() && $('voice-label').getBoundingClientRect().width===1))
+    throw Error('Voice controls must stay in the full conversation with a visible recording icon');
   await page.evaluate(()=>voice.ctx.suspend());
   await page.getByRole('button',{name:'Resume voice',exact:true}).waitFor();
   await page.getByRole('button',{name:'Resume voice',exact:true}).click();
@@ -378,6 +390,7 @@ async (page) => {
     return {id:voice.id,played:voice.played,received:voice.received};
   });
   await page.getByText('Disconnected',{exact:true}).waitFor();
+  if(!await page.evaluate(()=>$('statusBadge').checkVisibility() && $('statusBadge').querySelector('use').getAttribute('href')==='#i-offline'))throw Error('Disconnected capture lost its offline indicator');
   await page.waitForTimeout(7000);
   if(!await page.evaluate(saved=>voice?.id===saved.id && voice.played===saved.received && voice.received===saved.received && !voice.nodes.size && voice.input.length>60 && !voice.muted && testMic.enabled && voice.ctx===handoffContext && testMic===handoffMic,frozen) || requests.includes('stop'))
     throw Error('Wi-Fi loss cut buffered playback, discarded the session, or stopped buffering capture');
