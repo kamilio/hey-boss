@@ -3,9 +3,19 @@ import SwiftUI
 import Security
 @testable import HeyConversation
 
+private final class RotationHostingController<Content: View>: UIHostingController<Content> {
+    var completedSize: CGSize?
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        completedSize = nil
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: nil) { [weak self] _ in self?.completedSize = size }
+    }
+}
+
 final class ComposerLayoutTests: XCTestCase {
     @MainActor func testLongDraftKeepsEndCaretVisibleThroughKeyboardRotation() throws {
-        continueAfterFailure = false
+        // Let Swift cleanup run even when a geometry assertion fails.
+        continueAfterFailure = true
         let previousCache = try FileManager.default.fileExists(atPath: SavedConversation.url.path)
             ? Data(contentsOf: SavedConversation.url) : nil
         var identityQuery = Connection.keychain
@@ -39,7 +49,7 @@ final class ComposerLayoutTests: XCTestCase {
             .first { $0.activationState == .foregroundActive })
         let window = try XCTUnwrap(scene.windows.first { $0.isKeyWindow })
         let previousRoot = window.rootViewController
-        let host = UIHostingController(rootView: ConversationView(store: store)
+        let host = RotationHostingController(rootView: ConversationView(store: store)
             .environment(\.dynamicTypeSize, .accessibility5)
             .environment(\.horizontalSizeClass, .compact))
         host.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
@@ -49,6 +59,14 @@ final class ComposerLayoutTests: XCTestCase {
         window.makeKeyAndVisible()
         defer {
             window.endEditing(true)
+            let dismissalDeadline = Date().addingTimeInterval(5)
+            while keyboardGuide.layoutFrame.height > host.view.safeAreaInsets.bottom + 1 && Date() < dismissalDeadline {
+                host.view.layoutIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            XCTAssertLessThanOrEqual(keyboardGuide.layoutFrame.height, host.view.safeAreaInsets.bottom + 1)
+            let rotates = scene.interfaceOrientation != .portrait
+            host.completedSize = nil
             var restoreFailure: Error?
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { restoreFailure = $0 }
             let deadline = Date().addingTimeInterval(5)
@@ -57,7 +75,8 @@ final class ComposerLayoutTests: XCTestCase {
                 host.view.layoutIfNeeded()
                 let geometry = [scene.coordinateSpace.bounds, window.bounds, host.view.bounds, keyboardGuide.layoutFrame]
                 let restored = scene.interfaceOrientation == .portrait && window.bounds.width < window.bounds.height &&
-                    keyboardGuide.layoutFrame.height <= host.view.safeAreaInsets.bottom + 1 && host.transitionCoordinator == nil
+                    keyboardGuide.layoutFrame.height <= host.view.safeAreaInsets.bottom + 1 && host.transitionCoordinator == nil &&
+                    (!rotates || host.completedSize == window.bounds.size)
                 stable = restored && geometry == previous ? stable + 1 : 0
                 if stable >= 3 || restoreFailure != nil { break }
                 previous = geometry
@@ -77,7 +96,10 @@ final class ComposerLayoutTests: XCTestCase {
             var previous = [CGRect](), stable = 0
             while Date() < deadline {
                 layout()
-                let geometry = [window.bounds, host.view.bounds, keyboardGuide.layoutFrame, view.frame, view.bounds]
+                let geometry = [scene.coordinateSpace.bounds, window.bounds, host.view.bounds,
+                    window.safeAreaLayoutGuide.layoutFrame, host.view.safeAreaLayoutGuide.layoutFrame,
+                    keyboardGuide.layoutFrame, view.frame, view.bounds, view.convert(view.bounds, to: host.view),
+                    CGRect(origin: .zero, size: view.contentSize)]
                 let keyboard = keyboardGuide.layoutFrame
                 let keyboardVisible = keyboard.height > 0 && keyboard.minY >= host.view.bounds.minY &&
                     keyboard.maxY <= host.view.bounds.maxY + 1 && keyboard.minY < host.view.bounds.maxY - 44 &&
@@ -92,15 +114,19 @@ final class ComposerLayoutTests: XCTestCase {
         var editor: UITextView?
         func orient(_ orientation: UIInterfaceOrientation, _ mask: UIInterfaceOrientationMask) throws {
             var failure: Error?
+            let rotates = scene.interfaceOrientation != orientation
+            host.completedSize = nil
             let keyboardChanged = editor == nil ? nil : expectation(forNotification: UIResponder.keyboardDidChangeFrameNotification, object: nil)
             host.setNeedsUpdateOfSupportedInterfaceOrientations()
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { failure = $0 }
             let deadline = Date().addingTimeInterval(5)
-            while scene.interfaceOrientation != orientation && failure == nil && Date() < deadline {
+            while (scene.interfaceOrientation != orientation || (rotates && host.completedSize != window.bounds.size)) &&
+                failure == nil && Date() < deadline {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.05))
             }
             if let failure { throw failure }
             XCTAssertEqual(scene.interfaceOrientation, orientation, "The test needs an actual window-scene rotation.")
+            if rotates { XCTAssertEqual(host.completedSize, window.bounds.size, "Finish the hosting controller's rotation before inspecting the editor.") }
             if let keyboardChanged { XCTAssertEqual(XCTWaiter.wait(for: [keyboardChanged], timeout: 5), .completed) }
             if let editor { settleKeyboard(editor) } else { layout() }
         }
