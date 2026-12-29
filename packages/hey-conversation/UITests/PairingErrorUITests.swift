@@ -20,6 +20,10 @@ extension ConversationUITests {
         shot("pairing-error-03-keyboard")
         XCTAssertLessThanOrEqual(profile.frame.maxY, app.keyboards.firstMatch.frame.minY + 1,
                                  "The complete focused profile field must remain above the keyboard.")
+        let connect = app.buttons["connect"]
+        XCTAssertTrue(connect.isHittable)
+        XCTAssertLessThanOrEqual(connect.frame.maxY, app.keyboards.firstMatch.frame.minY + 1,
+                                 "Connect must be fully visible before tapping, without an automation scroll.")
         app.buttons["connect"].tap()
 
         let notice = app.staticTexts["notice"]

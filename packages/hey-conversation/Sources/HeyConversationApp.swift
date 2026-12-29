@@ -174,6 +174,9 @@ struct ConversationView: View {
             .onChange(of: store.notice, initial: true) { _, notice in
                 if !notice.isEmpty { welcomeScrollPosition.scrollTo(edge: .bottom) }
             }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                if profileFocused { welcomeScrollPosition.scrollTo(edge: .bottom) }
+            }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
                 if !store.notice.isEmpty { welcomeScrollPosition.scrollTo(edge: .bottom) }
             }
