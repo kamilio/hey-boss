@@ -66,7 +66,7 @@ struct ConversationView: View {
     @State private var download: Task<Void, Never>?
     @State private var previewURL: URL?
     @State private var forget = false
-    @FocusState private var composerFocused: Bool
+    @State private var composerFocused = false
     @FocusState private var profileFocused: Bool
     @State private var welcomeScrollPosition = ScrollPosition()
     @State private var atLatestMessage = true
@@ -364,8 +364,14 @@ struct ConversationView: View {
                 if store.voiceOn || store.voiceStarting { Divider(); composerControls }
             } else {
                 if !store.notice.isEmpty { notice(store.notice) }
-                TextField("Message", text: $store.draft, prompt: Text(store.snapshot?.placeholder ?? "Message Hey Boss…").foregroundStyle(ConversationColors.muted), axis: .vertical)
-                    .font(.system(size: messageSize)).lineLimit(1...6).frame(minHeight: 24, alignment: .topLeading).focused($composerFocused).accessibilityIdentifier("message")
+                ConversationComposer(text: $store.draft, focused: $composerFocused, chat: store.saved.chat, font: .systemFont(ofSize: messageSize))
+                    .frame(minHeight: 24, alignment: .topLeading)
+                    .overlay(alignment: .topLeading) {
+                        if store.draft.isEmpty {
+                            Text(store.snapshot?.placeholder ?? "Message Hey Boss…").font(.system(size: messageSize))
+                                .foregroundStyle(ConversationColors.muted).lineLimit(1).allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
                 if store.voiceOn || store.voiceStarting {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 0) { VoiceIndicator(store: store).fixedSize(); composerControls }
@@ -399,7 +405,8 @@ struct ConversationView: View {
                             if store.snapshot?.canCancel == true {
                                 Button("Stop reply", systemImage: "stop") { Task { await store.action("cancel") } }
                             }
-                        } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }.accessibilityLabel("Reply controls")
+                        } label: { Image(systemName: "ellipsis").font(.system(size: 18, weight: .regular)).frame(width: 44, height: 44) }
+                            .buttonStyle(ConversationButtonStyle()).accessibilityLabel("Reply controls")
                     }
                     icon("End voice", "xmark") { Task { await store.stopVoice() } }.accessibilityIdentifier("endVoice")
                 } else {
@@ -500,6 +507,75 @@ struct ConversationView: View {
                         .onDisappear { pairing?.cancel(); pairing = nil; profile = "" }
                 }
             }
+    }
+}
+
+private struct ConversationComposer: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var focused: Bool
+    let chat: String?
+    let font: UIFont
+
+    final class TextView: UITextView {
+        private var laidOutSize = CGSize.zero
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard bounds.size != laidOutSize else { return }
+            laidOutSize = bounds.size
+            guard isFirstResponder, let selection = selectedTextRange else { return }
+            if selection.isEmpty { scrollRectToVisible(caretRect(for: selection.end), animated: false) }
+            else { scrollRangeToVisible(selectedRange) }
+        }
+    }
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: ConversationComposer
+        var updating = false
+        init(_ parent: ConversationComposer) { self.parent = parent }
+        func textViewDidChange(_ view: UITextView) {
+            guard !updating else { return }
+            if parent.text != view.text { parent.text = view.text }
+            view.invalidateIntrinsicContentSize()
+        }
+        func textViewDidBeginEditing(_ view: UITextView) {
+            if !parent.focused { parent.focused = true }
+        }
+        func textViewDidEndEditing(_ view: UITextView) {
+            if parent.focused { parent.focused = false }
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeUIView(context: Context) -> TextView {
+        let view = TextView()
+        view.delegate = context.coordinator
+        view.backgroundColor = .clear
+        view.textContainerInset = .zero
+        view.textContainer.lineFragmentPadding = 0
+        view.textColor = UIColor(ConversationColors.text)
+        view.tintColor = UIColor(ConversationColors.accent)
+        view.accessibilityLabel = "Message"
+        view.accessibilityIdentifier = "message"
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return view
+    }
+    func updateUIView(_ view: TextView, context: Context) {
+        let changedChat = context.coordinator.parent.chat != chat
+        context.coordinator.parent = self
+        if view.font != font { view.font = font }
+        if changedChat || view.text != text {
+            context.coordinator.updating = true
+            if view.markedTextRange != nil { view.unmarkText() }
+            view.text = text
+            if changedChat { view.undoManager?.removeAllActions() }
+            context.coordinator.updating = false
+        }
+        if focused && !view.isFirstResponder { view.becomeFirstResponder() }
+        else if !focused && view.isFirstResponder { view.resignFirstResponder() }
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: TextView, context: Context) -> CGSize? {
+        guard let width = proposal.width else { return nil }
+        let measured = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        let height = max(24, min(ceil(measured.height), ceil(font.lineHeight * 6)))
+        return CGSize(width: width, height: min(height, max(24, proposal.height ?? height)))
     }
 }
 

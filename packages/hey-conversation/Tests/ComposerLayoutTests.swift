@@ -4,6 +4,244 @@ import Security
 @testable import HeyConversation
 
 final class ComposerLayoutTests: XCTestCase {
+    @MainActor func testLongDraftKeepsEndCaretVisibleThroughKeyboardRotation() throws {
+        continueAfterFailure = false
+        let previousCache = try FileManager.default.fileExists(atPath: SavedConversation.url.path)
+            ? Data(contentsOf: SavedConversation.url) : nil
+        var identityQuery = Connection.keychain
+        identityQuery[kSecAttrAccount as String] = "identity"
+        let identityStatus = SecItemCopyMatching(identityQuery as CFDictionary, nil)
+        guard identityStatus == errSecSuccess || identityStatus == errSecItemNotFound else {
+            throw ConversationError("Could not preserve the test pairing identity.")
+        }
+        defer {
+            if let previousCache { XCTAssertNoThrow(try previousCache.write(to: SavedConversation.url, options: .atomic)) }
+            else if FileManager.default.fileExists(atPath: SavedConversation.url.path) {
+                XCTAssertNoThrow(try FileManager.default.removeItem(at: SavedConversation.url))
+            }
+            if identityStatus == errSecItemNotFound { XCTAssertEqual(SecItemDelete(identityQuery as CFDictionary), errSecSuccess) }
+        }
+        try SavedConversation().save()
+        let store = ConversationStore()
+        store.transport?.close()
+        store.transport = Transport(Connection(origin: URL(string: "https://localhost:4788")!, privateKey: ""))
+        defer { store.transport?.close() }
+        let draft = (1...8).map { "Draft line \($0)." }.joined(separator: "\n")
+        let chat = UUID().uuidString
+        store.saved = SavedConversation()
+        store.saved.chat = chat
+        store.saved.drafts[chat] = draft
+        store.messages = []
+        store.connected = true
+        store.notice = ""
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let previousWindow = scene.windows.first { $0.isKeyWindow }
+        let host = UIHostingController(rootView: ConversationView(store: store)
+            .environment(\.dynamicTypeSize, .accessibility5)
+            .environment(\.horizontalSizeClass, .compact))
+        host.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
+        host.traitOverrides.horizontalSizeClass = .compact
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        window.rootViewController = host
+        let keyboardGuide = host.view.keyboardLayoutGuide
+        window.makeKeyAndVisible()
+        defer {
+            window.endEditing(true)
+            var restoreFailure: Error?
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { restoreFailure = $0 }
+            let deadline = Date().addingTimeInterval(5)
+            var previous = [CGRect](), stable = 0
+            while Date() < deadline {
+                host.view.layoutIfNeeded()
+                let geometry = [scene.coordinateSpace.bounds, window.bounds, host.view.bounds, keyboardGuide.layoutFrame]
+                let restored = scene.interfaceOrientation == .portrait && window.bounds.width < window.bounds.height &&
+                    keyboardGuide.layoutFrame.height <= host.view.safeAreaInsets.bottom + 1 && host.transitionCoordinator == nil
+                stable = restored && geometry == previous ? stable + 1 : 0
+                if stable >= 3 || restoreFailure != nil { break }
+                previous = geometry
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            window.isHidden = true
+            previousWindow?.makeKeyAndVisible()
+            XCTAssertNil(restoreFailure)
+            XCTAssertGreaterThanOrEqual(stable, 3, "Restore portrait and finish keyboard/rotation transitions before the next test: \(previous)")
+        }
+        func layout() {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
+        func settleKeyboard(_ view: UITextView) {
+            let deadline = Date().addingTimeInterval(5)
+            var previous = [CGRect](), stable = 0
+            while Date() < deadline {
+                layout()
+                let geometry = [window.bounds, host.view.bounds, keyboardGuide.layoutFrame, view.frame, view.bounds]
+                let keyboardVisible = keyboardGuide.layoutFrame.height > 0 && keyboardGuide.layoutFrame.minY < host.view.bounds.maxY - 44
+                stable = keyboardVisible && geometry == previous ? stable + 1 : 0
+                if stable >= 3 { break }
+                previous = geometry
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            XCTAssertGreaterThanOrEqual(stable, 3, "Keyboard and editor geometry must stop changing before inspection: \(previous)")
+        }
+        var editor: UITextView?
+        func orient(_ orientation: UIInterfaceOrientation, _ mask: UIInterfaceOrientationMask) throws {
+            var failure: Error?
+            let keyboardChanged = editor == nil ? nil : expectation(forNotification: UIResponder.keyboardDidChangeFrameNotification, object: nil)
+            host.setNeedsUpdateOfSupportedInterfaceOrientations()
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { failure = $0 }
+            let deadline = Date().addingTimeInterval(5)
+            while scene.interfaceOrientation != orientation && failure == nil && Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            if let failure { throw failure }
+            XCTAssertEqual(scene.interfaceOrientation, orientation, "The test needs an actual window-scene rotation.")
+            if let keyboardChanged { XCTAssertEqual(XCTWaiter.wait(for: [keyboardChanged], timeout: 5), .completed) }
+            if let editor { settleKeyboard(editor) } else { layout() }
+        }
+        func descendants(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap(descendants) }
+        try orient(.portrait, .portrait)
+        let view = try XCTUnwrap(descendants(host.view).compactMap { $0 as? UITextView }.first { $0.text == draft })
+        editor = view
+        let keyboardShown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
+        XCTAssertTrue(view.becomeFirstResponder())
+        XCTAssertEqual(XCTWaiter.wait(for: [keyboardShown], timeout: 5), .completed)
+        settleKeyboard(view)
+        var selection = NSRange(location: draft.utf16.count, length: 0)
+        var selectedLine = "Draft line 8."
+        view.selectedRange = selection
+        view.scrollRectToVisible(view.caretRect(for: view.endOfDocument), animated: false) // Establish the typed-at-end baseline only.
+        settleKeyboard(view)
+        func inspect(_ stage: String) throws {
+            XCTAssertTrue(view.isFirstResponder)
+            XCTAssertEqual(view.text, draft)
+            XCTAssertEqual(store.draft, draft)
+            XCTAssertEqual(view.selectedRange, selection)
+            XCTAssertTrue(try XCTUnwrap(descendants(host.view).compactMap { $0 as? UITextView }.first { $0.text == draft }) === view)
+            let caret = view.caretRect(for: try XCTUnwrap(view.selectedTextRange).end)
+            let lastLine = (draft as NSString).range(of: selectedLine)
+            var glyphs = CGRect.null
+            for offset in lastLine.location..<NSMaxRange(lastLine) {
+                let start = try XCTUnwrap(view.position(from: view.beginningOfDocument, offset: offset))
+                let end = try XCTUnwrap(view.position(from: start, offset: 1))
+                glyphs = glyphs.union(view.firstRect(for: try XCTUnwrap(view.textRange(from: start, to: end))))
+            }
+            var visible = view.bounds
+            var parent = view.superview
+            while let ancestor = parent {
+                if ancestor.clipsToBounds { visible = visible.intersection(ancestor.convert(ancestor.bounds, to: view)) }
+                parent = ancestor.superview
+            }
+            let keyboard = keyboardGuide.layoutFrame
+            let aboveKeyboard = CGRect(x: host.view.bounds.minX, y: host.view.bounds.minY, width: host.view.bounds.width,
+                height: max(0, min(host.view.bounds.maxY, keyboard.minY) - host.view.bounds.minY))
+            visible = visible.intersection(host.view.convert(aboveKeyboard, to: view))
+            XCTAssertLessThan(keyboard.minY, host.view.bounds.maxY - 44, "The software keyboard must be present.")
+            XCTAssertFalse(visible.isNull)
+            for (name, rect) in [("caret", caret), ("last line", glyphs)] {
+                XCTAssertGreaterThan(rect.width, 0, name)
+                XCTAssertGreaterThan(rect.height, 0, name)
+                XCTAssertGreaterThanOrEqual(rect.minX, visible.minX - 1, name)
+                XCTAssertLessThanOrEqual(rect.maxX, visible.maxX + 1, name)
+                XCTAssertGreaterThanOrEqual(rect.minY, visible.minY - 1, name)
+                XCTAssertLessThanOrEqual(rect.maxY, visible.maxY + 1, "\(stage): the complete \(name) must stay visible.")
+            }
+        }
+        try inspect("portrait baseline")
+        try orient(.landscapeLeft, .landscapeLeft)
+        try inspect("landscape")
+        try orient(.portrait, .portrait)
+        try inspect("portrait return")
+        selectedLine = "Draft line 4."
+        selection = NSRange(location: (draft as NSString).range(of: selectedLine).location + 6, length: 4)
+        view.selectedRange = selection
+        view.scrollRectToVisible(view.caretRect(for: try XCTUnwrap(view.selectedTextRange).end), animated: false)
+        settleKeyboard(view)
+        try inspect("midpoint portrait baseline")
+        try orient(.landscapeLeft, .landscapeLeft)
+        try inspect("midpoint landscape")
+        try orient(.portrait, .portrait)
+        try inspect("midpoint portrait return")
+
+        view.selectedRange = NSRange(location: draft.utf16.count, length: 0)
+        view.setMarkedText(" composing", selectedRange: NSRange(location: 10, length: 0))
+        view.delegate?.textViewDidChange?(view)
+        XCTAssertNotNil(view.markedTextRange)
+        let composing = view.text!
+        let composingSelection = view.selectedRange
+        XCTAssertEqual(store.draft, composing, "Native composition must be mirrored without reassigning the editor's text.")
+        store.snapshot = Snapshot(chat: chat, voice: .init(phase: "idle", message: ""), revision: 1,
+            muted: false, paused: false, canPause: false, canSend: true, canSelectModel: false, model: "", models: [], start: 0)
+        settleKeyboard(view)
+        XCTAssertEqual(view.text, composing)
+        XCTAssertEqual(view.selectedRange, composingSelection)
+        XCTAssertNotNil(view.markedTextRange, "An unrelated snapshot must not end native composition.")
+
+        let identicalChat = UUID().uuidString
+        store.saved.drafts[identicalChat] = composing
+        store.saved.chat = identicalChat
+        settleKeyboard(view)
+        XCTAssertEqual(view.text, composing)
+        XCTAssertEqual(store.draft, composing)
+        XCTAssertNil(view.markedTextRange, "An identical draft in another chat must end the previous chat's composition.")
+        XCTAssertTrue(view.isFirstResponder)
+        view.insertText(" New.")
+        view.delegate?.textViewDidChange?(view)
+        settleKeyboard(view)
+        let identicalUndo = try XCTUnwrap(view.undoManager)
+        XCTAssertTrue(identicalUndo.canUndo)
+        identicalUndo.undo()
+        settleKeyboard(view)
+        XCTAssertEqual(view.text, composing, "Undo must remove only the identical chat's own insertion.")
+        XCTAssertEqual(store.draft, composing)
+        if identicalUndo.canUndo {
+            identicalUndo.undo()
+            settleKeyboard(view)
+        }
+        XCTAssertEqual(view.text, composing, "Undo must not cross a chat boundary when both drafts have identical text.")
+        XCTAssertEqual(store.draft, composing)
+        XCTAssertEqual(store.saved.drafts[chat], composing)
+
+        view.selectedRange = NSRange(location: view.text.utf16.count, length: 0)
+        view.setMarkedText(" pending", selectedRange: NSRange(location: 8, length: 0))
+        view.delegate?.textViewDidChange?(view)
+        XCTAssertNotNil(view.markedTextRange)
+        let pending = view.text!
+        let replacementChat = UUID().uuidString
+        let replacement = "Another conversation's draft."
+        store.saved.drafts[replacementChat] = replacement
+        store.saved.chat = replacementChat
+        settleKeyboard(view)
+        XCTAssertEqual(view.text, replacement)
+        XCTAssertEqual(store.draft, replacement)
+        XCTAssertNil(view.markedTextRange)
+        XCTAssertTrue(view.isFirstResponder)
+        XCTAssertEqual(store.saved.drafts[chat], composing, "Replacing the editor must not rewrite the previous chat's draft.")
+        XCTAssertEqual(store.saved.drafts[identicalChat], pending)
+        view.insertText(" More.")
+        view.delegate?.textViewDidChange?(view)
+        settleKeyboard(view)
+        XCTAssertEqual(store.draft, replacement + " More.", "Old composition must not leak into the replacement draft.")
+        XCTAssertEqual(store.saved.drafts[chat], composing)
+        let undo = try XCTUnwrap(view.undoManager)
+        XCTAssertTrue(undo.canUndo, "The native insertion must create an undo operation.")
+        undo.undo()
+        settleKeyboard(view)
+        XCTAssertEqual(view.text, replacement, "Undo must remove only the new chat's insertion.")
+        XCTAssertEqual(store.draft, replacement)
+        if undo.canUndo {
+            undo.undo()
+            settleKeyboard(view)
+        }
+        XCTAssertEqual(view.text, replacement, "Further undo must not restore another chat's composition.")
+        XCTAssertEqual(store.draft, replacement)
+        XCTAssertEqual(store.saved.drafts[chat], composing)
+        XCTAssertEqual(store.saved.drafts[identicalChat], pending)
+    }
+
     @MainActor func testShortLandscapeDraftFitsAtLargestTextSizeAfterVoiceEnds() throws {
         let previousCache = try FileManager.default.fileExists(atPath: SavedConversation.url.path)
             ? Data(contentsOf: SavedConversation.url) : nil
@@ -74,7 +312,6 @@ final class ComposerLayoutTests: XCTestCase {
                     lines.insert(Int(rect.minY.rounded()))
                 }
             }
-            print("COMPOSER \(stage) frame=\(view.convert(view.bounds, to: host.view)) glyphs=\(glyphBounds) visible=\(view.bounds)")
             XCTAssertLessThanOrEqual(view.convert(view.bounds, to: host.view).maxY, host.view.bounds.maxY - 44,
                                      "The editor must leave room for the voice and Send controls.")
             XCTAssertEqual(window.bounds.size, CGSize(width: 667, height: 375))
