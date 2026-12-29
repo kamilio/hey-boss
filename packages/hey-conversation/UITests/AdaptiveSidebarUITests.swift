@@ -8,7 +8,12 @@ extension ConversationUITests {
         app.launchArguments = []
         defer { app.terminate() }
         _ = try pairFixture()
-        let firstID = "chat-11111111-1111-4111-8111-111111111111"
+        app.buttons["Chats"].tap()
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "chat-"))
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 5))
+        let firstID = try XCTUnwrap(rows.allElementsBoundByIndex.first(where: { $0.isSelected })).identifier
+        XCTAssertEqual(app.buttons.matching(identifier: firstID).count, 1)
+        app.buttons["Done"].tap()
         let field = messageField
         let firstDraft = "Draft in the first conversation."
         let secondDraft = "Draft in the second conversation."
@@ -16,17 +21,16 @@ extension ConversationUITests {
         app.buttons["New conversation"].tap()
         let created = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             let value = field.value as? String
-            return value == "" || value == "Message Hey Boss…"
+            return value == ""
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [created], timeout: 5), .completed)
         field.tap(); field.typeText(secondDraft)
         app.buttons["Chats"].tap()
         let first = app.buttons[firstID]
         XCTAssertTrue(first.waitForExistence(timeout: 5))
-        let others = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND identifier != %@", "chat-", firstID))
-        XCTAssertTrue(others.firstMatch.waitForExistence(timeout: 5))
-        XCTAssertEqual(others.count, 1)
-        let secondID = others.firstMatch.identifier
+        let secondID = try XCTUnwrap(rows.allElementsBoundByIndex.first(where: { $0.isSelected })).identifier
+        XCTAssertNotEqual(secondID, firstID)
+        XCTAssertEqual(app.buttons.matching(identifier: secondID).count, 1)
 
         for (selectedID, otherID, draft) in [(firstID, secondID, firstDraft), (secondID, firstID, secondDraft)] {
             app.buttons[selectedID].tap()
@@ -60,7 +64,10 @@ extension ConversationUITests {
         XCTAssertTrue(app.staticTexts[message].waitForExistence(timeout: 10))
         field.tap(); field.typeText(draft)
         app.buttons["Chats"].tap()
-        let row = app.buttons["chat-11111111-1111-4111-8111-111111111111"]
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "chat-"))
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 5))
+        let rowID = try XCTUnwrap(rows.allElementsBoundByIndex.first(where: { $0.isSelected })).identifier
+        let row = app.buttons[rowID]
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
         shot("adaptive-sidebar-03-portrait-drawer")
@@ -72,7 +79,7 @@ extension ConversationUITests {
         let expanded = XCTWaiter.wait(for: [landscape], timeout: 5)
         shot("adaptive-sidebar-04-persistent-landscape")
         XCTAssertEqual(expanded, .completed, "Run on a large iPhone whose landscape size class displays the persistent sidebar.")
-        XCTAssertEqual(app.buttons.matching(identifier: row.identifier).count, 1)
+        XCTAssertEqual(app.buttons.matching(identifier: rowID).count, 1)
         row.tap()
         XCTAssertEqual(field.value as? String, draft)
         XCTAssertEqual(app.staticTexts.matching(identifier: message).count, 1)
@@ -98,7 +105,7 @@ extension ConversationUITests {
         XCTAssertLessThanOrEqual(app.buttons["Send message"].frame.maxY, app.keyboards.firstMatch.frame.minY)
         app.buttons["Chats"].tap()
         XCTAssertTrue(row.waitForExistence(timeout: 5))
-        XCTAssertEqual(app.buttons.matching(identifier: row.identifier).count, 1)
+        XCTAssertEqual(app.buttons.matching(identifier: rowID).count, 1)
         shot("adaptive-sidebar-07-restored-drawer")
         row.tap()
         XCTAssertEqual(field.value as? String, draft)

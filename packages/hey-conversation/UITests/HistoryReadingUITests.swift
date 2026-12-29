@@ -2,6 +2,38 @@ import XCTest
 import UIKit
 
 extension ConversationUITests {
+    @MainActor func testLandscapeKeyboardKeepsLatestLineVisible() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = []
+        defer { XCUIDevice.shared.orientation = .portrait; app.terminate() }
+        _ = try pairFixture()
+        try control(["longHistory": true])
+        let last = app.textViews["History message 80."].firstMatch
+        XCTAssertTrue(last.waitForExistence(timeout: 10))
+        messageField.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let landscape = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.app.frame.width > self.app.frame.height && self.app.keyboards.firstMatch.exists
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [landscape], timeout: 5), .completed)
+        let scroll = app.scrollViews.firstMatch
+        let visible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let line = last.frame, viewport = scroll.frame
+            return line.height > 0 && line.minY >= viewport.minY - 1 && line.maxY <= viewport.maxY + 1
+        }, object: nil)
+        let result = XCTWaiter.wait(for: [visible], timeout: 5)
+        shot("landscape-reading-03-empty-composer")
+        XCTAssertEqual(result, .completed, "The complete latest line must fit above the focused composer: line=\(last.frame), viewport=\(scroll.frame)")
+        messageField.typeText("Keep this thought.")
+        XCTAssertEqual(messageField.value as? String, "Keep this thought.")
+        XCTAssertGreaterThanOrEqual(last.frame.minY, scroll.frame.minY - 1)
+        XCTAssertLessThanOrEqual(last.frame.maxY, scroll.frame.maxY + 1)
+        XCTAssertLessThanOrEqual(app.buttons["Send message"].frame.maxY, app.keyboards.firstMatch.frame.minY)
+        shot("landscape-reading-04-short-draft")
+    }
+
     @MainActor func testOldestHistoryStaysVisibleAndLastRowClearsLatestButton() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait

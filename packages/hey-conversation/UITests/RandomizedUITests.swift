@@ -58,7 +58,7 @@ extension ConversationUITests {
         let field = messageField
         let matches = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             let actual = field.value as? String ?? ""
-            return actual == expected || (expected.isEmpty && actual == "Message Hey Boss…")
+            return actual == expected
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [matches], timeout: 5), .completed, context)
     }
@@ -71,7 +71,7 @@ extension ConversationUITests {
             throw NSError(domain: "RandomizedUITests", code: 1)
         }
         let existing = field.value as? String ?? ""
-        if !existing.isEmpty && existing != "Message Hey Boss…" {
+        if !existing.isEmpty {
             field.tap()
             shot("replacement-edit-menu")
             let selectAll = app.menuItems["Select All"].exists ? app.menuItems["Select All"] : app.buttons["Select All"]
@@ -83,7 +83,7 @@ extension ConversationUITests {
             field.typeText(XCUIKeyboardKey.delete.rawValue)
             let cleared = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
                 let actual = field.value as? String ?? ""
-                return actual.isEmpty || actual == "Message Hey Boss…"
+                return actual.isEmpty
             }, object: nil)
             guard XCTWaiter.wait(for: [cleared], timeout: 5) == .completed else {
                 shot("replacement-failed")
@@ -94,7 +94,7 @@ extension ConversationUITests {
         field.typeText(text.isEmpty ? XCUIKeyboardKey.delete.rawValue : text)
         let replaced = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             let actual = field.value as? String ?? ""
-            return actual == text || (text.isEmpty && actual == "Message Hey Boss…")
+            return actual == text
         }, object: nil)
         guard XCTWaiter.wait(for: [replaced], timeout: 5) == .completed else {
             XCTFail("Draft replacement did not match the requested text; refusing to send or continue.")

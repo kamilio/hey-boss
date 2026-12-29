@@ -2,6 +2,58 @@ import XCTest
 import UIKit
 
 extension ConversationUITests {
+    @MainActor func testLargeTextComposerEditMenuScrollPreservesDraft() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        defer { app.terminate(); app.launchArguments = [] }
+        _ = try pairFixture()
+        let field = messageField
+        let draft = "Keep the draft from step 13."
+        let replacement = "The replacement is exact."
+        field.tap(); field.typeText(draft)
+        app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        field.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(field.value as? String, draft)
+        field.tap()
+        let menuReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.app.menuItems["Select All"].exists || self.app.buttons["Select All"].exists
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [menuReady], timeout: 5), .completed)
+        shot("composer-menu-large-03-before-scroll")
+        let selectAll = app.menuItems["Select All"].exists ? app.menuItems["Select All"] : app.buttons["Select All"]
+        let menu = app.collectionViews.containing(.any, identifier: "Select All").firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 5))
+        if selectAll.frame.maxY > menu.frame.maxY { menu.swipeUp(velocity: .slow) }
+        let revealed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            selectAll.frame.minY >= menu.frame.minY && selectAll.frame.maxY <= menu.frame.maxY + 1
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [revealed], timeout: 5), .completed,
+                       "The native menu must scroll to reveal the complete Select All action.")
+        shot("composer-menu-large-04-fully-visible-action")
+        XCTAssertTrue(selectAll.isEnabled)
+        XCTAssertTrue(selectAll.isHittable)
+        XCTAssertTrue(app.keyboards.firstMatch.exists)
+        XCTAssertEqual(field.value as? String, draft, "Opening the edit menu must preserve the exact draft.")
+        selectAll.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.exists)
+        field.typeText(replacement)
+        let replaced = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            field.value as? String == replacement
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [replaced], timeout: 5), .completed,
+                       "Select All must replace the entire draft without retaining or appending old text.")
+        XCTAssertEqual(field.value as? String, replacement)
+        XCTAssertTrue(app.keyboards.firstMatch.exists)
+        let send = app.buttons["Send message"]
+        XCTAssertTrue(send.isEnabled)
+        XCTAssertTrue(send.isHittable)
+        XCTAssertLessThanOrEqual(send.frame.maxY, app.keyboards.firstMatch.frame.minY)
+        shot("composer-menu-large-05-exact-replacement")
+    }
+
     @MainActor func testLargeTextSettingsFlow() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait

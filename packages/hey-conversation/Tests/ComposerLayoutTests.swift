@@ -402,6 +402,34 @@ final class ComposerLayoutTests: XCTestCase {
             settle(stage, maximum: maximum, focused: true)
             try inspect(stage, focused: true, textToInspect: "Draft line 8.")
         }
+
+        let hint = try XCTUnwrap(view.subviews.compactMap { $0 as? UILabel }.first { $0.text == "Message" })
+        for replacement in ["A", "", "B", ""] {
+            store.draft = replacement
+            settle("hint after draft replacement", maximum: false, focused: true)
+            XCTAssertEqual(view.text, replacement)
+            XCTAssertEqual(hint.isHidden, !replacement.isEmpty)
+            if replacement.isEmpty { XCTAssertTrue(view.bounds.contains(hint.frame)) }
+        }
+        view.insertText("C")
+        view.delegate?.textViewDidChange?(view)
+        settle("hint after native insertion", maximum: false, focused: true)
+        XCTAssertTrue(hint.isHidden)
+        view.deleteBackward()
+        view.delegate?.textViewDidChange?(view)
+        settle("hint after native deletion", maximum: false, focused: true)
+        XCTAssertEqual(store.draft, "")
+        XCTAssertFalse(hint.isHidden)
+        XCTAssertTrue(view.bounds.contains(hint.frame))
+        XCTAssertTrue(view.resignFirstResponder())
+        store.draft = "A draft in the previous chat."
+        settle("hint before unfocused chat change", maximum: false, focused: false)
+        XCTAssertTrue(hint.isHidden)
+        store.saved.chat = UUID().uuidString
+        settle("hint after unfocused chat change", maximum: false, focused: false)
+        XCTAssertEqual(view.text, "")
+        XCTAssertFalse(hint.isHidden)
+        XCTAssertTrue(view.bounds.contains(hint.frame))
     }
 
     @MainActor func testShortLandscapeDraftFitsAtLargestTextSizeAfterVoiceEnds() throws {

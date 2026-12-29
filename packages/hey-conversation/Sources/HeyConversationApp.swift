@@ -128,10 +128,11 @@ struct ConversationView: View {
                     UIPasteboard.general.string = store.pairingCommand
                     copiedPairingCommand = true
                 } label: {
-                    Label(copiedPairingCommand ? "Command copied" : "Copy pairing command", systemImage: copiedPairingCommand ? "checkmark" : "doc.on.doc")
+                    Label("Copy pairing command", systemImage: copiedPairingCommand ? "checkmark" : "doc.on.doc")
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 9))
                 }.buttonStyle(.plain).accessibilityIdentifier("copyPairingCommand")
+                    .accessibilityLabel(copiedPairingCommand ? "Command copied" : "Copy pairing command")
                     .contextMenu {
                         Button("Create new pairing identity", systemImage: "arrow.triangle.2.circlepath") {
                             store.replacePairingIdentity()
@@ -212,7 +213,7 @@ struct ConversationView: View {
                                 Image(systemName: "waveform").font(.system(size: 32)).foregroundStyle(ConversationColors.accent)
                                 Text(store.snapshot?.heading ?? "Start a conversation").font(.system(size: titleSize, weight: .semibold))
                                 if let hint = store.snapshot?.hint, !hint.isEmpty { Text(hint).font(.footnote).foregroundStyle(ConversationColors.muted) }
-                            }.multilineTextAlignment(.center).frame(maxWidth: .infinity).frame(minHeight: max(0, geometry.size.height - 41))
+                            }.multilineTextAlignment(.center).frame(maxWidth: .infinity).frame(minHeight: max(0, geometry.size.height - 24))
                         }
                         ForEach(store.messages) { message in
                             HStack(alignment: .top, spacing: 0) {
@@ -278,8 +279,9 @@ struct ConversationView: View {
                                 }
                                 .id("queue-\(item.id)")
                         }
-                        Color.clear.frame(height: store.before == nil ? 1 : 44)
-                    }.padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: 768).frame(maxWidth: .infinity)
+                    }.padding(.horizontal, 20).padding(.vertical, 12)
+                        .padding(.bottom, store.before == nil ? 0 : 60)
+                        .frame(maxWidth: 768).frame(maxWidth: .infinity)
                 }.scrollDismissesKeyboard(.interactively)
                     .scrollPosition($scrollPosition)
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -367,12 +369,6 @@ struct ConversationView: View {
                 if !store.notice.isEmpty { notice(store.notice) }
                 ConversationComposer(text: $store.draft, focused: $composerFocused, chat: store.saved.chat, font: .systemFont(ofSize: messageSize))
                     .frame(minHeight: 24, alignment: .topLeading)
-                    .overlay(alignment: .topLeading) {
-                        if store.draft.isEmpty {
-                            Text("Message").font(.system(size: messageSize))
-                                .foregroundStyle(ConversationColors.muted).lineLimit(1).allowsHitTesting(false).accessibilityHidden(true)
-                        }
-                    }
                 if store.voiceOn || store.voiceStarting {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 0) { VoiceIndicator(store: store).fixedSize(); composerControls }
@@ -518,9 +514,13 @@ private struct ConversationComposer: UIViewRepresentable {
     let font: UIFont
 
     final class TextView: UITextView {
+        let hint = UILabel()
         private var laidOutSize = CGSize.zero
         override func layoutSubviews() {
             super.layoutSubviews()
+            hint.font = font
+            hint.isHidden = !text.isEmpty
+            hint.frame = CGRect(origin: bounds.origin, size: CGSize(width: bounds.width, height: ceil(font?.lineHeight ?? 24)))
             guard bounds.size != laidOutSize else { return }
             laidOutSize = bounds.size
             guard isFirstResponder, let selection = selectedTextRange else { return }
@@ -536,6 +536,7 @@ private struct ConversationComposer: UIViewRepresentable {
             guard !updating else { return }
             if parent.text != view.text { parent.text = view.text }
             view.invalidateIntrinsicContentSize()
+            view.setNeedsLayout()
         }
         func textViewDidBeginEditing(_ view: UITextView) {
             if !parent.focused { parent.focused = true }
@@ -555,6 +556,10 @@ private struct ConversationComposer: UIViewRepresentable {
         view.tintColor = UIColor(ConversationColors.accent)
         view.accessibilityLabel = "Message"
         view.accessibilityIdentifier = "message"
+        view.hint.text = "Message"
+        view.hint.textColor = UIColor(ConversationColors.muted)
+        view.hint.isAccessibilityElement = false
+        view.addSubview(view.hint)
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return view
     }
@@ -569,6 +574,7 @@ private struct ConversationComposer: UIViewRepresentable {
             if changedChat { view.undoManager?.removeAllActions() }
             context.coordinator.updating = false
         }
+        view.hint.isHidden = !view.text.isEmpty
         if focused && !view.isFirstResponder { view.becomeFirstResponder() }
         else if !focused && view.isFirstResponder { view.resignFirstResponder() }
     }
