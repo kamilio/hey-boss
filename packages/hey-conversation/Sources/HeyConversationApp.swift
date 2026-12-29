@@ -68,6 +68,7 @@ struct ConversationView: View {
     @State private var forget = false
     @FocusState private var composerFocused: Bool
     @FocusState private var profileFocused: Bool
+    @State private var welcomeScrollPosition = ScrollPosition()
     @State private var atLatestMessage = true
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @ScaledMetric(relativeTo: .body) private var messageSize = 16.0
@@ -155,10 +156,11 @@ struct ConversationView: View {
                         pairing = nil
                     }
                 } label: {
-                    HStack { if store.busy { ProgressView().tint(.white) }; Text(store.busy ? "Connecting…" : "Connect").fontWeight(.semibold) }
+                    HStack { if store.busy { ProgressView().tint(.white) }; Text("Connect").fontWeight(.semibold) }
                         .frame(maxWidth: .infinity, minHeight: 44).foregroundStyle(.white)
                         .background(ConversationColors.primary, in: RoundedRectangle(cornerRadius: 9))
                 }.buttonStyle(ConversationButtonStyle()).disabled(profile.isEmpty || store.busy)
+                    .accessibilityLabel(store.busy ? "Connecting…" : "Connect")
                     .padding(.top, 14).accessibilityIdentifier("connect")
                 if !store.notice.isEmpty { notice(store.notice).padding(.top, 12) }
             }.padding(20).frame(maxWidth: 400)
@@ -167,6 +169,13 @@ struct ConversationView: View {
                 .padding(20).frame(maxWidth: .infinity)
         }.defaultScrollAnchor(.center, for: .alignment)
             .defaultScrollAnchor(profileFocused || !store.notice.isEmpty ? .bottom : nil, for: .sizeChanges)
+            .scrollPosition($welcomeScrollPosition)
+            .onChange(of: store.notice, initial: true) { _, notice in
+                if !notice.isEmpty { welcomeScrollPosition.scrollTo(edge: .bottom) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+                if !store.notice.isEmpty { welcomeScrollPosition.scrollTo(edge: .bottom) }
+            }
             .scrollDismissesKeyboard(.interactively)
             .font(.system(size: messageSize)).foregroundStyle(ConversationColors.text)
             .clipped()
@@ -445,18 +454,27 @@ struct ConversationView: View {
         Text(text).font(.footnote).foregroundStyle(ConversationColors.danger).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("notice")
     }
     private var settings: some View {
-        NavigationStack {
+        let rowLayout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout())
+        return NavigationStack {
             Form {
                 if let snapshot = store.snapshot, !snapshot.models.isEmpty {
                     Section {
-                        Picker("Model", selection: Binding(get: { store.snapshot?.model ?? "" }, set: { model in Task { await store.action("model", ["text": model]) } })) {
-                            ForEach(snapshot.models) { model in Text(model.name).tag(model.id) }
-                        }.disabled(!snapshot.canSelectModel)
+                        rowLayout {
+                            Text("Model")
+                            if !dynamicTypeSize.isAccessibilitySize { Spacer() }
+                            Picker("Model", selection: Binding(get: { store.snapshot?.model ?? "" }, set: { model in Task { await store.action("model", ["text": model]) } })) {
+                                ForEach(snapshot.models) { model in Text(model.name).tag(model.id) }
+                            }.labelsHidden().accessibilityLabel("Model").accessibilityIdentifier("modelPicker")
+                                .disabled(!snapshot.canSelectModel)
+                        }
                     }.listRowBackground(ConversationColors.solid)
                 }
                 Section {
-                    LabeledContent("Connection") {
+                    rowLayout {
+                        Text("Connection").fixedSize(horizontal: false, vertical: true)
+                        if !dynamicTypeSize.isAccessibilitySize { Spacer() }
                         Text(store.connected ? store.transport?.route ?? "Wi-Fi" : "Reconnecting")
+                            .fixedSize(horizontal: false, vertical: true)
                             .foregroundStyle(ConversationColors.muted).accessibilityIdentifier("connectionRoute")
                     }
                     Button { profile = ""; copiedPairingCommand = false; updatingConnection = true } label: {
