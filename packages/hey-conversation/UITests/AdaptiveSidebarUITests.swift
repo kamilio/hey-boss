@@ -45,6 +45,9 @@ extension ConversationUITests {
 
     @MainActor func testLargePhoneSidebarRotationPreservesDraft() throws {
         continueAfterFailure = false
+        // Large iPhones need at least 414 points of portrait width for a regular landscape size class.
+        let screen = UIScreen.main.bounds.size
+        try XCTSkipIf(min(screen.width, screen.height) < 414, "Requires a large iPhone at its default display size.")
         XCUIDevice.shared.orientation = .portrait
         app.launchArguments = []
         defer { XCUIDevice.shared.orientation = .portrait; app.terminate() }
