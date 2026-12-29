@@ -6813,6 +6813,7 @@ final class QuickFilePreview: NSObject, NSWindowDelegate {
     static var windows: [URL: QuickFilePreview] = [:]
     let window: NSWindow
     let preview: QLPreviewView
+    var circuit: ConversationMediaView?
     let url: URL
     var watcher: LocalFileWatch?
     static func open(_ url: URL) {
@@ -6829,13 +6830,27 @@ final class QuickFilePreview: NSObject, NSWindowDelegate {
         window.isReleasedWhenClosed = false; window.delegate = self; window.center()
         preview.autoresizingMask = [.width, .height]; preview.autostarts = true
         window.contentView = preview; preview.previewItem = url as NSURL
+        if ["falstad", "circuit"].contains(url.pathExtension.lowercased()) {
+            let view = ConversationMediaView(); circuit = view; view.close.isHidden = true
+            window.contentView = view; reloadCircuit()
+        }
         watcher = LocalFileWatch(url) { [weak self] in
             guard let self, FileManager.default.fileExists(atPath: self.url.path) else { return }
-            self.preview.refreshPreviewItem()
+            if self.circuit != nil { self.reloadCircuit() } else { self.preview.refreshPreviewItem() }
         }
     }
+    private func reloadCircuit() {
+        guard let circuit else { return }
+        do {
+            let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            guard size <= 1024 * 1024 else { throw StorageError(description: "Circuit exceeds the size limit.") }
+            let data = try Data(contentsOf: url)
+            guard String(data: data, encoding: .utf8) != nil else { throw StorageError(description: "Expected UTF-8 Falstad text.") }
+            circuit.displayCircuit(data, title: url.lastPathComponent)
+        } catch { circuit.clear(); circuit.title.stringValue = error.localizedDescription; circuit.isHidden = false }
+    }
     func windowDidBecomeKey(_ notification: Notification) { NativeArtifactEditor.installMenu() }
-    func windowWillClose(_ notification: Notification) { watcher = nil; preview.close(); Self.windows.removeValue(forKey: url) }
+    func windowWillClose(_ notification: Notification) { watcher = nil; circuit?.clear(); preview.close(); Self.windows.removeValue(forKey: url) }
 }
 
 struct ArtifactLaunch: Codable {
@@ -9050,7 +9065,7 @@ final class ConversationCaption: NSPanel {
         guard let screen = (media.isHidden || !imagePanel.isVisible ? nil : imagePanel.screen).flatMap({ screens.contains($0) ? $0 : nil })
                 ?? (isVisible ? self.screen : nil)
                 ?? screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
-        let area = screen.visibleFrame, drawing = media.picture.image?.size
+        let area = screen.visibleFrame, drawing = media.drawingSize
         let width = min(area.width - 24, max(464, (drawing?.width ?? 0) + 56))
         let y = area.minY + min(80, area.height * 0.12)
         let rect = NSRect(x: (area.midX - width / 2).rounded(), y: y.rounded(), width: width, height: 54)
@@ -9072,6 +9087,11 @@ final class ConversationCaption: NSPanel {
         _ = imagePanel
         media.display(image, title: title, kind: kind, svg: nil)
         arrange(); imagePanel.orderFrontRegardless()
+    }
+    func showCircuit(_ bytes: Data, title: String) {
+        _ = imagePanel
+        media.displayCircuit(bytes, title: title)
+        arrange(); imagePanel.orderFrontRegardless(); media.updateCircuitVisibility()
     }
     func hideMedia() {
         imagePanel.orderOut(nil); media.clear(); media.isHidden = true; arrange()
@@ -9136,6 +9156,9 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
     var didRenderVector: ((NSImage) -> Void)?
     private var drawing: WKNavigation?
     private var fit = false
+    private var circuit: WKWebView?
+    private var circuitActive: Bool?
+    var drawingSize: NSSize? { circuit == nil ? picture.image?.size : NSSize(width: 640, height: 340) }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -9152,6 +9175,7 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
         picture.imageScaling = .scaleAxesIndependently; paper.addSubview(picture)
         for view in [kind, title, zoom, close, viewport] { addSubview(view) }
         isHidden = true
+        NotificationCenter.default.addObserver(self, selector: #selector(updateCircuitVisibility), name: NSWindow.didChangeOcclusionStateNotification, object: nil)
     }
     required init?(coder: NSCoder) { fatalError() }
     override func updateLayer() {
@@ -9173,6 +9197,7 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
         let inset: CGFloat = window is NSPanel ? 8 : 1
         viewport.frame = NSRect(x: inset, y: inset, width: max(0, w - 2 * inset), height: max(0, h - 56 - inset))
         if window is NSPanel { viewport.wantsLayer = true; viewport.layer?.cornerRadius = 16; viewport.layer?.masksToBounds = true }
+        if let circuit { circuit.frame = viewport.frame; zoom.isHidden = true; updateCircuitVisibility(); return }
         guard let size = picture.image?.size, size.width > 0, size.height > 0 else { return }
         let area = viewport.contentSize
         let fitScale = max(0, min(1, (area.width - 32) / size.width, (area.height - 32) / size.height))
@@ -9184,7 +9209,36 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
         picture.frame = NSRect(x: (paper.frame.width - image.width) / 2, y: (paper.frame.height - image.height) / 2, width: image.width, height: image.height)
     }
     func clear() {
+        circuit?.evaluateJavaScript("window.circuitPreview?.dispose()"); circuit?.stopLoading(); circuit?.removeFromSuperview(); circuit = nil; circuitActive = nil
+        viewport.isHidden = false
         vector?.stopLoading(); vector = nil; drawing = nil; picture.image = nil
+    }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); updateCircuitVisibility() }
+    override func viewDidHide() { super.viewDidHide(); updateCircuitVisibility() }
+    override func viewDidUnhide() { super.viewDidUnhide(); updateCircuitVisibility() }
+    @objc func updateCircuitVisibility() {
+        guard let circuit else { return }
+        let active = window?.isVisible == true && window?.occlusionState.contains(.visible) == true && !isHiddenOrHasHiddenAncestor && !visibleRect.isEmpty
+        guard circuitActive != active else { return }; circuitActive = active
+        circuit.evaluateJavaScript("window.circuitPreview?.setActive(\(active))")
+    }
+    func displayCircuit(_ bytes: Data, title: String) {
+        clear()
+        self.title.stringValue = title; self.title.toolTip = title; kind.stringValue = "FALSTAD  /  CIRCUIT"
+        guard let url = DesktopApplication.resources.url(forResource: "circuits", withExtension: "js"),
+              let script = try? String(contentsOf: url, encoding: .utf8) else {
+            self.title.stringValue = "Circuit renderer unavailable"; isHidden = false; return
+        }
+        let web = WKWebView(); circuit = web; web.navigationDelegate = self
+        web.setValue(false, forKey: "drawsBackground"); addSubview(web); viewport.isHidden = true
+        let safeScript = script.replacingOccurrences(of: "</script", with: "<\\/script", options: .caseInsensitive)
+        web.loadHTMLString("""
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+            <style>html,body{margin:0;background:transparent}#circuit{padding:8px}</style><div id="circuit"></div>
+            <script>window.circuitSource='\(bytes.base64EncodedString())';</script><script>\(safeScript)</script>
+            """, baseURL: nil)
+        isHidden = false; needsLayout = true
     }
     @objc func toggleFit() { fit.toggle(); updateZoom() }
     private func updateZoom() {
@@ -9193,6 +9247,7 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
         viewport.contentView.scroll(to: .init(x: 0, y: 0)); viewport.reflectScrolledClipView(viewport.contentView)
     }
     func display(_ image: NSImage, title: String, kind: String, svg: String?) {
+        clear()
         picture.image = image; picture.setAccessibilityLabel(title)
         // AppKit omits SVG arrow markers. WebKit draws them (and text) at any scale.
         if let svg {
@@ -9209,6 +9264,7 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
         isHidden = false; fit = kind == "Image" || kind == "Mermaid"; updateZoom()
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView === circuit { circuitActive = nil; updateCircuitVisibility(); return }
         guard webView === vector, navigation === drawing else { return }
         // Keep a native vector image: a background chat must not depend on a live web surface.
         let config = WKPDFConfiguration(); config.rect = webView.bounds
@@ -10418,6 +10474,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         if p.action == "image", p.chat == selected, let id = p.media, let visual = visuals.first(where: { $0.id == id }) {
             let bytes = try Data(contentsOf: visualDirectory.appendingPathComponent(id.uuidString))
+            if visual.kind == "Falstad" { return ["falstad":String(decoding: bytes, as: UTF8.self)] }
             if visual.kind != "Image", p.preferSVG == true { return ["svg":bytes.base64EncodedString()] }
             guard let image = NSImage(data: bytes), let tiff = image.tiffRepresentation,
                   let png = NSBitmapImageRep(data:tiff)?.representation(using:.png,properties:[:]) else { throw StorageError(description:"Image unavailable.") }
@@ -10655,7 +10712,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return message.content + (files.isEmpty ? "" : "\n\nAttachments:\n" + files.joined(separator:"\n"))
     }
     @objc private func openAttachment(_ button: NSButton) {
-        if let url = button.cell?.representedObject as? URL { NSWorkspace.shared.open(url) }
+        if let url = button.cell?.representedObject as? URL {
+            if ["falstad", "circuit"].contains(url.pathExtension.lowercased()) { QuickFilePreview.open(url) }
+            else { NSWorkspace.shared.open(url) }
+        }
     }
     @objc private func showRecordings() {
         do {
@@ -11749,6 +11809,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         saveURL.deletingLastPathComponent().appending(path: "Media/" + selected.uuidString)
     }
     @objc private func scheduleVisibleMedia() {
+        for card in turns.subviews.compactMap({ $0 as? ConversationMediaView }) { card.updateCircuitVisibility() }
         guard !visibilityQueued, !pendingVisuals.isEmpty, window.isVisible else { return }
         visibilityQueued = true
         DispatchQueue.main.async { [weak self] in
@@ -11765,7 +11826,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
     }
     private func appendVisual(_ visual: Visual, image: NSImage? = nil, bytes: Data? = nil) {
-        let live = image != nil
+        let live = bytes != nil
         media.close.isHidden = true
         let card = ConversationMediaView()
         media = card
@@ -11785,6 +11846,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             height.constant = min(440, max(170, image.size.height + 94))
             card.display(image, title: visual.title, kind: visual.kind, svg: svg)
         }
+        if visual.kind == "Falstad", let bytes { card.displayCircuit(bytes, title: visual.title); return }
         if let image, let bytes {
             display(card, image, visual.kind == "Image" ? nil : bytes.base64EncodedString())
         } else {
@@ -11799,6 +11861,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     let svg = visual.kind == "Image" ? nil : data?.base64EncodedString()
                     onMain {
                         guard let card, card.superview != nil else { return }
+                        if visual.kind == "Falstad", let data { card.displayCircuit(data, title: visual.title); return }
                         guard let data, let image = NSImage(data: data) else {
                             card.title.stringValue = "Image unavailable: " + visual.title; return
                         }
@@ -11810,13 +11873,21 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     private func showMedia(_ data: [String: Any]) throws {
         guard let encoded = data["data"] as? String else { hideMedia(); return }
-        guard let bytes = Data(base64Encoded: encoded), let image = NSImage(data: bytes),
+        let title = data["title"] as? String ?? "Image", kind = data["kind"] as? String ?? "Image"
+        guard let bytes = Data(base64Encoded: encoded) else { throw StorageError(description: "Invalid media data.") }
+        let image = kind == "Falstad" ? nil : NSImage(data: bytes)
+        if kind == "Falstad" {
+            guard bytes.count <= 1024 * 1024, let source = String(data: bytes, encoding: .utf8), !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw StorageError(description: "Expected Falstad circuit text within 1 MB.")
+            }
+        } else if let image,
               image.size.width > 0, image.size.height > 0, image.size.width <= 65536, image.size.height <= 65536,
-              image.size.width * image.size.height <= 64_000_000 else {
+              image.size.width * image.size.height <= 64_000_000 {
+        } else {
             throw StorageError(description: "Couldn’t display this image. Use a supported image or diagram file.")
         }
-        let title = data["title"] as? String ?? "Image", kind = data["kind"] as? String ?? "Image"
-        let visual = Visual(id: UUID(), afterMessage: messages.count, title: title, kind: kind, cardHeight: min(440, max(170, image.size.height * (kind == "Mermaid" ? 1.4 : 1) + 94)))
+        let size = image?.size ?? NSSize(width: 640, height: 340)
+        let visual = Visual(id: UUID(), afterMessage: messages.count, title: title, kind: kind, cardHeight: min(440, max(170, size.height * (kind == "Mermaid" ? 1.4 : 1) + 94)))
         try FileManager.default.createDirectory(at: visualDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let url = visualDirectory.appendingPathComponent(visual.id.uuidString)
         try bytes.write(to: url, options: .atomic)
@@ -11830,15 +11901,16 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let original = compactFrame ?? window.frame; compactFrame = original
         let screen = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
         let side = split.splitViewItems.first?.isCollapsed == true ? 0 : split.splitViewItems.first?.viewController.view.frame.width ?? 0
-        let width = min(screen.width, max(original.width, min(image.size.width + 68, kind == "Image" ? 1000 : screen.width) + side))
-        let height = min(screen.height, max(original.height, min(image.size.height + 390, kind == "Image" ? 920 : screen.height)))
+        let width = min(screen.width, max(original.width, min(size.width + 68, kind == "Image" ? 1000 : screen.width) + side))
+        let height = min(screen.height, max(original.height, min(size.height + 390, kind == "Image" ? 920 : screen.height)))
         if !window.styleMask.contains(.fullScreen) {
             let frame = NSRect(x: min(max(screen.minX, window.frame.midX - width / 2), screen.maxX - width),
                                y: min(max(screen.minY, window.frame.maxY - height), screen.maxY - height), width: width, height: height)
             window.setFrame(frame, display: true)
         }
         window.contentView?.layoutSubtreeIfNeeded()
-        caption.showMedia(image, title: title, kind: kind)
+        if let image { caption.showMedia(image, title: title, kind: kind) }
+        else { caption.showCircuit(bytes, title: title) }
         revealLatest()
     }
     func event(_ envelope: [String:Any]) {

@@ -52,12 +52,12 @@ const HeyBossArtifacts = (() => {
     return value;
   }
   function anchorText(range) {
-    if(!range.commonAncestorContainer.querySelector?.(".artifact-diagram, .html-preview, #artifact-comment-form"))return range.toString();
+    if(!range.commonAncestorContainer.querySelector?.(".artifact-diagram, .circuit-preview, .html-preview, #artifact-comment-form"))return range.toString();
     const fragment=range.cloneContents();
     fragment.querySelector("#artifact-comment-form")?.remove();
     // The server anchors against rendered Markdown. Keep original code text,
     // excluding generated SVG labels and diagram controls from that context.
-    for(const diagram of fragment.querySelectorAll(".artifact-diagram, .html-preview")){
+    for(const diagram of fragment.querySelectorAll(".artifact-diagram, .circuit-preview, .html-preview")){
       const source=diagram.querySelector("pre");
       if(source)diagram.replaceWith(source);else diagram.remove();
     }
@@ -134,6 +134,10 @@ const HeyBossArtifacts = (() => {
       root.removeAttribute("aria-busy");
     }
     if(context)HeyBossAttachments.hydrate(root,context,files);
+    if(root.querySelector('pre > code.language-falstad, pre > code.language-circuit')){
+      try{await import(mobile?'/artifact-web/circuits.js':'/circuits.js');if(root.isConnected)window.HeyBossCircuits.mountMarkdown(root);}
+      catch(e){console.error('Circuit preview could not load',e);}
+    }
     if(!root.querySelector("pre > code.language-mermaid"))return;
     try{await loadDiagrams();if(root.isConnected)window.HeyBossArtifactDiagrams.mount(root);}
     catch(e){
@@ -585,7 +589,7 @@ const HeyBossArtifacts = (() => {
         if(!reader.contains(range.commonAncestorContainer))return;
         if(form.contains(range.startContainer)||form.contains(range.endContainer))return;
         for(const node of [range.startContainer,range.endContainer]){
-          const diagram=(node.nodeType===1?node:node.parentElement)?.closest(".artifact-diagram, .html-preview");
+          const diagram=(node.nodeType===1?node:node.parentElement)?.closest(".artifact-diagram, .circuit-preview, .html-preview");
           if(diagram&&!diagram.querySelector("pre").contains(node))return;
         }
         const quote=selection.toString();
@@ -644,7 +648,7 @@ const HeyBossArtifacts = (() => {
             let range=reuse?selected.range:null;
             if(!range){
               const walker=document.createTreeWalker(reader,NodeFilter.SHOW_TEXT,{acceptNode:node=>{
-                const diagram=node.parentElement.closest(".artifact-diagram, .html-preview");
+                const diagram=node.parentElement.closest(".artifact-diagram, .circuit-preview, .html-preview");
                 return node.parentElement.closest("#artifact-comment-form")||diagram&&!diagram.querySelector("pre")?.contains(node)?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT;
               }});
               const nodes=[];let text="",node;

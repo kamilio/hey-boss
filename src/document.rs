@@ -80,7 +80,7 @@ pub fn read_file(path: &Path) -> io::Result<(String, Option<DocumentAttachment>)
         "h" => "c",
         "cc" | "cxx" => "cpp",
         "swift" | "json" | "jsonc" | "yaml" | "toml" | "html" | "xml" | "svg" | "css" | "sql"
-        | "go" | "java" | "kotlin" | "diff" => extension.as_str(),
+        | "go" | "java" | "kotlin" | "diff" | "falstad" | "circuit" => extension.as_str(),
         _ => "text",
     };
     let run = |marker| {

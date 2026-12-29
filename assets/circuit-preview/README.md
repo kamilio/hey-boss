@@ -1,0 +1,10 @@
+Falstad source stays UTF-8 text through `show_media`, saved chats, and the phone API (`falstad` response field). `.falstad` / `.circuit` attachments and Markdown fences use the same offline viewer as native WebKit. Invalid or unsupported elements show the parser error and original source.
+
+Rebuild the bundled renderer after building `poe-code/packages/safe-bash-command-falstad`:
+
+```sh
+bash tools/update-circuit-assets.sh ../poe-code/packages/safe-bash-command-falstad
+PLAYWRIGHT_CORE=<playwright-core path> node tools/circuit_preview_checks.js
+```
+
+The browser package exports `mountCircuit(container, source, {theme, paused})` with `play`, `pause`, and `dispose`. The host pauses offscreen previews and disposes removed views. Native checks use `HEY_BOSS_AUDIT_CIRCUIT=<scratch directory>` with an audit app bundle containing `circuits.js` in Resources.

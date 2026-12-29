@@ -88,7 +88,7 @@ pub async fn prepare(
             let url = reqwest::Url::parse(value)?;
             ensure!(
                 matches!(url.scheme(), "https" | "http"),
-                "Expected an HTTP(S) image URL."
+                "Expected an HTTP(S) media URL."
             );
             let mut response = http
                 .get(url)
@@ -113,7 +113,7 @@ pub async fn prepare(
                 bytes.extend(chunk);
             }
         }
-        "graphviz" | "mermaid" | "svg" if key != "image" => {
+        "graphviz" | "mermaid" | "svg" | "falstad" if key != "image" => {
             bytes = field(args, key)?.as_bytes().to_vec()
         }
         "svg" | "image" => {}
@@ -123,9 +123,14 @@ pub async fn prepare(
         Some("dot" | "gv") => "graphviz",
         Some("mmd" | "mermaid") => "mermaid",
         Some("svg") => "svg",
+        Some("falstad" | "circuit") => "falstad",
         _ => kind,
     };
     ensure!(bytes.len() <= LIMIT, "Media exceeds the size limit.");
+    if kind == "falstad" {
+        ensure!(bytes.len() <= 1024 * 1024, "Circuit exceeds the size limit.");
+        ensure!(!std::str::from_utf8(&bytes)?.trim().is_empty(), "Circuit is empty.");
+    }
     if matches!(kind, "mermaid" | "graphviz") {
         ensure!(
             bytes.len() <= 1024 * 1024,
@@ -170,6 +175,7 @@ pub async fn prepare(
         "mermaid" => "Mermaid",
         "graphviz" => "Graphviz",
         "svg" => "SVG",
+        "falstad" => "Falstad",
         _ => "Image",
     };
     let title = args["title"]

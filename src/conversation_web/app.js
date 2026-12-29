@@ -51,7 +51,15 @@ function fileURL(bytes, type) {
   return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(reader.error);reader.readAsDataURL(new Blob([bytes],{type}));});
 }
 async function showFile(file, source) {
-  if(file.type.startsWith('image/')) {
+  if(/\.(falstad|circuit)$/i.test(file.name)) {
+    await import('/circuits.js');
+    const text=new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(source.split(',')[1]),c=>c.charCodeAt(0)));
+    const dialog=document.createElement('dialog'),close=document.createElement('button'),host=document.createElement('div');
+    dialog.style.width='min(900px, 92vw)';dialog.setAttribute('aria-label',file.name);
+    close.className='button';close.textContent='Close circuit';close.onclick=()=>dialog.close();
+    dialog.append(close,host);document.body.append(dialog);dialog.showModal();
+    dialog.onclose=()=>dialog.remove();window.HeyBossCircuits.mount(host,text);
+  } else if(file.type.startsWith('image/')) {
     const img=new Image();img.alt=file.name;img.src=source;await img.decode();openVisual(img);
   } else {
     const link=document.createElement('a');link.href=source;link.download=file.name;document.body.append(link);link.click();link.remove();
@@ -501,6 +509,12 @@ function renderState(s,cached=false) {
         const load=async()=>{if(card.loading)return;card.loading=true;b.disabled=true;try{
           const r=await api('image',{chat:target,media:visual.id,preferSVG:true});
           if(!card.isConnected)return;
+          if(r.falstad!=null){
+            await import('/circuits.js');if(!card.isConnected)return;
+            const host=document.createElement('div');b.replaceWith(host);
+            window.HeyBossCircuits.mount(host,r.falstad);card.circuitSource=r.falstad;delete card.loadImage;
+            if(presentationMedia===card)displayPresentationCircuit(card);return;
+          }
           const img=document.createElement('img'); img.alt=caption.textContent;
           img.src='data:image/'+(r.svg ? 'svg+xml' : 'png')+';base64,'+(r.svg || r.png);
           await img.decode();if(!card.isConnected)return;
@@ -552,6 +566,7 @@ function renderState(s,cached=false) {
       for (const [i,node] of nodes.entries()) if (list.children[i]!==node) list.insertBefore(node,list.children[i] || null);
       while (list.children.length>nodes.length) list.lastElementChild.remove();
     }
+    if(list.querySelector('code.language-falstad, code.language-circuit'))void import('/circuits.js').then(()=>window.HeyBossCircuits.mountMarkdown(list)).catch(notice);
     rendered = s.revision;
     if(cached)timeline.scrollTop=chatCache.get(chat).scroll;
     else if (before!=null) { if (entering) timeline.scrollTop=0; }
@@ -974,6 +989,7 @@ $('unlockVoice').onpointercancel=()=>{unlockStart=null;$('unlockVoice').value=0;
 $('unlockVoice').onkeyup=()=>{if(Number($('unlockVoice').value)>=95)$('pocketLock').close();};
 $('pocketLock').oncancel=e=>e.preventDefault();
 let presentationChat, presentationMedia, presentationLatest, presentationFit=true, presentationWord='';
+let presentationCircuit;
 let presentationFullscreen=false, timelinePosition=0;
 function maximizeConversation() {
   if(!$('presentation').hidden)return;
@@ -989,8 +1005,10 @@ function maximizeConversation() {
   }
   if(before!=null){before=null;rendered=null;void refresh().catch(notice);}
   updatePresentation(snapshot);
+  presentationCircuit?.setActive(true);
 }
 function minimizeConversation() {
+  presentationCircuit?.setActive(false);
   $('presentation').hidden=true;document.body.classList.remove('maximized');
   $('maximize').ariaExpanded='false';$('maximize').ariaLabel=$('maximize').title='Maximize conversation';
   $('maximize').querySelector('use').setAttribute('href','#i-expand');
@@ -1019,7 +1037,15 @@ function displayPresentationImage(source) {
   $('presentationRetry').hidden=true;
   if(image.complete)layoutPresentationMedia();
 }
+function displayPresentationCircuit(card) {
+  presentationCircuit?.dispose();$('presentationCircuit')?.remove();
+  const host=document.createElement('div');host.id='presentationCircuit';host.style.width='100%';
+  $('presentationStage').append(host);$('presentationImage').hidden=true;$('presentationFit').hidden=true;
+  presentationCircuit=window.HeyBossCircuits.mount(host,card.circuitSource);
+  presentationCircuit.setActive(!$('presentation').hidden);
+}
 function selectPresentationMedia(card) {
+  presentationCircuit?.dispose();presentationCircuit=null;$('presentationCircuit')?.remove();$('presentationImage').hidden=false;
   presentationMedia=card;$('presentationMedia').hidden=!card;
   $('presentationImage').removeAttribute('src');$('presentationRetry').hidden=true;
   if(!card)return;
@@ -1029,6 +1055,7 @@ function selectPresentationMedia(card) {
   presentationFit=!kind || kind==='Image' || kind==='Mermaid';
   text($('presentationFit'),presentationFit?'Actual Size':'Fit');
   $('presentationStage').scrollTop=$('presentationStage').scrollLeft=0;
+  if(card.circuitSource!=null){displayPresentationCircuit(card);return;}
   const image=card.querySelector('img');
   if(image)displayPresentationImage(image);else void card.loadImage?.();
 }

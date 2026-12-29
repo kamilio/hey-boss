@@ -4,7 +4,7 @@ const HeyBossHTML = (() => {
   const dark = matchMedia("(prefers-color-scheme: dark)");
   const channel = "hey-boss-html";
   const originals = new WeakMap();
-  const sourceOf = node => node.outerHTML ?? node.textContent;
+  const sourceOf = node => (node.classList?.contains('circuit-preview') ? node.querySelector('pre')?.outerHTML : null) ?? node.outerHTML ?? node.textContent;
   let serial = 0;
   let lastScroll = -Infinity, reloadTimer;
   const scrolling = () => performance.now() - lastScroll < 200;
@@ -123,6 +123,7 @@ const HeyBossHTML = (() => {
   function mount(root) {
     const article = root.matches?.('article') ? root : root.querySelector('article');
     if (article) for (const node of article.childNodes) if (!originals.has(node)) originals.set(node,sourceOf(node));
+    window.HeyBossCircuits?.mountMarkdown(root);
     if (location.protocol === "hey-boss-preview:") {
       for (const input of root.querySelectorAll('input[type="checkbox"][data-task-line]:not([data-native-task])')) {
         input.dataset.nativeTask = ''; input.disabled = false;

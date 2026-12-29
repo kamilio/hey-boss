@@ -1,0 +1,68 @@
+import {mountCircuit} from 'circuit-runtime';
+
+const style=new CSSStyleSheet();
+style.replaceSync(`
+    :host{display:block;min-width:0;color-scheme:light dark}
+    *{box-sizing:border-box}section{font:13px system-ui,sans-serif;color:#263449;background:#f6f8fc;border:1px solid #d8e0ec;border-radius:12px;overflow:hidden}
+    header{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #d8e0ec}strong{margin-right:auto;font-size:12px;letter-spacing:.03em}
+    button,summary{font:inherit;color:inherit;cursor:pointer}button{border:1px solid #c4cede;border-radius:7px;background:transparent;padding:5px 10px}button:focus-visible,summary:focus-visible{outline:2px solid #438cf5;outline-offset:2px}
+    .stage{height:min(400px,65vh);min-height:180px;overflow:auto;padding:12px}.stage svg{display:block;width:100%;height:auto;max-height:100%}section.expanded .stage svg{width:auto;max-width:none!important;max-height:none!important}
+    p{margin:0;padding:12px;color:#b13f53}p:empty{display:none}details{border-top:1px solid #d8e0ec;padding:8px 12px}summary{width:fit-content;color:#62718a}pre{overflow:auto;max-height:220px;white-space:pre;font:12px ui-monospace,monospace}
+    @media(prefers-color-scheme:dark){section{color:#e1e9f5;background:#101827;border-color:#303e53}header,details{border-color:#303e53}button{border-color:#465770}summary{color:#9daec5}p{color:#ffa6b3}}
+`);
+
+const previews=new Map(), dark=matchMedia('(prefers-color-scheme: dark)');
+const observer=new IntersectionObserver(entries=>{
+  for(const entry of entries){const preview=previews.get(entry.target);if(preview){preview.visible=entry.isIntersecting;preview.update();}}
+});
+new MutationObserver(()=>{
+  for(const [root,preview] of previews)if(!root.isConnected)preview.dispose();
+}).observe(document.documentElement,{childList:true,subtree:true});
+document.addEventListener('visibilitychange',()=>{for(const preview of previews.values())preview.update();});
+dark.addEventListener('change',()=>{for(const preview of previews.values())preview.render();});
+
+function mount(root,source){
+  previews.get(root)?.dispose();
+  const shadow=root.shadowRoot || root.attachShadow({mode:'open'});
+  shadow.adoptedStyleSheets=[style];
+  shadow.innerHTML=`<section aria-label="Circuit preview"><header><strong>LIVE CIRCUIT</strong><button type="button" data-play>Pause</button><button type="button" data-size>Actual size</button></header><div class="stage"></div><p role="alert"></p><details><summary>Falstad source</summary><pre></pre></details></section>`;
+  shadow.querySelector('pre').textContent=source;
+  const stage=shadow.querySelector('.stage'), play=shadow.querySelector('[data-play]');
+  let circuit,paused=false,active=true,disposed=false;
+  const preview={
+    visible:false,
+    update(){if(!circuit)return;if(paused||!active||!preview.visible||document.hidden)circuit.pause();else circuit.play();},
+    render(){
+      circuit?.dispose();circuit=null;stage.replaceChildren();
+      try{
+        if(new TextEncoder().encode(source).length>1024*1024)throw Error('Circuit exceeds the size limit.');
+        circuit=mountCircuit(stage,source,{theme:dark.matches?'dark':'light',paused:true});
+        shadow.querySelector('[role=alert]').textContent='';play.disabled=false;preview.update();
+      }catch(error){
+        stage.replaceChildren();shadow.querySelector('[role=alert]').textContent=error.message;
+        shadow.querySelector('details').open=true;play.disabled=true;
+      }
+    },
+    setActive(value){active=value;preview.update();},
+    dispose(){if(disposed)return;disposed=true;observer.unobserve(root);circuit?.dispose();previews.delete(root);},
+  };
+  play.onclick=()=>{paused=!paused;play.textContent=paused?'Play':'Pause';preview.update();};
+  shadow.querySelector('[data-size]').onclick=event=>{
+    const expanded=shadow.querySelector('section').classList.toggle('expanded');
+    event.target.textContent=expanded?'Fit':'Actual size';
+  };
+  previews.set(root,preview);observer.observe(root);preview.render();
+  return preview;
+}
+function mountMarkdown(root){
+  for(const code of root.querySelectorAll('pre > code.language-falstad, pre > code.language-circuit')){
+    if(code.closest('.circuit-preview'))continue;
+    const host=document.createElement('div');host.className='circuit-preview';
+    const pre=code.parentElement;pre.replaceWith(host);host.append(pre);mount(host,code.textContent);
+  }
+}
+window.HeyBossCircuits={mount,mountMarkdown};
+if(window.circuitSource){
+  const source=new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(atob(window.circuitSource),c=>c.charCodeAt(0)));
+  window.circuitPreview=mount(document.getElementById('circuit'),source);
+}

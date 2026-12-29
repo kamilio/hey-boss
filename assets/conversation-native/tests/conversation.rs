@@ -365,6 +365,35 @@ async fn native_loop_resumes_tools_and_compacts_durably() -> Result<()> {
     Ok(())
 }
 #[tokio::test]
+async fn falstad_media_preserves_source_from_inline_file_and_url() -> Result<()> {
+    let tmp = scratch();
+    let cwd = tmp.path();
+    let http = reqwest::Client::new();
+    let source = "$ 1 0.000005 10 50 5 50\nr 64 64 192 64 0 1000\nx 64 96 192 96 4 24 Résistance\n";
+    fs::write(cwd.join("example.CIRCUIT"), source)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/example.falstad", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        socket.read(&mut request).await.unwrap();
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", source.len(), source).as_bytes()).await.unwrap();
+    });
+    for input in [json!({"falstad":source}), json!({"file":"example.CIRCUIT"}), json!({"url":url})] {
+        let prepared = media::prepare(&input, cwd, cwd, &resources(), &http).await?;
+        assert_eq!(prepared["kind"], "Falstad");
+        assert_eq!(STANDARD.decode(prepared["data"].as_str().unwrap())?, source.as_bytes());
+    }
+    server.await?;
+    fs::write(cwd.join("invalid.falstad"), [0xff, 0xfe])?;
+    for input in [json!({"falstad":" "}), json!({"falstad":"x".repeat(1024*1024+1)}), json!({"file":"invalid.falstad"}), json!({"falstad":source,"svg":"<svg/>"})] {
+        assert!(media::prepare(&input,cwd,cwd,&resources(),&http).await.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn media_formats_and_desktop_window_socket() -> Result<()> {
     let tmp = scratch();
     let cwd = tmp.path();

@@ -74,6 +74,7 @@ fn needs_web_reader(source: &str) -> bool {
             Event::Html(_) | Event::InlineHtml(_) => true,
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(info))) => {
                 info.split_whitespace().eq(["html", "render"])
+                    || matches!(info.split_whitespace().next(), Some("falstad" | "circuit"))
             }
             _ => false,
         })
@@ -82,7 +83,8 @@ fn needs_web_reader(source: &str) -> bool {
 fn web_document(source: &str) -> WebDocument {
     use base64::Engine;
     use sha2::{Digest, Sha256};
-    let script = include_str!("issues/web/html-preview.js");
+    let script = format!("{}\n{}",
+        include_str!("issues/web/html-preview.js"), include_str!("../assets/circuit-preview/circuits.js"));
     let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(script.as_bytes()));
     let document = render("", false)
         .replace("default-src 'none'; style-src 'unsafe-inline'; img-src https: http: data:; base-uri 'none'; form-action 'none'", &format!("default-src 'none'; script-src 'sha256-{hash}'; style-src 'unsafe-inline'; img-src hey-boss-preview: data:; frame-src hey-boss-preview: https: http:; base-uri 'none'; form-action 'none'"))
@@ -426,6 +428,19 @@ hr {{ border:0; border-top:1px solid var(--line); margin:28px 0; }} img {{ max-w
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn falstad_files_and_fences_use_the_live_native_reader() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rc.falstad");
+        let (source, attachment) = crate::document::read_file(&path).unwrap();
+        assert!(attachment.is_none());
+        for text in [source, "```circuit\nr 0 0 80 0 0 1000\n```".to_owned()] {
+            let document: serde_json::Value = serde_json::from_str(&render_native_document(&text)).unwrap();
+            let html = document["web"]["document"].as_str().unwrap();
+            assert!(html.contains("HeyBossCircuits"));
+            assert!(html.contains("script-src 'sha256-"));
+            assert!(!html.contains("https://falstad.com"));
+        }
+    }
     #[test]
     fn native_links_stay_literal_in_code_and_deep_documents_remain_readable() {
         let source = "Visit https://example.com and agent@example.com.\n\n`https://code.example.com` [unsafe](javascript:alert)";

@@ -13,6 +13,11 @@ use tiny_http::{Header, Method, Request, Response, Server, SslConfig};
 mod enrollment;
 
 const ASSETS: &[(&str, &str, &[u8])] = &[
+    (
+        "/circuits.js",
+        "text/javascript",
+        include_bytes!("../assets/circuit-preview/circuits.js"),
+    ),
     ("/connection.json", "application/json", b"{}"),
     (
         "/transport.js",

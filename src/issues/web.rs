@@ -839,6 +839,10 @@ fn route(request: &mut tiny_http::Request, app: &App) -> Result<(u16, &'static s
                 "application/javascript; charset=utf-8",
                 include_bytes!("web/artifact-diagrams.js"),
             )),
+            "/circuits.js" => Some((
+                "text/javascript; charset=utf-8",
+                include_bytes!("../../assets/circuit-preview/circuits.js"),
+            )),
             "/attachments.js" => Some((
                 "text/javascript; charset=utf-8",
                 include_bytes!("web/attachments.js"),

@@ -49,6 +49,11 @@ func audit() {
         print("Phone watch ready, quiet reads, coalesced chat, list and session audio passed")
         exit(0)
     }
+    if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_CIRCUIT"] {
+        app.setActivationPolicy(.regular)
+        Task { @MainActor in await auditConversationCircuit(root); exit(0) }
+        app.run(); return
+    }
     if ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_HANDOFF"] != nil {
         let start = try! JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"start","keepRecording":true}"#.utf8))
         let legacyRequest = try! JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"exchange"}"#.utf8))
@@ -7232,6 +7237,58 @@ func auditConversation(_ root: String) {
 }
 #endif
 #if canImport(FoundationModels)
+@available(macOS 26, *)
+@MainActor func auditConversationCircuit(_ root: String) async {
+    let folder = URL(fileURLWithPath: root)
+    let source = try! String(contentsOfFile: "tests/fixtures/rc.falstad", encoding: .utf8)
+    let bytes = Data(source.utf8), saved = folder.appendingPathComponent("current.json")
+    try! Data(#"{"messages":[{"speaker":"You","text":"Circuit preview"}]}"#.utf8).write(to:saved)
+    let ui = VoiceConversation(cli: ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"]!, saveURL: saved)
+    ui.show(); ui.append("Show the RC filter", from: "You")
+    ui.event(["ConversationMedia":["kind":"Falstad", "title":"RC filter", "data":bytes.base64EncodedString()]])
+    func web(_ card: ConversationMediaView) async -> WKWebView {
+        let deadline = Date().addingTimeInterval(10)
+        while Date() < deadline {
+            if let view = card.subviews.compactMap({ $0 as? WKWebView }).first,
+               (try? await view.evaluateJavaScript("!!document.querySelector('#circuit')?.shadowRoot?.querySelector('svg')")) as? Bool == true { return view }
+            try! await Task.sleep(for: .milliseconds(30))
+        }
+        fatalError("Native circuit did not render: " + card.title.stringValue)
+    }
+    let view = await web(ui.media)
+    let svg = "document.querySelector('#circuit').shadowRoot.querySelector('svg').outerHTML"
+    let first = try! await view.evaluateJavaScript(svg) as! String
+    try! await Task.sleep(for: .milliseconds(250))
+    let animated = try! await view.evaluateJavaScript(svg) as! String
+    precondition(animated != first, "Circuit must animate in native WebKit")
+    _ = try! await view.evaluateJavaScript("document.querySelector('#circuit').shadowRoot.querySelector('[data-play]').click()")
+    let paused = try! await view.evaluateJavaScript(svg) as! String
+    try! await Task.sleep(for: .milliseconds(150))
+    let stopped = try! await view.evaluateJavaScript(svg) as! String
+    precondition(stopped == paused, "Pause must stop native animation")
+    let state = try! ui.phone(JSONDecoder().decode(PhoneRequest.self, from: Data(#"{"action":"state"}"#.utf8)))
+    let visual = (state["visuals"] as! [[String:Any]]).last!
+    let request = try! JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject:["action":"image","chat":state["chat"]!,"media":visual["id"]!,"preferSVG":true]))
+    precondition(try! ui.phone(request)["falstad"] as? String == source, "Phone media keeps circuit source")
+    _ = await web(ui.caption.media)
+    let content = try! await SCShareableContent.currentProcess
+    for (name,window) in [("native",ui.window as NSWindow),("caption",ui.caption.imagePanel as NSWindow)] {
+        let filter = SCContentFilter(desktopIndependentWindow: content.windows.first { $0.windowID == UInt32(window.windowNumber) }!)
+        let config = SCStreamConfiguration(); config.showsCursor = false; config.ignoreShadowsSingleWindow = true
+        config.width = Int(window.frame.width); config.height = Int(window.frame.height)
+        let image = try! await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
+        try! NSBitmapImageRep(cgImage:image).representation(using:.png,properties:[:])!.write(to:folder.appendingPathComponent(name+".png"))
+    }
+    ui.hideMedia();precondition(!ui.caption.imagePanel.isVisible)
+    ui.window.orderOut(nil)
+    let reopened = VoiceConversation(cli:ui.cli,saveURL:saved);reopened.show()
+    let restored = await web(reopened.media)
+    let restoredSource = try! await restored.evaluateJavaScript("document.querySelector('#circuit').shadowRoot.querySelector('pre').textContent") as? String
+    precondition(restoredSource == source, "Reopened chat restores the original source")
+    reopened.window.close(); ui.window.close()
+    print("Native circuit animation, pause, phone transport, persistence and rounded window screenshots passed")
+}
+
 @available(macOS 26, *)
 @MainActor func auditConversationMedia(_ root: String) async {
     let folder = URL(fileURLWithPath: root)
