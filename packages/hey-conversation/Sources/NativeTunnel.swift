@@ -7,6 +7,8 @@ final class NativeTunnel {
     private let session: URLSession
     private let connection: Connection
     private var ticking: Task<Void, Never>?
+    private var sleeping: Task<Void, Never>?
+    private var needsPoll = false
     private var receiving: Task<Void, Never>?
     private var failure: Error?
     private var buffer = [UInt8](repeating: 0, count: 65536)
@@ -37,6 +39,7 @@ final class NativeTunnel {
                     guard case .data(let data) = message, !data.isEmpty else { throw ConversationError("Unexpected tunnel response.") }
                     try data.withUnsafeBytes { raw in try self.check(hc_receive(core, raw.bindMemory(to: UInt8.self).baseAddress!, data.count)) }
                     try self.check(hc_poll(core))
+                    self.wake()
                 } catch { self.failure = error; return }
             }
         }
@@ -44,6 +47,7 @@ final class NativeTunnel {
             while !Task.isCancelled {
                 guard let self, let core = self.core else { return }
                 do {
+                    self.needsPoll = false
                     try self.check(hc_poll(core))
                     while true {
                         let count = hc_packet(core, &self.buffer); try self.check(count)
@@ -51,13 +55,25 @@ final class NativeTunnel {
                         try await socket.send(.data(Data(self.buffer.prefix(Int(count)))))
                         if self.core == nil { return }
                     }
-                    try await Task.sleep(for: .milliseconds(10))
+                    if self.needsPoll { continue }
+                    let delay = max(1, hc_next_delay(core))
+                    let sleeper = Task<Void, Never> { try? await Task.sleep(for: .milliseconds(delay)) }
+                    self.sleeping = sleeper
+                    await sleeper.value
+                    self.sleeping = nil
                 } catch { self.failure = error; return }
             }
         }
     }
+    private func wake() {
+        needsPoll = true
+        // Only interrupt the timer. The single sender must finish its current
+        // WebSocket send before taking the next encrypted packet.
+        sleeping?.cancel()
+    }
     func close() {
-        ticking?.cancel(); receiving?.cancel(); ticking = nil; receiving = nil
+        ticking?.cancel(); sleeping?.cancel(); receiving?.cancel()
+        ticking = nil; sleeping = nil; receiving = nil
         socket.cancel(with: .goingAway, reason: nil); session.invalidateAndCancel()
         idleStreams.removeAll()
         if let core { hc_destroy(core); self.core = nil }
@@ -91,18 +107,20 @@ final class NativeTunnel {
                 available = candidate; break
             }
             hc_close(core, candidate)
+            wake()
         }
         let id: UInt32
         if let available { id = available }
         else {
             let opened = hc_open(core, UInt16(port)); try check(opened)
             id = UInt32(opened)
+            wake()
         }
         var reusable = false
         defer {
             if self.core == core {
                 if reusable, idleStreams.count < 2 { idleStreams.append(id) }
-                else { hc_close(core, id) }
+                else { hc_close(core, id); wake() }
             }
         }
         let host = backend.host! + (backend.port.map { ":\($0)" } ?? "")
@@ -116,10 +134,11 @@ final class NativeTunnel {
                 let count = request.withUnsafeBytes { raw in hc_write(core, id, raw.bindMemory(to: UInt8.self).baseAddress!.advanced(by: written), request.count - written) }
                 try check(count); written += Int(count)
                 // Advance queued TLS bytes immediately; the timer still handles retransmissions.
-                if count > 0 { try check(hc_poll(core)) }
+                if count > 0 { try check(hc_poll(core)); wake() }
             }
             let count = hc_read(core, id, &buffer); try check(count)
             if count > 0 {
+                wake()
                 response.append(contentsOf: buffer.prefix(Int(count)))
                 guard response.count <= 8 * 1024 * 1024 else { throw ConversationError("The reply is too large.") }
                 if let result = try HTTPReply.parse(response) {

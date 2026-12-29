@@ -528,7 +528,8 @@ final class ProtocolTests: XCTestCase {
         transport.close()
         let store = ConversationStore()
         await store.refresh(); store.startVoice()
-        let deadline = Date().addingTimeInterval(5)
+        // Simulator audio start and stop can each block while its host device reconfigures.
+        let deadline = Date().addingTimeInterval(10)
         while (store.voiceStarting || store.notice.isEmpty), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertFalse(store.voiceOn)
         XCTAssertFalse(store.voiceStarting)
@@ -651,6 +652,45 @@ final class ProtocolTests: XCTestCase {
                 XCTAssertEqual(value["probe"] as? String, "\(prefix)-\(batch)")
             }
         }
+    }
+    @MainActor func testQuietPooledTunnelResumesAuthenticatedStateAndConcurrentRequests() async throws {
+        _ = try await fixture(["reset": true])
+        let connection = try Connection.profile(await fixtureProfile())
+        let tunnel = try NativeTunnel(connection: connection)
+        defer { tunnel.close() }
+        func check(_ response: (Int, Data), probe: String) throws {
+            XCTAssertEqual(response.0, 200)
+            let value = try XCTUnwrap(JSONSerialization.jsonObject(with: response.1) as? [String: Any])
+            XCTAssertEqual(value["status"] as? String, "ok")
+            XCTAssertEqual(value["chat"] as? String, "11111111-1111-4111-8111-111111111111")
+            XCTAssertEqual(value["probe"] as? String, probe)
+        }
+        try check(await tunnel.request(body: JSONSerialization.data(withJSONObject: ["action": "state", "probe": "warm"])), probe: "warm")
+        let initial = try await fixture()
+        XCTAssertEqual(initial["tunnels"] as? Int, 1)
+        let bridgeOpens = try XCTUnwrap(initial["bridgeOpens"] as? Int)
+        // Cross the shared core's 20-second TCP keepalive deadline with a pooled
+        // authenticated TLS stream, without app polling or an active voice session.
+        try await Task.sleep(for: .seconds(26))
+
+        let resumed = Date()
+        try check(await tunnel.request(body: JSONSerialization.data(withJSONObject: ["action": "state", "probe": "after-quiet"])), probe: "after-quiet")
+        let resumeSeconds = Date().timeIntervalSince(resumed)
+        XCTAssertLessThan(resumeSeconds, 1, "The first request after idle must wake the tunnel promptly.")
+        let burstStarted = Date()
+        async let first = tunnel.request(body: JSONSerialization.data(withJSONObject: ["action": "state", "probe": "burst-first"]))
+        async let second = tunnel.request(body: JSONSerialization.data(withJSONObject: ["action": "state", "probe": "burst-second"]))
+        async let third = tunnel.request(body: JSONSerialization.data(withJSONObject: ["action": "state", "probe": "burst-third"]))
+        let replies = try await [first, second, third]
+        let burstSeconds = Date().timeIntervalSince(burstStarted)
+        for (index, probe) in ["burst-first", "burst-second", "burst-third"].enumerated() {
+            try check(replies[index], probe: probe)
+        }
+        XCTAssertLessThan(burstSeconds, 1, "Concurrent requests must still make independent progress after idle.")
+        let status = try await fixture()
+        XCTAssertEqual(status["tunnels"] as? Int, 1)
+        XCTAssertEqual(status["bridgeOpens"] as? Int, bridgeOpens, "Idle recovery must reuse the authenticated tunnel.")
+        XCTAssertTrue(status["session"] is NSNull)
     }
     @MainActor func testTunnelDoesNotReplayAnUncertainPost() async throws {
         var control = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)

@@ -81,6 +81,10 @@ pub unsafe extern "C" fn hc_poll(client: *mut Client) -> i32 {
     c.result(r, |_| 0)
 }
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn hc_next_delay(client: *mut Client) -> u32 {
+    unsafe { &mut *client }.tunnel.next_delay()
+}
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn hc_receive(client: *mut Client, bytes: *const u8, len: usize) -> i32 {
     let c = unsafe { &mut *client };
     let r = c
