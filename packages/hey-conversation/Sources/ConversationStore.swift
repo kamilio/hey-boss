@@ -284,7 +284,7 @@ final class ConversationStore {
             connected = true
             if wasVoiceOn, voiceOn, requestedSession == sessionID, value["mine"] as? Bool != true {
                 await stopVoice()
-                if refreshing?.id == refreshID, audio == nil, sessionID == nil, selection == currentSelection { notice = "Voice ended on your Mac." }
+                if refreshing?.id == refreshID, !voiceStarting, audio == nil, sessionID == nil, selection == currentSelection { notice = "Voice ended on your Mac." }
             }
             await flush()
         } catch {
@@ -483,7 +483,7 @@ final class ConversationStore {
             } catch {
                 guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
                 await stopVoice()
-                if audio == nil, sessionID == nil, selection == currentSelection, transport === currentTransport { notice = friendly(error) }
+                if !voiceStarting, audio == nil, sessionID == nil, selection == currentSelection, transport === currentTransport { notice = friendly(error) }
             }
             return
         }
@@ -502,14 +502,28 @@ final class ConversationStore {
         let currentTransport = transport, currentSelection = selection
         voiceStarting = true; notice = ""
         starting = Task {
-            let engine = VoiceAudio(); engine.microphone.mute(true); audio = engine
+            guard !Task.isCancelled else { return }
+            let currentStart = starting
+            let engine = await VoiceAudio()
+            guard !Task.isCancelled, voiceStarting, audio == nil,
+                  transport === currentTransport, selection == currentSelection else {
+                if starting == currentStart { starting = nil; voiceStarting = false }
+                await engine.stop(); return
+            }
+            engine.microphone.mute(true); audio = engine
             let id = UUID().uuidString
             do {
-                try await engine.start(); try Task.checkCancellation()
+                try await engine.start()
+                guard !Task.isCancelled, audio === engine, voiceStarting, sessionID == nil,
+                      transport === currentTransport, selection == currentSelection else { throw CancellationError() }
                 try await finishStop()
+                guard !Task.isCancelled, audio === engine, voiceStarting, sessionID == nil,
+                      transport === currentTransport, selection == currentSelection else { throw CancellationError() }
                 sessionID = id
                 UserDefaults.standard.set(["chat": chat, "session": id], forKey: "voiceStop")
                 let ready = try await call("start", ["chat": chat, "duplex": false])
+                guard !Task.isCancelled, audio === engine, sessionID == id,
+                      transport === currentTransport, selection == currentSelection else { throw CancellationError() }
                 guard ready["inputAcknowledged"] as? Bool == true else { throw ConversationError("Update Hey Boss on your Mac to start voice.") }
                 let inputBytes = min(32768, max(2, ready["inputBytes"] as? Int ?? 16384)) / 2 * 2
                 try Task.checkCancellation()
@@ -521,41 +535,48 @@ final class ConversationStore {
                 pumping = Task { await pump(engine, id: id, chat: chat, inputBytes: inputBytes) }
                 await refresh()
             } catch {
-                guard audio === engine else { engine.stop(); return }
+                guard audio === engine else { await engine.stop(); return }
                 starting = nil
                 await stopVoice()
-                if !(error is CancellationError), audio == nil, sessionID == nil,
+                if !(error is CancellationError), !voiceStarting, audio == nil, sessionID == nil,
                    transport === currentTransport, selection == currentSelection { notice = friendly(error) }
             }
         }
     }
     private func pump(_ engine: VoiceAudio, id: String, chat: String, inputBytes: Int) async {
         var retryMilliseconds = 250
-        while !Task.isCancelled && sessionID == id {
+        while !Task.isCancelled && sessionID == id && audio === engine {
             do {
                 let nextExchange = ContinuousClock.now.advanced(by: .milliseconds(65))
-                _ = try engine.recoverIfNeeded()
+                _ = try await engine.recoverIfNeeded()
+                guard !Task.isCancelled, sessionID == id, audio === engine else { return }
+                let position = await engine.position
+                guard !Task.isCancelled, sessionID == id, audio === engine else { return }
                 let (pcm, input) = try engine.microphone.take(maxBytes: inputBytes)
-                var fields: [String: Any] = ["chat": chat, "session": id, "generation": engine.generation, "played": engine.played, "received": engine.received, "playbackMilliseconds": 1500]
+                var fields: [String: Any] = ["chat": chat, "session": id, "generation": position.generation, "played": position.played, "received": position.received, "playbackMilliseconds": 1500]
                 if !pcm.isEmpty { fields["pcm"] = pcm.base64EncodedString(); fields["input"] = input }
                 let response = try await call("exchange", fields)
-                guard !Task.isCancelled, sessionID == id else { return }
+                guard !Task.isCancelled, sessionID == id, audio === engine else { return }
                 guard let acknowledged = response["input"] as? Int else { throw ConversationError("Missing microphone acknowledgement.") }
                 try engine.microphone.acknowledge(acknowledged)
-                let recovered = try engine.recoverIfNeeded()
-                if !recovered { try engine.playback(response) }
+                let recovered = try await engine.recoverIfNeeded()
+                guard !Task.isCancelled, sessionID == id, audio === engine else { return }
+                if !recovered {
+                    try await engine.playback(response)
+                    guard !Task.isCancelled, sessionID == id, audio === engine else { return }
+                }
                 engine.microphone.mute(pendingMute != nil || snapshot?.muted == true)
                 reconnecting = false; connected = true
                 retryMilliseconds = 250
                 // Pace blocked input too; network time is part of the interval.
                 if acknowledged != input || engine.microphone.queuedBytes < inputBytes { try await Task.sleep(until: nextExchange, clock: .continuous) }
             } catch {
-                if Task.isCancelled { return }
+                if Task.isCancelled || sessionID != id || audio !== engine { return }
                 if let failure = error as? ConversationError, !failure.retryable {
                     let currentTransport = transport, currentSelection = selection
                     pumping = nil
                     await stopVoice()
-                    if audio == nil, sessionID == nil, transport === currentTransport, selection == currentSelection { notice = friendly(error) }
+                    if !voiceStarting, audio == nil, sessionID == nil, transport === currentTransport, selection == currentSelection { notice = friendly(error) }
                     return
                 }
                 connected = false; reconnecting = true
@@ -565,20 +586,24 @@ final class ConversationStore {
         }
     }
     func stopVoice() async {
+        let engine = audio, id = sessionID
+        let receipt = id.map { ["chat": saved.chat ?? "", "session": $0] }
+        let currentTransport = transport, currentSelection = selection
         starting?.cancel(); starting = nil; pumping?.cancel(); pumping = nil
         pendingMute = nil
-        audio?.stop(); audio = nil; voiceStarting = false; voiceOn = false; reconnecting = false
+        engine?.microphone.mute(true)
+        audio = nil; sessionID = nil; voiceStarting = false; voiceOn = false; reconnecting = false
         UIApplication.shared.isIdleTimerDisabled = false
-        guard let id = sessionID else { return }; sessionID = nil
-        let receipt = ["chat": saved.chat ?? "", "session": id]
-        let currentTransport = transport, currentSelection = selection
-        stopReceipt = receipt
+        if let receipt { stopReceipt = receipt }
+        async let stopped: Void? = engine?.stop()
+        guard let receipt else { _ = await stopped; return }
         do { try await finishStop() }
         catch {
             if stopReceipt == receipt, sessionID == nil, !voiceStarting, transport === currentTransport, selection == currentSelection {
                 notice = "Voice is off on this iPhone. Your Mac will disconnect automatically."
             }
         }
+        _ = await stopped
     }
     private func finishStop() async throws {
         guard let receipt = stopReceipt else { return }

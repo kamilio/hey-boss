@@ -43,7 +43,7 @@ final class AudioEdgeTests: XCTestCase {
         print("Capture storage after \(cycles) acknowledged packets: footprint grew \(growth) bytes.")
     }
 
-    @MainActor func testControlOnlyVolumeUpdatesApplyToBufferedPlayback() async throws {
+    @VoiceAudioActor func testControlOnlyVolumeUpdatesApplyToBufferedPlayback() async throws {
         let audio = VoiceAudio()
         defer { audio.stop() }
         try await audio.start()
@@ -125,7 +125,7 @@ final class AudioEdgeTests: XCTestCase {
         XCTAssertThrowsError(try microphone.take(), "One additional PCM sample exceeds the total retained capture limit.")
     }
 
-    @MainActor func testGenerationAndPauseDiscardCallbacksWithoutAcknowledgingUnheardAudio() async throws {
+    @VoiceAudioActor func testGenerationAndPauseDiscardCallbacksWithoutAcknowledgingUnheardAudio() async throws {
         let audio = VoiceAudio()
         defer { audio.stop() }
         try await audio.start()

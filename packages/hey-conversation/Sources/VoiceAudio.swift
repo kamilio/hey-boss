@@ -44,25 +44,47 @@ final class MicrophoneBuffer: @unchecked Sendable {
     }
 }
 
-@MainActor
+@globalActor
+actor VoiceAudioActor {
+    static let shared = VoiceAudioActor()
+    private nonisolated let executor = Executor()
+    nonisolated var unownedExecutor: UnownedSerialExecutor { executor.asUnownedSerialExecutor() }
+
+    private final class Executor: SerialExecutor {
+        private let queue = DispatchQueue(label: "conversation.audio", qos: .userInitiated)
+        func enqueue(_ job: consuming ExecutorJob) {
+            let job = UnownedJob(job)
+            queue.async { job.runSynchronously(on: self.asUnownedSerialExecutor()) }
+        }
+    }
+}
+
+@VoiceAudioActor
 final class VoiceAudio {
+    private static weak var sessionOwner: VoiceAudio?
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
-    let microphone = MicrophoneBuffer()
+    nonisolated let microphone = MicrophoneBuffer()
     private let output = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
     private var epoch = 0
     private(set) var generation = -1
     private(set) var played = 0
     private(set) var received = 0
     private var tapped = false
+    private var stopped = false
+    var position: (generation: Int, played: Int, received: Int) { (generation, played, received) }
 
     func start() async throws {
         guard await AVAudioApplication.requestRecordPermission() else { throw ConversationError("Allow microphone access in Settings to start voice.") }
+        try Task.checkCancellation()
+        guard !stopped else { throw CancellationError() }
+        if let previous = Self.sessionOwner, previous !== self { previous.stop() }
         try Task.checkCancellation()
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
         try session.setPreferredIOBufferDuration(0.02)
         try session.setActive(true)
+        Self.sessionOwner = self
         do {
             try configureInput()
             engine.attach(player); engine.connect(player, to: engine.mainMixerNode, format: output)
@@ -95,6 +117,8 @@ final class VoiceAudio {
         tapped = true
     }
     func recoverIfNeeded() throws -> Bool {
+        try Task.checkCancellation()
+        guard !stopped, Self.sessionOwner === self else { throw CancellationError() }
         guard !engine.isRunning else { return false }
         // Route reconfiguration can stop AVAudioEngine without ending the call.
         // Rebuild the capture converter for its current hardware format.
@@ -104,6 +128,8 @@ final class VoiceAudio {
         return true
     }
     func playback(_ response: [String: Any]) throws {
+        try Task.checkCancellation()
+        guard !stopped, Self.sessionOwner === self else { throw CancellationError() }
         let next = response["generation"] as? Int ?? generation
         let paused = response["paused"] as? Bool ?? false
         if generation != next || paused {
@@ -139,8 +165,9 @@ final class VoiceAudio {
         }
         let scheduledEpoch = epoch, end = offset + frames
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.epoch == scheduledEpoch, self.engine.isRunning else { return }
+            Task { @VoiceAudioActor in
+                guard let self, !self.stopped, Self.sessionOwner === self,
+                      self.epoch == scheduledEpoch, self.engine.isRunning else { return }
                 self.played = max(self.played, end)
             }
         }
@@ -148,9 +175,14 @@ final class VoiceAudio {
         if !player.isPlaying { player.play() }
     }
     func stop() {
-        microphone.mute(true); epoch += 1; player.stop()
+        microphone.mute(true)
+        guard !stopped else { return }
+        stopped = true; epoch += 1; player.stop()
         if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
         engine.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if Self.sessionOwner === self {
+            Self.sessionOwner = nil
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 }

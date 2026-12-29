@@ -522,6 +522,73 @@ final class ProtocolTests: XCTestCase {
         _ = try await transport.api(["action": "stop", "chat": chat, "session": session])
         _ = try await fixture(["reset": true])
     }
+    @MainActor func testVoiceLifecycleKeepsMainActorResponsive() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport(); transport.close()
+        let store = ConversationStore()
+        await store.refresh()
+        @MainActor final class Measurement {
+            var phase = "start", ticks = 0
+            var maximumGaps = [String: Double]()
+        }
+        let measurement = Measurement()
+        let heartbeat = Task { @MainActor in
+            var previous = ContinuousClock.now
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(10)) } catch { return }
+                let now = ContinuousClock.now
+                let elapsed = previous.duration(to: now).components
+                let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+                measurement.maximumGaps[measurement.phase] = max(measurement.maximumGaps[measurement.phase] ?? 0, seconds)
+                previous = now; measurement.ticks += 1
+            }
+        }
+        defer { heartbeat.cancel() }
+        do {
+            // Arm the heartbeat before real hardware startup can occupy the main actor.
+            while measurement.ticks == 0 { try await Task.sleep(for: .milliseconds(10)) }
+            store.startVoice()
+            var deadline = ContinuousClock.now.advanced(by: .seconds(15))
+            while !store.voiceOn, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            try await Task.sleep(for: .milliseconds(20))
+            measurement.phase = "capture"
+            try await Task.sleep(for: .milliseconds(20))
+            var status = try await fixture()
+            deadline = ContinuousClock.now.advanced(by: .seconds(15))
+            while ((status["inputBytes"] as? Int ?? 0) == 0 ||
+                   ((status["playbackRequests"] as? [[String: Int]])?.last?["played"] ?? 0) == 0), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertGreaterThan(status["inputBytes"] as? Int ?? 0, 0, "The test requires actual microphone capture.")
+            XCTAssertGreaterThan((status["playbackRequests"] as? [[String: Int]])?.last?["played"] ?? 0, 0,
+                                 "The test requires real playback progress.")
+            measurement.phase = "stop"
+            let beforeStop = measurement.ticks
+            await store.stopVoice()
+            // Let the heartbeat observe the final synchronous stop before cancelling it.
+            while measurement.ticks == beforeStop { try await Task.sleep(for: .milliseconds(10)) }
+            heartbeat.cancel()
+            status = try await fixture()
+            XCTAssertFalse(store.voiceOn)
+            XCTAssertTrue(status["session"] is NSNull)
+            await store.disconnect()
+        } catch {
+            heartbeat.cancel()
+            await store.disconnect()
+            _ = try? await fixture(["reset": true])
+            throw error
+        }
+        _ = try await fixture(["reset": true])
+        for measuredPhase in ["start", "capture", "stop"] {
+            let gap = try XCTUnwrap(measurement.maximumGaps[measuredPhase])
+            print(String(format: "Voice %@ main-actor maximum heartbeat gap: %.3f ms", measuredPhase, gap * 1000))
+            XCTAssertLessThan(gap, 0.250, "Voice \(measuredPhase) must not block the main actor.")
+        }
+    }
+
     @MainActor func testVoiceRequiresAcknowledgedInputSupport() async throws {
         _ = try await fixture(["reset": true, "noInputAcknowledgements": true])
         let transport = try await pairedTransport()
@@ -1192,7 +1259,7 @@ extension ProtocolTests {
         await store.disconnect()
     }
 
-    @MainActor private func waitForCapture(_ audio: VoiceAudio) async throws -> Bool {
+    @VoiceAudioActor private func waitForCapture(_ audio: VoiceAudio) async throws -> Bool {
         let deadline = ContinuousClock.now.advanced(by: .seconds(5))
         var lastError = ""
         // Match the running voice pump's recovery from the asynchronous route change after activation.
@@ -1207,7 +1274,7 @@ extension ProtocolTests {
         return true
     }
 
-    @MainActor private func capturedBytes(_ audio: VoiceAudio) async throws -> Int {
+    @VoiceAudioActor private func capturedBytes(_ audio: VoiceAudio) async throws -> Int {
         let pending = try audio.microphone.take(maxBytes: 32768)
         try audio.microphone.acknowledge(pending.1)
         while audio.microphone.queuedBytes > 0 {
@@ -1218,7 +1285,7 @@ extension ProtocolTests {
         return audio.microphone.queuedBytes
     }
 
-    @MainActor func testStoppingUnusedAudioDoesNotInterruptCurrentCapture() async throws {
+    @VoiceAudioActor func testStoppingUnusedAudioDoesNotInterruptCurrentCapture() async throws {
         let unused = VoiceAudio(), current = VoiceAudio()
         defer { current.stop() }
         try await current.start()
@@ -1234,7 +1301,43 @@ extension ProtocolTests {
                              "Stopping an audio object that never started interrupted current capture.")
     }
 
-    @MainActor func testStoppingOldAudioAgainDoesNotInterruptReplacementCapture() async throws {
+    @VoiceAudioActor func testStartingReplacementRetiresPreviousCaptureBeforeLateStop() async throws {
+        let previous = VoiceAudio(), current = VoiceAudio()
+        defer { previous.stop(); current.stop() }
+        try await previous.start()
+        guard try await waitForCapture(previous) else { return }
+        let original = try await capturedBytes(previous)
+        guard original > 0 else { XCTFail("Previous capture did not become active."); return }
+        XCTAssertFalse(try previous.microphone.take().0.isEmpty)
+
+        // The replacement can reach the audio actor before the old stop task.
+        try await current.start()
+        XCTAssertEqual(previous.microphone.queuedBytes, 0, "Starting replacement voice must clear the old microphone backlog.")
+        XCTAssertTrue(try previous.microphone.take().0.isEmpty, "The previous microphone must not retain an unacknowledged packet.")
+        guard try await waitForCapture(current) else { return }
+        let beforeStop = try await capturedBytes(current)
+        XCTAssertGreaterThan(beforeStop, 0)
+        XCTAssertTrue(try previous.microphone.take().0.isEmpty, "The retired microphone must stay muted while replacement capture runs.")
+
+        let pcm = Data(repeating: 0, count: 4800).base64EncodedString()
+        try current.playback(["generation": 1, "offset": 0, "rate": 24000.0, "pcm": pcm])
+        var deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while current.played < 2400, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(current.played, 2400, "Replacement output must reach actual playback completion.")
+
+        previous.stop()
+        XCTAssertFalse(try current.recoverIfNeeded(), "A late first stop of the previous engine interrupted its replacement.")
+        let afterStop = try await capturedBytes(current)
+        XCTAssertGreaterThan(afterStop, 0)
+        try current.playback(["generation": 1, "offset": 2400, "rate": 24000.0, "pcm": pcm])
+        deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while current.played < 4800, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(current.played, 4800, "Late old cleanup must preserve replacement playback acknowledgements.")
+        XCTAssertEqual(current.received, 4800)
+        XCTAssertTrue(try previous.microphone.take().0.isEmpty)
+    }
+
+    @VoiceAudioActor func testStoppingOldAudioAgainDoesNotInterruptReplacementCapture() async throws {
         let previous = VoiceAudio(), current = VoiceAudio()
         defer { previous.stop(); current.stop() }
         try await previous.start()
