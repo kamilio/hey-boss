@@ -1,7 +1,9 @@
 use std::{ffi::OsString, io, os::unix::process::CommandExt, process::Command};
 
 pub fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let sibling = std::env::current_exe()?.with_file_name("hey-airplay");
+    let sibling = std::env::current_exe()?
+        .canonicalize()?
+        .with_file_name("hey-airplay");
     let executable = if sibling.exists() {
         sibling
     } else {
