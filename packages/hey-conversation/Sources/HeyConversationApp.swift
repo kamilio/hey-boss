@@ -369,7 +369,7 @@ struct ConversationView: View {
                     .frame(minHeight: 24, alignment: .topLeading)
                     .overlay(alignment: .topLeading) {
                         if store.draft.isEmpty {
-                            Text(store.snapshot?.placeholder ?? "Message Hey Boss…").font(.system(size: messageSize))
+                            Text("Message").font(.system(size: messageSize))
                                 .foregroundStyle(ConversationColors.muted).lineLimit(1).allowsHitTesting(false).accessibilityHidden(true)
                         }
                     }
