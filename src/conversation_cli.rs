@@ -102,6 +102,29 @@ impl Exec {
 
 #[derive(Subcommand)]
 pub enum Chats {
+    /// Get or change speech speed for this conversation or the global default.
+    Speech {
+        /// Conversation ID. Defaults to HEY_BOSS_CHAT_ID, then the selected chat.
+        #[arg(long, conflicts_with = "global")]
+        thread: Option<String>,
+        /// Get or change the default for conversations without an override.
+        #[arg(long)]
+        global: bool,
+        /// Playback multiplier, from 0.5 to 2.0 (1 is normal).
+        #[arg(long, conflicts_with_all = ["slower", "faster", "reset"], value_parser = speech_rate)]
+        rate: Option<f64>,
+        /// Reduce the effective speed by 10%.
+        #[arg(long, conflicts_with_all = ["faster", "reset"])]
+        slower: bool,
+        /// Increase the effective speed by 10%.
+        #[arg(long, conflicts_with = "reset")]
+        faster: bool,
+        /// Inherit the global default again; with --global, restore 1.0.
+        #[arg(long)]
+        reset: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Send a turn to a desktop Sol conversation.
     Send(Exec),
     /// List every live session, including background chats that block an upgrade.
@@ -170,6 +193,28 @@ pub enum Chats {
 impl Chats {
     pub fn run(&self) -> io::Result<()> {
         let body = match self {
+            Self::Speech {
+                thread,
+                global,
+                rate,
+                slower,
+                faster,
+                reset,
+                ..
+            } => {
+                let thread = if *global {
+                    None
+                } else {
+                    thread
+                        .clone()
+                        .or_else(|| std::env::var("HEY_BOSS_CHAT_ID").ok())
+                };
+                json!({"command":"chat_speech", "chat_id":thread, "speech":{
+                    "global":global, "rate":rate,
+                    "adjust":if *slower { Some("slower") } else if *faster { Some("faster") } else { None },
+                    "reset":reset
+                }})
+            }
             Self::Send(exec) => return exec.run(),
             Self::Sessions { .. } => json!({"command":"chat_sessions"}),
             Self::Stop { id } => json!({"command":"chat_stop","chat_id":id}),
@@ -216,7 +261,17 @@ impl Chats {
                     .to_owned(),
             ));
         }
-        if let Self::Sessions { json } = self {
+        if let Self::Speech { json, .. } = self {
+            if *json {
+                println!("{result}");
+            } else {
+                println!(
+                    "Speech: {}× ({})",
+                    result["rate"],
+                    result["source"].as_str().unwrap_or("")
+                );
+            }
+        } else if let Self::Sessions { json } = self {
             if *json {
                 println!("{result}");
             } else {
@@ -264,4 +319,12 @@ impl Chats {
         }
         Ok(())
     }
+}
+
+fn speech_rate(value: &str) -> Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|rate| (0.5..=2.0).contains(rate))
+        .ok_or_else(|| "Speech rate must be between 0.5 and 2.0".into())
 }

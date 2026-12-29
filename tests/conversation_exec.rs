@@ -128,6 +128,20 @@ fn chat_commands_use_the_mac_without_local_fallback_or_queueing() {
         let socket = if companion { &bridge } else { &local };
         for (args, expected, response, stdout, success) in [
             (
+                vec!["speech", "--thread", id, "--slower"],
+                json!({"command":"chat_speech","chat_id":id,"speech":{"global":false,"rate":null,"adjust":"slower","reset":false}}),
+                json!({"status":"ok","rate":0.9,"source":"thread"}),
+                "Speech: 0.9× (thread)\n",
+                true,
+            ),
+            (
+                vec!["speech", "--global", "--rate", "1.25"],
+                json!({"command":"chat_speech","chat_id":null,"speech":{"global":true,"rate":1.25,"adjust":null,"reset":false}}),
+                json!({"status":"ok","rate":1.25,"source":"global"}),
+                "Speech: 1.25× (global)\n",
+                true,
+            ),
+            (
                 vec!["read", id],
                 json!({"command":"chat_read","chat_id":id}),
                 json!({"status":"ok","transcript":"You: Hello\n\nHey Boss: Hi"}),
@@ -178,6 +192,7 @@ fn chat_commands_use_the_mac_without_local_fallback_or_queueing() {
             ),
         ] {
             let mut child = Command::new(&cli)
+                .env_remove("HEY_BOSS_CHAT_ID")
                 .args(["chat"])
                 .args(&args)
                 .stdin(Stdio::null())
@@ -241,5 +256,27 @@ fn chat_commands_use_the_mac_without_local_fallback_or_queueing() {
         assert!(local.accept().is_err());
         assert!(bridge.accept().is_err());
         assert!(!dir.path().join("queue").exists());
+    }
+}
+
+#[test]
+fn speech_rejects_invalid_rates_and_conflicting_changes() {
+    for args in [
+        vec!["--rate", "0.49"],
+        vec!["--rate", "2.01"],
+        vec!["--rate", "NaN"],
+        vec!["--rate", "inf"],
+        vec!["--rate", "fast"],
+        vec!["--rate", "1", "--slower"],
+        vec!["--slower", "--faster"],
+        vec!["--reset", "--faster"],
+        vec!["--global", "--thread", "some-chat"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_hey-boss"))
+            .args(["chat", "speech"])
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
     }
 }

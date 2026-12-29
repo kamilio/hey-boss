@@ -65,6 +65,13 @@ struct PhoneRequest: Codable {
 }
 
 struct Request: Codable {
+    struct Speech: Codable {
+        var global: Bool?
+        var rate: Double?
+        var adjust: String?
+        var reset: Bool?
+    }
+    var speech: Speech? = nil
     var control_source: String?
     var phone: PhoneRequest?
     let command: String
@@ -8039,6 +8046,45 @@ final class ConversationRecording: @unchecked Sendable {
 
 // The player and microphone share a voice-processing graph: narration is the
 // echo canceller's reference rather than a second voice in the transcript.
+// Stretch the shared PCM before either desktop playback or phone delivery.
+// Keep a small lookahead so the time-pitch unit never reads past a streaming chunk.
+final class SpeechTempo {
+    private let engine = AVAudioEngine(), player = AVAudioPlayerNode(), tempo = AVAudioUnitTimePitch()
+    private let format: AVAudioFormat
+    private let rate: Double
+    private var inputFrames = 0, outputFrames = 0
+    init(format: AVAudioFormat, rate: Double) throws {
+        self.format = format; self.rate = rate
+        engine.attach(player); engine.attach(tempo)
+        engine.connect(player, to: tempo, format: format)
+        engine.connect(tempo, to: engine.mainMixerNode, format: format)
+        tempo.rate = Float(rate)
+        try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 512)
+        try engine.start(); player.play()
+    }
+    func append(_ buffer: AVAudioPCMBuffer) throws -> [AVAudioPCMBuffer] {
+        player.scheduleBuffer(buffer); inputFrames += Int(buffer.frameLength)
+        return try render(until: Int(Double(max(0, inputFrames - 8192)) / rate))
+    }
+    func finish() throws -> [AVAudioPCMBuffer] {
+        try render(until: Int(Double(inputFrames) / rate))
+    }
+    private func render(until end: Int) throws -> [AVAudioPCMBuffer] {
+        var result: [AVAudioPCMBuffer] = []
+        while outputFrames < end {
+            let count = AVAudioFrameCount(min(512, end - outputFrames))
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count)!
+            let status = try engine.renderOffline(count, to: buffer)
+            guard status == .success, buffer.frameLength > 0 else {
+                throw StorageError(description: "Speech audio could not be rendered.")
+            }
+            outputFrames += Int(buffer.frameLength); result.append(buffer)
+        }
+        return result
+    }
+    deinit { engine.stop() }
+}
+
 // Delegate and detector callbacks hand off to the main run loop before touching session state.
 final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
     let engine = AVAudioEngine()
@@ -8069,12 +8115,26 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         var frames = 0
         var complete = false
         var deliver: ((AVAudioPCMBuffer?) -> Void)?
-        init(_ text: String, pronunciation: Bool) {
+        let rate: Double
+        var sourceFrames = 0
+        private var tempo: SpeechTempo?
+        init(_ text: String, pronunciation: Bool, rate: Double = 1) {
+            self.rate = rate
             self.pronunciation = pronunciation
             utterance = AVSpeechUtterance(string: text)
             if pronunciation { utterance.voice = ConversationPronunciation.voice() }
         }
-        func append(_ buffer: AVAudioPCMBuffer) {
+        func append(_ buffer: AVAudioPCMBuffer) throws {
+            sourceFrames += Int(buffer.frameLength)
+            if rate != 1 {
+                if tempo == nil { tempo = try SpeechTempo(format: buffer.format, rate: rate) }
+                for output in try tempo!.append(buffer) { publish(output) }
+            } else { publish(buffer) }
+        }
+        func finish() throws {
+            if let tempo { for output in try tempo.finish() { publish(output) } }
+        }
+        private func publish(_ buffer: AVAudioPCMBuffer) {
             frames += Int(buffer.frameLength)
             buffers.append(buffer)
             deliver?(buffer)
@@ -8103,7 +8163,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     }
     func auditPhonePlayback(_ buffer: AVAudioPCMBuffer) {
         phonePassage = Passage("", pronunciation: false)
-        phonePassage?.append(buffer)
+        try! phonePassage?.append(buffer)
     }
     #endif
     private var phonePassage: Passage?
@@ -8240,7 +8300,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, willSpeakRangeOfSpeechString range: NSRange, utterance: AVSpeechUtterance) {
         onMain { [weak self] in
             guard let passage = self?.rendering, passage.utterance === utterance else { return }
-            passage.words.append((passage.frames, range))
+            passage.words.append((Int(Double(passage.sourceFrames) / passage.rate), range))
         }
     }
     private var timer: Timer?
@@ -8457,12 +8517,15 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     }
 
     var readerVoice: ReaderVoice?
+    private var speechRate = 1.0
     private var pronunciationReader: ReaderVoice?
     var playbackStarted: () -> Void = {}
     private func renderNextPassage() {
         guard !stopped, rendering == nil, let passage = passages.first(where: { !$0.complete }) else { return }
         rendering = passage
         func complete() {
+            do { try passage.finish() }
+            catch { failed("Could not change speech speed: " + error.localizedDescription); return }
             passage.complete = true; rendering = nil
             passage.deliver?(nil)
             renderNextPassage()
@@ -8474,7 +8537,10 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
                 guard let buffer = audio as? AVAudioPCMBuffer else { return }
                 onMain {
                     guard let self, !self.stopped, self.rendering === passage else { return }
-                    if buffer.frameLength > 0 { passage.append(buffer) } else { complete() }
+                    if buffer.frameLength > 0 {
+                        do { try passage.append(buffer) }
+                        catch { self.failed("Could not change speech speed: " + error.localizedDescription) }
+                    } else { complete() }
                 }
             }
         }
@@ -8490,24 +8556,26 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
                 guard let self, !self.stopped, self.rendering === passage else { return }
                 guard let buffer else {
                     readerVoice.stop(); if passage.pronunciation { self.pronunciationReader = nil } else { self.readerVoice = nil }
-                    if passage.frames == 0 { systemVoice() } else { complete() }
+                    if passage.sourceFrames == 0 { systemVoice() } else { complete() }
                     return
                 }
-                if !words.isEmpty { passage.words = words }
-                passage.append(buffer)
+                if !words.isEmpty { passage.words = words.map { (Int(Double($0.0) / passage.rate), $0.1) } }
+                do { try passage.append(buffer) }
+                catch { self.failed("Could not change speech speed: " + error.localizedDescription); return }
                 if final { complete() }
             }, timing: { [weak passage] words in
-                passage?.words = words
+                if let passage { passage.words = words.map { (Int(Double($0.0) / passage.rate), $0.1) } }
             })
         } else { systemVoice() }
     }
-    func speak(_ text: String, pronunciation: Bool = false, following: [(text: String, pronunciation: Bool)] = [], highlight: @escaping (NSRange) -> Void, finished: @escaping () -> Void) {
+    func speak(_ text: String, pronunciation: Bool = false, rate: Double = 1, following: [(text: String, pronunciation: Bool)] = [], highlight: @escaping (NSRange) -> Void, finished: @escaping () -> Void) {
         guard !stopped else { return }
+        if speechRate != rate { passages.removeAll(); rendering = nil; speechRate = rate }
         let window = [(text: text, pronunciation: pronunciation)] + following
         if let first = passages.first, first.utterance.speechString != text || first.pronunciation != pronunciation {
             passages.removeAll(); rendering = nil
         }
-        passages.append(contentsOf: window.dropFirst(passages.count).map { Passage($0.text, pronunciation: $0.pronunciation) })
+        passages.append(contentsOf: window.dropFirst(passages.count).map { Passage($0.text, pronunciation: $0.pronunciation, rate: rate) })
         let passage = passages[0]
         if phoneSession != nil {
             phoneGeneration += 1; phonePlayed = 0; phoneSent = 0; phonePassage = passage
@@ -9254,6 +9322,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         var archived: Bool?
     }
     private final class Library: Codable {
+        var speechRate: Double? { didSet { dirty = true } }
+        var speechRates: [String: Double]? { didSet { dirty = true } }
         var selected = UUID() { didSet { dirty = true } }
         var draftDirectory: URL?
         var draftSelections: [Selection]?
@@ -9269,7 +9339,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
         }
         var dirty = true
-        enum CodingKeys: String, CodingKey { case selected, draftDirectory, draftSelections, draftCapture, draftText, chats }
+        enum CodingKeys: String, CodingKey { case selected, draftDirectory, draftSelections, draftCapture, draftText, chats, speechRate, speechRates }
     }
     private var library = Library()
     private var chatID: UUID?
@@ -10191,6 +10261,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         guard let i = library.chats.firstIndex(where: { $0.id == id }) else { throw StorageError(description: "Chat not found") }
         let before = library.chats[i]
+        let previousSpeechRates = library.speechRates
         switch action {
         case "chat_rename":
             guard let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
@@ -10209,9 +10280,11 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 catch { throw StorageError(description: "Could not delete " + path.path + ": " + error.localizedDescription) }
             }
             library.chats.remove(at: i)
+            library.speechRates?.removeValue(forKey: id.uuidString)
         default: throw StorageError(description: "Unknown chat action")
         }
         do { try writeLibrary() } catch {
+            library.speechRates = previousSpeechRates
             if action == "chat_delete" { library.chats.insert(before, at: i) } else { library.chats[i] = before }
             throw error
         }
@@ -10445,8 +10518,55 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private func failTerminal(_ message: String) {
         terminal?.event(["type":"turn.failed","error":["message":message]], final: true); terminal = nil
     }
+    func effectiveSpeechRate(_ id: UUID) -> Double {
+        library.speechRates?[id.uuidString] ?? library.speechRate ?? 1
+    }
+    func configureSpeech(_ request: Request) throws -> [String: Any] {
+        if let restoreError { throw StorageError(description: restoreError) }
+        let options = request.speech ?? Request.Speech()
+        let global = options.global == true, id = request.chat_id ?? selected
+        guard !global || request.chat_id == nil else { throw StorageError(description: "Choose a thread or --global, not both.") }
+        guard global || id == selected || sessions?.chats[id] != nil || library.chats.contains(where: { $0.id == id }) else {
+            throw StorageError(description: "Chat not found")
+        }
+        guard (options.rate == nil ? 0 : 1) + (options.adjust == nil ? 0 : 1) + (options.reset == true ? 1 : 0) <= 1 else {
+            throw StorageError(description: "Choose rate, slower, faster, or reset.")
+        }
+        var rate = options.rate
+        if let adjust = options.adjust {
+            guard ["slower", "faster"].contains(adjust) else { throw StorageError(description: "Use slower or faster.") }
+            let current = global ? library.speechRate ?? 1 : effectiveSpeechRate(id)
+            rate = min(2, max(0.5, (current * (adjust == "slower" ? 0.9 : 1.1) * 1000).rounded() / 1000))
+        }
+        if let rate, !rate.isFinite || !(0.5...2).contains(rate) {
+            throw StorageError(description: "Speech rate must be between 0.5 and 2.0")
+        }
+        if rate != nil || options.reset == true {
+            let previousRate = library.speechRate, previousRates = library.speechRates
+            if global { library.speechRate = rate }
+            else {
+                var rates = library.speechRates ?? [:]
+                rates[id.uuidString] = rate
+                library.speechRates = rates.isEmpty ? nil : rates
+            }
+            do {
+                try FileManager.default.createDirectory(at: saveURL.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try writeLibrary()
+            } catch {
+                library.speechRate = previousRate; library.speechRates = previousRates
+                throw error
+            }
+        }
+        return ["status":"ok", "scope":global ? "global" : "thread", "chat_id":global ? NSNull() : id.uuidString as Any,
+                "rate":global ? library.speechRate ?? 1 : effectiveSpeechRate(id), "default_rate":library.speechRate ?? 1,
+                "source":global || library.speechRates?[id.uuidString] == nil ? "global" : "thread",
+                "engine":"pocket-tts", "voice":"mary", "fallback":"macOS system voice"]
+    }
     func handleChat(_ request: Request, _ reply: Reply) {
         do {
+            if request.command == "chat_speech" {
+                reply.send(try configureSpeech(request)); return
+            }
             if request.command == "chat_sessions" {
                 let active = sessions?.active ?? (sessionLock == nil ? [] : [self])
                 reply.send(["status":"ok", "sessions":active.map { chat -> [String: Any] in
@@ -11529,7 +11649,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             let part = speech.removeFirst()
             reading = true; playingPassage = part.text; playingThrough = 0
             let speaksCount = part.text.utf16.count != part.span.length
-            audio.speak(part.text, pronunciation: part.pronunciation, following: speech.prefix(3).map { ($0.text, $0.pronunciation) }, highlight: { [weak self] word in
+            audio.speak(part.text, pronunciation: part.pronunciation, rate: effectiveSpeechRate(selected), following: speech.prefix(3).map { ($0.text, $0.pronunciation) }, highlight: { [weak self] word in
                 guard let self, NSMaxRange(word) <= part.text.utf16.count else { return }
                 if self.foreground, !self.phonePresentation, self.audio?.phoneSession == nil,
                    self.phase == .speaking, !self.playbackPaused { self.caption.display(part.text, word: word) }
@@ -11583,6 +11703,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         child.standardInput = stdin; child.standardOutput = stdout
         var environment = child.environment ?? ProcessInfo.processInfo.environment
         environment["HEY_PRONOUNCE_CHAT_ID"] = selected.uuidString
+        environment["HEY_BOSS_CHAT_ID"] = selected.uuidString
         environment["PATH"] = FileManager.default.homeDirectoryForCurrentUser.path + "/.local/bin:" + (environment["PATH"] ?? "/usr/bin:/bin")
         child.environment = environment
         try child.run(); process = child; writer = stdin.fileHandleForWriting
@@ -14260,7 +14381,7 @@ struct Daemon {
                     } catch { reply.send(["status": "error", "error": "Invalid request"]); return }
                     if request.command == "protocol" {
                         reply.send(["task_id": "protocol", "status": "ok", "result": "1"])
-                    } else if ["chat_phone", "chat_exec", "chat_list", "chat_sessions", "chat_stop", "chat_read", "chat_rename", "chat_delete", "chat_archive", "chat_restore", "conversation_start", "conversation_context", "conversation_status", "conversation_control", "conversation_pause", "conversation_resume"].contains(request.command) {
+                    } else if ["chat_speech", "chat_phone", "chat_exec", "chat_list", "chat_sessions", "chat_stop", "chat_read", "chat_rename", "chat_delete", "chat_archive", "chat_restore", "conversation_start", "conversation_context", "conversation_status", "conversation_control", "conversation_pause", "conversation_resume"].contains(request.command) {
                         var request = request
                         var pid: pid_t = 0, length = socklen_t(MemoryLayout<pid_t>.size)
                         if request.command == "conversation_control", getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &length) == 0 { request.control_source = NSRunningApplication(processIdentifier: pid)?.localizedName }

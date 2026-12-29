@@ -14,6 +14,9 @@ func audit() {
     setbuf(stdout, nil)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SPEECH"] {
+        app.finishLaunching(); try! auditSpeechConfiguration(path); return
+    }
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_WATCH"] {
         let chat = VoiceConversation(cli:"/usr/bin/false", saveURL:URL(fileURLWithPath:root).appendingPathComponent("current.json"))
         let sessions = VoiceConversation.Sessions(chat)
@@ -8045,4 +8048,159 @@ func auditNotebook(_ path: String) {
     }
     chat.stop("Ready"); chat.window.orderOut(nil)
     print("PASS Notebook: empty/typed drafts, all phases, explicit end, pause/speak/resume, retained draft and transcript, mute, narrow/wide layouts and light/dark screenshots")
+}
+@available(macOS 26, *)
+func auditSpeechConfiguration(_ path: String) throws {
+    let root = URL(fileURLWithPath: path), index = root.appendingPathComponent("current.json")
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let cli = root.appendingPathComponent("hey-boss")
+    try FileManager.default.linkItem(at: URL(fileURLWithPath: ProcessInfo.processInfo.environment["HEY_BOSS_CLI_PATH"]!), to: cli)
+    try Data(root.path.utf8).write(to: root.appendingPathComponent("hey-boss.state"))
+    let first = UUID(), secondID = UUID()
+    let chats: [[String:Any]] = [first, secondID].map { ["id":$0.uuidString,"title":"Speech test","workspace":"Sol","updated":0,"generatedTitle":true] }
+    try JSONSerialization.data(withJSONObject: ["selected":first.uuidString,"chats":chats]).write(to: index)
+    for id in [first, secondID] {
+        try Data(#"{"messages":[{"speaker":"You","text":"Hello"}]}"#.utf8).write(to: root.appendingPathComponent(id.uuidString + ".json"))
+    }
+    var chat = VoiceConversation(cli: cli.path, saveURL: index)
+    var sessions = VoiceConversation.Sessions(chat)
+    let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+    defer { close(listener) }
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    let socketPath = root.appendingPathComponent("daemon.sock").path
+    precondition(socketPath.utf8.count < MemoryLayout.size(ofValue: address.sun_path))
+    withUnsafeMutableBytes(of: &address.sun_path) { bytes in
+        socketPath.utf8CString.withUnsafeBytes { bytes.copyMemory(from: $0) }
+    }
+    precondition(withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } } == 0)
+    precondition(listen(listener, 8) == 0)
+    _ = fcntl(listener, F_SETFL, O_NONBLOCK)
+    func run(_ args: [String], inherited: UUID? = nil, success: Bool = true) throws -> [String:Any] {
+        let child = Process(), stdout = Pipe(), stderr = Pipe()
+        child.executableURL = cli; child.arguments = ["chat", "speech"] + args + ["--json"]
+        var env = ProcessInfo.processInfo.environment
+        env["HEY_BOSS_CHAT_ID"] = inherited?.uuidString; child.environment = env
+        child.standardOutput = stdout; child.standardError = stderr
+        try child.run()
+        let deadline = Date().addingTimeInterval(15)
+        while child.isRunning && Date() < deadline {
+            let client = accept(listener, nil, nil)
+            if client >= 0 {
+                let request = try JSONDecoder().decode(Request.self, from: readRequest(client))
+                sessions.current.handleChat(request, Reply(client))
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        }
+        if child.isRunning { child.terminate(); preconditionFailure("Speech CLI timed out") }
+        let errors = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        precondition((child.terminationStatus == 0) == success, errors)
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        return success ? try JSONSerialization.jsonObject(with: data) as! [String:Any] : [:]
+    }
+    func rate(_ args: [String], _ expected: Double, inherited: UUID? = nil, source: String? = nil) throws {
+        let result = try run(args, inherited: inherited)
+        precondition(abs((result["rate"] as! Double) - expected) < 0.00001, String(describing: result))
+        if let source { precondition(result["source"] as? String == source) }
+    }
+    try rate([], 1, source: "global")
+    try rate(["--slower"], 0.9, inherited: first, source: "thread")
+    let second = try sessions.select(secondID)
+    precondition(secondID != first)
+    try rate(["--global", "--rate", "1.25"], 1.25, inherited: first)
+    try rate([], 1.25, source: "global")
+    try rate([], 0.9, inherited: first, source: "thread")
+    precondition(chat.effectiveSpeechRate(first) == 0.9 && second.effectiveSpeechRate(secondID) == 1.25)
+    try rate(["--thread", secondID.uuidString, "--rate", "0.75"], 0.75, inherited: first)
+    try rate(["--faster"], 0.99, inherited: first)
+    precondition(sessions.close())
+    chat = VoiceConversation(cli: cli.path, saveURL: index)
+    sessions = VoiceConversation.Sessions(chat)
+    try rate([], 0.75)
+    try rate([], 0.99, inherited: first)
+    try rate(["--reset"], 1.25, source: "global")
+    try rate(["--global", "--reset"], 1)
+    try rate([], 1)
+    try rate(["--rate", "0.5"], 0.5)
+    try rate(["--slower"], 0.5)
+    try rate(["--rate", "2"], 2)
+    try rate(["--faster"], 2)
+    let before = try Data(contentsOf: index)
+    _ = try run(["--thread", UUID().uuidString, "--rate", "1"], success: false)
+    _ = try run(["--rate", "0"], success: false)
+    _ = try run(["--rate", "NaN"], success: false)
+    let after = try Data(contentsOf: index)
+    precondition(after == before)
+    for speech: [String:Any] in [["rate":3], ["rate":1,"reset":true], ["adjust":"invalid"]] {
+        let request = try JSONDecoder().decode(Request.self, from: JSONSerialization.data(withJSONObject: ["command":"chat_speech","sync":false,"speech":speech]))
+        do { _ = try chat.configureSpeech(request); preconditionFailure("Accepted invalid speech settings") } catch {}
+    }
+    // A failed save must leave the effective setting unchanged.
+    try FileManager.default.removeItem(at: index)
+    try FileManager.default.createDirectory(at: index, withIntermediateDirectories: false)
+    _ = try run(["--rate", "0.8"], success: false)
+    precondition(chat.effectiveSpeechRate(secondID) == 2)
+    try FileManager.default.removeItem(at: index)
+    precondition(sessions.close())
+
+    // Exercise streamed PCM at both limits, including a final chunk shorter than lookahead.
+    let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
+    for speed in [0.5, 0.75, 0.9, 1.1, 1.25, 1.5, 1.95, 2.0] {
+        let tempo = try SpeechTempo(format: format, rate: speed)
+        var output: [Float] = []
+        func collect(_ buffers: [AVAudioPCMBuffer]) {
+            for b in buffers { output += Array(UnsafeBufferPointer(start: b.floatChannelData![0], count: Int(b.frameLength))) }
+        }
+        for start in stride(from: 0, to: 48000, by: 3000) {
+            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 3000)!
+            buffer.frameLength = 3000
+            for i in 0..<3000 { buffer.floatChannelData![0][i] = Float(sin(Double(start+i) * 2 * .pi * 440 / 24000)) }
+            collect(try tempo.append(buffer))
+        }
+        precondition(!output.isEmpty, "Speech must stream before the final chunk")
+        collect(try tempo.finish())
+        precondition(output.count == Int(48000 / speed))
+        let middle = Array(output.dropFirst(4000).dropLast(4000))
+        let crossings = zip(middle, middle.dropFirst()).filter { $0 <= 0 && $1 > 0 }.count
+        let frequency = Double(crossings) * 24000 / Double(middle.count)
+        precondition(abs(frequency - 440) < 8, "Speech pitch changed: \(frequency) at \(speed)")
+        precondition(middle.filter { abs($0) < 0.00001 }.count < middle.count / 50, "Streaming audio has gaps")
+        let short = try SpeechTempo(format: format, rate: speed)
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1000)!
+        buffer.frameLength = 1000
+        memset(buffer.floatChannelData![0], 0, 4000)
+        let pending = try short.append(buffer), final = try short.finish()
+        precondition(pending.isEmpty)
+        precondition(final.reduce(0) { $0 + Int($1.frameLength) } == Int(1000 / speed))
+    }
+    // Exercise the actual fallback synthesizer, passage queue and phone PCM transport.
+    let audio = ReviewAudio()
+    audio.phoneSession = UUID()
+    defer { audio.stop() }
+    func spokenFrames(_ rate: Double) throws -> Int {
+        var finished = false, generation = 0, frames = 0
+        audio.failed = { preconditionFailure($0) }
+        let phrase = "This speech keeps its natural pitch."
+        audio.speak(phrase, rate: rate, following: [(phrase, false)], highlight: { _ in }, finished: { finished = true })
+        let deadline = Date().addingTimeInterval(30)
+        while !finished && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            let body: [String:Any] = ["action":"exchange","generation":generation,"played":frames,"received":frames]
+            let request = try JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject: body))
+            let response = try audio.exchange(request)
+            generation = response["generation"] as! Int
+            if let pcm = response["pcm"] as? String {
+                precondition(response["offset"] as? Int == frames)
+                frames += Data(base64Encoded: pcm)!.count / 2
+            }
+        }
+        precondition(finished && frames > 0, "Speech did not reach the phone")
+        return frames
+    }
+    try rate(["--rate", "1"], 1)
+    let normal = try spokenFrames(chat.effectiveSpeechRate(secondID))
+    try rate(["--rate", "0.8"], 0.8)
+    let slow = try spokenFrames(chat.effectiveSpeechRate(secondID))
+    precondition(abs(Double(slow) / Double(normal) - 1.25) < 0.02)
+    print("speech: CLI transport, thread inheritance, global defaults, restart, validation, save rollback, streaming duration, pitch and phone synthesis passed")
 }
