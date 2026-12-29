@@ -61,7 +61,9 @@ cannot read local files. Mermaid and Graphviz use Hey Boss's existing renderer
 before reaching this package, avoiding a second diagram implementation.
 
 The local service owns the connections after the CLI exits and updates frames
-in place at two frames per second. It never captures the desktop or sends audio.
+in place at two frames per second. An update waits for the video queue to accept
+its frame; this acknowledgement does not prove a physical display showed it.
+SVG updates reuse the loaded font database. It never captures the desktop or sends audio.
 Configuration lives in `~/.hey-boss/airplay/threads.json`; the directory is 0700
 and configuration/pairing files are 0600. Use CLI commands rather than editing
 configuration while the service runs. After a service restart, targets remain
@@ -104,6 +106,7 @@ stay in the pinned upstream library. License notices are in `LICENSES/`.
 ```sh
 cargo test -p hey-airplay
 cargo test --manifest-path assets/conversation-native/Cargo.toml airplay
+bash tools/airplay_receiver_checks.sh
 ```
 
 Local tests cover rendering, default-off behavior, per-thread isolation, receiver
@@ -113,7 +116,18 @@ encrypted frames, fake receiver disconnects/stalls, keyframe recovery, timing
 fallbacks and teardown. These are protocol tests, not proof that a physical TV
 actually displayed an image.
 
-Validation on December 29, 2026: nine package tests, six media-tool scenarios,
+The receiver check runs on macOS with Bonjour (`dns-sd`), FFmpeg and Ruby. It
+copies the pinned tvpipe source into a temporary directory under the checkout
+and compiles its test-only receiver there, without modifying the dependency or
+adding runtime dependencies. The real CLI discovers the simulator through
+Bonjour, authenticates using its legacy raw profile, and sends encrypted video.
+FFmpeg independently decodes the captured frames to verify red/blue image updates.
+It checks connection reuse, a one-minute hold, receiver loss, failed updates,
+reconnection, hide/teardown, restart without replay, and stopping despite a failed
+configuration write. The fixture is **not** a physical Apple TV or proof of HAP
+mirroring compatibility; upstream SRP/HAP tests cover that authentication protocol.
+
+Validation on December 29, 2026: twelve package tests, six media-tool scenarios,
 the existing Mermaid/Graphviz media test, and 105 upstream AirPlay tests passed.
 The three upstream hardware tests were skipped. Live discovery matched Bonjour
 and rejected an audio-only speaker; an AppleTV5,3 on tvOS 26.6.1 required pairing.
