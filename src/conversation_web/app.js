@@ -140,17 +140,25 @@ function connection() {
   $('send').disabled = addingFiles || (!$('draft').value.trim() && !draftFiles(chat).length); $('attach').disabled = !chat || addingFiles;
   const sendLabel = !connected ? 'Save message for reconnection' : snapshot?.canCancel ? 'Queue message after this reply' : 'Send message';
   $('send').ariaLabel='Send message'; $('send').setAttribute('aria-description',sendLabel); $('send').title=sendLabel;
-  const phase=snapshot?.voice.phase;
+  const phase=$('talk').dataset.phase || 'idle', v=snapshot?.voice;
   const streaming=phase==='thinking' && snapshot?.canCancel && ['Hey Boss','Codex'].includes($('messages').querySelector('article:last-of-type')?.speaker);
-  $('talk').toggleAttribute('data-streaming',!!streaming);
+  // Match the dictation overlay's symbol precedence and processing indicator.
+  const muted=!!v?.listeningPaused || $('talk').hasAttribute('data-muted');
+  const paused=!!v?.playbackPaused || $('talk').hasAttribute('data-paused');
+  const icon=v?.approval ? 'approval' : muted ? 'muted' : paused ? 'pause' :
+    ['Listening paused','Microphone muted'].includes(v?.message) || phase==='idle' ? 'muted' :
+    v?.message==='Paused' ? 'pause' : phase==='speaking' ? 'speaker' : ['listening','recording'].includes(phase) ? 'mic' : 'thinking';
+  $('voiceState').querySelector('use').setAttribute('href','#i-'+icon);
+  $('talk').dataset.icon=icon;
+  $('talk').toggleAttribute('data-busy',['starting','decoding','thinking'].includes(phase) && !v?.approval && !paused);
   if(connected && !voice?.disconnected && !snapshot?.voice.approval) {
     const label=$('talk').hasAttribute('data-paused') ? 'Paused' : $('talk').hasAttribute('data-muted') ? 'Muted' : streaming ? 'Streaming reply' :
       starting ? 'Starting voice' : phase==='idle' ? snapshot.voice.detail || 'Ready' : snapshot?.voice.message || ({starting:'Starting voice',listening:'Listening',recording:'Recording',decoding:'Transcribing',thinking:'Thinking',speaking:'Speaking',paused:'Paused'})[phase];
     if(label)text($('status'),label);
   }
-  const symbol=voice?.disconnected || connected===false ? 'offline' : snapshot?.voice.approval ? 'alert' : 'thinking';
+  const symbol=voice?.disconnected || connected===false ? 'offline' : 'thinking';
   $('statusBadge').querySelector('use').setAttribute('href','#i-'+symbol);
-  $('statusBadge').toggleAttribute('data-alert',connected===false || !!voice?.disconnected || !!snapshot?.voice.approval);
+  $('statusBadge').toggleAttribute('data-alert',connected===false || !!voice?.disconnected);
   $('statusBadge').toggleAttribute('data-idle',!!connected);
   $('statusBadge').title=$('status').textContent; $('talk').title=$('status').textContent+' · '+$('talk').ariaLabel;
   text($('pocketStatus'),voice?.disconnected ? $('connection').textContent : voice && !voice.wake ? 'Screen wake lock unavailable · check Low Power Mode' : snapshot?.voice.message || 'Voice stays on');
@@ -427,7 +435,6 @@ function renderVoice(s,previous) {
     ({listening:'Listening',decoding:'Transcribing',thinking:'Thinking',speaking:'Speaking'})[v.phase] || '');
   $('talk').toggleAttribute('data-paused',paused);
   $('talk').toggleAttribute('data-muted',muted);
-  $('voiceState').querySelector('use').setAttribute('href',paused ? '#i-pause' : '#i-muted');
   $('talk').disabled = !!starting || (!mine && v.phase !== 'idle');
   if (mine) voice.setMuted(s.muted);
   button('mute', mine && v.phase !== 'starting', v.listeningPaused != null
@@ -636,6 +643,8 @@ function cleanup(v) {
   button('pocket',false);$('pocketLock').close();
   $('talk').disabled = false; $('talk').ariaLabel = 'Start voice'; $('talk').dataset.phase = 'idle';
   text($('voice-label'), 'Start voice'); button('end', false);
+  $('talk').removeAttribute('data-busy'); $('talk').dataset.icon='muted';
+  $('voiceState').querySelector('use').setAttribute('href','#i-muted');
 }
 async function stop(v, tell = true) {
   if (!v || v.closed) return;
@@ -897,6 +906,7 @@ async function start() {
   v.gaps=v.longestGap=v.stalls=0;
   starting = v; $('talk').disabled = true; button('end',true,'Cancel voice start');
   $('talk').dataset.phase='starting'; $('talk').ariaLabel='Starting voice';
+  connection();
   try {
     // Unlock output inside the tap, before waiting for microphone permission.
     await Promise.all([ctx.resume(),
@@ -910,7 +920,9 @@ async function start() {
     source.connect(mic); mic.connect(ctx.destination); v.mic = mic; v.source = source;
     v.output = ctx.createGain(); v.output.connect(ctx.destination); v.output.connect(mic,0,1);
     const heights = Array(11).fill(4);
-    const drawMeter = () => $('levels').firstElementChild.setAttribute('d', heights.map((h,i)=>`M${2+i*5} ${12-h/2}v${h}`).join(' '));
+    const drawMeter = () => heights.forEach((height,i)=>{
+      const bar=$('levels').children[i];bar.style.height=height+'px';bar.style.y=(12-height/2)+'px';
+    });
     drawMeter();
     const track = v.track.getAudioTracks()[0];
     v.setMuted = muted => {
@@ -931,7 +943,9 @@ async function start() {
       const pcm = new Int16Array(e.data);
       let sum = 0;
       for (let i=0;i<pcm.length;i+=2) sum += pcm[i]*pcm[i];
-      heights.shift(); heights.push(4 + 18 * Math.min(1, Math.sqrt(sum/(pcm.length/2))/4096)**0.75);
+      const rms=Math.sqrt(sum/(pcm.length/2))/32768;
+      // TalkCore.Waveform maps −60…−18 dBFS to 4…22 points.
+      heights.shift(); heights.push(rms>0 ? 4+18*Math.min(1,Math.max(0,(20*Math.log10(rms)+60)/42)) : 4);
       drawMeter();
     };
     track.onmute=track.onunmute=()=>{if(!v.closed)connection();};

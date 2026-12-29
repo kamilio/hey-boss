@@ -46,7 +46,7 @@ async (page,fixture={})=>{
         return innerHeight>innerWidth || innerWidth<=600?reply.top>=media.bottom:reply.left>=media.right;
       },name+': wrong orientation layout');
       await check(()=>$('spokenText').querySelector('mark')?.textContent==='queue' && $('liveReply').querySelector('mark')?.textContent==='queue','Current word must match native UTF-16 range');
-      await check(()=>$('speaker').checkVisibility() && $('status').textContent==='Speaking' && !$('presentationStatus').textContent,'Speaking must show the native speaker icon without a visible activity label');
+      await check(()=>$('voiceState').checkVisibility() && document.querySelector('#voiceState use')?.getAttribute('href')==='#i-speaker' && $('status').textContent==='Speaking' && !$('presentationStatus').textContent,'Speaking must show the native speaker icon without a visible activity label');
       if(width>=800 && height>=500)await page.locator('#chats').waitFor({state:'visible'});
       else {
         await page.getByRole('button',{name:'Chats',exact:true}).click();
@@ -61,31 +61,31 @@ async (page,fixture={})=>{
       await page.getByRole('button',{name:'Minimize conversation',exact:true}).click();
       await page.locator('#timeline').waitFor({state:'visible'});
       await check(()=>!$('presentation').checkVisibility() && $('maximize').ariaExpanded==='false' && !document.fullscreenElement,'Minimize must restore the timeline');
-      await check(()=>$('speaker').checkVisibility(),'Minimizing lost the current status icon');
+      await check(()=>$('voiceState').checkVisibility() && document.querySelector('#voiceState use')?.getAttribute('href')==='#i-speaker','Minimizing lost the current status icon');
       if(fixture.screenshots)await page.screenshot({path:fixture.screenshots+'/'+(fixture.browser || 'browser')+'-'+scheme+'-'+name+'-minimized.png'});
       if(!image.width)throw Error('Diagram did not render');
     }
-    // Text-only streaming keeps a native waiting indicator beside the controls,
+    // Text-only streaming keeps Hey Dictation's processing indicator beside the controls,
     // including when a reply already fills the presentation.
     for(const [width,height] of [[390,844],[844,390]]) {
       await page.setViewportSize({width,height});
       for(const maximized of [false,true]) {
         if(maximized)await page.getByRole('button',{name:'Maximize conversation',exact:true}).click();
         phase='thinking';await page.evaluate(()=>refresh());
-        await check(()=>$('waiting').checkVisibility() && $('status').textContent==='Streaming reply' && $('talk').title.includes('Streaming reply'),'Streaming status missing with an existing reply');
+        await check(()=>$('processing').checkVisibility() && $('status').textContent==='Streaming reply' && $('talk').title.includes('Streaming reply'),'Streaming status missing with an existing reply');
         await page.emulateMedia({reducedMotion:'reduce'});
-        await check(()=>getComputedStyle($('waiting').firstElementChild).animationName==='none','Reduced motion must stop waiting bars');
+        await check(()=>!$('processing').checkVisibility() && $('voiceState').checkVisibility() && document.querySelector('#voiceState use').getAttribute('href')==='#i-thinking','Reduced motion must replace the spinner with Hey Dictation’s hourglass');
         await page.emulateMedia({reducedMotion:'no-preference'});
-        await check(()=>getComputedStyle($('waiting').firstElementChild).animationName==='waiting','Streaming bars must animate');
+        await check(()=>getComputedStyle($('processing')).animationName==='dictation-spin','Streaming must show Hey Dictation’s spinner');
         paused=true;await page.evaluate(()=>refresh());
-        await check(()=>$('voiceState').checkVisibility() && !$('waiting').checkVisibility() && $('status').textContent==='Paused','Paused stream must show pause instead of waiting');
+        await check(()=>$('voiceState').checkVisibility() && !$('processing').checkVisibility() && $('status').textContent==='Paused','Paused stream must show pause instead of waiting');
         paused=false;phase='speaking';await page.evaluate(()=>refresh());
         if(maximized)await page.getByRole('button',{name:'Minimize conversation',exact:true}).click();
       }
     }
     const replyMessages=messages;messages=[messages[0]];phase='thinking';revision++;
     await page.evaluate(()=>refresh());
-    await check(()=>$('talk').querySelector('svg:first-child').checkVisibility() && !$('waiting').checkVisibility() && getComputedStyle($('talk').firstElementChild,'::after').animationName==='thinking','Thinking before a reply must show the breathing native identity');
+    await check(()=>$('processing').checkVisibility() && getComputedStyle($('talk').firstElementChild,'::after').animationName==='dictation-breathe','Thinking before a reply must show the dictation spinner and halo');
     await page.emulateMedia({reducedMotion:'reduce'});
     await check(()=>getComputedStyle($('talk').firstElementChild,'::after').animationName==='none','Reduced motion must stop the processing rim');
     await page.emulateMedia({reducedMotion:'no-preference'});

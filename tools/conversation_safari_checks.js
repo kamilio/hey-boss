@@ -184,6 +184,7 @@ async (page,fixture={}) => {
   await page.getByText('Microphone permission denied').waitFor();
   await page.waitForFunction(()=>window.deniedContext.state==='closed' && !starting && !voice);
   await page.waitForTimeout(100);
+  if(await page.locator('#processing').isVisible())throw Error('Denied microphone left the processing indicator running');
   if (requests.includes('start') || await page.evaluate(()=>window.unhandledAudioErrors.length))
     throw Error('Denied microphone left a session or an unhandled audio error');
   // Also exercise the real unlock: Safari can report "running" after an initial close.
@@ -202,7 +203,7 @@ async (page,fixture={}) => {
   });
   await page.getByRole("button",{name:"Start voice"}).click();
   await page.waitForFunction(()=>starting?.input.length>=2);
-  if(requests.includes('exchange') || !await page.locator('#levels').isVisible())
+  if(requests.includes('exchange') || !await page.locator('#processing').isVisible())
     throw Error('Microphone feedback or pre-acknowledgment buffering failed');
   releaseStart();
   await page.getByRole("button",{name:"End voice"}).waitFor();
@@ -216,10 +217,10 @@ async (page,fixture={}) => {
       await page.setViewportSize({width,height});
       for(const maximized of [false,true]) {
         if(maximized)await page.getByRole('button',{name:'Maximize conversation',exact:true}).click();
-        for(const state of ['starting','listening','recording','decoding','thinking','speaking','paused','muted','held','approval']) {
-          phase=['paused','muted','approval'].includes(state)?'speaking':state==='held'?'listening':state;
-          paused=state==='paused'||state==='held'; muted=state==='muted'; held=state==='held';
-          approval=state==='approval'?{id:'layout',text:'Allow this action?'}:null;
+        for(const state of ['starting','listening','recording','decoding','thinking','speaking','paused','muted','held','approval','muted-recording','paused-muted','approval-muted']) {
+          phase=['paused','muted','approval','paused-muted','approval-muted'].includes(state)?'speaking':state==='held'?'listening':state==='muted-recording'?'recording':state;
+          paused=['paused','held','paused-muted'].includes(state); muted=state.includes('muted'); held=state==='held';
+          approval=state.startsWith('approval')?{id:'layout',text:'Allow this action?'}:null;
           await page.evaluate(()=>refresh());
           await page.locator('#draft').fill(state==='recording'?'First line\nA longer follow-up question\nThird line':'');
           const problem=await page.evaluate(state=>{
@@ -234,13 +235,17 @@ async (page,fixture={}) => {
             }
             if($('send').disabled!==!$('draft').value.trim())return 'empty send';
             if(snapshot.paused && $('pause').ariaLabel!=='Resume reply')return 'missing resume';
-            const visible=['paused','muted'].includes(state) ? $('voiceState') :
-              ['starting','recording','listening','held'].includes(state) ? $('levels') : ['speaking','approval'].includes(state) ? $('speaker') : $('talk').querySelector('svg:first-child');
-            if(['paused','muted'].includes(state) && $('voiceState').querySelector('use').getAttribute('href')!==(state==='paused'?'#i-pause':'#i-muted'))return 'wrong override icon';
+            const expected={starting:'thinking',decoding:'thinking',thinking:'thinking',listening:'mic',recording:'mic',held:'mic',speaking:'speaker',paused:'pause',muted:'muted',approval:'approval','muted-recording':'muted','paused-muted':'muted','approval-muted':'approval'}[state];
+            const visible=['starting','decoding','thinking'].includes(state)?$('processing'):$('voiceState');
+            if($('voiceState').querySelector('use').getAttribute('href')!=='#i-'+expected)return 'wrong dictation symbol';
+            const symbol={thinking:'hourglass',mic:'mic.fill',speaker:'speaker.wave.2.fill',pause:'pause.fill',muted:'mic.slash',approval:'hand.raised.fill'}[expected];
+            if($('i-'+expected).dataset.nativeSymbol!==symbol)return 'status does not use the dictation app’s AppKit artwork';
             if(!visible.checkVisibility() || visible.getBoundingClientRect().width<16)return 'missing status icon';
+            if($('levels').checkVisibility()!==['recording','muted-recording'].includes(state))return 'wrong waveform state';
+            if(state==='muted-recording' && getComputedStyle($('levels')).opacity!=='.35' && getComputedStyle($('levels')).opacity!=='0.35')return 'muted waveform must dim';
             if($('voice-label').getBoundingClientRect().width>1)return 'visible activity label';
             if(!$('status').textContent || !$('talk').title.includes($('status').textContent))return 'missing accessible status';
-            if(snapshot.voice.approval && (!$('statusBadge').checkVisibility() || $('statusBadge').querySelector('use').getAttribute('href')!=='#i-alert'))return 'missing approval icon';
+            if(snapshot.voice.approval && $('talk').dataset.icon!=='approval')return 'missing raised-hand approval';
           },state);
           if(problem)throw Error(`Notebook ${state}, ${width}×${height}, ${colorScheme}, maximized=${maximized}: ${problem}`);
           if(typeof process!=='undefined' && process.env.CONVERSATION_SCREENSHOTS && [390,844].includes(width))await page.screenshot({path:process.env.CONVERSATION_SCREENSHOTS+'/'+(fixture.browser || 'browser')+'-'+colorScheme+'-'+state+'-'+width+'-'+maximized+'.png'});
@@ -249,7 +254,17 @@ async (page,fixture={}) => {
       }
     }
   }
-  phase='listening';paused=false;muted=false;held=false;approval=null;
+  phase='recording';paused=false;muted=false;held=false;approval=null;
+  await page.evaluate(()=>refresh());
+  await page.evaluate(()=>{
+    const pcm=new Int16Array(2560);pcm.fill(328);voice.mic.port.onmessage({data:pcm.buffer});
+    const height=parseFloat($('levels').lastElementChild.style.height);
+    if(height<12.5 || height>12.7)throw Error('Quiet speech must use Hey Dictation’s logarithmic waveform sensitivity');
+    const bar=$('levels').lastElementChild;bar.style.transition='none';
+    if(Math.abs(bar.getBoundingClientRect().height-height)>.1)throw Error('The waveform must paint its measured microphone level');
+    bar.style.removeProperty('transition');
+  });
+  phase='listening';
   await page.emulateMedia({colorScheme:'light'});await page.setViewportSize({width:390,height:844});
   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   await page.evaluate(()=>refresh());
@@ -312,7 +327,7 @@ async (page,fixture={}) => {
   await page.mouse.move(slider.x+slider.width-4,slider.y+slider.height/2,{steps:12});await page.mouse.up();
   await page.locator('#pocketLock').waitFor({state:'hidden'});
   if(!await page.evaluate(()=>$('timeline').parentElement===$('conversation') && $('dock').parentElement===$('conversation') &&
-    $('timeline').getBoundingClientRect().top<100 && $('levels').checkVisibility() && $('voice-label').getBoundingClientRect().width===1))
+    $('timeline').getBoundingClientRect().top<100 && $('voiceState').checkVisibility() && $('voice-label').getBoundingClientRect().width===1))
     throw Error('Voice controls must stay in the full conversation with a visible recording icon');
   await page.evaluate(()=>voice.ctx.suspend());
   await page.getByRole('button',{name:'Resume voice',exact:true}).waitFor();
@@ -448,7 +463,7 @@ async (page,fixture={}) => {
   await page.evaluate(()=>{delete window.handoffContext;delete window.handoffMic;});
   continuous=false;
   await page.waitForFunction(()=>voice.gen===1 && voice.played===1600);
-  await page.locator("#levels:visible").waitFor();
+  await page.locator("#voiceState:visible").waitFor();
   // Deliver an audio event while the mute request is delayed.
   holdMute=true;
   const muteRequests=requests.filter(action=>action==='mute').length;
