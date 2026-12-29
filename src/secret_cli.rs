@@ -277,9 +277,23 @@ fn receive(socket: &Path, request: &serde_json::Value) -> io::Result<Vec<String>
     stream.set_read_timeout(Some(RECOVERY_WAIT + Duration::from_secs(915)))?;
     let payload = serde_json::to_vec(request)
         .map_err(|_| not_delivered("request_invalid", "Invalid secret request."))?;
-    stream.write_all(&payload).and_then(|()| stream.shutdown(std::net::Shutdown::Write))
+    stream.write_all(&payload)
         .map_err(|_| not_delivered("transport_failed", "Request transport failed; dismiss any remaining prompt and reconnect before an explicit retry."))?;
-    read_response(&mut stream)
+    finish_request(&mut stream)
+}
+
+fn finish_request(stream: &mut UnixStream) -> io::Result<Vec<String>> {
+    // A fast reply can close the peer before our half-close. Read its buffered
+    // response instead of mistaking an explicit cancellation for a failed send.
+    if let Err(error) = stream.shutdown(std::net::Shutdown::Write)
+        && error.kind() != io::ErrorKind::NotConnected
+    {
+        return Err(not_delivered(
+            "transport_failed",
+            "Request transport failed; dismiss any remaining prompt and reconnect before an explicit retry.",
+        ));
+    }
+    read_response(stream)
 }
 
 fn read_response(stream: &mut UnixStream) -> io::Result<Vec<String>> {
@@ -536,6 +550,33 @@ fn prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn already_closed_peer_preserves_its_reply_without_echoing_secrets() {
+        for (reply, expected) in [
+            (
+                serde_json::json!({"status":"cancelled","result":{"private":"synthetic-secret"}}),
+                None,
+            ),
+            (
+                serde_json::json!({"status":"ok","result":"[\"007042\"]"}),
+                Some("007042"),
+            ),
+        ] {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            server
+                .write_all(&serde_json::to_vec(&reply).unwrap())
+                .unwrap();
+            drop(server); // Deliberately close before the client's shutdown call.
+            match expected {
+                Some(value) => assert_eq!(finish_request(&mut client).unwrap(), vec![value]),
+                None => {
+                    let error = finish_request(&mut client).unwrap_err().to_string();
+                    assert!(error.contains("reason=cancelled:"));
+                    assert!(!error.contains("synthetic-secret"));
+                }
+            }
+        }
+    }
     #[test]
     fn connection_wait_recovers_and_has_a_deadline() {
         let root = std::env::temp_dir().join(format!("hb-secret-connect-{}", SystemNonce::value()));
