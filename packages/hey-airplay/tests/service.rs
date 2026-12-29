@@ -81,6 +81,45 @@ fn cli_requires_a_thread_instead_of_guessing() {
 }
 
 #[test]
+fn cli_preserves_inherited_thread_ids_and_explicit_overrides() {
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix(".ap")
+        .tempdir_in(workspace)
+        .unwrap();
+    let root = dir.path().join(".hey-boss/airplay");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("threads.json"),
+        r#"{"000042":{"name":"Offline TV","id":"AA:BB"}}"#,
+    )
+    .unwrap();
+    for (args, enabled) in [
+        (vec!["status"], true),
+        (vec!["status", "--thread", "42"], false),
+    ] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_hey-airplay"))
+            .args(args)
+            .env("HOME", dir.path())
+            .env("HEY_BOSS_CHAT_ID", "000042")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let status: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(status["enabled"], enabled);
+        assert_eq!(status["projecting"], false);
+    }
+    request(&root, &Request::Shutdown, &[]).unwrap();
+}
+
+#[test]
 fn invalid_config_reports_the_cause_without_a_stale_socket() {
     // macOS limits Unix socket addresses to 104 bytes, including the test HOME.
     let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

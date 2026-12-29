@@ -36,8 +36,23 @@ ambiguous names and audio-only receivers are rejected. A receiver belongs to
 one enabled thread at a time. Switching targets tears down the previous session.
 
 Pair once using the PIN shown on the TV, or its configured AirPlay password.
-Input is read from stdin, hidden on an interactive terminal. Do not put a PIN in
-command arguments. Pairing credentials are stored privately and reused.
+`hey-boss chat airplay pair NAME` starts the TV challenge, then opens Hey Boss's
+private credential dialog when the receiver requests a code. The assistant runs
+the command and waits; the user enters the code in that dialog. Codes (including
+leading zeros) and passwords pass directly to the pairing process through a
+private socket, never command arguments, environment variables, files or tool output.
+Cancellation ends the attempt; do not automatically ask again. Pairing credentials
+are stored privately and reused. Standalone `hey-airplay pair NAME` reads stdin,
+hidden on an interactive terminal; redirected private input works too.
+
+For an assistant: discover the exact mirroring receiver name, enable it for the
+current thread, then use `show_media`. `enabled: true` means configured; it does
+not mean the TV has received a frame. If projection reports pairing is required,
+run `pair NAME`, wait for successful `paired: true`, then retry that diagram once.
+Stop on cancellation or failed pairing. Use `status` to check projection and
+`off` to stop; never guess a thread ID or treat a numeric-looking ID as a number.
+Outside Hey Boss, pass the actual Hey Boss conversation ID explicitly; a T3 thread
+ID is not interchangeable with it. The screen image stays available on failure.
 
 Once enabled, every image or rendered diagram passed to `show_media` projects
 automatically after its normal screen display succeeds. `hide_media` clears the

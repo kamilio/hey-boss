@@ -424,30 +424,13 @@ fn run_inner(options: &Options) -> io::Result<()> {
             options.command[0]
         )
     };
-    // Avoid credential-bearing core dumps of this short-lived client.
-    let limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    unsafe {
-        libc::setrlimit(libc::RLIMIT_CORE, &limit);
-    }
-    let executable = std::env::current_exe()?.canonicalize()?;
-    super::initialize(&executable)?;
-    let state = fs::read_to_string(executable.with_file_name("hey-boss.state"))?;
-    let request = serde_json::json!({"command":"secret","sync":true,"project":options.project,"title":options.title,
-        "question":serde_json::json!({"fields":options.fields,"login":options.login,"destination":destination,"reply":true}).to_string()});
-    let values = receive(&Path::new(state.trim()).join("daemon.sock"), &request)?;
-    if values.len() != options.fields.len()
-        || values
-            .iter()
-            .any(|v| v.is_empty() || v.len() > 65536 || v.contains('\0'))
-    {
-        return Err(not_delivered(
-            "values_invalid",
-            "Secret values must be nonempty, without NUL, and at most 64 KiB each",
-        ));
-    }
+    let values = prompt(
+        &options.project,
+        &options.title,
+        &options.fields,
+        options.login,
+        &destination,
+    )?;
     if let Some(file) = env_file {
         file.write(&assignments(&options.fields, &values)).map_err(|_| not_delivered("destination_failed", "Could not safely save credentials; check destination permissions or concurrent changes before an explicit retry."))?;
     } else if let Some(file) = &mut stdout {
@@ -493,6 +476,61 @@ fn run_inner(options: &Options) -> io::Result<()> {
     }
     eprintln!("Secret delivery=delivered: credentials saved.");
     Ok(())
+}
+
+pub(crate) fn airplay_pin(target: &str, password: bool) -> io::Result<String> {
+    let label = if password {
+        "AirPlay password"
+    } else {
+        "Code shown on the TV"
+    };
+    let field = if password {
+        "AIRPLAY_PASSWORD"
+    } else {
+        "AIRPLAY_PIN"
+    };
+    let mut values = prompt(
+        "AirPlay",
+        &format!("{label} for {target}"),
+        &[field.into()],
+        false,
+        &format!("Pair with {target}; send directly to the receiver"),
+    )?;
+    Ok(values.remove(0))
+}
+
+fn prompt(
+    project: &str,
+    title: &str,
+    fields: &[String],
+    login: bool,
+    destination: &str,
+) -> io::Result<Vec<String>> {
+    // Avoid credential-bearing core dumps of this short-lived client.
+    let limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    unsafe {
+        libc::setrlimit(libc::RLIMIT_CORE, &limit);
+    }
+    let executable = std::env::current_exe()?.canonicalize()?;
+    super::initialize(&executable)?;
+    let state = fs::read_to_string(executable.with_file_name("hey-boss.state"))?;
+    let request = serde_json::json!({"command":"secret","sync":true,"project":project,"title":title,
+        "question":serde_json::json!({"fields":fields,"login":login,"destination":destination,"reply":true}).to_string()});
+    let values = receive(&Path::new(state.trim()).join("daemon.sock"), &request)?;
+    if values.len() != fields.len()
+        || values
+            .iter()
+            .any(|v| v.is_empty() || v.len() > 65536 || v.contains('\0'))
+    {
+        return Err(not_delivered(
+            "values_invalid",
+            "Secret values must be nonempty, without NUL, and at most 64 KiB each",
+        ));
+    }
+    Ok(values)
 }
 
 #[cfg(test)]

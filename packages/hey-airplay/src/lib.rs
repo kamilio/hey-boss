@@ -95,7 +95,7 @@ impl Projection {
         .map_err(|e| {
             if e.code() == Some("pairing-required") {
                 io::Error::other(format!(
-                    "{} requires pairing. Run hey-airplay pair {:?} and enter the TV's PIN.",
+                    "{} requires pairing. In Hey Boss, run hey-boss chat airplay pair {:?} for private code entry, then resend this image.",
                     target.name, target.name
                 ))
             } else {
