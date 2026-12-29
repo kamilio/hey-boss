@@ -226,7 +226,7 @@ impl Plugins<'_> {
                 };
                 let id = Uuid::new_v4().to_string();
                 data["id"] = json!(id);
-                emit(json!({"ConversationMedia":data}))?;
+                emit(json!({"ConversationMedia":data.clone()}))?;
                 timeout(Duration::from_secs(15), async {
                     while let Some(a) = self.acks.recv().await {
                         if a["id"] == id {
@@ -240,7 +240,11 @@ impl Plugins<'_> {
                 })
                 .await
                 .context("Desktop did not acknowledge the image")??;
-                Ok(json!("OK"))
+                match crate::airplay::project(&data, self.home).await {
+                    Ok(Some(status)) => Ok(json!(format!("OK. AirPlay: {status}"))),
+                    Ok(None) => Ok(json!("OK")),
+                    Err(error) => Ok(json!(format!("Shown on screen. AirPlay failed: {error}"))),
+                }
             }
             "inspect_window" => {
                 let target = field(args, "target")?;

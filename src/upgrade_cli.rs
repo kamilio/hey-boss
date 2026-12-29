@@ -25,6 +25,7 @@ const INPUTS: &[&str] = &[
     "packages/hey-boss-sync",
     "packages/hey-boss-secrets",
     "packages/hey-proxy",
+    "packages/hey-airplay",
     "packages/hey-code/rust",
     "packages/hey-model",
     "packages/hey-browser-lab/src",
@@ -55,6 +56,7 @@ const PAYLOAD: &[&str] = &[
     "packages/hey-boss-sync",
     "packages/hey-boss-secrets",
     "packages/hey-proxy",
+    "packages/hey-airplay",
     "packages/hey-code/rust",
     "packages/hey-model",
     "packages/hey-browser-lab/src",
@@ -77,7 +79,7 @@ const UPSTREAM: &str = "https://github.com/kamilio/hey-boss.git";
 const MANIFEST: &str = ".hey-boss-source.json";
 // Archives can have older mtimes than artifacts from another snapshot in the
 // shared Cargo target. Refresh every packaged source, including companion crates.
-const REFRESH_BUILD_INPUTS: &str = "touch \"$upgrade_stage/build.rs\"; for source in src packages/hey-boss-sync packages/hey-boss-secrets packages/git-shelf/src packages/hey-gh/src packages/hey-boss-http/src packages/hey-proxy packages/hey-code/rust packages/hey-model packages/hey-browser-lab; do if test -d \"$upgrade_stage/$source\"; then find \"$upgrade_stage/$source\" -type f -exec touch {} +; fi; done";
+const REFRESH_BUILD_INPUTS: &str = "touch \"$upgrade_stage/build.rs\"; for source in src packages/hey-boss-sync packages/hey-boss-secrets packages/git-shelf/src packages/hey-gh/src packages/hey-boss-http/src packages/hey-proxy packages/hey-airplay packages/hey-code/rust packages/hey-model packages/hey-browser-lab; do if test -d \"$upgrade_stage/$source\"; then find \"$upgrade_stage/$source\" -type f -exec touch {} +; fi; done";
 
 #[derive(Args, Clone, Serialize, Deserialize)]
 pub struct Options {
@@ -379,6 +381,7 @@ fn snapshot_at(
                 "packages/hey-boss-sync",
                 "packages/hey-boss-secrets",
                 "packages/hey-proxy",
+                "packages/hey-airplay",
                 "packages/hey-code/rust",
                 "packages/hey-model",
                 "packages/hey-browser-lab/src",
@@ -1710,6 +1713,7 @@ mod tests {
                 "packages/hey-boss-sync",
                 "packages/hey-boss-secrets",
                 "packages/hey-proxy",
+                "packages/hey-airplay",
                 "packages/hey-code/rust",
                 "packages/hey-model",
                 "packages/hey-browser-lab/src",

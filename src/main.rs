@@ -20,6 +20,7 @@ mod lookup_cli;
 mod notif_cli;
 mod project_cli;
 mod proxy_cli;
+mod airplay_cli;
 mod publish_cli;
 mod review_audio;
 mod secret_cli;
@@ -191,6 +192,8 @@ enum Command {
     Secrets(secrets_cli::Options),
     /// Run the separately installed proxy (all arguments pass through to hey-proxy).
     Proxy,
+    /// Project diagrams to an AirPlay TV, enabled separately for each thread.
+    Airplay,
     /// Configure or diagnose this machine's Git identity and commit signing.
     Environment(hey_boss::environment::Options),
     /// Configured scripts, Git shortcuts, and clipboard utilities.
@@ -495,6 +498,9 @@ fn run() -> std::io::Result<()> {
     // paths, `--`, proxy help, signals, and the proxy's original exit status.
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "proxy") {
         return proxy_cli::run(std::env::args_os().skip(2));
+    }
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "airplay") {
+        return airplay_cli::run(std::env::args_os().skip(2));
     }
     if let Some(result) = utils_cli::configured() {
         return result;

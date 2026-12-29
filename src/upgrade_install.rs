@@ -363,7 +363,7 @@ fn shortcut(binary: &Path) -> io::Result<()> {
 
 fn companion_bins(binary: &Path, home: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for name in ["hey-gh", "hey-proxy", "browser-lab"] {
+    for name in ["hey-gh", "hey-proxy", "hey-airplay", "browser-lab"] {
         paths.push(binary.with_file_name(name));
         for directory in [".cargo/bin", ".local/bin"] {
             let existing = home.join(directory).join(name);

@@ -25,6 +25,7 @@ fn main() {
         "packages/hey-boss-sync",
         "packages/hey-boss-secrets",
         "packages/hey-proxy",
+        "packages/hey-airplay",
         "packages/hey-code/rust",
         "packages/hey-model",
         "packages/hey-browser-lab/src",
