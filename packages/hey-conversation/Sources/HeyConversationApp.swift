@@ -115,7 +115,7 @@ struct ConversationView: View {
             download?.cancel(); previewURL = nil
         }
         .onDisappear { download?.cancel(); previewURL = nil }
-        .task(id: wide) { if wide && store.transport != nil { await store.history() } }
+        .task(id: wide && store.connected) { if wide && store.connected { await store.history() } }
     }
 
     private var welcome: some View {
@@ -191,7 +191,8 @@ struct ConversationView: View {
             }
             Spacer(minLength: 0)
             if !wide { icon("Chats", "sidebar.left") { composerFocused = false; store.showChats = true; Task { await store.history() } } }
-            icon("New conversation", "square.and.pencil") { composerFocused = false; Task { await store.select(nil) } }.disabled(store.busy || !store.connected)
+            icon("New conversation", "square.and.pencil") { composerFocused = false; Task { await store.select(nil) } }
+                .accessibilityIdentifier("newConversation").disabled(store.busy || !store.connected)
             icon("Connection settings", "ellipsis") { composerFocused = false; store.showSettings = true }
         }.padding(.horizontal, 12)
             .background(ConversationColors.header)

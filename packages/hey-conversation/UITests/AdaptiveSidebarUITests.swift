@@ -2,6 +2,37 @@ import XCTest
 import UIKit
 
 extension ConversationUITests {
+    @MainActor func testLargePhoneSidebarRecoversAfterOfflineRelaunch() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = []
+        defer { try? control(["offline": false]); XCUIDevice.shared.orientation = .portrait; app.terminate() }
+        _ = try pairFixture()
+        let screen = app.frame.size
+        try XCTSkipIf(min(screen.width, screen.height) < 414, "Requires a large iPhone at its default display size.")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "chat-"))
+        XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 5))
+        let selectedID = try XCTUnwrap(rows.allElementsBoundByIndex.first(where: { $0.isSelected })).identifier
+        XCTAssertTrue(app.buttons[selectedID].isHittable)
+        XCTAssertFalse(app.buttons["Chats"].exists)
+        shot("sidebar-recovery-03-online")
+        try control(["offline": true])
+        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10))
+        app.terminate(); app.launch()
+        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10))
+        shot("sidebar-recovery-04-offline-relaunch")
+        try control(["offline": false])
+        let recovered = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.app.buttons[selectedID].exists && self.app.buttons[selectedID].isSelected &&
+                self.app.buttons[selectedID].isHittable && self.app.buttons["startVoice"].isEnabled
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [recovered], timeout: 15), .completed,
+                       "The persistent sidebar must reload when the offline launch reconnects.")
+        XCTAssertFalse(app.buttons["Chats"].exists)
+        shot("sidebar-recovery-05-restored")
+    }
+
     @MainActor func testChatDrawerExposesSelectedConversation() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
@@ -18,7 +49,7 @@ extension ConversationUITests {
         let firstDraft = "Draft in the first conversation."
         let secondDraft = "Draft in the second conversation."
         field.tap(); field.typeText(firstDraft)
-        app.buttons["New conversation"].tap()
+        app.buttons["newConversation"].tap()
         let created = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             let value = field.value as? String
             return value == ""
@@ -49,13 +80,13 @@ extension ConversationUITests {
 
     @MainActor func testLargePhoneSidebarRotationPreservesDraft() throws {
         continueAfterFailure = false
-        // Large iPhones need at least 414 points of portrait width for a regular landscape size class.
-        let screen = UIScreen.main.bounds.size
-        try XCTSkipIf(min(screen.width, screen.height) < 414, "Requires a large iPhone at its default display size.")
         XCUIDevice.shared.orientation = .portrait
         app.launchArguments = []
         defer { XCUIDevice.shared.orientation = .portrait; app.terminate() }
         _ = try pairFixture()
+        // Use the app window; the automation runner can report a different screen size.
+        let screen = app.frame.size
+        try XCTSkipIf(min(screen.width, screen.height) < 414, "Requires a large iPhone at its default display size.")
         let message = "Keep this conversation through sidebar rotation."
         let draft = "First draft line.\nSecond draft line.\nThird draft line."
         let field = messageField
@@ -120,7 +151,7 @@ extension ConversationUITests {
         _ = try pairFixture()
         try control(["offline": true])
         XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10))
-        XCTAssertFalse(app.buttons["New conversation"].isEnabled)
+        XCTAssertFalse(app.buttons["newConversation"].isEnabled)
         app.buttons["Chats"].tap()
         let newChat = app.buttons["New chat"]
         XCTAssertTrue(newChat.waitForExistence(timeout: 5))
