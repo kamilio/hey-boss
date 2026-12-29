@@ -106,7 +106,7 @@ stay in the pinned upstream library. License notices are in `LICENSES/`.
 ```sh
 cargo test -p hey-airplay
 cargo test --manifest-path assets/conversation-native/Cargo.toml airplay
-bash tools/airplay_receiver_checks.sh
+bash tools/airplay_receiver_checks.sh /path/to/built/hey-boss
 ```
 
 Local tests cover rendering, default-off behavior, per-thread isolation, receiver
@@ -119,9 +119,11 @@ actually displayed an image.
 The receiver check runs on macOS with Bonjour (`dns-sd`), FFmpeg and Ruby. It
 copies the pinned tvpipe source into a temporary directory under the checkout
 and compiles its test-only receiver there, without modifying the dependency or
-adding runtime dependencies. The real CLI discovers the simulator through
+adding runtime dependencies. The release CLI discovers the simulator through
 Bonjour, authenticates using its legacy raw profile, and sends encrypted video.
 FFmpeg independently decodes the captured frames to verify red/blue image updates.
+The native `show_media` tool also runs through the supplied Hey Boss CLI and
+real AirPlay service; only its ordinary screen acknowledgement is simulated.
 It checks connection reuse, a one-minute hold, receiver loss, failed updates,
 reconnection, hide/teardown, restart without replay, and stopping despite a failed
 configuration write. The fixture is **not** a physical Apple TV or proof of HAP

@@ -49,7 +49,7 @@ impl Fixture {
         Command::new(std::env::var_os("AIRPLAY_TEST_BIN").unwrap())
             .args(args)
             .env("HOME", &self.home)
-            .env("HEY_BOSS_CHAT_ID", "receiver-test")
+            .env("HEY_BOSS_CHAT_ID", "this-thread")
             .output()
             .unwrap()
     }
@@ -172,8 +172,32 @@ fn cli_discovers_streams_updates_hides_and_disconnects() {
         receiver.rec().requests.is_empty(),
         "enabling must not start mirroring"
     );
+    let native = Command::new(std::env::var_os("AIRPLAY_NATIVE_TEST_BIN").unwrap())
+        .args(["--exact", "airplay_child", "--nocapture"])
+        .env("AIRPLAY_TEST_ROOT", &fixture.home)
+        .env("AIRPLAY_TEST_MODE", "on")
+        .env("HEY_BOSS_CHAT_ID", "this-thread")
+        .env(
+            "HEY_BOSS_CLI_PATH",
+            std::env::var_os("AIRPLAY_BOSS_CLI").unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        native.status.success(),
+        "show_media: {} {}",
+        String::from_utf8_lossy(&native.stdout),
+        String::from_utf8_lossy(&native.stderr)
+    );
+    wait_for("show_media frames", || frames(&receiver) >= 3);
+    assert!(
+        decoded_color(&receiver, &fixture)
+            .iter()
+            .all(|&channel| channel > 245)
+    );
     fixture.show("red");
-    wait_for("red frames", || frames(&receiver) >= 3);
+    let before = frames(&receiver);
+    wait_for("red frames", || frames(&receiver) >= before + 4);
     let red = decoded_color(&receiver, &fixture);
     assert!(red[0] > 220 && red[1] < 30 && red[2] < 30, "{red:?}");
     let setups = receiver.rec().setup_bodies.len();

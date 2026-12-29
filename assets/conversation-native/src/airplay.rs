@@ -35,6 +35,7 @@ pub async fn project(data: &Value, home: &Path) -> Result<Option<String>> {
     };
     let mut child = command
         .args(["--thread", &thread])
+        .env("HOME", home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
