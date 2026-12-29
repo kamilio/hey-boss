@@ -37,14 +37,13 @@ final class ComposerLayoutTests: XCTestCase {
 
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             .first { $0.activationState == .foregroundActive })
-        let previousWindow = scene.windows.first { $0.isKeyWindow }
+        let window = try XCTUnwrap(scene.windows.first { $0.isKeyWindow })
+        let previousRoot = window.rootViewController
         let host = UIHostingController(rootView: ConversationView(store: store)
             .environment(\.dynamicTypeSize, .accessibility5)
             .environment(\.horizontalSizeClass, .compact))
         host.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
         host.traitOverrides.horizontalSizeClass = .compact
-        let window = UIWindow(windowScene: scene)
-        window.frame = scene.coordinateSpace.bounds
         window.rootViewController = host
         let keyboardGuide = host.view.keyboardLayoutGuide
         window.makeKeyAndVisible()
@@ -64,8 +63,8 @@ final class ComposerLayoutTests: XCTestCase {
                 previous = geometry
                 RunLoop.main.run(until: Date().addingTimeInterval(0.05))
             }
-            window.isHidden = true
-            previousWindow?.makeKeyAndVisible()
+            window.rootViewController = previousRoot
+            window.makeKeyAndVisible()
             XCTAssertNil(restoreFailure)
             XCTAssertGreaterThanOrEqual(stable, 3, "Restore portrait and finish keyboard/rotation transitions before the next test: \(previous)")
         }
@@ -79,7 +78,10 @@ final class ComposerLayoutTests: XCTestCase {
             while Date() < deadline {
                 layout()
                 let geometry = [window.bounds, host.view.bounds, keyboardGuide.layoutFrame, view.frame, view.bounds]
-                let keyboardVisible = keyboardGuide.layoutFrame.height > 0 && keyboardGuide.layoutFrame.minY < host.view.bounds.maxY - 44
+                let keyboard = keyboardGuide.layoutFrame
+                let keyboardVisible = keyboard.height > 0 && keyboard.minY >= host.view.bounds.minY &&
+                    keyboard.maxY <= host.view.bounds.maxY + 1 && keyboard.minY < host.view.bounds.maxY - 44 &&
+                    host.transitionCoordinator == nil
                 stable = keyboardVisible && geometry == previous ? stable + 1 : 0
                 if stable >= 3 { break }
                 previous = geometry
@@ -116,18 +118,18 @@ final class ComposerLayoutTests: XCTestCase {
         view.scrollRectToVisible(view.caretRect(for: view.endOfDocument), animated: false) // Establish the typed-at-end baseline only.
         settleKeyboard(view)
         func inspect(_ stage: String) throws {
-            XCTAssertTrue(view.isFirstResponder)
-            XCTAssertEqual(view.text, draft)
-            XCTAssertEqual(store.draft, draft)
-            XCTAssertEqual(view.selectedRange, selection)
-            XCTAssertTrue(try XCTUnwrap(descendants(host.view).compactMap { $0 as? UITextView }.first { $0.text == draft }) === view)
-            let caret = view.caretRect(for: try XCTUnwrap(view.selectedTextRange).end)
+            XCTAssertTrue(view.isFirstResponder, stage)
+            XCTAssertEqual(view.text, draft, stage)
+            XCTAssertEqual(store.draft, draft, stage)
+            XCTAssertEqual(view.selectedRange, selection, stage)
+            XCTAssertTrue(try XCTUnwrap(descendants(host.view).compactMap { $0 as? UITextView }.first { $0.text == draft }, stage) === view, stage)
+            let caret = view.caretRect(for: try XCTUnwrap(view.selectedTextRange, stage).end)
             let lastLine = (draft as NSString).range(of: selectedLine)
             var glyphs = CGRect.null
             for offset in lastLine.location..<NSMaxRange(lastLine) {
-                let start = try XCTUnwrap(view.position(from: view.beginningOfDocument, offset: offset))
-                let end = try XCTUnwrap(view.position(from: start, offset: 1))
-                glyphs = glyphs.union(view.firstRect(for: try XCTUnwrap(view.textRange(from: start, to: end))))
+                let start = try XCTUnwrap(view.position(from: view.beginningOfDocument, offset: offset), stage)
+                let end = try XCTUnwrap(view.position(from: start, offset: 1), stage)
+                glyphs = glyphs.union(view.firstRect(for: try XCTUnwrap(view.textRange(from: start, to: end), stage)))
             }
             var visible = view.bounds
             var parent = view.superview
@@ -139,15 +141,20 @@ final class ComposerLayoutTests: XCTestCase {
             let aboveKeyboard = CGRect(x: host.view.bounds.minX, y: host.view.bounds.minY, width: host.view.bounds.width,
                 height: max(0, min(host.view.bounds.maxY, keyboard.minY) - host.view.bounds.minY))
             visible = visible.intersection(host.view.convert(aboveKeyboard, to: view))
-            XCTAssertLessThan(keyboard.minY, host.view.bounds.maxY - 44, "The software keyboard must be present.")
-            XCTAssertFalse(visible.isNull)
+            let diagnostics = """
+            \(stage): caret=\(caret), glyphs=\(glyphs), visible=\(visible), selection=\(view.selectedRange), selectedLine=\(selectedLine)
+            editor: frame=\(view.frame), bounds=\(view.bounds), contentSize=\(view.contentSize), lineHeight=\(view.font?.lineHeight ?? 0)
+            keyboard=\(keyboard), hostBounds=\(host.view.bounds), windowBounds=\(window.bounds), orientation=\(scene.interfaceOrientation.rawValue)
+            """
+            XCTAssertLessThan(keyboard.minY, host.view.bounds.maxY - 44, "The software keyboard must be present. \(diagnostics)")
+            XCTAssertFalse(visible.isNull, diagnostics)
             for (name, rect) in [("caret", caret), ("last line", glyphs)] {
-                XCTAssertGreaterThan(rect.width, 0, name)
-                XCTAssertGreaterThan(rect.height, 0, name)
-                XCTAssertGreaterThanOrEqual(rect.minX, visible.minX - 1, name)
-                XCTAssertLessThanOrEqual(rect.maxX, visible.maxX + 1, name)
-                XCTAssertGreaterThanOrEqual(rect.minY, visible.minY - 1, name)
-                XCTAssertLessThanOrEqual(rect.maxY, visible.maxY + 1, "\(stage): the complete \(name) must stay visible.")
+                XCTAssertGreaterThan(rect.width, 0, "\(name): \(diagnostics)")
+                XCTAssertGreaterThan(rect.height, 0, "\(name): \(diagnostics)")
+                XCTAssertGreaterThanOrEqual(rect.minX, visible.minX - 1, "\(name): \(diagnostics)")
+                XCTAssertLessThanOrEqual(rect.maxX, visible.maxX + 1, "\(name): \(diagnostics)")
+                XCTAssertGreaterThanOrEqual(rect.minY, visible.minY - 1, "\(name): \(diagnostics)")
+                XCTAssertLessThanOrEqual(rect.maxY, visible.maxY + 1, "\(stage): the complete \(name) must stay visible. \(diagnostics)")
             }
         }
         try inspect("portrait baseline")
