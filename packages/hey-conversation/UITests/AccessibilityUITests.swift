@@ -19,16 +19,21 @@ extension ConversationUITests {
         XCTAssertEqual(field.value as? String, draft)
         field.tap()
         let menuReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            self.app.menuItems["Select All"].exists || self.app.buttons["Select All"].exists
+            self.app.menuItems["Select All"].exists || self.app.buttons["Select All"].exists || self.app.buttons["Forward"].exists
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [menuReady], timeout: 5), .completed)
         shot("composer-menu-large-03-before-scroll")
+        if !app.menuItems["Select All"].exists && !app.buttons["Select All"].exists && app.buttons["Forward"].exists {
+            app.buttons["Forward"].tap()
+        }
         let selectAll = app.menuItems["Select All"].exists ? app.menuItems["Select All"] : app.buttons["Select All"]
         let menu = app.collectionViews.containing(.any, identifier: "Select All").firstMatch
         XCTAssertTrue(menu.waitForExistence(timeout: 5))
         if selectAll.frame.maxY > menu.frame.maxY { menu.swipeUp(velocity: .slow) }
         let revealed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            selectAll.frame.minY >= menu.frame.minY && selectAll.frame.maxY <= menu.frame.maxY + 1
+            let action = selectAll.frame, viewport = menu.frame
+            return action.minX >= viewport.minX - 1 && action.maxX <= viewport.maxX + 1 &&
+                action.minY >= viewport.minY && action.maxY <= viewport.maxY + 1
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [revealed], timeout: 5), .completed,
                        "The native menu must scroll to reveal the complete Select All action.")

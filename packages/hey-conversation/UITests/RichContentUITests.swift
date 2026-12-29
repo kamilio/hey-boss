@@ -65,6 +65,14 @@ extension ConversationUITests {
 
         readBackToBeginning("rich-portrait")
         XCUIDevice.shared.orientation = .landscapeLeft
+        var previous = [CGRect](), stable = 0
+        let landscape = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let geometry = [self.app.frame, self.messageField.frame, self.app.buttons["Back to latest"].frame]
+            stable = self.app.frame.width > self.app.frame.height && geometry == previous ? stable + 1 : 0
+            previous = geometry
+            return stable >= 2
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [landscape], timeout: 5), .completed)
         shot("rich-landscape-top")
         app.buttons["Back to latest"].tap()
         shot("rich-landscape-bottom")
