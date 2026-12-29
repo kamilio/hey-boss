@@ -58,7 +58,7 @@ for bundle in "$review/standard.xcresult" "$review/microphone-denied.xcresult"; 
     frames="${video%.mp4}-3fps"
     mkdir -p "$frames"
     ffmpeg -hide_banner -loglevel error -fflags +igndts -i "$video" \
-      -vf 'fps=3,scale=240:-1,tile=6x4' -q:v 3 "$frames/sheet-%03d.jpg"
+      -vf 'fps=3:round=up,scale=240:-1,tile=6x4' -pix_fmt yuvj420p -q:v 3 "$frames/sheet-%03d.jpg"
   done
 done
 exit "$test_result"
