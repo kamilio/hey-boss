@@ -13,7 +13,9 @@ let localDown=false, localHang=false, leaveAfterSend=false, sendAttempts=0, brid
 const localSockets=new Set(), bridgeSockets=new Set();
 const chats=new Map([[selected,{id:selected,title:'Plan for today',messages:[]}]]), receipts=new Map();
 let inputSequence=0,inputAccepted=0,inputOffset=0,inputBytes=0,inputRetries=0,inputMismatches=0;
-let lostInput=false,leaveAfterInput=false,partialInput=false,noInputAcknowledgements=false,slowInput=false;
+let lostInput=false,leaveAfterInput=false,partialInput=false,noInputAcknowledgements=false,slowInput=false,blockedInput=false;
+let holdRemoteInput=false;
+const remoteInputReplies=[];
 const inputPackets=new Map();
 let outputSent=0, maxPlaybackLead=0;
 const playbackRequests=[];
@@ -21,7 +23,14 @@ let missingQueuedSend=false, mismatchedChat=false, holdQueue=false, queuePaused=
 const delivered=new Set(), cancelRequests=[], resumeRequests=[];
 let deferIdleState=false, verifyDelay=false;
 const verifyingReplies=[];
-let deferActions=false, deferLifecycle=false;
+let deferActions=false, deferLifecycle=false, holdSend=false;
+let replyControls=false;
+let approval=null;
+const approvalDecisions=[];
+const attachmentData=readFileSync(resolve(root,'Tests/attachment.md'));
+const attachmentFile={id:'77777777-7777-4777-8777-777777777777',name:'Conversation notes.txt',type:'text/plain',size:attachmentData.length};
+let attachmentWrongMetadata=false, attachmentWrongByteCount=false;
+const attachmentRequests=[];
 const pendingActions=[], actionRequests=[];
 const idleResponses=[];
 let peerConfig, bridge;
@@ -62,21 +71,33 @@ function deliver(chat,text,id){
 async function handler(req,res) {
   if(localDown&&req.socket.localPort===8443){req.socket.destroy();return;}
   if(localHang&&req.socket.localPort===8443)return;
-  let bytes=''; for await(const part of req)bytes+=part;
+  let bytes='';
+  try { for await(const part of req)bytes+=part; }
+  catch(error) { if(req.aborted)return; throw error; }
   const json=(value,status=200)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value));};
   if(req.url==='/control') {
     const input=bytes?JSON.parse(bytes):{};
     if(input.reset||input.releaseIdleState){deferIdleState=false;for(const reply of idleResponses.splice(0))reply();}
-    if(input.reset||input.releaseActions){deferActions=false;deferLifecycle=false;for(const pending of pendingActions.splice(0))pending.complete(!!input.failAction);}
+    if(input.reset||input.releaseRemoteInput){holdRemoteInput=false;for(const reply of remoteInputReplies.splice(0))reply();}
+    if('holdRemoteInput'in input)holdRemoteInput=input.holdRemoteInput;
+    if(input.reset||input.releaseActions){deferActions=false;deferLifecycle=false;holdSend=false;for(const pending of pendingActions.splice(0))pending.complete(!!input.failAction);}
     if(input.releaseAction)pendingActions.shift()?.complete(!!input.failAction);
     if('deferActions'in input)deferActions=input.deferActions;
     if('deferLifecycle'in input)deferLifecycle=input.deferLifecycle;
+    if('holdSend'in input)holdSend=input.holdSend;
+    if(input.reset)replyControls=false;
+    if(input.reset){approval=null;approvalDecisions.length=0;}
+    if(input.reset){attachmentWrongMetadata=false;attachmentWrongByteCount=false;attachmentRequests.length=0;}
+    if('attachmentWrongMetadata'in input)attachmentWrongMetadata=input.attachmentWrongMetadata;
+    if('attachmentWrongByteCount'in input)attachmentWrongByteCount=input.attachmentWrongByteCount;
+    if('longApproval'in input){approval=input.longApproval?{id:crypto.randomUUID(),text:readFileSync(resolve(root,'Tests/approval.md'),'utf8')}:null;revision++;}
+    if('replyControls'in input){replyControls=input.replyControls;revision++;}
     if(input.reset)actionRequests.length=0;
     // Each reset starts an independent test scenario, including rate-limit state.
     if(input.reset)await resetBridge();
-    if(input.reset){offline=false;remote=false;lost=false;delayedMute=false;localDown=false;localHang=false;leaveAfterSend=false;sendAttempts=0;bridgeOpens=0;session=null;muted=false;paused=false;receipts.clear();for(const chat of chats.values()){chat.messages=[];chat.queue=[];}revision++;}
+    if(input.reset){offline=false;remote=false;lost=false;delayedMute=false;localDown=false;localHang=false;leaveAfterSend=false;sendAttempts=0;bridgeOpens=0;session=null;muted=false;paused=false;receipts.clear();selected='11111111-1111-4111-8111-111111111111';chats.clear();chats.set(selected,{id:selected,title:'Plan for today',messages:[],queue:[]});revision++;}
     if(input.reset){outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;}
-    if(input.reset){inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;lostInput=false;leaveAfterInput=false;partialInput=false;noInputAcknowledgements=false;slowInput=false;inputPackets.clear();}
+    if(input.reset){inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;lostInput=false;leaveAfterInput=false;partialInput=false;noInputAcknowledgements=false;slowInput=false;blockedInput=false;inputPackets.clear();}
     if(input.reset||input.releaseVerifyingStates){verifyDelay=false;for(const release of verifyingReplies.splice(0))release();}
     if('verifyDelay'in input)verifyDelay=input.verifyDelay;
     if(input.reset){missingQueuedSend=false;mismatchedChat=false;holdQueue=false;queuePaused=false;lostQueued=false;delayedSend=false;delivered.clear();cancelRequests.length=0;resumeRequests.length=0;}
@@ -92,9 +113,19 @@ async function handler(req,res) {
     if('lostInput'in input)lostInput=input.lostInput;if('leaveAfterInput'in input)leaveAfterInput=input.leaveAfterInput;
     if('partialInput'in input)partialInput=input.partialInput;if('noInputAcknowledgements'in input)noInputAcknowledgements=input.noInputAcknowledgements;
     if('slowInput'in input)slowInput=input.slowInput;
+    if('blockedInput'in input)blockedInput=input.blockedInput;
     if('deferIdleState'in input)deferIdleState=input.deferIdleState;
     if(input.longHistory){chats.get(selected).messages=Array.from({length:80},(_,index)=>({speaker:index%2?'Hey Boss':'You',text:`History message ${index+1}.`}));revision++;}
-    return json({offline,remote,localDown,receipts:receipts.size,sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
+    if(input.tableContent){chats.get(selected).messages=[{speaker:'Hey Boss',text:readFileSync(resolve(root,'Tests/table.md'),'utf8')}];revision++;}
+    if(input.richContent){chats.get(selected).messages=[{speaker:'Hey Boss',text:readFileSync(resolve(root,'Tests/rich-content.md'),'utf8')}];revision++;}
+    if(input.listContent){chats.get(selected).messages=[{speaker:'Hey Boss',text:readFileSync(resolve(root,'Tests/lists.md'),'utf8')}];revision++;}
+    if(input.streamingSelection){chats.get(selected).messages=[{speaker:'Hey Boss',text:readFileSync(resolve(root,'Tests/streaming-selection.md'),'utf8').split('\n\n')[0]}];revision++;}
+    if(input.appendStreamingSelection){chats.get(selected).messages[0].text=readFileSync(resolve(root,'Tests/streaming-selection.md'),'utf8');revision++;}
+    if(input.streamingTableSelection){chats.get(selected).messages=[{speaker:'Hey Boss',text:readFileSync(resolve(root,'Tests/streaming-table-selection.md'),'utf8').split('| --- | --- |')[0]}];revision++;}
+    if(input.appendStreamingTableSelection){chats.get(selected).messages[0].text=readFileSync(resolve(root,'Tests/streaming-table-selection.md'),'utf8');revision++;}
+    if(input.attachmentContent){chats.get(selected).messages=[{speaker:'You',text:'',files:[attachmentFile]}];revision++;}
+    if(input.queuedAttachment){chats.get(selected).messages=[];chats.get(selected).queue=[{id:'88888888-8888-4888-8888-888888888888',text:'',files:[attachmentFile]}];revision++;}
+    return json({offline,remote,localDown,receipts:receipts.size,receiptChats:Object.fromEntries(receipts),sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingRemoteInput:remoteInputReplies.length,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,approval,approvalDecisions,attachmentRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
   }
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
   if(req.url==='/test-profile' && req.socket.localPort===4787) {
@@ -108,29 +139,51 @@ async function handler(req,res) {
     if(key.length!==32 || key.toString('base64')!==public_key)return json({},400);
     const enrolled=await fetch(peerConfig.control_url,{method:'POST',body:JSON.stringify({public_key,address:'10.254.254.2'})});
     if(!enrolled.ok)return json({},503);
-    return json({public_key,bridge_url:'wss://localhost:4788/tunnel',router_public_key:peerConfig.router_public_key,tunnel_address:'10.254.254.2',backend_url:'https://backend.internal:8443/',backend_address:'10.254.254.1',ca_certificate:peerConfig.ca_certificate,token:'fixture-token',local_url:'https://localhost:8443'});
+    const profile={public_key,bridge_url:'wss://localhost:4788/tunnel',router_public_key:peerConfig.router_public_key,tunnel_address:'10.254.254.2',backend_url:'https://backend.internal:8443/',backend_address:'10.254.254.1',ca_certificate:peerConfig.ca_certificate,token:'fixture-token',local_url:'https://localhost:8443'};
+    if(input.copyToSimulator)execFileSync('xcrun',['simctl','pbcopy','booted'],{input:JSON.stringify(profile)});
+    return json(profile);
   }
   if(req.headers.origin!==origin || req.headers.authorization!=='Bearer fixture-token')return json({},403);
   if(req.url!=='/api')return json({},404);
   if(offline)return json({},503);
   const p=JSON.parse(bytes), chat=chats.get(p.chat)||chats.get(selected);
-  const action=['mute','pause','model','cancel_queued','resume_queue'].includes(p.action);
-  const lifecycle=['list','open','new','stop'].includes(p.action);
+  const action=['mute','pause','model','cancel_queued','resume_queue','allow','decline'].includes(p.action);
+  const lifecycle=['list','open','new','stop','attachment'].includes(p.action);
   const deferred=action||lifecycle;
   if(deferred)actionRequests.push({action:p.action,session:p.session});
   const reply=value=>{
     const complete=fail=>json(fail?{status:'error',error:'Delayed action failed.'}:{status:'ok',...value});
-    if((deferActions&&action)||(deferLifecycle&&lifecycle))pendingActions.push({action:p.action,session:p.session,complete});
+    if((deferActions&&action)||(deferLifecycle&&lifecycle)||(holdSend&&p.action==='send'))pendingActions.push({action:p.action,session:p.session,complete});
     else complete(false);
   };
   switch(p.action) {
-    case 'list':return reply({chats:[...chats.values()].map(({id,title})=>({id,title})),next:null});
+    case 'allow':case 'decline':
+      if(!approval||p.text!==approval.id)return json({status:'error',error:'This approval has ended.'});
+      approvalDecisions.push({action:p.action,text:p.text});approval=null;revision++;return reply({});
+    case 'list':return reply({chats:[...chats.values()].reverse().map(({id,title})=>({id,title})),next:null});
     case 'state': {
       if(verifyDelay&&req.socket.localPort===4787)await new Promise(resolve=>verifyingReplies.push(resolve));
       const end=Math.min(chat.messages.length,Math.max(0,p.before??chat.messages.length)),start=Math.max(0,end-30);
-      const state={chat:mismatchedChat?"22222222-2222-4222-8222-222222222222":chat.id,revision,probe:p.probe,mine:session===p.session,voice:{phase:session?'listening':'idle',message:session?'Listening':'Voice off'},...(p.revision===revision?{}:{messages:chat.messages.slice(start,end),heading:chat.title,hint:'Start voice or type a message.',placeholder:'Message Hey Boss…'}),muted,paused,canPause:!!session,canSend:true,...(missingQueuedSend?{}:{queuedSend:true}),serverQueue:!missingQueuedSend,queuePaused,canSelectModel:!session,model:'default',models:[{id:'default',name:'Hey Boss'}],start,end,queue:chat.queue||[]};
+      const messages=chat.messages.slice(start,end).map(message=>{
+        const row={...message};
+        if(row.speaker!=='You'&&p.format!=='markdown'){
+          row.html='<p>'+String(row.text??'').replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]))+'</p>';
+          delete row.text;
+        }
+        return row;
+      });
+      const state={chat:mismatchedChat?"22222222-2222-4222-8222-222222222222":chat.id,revision,probe:p.probe,mine:session===p.session,voice:{phase:session?'listening':'idle',message:session?'Listening':'Voice off'},...(p.revision===revision?{}:{messages,heading:chat.title,hint:'Start voice or type a message.',placeholder:'Message Hey Boss…'}),muted,paused,canPause:!!session,canSend:true,...(missingQueuedSend?{}:{queuedSend:true}),serverQueue:!missingQueuedSend,queuePaused,canSelectModel:!session,model:'default',models:[{id:'default',name:'Hey Boss'}],start,end,queue:chat.queue||[]};
+      state.approval=approval;
+      if(replyControls&&session)Object.assign(state,{voice:{phase:'speaking',message:'Speaking',interrupt:true},canCancel:true,turn:'fixture-turn',interruptLabel:'Speak now'});
       if(deferIdleState&&!session){idleResponses.push(()=>reply(state));return;}
       return reply(state);
+    }
+    case 'attachment': {
+      attachmentRequests.push({chat:p.chat,media:p.media});
+      const file=chat.messages.flatMap(message=>message.files||[]).find(file=>file.id===p.media);
+      if(p.chat!==chat.id||!file)return json({status:'error',error:'Attachment not found.'});
+      return reply({file:attachmentWrongMetadata?{...file,name:'Different notes.txt'}:file,
+        data:(attachmentWrongByteCount?attachmentData.subarray(1):attachmentData).toString('base64')});
     }
     case 'send':
       sendAttempts++;
@@ -175,7 +228,7 @@ async function handler(req,res) {
         if(p.input===inputSequence&&inputAccepted<inputSequence){
           if(muted){inputAccepted=inputSequence;}
           else{
-            const count=partialInput&&inputOffset===0?Math.min(64,pcm.length):pcm.length-inputOffset;
+            const count=blockedInput?0:partialInput&&inputOffset===0?Math.min(64,pcm.length):pcm.length-inputOffset;
             inputBytes+=count;inputOffset+=count;
             if(inputOffset===pcm.length)inputAccepted=inputSequence;
           }
@@ -191,7 +244,11 @@ async function handler(req,res) {
       const count=Math.max(0,Math.min(offset===0?12000:18000,played+24*window-offset)), pcm=Buffer.alloc(count*2);
       outputSent=Math.max(outputSent,offset+count);maxPlaybackLead=Math.max(maxPlaybackLead,offset+count-played);
       for(let i=0;i<count;i++)pcm.writeInt16LE(Math.round(Math.sin((offset+i)*2*Math.PI*220/24000)*100),i*2);
-      return reply({generation:1,paused,volume:0.1,offset,rate:24000,pcm:pcm.toString('base64'),input:inputAccepted});
+      const value={generation:1,paused,volume:0.1,offset,rate:24000,pcm:pcm.toString('base64'),input:inputAccepted};
+      if(holdRemoteInput&&req.socket.localPort===4787&&p.pcm&&p.input===inputAccepted){
+        holdRemoteInput=false;remoteInputReplies.push(()=>{if(!res.destroyed)reply(value);});return;
+      }
+      return reply(value);
     default:return reply({});
   }
 }

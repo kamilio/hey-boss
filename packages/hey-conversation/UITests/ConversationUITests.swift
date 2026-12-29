@@ -15,10 +15,10 @@ final class ConversationUITests: XCTestCase {
         URLSession.shared.dataTask(with: request) { _, _, error in XCTAssertNil(error); done.fulfill() }.resume()
         wait(for: [done], timeout: 5)
     }
-    func copiedCommandProfile() throws -> String {
+    func copiedCommandProfile(copyToSimulator: Bool = false) throws -> String {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/test-profile")!)
         request.httpMethod = "POST"
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["copiedCommand": true])
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["copiedCommand": true, "copyToSimulator": copyToSimulator])
         let done = expectation(description: "Fixture profile")
         var profile: String?
         URLSession.shared.dataTask(with: request) { data, response, error in
@@ -27,7 +27,8 @@ final class ConversationUITests: XCTestCase {
             profile = data.flatMap { String(data: $0, encoding: .utf8) }
             done.fulfill()
         }.resume()
-        wait(for: [done], timeout: 5)
+        // Host simulator clipboard tools can wait behind Xcode's setup work.
+        wait(for: [done], timeout: 60)
         return try XCTUnwrap(profile)
     }
     @MainActor func pairFixture() throws -> String {
@@ -36,15 +37,21 @@ final class ConversationUITests: XCTestCase {
         // A previous run may have retained its Keychain connection.
         if app.buttons["Connection settings"].waitForExistence(timeout: 3) {
             app.buttons["Connection settings"].tap()
+            for _ in 0..<3 where !app.buttons["Disconnect this iPhone"].isHittable { app.swipeUp() }
             app.buttons["Disconnect this iPhone"].tap()
             app.buttons["Disconnect"].tap()
         }
         XCTAssertTrue(app.secureTextFields["connectionProfile"].waitForExistence(timeout: 5))
         shot("01-welcome")
         app.buttons["copyPairingCommand"].tap()
-        let connectionProfile = try copiedCommandProfile()
-        app.secureTextFields["connectionProfile"].tap()
-        app.secureTextFields["connectionProfile"].typeText(connectionProfile)
+        let connectionProfile = try copiedCommandProfile(copyToSimulator: true)
+        let field = app.secureTextFields["connectionProfile"]
+        field.tap(); field.press(forDuration: 1)
+        let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 5))
+        paste.tap()
+        let allowPaste = app.buttons["Allow Paste"]
+        if allowPaste.waitForExistence(timeout: 2) { allowPaste.tap() }
         app.buttons["connect"].tap()
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 15))
         XCTAssertTrue(app.buttons["startVoice"].isEnabled)
@@ -245,5 +252,213 @@ final class ConversationUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Keep this queued message."].waitForExistence(timeout: 10))
         XCTAssertFalse(app.staticTexts["notice"].exists)
         shot("09-repaired-with-conversation-retained")
+    }
+
+    @MainActor func testDenseVoiceControlsFlow() throws {
+        try denseVoiceControls()
+    }
+
+    @MainActor func testDenseVoiceControlsLargeTextFlow() throws {
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        defer { app.terminate(); app.launchArguments = [] }
+        try denseVoiceControls()
+    }
+
+    @MainActor private func denseVoiceControls() throws {
+        continueAfterFailure = false
+        _ = try pairFixture()
+        try control(["holdQueue": true, "queuePaused": true])
+        app.textFields["message"].tap()
+        app.textFields["message"].typeText("Keep this queued while speaking.")
+        app.buttons["Send message"].tap()
+        XCTAssertTrue(app.buttons["Resume queued messages"].waitForExistence(timeout: 10))
+        app.buttons["startVoice"].tap()
+        XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 15))
+        try control(["replyControls": true])
+        XCTAssertTrue(app.buttons["Reply controls"].waitForExistence(timeout: 10))
+        shot("03-speaking-with-queue")
+        let controls = ["Mute microphone", "Pause reply", "Reply controls", "End voice", "Resume queued messages"]
+        for name in controls {
+            let control = app.buttons[name]
+            XCTAssertTrue(control.isHittable, name)
+            XCTAssertGreaterThanOrEqual(control.frame.minX, app.frame.minX, name)
+            XCTAssertLessThanOrEqual(control.frame.maxX, app.frame.maxX, name)
+            XCTAssertGreaterThanOrEqual(control.frame.width, 44, name)
+        }
+        let voiceTitle = app.staticTexts["Speaking"]
+        XCTAssertTrue(voiceTitle.isHittable)
+        XCTAssertGreaterThanOrEqual(voiceTitle.frame.minX, app.frame.minX)
+        XCTAssertGreaterThanOrEqual(voiceTitle.frame.width, 50, "Speaking status must remain readable.")
+        XCTAssertFalse(app.buttons["Send message"].exists)
+        app.buttons["Reply controls"].tap()
+        XCTAssertTrue(app.buttons["Speak now"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Stop reply"].isHittable)
+        shot("04-reply-menu")
+        app.tap()
+        app.buttons["endVoice"].tap()
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+    }
+
+    @MainActor func testLongDraftKeyboardRotationFlow() throws {
+        continueAfterFailure = false
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        defer { XCUIDevice.shared.orientation = .portrait; app.terminate(); app.launchArguments = [] }
+        _ = try pairFixture()
+        let draft = (1...8).map { "Draft line \($0)." }.joined(separator: "\n")
+        app.textFields["message"].tap()
+        app.textFields["message"].typeText(draft)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        shot("03-long-draft-keyboard")
+        for (orientation, name) in [(UIDeviceOrientation.landscapeLeft, "04-draft-landscape"), (.portrait, "05-draft-portrait-return")] {
+            XCUIDevice.shared.orientation = orientation
+            let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                (self.app.frame.width > self.app.frame.height) == (orientation == .landscapeLeft)
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 5), .completed)
+            shot(name)
+            let send = app.buttons["Send message"]
+            XCTAssertTrue(send.isHittable)
+            XCTAssertGreaterThanOrEqual(send.frame.minY, app.frame.minY)
+            XCTAssertLessThanOrEqual(send.frame.maxY, app.keyboards.firstMatch.frame.minY)
+            XCTAssertTrue(app.buttons["Connection settings"].isHittable)
+        }
+        XCUIDevice.shared.press(.home)
+        app.launch()
+        XCTAssertEqual(app.textFields["message"].value as? String, draft)
+        shot("06-draft-after-background")
+    }
+
+    @MainActor func testTableReadingFlow() throws {
+        continueAfterFailure = false
+        _ = try pairFixture()
+        try control(["tableContent": true])
+        let table = app.scrollViews["messageTable"]
+        func cell(_ value: String) -> XCUIElement {
+            table.staticTexts[value]
+        }
+        XCTAssertTrue(table.waitForExistence(timeout: 10))
+        shot("03-table-leading-columns")
+        if !cell("Project").isHittable { print(app.debugDescription) }
+        XCTAssertTrue(cell("Project").isHittable)
+        XCTAssertTrue(cell("Ready").isHittable)
+        XCTAssertTrue(cell("Voice").isHittable)
+        for value in ["Project", "Status", "Ready", "Native conversation with a longer name that wraps on a phone", "Voice", "Testing"] {
+            XCTAssertGreaterThanOrEqual(cell(value).frame.minY, table.frame.minY)
+            XCTAssertLessThanOrEqual(cell(value).frame.maxY, table.frame.maxY)
+        }
+        table.swipeLeft()
+        XCTAssertTrue(cell("Owner").isHittable)
+        XCTAssertTrue(cell("Kamil").isHittable)
+        for value in ["Owner", "Kamil", "Sam", "Testing"] {
+            XCTAssertGreaterThanOrEqual(cell(value).frame.minY, table.frame.minY)
+            XCTAssertLessThanOrEqual(cell(value).frame.maxY, table.frame.maxY)
+        }
+        shot("04-table-trailing-columns")
+        table.swipeRight()
+        cell("Ready").press(forDuration: 1)
+        let copy = app.menuItems["Copy"].exists ? app.menuItems["Copy"] : app.buttons["Copy"]
+        XCTAssertTrue(copy.waitForExistence(timeout: 5))
+        shot("05-table-selection-menu")
+        copy.tap()
+        let composer = app.textFields["message"]
+        composer.tap(); composer.press(forDuration: 1)
+        let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 5))
+        paste.tap()
+        XCTAssertEqual(composer.value as? String, "Ready")
+        shot("06-table-text-pasted")
+        composer.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 5))
+        XCTAssertFalse(app.buttons["Send message"].isEnabled)
+        app.terminate()
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        defer { app.terminate(); app.launchArguments = [] }
+        app.launch()
+        XCTAssertTrue(table.waitForExistence(timeout: 10))
+        app.scrollViews.firstMatch.swipeDown(velocity: .fast)
+        app.scrollViews.firstMatch.swipeDown(velocity: .fast)
+        shot("07-large-table-leading-column")
+        XCTAssertTrue(cell("Project").isHittable)
+        table.swipeLeft()
+        table.swipeLeft()
+        shot("08-large-table-trailing-column")
+        XCTAssertTrue(cell("Owner").isHittable)
+    }
+
+    @MainActor func testCachedLaunchPerformance() throws {
+        continueAfterFailure = false
+        _ = try pairFixture()
+        try control(["longHistory": true])
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
+        shot("03-cached-transcript-ready")
+        try control(["offline": true])
+        defer { try? control(["offline": false]) }
+        app.terminate()
+        let options = XCTMeasureOptions(); options.iterationCount = 5
+        measure(metrics: [XCTApplicationLaunchMetric(waitUntilResponsive: true)], options: options) {
+            app.launch()
+            XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 5))
+            app.terminate()
+        }
+    }
+
+    @MainActor func testTranscriptScrollPerformance() throws {
+        continueAfterFailure = false
+        _ = try pairFixture()
+        try control(["longHistory": true])
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
+        shot("03-scroll-baseline")
+        var metrics: [XCTMetric] = [XCTOSSignpostMetric.scrollingAndDecelerationMetric,
+            XCTCPUMetric(application: app), XCTMemoryMetric(application: app)]
+        if #available(iOS 26.0, *) { metrics.append(XCTHitchMetric(application: app)) }
+        let options = XCTMeasureOptions(); options.iterationCount = 5
+        measure(metrics: metrics, options: options) {
+            app.scrollViews.firstMatch.swipeDown(velocity: .fast)
+            app.scrollViews.firstMatch.swipeUp(velocity: .fast)
+        }
+        shot("04-scroll-finished")
+    }
+
+    @MainActor func testPastePairingProfileFlow() throws {
+        continueAfterFailure = false
+        _ = try pairFixture()
+        app.buttons["Connection settings"].tap()
+        app.buttons["Update connection"].tap()
+        XCTAssertTrue(app.secureTextFields["connectionProfile"].waitForExistence(timeout: 5))
+        app.buttons["copyPairingCommand"].tap()
+        _ = try copiedCommandProfile(copyToSimulator: true)
+        let field = app.secureTextFields["connectionProfile"]
+        field.tap(); field.press(forDuration: 1)
+        shot("03-paste-menu")
+        let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 5))
+        paste.tap()
+        let allowPaste = app.buttons["Allow Paste"]
+        if allowPaste.waitForExistence(timeout: 2) { allowPaste.tap() }
+        XCTAssertTrue(app.buttons["connect"].isEnabled)
+        shot("04-profile-pasted")
+        if app.keyboards.firstMatch.exists {
+            XCTAssertLessThanOrEqual(app.buttons["connect"].frame.maxY, app.keyboards.firstMatch.frame.minY,
+                                     "The connection action must stay above the keyboard after pasting.")
+        }
+        app.buttons["connect"].tap()
+        XCTAssertTrue(field.waitForNonExistence(timeout: 15))
+        app.buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 5))
+        shot("05-paired-after-paste")
+    }
+
+    @MainActor func testMicrophonePermissionDeniedFlow() throws {
+        continueAfterFailure = false
+        _ = try pairFixture()
+        app.buttons["startVoice"].tap()
+        XCTAssertTrue(app.staticTexts["Allow microphone access in Settings to start voice."].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["startVoice"].isEnabled)
+        XCTAssertFalse(app.buttons["endVoice"].exists)
+        shot("03-microphone-denied")
+        app.textFields["message"].tap()
+        app.textFields["message"].typeText("Text still works when microphone permission is denied.")
+        app.buttons["Send message"].tap()
+        XCTAssertTrue(app.staticTexts["Text still works when microphone permission is denied."].waitForExistence(timeout: 5))
+        shot("04-text-without-microphone")
     }
 }

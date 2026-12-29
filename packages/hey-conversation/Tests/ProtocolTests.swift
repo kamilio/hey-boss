@@ -17,6 +17,78 @@ final class ProtocolTests: XCTestCase {
         let (data, _) = try await URLSession.shared.data(for: request)
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
+    @MainActor func testCancellingLocalRequestKeepsHealthyLANRoute() async throws {
+        _ = try await fixture(["reset": true])
+        let connection = try Connection.profile(await fixtureProfile())
+        let transport = Transport(connection)
+        defer { transport.close() }
+        _ = try await fixture(["deferIdleState": true])
+        let state = Task { try await transport.api(["action": "state"]) }
+        defer { state.cancel() }
+        do {
+            var status = try await fixture()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while status["pendingIdleStates"] as? Int != 1, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertEqual(status["pendingIdleStates"] as? Int, 1)
+            XCTAssertEqual(status["bridgeOpens"] as? Int, 0)
+            state.cancel()
+            switch await state.result {
+            case .success: XCTFail("The cancelled request must not succeed.")
+            case .failure(let error): XCTAssertEqual((error as NSError).code, NSURLErrorCancelled)
+            }
+            let listed = try await transport.api(["action": "list"])
+            XCTAssertNotNil(listed["chats"] as? [Any])
+            XCTAssertEqual(transport.route, "Wi-Fi")
+            _ = try await fixture(["releaseIdleState": true])
+            status = try await fixture()
+            XCTAssertEqual(status["bridgeOpens"] as? Int, 0, "Cancelling a request must not send healthy LAN traffic through the tunnel.")
+        } catch {
+            _ = try? await fixture(["releaseIdleState": true])
+            throw error
+        }
+    }
+    @MainActor func testCancellingTunnelRequestKeepsSiblingStreamAlive() async throws {
+        _ = try await fixture(["reset": true])
+        var connection = try Connection.profile(await fixtureProfile())
+        connection.remote?.local_url = nil
+        let transport = Transport(connection)
+        defer { transport.close() }
+        _ = try await transport.verify()
+        _ = try await fixture(["deferIdleState": true, "deferLifecycle": true])
+        let state = Task { try await transport.api(["action": "state"]) }
+        let listing = Task { try await transport.api(["action": "list"]) }
+        defer { state.cancel(); listing.cancel() }
+        do {
+            var status = try await fixture()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while ((status["pendingIdleStates"] as? Int != 1) || (status["pendingActions"] as? [Any])?.count != 1),
+                  ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertEqual(status["pendingIdleStates"] as? Int, 1)
+            XCTAssertEqual((status["pendingActions"] as? [Any])?.count, 1)
+            let opens = try XCTUnwrap(status["bridgeOpens"] as? Int)
+            state.cancel()
+            switch await state.result {
+            case .success: XCTFail("The cancelled request must not succeed.")
+            case .failure(let error): XCTAssertTrue(error is CancellationError)
+            }
+            _ = try await fixture(["releaseActions": true])
+            let listed = try await listing.value
+            XCTAssertNotNil(listed["chats"] as? [Any], "Cancelling another stream must not abort this reply.")
+            _ = try await fixture(["releaseIdleState": true])
+            let next = try await transport.api(["action": "state"])
+            XCTAssertNotNil(next["chat"] as? String)
+            status = try await fixture()
+            XCTAssertEqual(status["bridgeOpens"] as? Int, opens, "Cancellation must keep the existing tunnel reusable.")
+            XCTAssertEqual(status["tunnels"] as? Int, 1)
+        } catch {
+            _ = try? await fixture(["releaseActions": true, "releaseIdleState": true])
+            throw error
+        }
+    }
     @MainActor func testDelayedNavigationCannotRestoreDisconnectedConversation() async throws {
         for operation in ["list", "open", "new"] {
             _ = try await fixture(["reset": true])
@@ -341,6 +413,78 @@ final class ProtocolTests: XCTestCase {
         _ = try await transport.api(["action": "stop", "chat": chat, "session": session])
         _ = try await fixture(["reset": true])
     }
+    @MainActor func testPendingMicrophoneReceiptPacesRetriesWithCaptureBacklog() async throws {
+        _ = try await fixture(["reset": true])
+        let profile = try await fixtureProfile()
+        let store = ConversationStore()
+        await store.disconnect()
+        await store.connect(profile)
+        store.foreground(false)
+        do {
+            store.startVoice()
+            var deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            var status = try await fixture()
+            while (!store.voiceOn || (status["inputBytes"] as? Int ?? 0) == 0), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            let session = try XCTUnwrap(status["session"] as? String)
+            // Inspect existing capture, without changing it or injecting microphone samples.
+            let audio = try XCTUnwrap(Mirror(reflecting: store).children.first { $0.label == "_audio" }?.value as? VoiceAudio)
+            _ = try await fixture(["offline": true])
+            deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while audio.microphone.queuedBytes < 65536, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertGreaterThanOrEqual(audio.microphone.queuedBytes, 65536, "Actual capture must build the backlog before measuring retries.")
+
+            status = try await fixture(["offline": false, "blockedInput": true])
+            let retriesBefore = status["inputRetries"] as? Int ?? 0
+            // Allow the transport's five-second LAN probe to finish before timing fast retries.
+            deadline = ContinuousClock.now.advanced(by: .seconds(7))
+            repeat {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            } while ((status["inputRetries"] as? Int ?? 0) == retriesBefore || store.transport?.route != "Wi-Fi") && ContinuousClock.now < deadline
+            XCTAssertGreaterThan(status["inputRetries"] as? Int ?? 0, retriesBefore)
+            XCTAssertEqual(store.transport?.route, "Wi-Fi", "Measure backpressure on the actual recovered LAN route, not the slower tunnel.")
+            XCTAssertGreaterThanOrEqual(audio.microphone.queuedBytes, 32768)
+            let blockedBytes = try XCTUnwrap(status["inputBytes"] as? Int)
+            let blockedReceipt = try XCTUnwrap(status["inputAccepted"] as? Int)
+            let pending = try XCTUnwrap((status["playbackRequests"] as? [[String: Int]])?.last?["input"])
+            XCTAssertGreaterThan(pending, blockedReceipt)
+            let baselineRetries = try XCTUnwrap(status["inputRetries"] as? Int)
+            let started = ContinuousClock.now
+            try await Task.sleep(for: .milliseconds(400))
+            status = try await fixture()
+            let elapsed = started.duration(to: ContinuousClock.now).components
+            let seconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+            let retries = (status["inputRetries"] as? Int ?? 0) - baselineRetries
+            XCTAssertLessThanOrEqual(retries, Int(ceil(seconds / 0.065)) + 4,
+                                     "A full detector pipe must not cause unpaced retries of the same PCM packet.")
+            XCTAssertEqual(status["inputBytes"] as? Int, blockedBytes)
+            XCTAssertEqual(status["inputAccepted"] as? Int, blockedReceipt)
+            XCTAssertEqual(status["inputMismatches"] as? Int, 0)
+            print("Blocked microphone receipt: \(retries) retries in \(seconds) seconds.")
+
+            _ = try await fixture(["blockedInput": false])
+            deadline = ContinuousClock.now.advanced(by: .seconds(4))
+            repeat {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            } while ((status["inputAccepted"] as? Int ?? 0) < pending || audio.microphone.queuedBytes >= 32768) && ContinuousClock.now < deadline
+            XCTAssertGreaterThanOrEqual(status["inputAccepted"] as? Int ?? 0, pending)
+            XCTAssertGreaterThan(status["inputBytes"] as? Int ?? 0, blockedBytes)
+            XCTAssertLessThan(audio.microphone.queuedBytes, 32768, "Fully accepted packets must still drain the backlog promptly.")
+            XCTAssertEqual(status["session"] as? String, session)
+            XCTAssertEqual(status["inputMismatches"] as? Int, 0)
+            XCTAssertTrue(store.voiceOn, store.notice)
+        } catch {
+            _ = try? await fixture(["offline": false, "blockedInput": false])
+            await store.disconnect()
+            throw error
+        }
+        await store.disconnect()
+    }
+
     @MainActor func testAcceptedMicrophonePacketRetriesAcrossRouteWithoutDuplication() async throws {
         _ = try await fixture(["reset": true])
         let transport = try await pairedTransport()
@@ -643,8 +787,8 @@ final class ProtocolTests: XCTestCase {
         let original = try XCTUnwrap(requests[..<retryIndex].first { $0["input"] == retried["input"] })
         XCTAssertEqual(retried["generation"], original["generation"])
         XCTAssertGreaterThanOrEqual(retried["played"] ?? -1, original["played"] ?? 0)
-        XCTAssertEqual(retried["received"], retried["played"], "Dropped scheduled audio must restart at the current heard frame")
-        XCTAssertLessThan(retried["received"] ?? 0, original["received"] ?? 0, "Do not replay the stale received cursor with retained microphone PCM")
+        XCTAssertEqual(retried["received"], original["received"], "A lost reply must not discard output that was already buffered")
+        XCTAssertGreaterThan(retried["received"] ?? 0, retried["played"] ?? 0, "The playback reserve should survive a brief retry")
         for request in requests {
             XCTAssertEqual(request["window"], 1500)
             XCTAssertGreaterThanOrEqual(request["received"] ?? -1, request["played"] ?? 0)
@@ -804,7 +948,10 @@ final class ProtocolTests: XCTestCase {
         let rejected = try NativeTunnel(connection: expired)
         defer { rejected.close() }
         do { _ = try await rejected.request(body: body); XCTFail("Expired backend certificate was accepted") }
-        catch { XCTAssertTrue(error.localizedDescription.lowercased().contains("certificate"), error.localizedDescription) }
+        catch {
+            XCTAssertEqual(error.localizedDescription, "Could not verify your Mac’s certificate. Check Hey Boss on your Mac.")
+            XCTAssertEqual((error as? ConversationError)?.retryable, false, "Certificate rejection must not retry microphone capture for two minutes.")
+        }
     }
     func testTruncatedResponsesNeverAcknowledgeMessages() throws {
         let reply = Data("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".utf8)
@@ -818,6 +965,40 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(try HTTPReply.parse(reply)?.1, Data("hello".utf8))
         for headers in ["Content-Length: -1", "Content-Length: 9000000", "Content-Length: 1\r\nContent-Length: 2", "Transfer-Encoding: chunked\r\nContent-Length: 1"] {
             XCTAssertThrowsError(try HTTPReply.parse(Data("HTTP/1.1 200 OK\r\n\(headers)\r\n\r\nx".utf8)))
+        }
+    }
+    func testCompleteHeadersHaveTheSameSizeBoundAsPartialHeaders() throws {
+        let prefix = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nX-Padding: "
+        let boundary = Data((prefix + String(repeating: "x", count: 65536 - prefix.utf8.count - 4) + "\r\n\r\n").utf8)
+        XCTAssertEqual(boundary.count, 65536)
+        XCTAssertEqual(try HTTPReply.parse(boundary)?.0, 200)
+        let oversized = Data((prefix + String(repeating: "x", count: 65536) + "\r\n\r\n").utf8)
+        XCTAssertThrowsError(try HTTPReply.parse(oversized))
+        XCTAssertThrowsError(try HTTPReply.parse(Data(oversized.dropLast(4))))
+    }
+    func testFragmentedBinaryChunksKeepExactPayloadAndWaitForTerminator() throws {
+        let payload = Data((0..<32771).map { UInt8(truncatingIfNeeded: $0 * 73) })
+        var reply = Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".utf8)
+        var offset = 0
+        for size in [1, 17, 8192, 3, 16384, 8174] {
+            reply.append(Data("\(String(size, radix: 16));part=\(offset)\r\n".utf8))
+            reply.append(payload[offset..<offset+size]); reply.append(Data("\r\n".utf8))
+            offset += size
+        }
+        XCTAssertEqual(offset, payload.count)
+        reply.append(Data("0\r\n\r\n".utf8))
+        for fragment in [7, 511, 16384] {
+            var received = Data()
+            for start in stride(from: 0, to: reply.count, by: fragment) {
+                received.append(reply[start..<min(start+fragment, reply.count)])
+                let parsed = try HTTPReply.parse(received)
+                if received.count < reply.count { XCTAssertNil(parsed) }
+                else {
+                    XCTAssertEqual(parsed?.0, 200)
+                    XCTAssertEqual(parsed?.1, payload)
+                    XCTAssertEqual(parsed?.2, true)
+                }
+            }
         }
     }
     func testAudioBackpressureAndMuteDiscardUnsentSamples() throws {
@@ -923,5 +1104,113 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(store.messages.map(\.id), Array(50..<80))
         XCTAssertEqual(store.saved.messages?.last?.text, "History message 80.")
         await store.disconnect()
+    }
+}
+
+extension ProtocolTests {
+    @MainActor func testBufferedPlaybackSurvivesTransientTransportFailure() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport(); transport.close()
+        let store = ConversationStore(); await store.refresh(); store.startVoice()
+        do {
+            var status = try await fixture()
+            var deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            var latest: [String: Int] { (status["playbackRequests"] as? [[String: Int]])?.last ?? [:] }
+            while (!store.voiceOn || (latest["played"] ?? 0) == 0 || (latest["received"] ?? 0) - (latest["played"] ?? 0) < 30000), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            XCTAssertGreaterThan(latest["played"] ?? 0, 0, "Playback must be active before testing the outage.")
+            XCTAssertGreaterThanOrEqual((latest["received"] ?? 0) - (latest["played"] ?? 0), 30000)
+            status = try await fixture(["offline": true])
+            let before = try XCTUnwrap((status["playbackRequests"] as? [[String: Int]])?.last)
+            deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while !store.reconnecting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(store.reconnecting)
+            // No responses arrive for longer than one output buffer; only the existing reserve can play.
+            try await Task.sleep(for: .milliseconds(850))
+            _ = try await fixture(["offline": false])
+            deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            repeat {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            } while (store.reconnecting || (latest["input"] ?? 0) <= (before["input"] ?? 0)) && ContinuousClock.now < deadline
+            let requests = try XCTUnwrap(status["playbackRequests"] as? [[String: Int]])
+            let recovered = try XCTUnwrap(requests.first { ($0["input"] ?? 0) > (before["input"] ?? 0) })
+            XCTAssertGreaterThanOrEqual(recovered["received"] ?? -1, before["received"] ?? 0,
+                                        "An outage must not roll back output already buffered on the iPhone.")
+            XCTAssertGreaterThan(recovered["played"] ?? 0, before["played"] ?? 0,
+                                 "Buffered output must keep reaching playback completion while responses are unavailable.")
+            XCTAssertLessThanOrEqual(recovered["played"] ?? Int.max, recovered["received"] ?? 0)
+            XCTAssertEqual(status["inputMismatches"] as? Int, 0)
+            XCTAssertTrue(store.voiceOn, store.notice)
+            XCTAssertFalse(store.reconnecting)
+        } catch {
+            _ = try? await fixture(["offline": false])
+            await store.disconnect()
+            throw error
+        }
+        await store.disconnect()
+    }
+
+    @MainActor private func waitForCapture(_ audio: VoiceAudio) async throws -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        var lastError = ""
+        // Match the running voice pump's recovery from the asynchronous route change after activation.
+        while audio.microphone.queuedBytes == 0, ContinuousClock.now < deadline {
+            do { _ = try audio.recoverIfNeeded() } catch { lastError = error.localizedDescription }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        guard audio.microphone.queuedBytes > 0 else {
+            XCTFail("Capture did not become active before the lifecycle test: \(lastError)")
+            return false
+        }
+        return true
+    }
+
+    @MainActor private func capturedBytes(_ audio: VoiceAudio) async throws -> Int {
+        let pending = try audio.microphone.take(maxBytes: 32768)
+        try audio.microphone.acknowledge(pending.1)
+        while audio.microphone.queuedBytes > 0 {
+            let packet = try audio.microphone.take(maxBytes: 32768)
+            try audio.microphone.acknowledge(packet.1)
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        return audio.microphone.queuedBytes
+    }
+
+    @MainActor func testStoppingUnusedAudioDoesNotInterruptCurrentCapture() async throws {
+        let unused = VoiceAudio(), current = VoiceAudio()
+        defer { current.stop() }
+        try await current.start()
+        guard try await waitForCapture(current) else { return }
+        let before = try await capturedBytes(current)
+        guard before > 0 else { XCTFail("Current capture did not stay active before stale cleanup."); return }
+
+        // A cancelled permission request can finish after its replacement started.
+        unused.stop()
+        XCTAssertFalse(try current.recoverIfNeeded(), "A stale audio object stopped the current engine.")
+        let after = try await capturedBytes(current)
+        XCTAssertGreaterThan(after, 0,
+                             "Stopping an audio object that never started interrupted current capture.")
+    }
+
+    @MainActor func testStoppingOldAudioAgainDoesNotInterruptReplacementCapture() async throws {
+        let previous = VoiceAudio(), current = VoiceAudio()
+        defer { previous.stop(); current.stop() }
+        try await previous.start()
+        guard try await waitForCapture(previous) else { return }
+        let original = try await capturedBytes(previous)
+        guard original > 0 else { XCTFail("Previous capture did not become active."); return }
+        previous.stop()
+        try await current.start()
+        guard try await waitForCapture(current) else { return }
+        let before = try await capturedBytes(current)
+        guard before > 0 else { XCTFail("Replacement capture did not stay active before stale cleanup."); return }
+
+        previous.stop()
+        XCTAssertFalse(try current.recoverIfNeeded(), "Stopping an old engine twice stopped its replacement.")
+        let after = try await capturedBytes(current)
+        XCTAssertGreaterThan(after, 0,
+                             "A late cleanup from the previous session interrupted replacement capture.")
     }
 }

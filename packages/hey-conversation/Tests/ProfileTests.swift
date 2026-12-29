@@ -1,5 +1,6 @@
 import XCTest
 import Security
+import Network
 @testable import HeyConversation
 
 @MainActor func fixtureProfile() async throws -> String {
@@ -122,6 +123,109 @@ final class ProfileTests: XCTestCase {
                 XCTAssertTrue(try savedCredentialData() == before)
                 XCTAssertTrue(try Connection.identity().publicKey.rawRepresentation == identity)
             }
+        }
+    }
+    @MainActor func testLeadingZeroIPv4UsesNetworkAddressForImportAndReload() throws {
+        let previous = try Connection.load()
+        let previousCache = try? Data(contentsOf: SavedConversation.url)
+        defer {
+            if let previous { try? previous.save() } else { try? Connection.forget() }
+            if let previousCache { try? previousCache.write(to: SavedConversation.url, options: .atomic) }
+            else { try? FileManager.default.removeItem(at: SavedConversation.url) }
+        }
+        let identity = try Connection.identity().publicKey.rawRepresentation
+        for (host, actual) in [("0177.0.0.1", "177.0.0.1"), ("012.20.30.40", "12.20.30.40")] {
+            XCTAssertEqual(IPv4Address(host)?.rawValue, IPv4Address(actual)?.rawValue)
+            var fields = try profile()
+            var connection = try Connection.profile(encoded(fields))
+            fields["bridge_url"] = "wss://\(host)/tunnel"
+            fields["local_url"] = "https://\(host):8443"
+            XCTAssertThrowsError(try Connection.profile(encoded(fields)), host)
+            connection.remote = try JSONDecoder().decode(Connection.Remote.self, from: Data(encoded(fields).utf8))
+            try connection.save()
+            let credential = try savedCredentialData()
+            let chat = "11111111-1111-4111-8111-111111111111"
+            let message = OutboxMessage(chat: chat, text: "Keep while rejecting an ambiguous public address.")
+            var cache = SavedConversation()
+            cache.origin = connection.storageID; cache.chat = chat
+            cache.outbox = [message]; cache.drafts[chat] = "Keep this draft."
+            try cache.save()
+            XCTAssertThrowsError(try Connection.load(), host)
+            let store = ConversationStore()
+            XCTAssertNil(store.transport, host)
+            store.foreground(false)
+            store.transport?.close()
+            let retained = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
+            XCTAssertEqual(retained.origin, cache.origin)
+            XCTAssertEqual(retained.outbox.map(\.id), [message.id])
+            XCTAssertEqual(retained.drafts[chat], "Keep this draft.")
+            XCTAssertTrue(try savedCredentialData() == credential)
+            XCTAssertTrue(try Connection.identity().publicKey.rawRepresentation == identity)
+        }
+        for (host, actual) in [("0172.16.0.1", "172.16.0.1"), ("0010.0.0.1", "10.0.0.1")] {
+            XCTAssertEqual(IPv4Address(host)?.rawValue, IPv4Address(actual)?.rawValue)
+            var fields = try profile()
+            var connection = try Connection.profile(encoded(fields))
+            fields["bridge_url"] = "wss://\(host)/tunnel"
+            fields["local_url"] = "https://\(host):8443"
+            XCTAssertNoThrow(try Connection.profile(encoded(fields)), host)
+            connection.remote = try JSONDecoder().decode(Connection.Remote.self, from: Data(encoded(fields).utf8))
+            try connection.save()
+            XCTAssertNoThrow(try Connection.load(), host)
+        }
+    }
+    @MainActor func testPersistedURLsMustKeepImportSecurityRulesAndSavedMessages() throws {
+        let previous = try Connection.load()
+        let previousCache = try? Data(contentsOf: SavedConversation.url)
+        defer {
+            if let previous { try? previous.save() } else { try? Connection.forget() }
+            if let previousCache { try? previousCache.write(to: SavedConversation.url, options: .atomic) }
+            else { try? FileManager.default.removeItem(at: SavedConversation.url) }
+        }
+        let identity = try Connection.identity().publicKey.rawRepresentation
+        let invalid = [
+            ("bridge_url", "ws://conversation.example/tunnel"),
+            ("bridge_url", "wss://user:password@conversation.example/tunnel"),
+            ("bridge_url", "wss://conversation.example/tunnel?route=secret"),
+            ("bridge_url", "wss://conversation.example/tunnel#fragment"),
+            ("backend_url", "http://backend.internal:4785/"),
+            ("backend_url", "https://user:password@backend.internal:4785/"),
+            ("backend_url", "https://backend.internal:4785/api"),
+            ("backend_url", "https://backend.internal:4785/?mode=1"),
+            ("backend_url", "https://backend.internal:4785/#fragment"),
+            ("local_url", "http://conversation.example:8443"),
+            ("local_url", "https://user:password@conversation.example:8443"),
+            ("local_url", "https://other.example:8443"),
+            ("local_url", "https://conversation.example:443"),
+            ("local_url", "https://conversation.example:8443/api"),
+            ("local_url", "https://conversation.example:8443/?mode=1"),
+            ("local_url", "https://conversation.example:8443/#fragment")
+        ]
+        for (field, value) in invalid {
+            var fields = try profile()
+            var connection = try Connection.profile(encoded(fields))
+            fields[field] = value
+            XCTAssertThrowsError(try Connection.profile(encoded(fields)), field)
+            connection.remote = try JSONDecoder().decode(Connection.Remote.self, from: Data(encoded(fields).utf8))
+            try connection.save() // Simulate stale or malformed credentials from an older build.
+            let credential = try savedCredentialData()
+            let chat = "11111111-1111-4111-8111-111111111111"
+            let message = OutboxMessage(chat: chat, text: "Keep this pending message.")
+            var cache = SavedConversation()
+            cache.origin = connection.storageID; cache.chat = chat
+            cache.outbox = [message]; cache.drafts[chat] = "Keep this draft."
+            try cache.save()
+            XCTAssertThrowsError(try Connection.load(), field + ": " + value)
+            let store = ConversationStore()
+            XCTAssertNil(store.transport, field + ": " + value)
+            store.foreground(false)
+            store.transport?.close()
+            let retained = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
+            XCTAssertEqual(retained.origin, cache.origin)
+            XCTAssertEqual(retained.outbox.map(\.id), [message.id])
+            XCTAssertEqual(retained.drafts[chat], "Keep this draft.")
+            XCTAssertTrue(try savedCredentialData() == credential)
+            XCTAssertTrue(try Connection.identity().publicKey.rawRepresentation == identity)
         }
     }
     @MainActor func testClosedTransportCannotReconnect() async throws {
@@ -321,5 +425,109 @@ final class ProfileTests: XCTestCase {
         XCTAssertEqual(store.saved.outbox.map(\.id), [message.id])
         XCTAssertEqual(store.saved.drafts[chat], "Keep the draft.")
         await store.disconnect()
+    }
+
+    @MainActor func testLegacyOriginCacheMigratesFromBlockedEndpointWithoutLosingDrafts() async throws {
+        _ = try await control(["reset": true])
+        let text = try await fixtureProfile()
+        var blocked = try Connection.profile(text)
+        blocked.origin = URL(string: "https://203.0.113.7")!
+        blocked.remote?.bridge_url = "wss://203.0.113.7/tunnel"
+        blocked.remote?.local_url = "https://203.0.113.7:8443"
+        try blocked.save()
+        let identity = try Connection.identity().publicKey.rawRepresentation
+        let chat = "11111111-1111-4111-8111-111111111111"
+        let message = OutboxMessage(chat: chat, text: "Queued before the relay migration.", error: "Held for test")
+        var saved = SavedConversation()
+        // The first native release persisted the website origin, before storageID was introduced.
+        saved.origin = blocked.origin.absoluteString; saved.chat = chat
+        saved.outbox = [message]; saved.drafts[chat] = "Draft from the earlier native release."
+        try saved.save()
+        let store = ConversationStore()
+        XCTAssertNil(store.transport, "A retired public-IP profile must never create a transport.")
+        XCTAssertThrowsError(try Connection.load())
+        XCTAssertEqual(store.saved.outbox.map(\.id), [message.id])
+        XCTAssertEqual(store.draft, "Draft from the earlier native release.")
+
+        await store.connect(text) // The replacement profile uses only the isolated localhost fixture.
+        XCTAssertTrue(store.connected, store.notice)
+        XCTAssertEqual(store.saved.origin, blocked.storageID)
+        XCTAssertEqual(store.saved.outbox.map(\.id), [message.id])
+        XCTAssertEqual(store.saved.outbox.first?.chat, chat)
+        XCTAssertEqual(store.saved.drafts[chat], "Draft from the earlier native release.")
+        XCTAssertTrue(try Connection.identity().publicKey.rawRepresentation == identity)
+        store.foreground(false)
+        let persisted = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
+        XCTAssertEqual(persisted.outbox.map(\.id), [message.id])
+        XCTAssertEqual(persisted.drafts[chat], "Draft from the earlier native release.")
+        await store.disconnect()
+    }
+
+    @MainActor func testFailedLegacyMigrationCannotLoseDraftsDuringRelayRepair() async throws {
+        #if targetEnvironment(simulator)
+        _ = try await control(["reset": true])
+        let text = try await fixtureProfile()
+        let identity = try Connection.identity().rawRepresentation
+        let previous = try Connection.load()
+        let previousCache = try? Data(contentsOf: SavedConversation.url)
+        let directory = SavedConversation.url.deletingLastPathComponent()
+        let files = FileManager.default
+        let permissions = try XCTUnwrap(try files.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber)
+        defer {
+            XCTAssertNoThrow(try files.setAttributes([.posixPermissions: permissions], ofItemAtPath: directory.path))
+            if let previous { XCTAssertNoThrow(try previous.save()) }
+            else { XCTAssertNoThrow(try Connection.forget()) }
+            if let previousCache { XCTAssertNoThrow(try previousCache.write(to: SavedConversation.url, options: .atomic)) }
+            else if files.fileExists(atPath: SavedConversation.url.path) { XCTAssertNoThrow(try files.removeItem(at: SavedConversation.url)) }
+        }
+
+        var legacy = try Connection.profile(text)
+        legacy.origin = URL(string: "https://203.0.113.7")!
+        legacy.remote?.bridge_url = "wss://203.0.113.7/tunnel"
+        legacy.remote?.local_url = "https://203.0.113.7:8443"
+        try legacy.save()
+        let credential = try savedCredentialData()
+        let chat = "11111111-1111-4111-8111-111111111111"
+        let message = OutboxMessage(chat: chat, text: "Keep the queue through a failed migration.", error: "Held for test")
+        var saved = SavedConversation()
+        saved.origin = legacy.origin.absoluteString; saved.chat = chat
+        saved.outbox = [message]; saved.drafts[chat] = "Keep the draft through a failed migration."
+        try saved.save()
+        let original = try Data(contentsOf: SavedConversation.url)
+
+        // Atomic saves need directory write permission; the existing cache stays readable.
+        try files.setAttributes([.posixPermissions: permissions.intValue & ~0o222], ofItemAtPath: directory.path)
+        do {
+            try saved.save()
+            XCTFail("The simulator allowed an atomic save in a read-only Documents directory; failure was not injected.")
+            return
+        } catch { }
+        XCTAssertEqual(try Data(contentsOf: SavedConversation.url), original)
+
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        XCTAssertNil(store.transport, "The blocked legacy address must never be contacted.")
+        XCTAssertEqual(store.saved.outbox.map(\.id), [message.id])
+        XCTAssertEqual(store.draft, saved.drafts[chat])
+        await store.connect(text) // Only the isolated localhost fixture is contacted.
+        store.foreground(false); store.transport?.close()
+        XCTAssertEqual(try Data(contentsOf: SavedConversation.url), original)
+        XCTAssertEqual(try savedCredentialData(), credential, "Do not replace the credential until its legacy cache identity is durably migrated.")
+        XCTAssertEqual(try Connection.identity().rawRepresentation, identity)
+
+        try files.setAttributes([.posixPermissions: permissions], ofItemAtPath: directory.path)
+        let restored = ConversationStore()
+        defer { restored.foreground(false); restored.transport?.close() }
+        XCTAssertEqual(restored.saved.outbox.map(\.id), [message.id], "Reload after a failed migration and re-pair must retain the same message receipt.")
+        XCTAssertEqual(restored.saved.outbox.first?.chat, chat)
+        XCTAssertEqual(restored.draft, saved.drafts[chat])
+        restored.persist()
+        let disk = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
+        XCTAssertEqual(disk.outbox.map(\.id), [message.id])
+        XCTAssertEqual(disk.drafts[chat], saved.drafts[chat])
+        XCTAssertEqual(try Connection.identity().rawRepresentation, identity)
+        #else
+        throw XCTSkip("Write-failure injection is restricted to the simulator's Documents directory.")
+        #endif
     }
 }

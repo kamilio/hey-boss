@@ -63,18 +63,25 @@ final class NativeTunnel {
         if let core { hc_destroy(core); self.core = nil }
     }
     private func check(_ result: Int32) throws {
-        if result < 0 { throw ConversationError(core.map { String(cString: hc_error($0)) } ?? "Tunnel closed.", retryable: true) }
+        if result < 0 {
+            let message = core.map { String(cString: hc_error($0)) } ?? "Tunnel closed."
+            if message.hasPrefix("TLS: invalid peer certificate:") {
+                throw ConversationError("Could not verify your Mac’s certificate. Check Hey Boss on your Mac.")
+            }
+            throw ConversationError(message, retryable: true)
+        }
     }
-    private func active(until deadline: Date) throws -> UnsafeMutableRawPointer {
+    private func active(until deadline: Date, cancelled: () -> Bool) throws -> UnsafeMutableRawPointer {
         try Task.checkCancellation()
+        if cancelled() { throw CancellationError() }
         if let failure { throw failure }
         guard let core, Date() < deadline else { throw ConversationError("The private tunnel could not reach your Mac.", retryable: true) }
         return core
     }
-    func request(body: Data) async throws -> (Int, Data) {
+    func request(body: Data, cancelled: () -> Bool = { false }) async throws -> (Int, Data) {
         let deadline = Date().addingTimeInterval(15)
-        while !hc_ready(try active(until: deadline)) { try await Task.sleep(for: .milliseconds(10)) }
-        let core = try active(until: deadline)
+        while !hc_ready(try active(until: deadline, cancelled: cancelled)) { try await Task.sleep(for: .milliseconds(10)) }
+        let core = try active(until: deadline, cancelled: cancelled)
         let remote = connection.remote!, backend = URL(string: remote.backend_url)!
         let port = backend.port ?? (backend.scheme == "https" ? 443 : 80)
         var available: UInt32?
@@ -103,7 +110,7 @@ final class NativeTunnel {
         let request = Data(header.utf8) + body
         var written = 0, response = Data()
         while true {
-            let current = try active(until: deadline)
+            let current = try active(until: deadline, cancelled: cancelled)
             guard current == core else { throw ConversationError("Tunnel reconnected.", retryable: true) }
             if written < request.count {
                 let count = request.withUnsafeBytes { raw in hc_write(core, id, raw.bindMemory(to: UInt8.self).baseAddress!.advanced(by: written), request.count - written) }
@@ -134,7 +141,8 @@ enum HTTPReply {
         guard let separator = data.range(of: Data("\r\n\r\n".utf8)) else {
             if data.count > 65536 { throw ConversationError("Invalid response headers.") }; return nil
         }
-        guard let header = String(data: data[..<separator.lowerBound], encoding: .utf8) else { throw ConversationError("Invalid response headers.") }
+        guard separator.upperBound <= 65536,
+              let header = String(data: data[..<separator.lowerBound], encoding: .utf8) else { throw ConversationError("Invalid response headers.") }
         let lines = header.components(separatedBy: "\r\n")
         let statusLine = lines[0].split(separator: " ")
         guard statusLine.count >= 2, statusLine[0] == "HTTP/1.0" || statusLine[0] == "HTTP/1.1",
@@ -150,24 +158,28 @@ enum HTTPReply {
         let reusable = !connection.contains("close") && (statusLine[0] == "HTTP/1.1" || connection.contains("keep-alive"))
         if let encoding = headers["transfer-encoding"] {
             guard encoding.lowercased() == "chunked", headers["content-length"] == nil else { throw ConversationError("Unsupported HTTP framing.") }
-            let body = Data(data[separator.upperBound...])
-            var position = 0, decoded = Data()
+            var position = separator.upperBound
+            var chunks = [Range<Int>]()
             while true {
-                guard let end = body.range(of: Data("\r\n".utf8), in: position..<body.count),
-                      let line = String(data: body[position..<end.lowerBound], encoding: .ascii),
+                guard let end = data.range(of: Data("\r\n".utf8), in: position..<data.count),
+                      let line = String(data: data[position..<end.lowerBound], encoding: .ascii),
                       let size = line.split(separator: ";").first.flatMap({ Int($0, radix: 16) }), size >= 0, size <= 8 * 1024 * 1024 else {
-                    if body.count - position > 128 { throw ConversationError("Invalid HTTP chunk.") }; return nil
+                    if data.count - position > 128 { throw ConversationError("Invalid HTTP chunk.") }; return nil
                 }
                 position = end.upperBound
                 if size == 0 {
-                    guard body.count >= position + 2 else { return nil }
-                    guard body[position..<position+2] == Data("\r\n".utf8) else { throw ConversationError("Unsupported HTTP trailers.") }
-                    guard body.count == position + 2 else { throw ConversationError("Unexpected bytes after HTTP response.") }
+                    guard data.count >= position + 2 else { return nil }
+                    guard data[position..<position+2] == Data("\r\n".utf8) else { throw ConversationError("Unsupported HTTP trailers.") }
+                    guard data.count == position + 2 else { throw ConversationError("Unexpected bytes after HTTP response.") }
+                    // Incomplete reads only inspect framing; copy payload bytes once.
+                    var decoded = Data()
+                    decoded.reserveCapacity(chunks.reduce(0) { $0 + $1.count })
+                    for chunk in chunks { decoded.append(data[chunk]) }
                     return (status, decoded, reusable)
                 }
-                guard body.count >= position + size + 2 else { return nil }
-                guard body[position+size..<position+size+2] == Data("\r\n".utf8) else { throw ConversationError("Invalid HTTP chunk.") }
-                decoded.append(body[position..<position+size]); position += size + 2
+                guard data.count >= position + size + 2 else { return nil }
+                guard data[position+size..<position+size+2] == Data("\r\n".utf8) else { throw ConversationError("Invalid HTTP chunk.") }
+                chunks.append(position..<position+size); position += size + 2
             }
         }
         guard let value = headers["content-length"], let length = Int(value), length >= 0, length <= 8 * 1024 * 1024 else { throw ConversationError("Missing response length.") }

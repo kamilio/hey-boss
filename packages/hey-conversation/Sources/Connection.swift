@@ -83,6 +83,10 @@ struct Connection: Codable {
               remote.ca_certificate.map({ !$0.isEmpty }) ?? true else {
             throw ConversationError("The connection profile has invalid tunnel settings.")
         }
+        return Connection(origin: try validatedOrigin(remote), privateKey: key.rawRepresentation.base64EncodedString(), remote: remote)
+    }
+
+    private static func validatedOrigin(_ remote: Remote) throws -> URL {
         try checkEndpointHost(remote.bridge_url)
         if let local = remote.local_url { try checkEndpointHost(local) }
         guard var bridge = URLComponents(string: remote.bridge_url), bridge.scheme == "wss",
@@ -100,7 +104,7 @@ struct Connection: Codable {
         bridge.scheme = "https"; bridge.host = host.lowercased(); bridge.path = ""
         if bridge.port == 443 { bridge.port = nil }
         guard let origin = bridge.url else { throw ConversationError("The connection profile has an invalid website address.") }
-        return Connection(origin: origin, privateKey: key.rawRepresentation.base64EncodedString(), remote: remote)
+        return origin
     }
 
     private static func ipv4(_ value: String) -> Bool {
@@ -132,8 +136,10 @@ struct Connection: Codable {
         guard !host.isEmpty, !host.contains("%") else { return false }
         var address = in_addr()
         let octets: [UInt8]
-        // inet_aton also recognizes the platform's shortened, octal, hex and integer IPv4 forms.
-        if inet_aton(host, &address) == 1 {
+        // Network treats four-part addresses as decimal, including leading zeroes.
+        if let address = IPv4Address(host) {
+            octets = Array(address.rawValue)
+        } else if inet_aton(host, &address) == 1 {
             octets = withUnsafeBytes(of: address.s_addr) { Array($0) }
         } else if let address = IPv6Address(host) {
             let bytes = Array(address.rawValue)
@@ -156,15 +162,22 @@ struct Connection: Codable {
     static let keychain: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: "local.hey-conversation", kSecAttrAccount as String: "connection"]
     static func load() throws -> Connection? {
+        guard let connection = try storedConnection() else { return nil }
+        if let remote = connection.remote { _ = try validatedOrigin(remote) }
+        else { try checkEndpointHost(connection.origin.absoluteString) }
+        return connection
+    }
+    static func storageID(forSavedOrigin origin: String) throws -> String? {
+        guard let connection = try storedConnection(), connection.origin.absoluteString == origin else { return nil }
+        return connection.storageID
+    }
+    private static func storedConnection() throws -> Connection? {
         var query = keychain; query[kSecReturnData as String] = true
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = item as? Data else { throw ConversationError("Could not open the saved connection.") }
-        let connection = try JSONDecoder().decode(Connection.self, from: data)
-        try checkEndpointHost(connection.remote?.bridge_url ?? connection.origin.absoluteString)
-        if let local = connection.remote?.local_url { try checkEndpointHost(local) }
-        return connection
+        return try JSONDecoder().decode(Connection.self, from: data)
     }
     func save() throws {
         let data = try JSONEncoder().encode(self)
@@ -220,12 +233,15 @@ final class Transport {
     }
     func close() { closed = true; pathMonitor.cancel(); probing?.cancel(); tunnel?.close(); tunnel = nil; session.invalidateAndCancel() }
 
-    private func networkChanged(_ path: NWPath) {
+    func networkChanged(_ path: NWPath) {
         guard !closed, connection.remote != nil else { return }
         networkRevision += 1
         let revision = networkRevision
         probing?.cancel(); probing = nil; checked = .distantPast
-        guard path.status != .satisfied || path.usesInterfaceType(.cellular) else { return }
+        if path.status == .satisfied, !path.usesInterfaceType(.cellular) {
+            startLocalProbe()
+            return
+        }
         local = false; checked = Date()
         // An interface change is not permission to replay an in-flight POST.
         // Cancel it promptly; the voice layer owns acknowledged input retries.
@@ -237,14 +253,32 @@ final class Transport {
         }
     }
 
+    private func startLocalProbe() {
+        guard !closed, connection.remote != nil, let localOrigin = connection.localOrigin, probing == nil else { return }
+        let revision = networkRevision
+        probing = Task {
+            guard !closed, !Task.isCancelled else { return false }
+            var request = URLRequest(url: localOrigin.appendingPathComponent("health")); request.timeoutInterval = 1.2
+            let reachable: Bool
+            if let (data, result) = try? await session.data(for: request), (result as? HTTPURLResponse)?.statusCode == 200,
+               let health = try? JSONSerialization.jsonObject(with: data) as? [String: Any], health["local"] as? Bool == true { reachable = true }
+            else { reachable = false }
+            guard !Task.isCancelled, revision == networkRevision else { return false }
+            local = reachable; checked = Date(); probing = nil
+            if reachable, remoteRequests == 0 { tunnel?.close(); tunnel = nil }
+            return reachable
+        }
+    }
+
     func verify() async throws -> [String: Any] {
         guard !closed else { throw CancellationError() }
         let existing = tunnel
         let active = try existing ?? NativeTunnel(connection: connection)
         do {
-            let response = try await active.request(body: JSONSerialization.data(withJSONObject: ["action": "state"]))
+            let response = try await active.request(body: JSONSerialization.data(withJSONObject: ["action": "state", "format": "markdown"]))
+            let value = try await decoded(response)
+            try Task.checkCancellation()
             guard !closed else { throw CancellationError() }
-            let value = try decoded(response)
             if existing == nil {
                 if connection.localOrigin == nil { tunnel = active; route = "Private tunnel" }
                 else { active.close() }
@@ -257,30 +291,28 @@ final class Transport {
     }
     func api(_ fields: [String: Any]) async throws -> [String: Any] {
         guard !closed else { throw CancellationError() }
+        var fields = fields
+        if fields["action"] as? String == "state" { fields["format"] = "markdown" }
         let body = try JSONSerialization.data(withJSONObject: fields)
         let response: (Int, Data)
-        if connection.remote != nil, let localOrigin = connection.localOrigin, Date().timeIntervalSince(checked) > 5 {
-            if probing == nil {
-                let revision = networkRevision
-                probing = Task {
-                    var request = URLRequest(url: localOrigin.appendingPathComponent("health")); request.timeoutInterval = 1.2
-                    let reachable: Bool
-                    if let (data, result) = try? await session.data(for: request), (result as? HTTPURLResponse)?.statusCode == 200,
-                       let health = try? JSONSerialization.jsonObject(with: data) as? [String: Any], health["local"] as? Bool == true { reachable = true }
-                    else { reachable = false }
-                    guard !Task.isCancelled, revision == networkRevision else { return false }
-                    local = reachable; checked = Date(); probing = nil
-                    if reachable, remoteRequests == 0 { tunnel?.close(); tunnel = nil }
-                    return reachable
-                }
-            }
+        while connection.remote != nil, connection.localOrigin != nil, Date().timeIntervalSince(checked) > 5 {
+            guard !closed else { throw CancellationError() }
+            startLocalProbe()
             // Once remote, a LAN probe must never stall the audio stream.
-            if local { _ = await probing?.value }
+            if !local { break }
+            _ = await probing?.value
+            try Task.checkCancellation()
         }
         guard !closed else { throw CancellationError() }
         if local || connection.remote == nil {
-            do { response = try await direct("/api", body: body, timeout: fields["action"] as? String == "exchange" ? 1.5 : 6); route = "Wi-Fi" }
-            catch { local = false; checked = .distantPast; throw error } // Never replay microphone data or a POST here.
+            do {
+                response = try await direct("/api", body: body, timeout: fields["action"] as? String == "exchange" ? 1.5 : 6)
+                route = local ? "Wi-Fi" : "Private tunnel"
+            }
+            catch {
+                if !Task.isCancelled { local = false; checked = .distantPast }
+                throw error // Never replay microphone data or a POST here.
+            }
         } else {
             if tunnel == nil { tunnel = try NativeTunnel(connection: connection) }
             let active = tunnel!
@@ -290,15 +322,18 @@ final class Transport {
                 // Finish in-flight requests before stopping the tunnel's 100 Hz timer.
                 if local, remoteRequests == 0, tunnel === active { active.close(); tunnel = nil }
             }
-            do { response = try await active.request(body: body); route = "Private tunnel" }
+            do {
+                response = try await active.request(body: body, cancelled: { fields["action"] as? String == "exchange" && self.local })
+                route = local ? "Wi-Fi" : "Private tunnel"
+            }
             catch {
-                if tunnel === active { active.close(); tunnel = nil }
+                if !(error is CancellationError), tunnel === active { active.close(); tunnel = nil }
                 throw error
             }
         }
-        return try decoded(response)
+        return try await decoded(response)
     }
-    private func decoded(_ response: (Int, Data)) throws -> [String: Any] {
+    private nonisolated func decoded(_ response: (Int, Data)) async throws -> [String: Any] {
         guard response.0 != 403 else { throw ConversationError("Your Mac needs a fresh connection profile.") }
         guard response.0 == 200 else { throw ConversationError("Your Mac is unavailable. Trying again…", retryable: true) }
         guard let value = try JSONSerialization.jsonObject(with: response.1) as? [String: Any] else { throw ConversationError("The reply was interrupted.") }

@@ -23,7 +23,10 @@ final class MicrophoneBuffer: @unchecked Sendable {
         guard count > 0 else { return (Data(), sequence) }
         // Copy just the packet, so capture can append without copying the entire backlog.
         let packet = data.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: count) }
-        data.removeFirst(count); sequence += 1; pending = packet
+        data.removeFirst(count)
+        // Data keeps consumed prefixes until its remaining bytes are copied.
+        if data.startIndex > data.count { data = data.subdata(in: data.startIndex..<data.endIndex) }
+        sequence += 1; pending = packet
         return (packet, sequence)
     }
     func acknowledge(_ value: Int) throws {
@@ -108,6 +111,7 @@ final class VoiceAudio {
             received = generation == next ? played : 0; played = received; generation = next
             if !paused { player.play() }
         }
+        player.volume = Float(response["volume"] as? Double ?? 1)
         guard !paused, let encoded = response["pcm"] as? String, let bytes = Data(base64Encoded: encoded), !bytes.isEmpty else { return }
         guard let offset = response["offset"] as? Int, offset == received, bytes.count % 2 == 0,
               let rate = response["rate"] as? Double, rate >= 8000, rate <= 96000 else { throw ConversationError("Playback lost its place. Start voice again.") }
@@ -133,7 +137,6 @@ final class VoiceAudio {
             }
             if let error { throw error }; buffer = converted
         }
-        player.volume = response["volume"] as? Float ?? 1
         let scheduledEpoch = epoch, end = offset + frames
         player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             Task { @MainActor in
@@ -144,7 +147,6 @@ final class VoiceAudio {
         received = end
         if !player.isPlaying { player.play() }
     }
-    func disconnected() { epoch += 1; player.stop(); received = played }
     func stop() {
         microphone.mute(true); epoch += 1; player.stop()
         if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }

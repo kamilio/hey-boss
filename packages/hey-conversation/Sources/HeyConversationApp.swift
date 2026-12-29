@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import QuickLook
 
 // The shared Conversations tokens in src/issues/web/components.css.
 enum ConversationColors {
@@ -55,16 +56,26 @@ struct HeyConversationApp: App {
 struct ConversationView: View {
     @Bindable var store: ConversationStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var profile = ""
     @State private var copiedPairingCommand = false
     @State private var updatingConnection = false
     @State private var pairing: Task<Void, Never>?
+    @State private var downloading: String?
+    @State private var download: Task<Void, Never>?
+    @State private var previewURL: URL?
     @State private var forget = false
     @FocusState private var composerFocused: Bool
+    @FocusState private var profileFocused: Bool
     @State private var atLatestMessage = true
+    @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @ScaledMetric(relativeTo: .body) private var messageSize = 16.0
     @ScaledMetric(relativeTo: .headline) private var titleSize = 17.0
+    private var approvalMinimumHeight: CGFloat {
+        let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(dynamicTypeSize))
+        return max(44, ceil(UIFont.preferredFont(forTextStyle: .footnote, compatibleWith: traits).lineHeight * 2))
+    }
     private var wide: Bool { sizeClass == .regular }
 
     var body: some View {
@@ -92,6 +103,17 @@ struct ConversationView: View {
         .font(.system(size: messageSize))
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.showChats)
         .sheet(isPresented: $store.showSettings) { settings }
+        .quickLookPreview($previewURL)
+        .onChange(of: previewURL) { oldURL, _ in
+            if let oldURL { try? FileManager.default.removeItem(at: oldURL.deletingLastPathComponent()) }
+        }
+        .onChange(of: store.saved.chat) { _, _ in
+            download?.cancel(); previewURL = nil
+        }
+        .onChange(of: store.transport.map { ObjectIdentifier($0) }) { _, _ in
+            download?.cancel(); previewURL = nil
+        }
+        .onDisappear { download?.cancel(); previewURL = nil }
         .task(id: wide) { if wide && store.transport != nil { await store.history() } }
     }
 
@@ -119,11 +141,13 @@ struct ConversationView: View {
                 Text("Connection profile").font(.footnote.weight(.semibold)).padding(.bottom, 8)
                 SecureField("Connection profile", text: $profile, prompt: Text("Paste profile").foregroundStyle(ConversationColors.muted))
                     .font(.system(size: messageSize)).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    .focused($profileFocused)
                     .padding(.horizontal, 12).frame(minHeight: 46)
                     .background(ConversationColors.input, in: RoundedRectangle(cornerRadius: 8))
                     .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ConversationColors.line) }
                     .accessibilityIdentifier("connectionProfile")
                 Button {
+                    profileFocused = false
                     pairing = Task {
                         await store.connect(profile)
                         guard !Task.isCancelled else { return }
@@ -134,21 +158,27 @@ struct ConversationView: View {
                     HStack { if store.busy { ProgressView().tint(.white) }; Text(store.busy ? "Connecting…" : "Connect").fontWeight(.semibold) }
                         .frame(maxWidth: .infinity, minHeight: 44).foregroundStyle(.white)
                         .background(ConversationColors.primary, in: RoundedRectangle(cornerRadius: 9))
-                }.buttonStyle(.plain).disabled(profile.isEmpty || store.busy)
+                }.buttonStyle(ConversationButtonStyle()).disabled(profile.isEmpty || store.busy)
                     .padding(.top, 14).accessibilityIdentifier("connect")
                 if !store.notice.isEmpty { notice(store.notice).padding(.top, 12) }
             }.padding(20).frame(maxWidth: 400)
                 .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
                 .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(ConversationColors.line) }
                 .padding(20).frame(maxWidth: .infinity)
-        }.defaultScrollAnchor(.center, for: .alignment).scrollDismissesKeyboard(.interactively)
+        }.defaultScrollAnchor(.center, for: .alignment)
+            .defaultScrollAnchor(profileFocused || !store.notice.isEmpty ? .bottom : nil, for: .sizeChanges)
+            .scrollDismissesKeyboard(.interactively)
             .font(.system(size: messageSize)).foregroundStyle(ConversationColors.text)
+            .clipped()
     }
 
     private var header: some View {
         HStack(spacing: 4) {
-            Image("Brand").resizable().accessibilityHidden(true).frame(width: 24, height: 24).clipShape(RoundedRectangle(cornerRadius: 6)).padding(.trailing, 4)
-            Text("Conversations").font(.system(size: titleSize, weight: .semibold)).lineLimit(1)
+            Image("Brand").resizable().accessibilityLabel("Conversations").accessibilityHidden(!dynamicTypeSize.isAccessibilitySize)
+                .frame(width: 24, height: 24).clipShape(RoundedRectangle(cornerRadius: 6)).padding(.trailing, 4)
+            if !dynamicTypeSize.isAccessibilitySize {
+                Text("Conversations").font(.system(size: titleSize, weight: .semibold)).lineLimit(1)
+            }
             Spacer(minLength: 0)
             if !wide { icon("Chats", "sidebar.left") { composerFocused = false; store.showChats = true; Task { await store.history() } } }
             icon("New conversation", "square.and.pencil") { composerFocused = false; Task { await store.select(nil) } }.disabled(store.busy || !store.connected)
@@ -159,8 +189,7 @@ struct ConversationView: View {
     }
 
     private var timeline: some View {
-        ScrollViewReader { proxy in
-            VStack(spacing: 0) {
+        VStack(spacing: 0) {
             GeometryReader { geometry in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 16) {
@@ -169,7 +198,7 @@ struct ConversationView: View {
                                 .font(.footnote).frame(maxWidth: .infinity, minHeight: 44)
                                 .disabled(store.busy || !store.connected)
                         }
-                        if store.messages.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && (store.snapshot?.queue?.isEmpty ?? true) && !store.voiceOn && !store.voiceStarting {
+                        if store.messages.isEmpty && store.draft.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && (store.snapshot?.queue?.isEmpty ?? true) && store.snapshot?.approval == nil && !store.voiceOn && !store.voiceStarting && !composerFocused {
                             VStack(spacing: 12) {
                                 Image(systemName: "waveform").font(.system(size: 32)).foregroundStyle(ConversationColors.accent)
                                 Text(store.snapshot?.heading ?? "Start a conversation").font(.system(size: titleSize, weight: .semibold))
@@ -179,22 +208,40 @@ struct ConversationView: View {
                         ForEach(store.messages) { message in
                             HStack(alignment: .top, spacing: 0) {
                                 if message.speaker == "You" { Spacer(minLength: geometry.size.width * 0.16) }
-                                if message.speaker == "You" {
-                                    Text(message.text ?? "").font(.system(size: messageSize)).lineSpacing(4).textSelection(.enabled)
-                                        .padding(.horizontal, 12).padding(.vertical, 9)
-                                        .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
-                                } else {
-                                    ConversationMessage(text: message.text ?? "")
+                                VStack(alignment: .leading, spacing: 8) {
+                                    if let text = message.text, !text.isEmpty {
+                                        if message.speaker == "You" {
+                                            Text(text).font(.system(size: messageSize)).lineSpacing(4).textSelection(.enabled)
+                                                .padding(.horizontal, 12).padding(.vertical, 9)
+                                                .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+                                        } else { ConversationMessage(text: text) }
+                                    }
+                                    if let files = message.files, !files.isEmpty, let chat = store.saved.chat {
+                                        ForEach(files) { file in
+                                            Button { openAttachment(file, chat: chat) } label: {
+                                                HStack(spacing: 10) {
+                                                    ConversationAttachmentLabel(file: file)
+                                                    if downloading == file.id { ProgressView() }
+                                                }.padding(.horizontal, 12).padding(.vertical, 6)
+                                                    .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 9))
+                                            }.buttonStyle(.plain).disabled(download != nil || !store.connected)
+                                                .accessibilityLabel("Open attachment: " + file.name)
+                                                .accessibilityIdentifier("attachment-" + file.id)
+                                        }
+                                    }
                                 }
                                 if message.speaker != "You" { Spacer(minLength: 0) }
                             }.accessibilityElement(children: .contain).accessibilityLabel(message.speaker)
                         }
                         ForEach(store.saved.outbox.filter { item in item.chat == store.saved.chat && !(store.snapshot?.queue?.contains { $0.id.lowercased() == item.id.lowercased() } ?? false) }) { item in
+                          HStack(alignment: .top, spacing: 0) {
+                            Spacer(minLength: geometry.size.width * 0.16)
                             VStack(alignment: .trailing, spacing: 6) {
-                                Text(item.text).font(.system(size: messageSize)).padding(.horizontal, 12).padding(.vertical, 9)
+                                Text(item.text).font(.system(size: messageSize)).lineSpacing(4).padding(.horizontal, 12).padding(.vertical, 9)
                                     .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
                                 Label("Waiting to send", systemImage: "clock").font(.footnote).foregroundStyle(ConversationColors.muted)
-                            }.frame(maxWidth: .infinity, alignment: .trailing)
+                            }
+                          }.frame(maxWidth: .infinity, alignment: .trailing)
                                 .contextMenu {
                                     Button("Remove queued message", systemImage: "trash", role: .destructive) {
                                         Task { await store.removeQueued(item.id, chat: item.chat) }
@@ -203,11 +250,17 @@ struct ConversationView: View {
                                 .id("outbox-\(item.id)")
                         }
                         ForEach(store.snapshot?.queue ?? []) { item in
+                          HStack(alignment: .top, spacing: 0) {
+                            Spacer(minLength: geometry.size.width * 0.16)
                             VStack(alignment: .trailing, spacing: 6) {
-                                Text(item.text).font(.system(size: messageSize)).padding(.horizontal, 12).padding(.vertical, 9)
-                                    .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+                                if !item.text.isEmpty {
+                                    Text(item.text).font(.system(size: messageSize)).lineSpacing(4).padding(.horizontal, 12).padding(.vertical, 9)
+                                        .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+                                }
+                                ForEach(item.files ?? []) { file in ConversationAttachmentLabel(file: file) }
                                 Label(store.snapshot?.queuePaused == true ? "Queued · paused" : "Queued", systemImage: "clock").font(.footnote).foregroundStyle(ConversationColors.muted)
                             }
+                          }
                                 .frame(maxWidth: .infinity, alignment: .trailing)
                                 .contextMenu {
                                     Button("Remove queued message", systemImage: "trash", role: .destructive) {
@@ -216,9 +269,10 @@ struct ConversationView: View {
                                 }
                                 .id("queue-\(item.id)")
                         }
-                        Color.clear.frame(height: 1).id("bottom")
-                    }.padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: 768).frame(maxWidth: .infinity).id("top")
+                        Color.clear.frame(height: store.before == nil ? 1 : 44)
+                    }.padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: 768).frame(maxWidth: .infinity)
                 }.scrollDismissesKeyboard(.interactively)
+                    .scrollPosition($scrollPosition)
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
                     .onScrollPhaseChange { old, phase, context in
                         if phase == .tracking || phase == .interacting { atLatestMessage = false }
@@ -226,34 +280,53 @@ struct ConversationView: View {
                             atLatestMessage = context.geometry.contentSize.height - context.geometry.visibleRect.maxY < 80
                         }
                     }
-                    .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+                    .onAppear { scrollPosition.scrollTo(edge: .bottom) }
                     .onChange(of: geometry.size) { _, _ in
-                        if store.before == nil, atLatestMessage { proxy.scrollTo("bottom", anchor: .bottom) }
+                        if store.before == nil, atLatestMessage { scrollPosition.scrollTo(edge: .bottom) }
                     }
                     .onChange(of: store.messages.count + store.saved.outbox.count + (store.snapshot?.queue?.count ?? 0)) { _, _ in
-                        if store.before == nil, atLatestMessage { proxy.scrollTo("bottom", anchor: .bottom) }
+                        if store.before == nil, atLatestMessage { scrollPosition.scrollTo(edge: .bottom) }
                     }
                     .onChange(of: store.snapshot?.revision) { _, _ in
-                        if store.before == nil, atLatestMessage { proxy.scrollTo("bottom", anchor: .bottom) }
+                        if store.before == nil, atLatestMessage { scrollPosition.scrollTo(edge: .bottom) }
                     }
                     .onChange(of: store.snapshot?.start) { _, _ in
                         if store.before != nil || atLatestMessage {
-                            proxy.scrollTo(store.before == nil ? "bottom" : "top", anchor: store.before == nil ? .bottom : .top)
+                            scrollPosition.scrollTo(edge: store.before == nil ? .bottom : .top)
                         }
                     }
-                    .onChange(of: store.saved.chat) { _, _ in atLatestMessage = true; proxy.scrollTo("bottom", anchor: .bottom) }
+                    .onChange(of: store.saved.chat) { _, _ in atLatestMessage = true; scrollPosition.scrollTo(edge: .bottom) }
                     .overlay(alignment: .bottom) {
                         if store.before != nil || !atLatestMessage {
-                            Button(store.before == nil ? "Back to latest" : "Latest messages") {
+                            Button {
                                 atLatestMessage = true
                                 if store.before != nil { Task { await store.page(before: nil) } }
-                                else { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { proxy.scrollTo("bottom", anchor: .bottom) } }
-                            }.disabled(store.before != nil && (store.busy || !store.connected))
-                                .font(.footnote).padding(12).background(ConversationColors.solid, in: RoundedRectangle(cornerRadius: 9)).padding(8)
+                                else { withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { scrollPosition.scrollTo(edge: .bottom) } }
+                            } label: {
+                                Image(systemName: "arrow.down").font(.system(size: 18, weight: .semibold)).frame(width: 44, height: 44)
+                            }.accessibilityLabel(store.before == nil ? "Back to latest" : "Latest messages")
+                                .disabled(store.before != nil && (store.busy || !store.connected))
+                                .background(ConversationColors.solid, in: Circle()).padding(8)
                         }
                     }
             }.clipped()
-            composer
+            composer.layoutPriority(1)
+        }
+    }
+
+    private func openAttachment(_ file: ConversationAttachment, chat: String) {
+        guard download == nil else { return }
+        downloading = file.id
+        download = Task { @MainActor in
+            let currentTransport = store.transport
+            defer { download = nil; downloading = nil }
+            do {
+                previewURL = try await conversationAttachmentPreview(file, chat: chat, store: store)
+            } catch is CancellationError { }
+            catch {
+                if !Task.isCancelled, store.transport === currentTransport, store.saved.chat == chat {
+                    store.notice = store.friendly(error)
+                }
             }
         }
     }
@@ -261,20 +334,46 @@ struct ConversationView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let approval = store.snapshot?.approval {
-                ScrollView { Text(approval.text).font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.frame(maxHeight: 160)
-                HStack {
-                    Button("Decline") { Task { await store.action("decline", ["text": approval.id]) } }.frame(minHeight: 44)
-                    Spacer()
-                    Button("Allow once") { Task { await store.action("allow", ["text": approval.id]) } }.buttonStyle(.borderedProminent)
-                }
-                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !store.notice.isEmpty { notice(store.notice) }
+                        Text(approval.text).font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }.frame(minHeight: max(44, approvalMinimumHeight), maxHeight: max(160, approvalMinimumHeight))
+                let actions = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout())
+                actions {
+                    Button { Task { await store.action("decline", ["text": approval.id]) } } label: {
+                        Text("Decline").fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, minHeight: 44).contentShape(Rectangle())
+                    }
+                    if !dynamicTypeSize.isAccessibilitySize { Spacer() }
+                    Button { Task { await store.action("allow", ["text": approval.id]) } } label: {
+                        Text("Allow once").fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil)
+                    }.buttonStyle(.borderedProminent).controlSize(.large).tint(ConversationColors.primary).foregroundStyle(.white)
+                }.disabled(store.busy)
+                if store.voiceOn || store.voiceStarting { Divider(); composerControls }
+            } else {
+                if !store.notice.isEmpty { notice(store.notice) }
+                TextField("Message", text: $store.draft, prompt: Text(store.snapshot?.placeholder ?? "Message Hey Boss…").foregroundStyle(ConversationColors.muted), axis: .vertical)
+                    .font(.system(size: messageSize)).lineLimit(1...6).frame(minHeight: 24, alignment: .topLeading).focused($composerFocused).accessibilityIdentifier("message")
+                if store.voiceOn || store.voiceStarting {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 0) { VoiceIndicator(store: store).fixedSize(); composerControls }
+                        VStack(alignment: .leading, spacing: 0) { VoiceIndicator(store: store); composerControls }
+                    }
+                } else { composerControls }
             }
-            if !store.notice.isEmpty { notice(store.notice) }
-            TextField("Message", text: $store.draft, prompt: Text(store.snapshot?.placeholder ?? "Message Hey Boss…").foregroundStyle(ConversationColors.muted), axis: .vertical)
-                .font(.system(size: messageSize)).lineLimit(1...6).frame(minHeight: 24, alignment: .topLeading).focused($composerFocused).accessibilityIdentifier("message")
+        }.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 4)
+            .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
+            .background(ConversationColors.background, in: RoundedRectangle(cornerRadius: 18))
+            .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(composerFocused ? ConversationColors.accent.opacity(0.35) : ConversationColors.line) }
+            .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 6).frame(maxWidth: 768).frame(maxWidth: .infinity)
+    }
+
+    private var composerControls: some View {
             HStack(spacing: 0) {
                 if store.voiceOn || store.voiceStarting {
-                    VoiceIndicator(store: store)
                     Spacer(minLength: 0)
                     icon(store.snapshot?.muted == true ? "Unmute microphone" : "Mute microphone", store.snapshot?.muted == true ? "mic.slash" : "mic") { Task { await store.action("mute") } }
                         .foregroundStyle(store.snapshot?.muted == true ? ConversationColors.danger : ConversationColors.muted).disabled(store.voiceStarting)
@@ -306,22 +405,21 @@ struct ConversationView: View {
                 if !store.voiceOn && store.snapshot?.canCancel == true {
                     icon("Stop reply", "stop") { Task { await store.action("cancel") } }
                 }
-                Button { Task { await store.send() } } label: {
+                if (!store.voiceOn && !store.voiceStarting) || !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                  Button { Task { await store.send() } } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.system(size: 27)).frame(width: 44, height: 44)
                 }.buttonStyle(ConversationButtonStyle()).foregroundStyle(ConversationColors.text)
                     .disabled(store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.saved.chat == nil).accessibilityLabel("Send message")
+                }
             }.foregroundStyle(ConversationColors.muted).padding(.horizontal, -6)
-        }.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 4)
-            .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
-            .background(ConversationColors.background, in: RoundedRectangle(cornerRadius: 18))
-            .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(composerFocused ? ConversationColors.accent.opacity(0.35) : ConversationColors.line) }
-            .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 6).frame(maxWidth: 768).frame(maxWidth: .infinity)
     }
 
     private var history: some View {
         VStack(spacing: 0) {
-            HStack { Text("Chats").font(.system(size: titleSize, weight: .semibold)); Spacer(); if !wide { Button("Done") { store.showChats = false }.frame(minHeight: 44) } }.frame(minHeight: 44).padding(.horizontal, 20)
+            HStack { Text("Chats").font(.system(size: titleSize, weight: .semibold)); Spacer(); if !wide { Button { store.showChats = false } label: { Text("Done").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) } } }.frame(minHeight: 44).padding(.horizontal, 20)
             Button { store.showChats = false; Task { await store.select(nil) } } label: { Label("New chat", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: 44) }.padding(.horizontal, 20)
+                .buttonStyle(ConversationButtonStyle())
+                .disabled(store.busy || !store.connected)
             List {
                 ForEach(store.chats) { chat in
                     Button { store.showChats = false; if chat.id != store.saved.chat { Task { await store.select(chat.id) } } } label: {
@@ -330,7 +428,9 @@ struct ConversationView: View {
                             Spacer(minLength: 4)
                             if chat.id == store.saved.chat { Circle().fill(ConversationColors.accent).frame(width: 6, height: 6) }
                         }
-                    }.listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 8, trailing: 20)).listRowBackground(chat.id == store.saved.chat ? ConversationColors.accentSoft : .clear).listRowSeparator(.hidden)
+                    }.accessibilityIdentifier("chat-\(chat.id)")
+                        .accessibilityAddTraits(chat.id == store.saved.chat ? .isSelected : [])
+                        .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 8, trailing: 20)).listRowBackground(chat.id == store.saved.chat ? ConversationColors.accentSoft : .clear).listRowSeparator(.hidden)
                 }
                 if store.chatNext != nil { Button("More chats") { Task { await store.history(more: true) } }.listRowBackground(Color.clear) }
             }.environment(\.defaultMinListRowHeight, 44).listStyle(.plain).scrollContentBackground(.hidden).refreshable { await store.history() }
@@ -359,7 +459,9 @@ struct ConversationView: View {
                         Text(store.connected ? store.transport?.route ?? "Wi-Fi" : "Reconnecting")
                             .foregroundStyle(ConversationColors.muted).accessibilityIdentifier("connectionRoute")
                     }
-                    Button("Update connection") { profile = ""; copiedPairingCommand = false; updatingConnection = true }
+                    Button { profile = ""; copiedPairingCommand = false; updatingConnection = true } label: {
+                        Text("Update connection").fixedSize(horizontal: false, vertical: true)
+                    }
                         .disabled(store.voiceOn || store.voiceStarting)
                 }.listRowBackground(ConversationColors.solid)
                 Section {
@@ -368,10 +470,11 @@ struct ConversationView: View {
             }.font(.system(size: messageSize)).scrollContentBackground(.hidden).background(ConversationColors.background)
                 .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showSettings = false } } }
-                .confirmationDialog("Disconnect this iPhone?", isPresented: $forget, titleVisibility: .visible) {
+                .alert("Disconnect this iPhone?", isPresented: $forget) {
+                    Button("Cancel", role: .cancel) { }
                     Button("Disconnect", role: .destructive) { Task { await store.disconnect() } }
                 } message: { Text("This removes the saved connection and unsent messages from this iPhone.") }
-        }.presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+        }.presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large]).presentationDragIndicator(.visible)
             .sheet(isPresented: $updatingConnection) {
                 NavigationStack {
                     welcome.background(ConversationColors.background).navigationBarTitleDisplayMode(.inline)

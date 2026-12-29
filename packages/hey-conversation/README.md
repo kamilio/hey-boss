@@ -51,8 +51,9 @@ Voice continues in the background; a call or disconnected headset ends capture.
 
 ## Local checks
 
-`./check.sh` builds the simulator app, runs protocol and UI checks, and records
-the flows. It uses an isolated HTTPS fixture and an actual WireGuard test peer.
-Review its screenshots and sample the recording at 3 fps. Physical-device
+`./check.sh` requires `ffmpeg`, builds the simulator app, and runs protocol and UI
+checks against an isolated HTTPS fixture and an actual WireGuard test peer.
+It retains XCTest screenshots and videos with 3 fps contact sheets in `.build/review`.
+The denied-microphone check runs last; microphone access is restored on exit. Physical-device
 microphone quality, Bluetooth routing, lock-screen audio, and signing still
 need a connected iPhone.

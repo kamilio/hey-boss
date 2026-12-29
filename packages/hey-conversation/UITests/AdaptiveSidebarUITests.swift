@@ -1,0 +1,120 @@
+import XCTest
+import UIKit
+
+extension ConversationUITests {
+    @MainActor func testChatDrawerExposesSelectedConversation() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = []
+        defer { app.terminate() }
+        _ = try pairFixture()
+        let firstID = "chat-11111111-1111-4111-8111-111111111111"
+        let field = app.textFields["message"]
+        let firstDraft = "Draft in the first conversation."
+        let secondDraft = "Draft in the second conversation."
+        field.tap(); field.typeText(firstDraft)
+        app.buttons["New conversation"].tap()
+        let created = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let value = field.value as? String
+            return value == "" || value == "Message Hey Boss…"
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [created], timeout: 5), .completed)
+        field.tap(); field.typeText(secondDraft)
+        app.buttons["Chats"].tap()
+        let first = app.buttons[firstID]
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        let others = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND identifier != %@", "chat-", firstID))
+        XCTAssertTrue(others.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(others.count, 1)
+        let secondID = others.firstMatch.identifier
+
+        for (selectedID, otherID, draft) in [(firstID, secondID, firstDraft), (secondID, firstID, secondDraft)] {
+            app.buttons[selectedID].tap()
+            let switched = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                field.value as? String == draft
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [switched], timeout: 5), .completed)
+            app.buttons["Chats"].tap()
+            let selected = app.buttons[selectedID]
+            XCTAssertTrue(selected.waitForExistence(timeout: 5))
+            shot("selected-chat-\(selectedID == firstID ? "03-first" : "04-second")")
+            XCTAssertTrue(selected.isSelected, "VoiceOver must identify the current conversation as selected.")
+            XCTAssertFalse(app.buttons[otherID].isSelected, "The previous conversation must lose its selected trait.")
+        }
+    }
+
+    @MainActor func testLargePhoneSidebarRotationPreservesDraft() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = []
+        defer { XCUIDevice.shared.orientation = .portrait; app.terminate() }
+        _ = try pairFixture()
+        let message = "Keep this conversation through sidebar rotation."
+        let draft = "First draft line.\nSecond draft line.\nThird draft line."
+        let field = app.textFields["message"]
+        field.tap(); field.typeText(message)
+        app.buttons["Send message"].tap()
+        XCTAssertTrue(app.staticTexts[message].waitForExistence(timeout: 10))
+        field.tap(); field.typeText(draft)
+        app.buttons["Chats"].tap()
+        let row = app.buttons["chat-11111111-1111-4111-8111-111111111111"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        shot("adaptive-sidebar-03-portrait-drawer")
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let landscape = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.app.frame.width > self.app.frame.height && !self.app.buttons["Chats"].exists && row.isHittable && field.isHittable
+        }, object: nil)
+        let expanded = XCTWaiter.wait(for: [landscape], timeout: 5)
+        shot("adaptive-sidebar-04-persistent-landscape")
+        XCTAssertEqual(expanded, .completed, "Run on a large iPhone whose landscape size class displays the persistent sidebar.")
+        XCTAssertEqual(app.buttons.matching(identifier: row.identifier).count, 1)
+        row.tap()
+        XCTAssertEqual(field.value as? String, draft)
+        XCTAssertEqual(app.staticTexts.matching(identifier: message).count, 1)
+
+        field.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        shot("adaptive-sidebar-05-landscape-keyboard")
+        XCTAssertEqual(field.value as? String, draft)
+        XCTAssertTrue(row.isHittable)
+        XCTAssertGreaterThanOrEqual(field.frame.minX, row.frame.maxX)
+        XCTAssertLessThanOrEqual(field.frame.maxY, app.buttons["Send message"].frame.minY)
+        XCTAssertLessThanOrEqual(app.buttons["Send message"].frame.maxY, app.keyboards.firstMatch.frame.minY)
+        XCTAssertTrue(app.buttons["Connection settings"].isHittable)
+
+        XCUIDevice.shared.orientation = .portrait
+        let portrait = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.app.frame.height > self.app.frame.width && self.app.buttons["Chats"].isHittable
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [portrait], timeout: 5), .completed)
+        shot("adaptive-sidebar-06-portrait-return")
+        XCTAssertEqual(field.value as? String, draft)
+        XCTAssertEqual(app.staticTexts.matching(identifier: message).count, 1)
+        XCTAssertLessThanOrEqual(app.buttons["Send message"].frame.maxY, app.keyboards.firstMatch.frame.minY)
+        app.buttons["Chats"].tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.buttons.matching(identifier: row.identifier).count, 1)
+        shot("adaptive-sidebar-07-restored-drawer")
+        row.tap()
+        XCTAssertEqual(field.value as? String, draft)
+        XCTAssertEqual(app.staticTexts.matching(identifier: message).count, 1)
+    }
+
+    @MainActor func testOfflineDrawerDisablesNewChat() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = []
+        defer { try? control(["offline": false]); app.terminate() }
+        _ = try pairFixture()
+        try control(["offline": true])
+        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["New conversation"].isEnabled)
+        app.buttons["Chats"].tap()
+        let newChat = app.buttons["New chat"]
+        XCTAssertTrue(newChat.waitForExistence(timeout: 5))
+        shot("offline-drawer-03-new-chat")
+        XCTAssertFalse(newChat.isEnabled, "The drawer must disable new-chat creation while offline, matching the header.")
+    }
+}

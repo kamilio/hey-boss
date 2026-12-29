@@ -1,0 +1,156 @@
+import XCTest
+import UIKit
+
+extension ConversationUITests {
+    private func approvalFixture(_ fields: [String: Bool] = [:]) throws -> [String: Any] {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
+        request.httpMethod = "POST"
+        request.httpBody = try JSONSerialization.data(withJSONObject: fields)
+        let done = expectation(description: "Local approval fixture")
+        var value: [String: Any]?
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            XCTAssertNil(error)
+            XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+            if let data { value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] }
+            done.fulfill()
+        }.resume()
+        wait(for: [done], timeout: 5)
+        return try XCTUnwrap(value)
+    }
+
+    @MainActor private func approvalControlsRemainAccessible() {
+        for name in ["Decline", "Allow once", "Connection settings"] {
+            let button = app.buttons[name]
+            XCTAssertTrue(button.isHittable, "\(name) must remain reachable while reviewing the command.")
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44, "\(name) needs a full 44-point touch target.")
+            XCTAssertGreaterThanOrEqual(button.frame.minY, app.frame.minY)
+            XCTAssertLessThanOrEqual(button.frame.maxY, app.frame.maxY)
+        }
+    }
+
+    @MainActor func testLongApprovalFlow() throws { try longApprovalFlow(largeText: false) }
+    @MainActor func testLongApprovalLargeTextFlow() throws { try longApprovalFlow(largeText: true) }
+
+    @MainActor func testApprovalArrivingDuringTypingAndVoiceFlow() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        defer {
+            try? control(["longApproval": false])
+            XCUIDevice.shared.orientation = .portrait
+            app.terminate(); app.launchArguments = []
+        }
+        _ = try pairFixture()
+        let draft = "Keep this thought while I decide."
+        app.textFields["message"].tap(); app.textFields["message"].typeText(draft)
+        XCTAssertTrue(app.keyboards.firstMatch.exists)
+        _ = try approvalFixture(["longApproval": true])
+        XCTAssertTrue(app.buttons["Allow once"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.textFields["message"].exists)
+        approvalControlsRemainAccessible()
+        shot("approval-typing-03-decision-replaces-keyboard")
+        app.buttons["Decline"].tap()
+        XCTAssertTrue(app.textFields["message"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.textFields["message"].value as? String, draft)
+        app.buttons["startVoice"].tap()
+        XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 10))
+        _ = try approvalFixture(["longApproval": true])
+        XCTAssertTrue(app.buttons["Allow once"].waitForExistence(timeout: 10))
+        approvalControlsRemainAccessible()
+        XCTAssertTrue(app.buttons["endVoice"].isHittable)
+        shot("approval-voice-04-portrait")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let rotated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in self.app.frame.width > self.app.frame.height }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 5), .completed)
+        approvalControlsRemainAccessible()
+        XCTAssertTrue(app.buttons["endVoice"].isHittable)
+        shot("approval-voice-05-landscape")
+        app.buttons["endVoice"].tap()
+        XCTAssertTrue(app.buttons["endVoice"].waitForNonExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Allow once"].isHittable)
+        app.buttons["Allow once"].tap()
+        XCTAssertTrue(app.textFields["message"].waitForExistence(timeout: 10))
+        XCTAssertEqual(app.textFields["message"].value as? String, draft)
+        shot("approval-voice-06-draft-retained")
+    }
+
+    @MainActor private func longApprovalFlow(largeText: Bool) throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = largeText ? ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] : []
+        defer { try? control(["longApproval": false]); XCUIDevice.shared.orientation = .portrait; app.terminate(); app.launchArguments = [] }
+        _ = try pairFixture()
+        let draft = "Keep my draft while I review."
+        app.textFields["message"].tap(); app.textFields["message"].typeText(draft)
+        app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        let status = try approvalFixture(["longApproval": true])
+        let first = try XCTUnwrap(status["approval"] as? [String: String])
+        let firstID = try XCTUnwrap(first["id"]), text = try XCTUnwrap(first["text"])
+        XCTAssertTrue(app.buttons["Allow once"].waitForExistence(timeout: 10))
+        let content = app.staticTexts.matching(NSPredicate(format: "label == %@", text)).firstMatch
+        XCTAssertTrue(content.exists)
+        let scroller = app.scrollViews.containing(NSPredicate(format: "label == %@", text)).firstMatch
+        XCTAssertTrue(scroller.exists)
+        let traits = UITraitCollection(preferredContentSizeCategory: largeText ? .accessibilityExtraExtraExtraLarge : .large)
+        let lineHeight = UIFont.preferredFont(forTextStyle: .footnote, compatibleWith: traits).lineHeight
+        let minimumViewport = max(44, ceil(lineHeight * 2))
+        shot("approval-03-portrait-start")
+        XCTAssertGreaterThanOrEqual(scroller.frame.intersection(app.frame).height, minimumViewport,
+                                    "Approval details need room for at least two readable lines at the requested text size.")
+        approvalControlsRemainAccessible()
+        XCTAssertGreaterThan(content.frame.height, scroller.frame.height, "The fixture must require scrolling through the full details.")
+        for page in 0..<30 where content.frame.maxY > scroller.frame.maxY + 1 {
+            scroller.swipeUp()
+            if page % 4 == 3 { shot("approval-scroll-\(page + 1)") }
+        }
+        shot("approval-04-portrait-end")
+        XCTAssertLessThanOrEqual(content.frame.maxY, scroller.frame.maxY + 1, "The last line of approval details must be reachable.")
+        XCTAssertTrue(content.label.contains("Review ends here."))
+        approvalControlsRemainAccessible()
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let rotated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in self.app.frame.width > self.app.frame.height }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 5), .completed)
+        shot("approval-05-landscape")
+        XCTAssertGreaterThanOrEqual(scroller.frame.intersection(app.frame).height, minimumViewport,
+                                    "Landscape must not collapse approval details into an unreadable strip.")
+        approvalControlsRemainAccessible()
+        // Rotation can preserve the old scroll offset; review the full landscape viewport again.
+        for _ in 0..<30 where content.frame.minY < scroller.frame.minY - 1 { scroller.swipeDown() }
+        XCTAssertGreaterThanOrEqual(content.frame.minY, scroller.frame.minY - 1,
+                                    "The beginning of approval details must remain reachable in landscape.")
+        XCTAssertGreaterThan(content.frame.maxY, scroller.frame.maxY, "The landscape fixture must require actual scrolling.")
+        for _ in 0..<30 where content.frame.maxY > scroller.frame.maxY + 1 { scroller.swipeUp() }
+        shot("approval-05a-landscape-end")
+        XCTAssertLessThanOrEqual(content.frame.maxY, scroller.frame.maxY + 1,
+                                "The last line of approval details must be reachable in landscape.")
+        XCTAssertGreaterThanOrEqual(content.frame.maxY - lineHeight, scroller.frame.minY,
+                                   "The full final line must fit inside the landscape viewport.")
+        approvalControlsRemainAccessible()
+        XCTAssertFalse(app.textFields["message"].exists, "The saved draft must not squeeze the active decision's reading space.")
+        XCUIDevice.shared.orientation = .portrait
+        let portrait = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in self.app.frame.height > self.app.frame.width }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [portrait], timeout: 5), .completed)
+        app.buttons["Decline"].tap()
+        XCTAssertTrue(app.buttons["Allow once"].waitForNonExistence(timeout: 10))
+        let declined = try XCTUnwrap(approvalFixture()["approvalDecisions"] as? [[String: String]])
+        XCTAssertEqual(declined.map { $0["action"] }, ["decline"])
+        XCTAssertEqual(declined.map { $0["text"] }, [firstID])
+        XCTAssertEqual(app.textFields["message"].value as? String, draft)
+
+        let next = try XCTUnwrap(approvalFixture(["longApproval": true])["approval"] as? [String: String])
+        let secondID = try XCTUnwrap(next["id"])
+        XCTAssertNotEqual(secondID, firstID)
+        XCTAssertTrue(app.buttons["Allow once"].waitForExistence(timeout: 10))
+        shot("approval-06-second-decision")
+        app.buttons["Allow once"].tap()
+        XCTAssertTrue(app.buttons["Allow once"].waitForNonExistence(timeout: 10))
+        let decisions = try XCTUnwrap(approvalFixture()["approvalDecisions"] as? [[String: String]])
+        XCTAssertEqual(decisions.map { $0["action"] }, ["decline", "allow"])
+        XCTAssertEqual(decisions.map { $0["text"] }, [firstID, secondID])
+        XCTAssertEqual(app.textFields["message"].value as? String, draft)
+        shot("approval-07-draft-preserved")
+    }
+}

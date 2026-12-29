@@ -1,0 +1,449 @@
+import XCTest
+import UIKit
+
+extension ConversationUITests {
+    private struct FlowRandom: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17
+            return state
+        }
+    }
+
+    private func randomFixtureState(chat: String? = nil) async throws -> [String: Any] {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/api")!)
+        request.httpMethod = "POST"
+        request.setValue("https://localhost:4788", forHTTPHeaderField: "Origin")
+        request.setValue("Bearer fixture-token", forHTTPHeaderField: "Authorization")
+        var body: [String: Any] = ["action": "state"]
+        body["chat"] = chat
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.timeoutInterval = 5
+        let (data, response) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let value = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(value["status"] as? String, "ok")
+        return value
+    }
+
+    @MainActor private func randomSelectChat(_ chat: String, context: String) async throws {
+        if app.buttons["Chats"].exists { app.buttons["Chats"].tap() }
+        let row = app.buttons["chat-\(chat)"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5), context)
+        row.tap()
+        var selected = try await randomFixtureState()["chat"] as? String
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while selected != chat, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+            selected = try await randomFixtureState()["chat"] as? String
+        }
+        XCTAssertEqual(selected, chat, context)
+    }
+
+    private func randomDelivered(_ text: String, chat: String, context: String) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while true {
+            let state = try await randomFixtureState(chat: chat)
+            let messages = state["messages"] as? [[String: Any]] ?? []
+            let count = messages.filter { $0["speaker"] as? String == "You" && $0["text"] as? String == text }.count
+            if count != 0 || ContinuousClock.now >= deadline {
+                XCTAssertEqual(count, 1, context)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    @MainActor private func randomDraft(_ expected: String, context: String) {
+        let field = app.textFields["message"]
+        let matches = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let actual = field.value as? String ?? ""
+            return actual == expected || (expected.isEmpty && actual == "Message Hey Boss…")
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [matches], timeout: 5), .completed, context)
+    }
+
+    @MainActor private func replaceRandomDraft(_ text: String) throws {
+        let field = app.textFields["message"]
+        field.tap()
+        guard app.keyboards.firstMatch.waitForExistence(timeout: 5) else {
+            XCTFail("The composer did not obtain keyboard focus before replacement.")
+            throw NSError(domain: "RandomizedUITests", code: 1)
+        }
+        let existing = field.value as? String ?? ""
+        if !existing.isEmpty && existing != "Message Hey Boss…" {
+            field.tap()
+            shot("replacement-edit-menu")
+            let selectAll = app.menuItems["Select All"].exists ? app.menuItems["Select All"] : app.buttons["Select All"]
+            guard selectAll.waitForExistence(timeout: 3) else {
+                XCTFail("The native edit menu did not offer Select All: \(app.debugDescription)")
+                throw NSError(domain: "RandomizedUITests", code: 4)
+            }
+            selectAll.tap()
+            field.typeText(XCUIKeyboardKey.delete.rawValue)
+            let cleared = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                let actual = field.value as? String ?? ""
+                return actual.isEmpty || actual == "Message Hey Boss…"
+            }, object: nil)
+            guard XCTWaiter.wait(for: [cleared], timeout: 5) == .completed else {
+                shot("replacement-failed")
+                XCTFail("Deleting existing draft \(existing.debugDescription) left \((field.value as? String ?? "").debugDescription); refusing to append replacement text.")
+                throw NSError(domain: "RandomizedUITests", code: 2)
+            }
+        }
+        field.typeText(text.isEmpty ? XCUIKeyboardKey.delete.rawValue : text)
+        let replaced = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let actual = field.value as? String ?? ""
+            return actual == text || (text.isEmpty && actual == "Message Hey Boss…")
+        }, object: nil)
+        guard XCTWaiter.wait(for: [replaced], timeout: 5) == .completed else {
+            XCTFail("Draft replacement did not match the requested text; refusing to send or continue.")
+            throw NSError(domain: "RandomizedUITests", code: 3)
+        }
+    }
+
+    @MainActor private func randomOnline() {
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.app.buttons["startVoice"].exists && self.app.buttons["startVoice"].isEnabled
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 15), .completed)
+    }
+
+    @MainActor func testRandomizedFlowSeed73() async throws { try await randomizedFlow(seed: 73) }
+    @MainActor func testRandomizedFlowSeed829() async throws { try await randomizedFlow(seed: 829) }
+    @MainActor func testRandomizedFlowSeed912() async throws { try await randomizedFlow(seed: 912) }
+
+    @MainActor func testFailedOfflineChatOpenKeepsDraftAndQueueOwnership() async throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = []
+        defer {
+            try? control(["offline": false, "localDown": false, "lost": false])
+            XCUIDevice.shared.orientation = .portrait
+            app.terminate()
+        }
+        _ = try pairFixture()
+        let initial = try await randomFixtureState()
+        let first = try XCTUnwrap(initial["chat"] as? String)
+        let firstDraft = "First chat draft.\nKeep it here if opening another chat fails."
+        let secondDraft = "Second chat draft.\nKeep this separate from the offline message."
+        let editedDraft = "Edited in the first chat after the failed switch.\nStill unsent."
+        let queued = "This offline message belongs only to the first chat."
+        try replaceRandomDraft(firstDraft)
+        app.buttons["New conversation"].tap()
+        randomDraft("", context: "Create the second chat without moving the first chat's draft.")
+        let created = try await randomFixtureState()
+        let second = try XCTUnwrap(created["chat"] as? String)
+        XCTAssertNotEqual(first, second)
+        try replaceRandomDraft(secondDraft)
+        try await randomSelectChat(first, context: "Prime both history rows before the network fails.")
+        randomDraft(firstDraft, context: "The first chat must own the draft before going offline.")
+
+        try control(["offline": true])
+        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10))
+        try replaceRandomDraft(queued)
+        app.buttons["Send message"].tap()
+        XCTAssertTrue(app.staticTexts["Waiting to send"].waitForExistence(timeout: 10))
+        try replaceRandomDraft(firstDraft)
+        app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
+        shot("offline-open-03-before-switch")
+        app.buttons["Chats"].tap()
+        let target = app.buttons["chat-\(second)"]
+        XCTAssertTrue(target.waitForExistence(timeout: 5), "Use the history already loaded before going offline.")
+        shot("offline-open-04-cached-drawer")
+        target.tap()
+        randomDraft(firstDraft, context: "A failed open must leave the original chat's draft selected.")
+        XCTAssertTrue(app.staticTexts[queued].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Waiting to send"].exists)
+        XCTAssertTrue(app.staticTexts["notice"].waitForExistence(timeout: 10))
+        shot("offline-open-05-failed-switch")
+
+        try replaceRandomDraft(editedDraft)
+        app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
+        XCUIDevice.shared.press(.home); app.terminate(); app.launch()
+        randomDraft(editedDraft, context: "Offline relaunch must keep edits in the original chat after the failed open.")
+        XCTAssertTrue(app.staticTexts[queued].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Waiting to send"].exists)
+        shot("offline-open-06-offline-relaunch")
+        try control(["offline": false, "lost": true])
+        XCTAssertTrue(app.staticTexts["Waiting to send"].waitForNonExistence(timeout: 20))
+        randomOnline()
+        try await randomDelivered(queued, chat: first, context: "Recovery must deliver the original queued text exactly once in its original chat.")
+        let recovered = try await randomFixtureState()
+        XCTAssertEqual(recovered["chat"] as? String, first, "The failed offline open must not become a deferred switch after reconnecting.")
+
+        for (chat, draft, expected) in [(first, editedDraft, [queued]), (second, secondDraft, [String]())] {
+            try await randomSelectChat(chat, context: "Verify each chat after recovery from the failed open.")
+            randomDraft(draft, context: "The failed open and retry must preserve exact per-chat draft contents.")
+            let state = try await randomFixtureState(chat: chat)
+            let messages = try XCTUnwrap(state["messages"] as? [[String: Any]])
+                .filter { $0["speaker"] as? String == "You" }.compactMap { $0["text"] as? String }
+            XCTAssertEqual(messages, expected, "The queued message and unsent drafts must never move to the other chat.")
+            XCTAssertTrue(try XCTUnwrap(state["queue"] as? [[String: Any]]).isEmpty)
+            shot("offline-open-07-final-\(chat == first ? "first" : "second")")
+        }
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
+        request.httpMethod = "POST"; request.httpBody = Data("{}".utf8)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        let status = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let receipts = try XCTUnwrap(status["receiptChats"] as? [String: String])
+        XCTAssertEqual(receipts.count, 1, "The lost reply retry must reuse the one accepted message ID.")
+        let receipt = try XCTUnwrap(receipts.first)
+        XCTAssertNotNil(UUID(uuidString: receipt.key))
+        XCTAssertEqual(receipt.value, first)
+        XCTAssertGreaterThanOrEqual(status["sendAttempts"] as? Int ?? 0, 2, "The test must exercise an accepted send followed by retry.")
+        XCTAssertEqual(status["delivered"] as? Int, 1)
+    }
+
+    @MainActor func testTwoChatDraftAndQueueRecoveryFlow() async throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = []
+        defer {
+            try? control(["offline": false, "localDown": false, "holdQueue": false, "queuePaused": false, "lost": false])
+            XCUIDevice.shared.orientation = .portrait
+            app.terminate()
+        }
+        _ = try pairFixture()
+        let initial = try await randomFixtureState()
+        let first = try XCTUnwrap(initial["chat"] as? String)
+        let firstDraft = "First chat draft.\nKeep this separate from its queued message."
+        let secondDraft = "Second chat draft.\nDo not send this when resuming the queue."
+        let cancelled = "Cancel only the first chat's queued message."
+        let delivered = "Deliver only the second chat's queued message."
+        try replaceRandomDraft(firstDraft)
+        app.buttons["New conversation"].tap()
+        randomDraft("", context: "Creating the second chat must leave the first draft in its chat.")
+        let created = try await randomFixtureState()
+        let second = try XCTUnwrap(created["chat"] as? String)
+        XCTAssertNotEqual(first, second)
+        try replaceRandomDraft(secondDraft)
+        try await randomSelectChat(first, context: "Return to the first chat before going offline.")
+        randomDraft(firstDraft, context: "The first chat's draft must survive navigation.")
+
+        try control(["offline": true])
+        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10))
+        try replaceRandomDraft(cancelled)
+        app.buttons["Send message"].tap()
+        XCTAssertTrue(app.staticTexts["Waiting to send"].waitForExistence(timeout: 10))
+        try replaceRandomDraft(firstDraft)
+        app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
+        shot("two-chat-03-offline-queue-and-draft")
+        XCUIDevice.shared.press(.home); app.terminate(); app.launch()
+        randomDraft(firstDraft, context: "Offline relaunch must retain a draft alongside its pending message.")
+        XCTAssertTrue(app.staticTexts[cancelled].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Waiting to send"].exists)
+        shot("two-chat-04-offline-restored")
+
+        // Lose the first acceptance reply while both chats' server queues stay paused.
+        try control(["offline": false, "holdQueue": true, "queuePaused": true, "lost": true])
+        XCTAssertTrue(app.staticTexts["Queued · paused"].waitForExistence(timeout: 20))
+        randomOnline()
+        try await randomSelectChat(second, context: "The first chat's pending queue must not take over the second chat.")
+        randomDraft(secondDraft, context: "The second draft must survive the first chat's offline recovery.")
+        XCTAssertFalse(app.staticTexts[cancelled].exists)
+        try replaceRandomDraft(delivered)
+        app.buttons["Send message"].tap()
+        XCTAssertTrue(app.staticTexts["Queued · paused"].waitForExistence(timeout: 10))
+        try replaceRandomDraft(secondDraft)
+        app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
+        shot("two-chat-05-second-queue-and-draft")
+        XCUIDevice.shared.press(.home); app.terminate(); app.launch()
+        randomDraft(secondDraft, context: "Relaunch must restore the selected second chat's draft.")
+        randomOnline()
+        XCTAssertTrue(app.staticTexts[delivered].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts[cancelled].exists)
+
+        try await randomSelectChat(first, context: "Remove only the first chat's queued message after relaunch.")
+        randomDraft(firstDraft, context: "Cancellation must leave the first draft intact.")
+        XCTAssertTrue(app.staticTexts[cancelled].waitForExistence(timeout: 10))
+        app.staticTexts[cancelled].press(forDuration: 1)
+        XCTAssertTrue(app.buttons["Remove queued message"].waitForExistence(timeout: 5))
+        shot("two-chat-06-cancel-first-queue")
+        app.buttons["Remove queued message"].tap()
+        XCTAssertTrue(app.staticTexts[cancelled].waitForNonExistence(timeout: 10))
+        randomDraft(firstDraft, context: "Removing queued text must not remove the separate composer draft.")
+
+        try await randomSelectChat(second, context: "Resume only the second chat's queued message.")
+        randomDraft(secondDraft, context: "Resuming the queue must not send or clear the composer draft.")
+        XCTAssertTrue(app.buttons["Resume queued messages"].waitForExistence(timeout: 10))
+        app.buttons["Resume queued messages"].tap()
+        try await randomDelivered(delivered, chat: second, context: "The second queued message must be delivered exactly once.")
+        XCTAssertTrue(app.staticTexts["Queued · paused"].waitForNonExistence(timeout: 10))
+        randomDraft(secondDraft, context: "The second draft remains editable after its queue drains.")
+        shot("two-chat-07-second-queue-resumed")
+        XCUIDevice.shared.press(.home); app.terminate(); app.launch()
+        randomOnline()
+        for (chat, draft, expected) in [(first, firstDraft, [String]()), (second, secondDraft, [delivered])] {
+            try await randomSelectChat(chat, context: "Check final chat ownership after another relaunch.")
+            randomDraft(draft, context: "Each chat must keep its own unsent draft.")
+            let state = try await randomFixtureState(chat: chat)
+            let messages = try XCTUnwrap(state["messages"] as? [[String: Any]])
+                .filter { $0["speaker"] as? String == "You" }.compactMap { $0["text"] as? String }
+            XCTAssertEqual(messages, expected, "Cancellation and retry must not duplicate, resurrect, or move a message between chats.")
+            XCTAssertTrue(try XCTUnwrap(state["queue"] as? [[String: Any]]).isEmpty)
+            XCTAssertFalse(app.staticTexts[cancelled].exists)
+            shot("two-chat-08-final-\(chat == first ? "first" : "second")")
+        }
+    }
+
+    @MainActor func testReplaceRestoredMultilineDraftFlow() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = []
+        defer { XCUIDevice.shared.orientation = .portrait; app.terminate() }
+        _ = try pairFixture()
+        try replaceRandomDraft("Short draft before replacement.")
+        app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
+        try replaceRandomDraft("Another short draft.")
+        randomDraft("Another short draft.", context: "Refocusing a single-line field must still permit complete replacement.")
+        let original = (1...8).map { "Restored draft line \($0)." }.joined(separator: "\n")
+        try replaceRandomDraft(original)
+        shot("replace-03-eight-line-draft")
+        app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let rotated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in self.app.frame.width > self.app.frame.height }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 5), .completed)
+        shot("replace-04-landscape")
+        XCUIDevice.shared.press(.home); app.terminate(); app.launch()
+        randomDraft(original, context: "Relaunch must preserve the entire multiline draft before editing.")
+        shot("replace-05-restored-multiline")
+        try replaceRandomDraft("The replacement is exact.")
+        randomDraft("The replacement is exact.", context: "Replacement must not retain any old line.")
+        shot("replace-06-short-replacement")
+    }
+
+    @MainActor private func randomizedFlow(seed: UInt64) async throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = []
+        _ = try pairFixture()
+        defer {
+            try? control(["offline": false, "localDown": false])
+            XCUIDevice.shared.orientation = .portrait
+            if app.buttons["Done"].exists { app.buttons["Done"].tap() }
+            if app.buttons["endVoice"].exists {
+                app.buttons["endVoice"].tap()
+                _ = app.buttons["startVoice"].waitForExistence(timeout: 10)
+            }
+            app.terminate()
+        }
+        let initial = try await randomFixtureState()
+        var current = try XCTUnwrap(initial["chat"] as? String)
+        var chats = [current], drafts = [String: String](), messages = [String: [String]]()
+        var random = FlowRandom(state: seed)
+        var trace = [Int]()
+        var landscape = false
+
+        for round in 0..<2 {
+            var operations = Array(0..<10)
+            operations.shuffle(using: &random)
+            for operation in operations {
+                trace.append(operation)
+                let context = "Seed \(seed), operations \(trace), chat \(current)"
+                let text = "Seed \(seed), step \(trace.count), message for chat \(chats.firstIndex(of: current)!)."
+                randomDraft(drafts[current] ?? "", context: context)
+                switch operation {
+                case 0:
+                    let edited = (drafts[current] ?? "") + " Edited at step \(trace.count)."
+                    try replaceRandomDraft(edited); drafts[current] = edited
+                case 1:
+                    try replaceRandomDraft(text); drafts[current] = text
+                    app.buttons["Send message"].tap()
+                    drafts[current] = ""; messages[current, default: []].append(text)
+                    // A confirmed bubble can leave the small landscape viewport as its reply arrives.
+                    try await randomDelivered(text, chat: current, context: context)
+                case 2:
+                    let target = chats[Int(random.next() % UInt64(chats.count))]
+                    try await randomSelectChat(target, context: context); current = target
+                    randomDraft(drafts[current] ?? "", context: context)
+                case 3:
+                    // A nonempty old draft makes completion of the new-chat switch observable.
+                    if (drafts[current] ?? "").isEmpty {
+                        let retained = "Keep the draft from step \(trace.count)."
+                        try replaceRandomDraft(retained); drafts[current] = retained
+                    }
+                    app.buttons["New conversation"].tap()
+                    randomDraft("", context: context)
+                    let state = try await randomFixtureState()
+                    let created = try XCTUnwrap(state["chat"] as? String)
+                    XCTAssertFalse(chats.contains(created), context)
+                    current = created; chats.append(created); drafts[created] = ""
+                case 4:
+                    XCUIDevice.shared.press(.home)
+                    app.terminate(); app.launch()
+                    XCTAssertTrue(app.textFields["message"].waitForExistence(timeout: 10), context)
+                    randomOnline()
+                case 5:
+                    landscape.toggle()
+                    XCUIDevice.shared.orientation = landscape ? .landscapeLeft : .portrait
+                    let rotated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                        (self.app.frame.width > self.app.frame.height) == landscape
+                    }, object: nil)
+                    XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 5), .completed, context)
+                    XCTAssertTrue(app.buttons["Connection settings"].isHittable, context)
+                    if !(drafts[current] ?? "").isEmpty { XCTAssertTrue(app.buttons["Send message"].isHittable, context) }
+                    else { XCTAssertTrue(app.buttons["startVoice"].isHittable, context) }
+                    let keyboard = app.keyboards.firstMatch
+                    if keyboard.exists {
+                        XCTAssertLessThanOrEqual(app.buttons["Send message"].frame.maxY, keyboard.frame.minY, context)
+                    }
+                case 6:
+                    app.buttons["Connection settings"].tap()
+                    XCTAssertTrue(app.staticTexts["connectionRoute"].waitForExistence(timeout: 5), context)
+                    app.buttons["Done"].tap()
+                    XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), context)
+                case 7:
+                    try control(["offline": true])
+                    XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10), context)
+                    try replaceRandomDraft(text); drafts[current] = text
+                    app.buttons["Send message"].tap()
+                    drafts[current] = ""; messages[current, default: []].append(text)
+                    XCTAssertTrue(app.staticTexts["Waiting to send"].waitForExistence(timeout: 10), context)
+                    XCUIDevice.shared.press(.home); app.terminate(); app.launch()
+                    XCTAssertTrue(app.staticTexts[text].waitForExistence(timeout: 10), context)
+                    XCTAssertEqual(app.staticTexts.matching(identifier: text).count, 1, context)
+                    shot("random-\(seed)-\(trace.count)-offline-relaunch")
+                    try control(["offline": false, "lost": true])
+                    XCTAssertTrue(app.staticTexts["Waiting to send"].waitForNonExistence(timeout: 20), context)
+                    randomOnline()
+                    try await randomDelivered(text, chat: current, context: context)
+                case 8:
+                    let long = (1...8).map { "Draft \(seed), line \($0), step \(trace.count)." }.joined(separator: "\n")
+                    try replaceRandomDraft(long); drafts[current] = long
+                    XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5), context)
+                    XCTAssertTrue(app.buttons["Send message"].isHittable, context)
+                    app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
+                    XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), context)
+                default:
+                    randomOnline()
+                    app.buttons["startVoice"].tap()
+                    XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 15), context)
+                    XCTAssertTrue(app.staticTexts["Listening"].waitForExistence(timeout: 10), context)
+                    app.buttons["Mute microphone"].tap()
+                    XCTAssertTrue(app.staticTexts["Muted"].waitForExistence(timeout: 5), context)
+                    shot("random-\(seed)-\(trace.count)-muted")
+                    app.buttons["Unmute microphone"].tap()
+                    XCTAssertTrue(app.staticTexts["Listening"].waitForExistence(timeout: 5), context)
+                    app.buttons["endVoice"].tap()
+                    randomOnline()
+                }
+                randomDraft(drafts[current] ?? "", context: context)
+                if trace.count % 3 == 0 { shot("random-\(seed)-\(trace.count)-operation-\(operation)") }
+            }
+            XCTAssertEqual(trace.count, (round + 1) * 10)
+        }
+
+        for chat in chats {
+            try await randomSelectChat(chat, context: "Seed \(seed): revisit each chat's saved draft.")
+            randomDraft(drafts[chat] ?? "", context: "Seed \(seed): retain the draft in its original chat \(chat).")
+            let state = try await randomFixtureState(chat: chat)
+            let received = try XCTUnwrap(state["messages"] as? [[String: Any]])
+                .filter { $0["speaker"] as? String == "You" }.compactMap { $0["text"] as? String }
+            XCTAssertEqual(received, messages[chat] ?? [], "Seed \(seed): messages must arrive exactly once in their original chat \(chat).")
+        }
+        shot("random-\(seed)-complete")
+    }
+}
