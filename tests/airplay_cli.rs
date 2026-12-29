@@ -109,8 +109,23 @@ puts JSON.generate({paired: true, target: ARGV.fetch(1)})
 "##).unwrap();
         fs::set_permissions(&companion, fs::Permissions::from_mode(0o700)).unwrap();
         let listener = UnixListener::bind(root.join("daemon.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(connection) => break connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "private dialog was never requested"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .unwrap();
@@ -144,7 +159,6 @@ puts JSON.generate({paired: true, target: ARGV.fetch(1)})
                 .write_all(&serde_json::to_vec(&response).unwrap())
                 .unwrap();
             drop(stream);
-            listener.set_nonblocking(true).unwrap();
             assert!(
                 listener.accept().is_err(),
                 "must not re-prompt after cancellation"
