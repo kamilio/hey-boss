@@ -104,7 +104,7 @@ impl Exec {
 pub enum Chats {
     /// Project diagrams to an AirPlay TV, enabled separately for each thread.
     Airplay,
-    /// Get or change speech speed for this conversation or the global default.
+    /// Get or change synthesizer settings for this conversation or the global default.
     Speech {
         /// Conversation ID. Defaults to HEY_BOSS_CHAT_ID, then the selected chat.
         #[arg(long, conflicts_with = "global")]
@@ -112,16 +112,10 @@ pub enum Chats {
         /// Get or change the default for conversations without an override.
         #[arg(long)]
         global: bool,
-        /// Playback multiplier, from 0.5 to 2.0 (1 is normal).
-        #[arg(long, conflicts_with_all = ["slower", "faster", "reset"], value_parser = speech_rate)]
-        rate: Option<f64>,
-        /// Reduce the effective speed by 10%.
-        #[arg(long, conflicts_with_all = ["faster", "reset"])]
-        slower: bool,
-        /// Increase the effective speed by 10%.
+        /// Installed voice name or absolute path to a compatible .safetensors voice on the Mac.
         #[arg(long, conflicts_with = "reset")]
-        faster: bool,
-        /// Inherit the global default again; with --global, restore 1.0.
+        voice: Option<String>,
+        /// Inherit the global voice again; with --global, use the model's default voice.
         #[arg(long)]
         reset: bool,
         #[arg(long)]
@@ -199,9 +193,7 @@ impl Chats {
             Self::Speech {
                 thread,
                 global,
-                rate,
-                slower,
-                faster,
+                voice,
                 reset,
                 ..
             } => {
@@ -213,8 +205,7 @@ impl Chats {
                         .or_else(|| std::env::var("HEY_BOSS_CHAT_ID").ok())
                 };
                 json!({"command":"chat_speech", "chat_id":thread, "speech":{
-                    "global":global, "rate":rate,
-                    "adjust":if *slower { Some("slower") } else if *faster { Some("faster") } else { None },
+                    "global":global, "voice":voice,
                     "reset":reset
                 }})
             }
@@ -269,10 +260,21 @@ impl Chats {
                 println!("{result}");
             } else {
                 println!(
-                    "Speech: {}× ({})",
-                    result["rate"],
+                    "Voice: {} ({})",
+                    result["voice"].as_str().unwrap_or(""),
                     result["source"].as_str().unwrap_or("")
                 );
+                println!("Model: {}", result["model"].as_str().unwrap_or(""));
+                if let Some(voices) = result["voices"].as_array() {
+                    println!(
+                        "Installed voices: {}",
+                        voices
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
             }
         } else if let Self::Sessions { json } = self {
             if *json {
@@ -322,12 +324,4 @@ impl Chats {
         }
         Ok(())
     }
-}
-
-fn speech_rate(value: &str) -> Result<f64, String> {
-    value
-        .parse::<f64>()
-        .ok()
-        .filter(|rate| (0.5..=2.0).contains(rate))
-        .ok_or_else(|| "Speech rate must be between 0.5 and 2.0".into())
 }

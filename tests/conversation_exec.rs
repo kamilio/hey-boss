@@ -128,17 +128,17 @@ fn chat_commands_use_the_mac_without_local_fallback_or_queueing() {
         let socket = if companion { &bridge } else { &local };
         for (args, expected, response, stdout, success) in [
             (
-                vec!["speech", "--thread", id, "--slower"],
-                json!({"command":"chat_speech","chat_id":id,"speech":{"global":false,"rate":null,"adjust":"slower","reset":false}}),
-                json!({"status":"ok","rate":0.9,"source":"thread"}),
-                "Speech: 0.9× (thread)\n",
+                vec!["speech", "--thread", id, "--voice", "mary"],
+                json!({"command":"chat_speech","chat_id":id,"speech":{"global":false,"voice":"mary","reset":false}}),
+                json!({"status":"ok","voice":"mary","model":"pocket-tts-english-18m-2026-10","voices":["mary"],"source":"thread"}),
+                "Voice: mary (thread)\nModel: pocket-tts-english-18m-2026-10\nInstalled voices: mary\n",
                 true,
             ),
             (
-                vec!["speech", "--global", "--rate", "1.25"],
-                json!({"command":"chat_speech","chat_id":null,"speech":{"global":true,"rate":1.25,"adjust":null,"reset":false}}),
-                json!({"status":"ok","rate":1.25,"source":"global"}),
-                "Speech: 1.25× (global)\n",
+                vec!["speech", "--global", "--reset"],
+                json!({"command":"chat_speech","chat_id":null,"speech":{"global":true,"voice":null,"reset":true}}),
+                json!({"status":"ok","voice":"mary","model":"pocket-tts-english-18m-2026-10","voices":["mary"],"source":"global"}),
+                "Voice: mary (global)\nModel: pocket-tts-english-18m-2026-10\nInstalled voices: mary\n",
                 true,
             ),
             (
@@ -260,16 +260,12 @@ fn chat_commands_use_the_mac_without_local_fallback_or_queueing() {
 }
 
 #[test]
-fn speech_rejects_invalid_rates_and_conflicting_changes() {
+fn speech_rejects_playback_controls_and_conflicting_changes() {
     for args in [
-        vec!["--rate", "0.49"],
-        vec!["--rate", "2.01"],
-        vec!["--rate", "NaN"],
-        vec!["--rate", "inf"],
-        vec!["--rate", "fast"],
-        vec!["--rate", "1", "--slower"],
-        vec!["--slower", "--faster"],
-        vec!["--reset", "--faster"],
+        vec!["--rate", "1"],
+        vec!["--slower"],
+        vec!["--faster"],
+        vec!["--voice", "mary", "--reset"],
         vec!["--global", "--thread", "some-chat"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_hey-boss"))

@@ -8121,7 +8121,7 @@ func auditSpeechConfiguration(_ path: String) throws {
     try Data(root.path.utf8).write(to: root.appendingPathComponent("hey-boss.state"))
     let first = UUID(), secondID = UUID()
     let chats: [[String:Any]] = [first, secondID].map { ["id":$0.uuidString,"title":"Speech test","workspace":"Sol","updated":0,"generatedTitle":true] }
-    try JSONSerialization.data(withJSONObject: ["selected":first.uuidString,"chats":chats]).write(to: index)
+    try JSONSerialization.data(withJSONObject: ["selected":first.uuidString,"chats":chats,"speechRate":0.7,"speechRates":[first.uuidString:0.5]]).write(to: index)
     for id in [first, secondID] {
         try Data(#"{"messages":[{"speaker":"You","text":"Hello"}]}"#.utf8).write(to: root.appendingPathComponent(id.uuidString + ".json"))
     }
@@ -8161,90 +8161,61 @@ func auditSpeechConfiguration(_ path: String) throws {
         let data = stdout.fileHandleForReading.readDataToEndOfFile()
         return success ? try JSONSerialization.jsonObject(with: data) as! [String:Any] : [:]
     }
-    func rate(_ args: [String], _ expected: Double, inherited: UUID? = nil, source: String? = nil) throws {
+    let model = try ReaderVoice.configuration()
+    let alternate = root.appendingPathComponent("alternate.safetensors")
+    try FileManager.default.copyItem(at: model.directory.appendingPathComponent(model.voice + ".safetensors"), to: alternate)
+    func voice(_ args: [String], _ expected: String, inherited: UUID? = nil, source: String? = nil) throws {
         let result = try run(args, inherited: inherited)
-        precondition(abs((result["rate"] as! Double) - expected) < 0.00001, String(describing: result))
+        precondition(result["voice"] as? String == expected, String(describing: result))
+        precondition(result["model"] as? String == model.name)
+        precondition(result["rate"] == nil && result["default_rate"] == nil)
+        precondition((result["voices"] as! [String]).contains(model.voice))
         if let source { precondition(result["source"] as? String == source) }
     }
-    try rate([], 1, source: "global")
-    try rate(["--slower"], 0.9, inherited: first, source: "thread")
+    try voice([], model.voice, source: "global")
+    try voice(["--voice", model.voice], model.voice, inherited: first, source: "thread")
     let second = try sessions.select(secondID)
-    precondition(secondID != first)
-    try rate(["--global", "--rate", "1.25"], 1.25, inherited: first)
-    try rate([], 1.25, source: "global")
-    try rate([], 0.9, inherited: first, source: "thread")
-    precondition(chat.effectiveSpeechRate(first) == 0.9 && second.effectiveSpeechRate(secondID) == 1.25)
-    try rate(["--thread", secondID.uuidString, "--rate", "0.75"], 0.75, inherited: first)
-    try rate(["--faster"], 0.99, inherited: first)
+    try voice(["--global", "--voice", alternate.path], alternate.path, inherited: first)
+    try voice([], alternate.path, source: "global")
+    try voice([], model.voice, inherited: first, source: "thread")
+    precondition(chat.effectiveSpeechVoice(first) == model.voice && second.effectiveSpeechVoice(secondID) == alternate.path)
+    try voice(["--thread", secondID.uuidString, "--voice", model.voice], model.voice, inherited: first)
     precondition(sessions.close())
     chat = VoiceConversation(cli: cli.path, saveURL: index)
     sessions = VoiceConversation.Sessions(chat)
-    try rate([], 0.75)
-    try rate([], 0.99, inherited: first)
-    try rate(["--reset"], 1.25, source: "global")
-    try rate(["--global", "--reset"], 1)
-    try rate([], 1)
-    try rate(["--rate", "0.5"], 0.5)
-    try rate(["--slower"], 0.5)
-    try rate(["--rate", "2"], 2)
-    try rate(["--faster"], 2)
+    try voice([], model.voice)
+    try voice([], model.voice, inherited: first)
+    try voice(["--reset"], alternate.path, source: "global")
+    try voice(["--global", "--reset"], model.voice)
+    try voice([], model.voice)
+    let persisted = try JSONSerialization.jsonObject(with: Data(contentsOf: index)) as! [String:Any]
+    precondition(persisted["speechRate"] == nil && persisted["speechRates"] == nil)
     let before = try Data(contentsOf: index)
-    _ = try run(["--thread", UUID().uuidString, "--rate", "1"], success: false)
-    _ = try run(["--rate", "0"], success: false)
-    _ = try run(["--rate", "NaN"], success: false)
+    for args in [["--thread", UUID().uuidString, "--voice", model.voice], ["--voice", "missing"], ["--voice", "../model"],
+                 ["--voice", root.appendingPathComponent("missing.safetensors").path], ["--rate", "1"], ["--slower"], ["--faster"]] {
+        _ = try run(args, success: false)
+    }
     let after = try Data(contentsOf: index)
     precondition(after == before)
-    for speech: [String:Any] in [["rate":3], ["rate":1,"reset":true], ["adjust":"invalid"]] {
-        let request = try JSONDecoder().decode(Request.self, from: JSONSerialization.data(withJSONObject: ["command":"chat_speech","sync":false,"speech":speech]))
-        do { _ = try chat.configureSpeech(request); preconditionFailure("Accepted invalid speech settings") } catch {}
-    }
+    let invalid = try JSONDecoder().decode(Request.self, from: JSONSerialization.data(withJSONObject: ["command":"chat_speech","sync":false,"speech":["voice":model.voice,"reset":true]]))
+    do { _ = try chat.configureSpeech(invalid); preconditionFailure("Accepted conflicting speech settings") } catch {}
     // A failed save must leave the effective setting unchanged.
     try FileManager.default.removeItem(at: index)
     try FileManager.default.createDirectory(at: index, withIntermediateDirectories: false)
-    _ = try run(["--rate", "0.8"], success: false)
-    precondition(chat.effectiveSpeechRate(secondID) == 2)
+    _ = try run(["--voice", alternate.path], success: false)
+    precondition(chat.effectiveSpeechVoice(secondID) == nil)
     try FileManager.default.removeItem(at: index)
     precondition(sessions.close())
 
-    // Exercise streamed PCM at both limits, including a final chunk shorter than lookahead.
-    let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
-    for speed in [0.5, 0.75, 0.9, 1.1, 1.25, 1.5, 1.95, 2.0] {
-        let tempo = try SpeechTempo(format: format, rate: speed)
-        var output: [Float] = []
-        func collect(_ buffers: [AVAudioPCMBuffer]) {
-            for b in buffers { output += Array(UnsafeBufferPointer(start: b.floatChannelData![0], count: Int(b.frameLength))) }
-        }
-        for start in stride(from: 0, to: 48000, by: 3000) {
-            let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 3000)!
-            buffer.frameLength = 3000
-            for i in 0..<3000 { buffer.floatChannelData![0][i] = Float(sin(Double(start+i) * 2 * .pi * 440 / 24000)) }
-            collect(try tempo.append(buffer))
-        }
-        precondition(!output.isEmpty, "Speech must stream before the final chunk")
-        collect(try tempo.finish())
-        precondition(output.count == Int(48000 / speed))
-        let middle = Array(output.dropFirst(4000).dropLast(4000))
-        let crossings = zip(middle, middle.dropFirst()).filter { $0 <= 0 && $1 > 0 }.count
-        let frequency = Double(crossings) * 24000 / Double(middle.count)
-        precondition(abs(frequency - 440) < 8, "Speech pitch changed: \(frequency) at \(speed)")
-        precondition(middle.filter { abs($0) < 0.00001 }.count < middle.count / 50, "Streaming audio has gaps")
-        let short = try SpeechTempo(format: format, rate: speed)
-        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1000)!
-        buffer.frameLength = 1000
-        memset(buffer.floatChannelData![0], 0, 4000)
-        let pending = try short.append(buffer), final = try short.finish()
-        precondition(pending.isEmpty)
-        precondition(final.reduce(0) { $0 + Int($1.frameLength) } == Int(1000 / speed))
-    }
-    // Exercise the actual fallback synthesizer, passage queue and phone PCM transport.
+    // Exercise the real synthesizer and replace prefetched speech when the voice changes.
     let audio = ReviewAudio()
     audio.phoneSession = UUID()
     defer { audio.stop() }
-    func spokenFrames(_ rate: Double) throws -> Int {
+    func speak(_ voice: String) throws {
         var finished = false, generation = 0, frames = 0
         audio.failed = { preconditionFailure($0) }
-        let phrase = "This speech keeps its natural pitch."
-        audio.speak(phrase, rate: rate, following: [(phrase, false)], highlight: { _ in }, finished: { finished = true })
+        let phrase = "This speech comes directly from the synthesizer."
+        audio.speak(phrase, voice: voice, following: [(phrase, false)], highlight: { _ in }, finished: { finished = true })
         let deadline = Date().addingTimeInterval(30)
         while !finished && Date() < deadline {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
@@ -8254,16 +8225,25 @@ func auditSpeechConfiguration(_ path: String) throws {
             generation = response["generation"] as! Int
             if let pcm = response["pcm"] as? String {
                 precondition(response["offset"] as? Int == frames)
+                precondition(response["rate"] as? Int == 24000)
                 frames += Data(base64Encoded: pcm)!.count / 2
             }
         }
         precondition(finished && frames > 0, "Speech did not reach the phone")
-        return frames
+        precondition(audio.readerVoice?.auditVoice == voice, "The synthesizer did not use the configured voice")
     }
-    try rate(["--rate", "1"], 1)
-    let normal = try spokenFrames(chat.effectiveSpeechRate(secondID))
-    try rate(["--rate", "0.8"], 0.8)
-    let slow = try spokenFrames(chat.effectiveSpeechRate(secondID))
-    precondition(abs(Double(slow) / Double(normal) - 1.25) < 0.02)
-    print("speech: CLI transport, thread inheritance, global defaults, restart, validation, save rollback, streaming duration, pitch and phone synthesis passed")
+    try voice(["--voice", model.voice], model.voice)
+    try speak(chat.effectiveSpeechVoice(secondID)!)
+    try voice(["--voice", alternate.path], alternate.path)
+    try speak(chat.effectiveSpeechVoice(secondID)!)
+    // A broken explicitly selected voice must report failure, not use a different voice.
+    try Data().write(to: alternate)
+    audio.prepareVoice(model.voice)
+    var failure = false
+    audio.failed = { _ in failure = true }
+    audio.speak("This must fail.", voice: alternate.path, highlight: { _ in }, finished: { preconditionFailure("Broken voice was silently replaced") })
+    let deadline = Date().addingTimeInterval(30)
+    while !failure && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    precondition(failure)
+    print("speech: native voice selection, CLI scopes, restart, validation, legacy speed removal, save rollback, prefetch replacement and real phone synthesis passed")
 }
