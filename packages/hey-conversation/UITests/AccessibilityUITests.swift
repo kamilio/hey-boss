@@ -50,7 +50,7 @@ extension ConversationUITests {
         for _ in 0..<3 where !disconnect.isHittable { app.swipeUp() }
         XCTAssertTrue(disconnect.isHittable)
         disconnect.tap()
-        let alert = app.alerts["Disconnect this iPhone?"]
+        let alert = app.sheets.firstMatch
         XCTAssertTrue(alert.waitForExistence(timeout: 5))
         let body = alert.staticTexts["This removes the saved connection and unsent messages from this iPhone."]
         XCTAssertTrue(body.exists)
@@ -67,6 +67,66 @@ extension ConversationUITests {
         XCTAssertTrue(app.buttons["startVoice"].isEnabled)
         XCTAssertEqual(messageField.value as? String, draft)
         shot("disconnect-large-05-preserved-draft")
+    }
+
+    @MainActor func testLargeTextLandscapeDisconnectCancellationPreservesDraft() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        defer { app.terminate(); app.launchArguments = []; XCUIDevice.shared.orientation = .portrait }
+        _ = try pairFixture()
+        let draft = "Keep this landscape draft."
+        messageField.tap(); messageField.typeText(draft)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let rotated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.app.frame.width > self.app.frame.height && self.app.keyboards.firstMatch.exists
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 5), .completed)
+        app.buttons["Connection settings"].tap()
+        let disconnect = app.buttons["Disconnect this iPhone"]
+        for _ in 0..<4 where !disconnect.isHittable { app.swipeUp() }
+        XCTAssertTrue(disconnect.isHittable)
+        disconnect.tap()
+        let alert = app.sheets.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        let title = alert.staticTexts["Disconnect?"]
+        let confirm = alert.buttons["Disconnect"]
+        let cancel = alert.buttons["Cancel"]
+        let body = alert.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "unsent")).firstMatch
+        shot("disconnect-large-landscape-03-alert")
+        XCTAssertTrue(title.exists)
+        XCTAssertTrue(body.exists)
+        XCTAssertTrue(confirm.isHittable)
+        XCTAssertTrue(cancel.isHittable)
+        for action in [confirm, cancel] {
+            XCTAssertFalse(title.frame.intersects(action.frame), "The alert title must not overlap either action.")
+        }
+        XCTAssertGreaterThan(body.frame.height, 0)
+        var startVisible = false, endVisible = false
+        let scroll = alert.scrollViews.firstMatch
+        for _ in 0..<12 {
+            let actionTop = min(confirm.frame.minY, cancel.frame.minY)
+            let readingTop = max(alert.frame.minY, title.frame.maxY)
+            var viewport = CGRect(x: alert.frame.minX, y: readingTop,
+                                  width: alert.frame.width, height: max(0, actionTop - readingTop))
+            if scroll.exists { viewport = viewport.intersection(scroll.frame) }
+            let frame = body.frame
+            startVisible = startVisible || (frame.minY >= viewport.minY - 1 && frame.minY < viewport.maxY)
+            endVisible = endVisible || (frame.maxY <= viewport.maxY + 1 && frame.maxY > viewport.minY)
+            if startVisible && endVisible { break }
+            if scroll.exists { scroll.swipeUp() } else { body.swipeUp() }
+        }
+        shot("disconnect-large-landscape-04-scrolled-alert")
+        XCTAssertTrue(startVisible, "The beginning of the warning must be readable above the actions.")
+        XCTAssertTrue(endVisible, "Native scrolling must reveal the end of the warning above the actions.")
+        cancel.tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        app.buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["startVoice"].isEnabled)
+        XCTAssertEqual(messageField.value as? String, draft)
+        shot("disconnect-large-landscape-05-preserved-draft")
     }
 
     @MainActor private func accessibilityCheckpoint(_ name: String) {
