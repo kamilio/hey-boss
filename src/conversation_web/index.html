@@ -20,6 +20,7 @@
   <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></symbol>
   <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></symbol>
+  <symbol id="i-collapse" viewBox="0 0 24 24"><path d="M4 9h5V4M15 4v5h5M20 15h-5v5M9 20v-5H4"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-attach" viewBox="0 0 24 24"><path d="m8 13 7-7a3 3 0 0 1 4 4l-9 9a5 5 0 0 1-7-7l10-10M6 15l9-9"/></symbol>
   <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
@@ -36,6 +37,7 @@
   </div>
   <button class="icon-button" id="history" title="Chat history" aria-label="Chats" aria-controls="chats" aria-expanded="false"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="M9 4v16"/></svg></button>
   <button class="icon-button" id="fresh" title="New conversation" aria-label="New conversation"><svg viewBox="0 0 24 24"><path d="M13 5H6a3 3 0 0 0-3 3v10a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-7M11 15l1-4 8-8 3 3-8 8z"/></svg></button>
+  <button class="icon-button" id="maximize" title="Maximize conversation" aria-label="Maximize conversation" aria-controls="presentation" aria-expanded="false"><svg><use href="#i-expand"/></svg></button>
   <button class="icon-button" id="settings" title="Conversation settings" aria-label="Conversation settings"><svg viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="4"/></svg></button>
 <button type="button" class="icon-button" hidden id="pocket" aria-label="Pocket mode" title="Pocket mode"><svg><use href="#i-lock"/></svg></button>
 </div></header>
@@ -60,6 +62,16 @@
   <button class="button" id="more" hidden>More chats</button>
 </dialog>
 <div id="conversation">
+<section id="presentation" aria-label="Live conversation" hidden>
+  <div id="presentationContent">
+    <section id="presentationMedia" aria-labelledby="presentationTitle" hidden>
+      <div class="bar"><div><span id="presentationKind"></span><h2 id="presentationTitle"></h2></div><button class="button" id="presentationFit">Fit</button><button class="icon-button" id="hidePresentationMedia" aria-label="Hide media" title="Hide media"><svg><use href="#i-close"/></svg></button></div>
+      <div id="presentationStage" tabindex="0" aria-label="Diagram"><div id="presentationPaper"><img id="presentationImage" alt=""><button class="button" id="presentationRetry" hidden>Image unavailable · retry</button></div></div>
+    </section>
+    <section id="presentationReply" aria-label="Live reply" tabindex="0"><article class="markdown" id="liveReply"></article><p id="presentationStatus" role="status"></p></section>
+  </div>
+  <div id="spokenCaption" aria-label="Currently reading"><div id="spokenLine"><span id="spokenText"></span></div></div>
+</section>
 <main id="timeline">
   <div id="empty" hidden><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 14v4m5-9v14m5-20v26m6-22v18m5-14v10m5-8v6"/></svg><h1></h1><p></p></div>
   <button class="button" id="earlier" hidden>Earlier messages</button><div id="messages"></div><section id="outbox" aria-label="Queued messages"></section>

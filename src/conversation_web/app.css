@@ -11,6 +11,57 @@ body { height: 100dvh; display: flex; flex-direction: column; padding: env(safe-
 @media (max-width: 360px) { .conversation-bar { gap: 6px; padding-inline: 8px } }
 #workspace { display: flex; flex: 1; min-height: 0 }
 #conversation { display: flex; flex-direction: column; flex: 1; min-width: 0; overflow: hidden }
+#presentation { flex: 1; min-height: 0; padding: 16px 20px 0; display: flex; flex-direction: column; gap: 12px }
+#presentation[hidden], body.maximized #timeline { display: none }
+#presentationContent { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 3fr) minmax(240px, 2fr); gap: 16px }
+#presentationContent:has(#presentationMedia[hidden]) { grid-template-columns: minmax(0, 1fr) }
+#presentationMedia { min-width: 0; min-height: 0; display: flex; flex-direction: column; border: 1px solid #5c6182; border-radius: 24px; padding: 8px; background: #1c1f29; color: #f0f0f0; overflow: hidden }
+#presentationMedia[hidden] { display: none }
+#presentationMedia .bar { flex: none; min-height: 48px; padding: 0 0 6px 8px }
+#presentationMedia .bar > div { flex: 1; min-width: 0 }
+#presentationKind { display: block; color: #a2afc1; font-size: 10px; font-weight: 700; line-height: 14px }
+#presentationTitle { margin: 0; font-size: 15px; font-weight: 600; line-height: 21px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+#presentationMedia button { flex: none; min-height: 44px; color: inherit; background: transparent }
+#presentationMedia .icon-button { width: 44px; height: 44px }
+#presentationFit { padding-inline: 10px; font-size: 12px }
+#presentationStage { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; border-radius: 16px; background: white; color: #20242d }
+#presentationPaper { display: grid; place-items: center; min-width: 100%; min-height: 100%; width: max-content; padding: 16px }
+#presentationImage { display: block; max-width: none; flex: none }
+#presentationImage:not([src]) { display: none }
+#presentationMedia #presentationRetry { color: #20242d }
+#presentationReply { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 12px 16px; border-radius: 18px; background: var(--surface); border: 1px solid var(--line) }
+#liveReply { max-width: 48rem; margin: 0 auto; white-space: pre-wrap }
+#liveReply[data-html] { white-space: normal }
+#liveReply p { color: inherit }
+#liveReply pre { white-space: pre-wrap; overflow-wrap: anywhere }
+#liveReply img { max-width: 100%; height: auto }
+#liveReply table { display: block; overflow: auto }
+#liveReply mark { color: inherit; background: #ffcc006b }
+#presentationStatus { margin: 0; font-size: 14px }
+#presentationStatus:empty { display: none }
+#spokenCaption { flex: none; border: 1px solid #5c6182; border-radius: 24px; background: #1c1f29; color: #f0f0f0; padding: 13px 18px; visibility: hidden }
+#spokenCaption[data-reading] { visibility: visible }
+#spokenLine { max-width: 720px; height: 26px; margin: auto; overflow: hidden; text-align: center; font-size: 20px; font-weight: 500; line-height: 26px; white-space: pre-wrap; overflow-wrap: anywhere }
+#spokenText mark { background: #4d4787; color: white; text-decoration: underline }
+body.maximized #dock { flex: none; max-height: 38dvh; margin-bottom: 8px; padding-top: 8px }
+body.maximized #draft { min-height: 32px; max-height: 14dvh }
+@media (orientation: portrait), (max-width: 600px) {
+  #presentation { padding: 8px 12px 0; gap: 8px }
+  #presentationContent { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 3fr) minmax(0, 2fr); gap: 8px }
+  #presentationContent:has(#presentationMedia[hidden]) { grid-template-rows: minmax(0, 1fr) }
+  #presentationReply { padding: 10px 12px }
+}
+@media (max-height: 500px) and (orientation: landscape) {
+  body.maximized .app-header .conversation-bar { padding-block: 0 }
+  #presentation { padding-top: 4px; gap: 4px }
+  #presentationContent { gap: 8px }
+  body.maximized #dock { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 12px; margin: 4px 0 }
+  body.maximized #composer { flex: 1; min-width: 0; display: flex; gap: 12px }
+  body.maximized #draft { flex: 1; padding-bottom: 0; max-height: 44px }
+  body.maximized #dock > :is(#approval, #connectionStatus, #notice, #attachments) { flex-basis: 100% }
+  body.maximized #dock > :is(#notice, #caption):empty { display: none }
+  body.maximized .controls { flex-wrap: nowrap }
+}
 #settingsSheet { width: min(420px, calc(100% - 32px)); border-radius: 18px; padding: 20px }
 #settingsSheet .bar { justify-content: space-between; margin-bottom: 20px }
 #settingsTitle { font-size: 16px; margin: 0 }
@@ -147,7 +198,7 @@ body.voice-active #send:disabled { display: none }
 #unlockVoice { width: 100%; accent-color: #8795ac; height: 44px; touch-action: pan-x }
 #unlockVoice:focus-visible { outline: none }
 #unlockVoice:focus-visible::-webkit-slider-thumb { outline: 2px solid #8795ac; outline-offset: 4px }
-@media (min-width: 800px) { #pocket { display: none } }
+@media (min-width: 800px) and (min-height: 500px) { #pocket { display: none } }
 :empty:is(#notice, #caption, #pairError) { display: none }
 dialog { color: var(--text); width: min(92%, 34rem); padding: 20px; max-height: 78dvh }
 dialog::backdrop { background: #0005 }
@@ -198,7 +249,7 @@ body:has(#pair[open]) > #workspace, body:has(#pair[open]) .conversation-bar > bu
 #list button[aria-current] { background: var(--accent-soft); color: var(--accent); font-weight: 600 }
 #chatStatus { margin: 0; padding: 0 8px; font-size: 12px }
 #chatStatus:empty { display: none }
-@media (min-width: 800px) {
+@media (min-width: 800px) and (min-height: 500px) {
   #chats { position: relative; inset: auto; flex: 0 0 260px; width: 260px; height: 100%; border-radius: 0; background: var(--surface); padding-top: 20px }
   #chats .bar { min-height: 28px }
   #history, #fresh, #close { display: none }

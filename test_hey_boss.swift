@@ -6264,6 +6264,7 @@ func auditPhonePresentation(_ path: String) throws {
         precondition(chat.window.frame == frame && !chat.window.isVisible && !chat.caption.imagePanel.isVisible && !chat.caption.isVisible,
                      "Phone charts must not open or resize Mac windows")
         let state = try call(chat, "state"), images = state["visuals"] as! [[String:Any]]
+        precondition(images.last?["kind"] as? String == "Mermaid", "Web presentation needs the native diagram sizing policy")
         let image = try call(chat, "image", ["chat":state["chat"]!, "media":images.last!["id"]!])
         precondition(image["svg"] as? String == svg && !(image["png"] as! String).isEmpty,
                      "Keep the full chart available to the phone")
@@ -6294,6 +6295,11 @@ func auditPhonePresentation(_ path: String) throws {
         heard = (try call(phone, "state")["spoken"] as? Int ?? 0) > 0
     }
     precondition(heard, "Exercise phone playback and its word highlight callback")
+    let reading = try call(phone, "state"), passage = reading["passage"] as! String
+    let word = reading["word"] as! [String:Int]
+    precondition(!passage.isEmpty && word["length"]! > 0 && word["location"]! + word["length"]! == reading["spoken"] as! Int,
+                 "Read-only web presentation must receive the exact current word without owning the microphone")
+    precondition(word["location"]! + word["length"]! <= passage.utf16.count)
     phone.stop("Done")
     try phoneChart(phone) // A delayed result keeps its destination after the microphone detaches.
     let target = try call(phone, "state")["chat"] as! String

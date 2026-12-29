@@ -27,7 +27,7 @@ function modelSettings() {
   $('settings').disabled=!snapshot;
   text($('modelHint'),!models.length ? 'Folder conversations use your configured Codex model.' : !snapshot.canSelectModel ? 'Finish the current turn to change models.' : 'Saved for this conversation.');
 }
-const wide = matchMedia('(min-width: 800px)');
+const wide = matchMedia('(min-width: 800px) and (min-height: 500px)');
 const draftKey = id => 'conversation-draft:' + (id || 'new');
 const queuePrefix = 'conversation-send:';
 const filesKey = id => 'conversation-files:' + id;
@@ -365,7 +365,6 @@ const visibleImages=new IntersectionObserver(entries=>{
     if(!isIntersecting || !target.isConnected || !target.loadImage)continue;
     visibleImages.unobserve(target);
     void target.loadImage();
-    delete target.loadImage;
   }
 });
 async function refresh() {
@@ -493,12 +492,13 @@ function renderState(s,cached=false) {
       }
       for (const visual of s.visuals.filter(v=>v.at===at)) {
         const card=rowFor('image:'+visual.id,'figure');
+        card.visual=visual;
         if(card.firstChild){if(card.loadImage)visibleImages.observe(card);continue;}
         card.className='visual-card';
         const b=document.createElement('button'), caption=document.createElement('figcaption');
         caption.textContent=visual.title || 'Diagram'; text(b,'Loading image…'); card.append(b,caption);
         const target=chat;
-        const load=async()=>{b.disabled=true;try{
+        const load=async()=>{if(card.loading)return;card.loading=true;b.disabled=true;try{
           const r=await api('image',{chat:target,media:visual.id,preferSVG:true});
           if(!card.isConnected)return;
           const img=document.createElement('img'); img.alt=caption.textContent;
@@ -506,9 +506,12 @@ function renderState(s,cached=false) {
           await img.decode();if(!card.isConnected)return;
           const followImage=before==null && timeline.scrollHeight-timeline.clientHeight-timeline.scrollTop<80;
           b.replaceChildren(img); b.ariaLabel='Open image: '+caption.textContent; b.title='Expand image';
-          b.onclick=()=>openVisual(img); b.disabled=false;
+          b.onclick=()=>{maximizeConversation();selectPresentationMedia(card);}; b.disabled=false;
+          delete card.loadImage;
+          if(presentationMedia===card)displayPresentationImage(img);
           if(followImage)timeline.scrollTop=timeline.scrollHeight;
-        }catch(e){text(b,'Image unavailable · retry');b.disabled=false;b.onclick=load;}};
+        }catch(e){text(b,'Image unavailable · retry');b.disabled=false;b.onclick=load;if(presentationMedia===card)$('presentationRetry').hidden=false;}
+        finally{card.loading=false;}};
         // Avoid decoding earlier diagrams on the Mac while opening the latest messages.
         card.loadImage=load;
         visibleImages.observe(card);
@@ -554,6 +557,7 @@ function renderState(s,cached=false) {
     else if (before!=null) { if (entering) timeline.scrollTop=0; }
     else if (follow) timeline.scrollTop = timeline.scrollHeight;
   }
+  updatePresentation(s);
   connection();
   if(wide.matches && !$('pair').open && !$('chats').open) {
     const focused=document.activeElement; $('chats').show(); focused?.focus({preventScroll:true});
@@ -835,7 +839,7 @@ async function pump(v) {
         const previous=snapshot;
         v.delta=delta;
         snapshot={...snapshot,...delta};
-        renderVoice(snapshot,previous);
+        renderVoice(snapshot,previous);updatePresentation(snapshot);
       } else if((recovered || v.buffered && !buffered) && snapshot?.mine)renderVoice(snapshot,snapshot);
       if(changed || recovered || buffered!==v.buffered || v.stalled)connection();
       else if($('settingsSheet').open)audioHealth(v);
@@ -969,6 +973,127 @@ $('unlockVoice').onpointerup=e=>{
 $('unlockVoice').onpointercancel=()=>{unlockStart=null;$('unlockVoice').value=0;};
 $('unlockVoice').onkeyup=()=>{if(Number($('unlockVoice').value)>=95)$('pocketLock').close();};
 $('pocketLock').oncancel=e=>e.preventDefault();
+let presentationChat, presentationMedia, presentationLatest, presentationFit=true, presentationWord='';
+let presentationFullscreen=false, timelinePosition=0;
+function maximizeConversation() {
+  if(!$('presentation').hidden)return;
+  timelinePosition=$('timeline').scrollTop;
+  $('presentation').hidden=false;document.body.classList.add('maximized');
+  $('maximize').ariaExpanded='true';$('maximize').ariaLabel=$('maximize').title='Minimize conversation';
+  $('maximize').querySelector('use').setAttribute('href','#i-collapse');
+  // iPhone Safari uses the same viewport-filling layout without the Fullscreen API.
+  if(document.fullscreenEnabled && !document.fullscreenElement) {
+    document.documentElement.requestFullscreen().then(()=>{
+      if($('presentation').hidden)void document.exitFullscreen().catch(()=>{});else presentationFullscreen=true;
+    }).catch(()=>{});
+  }
+  if(before!=null){before=null;rendered=null;void refresh().catch(notice);}
+  updatePresentation(snapshot);
+}
+function minimizeConversation() {
+  $('presentation').hidden=true;document.body.classList.remove('maximized');
+  $('maximize').ariaExpanded='false';$('maximize').ariaLabel=$('maximize').title='Maximize conversation';
+  $('maximize').querySelector('use').setAttribute('href','#i-expand');
+  $('timeline').scrollTop=timelinePosition;
+  if(presentationFullscreen && document.fullscreenElement)void document.exitFullscreen().catch(()=>{});
+  presentationFullscreen=false;$('maximize').focus({preventScroll:true});
+}
+$('maximize').onclick=()=>{$('presentation').hidden?maximizeConversation():minimizeConversation();};
+document.addEventListener('fullscreenchange',()=>{if(presentationFullscreen && !document.fullscreenElement)minimizeConversation();});
+addEventListener('keydown',e=>{
+  if(e.key==='Escape' && !$('presentation').hidden && !document.querySelector('dialog:modal')){e.preventDefault();minimizeConversation();}
+});
+function layoutPresentationMedia() {
+  const image=$('presentationImage'), stage=$('presentationStage');
+  if($('presentation').hidden || $('presentationMedia').hidden || !image.naturalWidth)return;
+  const size=presentationMedia?.visual.kind==='Mermaid'?1.4:1;
+  const width=image.naturalWidth*size,height=image.naturalHeight*size;
+  const fit=Math.max(0,Math.min(1,(stage.clientWidth-32)/width,(stage.clientHeight-32)/height));
+  $('presentationFit').hidden=fit>=.9;
+  const scale=presentationFit || fit>=.9?fit:1;
+  image.style.width=width*scale+'px';image.style.height=height*scale+'px';
+}
+function displayPresentationImage(source) {
+  const image=$('presentationImage');
+  image.alt=source.alt;image.onload=layoutPresentationMedia;image.src=source.src;
+  $('presentationRetry').hidden=true;
+  if(image.complete)layoutPresentationMedia();
+}
+function selectPresentationMedia(card) {
+  presentationMedia=card;$('presentationMedia').hidden=!card;
+  $('presentationImage').removeAttribute('src');$('presentationRetry').hidden=true;
+  if(!card)return;
+  const {title,kind}=card.visual;
+  text($('presentationTitle'),title || 'Diagram');$('presentationTitle').title=title || 'Diagram';
+  text($('presentationKind'),kind==='Image'?'IMAGE':kind?kind.toUpperCase()+' / DIAGRAM':'DIAGRAM');
+  presentationFit=!kind || kind==='Image' || kind==='Mermaid';
+  text($('presentationFit'),presentationFit?'Actual Size':'Fit');
+  $('presentationStage').scrollTop=$('presentationStage').scrollLeft=0;
+  const image=card.querySelector('img');
+  if(image)displayPresentationImage(image);else void card.loadImage?.();
+}
+$('hidePresentationMedia').onclick=()=>{selectPresentationMedia(null);$('maximize').focus({preventScroll:true});};
+$('presentationRetry').onclick=()=>{$('presentationRetry').hidden=true;void presentationMedia?.loadImage?.();};
+$('presentationFit').onclick=()=>{
+  presentationFit=!presentationFit;text($('presentationFit'),presentationFit?'Actual Size':'Fit');layoutPresentationMedia();
+  $('presentationStage').scrollTop=$('presentationStage').scrollLeft=0;
+};
+function layoutSpokenCaption() {
+  const mark=$('spokenText').querySelector('mark');
+  if(!mark || $('presentation').hidden)return;
+  const line=$('spokenLine');
+  line.scrollTop+=mark.getBoundingClientRect().top-line.getBoundingClientRect().top;
+}
+new ResizeObserver(()=>{layoutPresentationMedia();layoutSpokenCaption();}).observe($('presentationContent'));
+function updatePresentation(s) {
+  if(!s || $('presentation').hidden)return;
+  if(presentationChat!==s.chat) {
+    presentationChat=s.chat;presentationLatest=null;presentationWord='';selectPresentationMedia(null);
+    $('liveReply').replaceChildren();delete $('liveReply').content;
+  }
+  const latest=$('messages').querySelector('.visual-card:last-of-type');
+  if(latest?.key!==presentationLatest) {
+    presentationLatest=latest?.key;selectPresentationMedia(latest);
+  }
+  const reply=$('liveReply'), pane=$('presentationReply');
+  const rows=[...$('messages').querySelectorAll('article')], last=rows.at(-1);
+  const source=last?.speaker==='You'?null:rows.findLast(row=>row.speaker==='Hey Boss' || row.speaker==='Codex');
+  const content=source?.content || '';
+  if(reply.content!==content) {
+    const follow=pane.scrollHeight-pane.scrollTop-pane.clientHeight<70;
+    reply.content=content;reply.replaceChildren(...(source?[...source.cloneNode(true).childNodes]:[]));
+    reply.querySelector('.message-files')?.remove();
+    reply.toggleAttribute('data-html',!!source?.querySelector('p, h1, h2, h3, pre, ul, ol, table'));
+    presentationWord='';if(follow)pane.scrollTop=pane.scrollHeight;
+  }
+  text($('presentationStatus'),content?'':s.voice.message || s.voice.detail || 'Start a conversation');
+  const passage=s.passage || '', end=Math.min(passage.length,s.spoken || 0);
+  // Older Macs provide only the end of the current word.
+  const word=s.word || {location:end-(passage.slice(0,end).match(/\S+\s*$/u)?.[0].length || 0),length:0};
+  const start=word.location, stop=s.word?start+word.length:end;
+  const key=JSON.stringify([passage,start,stop]);
+  $('spokenCaption').toggleAttribute('data-reading',!!passage && stop>start && !s.paused && s.voice.phase==='speaking');
+  if(presentationWord===key)return;
+  presentationWord=key;
+  const line=$('spokenText');line.replaceChildren();
+  if(passage && start>=0 && stop>start && stop<=passage.length) {
+    const mark=document.createElement('mark');mark.textContent=passage.slice(start,stop);
+    line.append(passage.slice(0,start),mark,passage.slice(stop));layoutSpokenCaption();
+  }
+  for(const mark of reply.querySelectorAll('mark[data-spoken]'))mark.replaceWith(document.createTextNode(mark.textContent));
+  reply.normalize();
+  const offset=passage?reply.textContent.indexOf(passage):-1;
+  if(offset<0 || stop<=start)return;
+  const walker=document.createTreeWalker(reply,NodeFilter.SHOW_TEXT), nodes=[];
+  let at=0;
+  while(walker.nextNode()) {const node=walker.currentNode;nodes.push({node,at});at+=node.length;}
+  for(const {node,at} of nodes) {
+    const from=Math.max(0,offset+start-at),to=Math.min(node.length,offset+stop-at);
+    if(to<=from)continue;
+    const range=document.createRange();range.setStart(node,from);range.setEnd(node,to);
+    const mark=document.createElement('mark');mark.dataset.spoken='';range.surroundContents(mark);
+  }
+}
 let zoom=1, fittedWidth=0;
 const touches=new Map();
 function zoomVisual(next,x,y) {

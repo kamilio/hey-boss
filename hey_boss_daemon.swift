@@ -9777,6 +9777,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var playedPassages = [String]()
     private var playingPassage = ""
     private var playingThrough = 0
+    private var playingWord = NSRange()
     private var interruptedAfter: PlaybackInterruption?
     var decoding: SFSpeechRecognitionTask?
     var timeout: Timer?
@@ -10298,8 +10299,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var voiceStamp = 0
     private func phoneVoiceState(owns: Bool) -> [String: Any] {
         var state: [String: Any] = ["chat":selected.uuidString, "voice":voiceStatus, "mine":owns,
-            "passage":owns && reading ? playingPassage : "", "spoken":playingThrough,
+            "passage":reading ? playingPassage : "", "spoken":playingThrough,
             "paused":playbackPaused || heldReply, "canPause":canPausePlayback || canResumeHeldReply, "muted":micMuted]
+        if reading { state["word"] = ["location":playingWord.location, "length":playingWord.length] }
         if owns {
             if lastVoiceState?.isEqual(to: state) != true {
                 lastVoiceState = state as NSDictionary
@@ -10409,7 +10411,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     return row
                 }
                 result["visuals"] = visuals.filter { $0.afterMessage >= start && $0.afterMessage <= end }.map {
-                    ["at":$0.afterMessage, "id":$0.id.uuidString,"title":$0.title] as [String:Any]
+                    ["at":$0.afterMessage, "id":$0.id.uuidString,"title":$0.title,"kind":$0.kind] as [String:Any]
                 }
             }
             return result
@@ -11647,13 +11649,14 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         guard pauseID == nil, !reading, (!heldReply || interruptionAcknowledged || audio?.isDucked == true), !playbackPaused else { return }
         if let audio, !speech.isEmpty {
             let part = speech.removeFirst()
-            reading = true; playingPassage = part.text; playingThrough = 0
+            reading = true; playingPassage = part.text; playingThrough = 0; playingWord = NSRange()
             let speaksCount = part.text.utf16.count != part.span.length
             audio.speak(part.text, pronunciation: part.pronunciation, rate: effectiveSpeechRate(selected), following: speech.prefix(3).map { ($0.text, $0.pronunciation) }, highlight: { [weak self] word in
                 guard let self, NSMaxRange(word) <= part.text.utf16.count else { return }
                 if self.foreground, !self.phonePresentation, self.audio?.phoneSession == nil,
                    self.phase == .speaking, !self.playbackPaused { self.caption.display(part.text, word: word) }
                 self.playingThrough = NSMaxRange(word)
+                self.playingWord = word
                 let span = speaksCount ? part.span : NSRange(location: part.span.location + word.location, length: word.length)
                 if self.lit?.0 !== part.label || self.lit?.1 != span { self.highlight(part.label, span) }
             }, finished: { [weak self] in

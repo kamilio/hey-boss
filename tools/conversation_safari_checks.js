@@ -267,6 +267,12 @@ async (page) => {
   });
   await page.locator('#closeSettings').click();
   await page.evaluate(()=>{window.sessionMic=testMic;window.sessionContext=voice.ctx;window.sessionID=voice.id;});
+  await page.getByRole('button',{name:'Maximize conversation',exact:true}).click();
+  await page.setViewportSize({width:844,height:390});
+  await page.getByRole('button',{name:'Minimize conversation',exact:true}).click();
+  await page.setViewportSize({width:390,height:844});
+  if(requests.includes('stop') || !await page.evaluate(()=>voice.ctx===sessionContext && testMic===sessionMic && voice.id===sessionID && testMic.enabled))
+    throw Error('Maximizing, rotating or minimizing restarted voice');
   phase='recording';
   exchangeVoice={chat,voiceStamp:1,mine:true,voice:{phase,message:phase},muted,paused,canPause:false,passage:'',spoken:0};
   const stateCount=requests.filter(a=>a==='state').length;
