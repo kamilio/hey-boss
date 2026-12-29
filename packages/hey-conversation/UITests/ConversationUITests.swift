@@ -3,7 +3,7 @@ import UIKit
 
 final class ConversationUITests: XCTestCase {
     let app = XCUIApplication()
-    // iOS 18 exposes the multiline composer as a TextView; newer iOS uses TextField.
+    // Find the composer independently of the platform's accessibility element type.
     var messageField: XCUIElement { app.descendants(matching: .any).matching(identifier: "message").firstMatch }
     func shot(_ name: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot()); attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
@@ -282,7 +282,15 @@ final class ConversationUITests: XCTestCase {
         let controls = ["Mute microphone", "Pause reply", "Reply controls", "End voice", "Resume queued messages"]
         for name in controls {
             let control = app.buttons[name]
-            XCTAssertTrue(control.isHittable, name)
+            if name == "Reply controls" {
+                // iOS 18 reports this native Menu as not hittable even when its edge opens it.
+                XCTAssertTrue(control.isEnabled)
+                control.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).withOffset(CGVector(dx: 18, dy: 0)).tap()
+                XCTAssertTrue(app.buttons["Speak now"].waitForExistence(timeout: 5), "Edge coordinate tap must open the native reply menu.")
+                XCTAssertTrue(app.buttons["Stop reply"].isHittable)
+                shot("reply-menu-edge-tap")
+                app.tap()
+            } else { XCTAssertTrue(control.isHittable, name) }
             XCTAssertGreaterThanOrEqual(control.frame.minX, app.frame.minX, name)
             XCTAssertLessThanOrEqual(control.frame.maxX, app.frame.maxX, name)
             XCTAssertGreaterThanOrEqual(control.frame.width, 44, name)
