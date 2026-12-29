@@ -3,6 +3,7 @@ const fs=require('node:fs'),http=require('node:http'),path=require('node:path'),
 const {webkit,chromium}=require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
 const root=path.resolve(__dirname,'..');
 const source=fs.readFileSync(path.join(root,'tests/fixtures/rc.falstad'),'utf8');
+const timer=fs.readFileSync(path.join(root,'tests/fixtures/555.falstad'),'utf8');
 const chat='11111111-1111-4111-8111-111111111111',media='22222222-2222-4222-8222-222222222222';
 const files={'/':'src/conversation_web/index.html','/components.css':'src/issues/web/components.css','/brand.png':'src/issues/web/icon.png','/circuits.js':'assets/circuit-preview/circuits.js',...Object.fromEntries(['components.js','attachments.js','artifacts.js','html-preview.js'].map(name=>['/'+name,'src/issues/web/'+name]))};
 const server=http.createServer((req,res)=>{
@@ -52,8 +53,7 @@ const server=http.createServer((req,res)=>{
         await page.waitForTimeout(50);
         assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'Preview fits viewport');
         const box=await card.evaluate(el=>{const r=el.querySelector('div').shadowRoot.querySelector('svg').getBoundingClientRect();return {width:r.width,height:r.height};});
-        if(!box || box.width<=100){await page.screenshot({path:'.falstad-check/layout-failure.png'});console.log({name,colorScheme,width,box});}
-        assert(box?.width>100,'Rendered circuit is visible');
+        assert(box.width>100,`Rendered circuit is visible: ${name}/${colorScheme}/${width}`);
       }
       await page.getByRole('button',{name:'Maximize conversation',exact:true}).click();
       await page.locator('#presentationCircuit').locator('svg').waitFor();
@@ -63,6 +63,11 @@ const server=http.createServer((req,res)=>{
       assert.equal(await card.locator('pre').textContent(),source,'Reload restores circuit source');
       await page.evaluate(source=>showFile({name:'filter.circuit',type:'text/plain'},'data:text/plain;base64,'+btoa(source)),source);
       await page.getByRole('dialog',{name:'filter.circuit'}).locator('svg').waitFor();
+      await page.getByRole('button',{name:'Close circuit',exact:true}).click();
+      await page.evaluate(source=>showFile({name:'555.falstad',type:'text/plain'},'data:text/plain;base64,'+btoa(source)),timer);
+      const timerSVG=page.getByRole('dialog',{name:'555.falstad'}).locator('svg');await timerSVG.waitFor();
+      const timerFrame=await timerSVG.evaluate(el=>el.outerHTML);
+      await page.waitForTimeout(180);assert.notEqual(await timerSVG.evaluate(el=>el.outerHTML),timerFrame,'555 fixture animates');
       await page.getByRole('button',{name:'Close circuit',exact:true}).click();
       for(const name of ['components.js','html-preview.js','artifacts.js','attachments.js'])await page.addScriptTag({url:'/'+name});
       await page.evaluate(async source=>{
@@ -92,7 +97,7 @@ const server=http.createServer((req,res)=>{
       await page.evaluate(()=>{document.querySelector('#hostile-circuit').remove();document.querySelector('#bad-circuit').remove();document.querySelector('.visual-card').remove();});
       await page.waitForTimeout(100);
       assert.deepEqual(errors,[]);assert.deepEqual(await page.evaluate(()=>window.violations),[]);
-      console.log(name+': animated conversation, pause/resume, resize/theme, presentation, reload, invalid/hostile input, CSP, disposal passed');
+      console.log(name+': RC/555 animation, pause/resume, resize/theme, presentation, reload, attachments, Markdown retention, invalid/hostile input, CSP, disposal passed');
     }finally{await browser.close();}
   }}finally{server.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;server.close();});
