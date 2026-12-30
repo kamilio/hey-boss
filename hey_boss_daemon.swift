@@ -11041,10 +11041,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         audio.failed = { [weak self] message in self?.voiceFailed(message) }
         ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): active microphone; headphones=\(audio.headphoneOutput)")
         audio.recordConversation(ConversationRecording(root: recordingsURL, chat: selected))
-        transcription.warm { [weak self, weak audio] result in onMain {
-            guard let self, let audio, self.audio === audio else { return }
-            if case .failure(let error) = result { self.stop(error.localizedDescription) }
-        } }
+        transcription.warm()
         audio.prepareVoice(effectiveSpeechVoice(selected))
         audio.playbackStarted = { [weak self] in guard let self, !self.heldReply else { return }; self.state(.speaking, "Speaking") }
         audio.event = { [weak self] in self?.receive($0) }
