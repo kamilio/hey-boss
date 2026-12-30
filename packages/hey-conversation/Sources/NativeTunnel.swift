@@ -26,7 +26,7 @@ final class NativeTunnel {
         let json = String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
         guard let core = json.withCString({ hc_create($0) }) else { throw ConversationError("The private tunnel configuration is invalid.") }
         self.core = core
-        session = URLSession(configuration: .ephemeral, delegate: NoRedirects(), delegateQueue: nil)
+        session = URLSession(configuration: .ephemeral, delegate: NoRedirects(caCertificate: remote.ca_certificate), delegateQueue: nil)
         var request = URLRequest(url: bridge)
         request.setValue(connection.origin.absoluteString, forHTTPHeaderField: "Origin")
         socket = session.webSocketTask(with: request); socket.maximumMessageSize = 65536; socket.resume()

@@ -202,6 +202,26 @@ struct ConversationError: LocalizedError {
 }
 
 final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    private let caCertificate: String?
+    init(caCertificate: String? = nil) { self.caCertificate = caCertificate }
+
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let caCertificate else { completionHandler(.performDefaultHandling, nil); return }
+        let pem = caCertificate.replacingOccurrences(of: "-----BEGIN CERTIFICATE-----", with: "")
+            .replacingOccurrences(of: "-----END CERTIFICATE-----", with: "")
+        guard let data = Data(base64Encoded: pem, options: .ignoreUnknownCharacters),
+              let certificate = SecCertificateCreateWithData(nil, data as CFData),
+              let trust = challenge.protectionSpace.serverTrust,
+              SecTrustSetAnchorCertificates(trust, [certificate] as CFArray) == errSecSuccess,
+              SecTrustSetAnchorCertificatesOnly(trust, false) == errSecSuccess,
+              SecTrustEvaluateWithError(trust, nil) else {
+            completionHandler(.cancelAuthenticationChallenge, nil); return
+        }
+        completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
@@ -225,7 +245,7 @@ final class Transport {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil; config.timeoutIntervalForRequest = 6
         config.timeoutIntervalForResource = 20
-        session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+        session = URLSession(configuration: config, delegate: NoRedirects(caCertificate: connection.remote?.ca_certificate), delegateQueue: nil)
         pathMonitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in self?.networkChanged(path) }
         }
