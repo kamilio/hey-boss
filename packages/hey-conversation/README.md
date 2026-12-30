@@ -23,6 +23,27 @@ With a free Personal Team, repeat the install about every 7 days. Keep the same
 team and bundle ID; install over the app to retain sign-in and drafts. A paid
 Apple developer account normally permits longer development provisioning.
 
+## FlareStore
+
+Run `./package.sh` on the Mac to build `.build/HeyConversation.ipa` for iOS 18+.
+This unsigned device build needs no connected phone or Apple account.
+
+```text
+Mac → HeyConversation.ipa → FlareStore signing → iPhone
+```
+
+Register the phone's UDID with [FlareStore](https://flarestore.vip/), then use its
+[signer](https://flarestore.app/signer/) with the IPA, P12, P12 password, and
+mobileprovision. Basic distribution signing is sufficient; no JIT is needed.
+Keep the bundle ID `local.hey-boss.conversation` and default signing options.
+Install the signed app, enable Developer Mode if prompted, then pair below.
+
+Switching signing teams can require reinstalling and pairing again; send or copy
+unsent drafts first. For later updates, rebuild and sign with the same identity
+and bundle ID, then install over the app. Certificates expire and can be revoked.
+Keep signing files outside the repository; the web signer processes uploads on
+FlareStore's servers. The IPA contains no pairing credentials.
+
 ## Connect
 
 Copy the pairing command from the app, run it on your Mac, then paste the returned
