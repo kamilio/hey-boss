@@ -26,6 +26,7 @@ final class MediaTests: XCTestCase {
             XCTAssertNotNil(payload[visual.kind == "Falstad" ? "falstad" : visual.kind == "Image" ? "png" : "svg"])
         }
         try await fixture(["remote": true, "localDown": true])
+        await store.refresh() // Let the poll detect that Wi-Fi has gone away.
         let remote = try await store.call("image", ["media": visuals[0].id, "preferSVG": true])
         XCTAssertNotNil(remote["svg"], "Media must use the private tunnel when away from the Mac.")
         try await fixture(["remote": false, "localDown": false])
