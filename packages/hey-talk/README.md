@@ -240,7 +240,7 @@ on each build machine; builds refuse to silently fall back to ad-hoc signing.
 Only its public fingerprint is committed. No private keys or passwords belong in
 the checkout. An installed build does not need 1Password or the signing key to run.
 
-Requires Apple Silicon. The installer downloads Orukeet Q8 for Metal dictation; it also retains the ONNX model used for speech highlighting.
+Requires Apple Silicon. The installer downloads Orukeet Q8 for all speech recognition.
 `./prepare-model.sh` makes an independent, verified copy or downloads the model.
 
 Installation is explicit and local to the current Mac:
@@ -405,7 +405,8 @@ use the unmuted built-in microphone for that recording, with a notice and
 fallback is disabled when the laptop lid is closed or the input reports mute.
 With the MacBook lid closed, choose an external microphone as the system input.
 A separate disposable process runs Orukeet v0.1.0 Q8 through its native Metal runtime.
-Speech playback still uses sherpa-onnx and ONNX Runtime for word highlighting. Private pipes carry PCM; the CLI uses a same-user Unix socket
+Dictation, desktop and phone conversations, spoken comments, and speech word highlighting
+share `TalkCore/Transcription.swift` and this one worker. Private pipes carry PCM; the CLI uses a same-user Unix socket
 with mode 0600. Hey Talk opens no network listener. Recognition runs locally;
 optional AI correction sends text through the local proxy as described above.
 Long dictations are transcribed in sections of at most 30 seconds, split near quiet points.
@@ -488,7 +489,6 @@ microphone should reopen. Move between inputs while speaking and verify the
 recording stays pinned to its starting T3 field; return there to receive it. Also check Hyper+E toggles
 Auto Submit without interrupting recording, Hyper+R respects that setting, and switching away after paste but before Enter never submits in the new field.
 
-See [THIRD_PARTY.md](THIRD_PARTY.md) for the retained OpenWhispr, Orukeet native runtime, sherpa-onnx,
-ONNX Runtime, and Orukeet licenses.
+See [THIRD_PARTY.md](THIRD_PARTY.md) for the retained OpenWhispr and Orukeet licenses.
 
 **Stream Deck:** [Hey Talk for Stream Deck](../hey-talk-stream-deck/) provides live, icon-only keys and a two-page Mini profile.

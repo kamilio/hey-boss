@@ -86,6 +86,12 @@ fn build_desktop(source: &Path, executable: &Path) -> io::Result<()> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let sdk = output(Command::new("/usr/bin/xcrun").arg("--show-sdk-path"))?;
     let sdk = std::str::from_utf8(&sdk).map_err(io::Error::other)?.trim();
+    let sources = [
+        "hey_boss_daemon.swift",
+        "packages/hey-talk/Sources/TalkCore/Core.swift",
+        "packages/hey-talk/Sources/TalkCore/Transport.swift",
+        "packages/hey-talk/Sources/TalkCore/Transcription.swift",
+    ];
     let mut compiler = Command::new("/usr/bin/xcrun");
     compiler
         .args([
@@ -101,11 +107,11 @@ fn build_desktop(source: &Path, executable: &Path) -> io::Result<()> {
             "x86_64-apple-macos15.0"
         })
         .args(["-sdk", sdk])
-        .arg(source.join("hey_boss_daemon.swift"))
+        .args(sources.iter().map(|path| source.join(path)))
         .arg("-o")
         .arg(executable);
     let mut key = DefaultHasher::new();
-    fingerprint(source, &["hey_boss_daemon.swift"])?.hash(&mut key);
+    fingerprint(source, &sources)?.hash(&mut key);
     for arg in compiler.get_args() {
         arg.hash(&mut key);
     }
@@ -128,7 +134,11 @@ fn build_desktop(source: &Path, executable: &Path) -> io::Result<()> {
 
 fn restart_companion_processes() {
     let _ = Command::new("/usr/bin/pkill")
-        .args(["-TERM", "-f", "/Contents/Helpers/(Chats|Markdown Editor).app/Contents/MacOS/"])
+        .args([
+            "-TERM",
+            "-f",
+            "/Contents/Helpers/(Chats|Markdown Editor).app/Contents/MacOS/",
+        ])
         .status();
     let _ = Command::new("/usr/bin/pkill")
         .args(["-TERM", "-f", "hey-boss fleet companion"])
@@ -771,6 +781,11 @@ mod tests {
     #[test]
     fn desktop_compiler_cache_tracks_sources_and_recovers_after_failure() {
         let temp = Temp::new().unwrap();
+        let shared = temp.0.join("packages/hey-talk/Sources/TalkCore");
+        fs::create_dir_all(&shared).unwrap();
+        for name in ["Core.swift", "Transport.swift", "Transcription.swift"] {
+            fs::write(shared.join(name), "// Shared source\n").unwrap();
+        }
         let source = temp.0.join("hey_boss_daemon.swift");
         let executable = temp.0.join("daemon");
         let first = "@main struct App { static func main() { print(\"first\") } }";
@@ -780,6 +795,16 @@ mod tests {
         fs::write(temp.0.join("conversation.md"), "changed prompt").unwrap();
         build_desktop(&temp.0, &executable).unwrap();
         assert_eq!(
+            fs::metadata(&executable).unwrap().modified().unwrap(),
+            modified
+        );
+        fs::write(
+            shared.join("Transcription.swift"),
+            "func sharedRevision() -> Int { 2 }\n",
+        )
+        .unwrap();
+        build_desktop(&temp.0, &executable).unwrap();
+        assert_ne!(
             fs::metadata(&executable).unwrap().modified().unwrap(),
             modified
         );

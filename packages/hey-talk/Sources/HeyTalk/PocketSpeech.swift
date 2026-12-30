@@ -10,7 +10,7 @@ final class PocketSpeech {
 
     func start(model: String, voice: String) throws {
         let directory = URL(fileURLWithPath: model)
-        child.executableURL = ModelPaths.contents.appendingPathComponent("Helpers/pocket-tts")
+        child.executableURL = Transcription.contents.appendingPathComponent("Helpers/pocket-tts")
         child.currentDirectoryURL = directory
         child.arguments = ["serve", "--host", "127.0.0.1", "--port", "0",
             "--config", directory.appendingPathComponent("config.yaml").path,

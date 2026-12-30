@@ -8,7 +8,7 @@ struct Vocabulary {
     private let defaults: URL?
 
     init(file: URL = ControlSocket.directory.appendingPathComponent("vocabulary.md"),
-         defaults: URL? = ModelPaths.vocabulary) {
+         defaults: URL? = Transcription.contents.appendingPathComponent("Resources/vocabulary.md")) {
         self.file = file; self.defaults = defaults
     }
 

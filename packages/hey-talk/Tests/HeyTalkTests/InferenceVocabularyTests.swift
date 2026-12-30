@@ -23,8 +23,7 @@ final class InferenceVocabularyTests: XCTestCase {
 
         let worker = Process(), input = Pipe(), output = Pipe()
         worker.executableURL = app.appendingPathComponent("Contents/Helpers/hey-talk-inference")
-        worker.arguments = ["--worker", ModelPaths.metalModel.path,
-            app.appendingPathComponent("Contents/Frameworks/libnemo_speech_asr_c.1.dylib").path]
+        worker.arguments = ["--worker"]
         worker.standardInput = input; worker.standardOutput = output
         try Wire.prepare(input.fileHandleForWriting.fileDescriptor)
         try Wire.prepare(output.fileHandleForReading.fileDescriptor)
@@ -38,11 +37,27 @@ final class InferenceVocabularyTests: XCTestCase {
         XCTAssertEqual(ready?["ready"] as? Bool, true, "\(ready ?? [:])")
         guard ready?["ready"] as? Bool == true else { return }
 
+        var latestWords: [Transcript.Word] = []
         func transcribe(_ samples: [Float]) throws -> String {
             let start = ProcessInfo.processInfo.systemUptime
             try Wire.write(PCMFrame.encode(samples), to: input.fileHandleForWriting.fileDescriptor)
-            let response = try JSONSerialization.jsonObject(with: Wire.line(from: output.fileHandleForReading.fileDescriptor, timeout: 30)) as? [String: Any]
-            let text = try XCTUnwrap(response?["text"] as? String)
+            let response = try JSONDecoder().decode(Transcript.self, from: Wire.line(from: output.fileHandleForReading.fileDescriptor, timeout: 30))
+            let text = response.text
+            latestWords = response.words
+            XCTAssertFalse(response.model.isEmpty)
+            XCTAssertFalse(response.runtime.isEmpty)
+            if !text.isEmpty { XCTAssertFalse(latestWords.isEmpty) }
+            var previousEnd = 0.0, previousOffset = 0
+            for word in latestWords {
+                XCTAssertGreaterThanOrEqual(word.start, previousEnd)
+                XCTAssertGreaterThanOrEqual(word.end, word.start)
+                XCTAssertLessThanOrEqual(word.end, Double(samples.count) / 16_000)
+                XCTAssertGreaterThan(word.offset, previousOffset)
+                XCTAssertLessThanOrEqual(word.offset, text.utf16.count)
+                let prefix = (text as NSString).substring(to: word.offset)
+                XCTAssertTrue(prefix.hasSuffix(word.text), prefix)
+                previousEnd = word.end; previousOffset = word.offset
+            }
             let seconds = ProcessInfo.processInfo.systemUptime - start
             print("Metal: \(String(format: "%.3f", seconds))s / \(String(format: "%.2f", Double(samples.count) / 16_000))s audio: \(text)")
             XCTAssertLessThan(seconds, max(2, Double(samples.count) / 16_000))
@@ -94,6 +109,7 @@ final class InferenceVocabularyTests: XCTestCase {
         }
         let longText = try transcribe(dictation).lowercased()
         XCTAssertTrue(longText.contains("project") && longText.contains("keyboard") && longText.contains("poem"), longText)
+        XCTAssertGreaterThan(try XCTUnwrap(latestWords.last).start, 64)
         XCTAssertTrue(try transcribe([Float](repeating: 0, count: 16_000)).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
 }

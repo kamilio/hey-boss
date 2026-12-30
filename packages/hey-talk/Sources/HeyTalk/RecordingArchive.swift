@@ -83,8 +83,8 @@ enum RecordingArchive {
     static func saveTranscript(_ entry: Dictation, for recording: URL) throws {
         let transcript = recording.deletingPathExtension().appendingPathExtension("json")
         var metadata = entry.json
-        metadata["recognition_model"] = "orukeet-v0.1.0-q8"
-        metadata["recognition_runtime"] = "orukeet-metal-v0.1.1"
+        metadata["recognition_model"] = RecognitionModel.name
+        metadata["recognition_runtime"] = RecognitionModel.runtime
         try JSONSerialization.data(withJSONObject: metadata, options: [.prettyPrinted, .sortedKeys]).write(to: transcript, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: transcript.path)
     }

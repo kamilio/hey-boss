@@ -13,6 +13,10 @@ struct HMRecognizer {
     __typeof__(&nemo_speech_asr_recognition_options_default) options;
     __typeof__(&nemo_speech_asr_recognize_f32) recognize;
     __typeof__(&nemo_speech_asr_result_transcript) transcript;
+    __typeof__(&nemo_speech_asr_result_word_count) word_count;
+    __typeof__(&nemo_speech_asr_result_word_text) word_text;
+    __typeof__(&nemo_speech_asr_result_word_start_time) word_start;
+    __typeof__(&nemo_speech_asr_result_word_end_time) word_end;
     __typeof__(&nemo_speech_asr_result_destroy) destroy_result;
     __typeof__(&nemo_speech_asr_last_error) error;
 };
@@ -43,6 +47,10 @@ HMRecognizer *hm_create(const char *library, const char *model) {
     LOAD(transcript, nemo_speech_asr_result_transcript);
     LOAD(destroy_result, nemo_speech_asr_result_destroy);
     LOAD(error, nemo_speech_asr_last_error);
+    LOAD(word_count, nemo_speech_asr_result_word_count);
+    LOAD(word_text, nemo_speech_asr_result_word_text);
+    LOAD(word_start, nemo_speech_asr_result_word_start_time);
+    LOAD(word_end, nemo_speech_asr_result_word_end_time);
     nemo_speech_asr_backend_config backend = {.size = sizeof(backend), .gpu = 0};
     nemo_speech_asr_model_config weights = {.size = sizeof(weights), .path = model};
     nemo_speech_asr_recognizer_config config = {.size = sizeof(config), .backend = &backend, .model = &weights};
@@ -55,24 +63,23 @@ failed:
     return NULL;
 }
 
-char *hm_transcribe(HMRecognizer *r, const float *samples, int32_t count) {
+HMResult *hm_transcribe(HMRecognizer *r, const float *samples, int32_t count) {
     nemo_speech_asr_recognition_options options = r->options();
     options.enable_automatic_punctuation = true;
-    options.enable_word_time_offsets = false;
+    options.enable_word_time_offsets = true;
     nemo_speech_asr_result *result = NULL;
     nemo_speech_asr_status status = r->recognize(r->recognizer, &options, samples, count, 16000, &result);
-    char *text = NULL;
-    if (status == NEMO_SPEECH_ASR_OK && result) {
-        const char *value = r->transcript(result, 0);
-        if (value) text = strdup(value);
-        if (!text) snprintf(last_error, sizeof(last_error), "Orukeet returned no transcript");
-    } else {
-        snprintf(last_error, sizeof(last_error), "%s", r->error());
-    }
+    if (status == NEMO_SPEECH_ASR_OK && result) return result;
+    snprintf(last_error, sizeof(last_error), "%s", r->error());
     if (result) r->destroy_result(result);
-    return text;
+    return NULL;
 }
-void hm_free_text(char *text) { free(text); }
+const char *hm_text(HMRecognizer *r, HMResult *result) { return r->transcript(result, 0); }
+size_t hm_word_count(HMRecognizer *r, HMResult *result) { return r->word_count(result, 0); }
+const char *hm_word_text(HMRecognizer *r, HMResult *result, size_t i) { return r->word_text(result, 0, i); }
+int32_t hm_word_start(HMRecognizer *r, HMResult *result, size_t i) { return r->word_start(result, 0, i); }
+int32_t hm_word_end(HMRecognizer *r, HMResult *result, size_t i) { return r->word_end(result, 0, i); }
+void hm_free_result(HMRecognizer *r, HMResult *result) { r->destroy_result(result); }
 void hm_destroy(HMRecognizer *r) {
     if (!r) return;
     if (r->recognizer) r->destroy(r->recognizer);

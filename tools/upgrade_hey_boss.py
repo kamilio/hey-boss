@@ -18,7 +18,7 @@ import time
 
 IDENTITY = ('Cargo.toml', 'Cargo.lock', 'build.rs', 'src', 'skills/hey-boss',
             'tools/upgrade_hey_boss.py', 'tools/drain_github_issues.py', 'hey_boss_daemon.swift',
-            'package_hey_boss.swift', 'setup_hey_boss.swift', 'assets')
+            'packages/hey-talk/Sources/TalkCore', 'package_hey_boss.swift', 'setup_hey_boss.swift', 'assets')
 PAYLOAD = IDENTITY + ('tests', 'README.md', 'LICENSE')
 UPSTREAM = 'https://github.com/kamilio/hey-boss.git'
 
@@ -122,7 +122,9 @@ def apply(source, binary, expected):
             staged_app = directory / 'Hey Boss.app'
             if app:
                 run(['/usr/bin/xcrun', 'swiftc', '-O', '-whole-module-optimization', '-parse-as-library',
-                     str(source / 'hey_boss_daemon.swift'), '-o', str(directory / 'daemon')])
+                     str(source / 'hey_boss_daemon.swift'),
+                     *(str(source / 'packages/hey-talk/Sources/TalkCore' / name)
+                       for name in ('Core.swift', 'Transport.swift', 'Transcription.swift')), '-o', str(directory / 'daemon')])
                 run(['/usr/bin/swift', str(source / 'package_hey_boss.swift'), str(directory / 'daemon'), str(staged_app)])
                 run(['/usr/bin/codesign', '--verify', '--strict', str(staged_app)])
             # Run the new schema code against this installation's real state

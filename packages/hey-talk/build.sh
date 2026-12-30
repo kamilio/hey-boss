@@ -16,25 +16,6 @@ if ! printf '%s  %s\n' "$metal_sha" "$metal_archive" | shasum -a 256 -c - >/dev/
 fi
 tar -xzf "$metal_archive" -C "$vendor"
 metal_runtime="$vendor/nemo-speech-orukeet-0.1.1-macos-arm64-metal"
-# ONNX remains only for word alignment during speech playback.
-# First upstream revision with the corrected NeMo TDT beam search (#4084).
-revision=3898de1380029e96a3b0a3df9e21e3f5ee5eb7fb
-source_dir="$vendor/sherpa-onnx-$revision"
-runtime="$source_dir/build"
-if [ ! -f "$runtime/lib/libsherpa-onnx-c-api.dylib" ]; then
-  archive="$vendor/sherpa-onnx-$revision.tar.gz"
-  if [ ! -f "$archive" ]; then
-    curl -fL --retry 2 -o "$archive.tmp" "https://codeload.github.com/k2-fsa/sherpa-onnx/tar.gz/$revision"
-    mv "$archive.tmp" "$archive"
-  fi
-  printf '%s  %s\n' 'f3f73b5efaa91197fe46b5c4cbc6bb3e2e342ecfd4ca7a788a4be2bed798ea5e' "$archive" | shasum -a 256 -c -
-  tar -xzf "$archive" -C "$vendor"
-  cmake -S "$source_dir" -B "$runtime" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DCMAKE_SKIP_RPATH=ON \
-    -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF -DSHERPA_ONNX_ENABLE_WEBSOCKET=OFF -DSHERPA_ONNX_ENABLE_BINARY=OFF \
-    -DSHERPA_ONNX_ENABLE_TTS=OFF -DSHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF \
-    -DSHERPA_ONNX_USE_PRE_INSTALLED_ONNXRUNTIME_IF_AVAILABLE=OFF
-  cmake --build "$runtime" --target sherpa-onnx-c-api --parallel "$(sysctl -n hw.activecpu)"
-fi
 swift build -c release
 app="$PWD/dist/Hey Talk.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Frameworks" "$app/Contents/Resources"
@@ -53,9 +34,6 @@ if ! printf '%s  %s\n' "$pocket_sha" "$vendor/$pocket.tar.gz" | shasum -a 256 -c
 fi
 tar -xzf "$vendor/$pocket.tar.gz" -C "$vendor"
 cp "$vendor/$pocket/pocket-tts" "$app/Contents/Helpers/pocket-tts"
-cp "$runtime/lib/libsherpa-onnx-c-api.dylib" "$app/Contents/Frameworks/"
-cp "$runtime/_deps/onnxruntime-src/lib/libonnxruntime.dylib" "$app/Contents/Frameworks/"
-install_name_tool -change '@rpath/libonnxruntime.dylib' '@loader_path/libonnxruntime.dylib' "$app/Contents/Frameworks/libsherpa-onnx-c-api.dylib"
 cp -P "$metal_runtime/lib/"*.dylib "$app/Contents/Frameworks/"
 mkdir -p "$app/Contents/Resources/Licenses/OrukeetRuntime"
 cp -R "$metal_runtime/share/licenses/nemo-speech/." "$app/Contents/Resources/Licenses/OrukeetRuntime/"

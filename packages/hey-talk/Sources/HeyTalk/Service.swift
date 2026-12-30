@@ -6,7 +6,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
     private let server = CommandServer()
     private let capture: AudioCapture
     private let chatRequest: ([String: Any]) throws -> [String: Any]?
-    private let inference = Inference()
+    private let inference = Transcription()
     private let commands = RecentCommands()
     private var previousCommands: [[String]] = []
     private let correction = Correction()
@@ -672,7 +672,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
     private func status() -> [String: Any] {
         var value: [String: Any] = [
             "ok": true, "state": session.phase.rawValue, "pid": getpid(),
-            "model": "orukeet-v0.1.0-q8", "inference_runtime": "metal", "model_ready": ModelPaths.available,
+            "model": RecognitionModel.name, "inference_runtime": RecognitionModel.runtime, "model_ready": RecognitionModel.available,
             "hotkey_mode": "toggle", "hotkey": DictationShortcut.submit.name, "hotkey_registered": hotkey?.registered ?? false,
             "hotkeys": ["auto_submit": DictationShortcut.autoSubmit.name, "submit": DictationShortcut.submit.name, "insert_last": "Control+Command+Option+Shift+V", "conversation": "Control+Command+Option+Shift+C", "context": "Control+Command+Option+Shift+M"],
             "enter_exceptions": enterExceptions.bundleIDs, "enter_exception_sites": enterExceptions.sites,
@@ -1152,7 +1152,8 @@ final class TalkService: NSObject, NSApplicationDelegate {
             guard self.session.generation == id else { return }
             switch result {
             case .failure(let error): self.fail(error.localizedDescription)
-            case .success(let (text, elapsed)):
+            case .success(let (transcript, elapsed)):
+                let text = transcript.text
                 guard !text.isEmpty else { self.noSpeechDetected(id: id); return }
                 self.deliverTranscript(text, context: context, correctionEnabled: useCorrection, id: id,
                                        audioSeconds: audioSeconds, elapsed: elapsed, selections: selections)

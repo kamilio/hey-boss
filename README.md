@@ -733,7 +733,7 @@ Notifications display a muted source icon and “This Mac” or the server hostn
 
 To install the agent skill: `mkdir -p ~/.codex/skills && cp -R skills/hey-boss ~/.codex/skills/`.
 
-Build and check: `cargo test --locked && cargo clippy --locked --all-targets -- -D warnings`; then `mkdir -p out && xcrun swiftc -O -parse-as-library -D HEY_BOSS_AUDIT hey_boss_daemon.swift test_hey_boss.swift -o out/hey-boss-test && out/hey-boss-test`. Rust consumers use `hey_boss::Client::new(socket_path)`; `cargo doc --open` lists the API.
+Build and check: `cargo test --locked && cargo clippy --locked --all-targets -- -D warnings`; then `mkdir -p out && xcrun swiftc -O -parse-as-library -D HEY_BOSS_AUDIT hey_boss_daemon.swift test_hey_boss.swift packages/hey-talk/Sources/TalkCore/{Core,Transport,Transcription}.swift -o out/hey-boss-test && out/hey-boss-test`. Rust consumers use `hey_boss::Client::new(socket_path)`; `cargo doc --open` lists the API.
 
 Notification and desktop clients wait up to two minutes for a restarting daemon before sending. Ctrl+C cancels a CLI wait; SDK callers can use `try_start_cancellable` or `notices::execute_cancellable`. Desktop bridge recovery repeats only read-only protocol probes; desktop actions are never queued or replayed after transmission. An accepted notification can still be pending in the durable broker queue; its stable replay ID lets the native receiver deduplicate a lost acknowledgement.
 

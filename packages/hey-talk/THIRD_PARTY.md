@@ -8,13 +8,8 @@
   The C ABI header is vendored unchanged. The checksummed upstream Metal SDK is
   bundled by `build.sh`, including its complete licenses and notices under
   `Resources/Licenses/OrukeetRuntime/`.
-- [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/tree/3898de1380029e96a3b0a3df9e21e3f5ee5eb7fb), Apache-2.0,
-  copyright Xiaomi Corporation. The C API header is vendored unchanged;
-  the recognition runtime is built from pinned source by `build.sh`. License: `Licenses/sherpa-onnx.txt`.
-- [ONNX Runtime 1.28.2](https://github.com/microsoft/onnxruntime), MIT,
-  copyright Microsoft Corporation. License: `Licenses/onnxruntime.txt`.
 - [Orukeet v0.1.0](https://huggingface.co/oruk/orukeet), Oruk AI's multilingual
-  Parakeet fine-tune. Unmodified Q8 GGUF dictation weights and INT8 ONNX speech-alignment weights are downloaded separately under
+  Parakeet fine-tune. Unmodified Q8 GGUF weights are downloaded separately under
   CC BY-SA 4.0. `prepare-model.sh` preserves and verifies `LICENSE-WEIGHTS` and
   `NOTICE.md` alongside the model, including the upstream NVIDIA attribution.
   The model is not part of the source repository or app bundle.

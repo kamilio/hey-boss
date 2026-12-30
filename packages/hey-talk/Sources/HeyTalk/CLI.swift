@@ -78,14 +78,15 @@ enum CLI {
         if verb == "transcribe-file" {
             guard args.count == 2, arguments.count == (json ? 3 : 2) else { throw TalkError("Use transcribe-file FILE [--json]") }
             let file = try AVAudioFile(forReading: URL(fileURLWithPath: (args[1] as NSString).expandingTildeInPath))
-            let inference = Inference()
+            let inference = Transcription()
             var text: [String] = []
             try AudioCapture.readFileChunks(file) { samples in
                 let finished = DispatchSemaphore(value: 0)
-                var result: Result<(String, Double), Error>!
+                var result: Result<(Transcript, Double), Error>!
                 inference.transcribe(samples) { result = $0; finished.signal() }
                 finished.wait()
-                let (chunk, _) = try result.get()
+                let (transcript, _) = try result.get()
+                let chunk = transcript.text
                 if !chunk.isEmpty { text.append(chunk) }
             }
             try output(["ok": true, "text": text.joined(separator: "\n\n")], json: json)

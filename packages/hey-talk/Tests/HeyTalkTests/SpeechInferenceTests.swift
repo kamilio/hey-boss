@@ -4,11 +4,11 @@ import TalkCore
 @testable import HeyTalk
 
 final class SpeechInferenceTests: XCTestCase {
-    func testFirstAudioDoesNotDependOnLoadingWordAlignment() throws {
+    func testFirstAudioArrivesBeforeWordAlignment() throws {
         guard let path = ProcessInfo.processInfo.environment["HEY_TALK_TEST_APP"] else { throw XCTSkip("Run test-speech.sh after building the app") }
         let app = URL(fileURLWithPath: path), worker = Process(), input = Pipe(), output = Pipe()
         worker.executableURL = app.appendingPathComponent("Contents/Helpers/hey-talk-inference")
-        worker.arguments = ["--speech-worker", try XCTUnwrap(SpeechModel.selected).directory.path, app.appendingPathComponent("Contents/Frameworks/libsherpa-onnx-c-api.dylib").path, "/nonexistent-word-alignment-model"]
+        worker.arguments = ["--speech-worker"]
         worker.standardInput = input; worker.standardOutput = output
         try Wire.prepare(input.fileHandleForWriting.fileDescriptor); try Wire.prepare(output.fileHandleForReading.fileDescriptor)
         try worker.run()
@@ -22,7 +22,7 @@ final class SpeechInferenceTests: XCTestCase {
         XCTAssertGreaterThan(count, 1000)
         _ = try Wire.readExactly(count * 4, from: output.fileHandleForReading.fileDescriptor)
         let alignment = try JSONSerialization.jsonObject(with: Wire.line(from: output.fileHandleForReading.fileDescriptor, timeout: 30)) as? [String: Any]
-        XCTAssertEqual(alignment?["tokens"] as? [String], [], "Missing alignment uses the existing phrase highlight")
+        XCTAssertNotNil(alignment?["tokens"] as? [String])
     }
     func testPackagedModelProducesAudibleRecognizableSpeech() throws {
         guard let path = ProcessInfo.processInfo.environment["HEY_TALK_TEST_APP"] else {
@@ -89,7 +89,7 @@ final class SpeechInferenceTests: XCTestCase {
         let samples = try AudioCapture.readFile(temporary.path)
         let recognizer = Process(), ri = Pipe(), ro = Pipe()
         recognizer.executableURL = worker.executableURL
-        recognizer.arguments = ["--worker", ModelPaths.metalModel.path, app.appendingPathComponent("Contents/Frameworks/libnemo_speech_asr_c.1.dylib").path]
+        recognizer.arguments = ["--worker"]
         recognizer.standardInput = ri; recognizer.standardOutput = ro
         try Wire.prepare(ri.fileHandleForWriting.fileDescriptor); try Wire.prepare(ro.fileHandleForReading.fileDescriptor)
         try recognizer.run()

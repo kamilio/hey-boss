@@ -4062,6 +4062,7 @@ done"#
             "tools/upgrade_hey_boss.py",
             "tools/drain_github_issues.py",
             "hey_boss_daemon.swift",
+            "packages/hey-talk/Sources/TalkCore/Core.swift",
             "package_hey_boss.swift",
             "setup_hey_boss.swift",
             "assets/file",

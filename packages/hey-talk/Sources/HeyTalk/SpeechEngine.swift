@@ -1,5 +1,4 @@
 import Foundation
-import CSherpa
 import TalkCore
 import Darwin
 import AVFoundation
@@ -22,7 +21,7 @@ struct SpeechModel: Decodable {
     let name: String
     let voice: String
     static let selected: SpeechModel? = {
-        let contents = ModelPaths.contents
+        let contents = Transcription.contents
         let url = contents.lastPathComponent == "Contents"
             ? contents.appendingPathComponent("Resources/speech-model.json")
             : Bundle.module.url(forResource: "speech-model", withExtension: "json")
@@ -33,7 +32,7 @@ struct SpeechModel: Decodable {
     var available: Bool {
         ["config.yaml", "model.safetensors", "tokenizer.model", voice + ".safetensors"].allSatisfy {
             FileManager.default.isReadableFile(atPath: directory.appendingPathComponent($0).path)
-        } && FileManager.default.isExecutableFile(atPath: ModelPaths.contents.appendingPathComponent("Helpers/pocket-tts").path)
+        } && FileManager.default.isExecutableFile(atPath: Transcription.contents.appendingPathComponent("Helpers/pocket-tts").path)
     }
 }
 
@@ -134,26 +133,25 @@ final class LocalSpeechEngine: SpeechEngine {
 // Optional alignment warms independently. Short opening sentences must not
 // finish playing while the next audio chunk waits for a second model to load.
 private final class SpeechAlignment {
-    private let lock = NSLock()
-    private var recognizer: OpaquePointer?
-    init(library: String, model: String) {
-        DispatchQueue.global(qos: .utility).async {
-            let directory = URL(fileURLWithPath: model)
-            guard ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt", "bpe.vocab"].allSatisfy({ FileManager.default.isReadableFile(atPath: directory.appendingPathComponent($0).path) }) else { return }
-            let recognizer = ht_create(library, model, 2)
-            self.lock.lock(); self.recognizer = recognizer; self.lock.unlock()
-        }
-    }
+    private let transcription = Transcription()
+    init() { transcription.warm() }
     func json(samples: [Float]) -> String? {
-        lock.lock(); let ready = recognizer; lock.unlock()
-        guard let ready, let value = samples.withUnsafeBufferPointer({ ht_align(ready, $0.baseAddress, Int32($0.count)) }) else { return nil }
-        defer { ht_free_text(value) }
-        return String(cString: value)
+        let finished = DispatchSemaphore(value: 0)
+        var transcript: Transcript?
+        transcription.transcribe(samples) { result in
+            transcript = try? result.get().0
+            finished.signal()
+        }
+        finished.wait()
+        guard let transcript else { return nil }
+        return String(data: try! JSONSerialization.data(withJSONObject: [
+            "tokens":transcript.words.map { "▁" + $0.text },
+            "timestamps":transcript.words.map(\.start)
+        ]), encoding: .utf8)
     }
-    deinit { if let recognizer { ht_destroy(recognizer) } }
 }
 
-func runSpeechWorker(model: String, voice: String, library: String, alignmentModel: String) throws {
+func runSpeechWorker(model: String, voice: String) throws {
     try Wire.prepare(STDIN_FILENO); try Wire.prepare(STDOUT_FILENO)
     let speech = PocketSpeech()
     let parentWatch = DispatchSource.makeProcessSource(identifier: getppid(), eventMask: .exit, queue: .global())
@@ -164,7 +162,7 @@ func runSpeechWorker(model: String, voice: String, library: String, alignmentMod
     defer { speech.stop(); parentWatch.cancel(); termination.cancel() }
     try speech.start(model: model, voice: voice)
     try Wire.write(Wire.json(["ready": true, "engine": "pocket-tts", "voice": voice]), to: STDOUT_FILENO)
-    let alignment = SpeechAlignment(library: library, model: alignmentModel)
+    let alignment = SpeechAlignment()
     while true {
         let request = try Wire.line(from: STDIN_FILENO, timeout: 86_400, limit: 16_384)
         guard let object = try JSONSerialization.jsonObject(with: request) as? [String: Any],

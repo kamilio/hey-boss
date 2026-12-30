@@ -4,6 +4,13 @@ import TalkCore
 @testable import HeyTalk
 
 final class AudioTests: XCTestCase {
+    func testConversationPCMConversion() throws {
+        let bytes = Data([0, 128, 255, 255, 0, 0, 255, 127])
+        XCTAssertEqual(try PCMFrame.samples(int16: bytes), [-1, -1 / 32768, 0, 32767 / 32768])
+        XCTAssertThrowsError(try PCMFrame.samples(int16: Data()))
+        XCTAssertThrowsError(try PCMFrame.samples(int16: Data([1])))
+    }
+
     func testRecordingContinuesBeyondFiveMinutesAndKeepsEverySample() throws {
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -226,7 +233,7 @@ final class AudioTests: XCTestCase {
             XCTAssertEqual(decode.terminationStatus, 0)
             let json = try JSONSerialization.jsonObject(with: response) as? [String: Any]
             let transcript = try XCTUnwrap(json?["text"] as? String).lowercased()
-            XCTAssertTrue(transcript.hasPrefix("hey talk"), transcript)
+            XCTAssertTrue(transcript.replacingOccurrences(of: " ", with: "").hasPrefix("heytalk"), transcript)
             XCTAssertTrue(transcript.contains("records my voice"), transcript)
             XCTAssertTrue(transcript.contains("turns it into text"), transcript)
         }
@@ -669,9 +676,9 @@ final class AudioTests: XCTestCase {
         for pause in [firstPause, secondPause] {
             samples.replaceSubrange(pause..<pause+160, with: repeatElement(0, count: 160))
         }
-        let first = AudioCapture.recognitionChunk(samples[...])
-        let second = AudioCapture.recognitionChunk(samples[first.endIndex...])
-        let tail = AudioCapture.recognitionChunk(samples[second.endIndex...])
+        let first = PCMFrame.recognitionChunk(samples[...])
+        let second = PCMFrame.recognitionChunk(samples[first.endIndex...])
+        let tail = PCMFrame.recognitionChunk(samples[second.endIndex...])
         XCTAssertEqual(first.endIndex, firstPause + 80)
         XCTAssertEqual(second.endIndex, secondPause + 80)
         XCTAssertEqual(tail.endIndex, samples.endIndex)

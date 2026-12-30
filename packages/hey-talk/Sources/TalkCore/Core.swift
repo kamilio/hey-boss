@@ -101,6 +101,25 @@ public struct HotkeyState {
 }
 
 public enum PCMFrame {
+    // A long single pass can silently omit speech. Cut near 30 seconds at low energy.
+    public static func recognitionChunk(_ samples: ArraySlice<Float>) -> ArraySlice<Float> {
+        let limit = samples.startIndex + 30 * PCMFrame.rate
+        guard samples.endIndex > limit else { return samples }
+        let cut = stride(from: limit - PCMFrame.rate, through: limit - 160, by: 160)
+            .min { a, b in
+                samples[a..<a+160].reduce(0) { $0 + abs($1) } < samples[b..<b+160].reduce(0) { $0 + abs($1) }
+            }! + 80
+        return samples[..<cut]
+    }
+
+
+    public static func samples(int16 data: Data) throws -> [Float] {
+        guard !data.isEmpty, data.count % 2 == 0 else { throw TalkError("Invalid 16 kHz PCM recording") }
+        return data.withUnsafeBytes { bytes in
+            stride(from: 0, to: data.count, by: 2).map { Float(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: $0, as: Int16.self))) / 32768 }
+        }
+    }
+
     public static let rate = 16_000
     public static let maxSamples = rate * 300
     public static func encode(_ samples: [Float]) throws -> Data {

@@ -30,7 +30,7 @@ mkdir -p out
 HEY_BOSS_NATIVE_CORPUS_OUTPUT="$PWD/out/nova-native-corpus.json" \
   cargo test --locked -p hey-boss --test markdown_upstream_suite
 xcrun swiftc -g -Onone -parse-as-library -D HEY_BOSS_AUDIT \
-  hey_boss_daemon.swift test_hey_boss.swift -o out/hey-boss-test
+  hey_boss_daemon.swift test_hey_boss.swift packages/hey-talk/Sources/TalkCore/{Core,Transport,Transcription}.swift -o out/hey-boss-test
 HEY_BOSS_AUDIT_NOVA_CORPUS="$PWD/out/nova-native-corpus.json" out/hey-boss-test
 ```
 

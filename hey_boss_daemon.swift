@@ -1,7 +1,6 @@
 import os
 import AVFoundation
 import CoreAudio
-import Speech
 #if canImport(FoundationModels)
 import FoundationModels
 import NaturalLanguage
@@ -7978,12 +7977,13 @@ enum ConversationPronunciation {
         }
         return id
     }
-    static func finish(_ id: UUID, chat: UUID, transcript: String?, status: String) {
+    static func finish(_ id: UUID, chat: UUID, transcript: String?, status: String, recognition: Transcript? = nil) {
         let file = folder(chat).appendingPathComponent(id.uuidString + ".json")
         queue.async {
             do {
                 guard var metadata = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String:Any] else { throw CocoaError(.fileReadCorruptFile) }
                 metadata["transcript"] = transcript as Any? ?? NSNull(); metadata["transcription_status"] = status
+                if let recognition { metadata["recognition_model"] = recognition.model; metadata["recognition_runtime"] = recognition.runtime }
                 try JSONSerialization.data(withJSONObject: metadata).write(to: file, options: .atomic)
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
                 onMain { guard !deleted.contains(chat) else { return }; pending.append((chat, id)); next() }
@@ -8750,68 +8750,6 @@ struct SpokenComment: Codable {
             return String(decoding: try JSONEncoder().encode(payload), as: UTF8.self)
         }
     }
-}
-
-// Apple can finalize several phrases within one detected comment. A later
-// cumulative result replaces earlier audio; a disjoint one extends it.
-struct ReviewTranscript {
-    private var phrases: [(end: TimeInterval, text: String, words: [(TimeInterval, Int)])] = []
-    var ends: [(TimeInterval, Int)] {
-        var offset = 0
-        return phrases.flatMap { phrase in
-            defer { offset += phrase.text.utf16.count + 1 }
-            return phrase.words.map { ($0.0, offset + $0.1) }
-        }
-    }
-    var text: String { phrases.map(\.text).joined(separator: " ") }
-    mutating func accept(_ text: String, from start: TimeInterval, through end: TimeInterval, segments: [SFTranscriptionSegment] = []) {
-        let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !words.isEmpty else { return }
-        phrases.removeAll { $0.end > start + 0.01 }
-        let lead = (text as NSString).range(of: words).location
-        phrases.append((end, words, segments.map {
-            ($0.timestamp + $0.duration, min(words.utf16.count, max(0, NSMaxRange($0.substringRange) - lead)))
-        }))
-    }
-}
-
-func recordedBuffer(_ samples: Data, format: AVAudioFormat) throws -> AVAudioPCMBuffer {
-    guard !samples.isEmpty, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count / 2)) else {
-        throw StorageError(description: "Could not read the recorded audio.")
-    }
-    buffer.frameLength = buffer.frameCapacity
-    samples.copyBytes(to: UnsafeMutableRawBufferPointer(start: buffer.int16ChannelData![0], count: samples.count))
-    return buffer
-}
-
-func recognizeTurn(_ buffer: AVAudioPCMBuffer, recognizer: SFSpeechRecognizer, contextualStrings: [String] = [],
-                   completion: @escaping (Result<ReviewTranscript, Error>) -> Void) -> SFSpeechRecognitionTask {
-    let request = SFSpeechAudioBufferRecognitionRequest()
-    request.requiresOnDeviceRecognition = true; request.shouldReportPartialResults = true; request.addsPunctuation = true
-    request.contextualStrings = contextualStrings
-    request.append(buffer); request.endAudio()
-    return recognizeRequest(request, recognizer: recognizer, completion: completion)
-}
-
-private func recognizeRequest(_ request: SFSpeechAudioBufferRecognitionRequest, recognizer: SFSpeechRecognizer,
-                              onText: @escaping (String) -> Void = { _ in },
-                              completion: @escaping (Result<ReviewTranscript, Error>) -> Void) -> SFSpeechRecognitionTask {
-    var transcript = ReviewTranscript(), completed = false
-    return recognizer.recognitionTask(with: request) { result, error in onMain {
-        guard !completed else { return }
-        if let result { onText(result.bestTranscription.formattedString) }
-        if let result, result.speechRecognitionMetadata != nil || result.isFinal {
-            let transcription = result.bestTranscription
-            if let first = transcription.segments.first, let last = transcription.segments.last {
-                transcript.accept(transcription.formattedString, from: first.timestamp, through: last.timestamp + last.duration, segments: transcription.segments)
-            }
-        }
-        guard result?.isFinal == true || error != nil else { return }
-        completed = true
-        if let error, !((error as NSError).domain == "kAFAssistantErrorDomain" && (error as NSError).code == 1110) {
-            completion(.failure(error))
-        } else { completion(.success(transcript)) }
-    } }
 }
 
 #if canImport(FoundationModels)
@@ -9773,7 +9711,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     var approvals: [(String, String?, [String: Any])] = []
     var approvalSheet: NSAlert? { didSet { phoneChanged() } }
     let cli: String
-    let recognizer = SFSpeechRecognizer()
+    private let transcription = Transcription()
     private(set) var backgroundEscape: GlobalShortcut?
     private var pauseID: UUID? { didSet { phoneChanged() } }
     var phase: Phase = .idle {
@@ -9791,14 +9729,14 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if !heldReply { interruptionPassage = ""; interruptionAcknowledged = false; audio?.duck(false) }
         }
     }
-    private var interruptionPassage = ""
     private var interruptionAcknowledged = false
-    private var interruptionStarted = 0.0
+    private var previewID: UUID?
+    private var previewText = ""
+    private var previewPending = false
+    private var previewAt = 0.0
+    private var interruptionPassage = ""
     private var sustainedSpeech = 0
-    private var transcriptionTask: Task<Void, Never>?
-    private var liveTranscript: LiveTranscript?
-    private var finishingTranscript: LiveTranscript?
-    private var recordedClips: [(Data, LiveTranscript?, TimeInterval, AVAudioFormat, UUID)] = []
+    private var recordedClips: [(Data, TimeInterval, UUID)] = []
     private var pronunciationRecording: UUID?
     private var transcripts: [String] = []
     // Wall-clock word endings, in the same clock as the selection gesture.
@@ -9809,7 +9747,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var playingThrough = 0
     private var playingWord = NSRange()
     private var interruptedAfter: PlaybackInterruption?
-    var decoding: SFSpeechRecognitionTask?
     var timeout: Timer?
     var reply: Task<Void, Never>?
     private let instructions = DesktopApplication.resources.url(forResource: "conversation", withExtension: "md")
@@ -10398,8 +10335,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
             // Volatile words belong only to this microphone, never the saved chat.
             if p.chat == selected, !micMuted, phase == .recording || phase == .decoding,
-               let preview = (liveTranscript ?? finishingTranscript)?.preview, !preview.isEmpty {
-                result["transcript"] = preview
+               !previewText.isEmpty {
+                result["transcript"] = previewText
             }
             return result
         }
@@ -10510,8 +10447,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 throw StorageError(description: "Finish the desktop draft first.")
             }
             if p.action == "start" {
-                guard phase == .idle, let session = p.session, let recognizer, recognizer.isAvailable,
-                      recognizer.supportsOnDeviceRecognition else { throw StorageError(description: "Voice unavailable. Check on-device Dictation on the Mac.") }
+                guard phase == .idle, let session = p.session else { throw StorageError(description: "Voice is already active.") }
+                guard Transcription.available else { throw StorageError(description: "Install Hey Talk to enable local speech recognition on the Mac.") }
                 guard beginSession() else { throw StorageError(description: status.stringValue) }
                 let remote = ReviewAudio(); remote.conversation = true; remote.phoneSession = session
                 remote.phoneDuplex = p.duplex == true
@@ -11064,7 +11001,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private func openVoiceInput() {
         state(.starting, "Starting…")
         window.displayIfNeeded()
-        guard let recognizer, recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else { state(.idle, "Enable on-device Dictation in Keyboard settings."); return }
+        guard Transcription.available else { state(.idle, "Install Hey Talk to enable local speech recognition."); return }
         if let mic = standby, mic.engine.isRunning {
             standby = nil
             mic.failed = { [weak self] in self?.voiceFailed($0) }
@@ -11104,6 +11041,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         audio.failed = { [weak self] message in self?.voiceFailed(message) }
         ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): active microphone; headphones=\(audio.headphoneOutput)")
         audio.recordConversation(ConversationRecording(root: recordingsURL, chat: selected))
+        transcription.warm { [weak self, weak audio] result in onMain {
+            guard let self, let audio, self.audio === audio else { return }
+            if case .failure(let error) = result { self.stop(error.localizedDescription) }
+        } }
         audio.prepareVoice(effectiveSpeechVoice(selected))
         audio.playbackStarted = { [weak self] in guard let self, !self.heldReply else { return }; self.state(.speaking, "Speaking") }
         audio.event = { [weak self] in self?.receive($0) }
@@ -11123,7 +11064,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if answering {
                 interruptionPassage = reading ? playingPassage : ""
                 interruptionAcknowledged = false
-                interruptionStarted = ProcessInfo.processInfo.systemUptime
                 sustainedSpeech = 0
                 heldReply = true
                 if Self.canAcknowledge(interruptionPassage) { audio?.duck(true) }
@@ -11131,35 +11071,42 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
             // The detector sends the buffered opening frames immediately after began.
             ConversationPronunciation.transcribing(selected, true)
-            let onset = interruptionStarted
-            let clip = UUID()
-            liveTranscript = recognizer.map { LiveTranscript(id: clip, recognizer: $0, contextualStrings: recognitionVocabulary) { [weak self] text in
-                guard let self, let live = self.liveTranscript, live.id == clip, self.recording != nil else { return }
-                live.preview = String(text.suffix(400))
-                guard self.heldReply, self.interruptionStarted == onset, !text.isEmpty else { return }
-                self.interruptionAcknowledged = Self.acknowledgment(text, during: self.interruptionPassage)
-                if self.interruptionAcknowledged { self.audio?.duck(false); self.audio?.resume(); self.playNext() }
-                else { self.audio?.pause() }
-            } }
+            previewID = UUID(); previewText = ""; previewPending = false; previewAt = 0
             recording = Data(); state(.recording, "Pause or click the voice bubble to send · Esc to cancel")
         case .pcm(let pcm) where phase == .recording:
             recording!.append(pcm); meter.capture(pcm)
-            if let liveTranscript, let format = audio?.format, let buffer = try? recordedBuffer(pcm, format: format) {
-                liveTranscript.input.yield(AnalyzerInput(buffer: buffer))
-            }
+            previewRecording()
             if recording!.count >= 32000 * 120 { endRecording("duration limit") }
         case .ended where phase == .recording: endRecording("pause")
         default: break
         }
     }
+    private func previewRecording() {
+        guard let id = previewID, let recording, recording.count >= 16000,
+              transcriptionID == nil, !previewPending,
+              ProcessInfo.processInfo.systemUptime - previewAt >= 0.5,
+              let samples = try? PCMFrame.samples(int16: recording) else { return }
+        previewPending = true; previewAt = ProcessInfo.processInfo.systemUptime
+        // Preview and final text run through the same worker and decoder.
+        transcription.transcribe(samples) { [weak self] result in onMain {
+            guard let self, self.previewID == id else { return }
+            self.previewPending = false
+            guard case .success(let (transcript, _)) = result else { return }
+            self.previewText = transcript.text
+            guard self.heldReply, !transcript.text.isEmpty else { return }
+            self.interruptionAcknowledged = Self.acknowledgment(transcript.text, during: self.interruptionPassage)
+            if self.interruptionAcknowledged { self.audio?.duck(false); self.audio?.resume(); self.playNext() }
+            else { self.audio?.pause() }
+        } }
+    }
     private func endRecording(_ reason: String) {
-        guard let samples = recording, let format = audio?.format else { return }
+        guard let samples = recording else { return }
         ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): end=\(reason, privacy: .public) audioMs=\(samples.count / 32)")
+        previewID = nil
         recording = nil; state(.decoding, reason == "duration limit" ? "Two-minute limit reached · Transcribing…" : "Transcribing…")
-        liveTranscript?.input.finish()
         let start = Date().timeIntervalSince1970 - Double(samples.count) / 32000
         let clip = ConversationPronunciation.retain(samples, chat: selected, start: start)
-        recordedClips.append((samples, liveTranscript, start, format, clip)); liveTranscript = nil
+        recordedClips.append((samples, start, clip))
         transcribeNext()
     }
     private func transcribeNext() {
@@ -11193,27 +11140,27 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             else { respond(text, ends: ends) }
             return
         }
-        guard let recognizer else { stop("Dictation unavailable."); return }
-        let (samples, live, start, format, clip) = recordedClips.removeFirst(), id = UUID()
+        let (samples, start, clip) = recordedClips.removeFirst(), id = UUID()
         pronunciationRecording = clip
         let chat = selected
-        finishingTranscript = live
         transcriptionID = id
         var times: [(TimeInterval, Int)] = []
-        let finish: (Result<String, Error>) -> Void = { [weak self] result in
+        let finish: (Result<Transcript, Error>) -> Void = { [weak self] result in
             guard let self, self.transcriptionID == id else { return }
-            self.transcriptionID = nil; self.finishingTranscript = nil; self.pronunciationRecording = nil
+            self.transcriptionID = nil; self.pronunciationRecording = nil
+            if self.recording == nil { self.previewText = "" }
             switch result {
-            case .success(let text): ConversationPronunciation.finish(clip, chat: chat, transcript: text, status: "complete")
+            case .success(let transcript): ConversationPronunciation.finish(clip, chat: chat, transcript: transcript.text, status: "complete", recognition: transcript)
             case .failure: ConversationPronunciation.finish(clip, chat: chat, transcript: nil, status: "failed")
             }
-            self.timeout?.invalidate(); self.timeout = nil; self.decoding = nil
+            self.timeout?.invalidate(); self.timeout = nil
             switch result {
             case .failure(let error):
                 let failure = error as NSError
                 ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): transcription failed \(failure.domain, privacy: .public) \(failure.code)")
                 self.append(error.localizedDescription, from: "Conversation")
-            case .success(let text):
+            case .success(let transcript):
+                let text = transcript.text
                 ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): transcriptChars=\(text.count)")
                 let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !words.isEmpty {
@@ -11228,24 +11175,17 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         timeout = Timer.scheduledTimer(withTimeInterval: 25, repeats: false) { [weak self] _ in
             guard let self, self.transcriptionID == id else { return }
-            self.finishingTranscript?.cancel()
-            self.transcriptionTask?.cancel(); self.transcriptionTask = nil; self.decoding?.cancel()
+            self.transcription.cancel()
             finish(.failure(StorageError(description: "Dictation timed out.")))
         }
-        transcriptionTask = Task { @MainActor [weak self] in
-            if let live, let text = try? await live.result.value {
-                guard !Task.isCancelled else { return }
-                self?.transcriptionTask = nil; times = text.ends; finish(.success(text.text)); return
-            }
-            guard !Task.isCancelled else { return }
-            // Retry from the retained clip only when the streaming recognizer failed.
-            self?.transcriptionTask = nil
-            do {
-                self?.decoding = recognizeTurn(try recordedBuffer(samples, format: format), recognizer: recognizer, contextualStrings: live?.contextualStrings ?? self?.recognitionVocabulary ?? []) { result in
-                    finish(result.map { times = $0.ends; return $0.text })
-                }
-            } catch { finish(.failure(error)) }
-        }
+        do {
+            transcription.transcribe(try PCMFrame.samples(int16: samples)) { result in onMain {
+                finish(result.map { transcript, _ in
+                    times = transcript.words.map { ($0.end, $0.offset) }
+                    return transcript
+                })
+            } }
+        } catch { finish(.failure(error)) }
     }
     // A short assent is a real answer to a question. Only resume when it overlaps
     // an explanation; any additional words (including a correction) take the floor.
@@ -11260,84 +11200,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return !["what", "which", "who", "where", "when", "why", "how",
                  "do you", "did you", "are you", "would you", "could you", "can you", "can i", "should i", "should we", "shall i", "want me",
                  "is that", "does that", "let me know", "tell me", "please confirm"].contains { opening.hasPrefix($0 + " ") }
-    }
-    private var recognitionVocabulary: [String] {
-        var sources = [directory?.lastPathComponent, library.chats.first(where: { $0.id == selected })?.title].compactMap { $0 }
-        sources += messages.suffix(6).reversed().flatMap { ($0.files ?? []).map(\.name) }
-        sources += messages.suffix(6).reversed().map { String($0.text.suffix(2000)) }
-        let tokenizer = NLTokenizer(unit: .word)
-        var words = [String](), seen = Set<String>()
-        for source in sources {
-            tokenizer.string = source
-            tokenizer.enumerateTokens(in: source.startIndex..<source.endIndex) { range, _ in
-                let word = String(source[range])
-                if word.count >= 3, word.count <= 64, word.contains(where: \.isLetter), seen.insert(word.lowercased()).inserted {
-                    words.append(word)
-                }
-                return words.count < 100
-            }
-            if words.count == 100 { break }
-        }
-        return words
-    }
-    private final class LiveTranscript {
-        let id: UUID
-        var preview = ""
-        let input: AsyncStream<AnalyzerInput>.Continuation
-        let result: Task<(text: String, ends: [(TimeInterval, Int)]), Error>
-        let contextualStrings: [String]
-        init(id: UUID, recognizer: SFSpeechRecognizer, contextualStrings: [String], onText: @escaping (String) -> Void) {
-            self.id = id
-            self.contextualStrings = contextualStrings
-            let (stream, producer) = AsyncStream<AnalyzerInput>.makeStream()
-            input = producer
-            result = Task {
-                defer { producer.finish() }
-                if SpeechTranscriber.isAvailable, let locale = await SpeechTranscriber.supportedLocale(equivalentTo: recognizer.locale),
-                   await SpeechTranscriber.installedLocales.contains(locale) {
-                    let module = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [.audioTimeRange])
-                    let analyzer = SpeechAnalyzer(modules: [module])
-                    let context = AnalysisContext()
-                    context.contextualStrings[.general] = contextualStrings
-                    try await analyzer.setContext(context)
-                    return try await withTaskCancellationHandler {
-                        async let text: (String, [(TimeInterval, Int)]) = {
-                            var text = "", ends = [(TimeInterval, Int)](), offset = 0
-                            for try await result in module.results {
-                                let partial = text + String(result.text.characters)
-                                onMain { onText(partial) }
-                                guard result.isFinal else { continue }
-                                for run in result.text.runs {
-                                    let part = String(result.text[run.range].characters)
-                                    text += part; offset += part.utf16.count
-                                    if let range = run.audioTimeRange { ends.append((range.end.seconds, offset)) }
-                                }
-                            }
-                            return (text, ends)
-                        }()
-                        _ = try await analyzer.analyzeSequence(stream)
-                        try await analyzer.finalizeAndFinishThroughEndOfInput()
-                        return try await text
-                    } onCancel: { Task { await analyzer.cancelAndFinishNow() } }
-                }
-                let request = SFSpeechAudioBufferRecognitionRequest()
-                request.requiresOnDeviceRecognition = true; request.shouldReportPartialResults = true; request.addsPunctuation = true
-                request.contextualStrings = contextualStrings
-                let (results, output) = AsyncThrowingStream<ReviewTranscript, Error>.makeStream()
-                let task = recognizeRequest(request, recognizer: recognizer, onText: onText) { result in
-                    switch result {
-                    case .success(let text): output.yield(text); output.finish()
-                    case .failure(let error): output.finish(throwing: error)
-                    }
-                }
-                defer { task.cancel() }
-                for await frame in stream { try Task.checkCancellation(); request.append(frame.buffer) }
-                request.endAudio()
-                for try await text in results { return (text.text, text.ends) }
-                throw CancellationError()
-            }
-        }
-        func cancel() { input.finish(); result.cancel() }
     }
     func append(_ text: String, from speaker: String, capture: Capture? = nil, files: [ConversationFile] = []) {
         messages.append(Message(text: text, speaker: speaker, capture: capture, files:files.isEmpty ? nil : files))
@@ -12191,17 +12053,13 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     private func discardPendingSpeech() {
         if let clip = pronunciationRecording { ConversationPronunciation.finish(clip, chat: selected, transcript: nil, status: "cancelled"); pronunciationRecording = nil }
-        for clip in recordedClips { ConversationPronunciation.finish(clip.4, chat: selected, transcript: nil, status: "cancelled") }
+        for clip in recordedClips { ConversationPronunciation.finish(clip.2, chat: selected, transcript: nil, status: "cancelled") }
         if let samples = recording, !samples.isEmpty {
             let clip = ConversationPronunciation.retain(samples, chat: selected, start: Date().timeIntervalSince1970 - Double(samples.count)/32000)
             ConversationPronunciation.finish(clip, chat: selected, transcript: nil, status: "cancelled")
         }
         ConversationPronunciation.transcribing(selected, false)
-        transcriptionID = nil; transcriptionTask?.cancel(); transcriptionTask = nil
-        decoding?.cancel(); decoding = nil
-        liveTranscript?.cancel(); liveTranscript = nil
-        finishingTranscript?.cancel(); finishingTranscript = nil
-        recordedClips.forEach { $0.1?.cancel() }
+        transcriptionID = nil; previewID = nil; previewText = ""; previewPending = false; transcription.cancel()
         recording = nil; recordedClips.removeAll(); transcripts.removeAll(); wordEnds.removeAll()
     }
     func resumeSession(_ id: UUID) -> Bool {
@@ -12349,7 +12207,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
 
 final class SpokenReview {
     let audio = ReviewAudio()
-    let recognizer = SFSpeechRecognizer()
+    private let transcription = Transcription()
     weak var editor: NativeArtifactEditor?
     let cli: String
     var position: Int
@@ -12357,7 +12215,7 @@ final class SpokenReview {
     var word = NSRange()
     var anchor: (line: Int?, passage: NSRange, word: NSRange, version: Int)?
     var recording: Data?
-    var decoding: SFSpeechRecognitionTask?
+    private var decoding: UUID?
     var watchdog: Timer?
     var holding = false
     var phraseFinished = false
@@ -12371,9 +12229,10 @@ final class SpokenReview {
             onMain {
                 guard let self, !self.audio.stopped else { return }
                 guard granted else { self.finish("Allow microphone access in System Settings to speak a comment."); return }
-                guard let recognizer = self.recognizer, recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
-                    self.finish("On-device dictation is unavailable. Enable Dictation in Keyboard settings."); return
+                guard Transcription.available else {
+                    self.finish("Install Hey Talk to enable local speech recognition."); return
                 }
+                self.transcription.warm()
                 do {
                     self.audio.failed = { [weak self] message in self?.finish(message) }
                     self.audio.event = { [weak self] data in self?.receive(data) }
@@ -12474,15 +12333,15 @@ final class SpokenReview {
         editor.reviewStatus(anchor?.line.map { "Transcribing · line \($0)" } ?? "Transcribing · document title")
         watchdog = Timer.scheduledTimer(withTimeInterval: 25, repeats: false) { [weak self] _ in self?.finish("Transcription timed out. Nothing was posted.") }
         do {
-            guard let recognizer else { throw StorageError(description: "On-device dictation is unavailable.") }
-            decoding = recognizeTurn(try recordedBuffer(samples, format: audio.format), recognizer: recognizer) { [weak self] result in
-                guard let self, !self.audio.stopped, self.decoding != nil else { return }
+            let id = UUID(); decoding = id
+            transcription.transcribe(try PCMFrame.samples(int16: samples)) { [weak self] result in onMain {
+                guard let self, !self.audio.stopped, self.decoding == id else { return }
                 self.watchdog?.invalidate(); self.decoding = nil
                 switch result {
-                case .success(let transcript): if transcript.text.isEmpty { self.resume() } else { self.submit(transcript.text) }
+                case .success(let (transcript, _)): if transcript.text.isEmpty { self.resume() } else { self.submit(transcript.text) }
                 case .failure(let error): self.finish(error.localizedDescription)
                 }
-            }
+            } }
         } catch { finish(error.localizedDescription) }
     }
     var line: Int? { editor?.reader.textStorage?.attribute(.sourceStart, at: word.location, effectiveRange: nil) as? Int }
@@ -12502,7 +12361,7 @@ final class SpokenReview {
         if phraseFinished { readNext() }
     }
     func finish(_ message: String) { editor?.endReview(message) }
-    func stop() { watchdog?.invalidate(); decoding?.cancel(); decoding = nil; recording = nil; audio.stop() }
+    func stop() { watchdog?.invalidate(); transcription.cancel(); decoding = nil; recording = nil; audio.stop() }
 }
 
 final class ArtifactDiscussion: NSViewController, NSTextViewDelegate {
