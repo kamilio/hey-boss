@@ -201,8 +201,9 @@ struct ConversationError: LocalizedError {
     var errorDescription: String? { message }
 }
 
-final class NoRedirects: NSObject, URLSessionTaskDelegate {
+final class NoRedirects: NSObject, URLSessionWebSocketDelegate {
     private let caCertificate: String?
+    var webSocketEvent: ((ConnectionDiagnostics.Stage, Error?, Int?) -> Void)?
     init(caCertificate: String? = nil) { self.caCertificate = caCertificate }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
@@ -224,12 +225,25 @@ final class NoRedirects: NSObject, URLSessionTaskDelegate {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        webSocketEvent?(.websocket_open, nil, nil)
+    }
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
+                    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        webSocketEvent?(.close, nil, closeCode.rawValue)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard task is URLSessionWebSocketTask else { return }
+        webSocketEvent?(.websocket_complete, error, (task.response as? HTTPURLResponse)?.statusCode)
+    }
 }
 
 @MainActor
 final class Transport {
     var connection: Connection
     private let session: URLSession
+    private let diagnostics: ConnectionDiagnostics
     private var tunnel: NativeTunnel?
     private var local = true
     private var checked = Date.distantPast
@@ -241,6 +255,8 @@ final class Transport {
     private(set) var route = "Wi-Fi"
     init(_ connection: Connection) {
         self.connection = connection
+        diagnostics = ConnectionDiagnostics(connection)
+        diagnostics.record(.connect)
         local = connection.localOrigin != nil
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil; config.timeoutIntervalForRequest = 6
@@ -251,10 +267,18 @@ final class Transport {
         }
         pathMonitor.start(queue: .global(qos: .utility))
     }
-    func close() { closed = true; pathMonitor.cancel(); probing?.cancel(); tunnel?.close(); tunnel = nil; session.invalidateAndCancel() }
+    func close() {
+        guard !closed else { return }
+        diagnostics.record(.close)
+        closed = true; pathMonitor.cancel(); probing?.cancel(); tunnel?.close(); tunnel = nil; session.invalidateAndCancel()
+    }
 
     func networkChanged(_ path: NWPath) {
-        guard !closed, connection.remote != nil else { return }
+        guard !closed else { return }
+        diagnostics.route = path.status != .satisfied ? .unavailable : path.usesInterfaceType(.wifi) ? .wifi :
+            path.usesInterfaceType(.cellular) ? .cellular : path.usesInterfaceType(.wiredEthernet) ? .wired : .other
+        diagnostics.record(.network_changed)
+        guard connection.remote != nil else { return }
         networkRevision += 1
         let revision = networkRevision
         probing?.cancel(); probing = nil; checked = .distantPast
@@ -293,7 +317,7 @@ final class Transport {
     func verify() async throws -> [String: Any] {
         guard !closed else { throw CancellationError() }
         let existing = tunnel
-        let active = try existing ?? NativeTunnel(connection: connection)
+        let active = try existing ?? NativeTunnel(connection: connection, diagnostics: diagnostics)
         do {
             let response = try await active.request(body: JSONSerialization.data(withJSONObject: ["action": "state", "format": "markdown"]))
             let value = try await decoded(response)
@@ -334,7 +358,7 @@ final class Transport {
                 throw error // Never replay microphone data or a POST here.
             }
         } else {
-            if tunnel == nil { tunnel = try NativeTunnel(connection: connection) }
+            if tunnel == nil { tunnel = try NativeTunnel(connection: connection, diagnostics: diagnostics) }
             let active = tunnel!
             remoteRequests += 1
             defer {
@@ -368,7 +392,15 @@ final class Transport {
         request.setValue(connection.origin.absoluteString, forHTTPHeaderField: "Origin")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let token = connection.remote?.token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        let (data, result) = try await session.data(for: request)
-        return ((result as? HTTPURLResponse)?.statusCode ?? 0, data)
+        diagnostics.record(.request_start)
+        do {
+            let (data, result) = try await session.data(for: request)
+            let status = (result as? HTTPURLResponse)?.statusCode ?? 0
+            diagnostics.record(.request_complete, status: status)
+            return (status, data)
+        } catch {
+            diagnostics.record(.request_failed, error: error)
+            throw error
+        }
     }
 }

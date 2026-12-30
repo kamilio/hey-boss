@@ -1,0 +1,114 @@
+import XCTest
+import CryptoKit
+@testable import HeyConversation
+
+@MainActor
+final class ConnectionDiagnosticsTests: XCTestCase {
+    private func connection(host: String = "mac.local") -> Connection {
+        Connection(origin: URL(string: "https://\(host):8443")!,
+                   privateKey: Curve25519.KeyAgreement.PrivateKey().rawRepresentation.base64EncodedString(),
+                   remote: Connection.Remote(bridge_url: "wss://\(host):8443/tunnel",
+                       router_public_key: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.base64EncodedString(),
+                       tunnel_address: "10.77.0.2", backend_url: "https://\(host):8443", ca_certificate: "fixture-ca", token: "private-token"))
+    }
+
+    func testCollectorOnlyUsesMatchingLANBackendWithCA() throws {
+        for host in ["mac.local", "Mac.LOCAL", "mac.local.", "192.168.1.20", "10.1.2.3", "172.16.0.1", "169.254.1.2", "[fd12::1]", "[fe80::1]"] {
+            XCTAssertEqual(ConnectionDiagnostics.endpoint(connection(host: host))?.path, "/diagnostics", host)
+        }
+        for host in ["example.com", "mac.local.example.com", "local", "8.8.8.8", "127.0.0.1", "172.32.0.1", "192.169.1.2", "010.10.10.10", "0x08080808", "134744072", "[::1]", "[2001:4860:4860::8888]", "[::ffff:8.8.8.8]"] {
+            XCTAssertNil(ConnectionDiagnostics.endpoint(connection(host: host)), host)
+        }
+        var value = connection()
+        value.remote?.backend_url = "https://other.local:8443"
+        XCTAssertNil(ConnectionDiagnostics.endpoint(value))
+        for url in ["http://mac.local:8443", "https://user:secret@mac.local:8443", "https://mac.local:8443/api", "https://mac.local:8443?token=secret", "https://mac.local:8443#secret"] {
+            value.remote?.backend_url = url
+            XCTAssertNil(ConnectionDiagnostics.endpoint(value), url)
+        }
+        value = connection(); value.remote?.ca_certificate = nil
+        XCTAssertNil(ConnectionDiagnostics.endpoint(value))
+    }
+
+    func testEventContainsOnlyBoundedMetadataAndOriginalCodes() throws {
+        let underlying = NSError(domain: NSPOSIXErrorDomain, code: 61, userInfo: [NSLocalizedDescriptionKey: "private-payload"])
+        let error = NSError(domain: NSURLErrorDomain, code: -1004, userInfo: [
+            NSUnderlyingErrorKey: underlying, NSLocalizedDescriptionKey: "private-token private-key private-profile private-chat",
+            NSURLErrorFailingURLErrorKey: URL(string: "https://private-host.local/secret")!,
+            "headers": ["Authorization": "Bearer private-token"]])
+        let event = ConnectionDiagnostics.Event(session: UUID(), build: "2026.12.30", stage: .websocket_complete,
+            time_ms: UInt64.max, elapsed_ms: 123, error: error, status: 503, route: .wifi)
+        let data = try JSONEncoder().encode(event)
+        XCTAssertLessThanOrEqual(data.count, 4096)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(json.keys), Set(["session", "build", "stage", "time_ms", "elapsed_ms", "error_domain", "error_code", "underlying_domain", "underlying_code", "status", "route"]))
+        XCTAssertEqual(json["error_domain"] as? String, NSURLErrorDomain)
+        XCTAssertEqual(json["error_code"] as? Int, -1004)
+        XCTAssertEqual(json["underlying_domain"] as? String, NSPOSIXErrorDomain)
+        XCTAssertEqual(json["underlying_code"] as? Int, 61)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("private-"))
+        XCTAssertNotNil(UUID(uuidString: try XCTUnwrap(json["session"] as? String)))
+
+        for build in ["private-token", String(repeating: "1", count: 33), ""] {
+            let unsafe = ConnectionDiagnostics.Event(session: UUID(), build: build, stage: .connect, time_ms: 0, elapsed_ms: 0,
+                error: NSError(domain: "private-token", code: 1), status: -1)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(unsafe)) as? [String: Any])
+            XCTAssertEqual(json["build"] as? String, "0")
+            XCTAssertNil(json["error_domain"]); XCTAssertNil(json["status"])
+        }
+    }
+
+    func testFirstFailureSurvivesLaterSendReceiveAndCompletionErrors() async throws {
+        var connection = connection(host: "127.0.0.1"); connection.remote?.ca_certificate = nil
+        connection.remote?.bridge_url = "wss://127.0.0.1:9/tunnel"
+        let tunnel = try NativeTunnel(connection: connection)
+        defer { tunnel.close() }
+        let original = NSError(domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted,
+                               userInfo: [NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: -9807)])
+        tunnel.recordFailure(original, stage: .websocket_receive)
+        tunnel.recordFailure(NSError(domain: NSPOSIXErrorDomain, code: 57), stage: .websocket_send)
+        tunnel.recordFailure(NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost), stage: .websocket_complete)
+        XCTAssertTrue(tunnel.failure as NSError? === original)
+        do {
+            _ = try await tunnel.request(body: Data())
+            XCTFail("The original failure must be thrown before sending a request.")
+        } catch { XCTAssertTrue(error as NSError === original) }
+    }
+
+    func testCancellationAndCloseDoNotBecomeFailures() throws {
+        var connection = connection(host: "127.0.0.1"); connection.remote?.ca_certificate = nil
+        connection.remote?.bridge_url = "wss://127.0.0.1:9/tunnel"
+        let tunnel = try NativeTunnel(connection: connection)
+        tunnel.recordFailure(CancellationError(), stage: .websocket_receive)
+        tunnel.recordFailure(URLError(.cancelled), stage: .websocket_complete)
+        XCTAssertNil(tunnel.failure)
+        tunnel.close()
+        tunnel.recordFailure(URLError(.networkConnectionLost), stage: .websocket_send)
+        XCTAssertNil(tunnel.failure)
+        let event = ConnectionDiagnostics.Event(session: UUID(), build: "1", stage: .close, time_ms: 0, elapsed_ms: 0, error: URLError(.cancelled))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? [String: Any])
+        XCTAssertNil(json["error_domain"]); XCTAssertNil(json["error_code"])
+    }
+
+    func testDelegateCapturesCompletionAndNeverFollowsRedirects() {
+        let delegate = NoRedirects()
+        let socket = URLSession.shared.webSocketTask(with: URL(string: "wss://mac.local/tunnel")!)
+        let original = NSError(domain: NSURLErrorDomain, code: -1004)
+        var stages = [ConnectionDiagnostics.Stage]()
+        delegate.webSocketEvent = { stage, error, status in
+            stages.append(stage)
+            if stage == .websocket_complete { XCTAssertTrue(error as NSError? === original) }
+        }
+        delegate.urlSession(.shared, webSocketTask: socket, didOpenWithProtocol: nil)
+        delegate.urlSession(.shared, task: socket, didCompleteWithError: original)
+        delegate.urlSession(.shared, webSocketTask: socket, didCloseWith: .goingAway, reason: Data("secret-reason".utf8))
+        XCTAssertEqual(stages, [.websocket_open, .websocket_complete, .close])
+        let url = URL(string: "https://public.example/diagnostics")!
+        let response = HTTPURLResponse(url: url, statusCode: 307, httpVersion: nil, headerFields: nil)!
+        var called = false
+        delegate.urlSession(.shared, task: socket, willPerformHTTPRedirection: response, newRequest: URLRequest(url: url)) { request in
+            called = true; XCTAssertNil(request)
+        }
+        XCTAssertTrue(called)
+    }
+}

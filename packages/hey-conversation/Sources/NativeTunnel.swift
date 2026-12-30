@@ -6,16 +6,19 @@ final class NativeTunnel {
     private let socket: URLSessionWebSocketTask
     private let session: URLSession
     private let connection: Connection
+    private let diagnostics: ConnectionDiagnostics
     private var ticking: Task<Void, Never>?
     private var sleeping: Task<Void, Never>?
     private var needsPoll = false
     private var receiving: Task<Void, Never>?
-    private var failure: Error?
+    private(set) var failure: Error?
     private var buffer = [UInt8](repeating: 0, count: 65536)
     private var idleStreams = [UInt32]()
 
-    init(connection: Connection) throws {
+    init(connection: Connection, diagnostics: ConnectionDiagnostics? = nil) throws {
         self.connection = connection
+        self.diagnostics = diagnostics ?? ConnectionDiagnostics(connection)
+        self.diagnostics.record(.connect)
         guard let remote = connection.remote, let backend = URL(string: remote.backend_url), let host = backend.host,
               let bridge = URL(string: remote.bridge_url), bridge.scheme == "wss" else { throw ConversationError("Remote connection settings are incomplete.") }
         var config: [String: Any] = ["private_key": connection.privateKey, "router_public_key": remote.router_public_key,
@@ -26,10 +29,19 @@ final class NativeTunnel {
         let json = String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
         guard let core = json.withCString({ hc_create($0) }) else { throw ConversationError("The private tunnel configuration is invalid.") }
         self.core = core
-        session = URLSession(configuration: .ephemeral, delegate: NoRedirects(caCertificate: remote.ca_certificate), delegateQueue: nil)
+        let delegate = NoRedirects(caCertificate: remote.ca_certificate)
+        session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         var request = URLRequest(url: bridge)
         request.setValue(connection.origin.absoluteString, forHTTPHeaderField: "Origin")
-        socket = session.webSocketTask(with: request); socket.maximumMessageSize = 65536; socket.resume()
+        request.setValue(self.diagnostics.id.uuidString, forHTTPHeaderField: "X-Hey-Connection")
+        socket = session.webSocketTask(with: request); socket.maximumMessageSize = 65536
+        delegate.webSocketEvent = { [weak self, diagnostics = self.diagnostics] stage, error, status in
+            Task { @MainActor in
+                if let self, self.core != nil, let error { self.recordFailure(error, stage: stage, status: status) }
+                else { diagnostics.record(stage, error: error, status: status) }
+            }
+        }
+        socket.resume()
         receiving = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -40,7 +52,7 @@ final class NativeTunnel {
                     try data.withUnsafeBytes { raw in try self.check(hc_receive(core, raw.bindMemory(to: UInt8.self).baseAddress!, data.count)) }
                     try self.check(hc_poll(core))
                     self.wake()
-                } catch { self.failure = error; return }
+                } catch { self.recordFailure(error, stage: .websocket_receive); return }
             }
         }
         ticking = Task { [weak self] in
@@ -61,7 +73,7 @@ final class NativeTunnel {
                     self.sleeping = sleeper
                     await sleeper.value
                     self.sleeping = nil
-                } catch { self.failure = error; return }
+                } catch { self.recordFailure(error, stage: .websocket_send); return }
             }
         }
     }
@@ -72,11 +84,18 @@ final class NativeTunnel {
         sleeping?.cancel()
     }
     func close() {
+        guard core != nil else { return }
+        diagnostics.record(.close)
         ticking?.cancel(); sleeping?.cancel(); receiving?.cancel()
         ticking = nil; sleeping = nil; receiving = nil
         socket.cancel(with: .goingAway, reason: nil); session.invalidateAndCancel()
         idleStreams.removeAll()
         if let core { hc_destroy(core); self.core = nil }
+    }
+    func recordFailure(_ error: Error, stage: ConnectionDiagnostics.Stage, status: Int? = nil) {
+        guard core != nil, !ConnectionDiagnostics.isCancellation(error) else { return }
+        if failure == nil { failure = error }
+        diagnostics.record(stage, error: error, status: status)
     }
     private func check(_ result: Int32) throws {
         if result < 0 {
@@ -95,8 +114,20 @@ final class NativeTunnel {
         return core
     }
     func request(body: Data, cancelled: () -> Bool = { false }) async throws -> (Int, Data) {
+        diagnostics.record(.request_start)
+        do {
+            let response = try await performRequest(body: body, cancelled: cancelled)
+            diagnostics.record(.request_complete, status: response.0)
+            return response
+        } catch {
+            diagnostics.record(.request_failed, error: error)
+            throw error
+        }
+    }
+    private func performRequest(body: Data, cancelled: () -> Bool) async throws -> (Int, Data) {
         let deadline = Date().addingTimeInterval(15)
         while !hc_ready(try active(until: deadline, cancelled: cancelled)) { try await Task.sleep(for: .milliseconds(10)) }
+        diagnostics.record(.wireguard_ready)
         let core = try active(until: deadline, cancelled: cancelled)
         let remote = connection.remote!, backend = URL(string: remote.backend_url)!
         let port = backend.port ?? (backend.scheme == "https" ? 443 : 80)
