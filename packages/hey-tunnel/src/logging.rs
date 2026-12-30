@@ -59,6 +59,7 @@ pub fn init(directory: &Path) -> io::Result<()> {
 
 pub(crate) struct ConnectionLog {
     session: String,
+    client_session: Option<String>,
     peer: SocketAddr,
     started: Instant,
     pub stage: &'static str,
@@ -76,6 +77,7 @@ impl ConnectionLog {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ),
             peer,
+            client_session: None,
             started: Instant::now(),
             stage: "accept",
             sent: 0,
@@ -88,6 +90,20 @@ impl ConnectionLog {
         self.write(None);
     }
 
+    pub fn correlate(&mut self, session: &str) {
+        if session.len() == 36
+            && session.bytes().enumerate().all(|(i, byte)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            })
+        {
+            self.client_session = Some(session.to_owned());
+        }
+    }
+
     pub fn failed(&self, error: &(dyn std::error::Error + 'static)) {
         self.write(Some(error));
     }
@@ -97,6 +113,9 @@ impl ConnectionLog {
             "time_ms":millis(), "elapsed_ms":self.started.elapsed().as_millis() as u64,
             "peer":self.peer.to_string(), "stage":self.stage,
             "sent_bytes":self.sent, "received_bytes":self.received});
+        if let Some(session) = &self.client_session {
+            value["client_session"] = session.clone().into();
+        }
         if let Some(error) = error {
             // Never serialize Display/Debug: protocol errors can contain client data.
             let mut current = Some(error);
@@ -165,6 +184,13 @@ mod tests {
         assert!(!record.contains("SECRET"));
         assert!(!record.contains("Authorization"));
         assert!(!record.contains("private_key"));
+        log.correlate("Authorization: Bearer SECRET");
+        assert!(log.record(None).get("client_session").is_none());
+        log.correlate("bbbbbbbb-1111-2222-3333-aaaaaaaaaaaa");
+        assert_eq!(
+            log.record(None)["client_session"],
+            "bbbbbbbb-1111-2222-3333-aaaaaaaaaaaa"
+        );
     }
 
     #[test]

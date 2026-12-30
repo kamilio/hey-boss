@@ -115,11 +115,12 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
         .max_message_size(Some(65535))
         .max_frame_size(Some(65535));
     log.stage = "websocket_accept";
+    let mut client_session = None;
     let mut websocket = timeout(
         Duration::from_secs(10),
         accept_hdr_async_with_config(
             stream,
-            move |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
+            |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
                 if request.uri().path() != "/tunnel"
                     || request.uri().query().is_some()
                     || request
@@ -133,12 +134,21 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                         .body(Some("Origin or path rejected".into()))
                         .unwrap());
                 }
+                client_session = request
+                    .headers()
+                    .get("x-hey-connection")
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|value| value.len() == 36)
+                    .map(str::to_owned);
                 Ok(response)
             },
             Some(config),
         ),
     )
     .await??;
+    if let Some(session) = client_session {
+        log.correlate(&session);
+    }
     log.event("websocket_ready");
     // Resolve again for each connection so a router's dynamic DNS can change.
     log.stage = "router_resolve";
@@ -182,8 +192,8 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                         log.stage = "udp_send";
                         udp.send(&bytes).await?;
-                        if log.sent == 0 { log.event("first_udp_sent"); }
                         log.sent += bytes.len() as u64;
+                        if log.sent == bytes.len() as u64 { log.event("first_udp_sent"); }
                     },
                     Some(Ok(Message::Ping(bytes))) => { log.stage = "websocket_send"; websocket.send(Message::Pong(bytes)).await?; },
                     Some(Ok(Message::Pong(_))) => {},
