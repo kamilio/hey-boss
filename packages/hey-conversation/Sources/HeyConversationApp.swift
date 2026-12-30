@@ -438,6 +438,7 @@ struct ConversationView: View {
             VoiceIndicator(store: store)
         }.padding(.horizontal, 12).padding(.top, 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("voicePresentation")
             .task { if store.before != nil { await store.page(before: nil) } }
     }
