@@ -13,7 +13,7 @@ let localDown=false, localHang=false, leaveAfterSend=false, sendAttempts=0, brid
 const localSockets=new Set(), bridgeSockets=new Set();
 const chats=new Map([[selected,{id:selected,title:'Plan for today',messages:[]}]]), receipts=new Map();
 let inputSequence=0,inputAccepted=0,inputOffset=0,inputBytes=0,inputRetries=0,inputMismatches=0;
-let lostInput=false,leaveAfterInput=false,partialInput=false,noInputAcknowledgements=false,slowInput=false,blockedInput=false;
+let lostInput=false,leaveAfterInput=false,partialInput=false,noInputAcknowledgements=false,noDuplex=false,slowInput=false,blockedInput=false;
 let holdRemoteInput=false;
 const remoteInputReplies=[];
 const inputPackets=new Map();
@@ -97,7 +97,7 @@ async function handler(req,res) {
     if(input.reset)await resetBridge();
     if(input.reset){offline=false;remote=false;lost=false;delayedMute=false;localDown=false;localHang=false;leaveAfterSend=false;sendAttempts=0;bridgeOpens=0;session=null;muted=false;paused=false;receipts.clear();selected='11111111-1111-4111-8111-111111111111';chats.clear();chats.set(selected,{id:selected,title:'Plan for today',messages:[],queue:[]});revision++;}
     if(input.reset){outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;}
-    if(input.reset){inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;lostInput=false;leaveAfterInput=false;partialInput=false;noInputAcknowledgements=false;slowInput=false;blockedInput=false;inputPackets.clear();}
+    if(input.reset){inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;lostInput=false;leaveAfterInput=false;partialInput=false;noInputAcknowledgements=false;noDuplex=false;slowInput=false;blockedInput=false;inputPackets.clear();}
     if(input.reset||input.releaseVerifyingStates){verifyDelay=false;for(const release of verifyingReplies.splice(0))release();}
     if('verifyDelay'in input)verifyDelay=input.verifyDelay;
     if(input.reset){missingQueuedSend=false;mismatchedChat=false;holdQueue=false;queuePaused=false;lostQueued=false;delayedSend=false;delivered.clear();cancelRequests.length=0;resumeRequests.length=0;}
@@ -111,7 +111,7 @@ async function handler(req,res) {
     if('localDown'in input){localDown=input.localDown;if(localDown)for(const socket of localSockets)socket.destroy();}
     if('localHang'in input)localHang=input.localHang;
     if('lostInput'in input)lostInput=input.lostInput;if('leaveAfterInput'in input)leaveAfterInput=input.leaveAfterInput;
-    if('partialInput'in input)partialInput=input.partialInput;if('noInputAcknowledgements'in input)noInputAcknowledgements=input.noInputAcknowledgements;
+    if('partialInput'in input)partialInput=input.partialInput;if('noInputAcknowledgements'in input)noInputAcknowledgements=input.noInputAcknowledgements;if('noDuplex'in input)noDuplex=input.noDuplex;
     if('slowInput'in input)slowInput=input.slowInput;
     if('blockedInput'in input)blockedInput=input.blockedInput;
     if('deferIdleState'in input)deferIdleState=input.deferIdleState;
@@ -216,7 +216,7 @@ async function handler(req,res) {
       return reply({chat:chat.id});
     case 'new': selected=crypto.randomUUID();chats.set(selected,{id:selected,title:'New conversation',messages:[]});revision++;return reply({chat:selected});
     case 'open':selected=p.chat;revision++;return reply({chat:selected});
-    case 'start':session=p.session;muted=false;paused=false;played=0;outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();return reply({chat:chat.id,duplex:false,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
+    case 'start':session=p.session;muted=false;paused=false;played=0;outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();return reply({chat:chat.id,duplex:p.duplex===true&&!noDuplex,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
     case 'stop':
       if(session!==p.session)return json({status:'error',error:'Voice session ended.'});
       session=null;return reply({});

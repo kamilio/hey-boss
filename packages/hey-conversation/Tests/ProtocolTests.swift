@@ -417,25 +417,25 @@ final class ProtocolTests: XCTestCase {
         defer { transport.close() }
         let state = try await transport.api(["action": "state"])
         let chat = try XCTUnwrap(state["chat"] as? String), session = UUID().uuidString
-        let ready = try await transport.api(["action": "start", "chat": chat, "session": session])
+        let ready = try await transport.api(["action": "start", "chat": chat, "session": session, "duplex": true])
         let maximum = try XCTUnwrap(ready["inputBytes"] as? Int)
         XCTAssertEqual(maximum, 32768)
         let capture = MicrophoneBuffer()
-        var captured = Data(repeating: 1, count: 96000), delivered = Data()
+        var captured = Data(repeating: 1, count: 192000), delivered = Data()
         capture.append(captured)
-        // Keep producing 16 kHz PCM16 during each real 350 ms exchange.
+        // Keep producing 16 kHz mic/reference PCM16 pairs during each real 350 ms exchange.
         let recording = Task {
             var value: UInt8 = 2
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(20)) } catch { return }
-                let bytes = Data(repeating: value, count: 640)
+                let bytes = Data(repeating: value, count: 1280)
                 captured.append(bytes); capture.append(bytes); value &+= 1
             }
         }
         defer { recording.cancel() }
         var accepted = 0
         let started = Date()
-        for _ in 0..<12 {
+        for _ in 0..<24 {
             let packet = try capture.take(maxBytes: maximum)
             do {
                 let reply = try await transport.api(["action": "exchange", "chat": chat, "session": session,
@@ -448,11 +448,11 @@ final class ProtocolTests: XCTestCase {
                 XCTAssertEqual(retry.0, packet.0)
                 XCTAssertEqual(retry.1, packet.1)
             }
-            if capture.queuedBytes <= 16000 { break }
+            if capture.queuedBytes <= 32000 { break }
         }
         recording.cancel(); await recording.value
-        XCTAssertLessThanOrEqual(capture.queuedBytes, 16000, "Capture must catch up despite RTT exceeding the old 240 ms packet duration")
-        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+        XCTAssertLessThanOrEqual(capture.queuedBytes, 32000, "Capture must catch up despite RTT exceeding the old 240 ms packet duration")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 9)
         let tail = try capture.take(maxBytes: maximum)
         if !tail.0.isEmpty {
             let reply = try await transport.api(["action": "exchange", "chat": chat, "session": session,
@@ -655,6 +655,22 @@ final class ProtocolTests: XCTestCase {
         await store.refresh(); store.startVoice()
         // Simulator audio start and stop can each block while its host device reconfigures.
         let deadline = Date().addingTimeInterval(10)
+        while (store.voiceStarting || store.notice.isEmpty), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(store.voiceOn)
+        XCTAssertFalse(store.voiceStarting)
+        XCTAssertTrue(store.notice.contains("Update Hey Boss"), store.notice)
+        let state = try await fixture()
+        XCTAssertTrue(state["session"] is NSNull)
+        await store.disconnect()
+        _ = try await fixture(["reset": true])
+    }
+    @MainActor func testVoiceRequiresDuplexEchoCancellationSupport() async throws {
+        _ = try await fixture(["reset": true, "noDuplex": true])
+        let transport = try await pairedTransport()
+        transport.close()
+        let store = ConversationStore()
+        await store.refresh(); store.startVoice()
+        let deadline = Date().addingTimeInterval(5)
         while (store.voiceStarting || store.notice.isEmpty), Date() < deadline { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertFalse(store.voiceOn)
         XCTAssertFalse(store.voiceStarting)
@@ -1173,7 +1189,7 @@ final class ProtocolTests: XCTestCase {
         buffer.mute(true); XCTAssertEqual(try buffer.take().0.count, 0)
         buffer.append(Data(repeating: 1, count: 100))
         XCTAssertEqual(try buffer.take().0.count, 0)
-        buffer.mute(false); buffer.append(Data(repeating: 1, count: 3_840_001))
+        buffer.mute(false); buffer.append(Data(repeating: 1, count: 7_680_001))
         XCTAssertThrowsError(try buffer.take())
         buffer.mute(true)
         XCTAssertEqual(try buffer.take().0.count, 0)

@@ -586,11 +586,11 @@ final class ConversationStore {
                       transport === currentTransport, selection == currentSelection else { throw CancellationError() }
                 sessionID = id
                 UserDefaults.standard.set(["chat": chat, "session": id], forKey: "voiceStop")
-                let ready = try await call("start", ["chat": chat, "duplex": false])
+                let ready = try await call("start", ["chat": chat, "duplex": true])
                 guard !Task.isCancelled, audio === engine, sessionID == id,
                       transport === currentTransport, selection == currentSelection else { throw CancellationError() }
-                guard ready["inputAcknowledged"] as? Bool == true else { throw ConversationError("Update Hey Boss on your Mac to start voice.") }
-                let inputBytes = min(32768, max(2, ready["inputBytes"] as? Int ?? 16384)) / 2 * 2
+                guard ready["duplex"] as? Bool == true, ready["inputAcknowledged"] as? Bool == true else { throw ConversationError("Update Hey Boss on your Mac to start voice.") }
+                let inputBytes = min(32768, max(4, ready["inputBytes"] as? Int ?? 16384)) / 4 * 4
                 try Task.checkCancellation()
                 snapshot?.voice = Snapshot.Voice(phase: "listening", message: "Listening", interrupt: false, listeningPaused: false)
                 snapshot?.muted = false; snapshot?.paused = false; snapshot?.canPause = false; snapshot?.interruptLabel = nil

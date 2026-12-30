@@ -9,17 +9,43 @@ final class MicrophoneBuffer: @unchecked Sendable {
     private var overflow = false
     private var sequence = 0
     private var pending: Data?
+    private var playback = [Int16]()
+    private var headphones = false
     func append(_ bytes: Data) {
         lock.lock(); defer { lock.unlock() }
+        appendLocked(bytes)
+    }
+    private func appendLocked(_ bytes: Data) {
         guard !muted, !overflow else { return }
-        if data.count + (pending?.count ?? 0) + bytes.count > 3_840_000 { overflow = true }
+        if data.count + (pending?.count ?? 0) + bytes.count > 7_680_000 { overflow = true }
         else { data.append(bytes) }
+    }
+    func setHeadphones(_ value: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        headphones = value; playback.removeAll(keepingCapacity: true)
+    }
+    func bufferPlayback(_ samples: UnsafeBufferPointer<Int16>) {
+        lock.lock(); defer { lock.unlock() }
+        guard !muted, !headphones else { return }
+        playback.append(contentsOf: samples)
+        // Match the Mac's bounded, 200 ms render reference; never use queued TTS.
+        if playback.count > 3200 { playback.removeFirst(playback.count - 3200) }
+    }
+    func capture(_ samples: UnsafeBufferPointer<Int16>) {
+        lock.lock(); defer { lock.unlock() }
+        guard !muted, !overflow else { return }
+        var stereo = [Int16](repeating: 0, count: samples.count * 2)
+        for i in samples.indices { stereo[2 * i] = samples[i].littleEndian }
+        let used = min(samples.count, playback.count)
+        for i in 0..<used { stereo[2 * i + 1] = playback[i].littleEndian }
+        playback.removeFirst(used)
+        stereo.withUnsafeBytes { appendLocked(Data($0)) }
     }
     func take(maxBytes: Int = 16384) throws -> (Data, Int) {
         lock.lock(); defer { lock.unlock() }
         if overflow { throw ConversationError("Voice stopped while offline. Some speech couldn’t be sent. Start voice when connected.") }
         if let pending { return (pending, sequence) }
-        let count = min(data.count, max(2, min(maxBytes, 32768)) / 2 * 2)
+        let count = min(data.count, max(4, min(maxBytes, 32768)) / 4 * 4)
         guard count > 0 else { return (Data(), sequence) }
         // Copy just the packet, so capture can append without copying the entire backlog.
         let packet = data.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: count) }
@@ -40,7 +66,7 @@ final class MicrophoneBuffer: @unchecked Sendable {
     }
     func mute(_ value: Bool) {
         lock.lock(); defer { lock.unlock() }
-        muted = value; if value { data.removeAll(keepingCapacity: true); pending = nil; overflow = false }
+        muted = value; if value { data.removeAll(keepingCapacity: true); pending = nil; overflow = false; playback.removeAll(keepingCapacity: true) }
     }
 }
 
@@ -86,14 +112,18 @@ final class VoiceAudio {
         try session.setActive(true)
         Self.sessionOwner = self
         do {
-            try configureInput()
             engine.attach(player); engine.connect(player, to: engine.mainMixerNode, format: output)
+            try configureInput()
             engine.prepare(); try engine.start(); player.play()
         } catch { stop(); throw error }
     }
     private func configureInput() throws {
         let input = engine.inputNode
-        if tapped { input.removeTap(onBus: 0); tapped = false }
+        if tapped { input.removeTap(onBus: 0); engine.mainMixerNode.removeTap(onBus: 0); tapped = false }
+        let headphones = AVAudioSession.sharedInstance().currentRoute.outputs.allSatisfy {
+            [.headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE].contains($0.portType)
+        }
+        microphone.setHeadphones(headphones)
         if !input.isVoiceProcessingEnabled { try input.setVoiceProcessingEnabled(true) }
         var ducking = input.voiceProcessingOtherAudioDuckingConfiguration
         ducking.enableAdvancedDucking = false; ducking.duckingLevel = .min
@@ -102,17 +132,30 @@ final class VoiceAudio {
         guard source.sampleRate > 0, source.channelCount > 0,
               let destination = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false),
               let converter = AVAudioConverter(from: source, to: destination) else { throw ConversationError("Microphone unavailable. Check your audio connection and start voice again.") }
+        // VoiceProcessingIO's first channel is the processed mic. Keep both
+        // client buses in its hardware format, as on the Mac.
+        converter.channelMap = [0]
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: source)
+        guard let renderConverter = AVAudioConverter(from: source, to: destination) else { throw ConversationError("Cannot read playback audio.") }
+        renderConverter.channelMap = [0]
         let capture = microphone
-        input.installTap(onBus: 0, bufferSize: 1024, format: source) { buffer, _ in
+        @Sendable func mono(_ buffer: AVAudioPCMBuffer, _ converter: AVAudioConverter) -> AVAudioPCMBuffer? {
             let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * 16000 / source.sampleRate) + 16)
-            guard let pcm = AVAudioPCMBuffer(pcmFormat: destination, frameCapacity: capacity) else { return }
+            guard let pcm = AVAudioPCMBuffer(pcmFormat: destination, frameCapacity: capacity) else { return nil }
             var supplied = false, error: NSError?
             converter.convert(to: pcm, error: &error) { _, status in
                 if supplied { status.pointee = .noDataNow; return nil }
                 supplied = true; status.pointee = .haveData; return buffer
             }
-            guard error == nil, pcm.frameLength > 0, let samples = pcm.int16ChannelData?[0] else { return }
-            capture.append(Data(bytes: samples, count: Int(pcm.frameLength) * 2))
+            return error == nil && pcm.frameLength > 0 ? pcm : nil
+        }
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: source) { buffer, _ in
+            guard let pcm = mono(buffer, renderConverter), let samples = pcm.int16ChannelData?[0] else { return }
+            capture.bufferPlayback(UnsafeBufferPointer(start: samples, count: Int(pcm.frameLength)))
+        }
+        input.installTap(onBus: 0, bufferSize: 1024, format: source) { buffer, _ in
+            guard let pcm = mono(buffer, converter), let samples = pcm.int16ChannelData?[0] else { return }
+            capture.capture(UnsafeBufferPointer(start: samples, count: Int(pcm.frameLength)))
         }
         tapped = true
     }
@@ -178,7 +221,7 @@ final class VoiceAudio {
         microphone.mute(true)
         guard !stopped else { return }
         stopped = true; epoch += 1; player.stop()
-        if tapped { engine.inputNode.removeTap(onBus: 0); tapped = false }
+        if tapped { engine.inputNode.removeTap(onBus: 0); engine.mainMixerNode.removeTap(onBus: 0); tapped = false }
         engine.stop()
         if Self.sessionOwner === self {
             Self.sessionOwner = nil

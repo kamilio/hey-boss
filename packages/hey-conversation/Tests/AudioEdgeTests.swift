@@ -4,6 +4,87 @@ import Darwin
 @testable import HeyConversation
 
 final class AudioEdgeTests: XCTestCase {
+    func testDuplexCapturePreservesUserSpeechAndRenderedReferenceAcrossRetries() throws {
+        let microphone = MicrophoneBuffer()
+        [Int16(100), -200].withUnsafeBufferPointer { microphone.bufferPlayback($0) }
+        [Int16(10), -20, 30].withUnsafeBufferPointer { microphone.capture($0) }
+        let expected = [Int16(10), 100, -20, -200, 30, 0].withUnsafeBytes { Data($0) }
+        let first = try microphone.take(maxBytes: 7)
+        XCTAssertEqual(first.0, expected.prefix(4), "Packets must contain complete mic/reference pairs.")
+        XCTAssertEqual(try microphone.take(maxBytes: 32768).0, first.0)
+        try microphone.acknowledge(first.1)
+        let rest = try microphone.take()
+        XCTAssertEqual(rest.0, expected.dropFirst(4))
+        try microphone.acknowledge(rest.1)
+        [Int16(40)].withUnsafeBufferPointer { microphone.capture($0) }
+        XCTAssertEqual(try microphone.take().0, [Int16(40), 0].withUnsafeBytes { Data($0) },
+                       "Consumed playback must not suppress subsequent user speech.")
+    }
+
+    func testHeadphonesMuteAndRouteRecoveryDiscardStalePlaybackReferences() throws {
+        let microphone = MicrophoneBuffer()
+        func render() { [Int16(100)].withUnsafeBufferPointer { microphone.bufferPlayback($0) } }
+        func captured() throws -> Data {
+            [Int16(10)].withUnsafeBufferPointer { microphone.capture($0) }
+            let packet = try microphone.take(); try microphone.acknowledge(packet.1)
+            return packet.0
+        }
+        let voiceOnly = [Int16(10), 0].withUnsafeBytes { Data($0) }
+        render(); microphone.setHeadphones(true); render()
+        XCTAssertEqual(try captured(), voiceOnly, "Headset replies must not suppress quiet interruptions.")
+        microphone.setHeadphones(false); render()
+        XCTAssertEqual(try captured(), [Int16(10), 100].withUnsafeBytes { Data($0) })
+        render(); microphone.mute(true); render(); microphone.mute(false)
+        XCTAssertEqual(try captured(), voiceOnly)
+        render(); microphone.setHeadphones(false)
+        XCTAssertEqual(try captured(), voiceOnly, "Rebuilding the graph must discard the old render timeline.")
+        Array(repeating: Int16(100), count: 6400).withUnsafeBufferPointer { microphone.bufferPlayback($0) }
+        Array(repeating: Int16(10), count: 3200).withUnsafeBufferPointer { microphone.capture($0) }
+        let packet = try microphone.take(); try microphone.acknowledge(packet.1)
+        XCTAssertEqual(try captured(), voiceOnly, "A capture gap must not retain more than 200 ms of render audio.")
+    }
+
+    @VoiceAudioActor func testRenderedPlaybackReachesDuplexCaptureAfterEngineRecovery() async throws {
+        let audio = VoiceAudio()
+        defer { audio.stop() }
+        try await audio.start()
+        let engine = try XCTUnwrap(Mirror(reflecting: audio).children.first { $0.label == "engine" }?.value as? AVAudioEngine)
+        var deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while audio.microphone.queuedBytes == 0, ContinuousClock.now < deadline {
+            _ = try audio.recoverIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertGreaterThan(audio.microphone.queuedBytes, 0)
+        XCTAssertTrue(engine.inputNode.isVoiceProcessingEnabled)
+        XCTAssertEqual(AVAudioSession.sharedInstance().category, .playAndRecord)
+        XCTAssertEqual(AVAudioSession.sharedInstance().mode, .voiceChat)
+        let samples = (0..<12000).map { Int16(sin(Double($0) * 2 * .pi * 440 / 24000) * 1000) }
+        let pcm = samples.withUnsafeBytes { Data($0).base64EncodedString() }
+        for generation in 1...2 {
+            if generation == 2 {
+                engine.stop()
+                XCTAssertTrue(try audio.recoverIfNeeded())
+            }
+            audio.microphone.mute(true); audio.microphone.mute(false)
+            // Exercise the speaker reference even if the simulator host uses headphones.
+            audio.microphone.setHeadphones(false)
+            try audio.playback(["generation": generation, "offset": 0, "rate": 24000.0, "pcm": pcm, "volume": 0.25])
+            var heardRender = false
+            deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while !heardRender, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(50))
+                let packet = try audio.microphone.take()
+                XCTAssertEqual(packet.0.count % 4, 0)
+                heardRender = packet.0.withUnsafeBytes { raw in
+                    stride(from: 2, to: raw.count, by: 4).contains { raw.loadUnaligned(fromByteOffset: $0, as: Int16.self) != 0 }
+                }
+                try audio.microphone.acknowledge(packet.1)
+            }
+            XCTAssertTrue(heardRender, "Actual mixer output must accompany capture, including after route recovery.")
+        }
+    }
+
+
     func testAcknowledgedCaptureDoesNotRetainConsumedStorage() throws {
         func footprint() throws -> UInt64 {
             var info = task_vm_info_data_t()
@@ -108,8 +189,8 @@ final class AudioEdgeTests: XCTestCase {
 
     func testCaptureLimitIncludesUnacknowledgedAudioAndReleasesConfirmedBytes() throws {
         let microphone = MicrophoneBuffer()
-        // 120 seconds of 16 kHz, mono, signed 16-bit PCM.
-        let capacity = 120 * 16000 * 2
+        // 120 seconds of 16 kHz microphone + playback, signed 16-bit PCM.
+        let capacity = 120 * 16000 * 4
         microphone.append(Data(repeating: 1, count: capacity))
         let inFlight = try microphone.take(maxBytes: 32768)
         XCTAssertEqual(inFlight.0.count, 32768)
