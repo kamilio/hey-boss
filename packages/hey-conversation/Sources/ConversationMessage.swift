@@ -3,6 +3,39 @@ import UIKit
 
 private let conversationListMarkerGap = NSAttributedString.Key("ConversationListMarkerGap")
 
+struct ConversationTools: View {
+    let tools: [Snapshot.Tool]
+
+    var body: some View {
+        let completed = tools.filter { $0.state == "Completed" }
+        VStack(alignment: .leading, spacing: 4) {
+            if !completed.isEmpty {
+                DisclosureGroup {
+                    detail(completed.map { [$0.label, $0.detail].filter { !$0.isEmpty }.joined(separator: "\n") }.joined(separator: "\n\n"))
+                } label: {
+                    Text(completed.count == 1 ? "1 step" : "\(completed.count) steps")
+                        .frame(minHeight: 44, alignment: .leading)
+                }.foregroundStyle(ConversationColors.muted)
+            }
+            ForEach(tools.indices, id: \.self) { index in
+                if tools[index].state != "Completed" {
+                    DisclosureGroup {
+                        detail(tools[index].detail)
+                    } label: {
+                        Text(verbatim: tools[index].label + " · " + tools[index].state)
+                            .frame(minHeight: 44, alignment: .leading)
+                    }
+                }
+            }
+        }.font(.footnote).tint(ConversationColors.muted)
+    }
+
+    private func detail(_ text: String) -> some View {
+        Text(verbatim: text).monospaced().textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 8)
+    }
+}
+
 struct ConversationMessage: View {
     let text: String
     var body: some View {

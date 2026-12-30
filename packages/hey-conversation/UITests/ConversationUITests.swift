@@ -2,6 +2,45 @@ import XCTest
 import UIKit
 
 final class ConversationUITests: XCTestCase {
+    @MainActor func testToolCallsDuringVoiceFlow() throws {
+        continueAfterFailure = false
+        _ = try pairFixture()
+        app.buttons["startVoice"].tap()
+        XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 15))
+        try control(["toolActivity": true])
+        let running = app.buttons["Run checks · Running"]
+        XCTAssertTrue(running.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["2 steps"].isHittable)
+        XCTAssertTrue(app.buttons["Read missing file · Failed"].isHittable)
+        XCTAssertFalse(app.staticTexts["cargo test\nChecking voice playback…"].exists)
+        running.tap()
+        XCTAssertTrue(app.staticTexts["cargo test\nChecking voice playback…"].waitForExistence(timeout: 5))
+        shot("tools-03-running-during-voice")
+        // Polls omit tools when unchanged; expanding details must survive those polls.
+        Thread.sleep(forTimeInterval: 2)
+        XCTAssertTrue(app.staticTexts["cargo test\nChecking voice playback…"].isHittable)
+        running.tap()
+        app.buttons["Read missing file · Failed"].tap()
+        XCTAssertTrue(app.staticTexts["File not found"].waitForExistence(timeout: 5))
+        app.buttons["Read missing file · Failed"].tap()
+        try control(["completeTools": true, "toolReply": true])
+        XCTAssertTrue(app.buttons["3 steps"].waitForExistence(timeout: 10))
+        XCTAssertFalse(running.exists)
+        app.buttons["3 steps"].tap()
+        let completed = app.staticTexts["Read settings\nVoice enabled\n\nCheck connection\nConnected\n\nRun checks\nAll checks passed"]
+        XCTAssertTrue(completed.waitForExistence(timeout: 5))
+        let reply = app.textViews["The checks are complete."].firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertLessThan(completed.frame.minY, reply.frame.minY)
+        XCTAssertTrue(app.buttons["endVoice"].isHittable)
+        shot("tools-04-completed-steps")
+        app.buttons["endVoice"].tap()
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["3 steps"].exists, "Tool history remains visible after voice ends.")
+        app.buttons["New conversation"].tap()
+        XCTAssertTrue(app.buttons["3 steps"].waitForNonExistence(timeout: 10))
+    }
+
     @MainActor func testCalmConnectionAndSendFeedback() throws {
         continueAfterFailure = false
         let messageField = app.descendants(matching: .any).matching(identifier: "message").firstMatch

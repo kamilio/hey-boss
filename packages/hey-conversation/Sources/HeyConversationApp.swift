@@ -236,7 +236,8 @@ struct ConversationView: View {
     }
 
     private var timeline: some View {
-        VStack(spacing: 0) {
+        let tools = Dictionary(grouping: store.snapshot?.tools ?? [], by: \.at)
+        return VStack(spacing: 0) {
             GeometryReader { geometry in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -245,12 +246,15 @@ struct ConversationView: View {
                                 .font(.footnote).frame(maxWidth: .infinity, minHeight: 44)
                                 .disabled(store.busy || !store.connected)
                         }
-                        if store.messages.isEmpty && (store.snapshot?.visuals?.isEmpty ?? true) && store.draft.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && (store.snapshot?.queue?.isEmpty ?? true) && store.snapshot?.approval == nil && !store.voiceOn && !store.voiceStarting && !composerFocused {
+                        if store.messages.isEmpty && tools.isEmpty && (store.snapshot?.visuals?.isEmpty ?? true) && store.draft.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && (store.snapshot?.queue?.isEmpty ?? true) && store.snapshot?.approval == nil && !store.voiceOn && !store.voiceStarting && !composerFocused {
                             VStack(spacing: 12) {
                                 Image(systemName: "waveform").font(.system(size: 32)).foregroundStyle(ConversationColors.accent)
                                 Text(store.snapshot?.heading ?? "Start a conversation").font(.system(size: titleSize, weight: .semibold))
                                 if let hint = store.snapshot?.hint, !hint.isEmpty { Text(hint).font(.footnote).foregroundStyle(ConversationColors.muted) }
                             }.multilineTextAlignment(.center).frame(maxWidth: .infinity).frame(minHeight: max(0, geometry.size.height - 24))
+                        }
+                        if let activity = tools[store.snapshot?.start ?? 0] {
+                            ConversationTools(tools: activity).id(store.saved.chat)
                         }
                         mediaCards(at: store.snapshot?.start ?? 0)
                         ForEach(store.messages) { message in
@@ -280,6 +284,9 @@ struct ConversationView: View {
                                 }
                                 if message.speaker != "You" { Spacer(minLength: 0) }
                             }.accessibilityElement(children: .contain).accessibilityLabel(message.speaker)
+                            if let activity = tools[message.id + 1] {
+                                ConversationTools(tools: activity).id(store.saved.chat)
+                            }
                             mediaCards(at: message.id + 1)
                         }
                         ForEach(store.saved.outbox.filter { item in item.chat == store.saved.chat && !(store.snapshot?.queue?.contains { $0.id.lowercased() == item.id.lowercased() } ?? false) }) { item in
@@ -406,6 +413,8 @@ struct ConversationView: View {
         let visuals = store.snapshot?.visuals ?? []
         let visual = visuals.first { $0.id == selectedVisual } ?? visuals.last
         let reply = store.messages.last?.speaker == "You" ? nil : store.messages.last(where: { $0.speaker == "Hey Boss" || $0.speaker == "Codex" })?.text
+        let start = store.messages.last(where: { $0.speaker == "You" }).map { $0.id + 1 } ?? store.snapshot?.start ?? 0
+        let tools = (store.snapshot?.tools ?? []).filter { $0.at >= start }
         return VStack(spacing: 8) {
             if visuals.count > 1 {
                 Menu {
@@ -424,9 +433,12 @@ struct ConversationView: View {
                             .id(chat + "/" + visual.id)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    if let reply, !reply.isEmpty {
+                    if reply?.isEmpty == false || !tools.isEmpty {
                         ScrollView {
-                            ConversationMessage(text: reply).padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 12) {
+                                if !tools.isEmpty { ConversationTools(tools: tools).id(start) }
+                                if let reply, !reply.isEmpty { ConversationMessage(text: reply) }
+                            }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
                         }.defaultScrollAnchor(.bottom, for: .sizeChanges)
                             .frame(maxWidth: horizontal && visual != nil ? geometry.size.width * 0.36 : .infinity,
                                    maxHeight: !horizontal && visual != nil ? geometry.size.height * 0.28 : .infinity)

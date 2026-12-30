@@ -2,6 +2,45 @@ import XCTest
 @testable import HeyConversation
 
 final class ProtocolTests: XCTestCase {
+    @MainActor func testToolActivitySurvivesPollingAndFollowsTranscriptPages() async throws {
+        _ = try await fixture(["reset": true, "toolActivity": true])
+        let transport = try await pairedTransport(); transport.close()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        await store.refresh()
+        XCTAssertTrue(store.messages.isEmpty, "Tools can arrive before any assistant text.")
+        XCTAssertEqual(store.snapshot?.tools?.map(\.state), ["Completed", "Completed", "Running", "Failed"])
+        XCTAssertEqual(store.snapshot?.tools?.map(\.at), [0, 0, 0, 0])
+        let revision = store.snapshot?.revision
+        await store.refresh()
+        XCTAssertEqual(store.snapshot?.revision, revision)
+        XCTAssertNil(store.snapshot?.messages, "The fixture must omit unchanged transcript fields.")
+        XCTAssertEqual(store.snapshot?.tools?.count, 4, "Unchanged polls must retain visible tools.")
+
+        _ = try await fixture(["completeTools": true, "toolReply": true])
+        await store.refresh()
+        XCTAssertEqual(store.snapshot?.tools?[2].state, "Completed")
+        XCTAssertEqual(store.snapshot?.tools?[2].detail, "All checks passed")
+        XCTAssertEqual(store.messages.first?.text, "The checks are complete.")
+        _ = try await fixture(["toolActivity": false])
+        await store.refresh()
+        XCTAssertEqual(store.snapshot?.tools?.count, 0, "An explicit empty list must remove old tools.")
+
+        _ = try await fixture(["longHistory": true, "pagedTools": true])
+        await store.refresh()
+        XCTAssertEqual(store.snapshot?.start, 50)
+        XCTAssertEqual(store.snapshot?.tools?.map(\.at), [50, 80])
+        await store.page(before: 50)
+        XCTAssertEqual(store.snapshot?.start, 20)
+        XCTAssertEqual(store.snapshot?.tools?.map(\.at), [50], "Only this page's boundary tool belongs in history.")
+        await store.page(before: nil)
+        XCTAssertEqual(store.snapshot?.tools?.map(\.at), [50, 80])
+        await store.select(nil)
+        XCTAssertTrue(store.messages.isEmpty)
+        XCTAssertEqual(store.snapshot?.tools?.count, 0, "Tools from the previous chat must not leak into a new chat.")
+    }
+
     @MainActor func testConnectionGracePeriodAndRecoveryPreserveActionNotice() async throws {
         _ = try await fixture(["reset": true])
         let transport = try await pairedTransport(); transport.close()

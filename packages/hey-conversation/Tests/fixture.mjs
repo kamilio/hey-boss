@@ -118,6 +118,17 @@ async function handler(req,res) {
     if('deferIdleState'in input)deferIdleState=input.deferIdleState;
     if(mediaControl(input,chats.get(selected)))revision++;
     if(input.longHistory){chats.get(selected).messages=Array.from({length:80},(_,index)=>({speaker:index%2?'Hey Boss':'You',text:`History message ${index+1}.`}));revision++;}
+    if('toolActivity'in input){
+      chats.get(selected).tools=input.toolActivity?[
+        {at:0,label:'Read settings',state:'Completed',detail:'Voice enabled'},
+        {at:0,label:'Check connection',state:'Completed',detail:'Connected'},
+        {at:0,label:'Run checks',state:'Running',detail:'cargo test\nChecking voice playback…'},
+        {at:0,label:'Read missing file',state:'Failed',detail:'File not found'}
+      ]:[];revision++;
+    }
+    if(input.completeTools){for(const tool of chats.get(selected).tools||[])if(tool.state==='Running'){tool.state='Completed';tool.detail='All checks passed';}revision++;}
+    if(input.toolReply){chats.get(selected).messages.push({speaker:'Hey Boss',text:'The checks are complete.'});revision++;}
+    if(input.pagedTools){chats.get(selected).tools=[{at:50,label:'Page boundary',state:'Completed',detail:'First visible step'},{at:80,label:'Latest step',state:'Running',detail:'Still working'}];revision++;}
     if(input.richHistory){
       const content=readFileSync(resolve(root,'Tests/rich-content.md'),'utf8');
       chats.get(selected).messages=Array.from({length:80},(_,index)=>({speaker:'Hey Boss',text:`${content}\n\nRich history message ${index+1} complete.`}));revision++;
@@ -187,6 +198,7 @@ async function handler(req,res) {
       const state={chat:mismatchedChat?"22222222-2222-4222-8222-222222222222":chat.id,revision,probe:p.probe,mine:session===p.session,voice:{phase:session?'listening':'idle',message:session?'Listening':'Voice off'},...(p.revision===revision?{}:{messages,heading:chat.title,hint:'Start voice or type a message.',placeholder:'Message Hey Boss…'}),muted,paused,canPause:!!session,canSend:true,...(missingQueuedSend?{}:{queuedSend:true}),serverQueue:!missingQueuedSend,queuePaused,canSelectModel:!session,model:'default',models:[{id:'default',name:'Hey Boss'}],start,end,queue:chat.queue||[]};
       state.approval=approval;
       if(p.revision!==revision)state.visuals=(chat.visuals||[]).filter(visual=>visual.at>=start&&visual.at<=end);
+      if(p.revision!==revision)state.tools=(chat.tools||[]).filter(tool=>tool.at>=start&&tool.at<=end);
       if(replyControls&&session)Object.assign(state,{voice:{phase:'speaking',message:'Speaking',interrupt:true},canCancel:true,turn:'fixture-turn',interruptLabel:'Speak now'});
       if(deferIdleState&&!session){idleResponses.push(()=>reply(state));return;}
       return reply(state);

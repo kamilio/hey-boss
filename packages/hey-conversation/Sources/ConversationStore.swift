@@ -23,6 +23,8 @@ struct Snapshot: Decodable {
     }
     struct Model: Decodable, Identifiable { var id: String; var name: String }
     struct Approval: Decodable { var id: String; var text: String }
+    struct Tool: Decodable { var at: Int; var label: String; var state: String; var detail: String }
+    var tools: [Tool]?
     var chat: String
     var voice: Voice
     var revision: Int
@@ -329,6 +331,7 @@ final class ConversationStore {
                 next.hint = next.hint ?? snapshot?.hint
                 next.placeholder = next.placeholder ?? snapshot?.placeholder
                 next.visuals = next.visuals ?? snapshot?.visuals
+                if next.messages == nil { next.tools = snapshot?.tools }
             }
             if let pendingMute { next.muted = pendingMute }
             let changedChat = saved.chat != next.chat
