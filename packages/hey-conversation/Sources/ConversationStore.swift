@@ -87,12 +87,15 @@ final class ConversationStore {
     var messages = [Message]()
     var chats = [Chat]()
     var saved = SavedConversation()
-    var connected = false
+    var connected = false { didSet { updateConnectionStatus() } }
     var busy = false
     var voiceStarting = false
     var voiceOn = false
-    var reconnecting = false
+    var reconnecting = false { didSet { updateConnectionStatus() } }
+    private(set) var connectionInterrupted = false
+    private var connectionDelay: Task<Void, Never>?
     var notice = ""
+    var connectionNotice = ""
     var pairingCommand = ""
     var showChats = false
     var showSettings = false
@@ -121,7 +124,7 @@ final class ConversationStore {
     var phase: String { voiceStarting ? "starting" : reconnecting ? "reconnecting" : voiceOn ? snapshot?.voice.phase ?? "listening" : "idle" }
     var voiceTitle: String {
         if voiceStarting { return "Starting…" }
-        if reconnecting { return "Reconnecting" }
+        if reconnecting, connectionInterrupted { return "Reconnecting" }
         if !voiceOn { return connected ? "Start voice" : "Connecting…" }
         if snapshot?.muted == true { return "Muted" }
         return snapshot?.voice.message ?? "Listening"
@@ -170,6 +173,7 @@ final class ConversationStore {
     }
     func startPolling() {
         guard polling == nil, transport != nil else { return }
+        updateConnectionStatus()
         polling = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -179,6 +183,18 @@ final class ConversationStore {
                 let interval = self.connected ? (active ? 450 : 900) : 2000
                 try? await Task.sleep(until: started.advanced(by: .milliseconds(interval)), clock: .continuous)
             }
+        }
+    }
+    private func updateConnectionStatus() {
+        guard transport != nil, !connected || reconnecting else {
+            connectionDelay?.cancel(); connectionDelay = nil; connectionInterrupted = false
+            return
+        }
+        guard connectionDelay == nil, !connectionInterrupted else { return }
+        connectionDelay = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            self?.connectionInterrupted = true
+            self?.connectionDelay = nil
         }
     }
     func foreground(_ active: Bool) {
@@ -325,7 +341,7 @@ final class ConversationStore {
             if changedChat { persist() }
             snapshot = next
             renderedBefore = before
-            if !connected { notice = "" }
+            connectionNotice = ""
             connected = true
             if wasVoiceOn, voiceOn, requestedSession == sessionID, value["mine"] as? Bool != true {
                 await stopVoice()
@@ -335,7 +351,7 @@ final class ConversationStore {
         } catch {
             if refreshing?.id == refreshID, currentSelection == selection, requestedSession == sessionID, !Task.isCancelled {
                 connected = false
-                if !voiceOn, !retryableTransportError(error) { notice = friendly(error) }
+                if !voiceOn, !retryableTransportError(error) { connectionNotice = friendly(error) }
             }
         }
     }
@@ -354,7 +370,10 @@ final class ConversationStore {
             chats = more ? chats + loaded.filter { item in !chats.contains { $0.id == item.id } } : loaded
             chatNext = result["next"] as? String
         } catch {
-            if transport === currentTransport, selection == currentSelection, !Task.isCancelled { notice = friendly(error) }
+            if transport === currentTransport, selection == currentSelection, !Task.isCancelled {
+                if retryableTransportError(error) { connected = false }
+                else { notice = friendly(error) }
+            }
         }
     }
     func select(_ chat: String?) async {
@@ -603,7 +622,7 @@ final class ConversationStore {
                 if !pcm.isEmpty { fields["pcm"] = pcm.base64EncodedString(); fields["input"] = input }
                 let response = try await call("exchange", fields)
                 guard !Task.isCancelled, sessionID == id, audio === engine else { return }
-                guard let acknowledged = response["input"] as? Int else { throw ConversationError("Missing microphone acknowledgement.") }
+                guard let acknowledged = response["input"] as? Int else { throw ConversationError("Your Mac couldn’t confirm the audio. Start voice again.") }
                 try engine.microphone.acknowledge(acknowledged)
                 let recovered = try await engine.recoverIfNeeded()
                 guard !Task.isCancelled, sessionID == id, audio === engine else { return }
@@ -646,7 +665,7 @@ final class ConversationStore {
         do { try await finishStop() }
         catch {
             if stopReceipt == receipt, sessionID == nil, !voiceStarting, transport === currentTransport, selection == currentSelection {
-                notice = "Voice is off on this iPhone. Your Mac will disconnect automatically."
+                if !retryableTransportError(error) { notice = friendly(error) }
             }
         }
         _ = await stopped
@@ -682,15 +701,20 @@ final class ConversationStore {
             if FileManager.default.fileExists(atPath: SavedConversation.url.path) { try FileManager.default.removeItem(at: SavedConversation.url) }
             cacheReadable = true
             try Connection.forget(); transport?.close(); transport = nil; snapshot = nil; before = nil; renderedBefore = nil; messages = []; chats = []; chatNext = nil; connected = false
-            saved = SavedConversation(); persist(); notice = ""; showSettings = false
+            saved = SavedConversation(); persist(); notice = ""; connectionNotice = ""; showSettings = false
         } catch { notice = friendly(error) }
     }
     func friendly(_ error: Error) -> String {
+        if let failure = error as? ConversationError {
+            return failure.retryable ? "Couldn’t reach your Mac. Try again when connected." : failure.message
+        }
+        if error is DecodingError { return "Your Mac’s reply couldn’t be read. Try again." }
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain {
             if [-1200, -1201, -1202, -1203].contains(ns.code) { return "Could not verify the secure connection. Copy a fresh profile from your Mac." }
-            return "Your Mac is out of reach. Keep it awake and check your connection."
+            return "Couldn’t reach your Mac. Check that it’s awake and try again."
         }
+        if ns.domain == NSOSStatusErrorDomain || ns.domain == AVFoundationErrorDomain { return "Audio is unavailable. Try starting voice again." }
         return error.localizedDescription
     }
     private func retryableTransportError(_ error: Error) -> Bool {

@@ -380,7 +380,7 @@ final class Transport {
     private nonisolated func decoded(_ response: (Int, Data)) async throws -> [String: Any] {
         guard response.0 != 403 else { throw ConversationError("Your Mac needs a fresh connection profile.") }
         guard response.0 == 200 else { throw ConversationError("Your Mac is unavailable. Trying again…", retryable: true) }
-        guard let value = try JSONSerialization.jsonObject(with: response.1) as? [String: Any] else { throw ConversationError("The reply was interrupted.") }
+        guard let value = (try? JSONSerialization.jsonObject(with: response.1)) as? [String: Any] else { throw ConversationError("The reply was interrupted.", retryable: true) }
         guard value["status"] as? String == "ok" else { throw ConversationError(value["error"] as? String ?? "Your Mac could not complete this action.") }
         return value
     }

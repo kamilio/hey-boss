@@ -70,6 +70,7 @@ struct ConversationView: View {
     @State private var welcomeScrollPosition = ScrollPosition()
     @State private var atLatestMessage = true
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
+    @State private var visibleQueuedMessages = Set<String>()
     @ScaledMetric(relativeTo: .body) private var messageSize = 16.0
     @ScaledMetric(relativeTo: .headline) private var titleSize = 17.0
     private var approvalMinimumHeight: CGFloat {
@@ -78,6 +79,7 @@ struct ConversationView: View {
     }
     private var wide: Bool { sizeClass == .regular }
     private var voiceActive: Bool { store.voiceOn || store.voiceStarting }
+    private var currentNotice: String { store.notice.isEmpty ? store.connectionNotice : store.notice }
 
     var body: some View {
         ZStack(alignment: .leading) {
@@ -131,7 +133,9 @@ struct ConversationView: View {
                 pairing = nil
             }
         }
-        .task(id: wide && store.connected) { if wide && store.connected { await store.history() } }
+        .task(id: (wide || store.showChats) && store.connected) {
+            if (wide || store.showChats) && store.connected { await store.history() }
+        }
     }
 
     private var welcome: some View {
@@ -210,7 +214,7 @@ struct ConversationView: View {
                 Text("Conversations").font(.system(size: titleSize, weight: .semibold)).lineLimit(1)
             }
             Spacer(minLength: 0)
-            if !wide { icon("Chats", "sidebar.left") { composerFocused = false; store.showChats = true; Task { await store.history() } } }
+            if !wide { icon("Chats", "sidebar.left") { composerFocused = false; store.showChats = true } }
             icon("New conversation", "square.and.pencil") { composerFocused = false; Task { await store.select(nil) } }
                 .accessibilityIdentifier("newConversation").disabled(store.busy || !store.connected)
             icon("Connection settings", "ellipsis") { composerFocused = false; store.showSettings = true }
@@ -270,7 +274,10 @@ struct ConversationView: View {
                             VStack(alignment: .trailing, spacing: 6) {
                                 Text(item.text).font(.system(size: messageSize)).lineSpacing(4).padding(.horizontal, 12).padding(.vertical, 9)
                                     .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
-                                Label("Waiting to send", systemImage: "clock").font(.footnote).foregroundStyle(ConversationColors.muted)
+                                if visibleQueuedMessages.contains(item.id) {
+                                    Text("Saved on iPhone").font(.footnote).foregroundStyle(ConversationColors.muted)
+                                        .accessibilityHint("Sends automatically when connected.")
+                                }
                             }
                           }.frame(maxWidth: .infinity, alignment: .trailing)
                                 .contextMenu {
@@ -279,6 +286,11 @@ struct ConversationView: View {
                                     }.tint(ConversationColors.danger).disabled(store.busy)
                                 }
                                 .id("outbox-\(item.id)")
+                                .task {
+                                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                                    visibleQueuedMessages.insert(item.id)
+                                }
+                                .onDisappear { visibleQueuedMessages.remove(item.id) }
                         }
                         ForEach(store.snapshot?.queue ?? []) { item in
                           HStack(alignment: .top, spacing: 0) {
@@ -389,7 +401,7 @@ struct ConversationView: View {
             if let approval = store.snapshot?.approval {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
-                        if !store.notice.isEmpty { notice(store.notice) }
+                        if !currentNotice.isEmpty { notice(currentNotice) }
                         Text(approval.text).font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }.frame(minHeight: max(44, approvalMinimumHeight), maxHeight: max(160, approvalMinimumHeight))
@@ -407,7 +419,7 @@ struct ConversationView: View {
                 }.disabled(store.busy)
                 if store.voiceOn || store.voiceStarting { Divider(); composerControls }
             } else {
-                if !store.notice.isEmpty { notice(store.notice) }
+                if !currentNotice.isEmpty { notice(currentNotice) }
                 if !voiceActive {
                     ConversationComposer(text: $store.draft, focused: $composerFocused, chat: store.saved.chat, font: .systemFont(ofSize: messageSize))
                         .frame(minHeight: 24, alignment: .topLeading)
@@ -428,7 +440,7 @@ struct ConversationView: View {
                 if store.voiceOn || store.voiceStarting {
                     Spacer(minLength: 0)
                     icon(store.snapshot?.muted == true ? "Unmute microphone" : "Mute microphone", store.snapshot?.muted == true ? "mic.slash" : "mic") { Task { await store.action("mute") } }
-                        .foregroundStyle(store.snapshot?.muted == true ? ConversationColors.danger : ConversationColors.muted).disabled(store.voiceStarting)
+                        .foregroundStyle(ConversationColors.muted).disabled(store.voiceStarting)
                     if store.phase == "recording" {
                         icon("Send voice message", "arrow.up") { Task { await store.action("finish") } }
                     }
@@ -440,7 +452,7 @@ struct ConversationView: View {
                     icon("Start voice", "waveform") { composerFocused = false; store.startVoice() }
                         .disabled(!store.connected || store.busy).accessibilityIdentifier("startVoice")
                     Spacer(minLength: 0)
-                    if !store.connected { Text("Reconnecting").font(.footnote).foregroundStyle(ConversationColors.muted) }
+                    if store.connectionInterrupted { Text("Reconnecting").font(.footnote).foregroundStyle(ConversationColors.muted).accessibilityHint("Messages are saved on this iPhone and send automatically.") }
                 }
                 if store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false {
                     icon("Resume queued messages", "tray.and.arrow.up") { Task { await store.resumeQueue() } }.disabled(!store.connected || store.busy)
@@ -461,6 +473,8 @@ struct ConversationView: View {
     private var history: some View {
         VStack(spacing: 0) {
             HStack { Text("Chats").font(.system(size: titleSize, weight: .semibold)); Spacer(); if !wide { Button { store.showChats = false } label: { Text("Done").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) } } }.frame(minHeight: 44).padding(.horizontal, 20)
+            if !currentNotice.isEmpty { notice(currentNotice).padding(.horizontal, 20) }
+            else if store.connectionInterrupted { Text("Chats will refresh when connected.").font(.footnote).foregroundStyle(ConversationColors.muted).padding(.horizontal, 20) }
             Button { store.showChats = false; Task { await store.select(nil) } } label: { Label("New chat", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: 44) }.padding(.horizontal, 20)
                 .buttonStyle(ConversationButtonStyle())
                 .disabled(store.busy || !store.connected)
@@ -472,11 +486,11 @@ struct ConversationView: View {
                             Spacer(minLength: 4)
                             if chat.id == store.saved.chat { Circle().fill(ConversationColors.accent).frame(width: 6, height: 6) }
                         }
-                    }.accessibilityIdentifier("chat-\(chat.id)")
+                    }.disabled(store.busy || !store.connected).accessibilityIdentifier("chat-\(chat.id)")
                         .accessibilityAddTraits(chat.id == store.saved.chat ? .isSelected : [])
                         .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 8, trailing: 20)).listRowBackground(chat.id == store.saved.chat ? ConversationColors.accentSoft : .clear).listRowSeparator(.hidden)
                 }
-                if store.chatNext != nil { Button("More chats") { Task { await store.history(more: true) } }.listRowBackground(Color.clear) }
+                if store.chatNext != nil { Button("More chats") { Task { await store.history(more: true) } }.disabled(!store.connected).listRowBackground(Color.clear) }
             }.environment(\.defaultMinListRowHeight, 44).listStyle(.plain).scrollContentBackground(.hidden).refreshable { await store.history() }
         }.background(ConversationColors.solid).accessibilityIdentifier("chatDrawer")
     }
@@ -486,12 +500,13 @@ struct ConversationView: View {
             .buttonStyle(ConversationButtonStyle()).accessibilityLabel(label)
     }
     private func notice(_ text: String) -> some View {
-        Text(text).font(.footnote).foregroundStyle(ConversationColors.danger).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("notice")
+        Text(text).font(.footnote).foregroundStyle(ConversationColors.muted).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("notice")
     }
     private var settings: some View {
         let rowLayout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout())
         return NavigationStack {
             Form {
+                if !currentNotice.isEmpty { Section { notice(currentNotice) }.listRowBackground(ConversationColors.solid) }
                 if let snapshot = store.snapshot, !snapshot.models.isEmpty {
                     Section {
                         rowLayout {
@@ -635,7 +650,7 @@ private struct VoiceIndicator: View {
             if store.voiceStarting { ProgressView().controlSize(.small) }
             else { Image(systemName: store.snapshot?.muted == true ? "mic.slash" : store.phase == "speaking" ? "speaker.wave.2" : "waveform") }
             Text(store.voiceTitle)
-        }.foregroundStyle(store.reconnecting || store.snapshot?.muted == true ? ConversationColors.muted : ConversationColors.active)
+        }.foregroundStyle(store.connectionInterrupted || store.snapshot?.muted == true ? ConversationColors.muted : ConversationColors.active)
             .font(.title3).multilineTextAlignment(.center)
             .frame(minHeight: 44).padding(.horizontal, 6).accessibilityIdentifier("voiceTitle")
     }

@@ -17,7 +17,7 @@ final class MicrophoneBuffer: @unchecked Sendable {
     }
     func take(maxBytes: Int = 16384) throws -> (Data, Int) {
         lock.lock(); defer { lock.unlock() }
-        if overflow { throw ConversationError("The connection was unavailable for two minutes. Voice stopped.") }
+        if overflow { throw ConversationError("Voice stopped while offline. Some speech couldn’t be sent. Start voice when connected.") }
         if let pending { return (pending, sequence) }
         let count = min(data.count, max(2, min(maxBytes, 32768)) / 2 * 2)
         guard count > 0 else { return (Data(), sequence) }
@@ -31,7 +31,7 @@ final class MicrophoneBuffer: @unchecked Sendable {
     }
     func acknowledge(_ value: Int) throws {
         lock.lock(); defer { lock.unlock() }
-        guard value >= 0, value <= sequence else { throw ConversationError("Invalid microphone acknowledgement.") }
+        guard value >= 0, value <= sequence else { throw ConversationError("Your Mac couldn’t confirm the audio. Start voice again.") }
         if value == sequence { pending = nil }
     }
     var queuedBytes: Int {
@@ -101,7 +101,7 @@ final class VoiceAudio {
         let source = input.outputFormat(forBus: 0)
         guard source.sampleRate > 0, source.channelCount > 0,
               let destination = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false),
-              let converter = AVAudioConverter(from: source, to: destination) else { throw ConversationError("No microphone is available.") }
+              let converter = AVAudioConverter(from: source, to: destination) else { throw ConversationError("Microphone unavailable. Check your audio connection and start voice again.") }
         let capture = microphone
         input.installTap(onBus: 0, bufferSize: 1024, format: source) { buffer, _ in
             let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * 16000 / source.sampleRate) + 16)
@@ -155,7 +155,7 @@ final class VoiceAudio {
         if rate == output.sampleRate { buffer = input }
         else {
             guard let converter = AVAudioConverter(from: format, to: output),
-                  let converted = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: AVAudioFrameCount(ceil(Double(frames) * output.sampleRate / rate) + 16)) else { throw ConversationError("Unsupported voice format.") }
+                  let converted = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: AVAudioFrameCount(ceil(Double(frames) * output.sampleRate / rate) + 16)) else { throw ConversationError("Audio couldn’t play. Start voice again.") }
             var supplied = false, error: NSError?
             converter.convert(to: converted, error: &error) { _, status in
                 if supplied { status.pointee = .endOfStream; return nil }

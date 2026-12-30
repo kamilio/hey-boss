@@ -2,6 +2,64 @@ import XCTest
 @testable import HeyConversation
 
 final class ProtocolTests: XCTestCase {
+    @MainActor func testConnectionGracePeriodAndRecoveryPreserveActionNotice() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport(); transport.close()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close(); store.connected = true }
+        await store.refresh()
+        store.notice = "Could not save your message. It is still in the composer."
+        let notice = store.notice
+        _ = try await fixture(["offline": true])
+        await store.refresh()
+        XCTAssertFalse(store.connected)
+        XCTAssertFalse(store.connectionInterrupted, "One failed poll must not flash a connection warning.")
+        await store.history()
+        XCTAssertEqual(store.notice, notice, "Background list recovery must not replace an actionable notice.")
+        _ = try await fixture(["offline": false])
+        await store.refresh()
+        try await Task.sleep(for: .milliseconds(3200))
+        XCTAssertFalse(store.connectionInterrupted, "Recovery must cancel the delayed connection warning.")
+        XCTAssertEqual(store.notice, notice, "Reconnection must not erase a storage or action failure.")
+
+        _ = try await fixture(["offline": true])
+        await store.refresh()
+        try await Task.sleep(for: .milliseconds(3200))
+        XCTAssertTrue(store.connectionInterrupted, "A sustained outage must remain discoverable.")
+        _ = try await fixture(["offline": false])
+        await store.refresh()
+        XCTAssertFalse(store.connectionInterrupted)
+        XCTAssertEqual(store.notice, notice)
+    }
+
+    @MainActor func testVoiceRecoveryStatusWaitsForAudioAndStopRetriesQuietly() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport(); transport.close()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close(); store.connected = true }
+        await store.refresh()
+        store.reconnecting = true
+        try await Task.sleep(for: .milliseconds(3200))
+        await store.refresh()
+        XCTAssertTrue(store.connectionInterrupted, "A successful text poll must not hide an ongoing audio outage.")
+        store.reconnecting = false
+        XCTAssertFalse(store.connectionInterrupted)
+        store.startVoice()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while store.voiceStarting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(store.voiceOn, store.notice)
+        _ = try await fixture(["offline": true])
+        await store.stopVoice()
+        XCTAssertFalse(store.voiceOn)
+        XCTAssertTrue(store.notice.isEmpty, "Ending voice locally succeeds even while the Mac is unreachable.")
+        XCTAssertNotNil(UserDefaults.standard.dictionary(forKey: "voiceStop"))
+        _ = try await fixture(["offline": false])
+        await store.refresh()
+        XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStop"), "The durable stop receipt still retries after recovery.")
+    }
+
     @MainActor private func pairedTransport() async throws -> Transport {
         let connection = try Connection.profile(await fixtureProfile())
         let transport = Transport(connection)

@@ -2,6 +2,47 @@ import XCTest
 import UIKit
 
 final class ConversationUITests: XCTestCase {
+    @MainActor func testCalmConnectionAndSendFeedback() throws {
+        continueAfterFailure = false
+        let messageField = app.descendants(matching: .any).matching(identifier: "message").firstMatch
+        _ = try pairFixture()
+        defer { try? control(["offline": false]); app.terminate() }
+        messageField.tap(); messageField.typeText("An ordinary send stays quiet.")
+        app.buttons["Send message"].tap()
+        XCTAssertTrue(app.staticTexts["An ordinary send stays quiet."].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Saved on iPhone"].exists)
+        XCTAssertFalse(app.staticTexts["notice"].exists)
+        shot("calm-03-normal-send")
+
+        try control(["offline": true])
+        let transient = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.app.staticTexts["Reconnecting"].exists || self.app.staticTexts["notice"].exists
+        }, object: nil)
+        transient.isInverted = true
+        XCTAssertEqual(XCTWaiter.wait(for: [transient], timeout: 1), .completed)
+        try control(["offline": false])
+        XCTAssertFalse(app.staticTexts["Reconnecting"].exists)
+
+        try control(["offline": true])
+        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 12))
+        messageField.tap(); messageField.typeText("Keep this safely until my Mac returns.")
+        app.buttons["Send message"].tap()
+        XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["notice"].exists)
+        app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
+        shot("calm-04-offline")
+        app.buttons["Chats"].tap()
+        XCTAssertTrue(app.staticTexts["Chats will refresh when connected."].waitForExistence(timeout: 5))
+        shot("calm-05-offline-chats")
+        try control(["offline": false, "lost": true])
+        XCTAssertTrue(app.buttons["Plan for today"].waitForExistence(timeout: 15))
+        app.buttons["Done"].tap()
+        XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForNonExistence(timeout: 20))
+        XCTAssertEqual(app.staticTexts.matching(identifier: "Keep this safely until my Mac returns.").count, 1)
+        XCTAssertFalse(app.staticTexts["notice"].exists)
+        shot("calm-06-recovered")
+    }
+
     let app = XCUIApplication()
     // Find the composer independently of the platform's accessibility element type.
     var messageField: XCUIElement { app.descendants(matching: .any).matching(identifier: "message").firstMatch }
@@ -130,7 +171,7 @@ final class ConversationUITests: XCTestCase {
         try control(["offline": true])
         messageField.tap(); messageField.typeText("Keep this while offline.")
         app.buttons["Send message"].tap()
-        XCTAssertTrue(app.staticTexts["Waiting to send"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForExistence(timeout: 10))
         shot("12-offline-outbox")
         app.terminate(); app.launch()
         XCTAssertTrue(app.staticTexts["Keep this while offline."].waitForExistence(timeout: 10))
@@ -138,7 +179,7 @@ final class ConversationUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["notice"].exists)
         shot("13-offline-relaunch")
         try control(["offline": false, "lost": true])
-        let pending = app.staticTexts["Waiting to send"]
+        let pending = app.staticTexts["Saved on iPhone"]
         XCTAssertTrue(pending.waitForNonExistence(timeout: 20))
         XCTAssertEqual(app.staticTexts.matching(identifier: "Keep this while offline.").count, 1)
         XCTAssertTrue(app.staticTexts["notice"].waitForNonExistence(timeout: 5))
