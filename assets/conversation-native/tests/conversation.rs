@@ -791,6 +791,73 @@ async fn background_turn_uses_checkout_and_no_desktop_context() -> Result<()> {
 }
 
 #[tokio::test]
+async fn follow_up_waits_for_running_tool_then_reaches_next_inference() -> Result<()> {
+    let tmp = scratch();
+    let root = tmp.path();
+    fs::write(root.join("AGENTS.md"), "")?;
+    let (url, server) = mock(vec![
+        tool("shell", json!({"command":"touch started; while [ ! -e release ]; do sleep 0.01; done; echo tool-finished", "description":"Wait for correction"})),
+        msg("Used the correction."),
+    ]).await?;
+    let (_, mut acks) = mpsc::unbounded_channel();
+    let mut plugins = Plugins {
+        delegates: None,
+        focus: None,
+        home: root,
+        cwd: root,
+        login: Path::new("/bin/sh"),
+        resources: root,
+        http: &reqwest::Client::new(),
+        acks: &mut acks,
+    };
+    let (input, mut pending) = mpsc::unbounded_channel();
+    let state = root.join("agent.json");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let request = json!({"turn":"Start the task", "job":true});
+        let run = agent::run_with_input(
+            &state,
+            &url,
+            &request,
+            &mut plugins,
+            &mut pending,
+        );
+        let correction = async {
+            while !root.join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            input.send(json!({"turn":"Use the corrected value", "message":"correction"}))?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                !fs::read_to_string(state.with_extension("jsonl"))?
+                    .contains("Use the corrected value")
+            );
+            fs::write(root.join("release"), "")?;
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::try_join!(run, correction)?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    let requests = server.await??;
+    assert_eq!(requests.len(), 2);
+    let next = requests[1]["input"].to_string();
+    assert!(next.contains("tool-finished") && next.contains("Use the corrected value"));
+    let book = hey_boss_conversation::notebook::Notebook::open(&state, &Value::Null)?;
+    let tool = book
+        .messages
+        .iter()
+        .position(|m| m["role"] == "tool")
+        .unwrap();
+    let correction = book
+        .messages
+        .iter()
+        .position(|m| m["content"] == "Use the corrected value")
+        .unwrap();
+    assert!(tool < correction);
+    Ok(())
+}
+
+#[tokio::test]
 async fn queued_follow_up_is_saved_before_inference() -> Result<()> {
     let tmp = scratch();
     let root = tmp.path();

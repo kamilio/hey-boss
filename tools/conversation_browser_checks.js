@@ -60,12 +60,12 @@ const server=http.createServer((req,res)=>{
     fixture.files.set(key,{file:p.file,data:p.data});
    }
    if(p.action==='attachment')Object.assign(r,fixture.files.get(chat+':'+p.media));
-   if(p.action==='send'){
+   if(p.action==='send'||p.action==='queue'){
     fixture.attempts++;
     if(!fixture.accepted.has(p.message)){
      if(p.chat!==chat||(!fixture.serverQueue&&fixture.busy)){res.end(JSON.stringify({status:'error',error:'Wrong chat or busy'}));return;}
      fixture.accepted.set(p.message,p.text);
-     if(fixture.serverQueue&&fixture.busy)fixture.queue.push({id:p.message,text:p.text});
+     if(p.action==='queue'&&fixture.serverQueue&&fixture.busy)fixture.queue.push({id:p.message,text:p.text});
      else fixture.messages.get(chat).push({speaker:'You',text:p.text,files:(p.files || []).map(id=>fixture.files.get(chat+':'+id).file)});fixture.revision++;
     }
     r.accepted=p.message;

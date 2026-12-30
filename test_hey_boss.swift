@@ -6156,7 +6156,7 @@ func auditAttachments(_ path: String) throws {
     let url = URL(fileURLWithPath:sent["path"] as! String)
     precondition(try! Data(contentsOf:url) == bytes)
     precondition((try! FileManager.default.attributesOfItem(atPath:url.path)[.posixPermissions] as! NSNumber).intValue == 0o600)
-    _ = try call("send",["chat":target,"text":"Again","files":[id],"message":UUID().uuidString])
+    _ = try call("queue",["chat":target,"text":"Again","files":[id],"message":UUID().uuidString])
     precondition(((try! call("state")["queue"] as! [[String:Any]])[0]["files"] as! [[String:Any]]).count == 1)
     precondition(try! call("attachment",["chat":target,"media":id])["data"] as? String == bytes.base64EncodedString())
     chat.stop("Audit finished")
@@ -6312,7 +6312,7 @@ func auditPhonePresentation(_ path: String) throws {
     let first = UUID().uuidString
     _ = try call(phone, "send", ["chat":target,"message":first,"text":"Phone text"])
     try phoneChart(phone)
-    _ = try call(phone, "send", ["chat":target,"message":UUID().uuidString,"text":"Queued phone text"])
+    _ = try call(phone, "queue", ["chat":target,"message":UUID().uuidString,"text":"Queued phone text"])
     _ = try call(phone, "cancel", ["chat":target,"message":first])
     phone.stop("Done")
     let restored = VoiceConversation(cli: "/usr/bin/false", saveURL: phoneURL)
@@ -7848,8 +7848,8 @@ func auditPhoneQueue(_ path: String) throws {
     precondition((try? call("send", changed)) == nil)
     let second = UUID().uuidString, third = UUID().uuidString
     let next = ["chat":target, "text":"Second queued message", "message":second]
-    for _ in 0..<3 { precondition(try! call("send", next)["accepted"] as? String == second) }
-    _ = try call("send", ["chat":target, "text":"Third queued message", "message":third])
+    for _ in 0..<3 { precondition(try! call("queue", next)["accepted"] as? String == second) }
+    _ = try call("queue", ["chat":target, "text":"Third queued message", "message":third])
     precondition((try! call("state")["queue"] as! [[String:Any]]).count == 2)
     precondition(chat.conversationHistory.count == 1)
     chat.window.makeKeyAndOrderFront(nil); chat.window.contentView?.layoutSubtreeIfNeeded()
@@ -7889,20 +7889,51 @@ func auditPhoneQueue(_ path: String) throws {
     precondition(chat.conversationHistory.last?["content"] == "Second queued message")
     precondition(try! call("cancel", ["chat":target,"message":message])["stale"] as? Bool == true)
     precondition(chat.phase == .thinking)
-    _ = try call("send", ["chat":target,"text":"After completion","message":UUID().uuidString])
+    _ = try call("queue", ["chat":target,"text":"After completion","message":UUID().uuidString])
     chat.event(["InputAccepted":["message":try call("state")["turn"] as! String]])
     chat.event(["TurnCompleted":["status":"Completed","output":"Finished"]])
     let deadline = Date(timeIntervalSinceNow: 2)
     while chat.conversationHistory.last?["content"] != "After completion", Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01)) }
     precondition(chat.conversationHistory.last?["content"] == "After completion")
     precondition((try! call("state")["queue"] as! [[String:Any]]).isEmpty)
+    let follow = UUID().uuidString, rapid = UUID().uuidString
+    chat.event(["TextDelta":["text":"Partial answer before steering"]])
+    _ = try call("send", ["chat":target,"text":"Steer after the tool","message":follow])
+    _ = try call("send", ["chat":target,"text":"And keep this correction","message":rapid])
+    for _ in 0..<3 { _ = try call("send", ["chat":target,"text":"Steer after the tool","message":follow]) }
+    precondition((try! call("state")["queue"] as! [[String:Any]]).isEmpty)
+    precondition(chat.conversationHistory.filter { $0["content"] == "Steer after the tool" }.count == 1)
+    precondition(chat.conversationHistory.contains { $0["content"] == "Partial answer before steering" })
+    chat.input.stringValue = "Desktop follow-up"; chat.sendTyped()
+    precondition(chat.conversationHistory.last?["content"] == "Desktop follow-up")
+    precondition((try! call("state")["queue"] as! [[String:Any]]).isEmpty)
+    let followDeadline = Date(timeIntervalSinceNow: 2)
+    var requests: [[String:Any]] = []
+    var probe = pollfd(fd:resumed.fileHandleForReading.fileDescriptor,events:Int16(POLLIN),revents:0)
+    while requests.count < 5 && Date() < followDeadline {
+        RunLoop.main.run(until:Date(timeIntervalSinceNow:0.01))
+        if poll(&probe,1,0) > 0 {
+            requests += try resumed.fileHandleForReading.availableData.split(separator:10).map {
+                try JSONSerialization.jsonObject(with:Data($0)) as! [String:Any]
+            }
+        }
+    }
+    precondition(requests.count == 5)
+    precondition(requests.allSatisfy { $0["mode"] as? String == "follow-up" })
+    precondition(requests[2]["message"] as? String == follow && requests[3]["message"] as? String == rapid)
+    precondition(Set(requests.compactMap { $0["message"] as? String }).count == requests.count)
+    chat.event(["InputAccepted":["message":requests.last!["message"]!]])
+    chat.event(["TextDelta":["text":"Answer after steering"]])
+    chat.event(["TurnCompleted":["status":"Completed","output":"Answer after steering"]])
+    precondition(chat.conversationHistory.contains { $0["content"] == "Desktop follow-up" })
+    precondition(chat.conversationHistory.last?["content"] == "Answer after steering")
     chat.stop("Done")
     _ = try call("new", ["chat":target])
     precondition(try! call("state")["chat"] as? String != target)
     precondition(try! call("send", payload)["accepted"] as? String == message)
     precondition(chat.conversationHistory.isEmpty)
     precondition((try? call("send", ["chat":target,"text":"Wrong chat","message":UUID().uuidString])) == nil)
-    print("PASS queued sends: durable receipt, busy retries, relaunch, chat changes and mismatched IDs")
+    print("PASS default phone/desktop follow-ups, distinct rapid-send receipts, partial replies and explicit queued sends: durable receipt, busy retries, relaunch, chat changes and mismatched IDs")
 }
 
 

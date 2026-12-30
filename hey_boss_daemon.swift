@@ -10392,7 +10392,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         // A retry may arrive after the answer started, another chat opened, or a relaunch.
         // The receipt lives in the saved user message, so a lost HTTP reply cannot duplicate it.
-        if p.action == "send", let id = p.message, let target = p.chat {
+        if p.action == "send" || p.action == "queue", let id = p.message, let target = p.chat {
             let stored = target == selected ? nil : try? readChat(target).saved
             let pending = target == selected ? queuedMessages + cancelledMessages : (stored?.queuedMessages ?? []) + (stored?.cancelledMessages ?? [])
             if let accepted = pending.first(where: { $0.id == id }) {
@@ -10414,23 +10414,34 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
             if p.action == "cancel_queued", let id = p.message { guard cancelQueued(id) else { throw StorageError(description: status.stringValue) }; return ["chat":selected.uuidString, "cancelled":!messages.contains(where: { $0.phoneID == id })] }
             if p.action == "resume_queue" { resumeQueued(); return ["chat":selected.uuidString] }
-            if p.action == "send", answering && !turnDone || !queuedMessages.isEmpty {
+            if p.action == "send" || p.action == "queue" {
                 guard input.stringValue.isEmpty, pendingCapture == nil, selections.isEmpty,
-                      let id = p.message, let text = p.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || p.files?.isEmpty == false else {
+                      let text = p.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || p.files?.isEmpty == false else {
                     throw StorageError(description: "Finish the desktop draft first.")
                 }
-                queuedMessages.append(QueuedMessage(id: id, text: text, capture: nil, phone: true, files:try attachmentFiles(p.files)))
-                guard save() else { queuedMessages.removeLast(); throw StorageError(description: status.stringValue) }
-                updateComposerActions()
-                if !answering || turnDone { resumeQueued() }
-                return ["accepted":id.uuidString]
+                let files = try attachmentFiles(p.files)
+                if p.action == "queue", answering && !turnDone || !queuedMessages.isEmpty {
+                    guard let id = p.message else { throw StorageError(description: "A queued message needs an ID.") }
+                    queuedMessages.append(QueuedMessage(id: id, text: text, capture: nil, phone: true, files:files))
+                    guard save() else { queuedMessages.removeLast(); throw StorageError(description: status.stringValue) }
+                    updateComposerActions()
+                    if !answering || turnDone { resumeQueued() }
+                    return ["accepted":id.uuidString]
+                }
+                guard acceptsTypedMessage || answering, beginSession() else {
+                    throw StorageError(description: "Wait for the current turn to finish.")
+                }
+                interruptPlayback()
+                phonePresentation = true
+                guard respond(text, phoneID: p.message, files:files) else { throw StorageError(description: status.stringValue) }
+                return p.message.map { ["accepted":$0.uuidString] } ?? [:]
             }
         }
         guard restoreError == nil, pauseID == nil, terminal == nil, approvalSheet == nil || p.action == "open" || p.action == "new",
               owns || phase == .idle else { throw StorageError(description: "Finish the active conversation on the Mac first.") }
         guard p.chat == selected || p.action == "open" else { throw StorageError(description: "The selected conversation changed. Refresh and try again.") }
         switch p.action {
-        case "start", "new", "open", "send":
+        case "start", "new", "open":
             guard owns || phase == .idle,
                   p.action == "open" || p.action == "new" || (input.stringValue.isEmpty && pendingCapture == nil && selections.isEmpty) else {
                 throw StorageError(description: "Finish the desktop draft first.")
@@ -10447,15 +10458,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 do { _ = try remote.listen(cli: cli, duplex: remote.phoneDuplex) } catch { remote.stop(); state(.idle, error.localizedDescription); throw error }
                 connect(remote)
                 return ["chat":selected.uuidString, "duplex":remote.phoneDuplex, "inputAcknowledged":true, "inputBytes":ReviewAudio.phoneInputBytes]
-            } else if p.action == "send" {
-                let files = try attachmentFiles(p.files)
-                guard acceptsTypedMessage, let text = p.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || p.files?.isEmpty == false, beginSession() else {
-                    throw StorageError(description: "Wait for the current turn to finish.")
-                }
-                interruptPlayback()
-                phonePresentation = true
-                guard respond(text, phoneID: p.message, files:files) else { throw StorageError(description: status.stringValue) }
-                if let id = p.message { return ["accepted":id.uuidString] }
             } else if p.action == "new" {
                 guard selectDirectory(nil) else { throw StorageError(description: status.stringValue) }
             } else {
@@ -10850,7 +10852,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         pauseReply.image = NSImage(systemSymbolName: playbackPaused || canResumeHeldReply ? "play.fill" : "pause.fill", accessibilityDescription: nil)
         pauseReply.toolTip = playbackAction; pauseReply.setAccessibilityLabel(playbackAction)
         send.isEnabled = pauseID == nil && restoreError == nil && terminal == nil && (acceptsTypedMessage || answering) && !input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        send.toolTip = answering && !turnDone ? "Queue message after this reply" : phase == .recording ? "Send typed message instead of recording" : "Send message"
+        send.toolTip = answering && !turnDone ? "Send follow-up after the current tool · Option-click to queue" : phase == .recording ? "Send typed message instead of recording" : "Send message"
         stopReply.isHidden = !answering && !heldReply && approvalSheet == nil
         queueMenu.isHidden = queuedMessages.isEmpty
         queueMenu.removeAllItems(); queueMenu.addItem(withTitle: "\(queuedMessages.count)")
@@ -10907,7 +10909,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         guard pauseID == nil, restoreError == nil, terminal == nil, acceptsTypedMessage || answering else { return }
         let text = input.stringValue
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, beginSession() else { return }
-        if answering && !turnDone || !queuedMessages.isEmpty {
+        if NSApp.currentEvent?.modifierFlags.contains(.option) == true, answering && !turnDone || !queuedMessages.isEmpty {
             let queued = QueuedMessage(id: UUID(), text: Self.referencedTranscript(text, ends: [], selections: selections), capture: pendingCapture)
             queuedMessages.append(queued)
             let oldCapture = pendingCapture, oldSelections = selections
@@ -11278,6 +11280,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     @discardableResult func respond(_ transcript: String, ends: [(time: TimeInterval, offset: Int)] = [], phoneID: UUID? = nil, automatic: Bool = false, files: [ConversationFile] = []) -> Bool {
         guard let instructions, !instructions.isEmpty else { stop("The conversation prompt is missing. Reinstall Hey Boss."); return false }
         if heldReply { interruptPlayback(); heldReply = false }
+        if !stream.isEmpty { finishMessage(stream) }
         if directory == nil, process != nil, !turnDone { discardingReply = true }
         playedPassages.removeAll(); playingPassage = ""; playingThrough = 0
         turnDone = false; lastMessage = nil; turnAccepted = false
@@ -11319,6 +11322,16 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             } else { sendWorkspace(payload, in: directory) }
             return true
         }
+        var request: [String: Any] = ["turn": question, "mode": "follow-up", "model":model]
+        if !files.isEmpty { request["files"] = files.map { ["name":$0.name,"type":$0.type,"path":self.attachmentURL($0).path] } }
+        request["message"] = activeTurn?.uuidString
+        if let t3Thread {
+            request["t3_thread"] = t3Thread; request["automatic"] = automatic
+            request["initial_catch_up"] = automatic && t3LastUpdate == nil
+        }
+        if !FileManager.default.fileExists(atPath: agentStateURL.deletingPathExtension().appendingPathExtension("jsonl").path) {
+            request["history"] = Array(conversationHistory.dropLast())
+        }
         let closing = closingWorkspaces[agentStateURL.path]
         reply = Task { @MainActor [weak self] in
             await closing?.value
@@ -11326,16 +11339,6 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             self.reply = nil
             do {
                 if process == nil { try startSol() }
-                var request: [String: Any] = ["turn": question, "mode": "follow-up", "model":model]
-                if !files.isEmpty { request["files"] = files.map { ["name":$0.name,"type":$0.type,"path":self.attachmentURL($0).path] } }
-                request["message"] = activeTurn?.uuidString
-                if let t3Thread {
-                    request["t3_thread"] = t3Thread; request["automatic"] = automatic
-                    request["initial_catch_up"] = automatic && t3LastUpdate == nil
-                }
-                if !FileManager.default.fileExists(atPath: agentStateURL.deletingPathExtension().appendingPathExtension("jsonl").path) {
-                    request["history"] = Array(conversationHistory.dropLast())
-                }
                 try write(request)
             } catch { generationFailed(error) }
         }
