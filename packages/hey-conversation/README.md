@@ -25,24 +25,25 @@ Apple developer account normally permits longer development provisioning.
 
 ## FlareStore
 
-Run `./package.sh` on the Mac to build `.build/HeyConversation.ipa` for iOS 18+.
-This unsigned device build needs no connected phone or Apple account.
+Run `./publish.sh` on the Mac to build, sign, and print an iPhone install link.
+It uses FlareStore's [signing API](https://flarestore.app/pages/api.html) and the
+certificate ZIP saved in Hey Boss secrets as `ios/flarestore/iphone-signing`.
+No browser or connected phone is needed to publish. Signing files are extracted
+privately and removed on exit; FlareStore receives them to sign the app.
 
 ```text
-Mac → HeyConversation.ipa → FlareStore signing → iPhone
+./publish.sh → build IPA → retrieve secret → sign → iPhone install link
 ```
 
-Register the phone's UDID with [FlareStore](https://flarestore.vip/), then use its
-[signer](https://flarestore.app/signer/) with the IPA, P12, P12 password, and
-mobileprovision. Basic distribution signing is sufficient; no JIT is needed.
-Keep the bundle ID `local.hey-boss.conversation` and default signing options.
-Install the signed app, enable Developer Mode if prompted, then pair below.
+The signed app is `.build/HeyConversation-signed.ipa`; the latest link is in
+`.build/flarestore-install-url`. Open it in Safari on the registered iPhone
+(iOS 18+), install, enable Developer Mode if prompted, then pair below.
+`./package.sh` builds only the unsigned `.build/HeyConversation.ipa`.
 
 Switching signing teams can require reinstalling and pairing again; send or copy
 unsent drafts first. For later updates, rebuild and sign with the same identity
 and bundle ID, then install over the app. Certificates expire and can be revoked.
-Keep signing files outside the repository; the web signer processes uploads on
-FlareStore's servers. The IPA contains no pairing credentials.
+The IPA contains no pairing credentials.
 
 ## Connect
 
