@@ -31,9 +31,9 @@ plutil -insert application-identifier -string "$application" "$staging/entitleme
 /usr/libexec/PlistBuddy -c "Add :com.apple.developer.team-identifier string $team" "$staging/entitlements.plist"
 plutil -insert keychain-access-groups -json "[\"$prefix.local.hey-boss.conversation\"]" "$staging/entitlements.plist"
 unzip -q .build/HeyConversation.ipa -d "$staging/app"
-zsign -q -f -z 6 -k "$staging/key.pem" -c "$staging/cert.pem" -m "${profiles[0]}" \
+(cd "$staging" && zsign -q -f -z 6 -k "$staging/key.pem" -c "$staging/cert.pem" -m "${profiles[0]}" \
   -e "$staging/entitlements.plist" -t "$staging" \
-  -o "$staging/HeyConversation-signed.ipa" "$staging/app"
+  -o "$staging/HeyConversation-signed.ipa" "$staging/app")
 app="$staging/app/Payload/HeyConversation.app"
 codesign --verify --deep --strict "$app"
 codesign -d --entitlements "$staging/signed-entitlements.plist" "$app" 2>/dev/null
