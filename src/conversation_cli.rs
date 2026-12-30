@@ -155,6 +155,9 @@ pub enum Chats {
         /// Revoke a browser public key and remove its router peer permanently.
         #[arg(long, conflicts_with_all = ["install", "pairing_code", "copy_link", "tunnel_config", "export_site", "pair_browser"])]
         revoke_browser: Option<String>,
+        /// Print a one-use code and link for Hey Conversation, valid for ten minutes.
+        #[arg(long, conflicts_with_all = ["install", "pairing_code", "copy_link", "tunnel_config", "export_site", "pair_browser", "revoke_browser"])]
+        pair_app: bool,
     },
     /// Show one page, newest first.
     List {
@@ -220,6 +223,7 @@ impl Chats {
                 export_site,
                 pair_browser,
                 revoke_browser,
+                pair_app,
             } => {
                 return web::run(
                     *install,
@@ -229,6 +233,7 @@ impl Chats {
                     export_site.as_deref(),
                     pair_browser.as_deref(),
                     revoke_browser.as_deref(),
+                    *pair_app,
                 );
             }
             Self::List {

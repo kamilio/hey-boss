@@ -13,6 +13,8 @@ use tiny_http::{Header, Method, Request, Response, Server, SslConfig};
 mod diagnostics;
 #[path = "conversation_web/enrollment.rs"]
 mod enrollment;
+#[path = "conversation_web/pair_app.rs"]
+mod pair_app;
 
 const ASSETS: &[(&str, &str, &[u8])] = &[
     (
@@ -310,6 +312,22 @@ fn handle(
     if !field("Host").eq_ignore_ascii_case(host) {
         return reply(req, 403, "text/plain", vec![], None, None);
     }
+    if req.url() == "/pair-app" && req.method() == &Method::Get {
+        return pair_app::page(req);
+    }
+    if req.url() == "/exchange" && req.method() == &Method::Post {
+        let Some(enrollment) = enrollment else {
+            return reply(
+                req,
+                503,
+                "text/plain",
+                b"Configure the WireGuard router first.".to_vec(),
+                None,
+                None,
+            );
+        };
+        return pair_app::exchange(req, host, enrollment, |key| enrollment.enroll(key));
+    }
     if matches!(req.method(), Method::Get | Method::Head) {
         if let Some((revision, file, mime)) = install_asset(req.url()) {
             let path = socket
@@ -540,6 +558,7 @@ pub(super) fn run(
     export_site: Option<&Path>,
     pair_browser: Option<&str>,
     revoke_browser: Option<&str>,
+    pair_app: bool,
 ) -> io::Result<()> {
     if let Some(directory) = export_site {
         self::export_site(directory)?;
@@ -618,6 +637,18 @@ pub(super) fn run(
         return Ok(());
     }
     let enrollment = enrollment::Enrollment::open(&web, host.trim())?;
+    if pair_app {
+        let enrollment = enrollment.as_ref().ok_or_else(|| {
+            io::Error::other("Configure the WireGuard router with --tunnel-config first")
+        })?;
+        let fingerprint = pair_app::fingerprint(&fs::read_to_string(tls.join("server.pem"))?)?;
+        let code = enrollment.issue_app_code(pair_app::now())?;
+        println!(
+            "Pairing code: {code}\nValid for 10 minutes, once. Open this link on your iPhone:\nhttps://{}/pair-app#code={code}&fingerprint={fingerprint}",
+            host.trim()
+        );
+        return Ok(());
+    }
     if let Some(public_key) = revoke_browser {
         enrollment
             .as_ref()
@@ -799,7 +830,7 @@ mod tests {
     fn website_export_is_complete_distinct_and_refuses_existing_directories() {
         let directory = tempfile::tempdir_in(".").unwrap();
         let site = directory.path().join("site");
-        run(false, false, false, None, Some(&site), None, None).unwrap();
+        run(false, false, false, None, Some(&site), None, None, false).unwrap();
         let release = Release::new(b"{}", true);
         assert_ne!(release.revision, Release::new(b"{}", false).revision);
         let index = fs::read_to_string(site.join("index.html")).unwrap();

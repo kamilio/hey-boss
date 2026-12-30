@@ -156,7 +156,7 @@ impl Config {
         .map(|_| ())
     }
 }
-fn valid_key(key: &str) -> io::Result<()> {
+pub(super) fn valid_key(key: &str) -> io::Result<()> {
     if STANDARD.decode(key).is_ok_and(|bytes| {
         bytes.len() == 32 && bytes.iter().any(|b| *b != 0) && STANDARD.encode(bytes) == key
     }) {
@@ -278,6 +278,7 @@ impl Enrollment {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let db = rusqlite::Connection::open(path).map_err(io::Error::other)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS devices (public_key TEXT PRIMARY KEY, address TEXT NOT NULL UNIQUE, token TEXT NOT NULL UNIQUE)").map_err(io::Error::other)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS app_pairing (id INTEGER PRIMARY KEY CHECK(id=1), hash BLOB, expires INTEGER NOT NULL, window INTEGER NOT NULL, attempts INTEGER NOT NULL)").map_err(io::Error::other)?;
         let ca_certificate = if web.join("https").try_exists()? {
             None
         } else {
@@ -303,6 +304,74 @@ impl Enrollment {
     }
     pub(super) fn website_origin(&self, origin: &str) -> bool {
         origin == self.config.website_origin()
+    }
+    pub(super) fn issue_app_code(&self, now: i64) -> io::Result<String> {
+        let mut random = [0u8; 8];
+        fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+        let code: String = random
+            .iter()
+            .map(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"[(b & 31) as usize] as char)
+            .collect();
+        self.db.lock().unwrap().execute(
+            "INSERT INTO app_pairing VALUES (1,?1,?2,0,0) ON CONFLICT(id) DO UPDATE SET hash=excluded.hash, expires=excluded.expires",
+            rusqlite::params![Sha256::digest(code.as_bytes()).as_slice(), now + 600],
+        ).map_err(io::Error::other)?;
+        Ok(code)
+    }
+    pub(super) fn app_attempt(&self, now: i64) -> io::Result<bool> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO app_pairing VALUES (1,NULL,0,0,0)",
+            [],
+        )
+        .map_err(io::Error::other)?;
+        tx.execute(
+            "UPDATE app_pairing SET window=?1, attempts=0 WHERE id=1 AND (window<=?2 OR window>?1)",
+            rusqlite::params![now, now.saturating_sub(60)],
+        )
+        .map_err(io::Error::other)?;
+        let allowed = tx
+            .execute(
+                "UPDATE app_pairing SET attempts=attempts+1 WHERE id=1 AND attempts<10",
+                [],
+            )
+            .map_err(io::Error::other)?
+            == 1;
+        tx.commit().map_err(io::Error::other)?;
+        Ok(allowed)
+    }
+    pub(super) fn consume_app_code(&self, code: &str, now: i64) -> io::Result<bool> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        use rusqlite::OptionalExtension;
+        let saved: Option<(Option<Vec<u8>>, i64)> = tx
+            .query_row(
+                "SELECT hash, expires FROM app_pairing WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(io::Error::other)?;
+        let digest = Sha256::digest(code.as_bytes());
+        let valid = saved.is_some_and(|(hash, expires)| {
+            let hash = hash.unwrap_or_default();
+            let difference = hash
+                .iter()
+                .zip(digest.iter())
+                .fold(0u8, |diff, (a, b)| diff | std::hint::black_box(a ^ b));
+            hash.len() == digest.len() && difference == 0 && now < expires
+        });
+        if valid {
+            tx.execute("UPDATE app_pairing SET hash=NULL, expires=0 WHERE id=1", [])
+                .map_err(io::Error::other)?;
+        }
+        tx.commit().map_err(io::Error::other)?;
+        Ok(valid)
     }
     fn lock(&self) -> io::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
@@ -515,6 +584,271 @@ mod tests {
             key(1)
         ))
         .unwrap()
+    }
+    #[test]
+    fn app_codes_expire_replace_and_consume_once_across_connections() {
+        let (directory, enrollment) = fixture();
+        let old = enrollment.issue_app_code(1000).unwrap();
+        assert_eq!(old.len(), 8);
+        assert!(
+            old.bytes()
+                .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+        );
+        let code = enrollment.issue_app_code(1000).unwrap();
+        assert!(!enrollment.consume_app_code(&old, 1001).unwrap());
+        assert!(!enrollment.consume_app_code("invalid", 1001).unwrap());
+        assert!(
+            !fs::read(directory.path().join("devices.sqlite"))
+                .unwrap()
+                .windows(code.len())
+                .any(|window| window == code.as_bytes())
+        );
+        assert!(!enrollment.consume_app_code(&code, 1600).unwrap());
+        let code = enrollment.issue_app_code(2000).unwrap();
+        let connections: Vec<_> = (0..8)
+            .map(|_| {
+                Enrollment::open(directory.path(), "mac.local:4785")
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        let barrier = std::sync::Barrier::new(connections.len());
+        let successes = std::thread::scope(|scope| {
+            let threads: Vec<_> = connections
+                .iter()
+                .map(|e| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        e.consume_app_code(&code, 2599).unwrap()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| usize::from(thread.join().unwrap()))
+                .sum::<usize>()
+        });
+        assert_eq!(successes, 1);
+        assert!(!enrollment.consume_app_code(&code, 2599).unwrap());
+        assert_eq!(
+            fs::metadata(directory.path().join("devices.sqlite"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    #[test]
+    fn app_rate_limit_survives_issuance_and_restart() {
+        let (directory, enrollment) = fixture();
+        for _ in 0..10 {
+            assert!(enrollment.app_attempt(1000).unwrap());
+        }
+        enrollment.issue_app_code(1000).unwrap();
+        assert!(!enrollment.app_attempt(1059).unwrap());
+        let reopened = Enrollment::open(directory.path(), "mac.local:4785")
+            .unwrap()
+            .unwrap();
+        assert!(!reopened.app_attempt(1059).unwrap());
+        assert!(reopened.app_attempt(1060).unwrap());
+    }
+    #[test]
+    fn app_exchange_rejects_public_peers_before_consuming_or_counting() {
+        let (_directory, enrollment) = fixture();
+        let code = enrollment
+            .issue_app_code(super::super::pair_app::now())
+            .unwrap();
+        for peer in [
+            "203.0.113.2:3456",
+            "[2001:db8::1]:3456",
+            "[::ffff:203.0.113.2]:3456",
+        ] {
+            let req = tiny_http::TestRequest::new()
+                .with_https()
+                .with_method(Method::Post)
+                .with_path("/exchange")
+                .with_remote_addr(peer.parse().unwrap())
+                .with_header(header("Host", "mac.local:4785"))
+                .with_header(header("Origin", "https://mac.local:4785"))
+                .with_header(header("Content-Type", "application/json"));
+            super::super::pair_app::exchange(req.into(), "mac.local:4785", &enrollment, |_| {
+                panic!("Public peer reached enrollment")
+            })
+            .unwrap();
+        }
+        let attempts: i64 = enrollment
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT attempts FROM app_pairing", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(attempts, 0);
+        assert!(
+            enrollment
+                .consume_app_code(&code, super::super::pair_app::now())
+                .unwrap()
+        );
+    }
+    #[test]
+    fn app_exchange_http_checks_and_matching_profile() {
+        let (_directory, enrollment) = fixture();
+        let code = enrollment
+            .issue_app_code(super::super::pair_app::now())
+            .unwrap();
+        let body = json!({"code":code,"public_key":key(2)}).to_string();
+        let bad_code = json!({"code":"00000000","public_key":key(2)}).to_string();
+        let invalid_key = json!({"code":code,"public_key":"invalid"}).to_string();
+        let oversized = " ".repeat(4097);
+        let host = "mac.local:4785";
+        let origin = "https://mac.local:4785";
+        let cases = [
+            (
+                "wrong.local:4785",
+                origin,
+                "application/json",
+                body.as_str(),
+                403,
+            ),
+            (
+                "MAC.local:4785",
+                origin,
+                "application/json",
+                body.as_str(),
+                403,
+            ),
+            (
+                host,
+                "https://other.local:4785",
+                "application/json",
+                body.as_str(),
+                403,
+            ),
+            (host, "", "application/json", body.as_str(), 403),
+            (host, origin, "text/plain", body.as_str(), 415),
+            (host, origin, "application/json", oversized.as_str(), 413),
+            (host, origin, "application/json", "{}", 400),
+            (host, origin, "application/json", invalid_key.as_str(), 400),
+            (host, origin, "application/json", bad_code.as_str(), 403),
+            (
+                host,
+                origin,
+                "application/json; charset=utf-8",
+                body.as_str(),
+                200,
+            ),
+            (host, origin, "application/json", body.as_str(), 403),
+            (host, origin, "application/json", body.as_str(), 403),
+            (host, origin, "application/json", body.as_str(), 403),
+            (host, origin, "application/json", body.as_str(), 403),
+            (host, origin, "application/json", body.as_str(), 429),
+        ];
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/exchange", server.server_addr());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..cases.len() {
+                    let req = server
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap()
+                        .unwrap();
+                    super::super::pair_app::exchange(req, host, &enrollment, |key| {
+                        valid_key(key)?;
+                        enrollment.enroll_with(key, &router(""), |added_key, address| {
+                            assert_eq!(added_key, key);
+                            assert_eq!(address.to_string(), "10.77.0.2");
+                            Ok(())
+                        })
+                    })
+                    .unwrap();
+                }
+            });
+            let client = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap();
+            for (host, origin, mime, body, status) in cases {
+                let response = client
+                    .post(&url)
+                    .header("Host", host)
+                    .header("Origin", origin)
+                    .header("Content-Type", mime)
+                    .body(body.to_owned())
+                    .send()
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), status);
+                assert!(response.headers().get("Set-Cookie").is_none());
+                assert!(
+                    response
+                        .headers()
+                        .get("Access-Control-Allow-Origin")
+                        .is_none()
+                );
+                let bytes = response.bytes().unwrap();
+                if status == 200 {
+                    assert!(bytes.len() <= 65536);
+                    let profile: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(profile["public_key"], key(2));
+                    assert!(profile.get("private_key").is_none());
+                    assert!(enrollment.owns(profile["token"].as_str().unwrap(), &key(2)));
+                }
+            }
+        });
+    }
+    #[test]
+    fn app_exchange_failures_require_a_fresh_code() {
+        for oversized in [false, true] {
+            let (_directory, enrollment) = fixture();
+            let code = enrollment
+                .issue_app_code(super::super::pair_app::now())
+                .unwrap();
+            let body = json!({"code":code,"public_key":key(2)}).to_string();
+            let server = Server::http("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/exchange", server.server_addr());
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for _ in 0..2 {
+                        let req = server
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap()
+                            .unwrap();
+                        super::super::pair_app::exchange(
+                            req,
+                            "mac.local:4785",
+                            &enrollment,
+                            |_| {
+                                if oversized {
+                                    Ok(json!({"value":"x".repeat(65536)}))
+                                } else {
+                                    Err(io::Error::other("router failure with sensitive detail"))
+                                }
+                            },
+                        )
+                        .unwrap();
+                    }
+                });
+                let client = reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                    .unwrap();
+                for status in [503, 403] {
+                    let response = client
+                        .post(&url)
+                        .header("Host", "mac.local:4785")
+                        .header("Origin", "https://mac.local:4785")
+                        .header("Content-Type", "application/json")
+                        .body(body.clone())
+                        .send()
+                        .unwrap();
+                    assert_eq!(response.status().as_u16(), status);
+                    let text = response.text().unwrap();
+                    assert!(!text.contains("sensitive detail"));
+                    if status == 503 {
+                        assert!(text.contains("--pair-app for a fresh code"));
+                    }
+                }
+            });
+        }
     }
     #[test]
     fn managed_https_omits_legacy_private_root() {

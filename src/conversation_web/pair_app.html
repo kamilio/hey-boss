@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="data:,">
+<title>Pair Hey Conversation</title>
+<style>
+/* SHARED_THEME */
+body { display: grid; place-items: center; padding: 24px; }
+main { width: min(100%, 420px); padding: 32px; border: 1px solid var(--line); border-radius: 24px; background: var(--surface); box-shadow: var(--shadow); text-align: center; }
+h1 { font-size: 26px; letter-spacing: -.7px; margin: 0 0 12px; }
+p { color: var(--muted); line-height: 1.55; }
+#code { font: 600 28px ui-monospace, monospace; letter-spacing: 4px; color: var(--text); user-select: all; }
+#open { display: block; padding: 14px; border-radius: 12px; background: var(--primary-bg); color: var(--primary-text); text-decoration: none; font-weight: 600; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+<h1>Hey Conversation</h1>
+<p id="message">Open a fresh pairing link from your Mac to connect this iPhone.</p>
+<p id="code" hidden></p>
+<a id="open" hidden>Open Hey Conversation</a>
+</main>
+<script>
+'use strict';
+const fragment = new URLSearchParams(location.hash.slice(1));
+const code = fragment.get('code'), fingerprint = fragment.get('fingerprint');
+history.replaceState(null, '', location.pathname);
+if (location.protocol === 'https:' && [...fragment.keys()].length === 2 &&
+    /^[0-9A-HJKMNP-TV-Z]{8}$/.test(code || '') && /^[0-9a-f]{64}$/.test(fingerprint || '')) {
+  document.getElementById('message').textContent = 'Your code works once and expires after 10 minutes. Stay on the same Wi-Fi as your Mac.';
+  const label = document.getElementById('code');
+  label.textContent = code; label.hidden = false;
+  const open = document.getElementById('open');
+  open.href = 'heyconversation://pair?server=' + encodeURIComponent(location.origin) + '&code=' + code + '&fingerprint=' + fingerprint;
+  open.hidden = false;
+}
+</script>
+</body>
+</html>
