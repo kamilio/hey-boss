@@ -1,5 +1,6 @@
 import XCTest
 import AVFoundation
+import SwiftUI
 import Darwin
 @testable import HeyConversation
 
@@ -84,6 +85,75 @@ final class AudioEdgeTests: XCTestCase {
         }
     }
 
+
+    func testMicrophoneMeterUsesFreshAudioAcrossRetriesMuteAndCaptureGaps() async throws {
+        let microphone = MicrophoneBuffer()
+        func capture(_ value: Int16) {
+            Array(repeating: Int16.max, count: 320).withUnsafeBufferPointer { microphone.bufferPlayback($0) }
+            Array(repeating: value, count: 320).withUnsafeBufferPointer { microphone.capture($0) }
+        }
+        XCTAssertEqual(microphone.level, 0)
+        capture(1024)
+        XCTAssertEqual(microphone.level, 1.0 / 32, accuracy: 0.00001)
+        let pending = try microphone.take()
+        capture(-8192)
+        XCTAssertEqual(microphone.level, 0.25, accuracy: 0.00001)
+        XCTAssertEqual(try microphone.take().0, pending.0, "A network retry must not drive the live meter.")
+        XCTAssertEqual(microphone.level, 0.25, accuracy: 0.00001)
+        capture(0)
+        XCTAssertEqual(microphone.level, 0, "Silent input must stay quiet even with loud playback references and queued audio.")
+        capture(Int16.min)
+        XCTAssertEqual(microphone.level, 1)
+        microphone.mute(true)
+        capture(8192)
+        XCTAssertEqual(microphone.level, 0)
+        microphone.mute(false)
+        XCTAssertEqual(microphone.level, 0, "Unmuting must not reuse a stale level.")
+        capture(8192)
+        XCTAssertEqual(microphone.level, 0.25)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(microphone.level, 0, "A stopped audio callback must not leave a frozen loud waveform.")
+    }
+
+    @MainActor func testWaveformVisiblyScrollsWithAudioAndSettlesAfterMute() async throws {
+        let microphone = MicrophoneBuffer()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.windows.first { $0.isKeyWindow }
+        let host = UIHostingController(rootView: HStack {
+            VoiceWaveform(microphone: microphone)
+            Text("Recording").font(.footnote)
+        }.foregroundStyle(ConversationColors.active).padding(14)
+            .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
+            .padding(20).background(ConversationColors.background)
+            .environment(\.scenePhase, .active))
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 280, height: 100)
+        window.rootViewController = host; window.makeKeyAndVisible()
+        defer { window.isHidden = true; previous?.makeKeyAndVisible() }
+        func capture(_ name: String) -> Data? {
+            host.view.layoutIfNeeded()
+            let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = name; attachment.lifetime = .keepAlways; add(attachment)
+            return image.pngData()
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        let silence = capture("waveform-silence")
+        let loud = Array(repeating: Int16(4096), count: 320)
+        loud.withUnsafeBufferPointer { microphone.capture($0) }
+        try await Task.sleep(for: .milliseconds(180))
+        let onset = capture("waveform-speech-onset")
+        XCTAssertNotEqual(onset, silence, "Live microphone input must change the rendered indicator.")
+        loud.withUnsafeBufferPointer { microphone.capture($0) }
+        try await Task.sleep(for: .milliseconds(180))
+        let scrolling = capture("waveform-speech-scrolling")
+        XCTAssertNotEqual(scrolling, onset, "Audio history must move across the indicator.")
+        microphone.mute(true)
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(capture("waveform-muted"), silence, "Muted input must settle back to the silent waveform.")
+    }
 
     func testAcknowledgedCaptureDoesNotRetainConsumedStorage() throws {
         func footprint() throws -> UInt64 {

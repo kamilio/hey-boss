@@ -107,6 +107,7 @@ final class ConversationStore {
     private var pumping: Task<Void, Never>?
     private var starting: Task<Void, Never>?
     private var audio: VoiceAudio?
+    var microphone: MicrophoneBuffer? { audio?.microphone }
     private var sessionID: String?
     private var sending: Task<Void, Never>?
     private var refreshing: (id: UUID, selection: Int, session: String?)?

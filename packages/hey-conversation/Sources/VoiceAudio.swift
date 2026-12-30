@@ -11,13 +11,19 @@ final class MicrophoneBuffer: @unchecked Sendable {
     private var pending: Data?
     private var playback = [Int16]()
     private var headphones = false
+    private var rms = 0.0
+    private var capturedAt = ContinuousClock.now
+    var level: Double {
+        lock.lock(); defer { lock.unlock() }
+        return capturedAt.duration(to: .now) < .milliseconds(250) ? rms : 0
+    }
     func append(_ bytes: Data) {
         lock.lock(); defer { lock.unlock() }
         appendLocked(bytes)
     }
     private func appendLocked(_ bytes: Data) {
         guard !muted, !overflow else { return }
-        if data.count + (pending?.count ?? 0) + bytes.count > 7_680_000 { overflow = true }
+        if data.count + (pending?.count ?? 0) + bytes.count > 7_680_000 { overflow = true; rms = 0 }
         else { data.append(bytes) }
     }
     func setHeadphones(_ value: Bool) {
@@ -35,11 +41,19 @@ final class MicrophoneBuffer: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !muted, !overflow else { return }
         var stereo = [Int16](repeating: 0, count: samples.count * 2)
-        for i in samples.indices { stereo[2 * i] = samples[i].littleEndian }
+        var sum = 0.0
+        for i in samples.indices {
+            stereo[2 * i] = samples[i].littleEndian
+            // Meter the microphone, before adding the playback reference.
+            let sample = Double(samples[i]) / 32768
+            sum += sample * sample
+        }
         let used = min(samples.count, playback.count)
         for i in 0..<used { stereo[2 * i + 1] = playback[i].littleEndian }
         playback.removeFirst(used)
         stereo.withUnsafeBytes { appendLocked(Data($0)) }
+        rms = !overflow && !samples.isEmpty ? sqrt(sum / Double(samples.count)) : 0
+        capturedAt = .now
     }
     func take(maxBytes: Int = 16384) throws -> (Data, Int) {
         lock.lock(); defer { lock.unlock() }
@@ -66,7 +80,7 @@ final class MicrophoneBuffer: @unchecked Sendable {
     }
     func mute(_ value: Bool) {
         lock.lock(); defer { lock.unlock() }
-        muted = value; if value { data.removeAll(keepingCapacity: true); pending = nil; overflow = false; playback.removeAll(keepingCapacity: true) }
+        muted = value; if value { data.removeAll(keepingCapacity: true); pending = nil; overflow = false; rms = 0; playback.removeAll(keepingCapacity: true) }
     }
 }
 

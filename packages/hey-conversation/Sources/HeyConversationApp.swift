@@ -695,10 +695,42 @@ private struct VoiceIndicator: View {
     var body: some View {
         HStack(spacing: 6) {
             if store.voiceStarting { ProgressView().controlSize(.small) }
+            else if store.voiceOn, ["listening", "recording"].contains(store.snapshot?.voice.phase ?? "listening"), store.snapshot?.muted != true,
+                    store.snapshot?.voice.listeningPaused != true, let microphone = store.microphone {
+                VoiceWaveform(microphone: microphone).id(ObjectIdentifier(microphone))
+            }
             else { Image(systemName: store.snapshot?.muted == true ? "mic.slash" : store.phase == "speaking" ? "speaker.wave.2" : "waveform") }
             Text(store.voiceTitle)
         }.foregroundStyle(store.connectionInterrupted || store.snapshot?.muted == true ? ConversationColors.muted : ConversationColors.active)
             .font(.title3).multilineTextAlignment(.center)
             .frame(minHeight: 44).padding(.horizontal, 6).accessibilityIdentifier("voiceTitle")
+    }
+}
+
+struct VoiceWaveform: View {
+    let microphone: MicrophoneBuffer
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var heights = Array(repeating: 4.0, count: 11)
+
+    var body: some View {
+        HStack(spacing: 3) {
+            ForEach(heights.indices, id: \.self) { index in
+                Capsule().frame(width: 2, height: heights[index])
+            }
+        }.frame(width: 54, height: 24).accessibilityHidden(true)
+            .animation(reduceMotion ? nil : .linear(duration: 0.08), value: heights)
+            .task(id: scenePhase) {
+                heights = Array(repeating: 4, count: 11)
+                guard scenePhase == .active else { return }
+                while !Task.isCancelled {
+                    let rms = microphone.level
+                    // Match Hey Talk's −60…−18 dBFS range and 80 ms scrolling history.
+                    let height = rms > 0 ? 4 + 18 * min(1, max(0, (20 * log10(rms) + 60) / 42)) : 4
+                    heights.removeFirst(); heights.append(height)
+                    do { try await Task.sleep(for: .milliseconds(80)) }
+                    catch { return }
+                }
+            }
     }
 }
