@@ -690,6 +690,60 @@ mod tests {
     }
 
     #[test]
+    fn install_downloads_support_head_and_require_the_expected_host() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let revision = "a".repeat(64);
+        let site = directory
+            .path()
+            .join("conversation-web/ios-install")
+            .join(&revision);
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join("app.ipa"), b"signed app").unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let release = Release::new(b"{}", false);
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let address = server.server_addr().to_ip().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..4 {
+                    handle(
+                        server.recv().unwrap(),
+                        "mac.local",
+                        "secret",
+                        &socket,
+                        None,
+                        &release,
+                    )
+                    .unwrap();
+                }
+            });
+            for (method, host, file, status) in [
+                ("GET", "mac.local", "app.ipa", 200),
+                ("HEAD", "mac.local", "app.ipa", 200),
+                ("GET", "wrong.local", "app.ipa", 403),
+                ("GET", "mac.local", "manifest.plist", 404),
+            ] {
+                let mut stream = std::net::TcpStream::connect(address).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                write!(stream, "{method} /install/{revision}/{file} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).unwrap();
+                let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+                assert!(headers.starts_with(&format!("HTTP/1.1 {status}")));
+                if status == 200 {
+                    let headers = headers.to_ascii_lowercase();
+                    assert!(headers.contains("content-length: 10"));
+                    assert!(headers.contains("cache-control: no-store"));
+                    assert!(headers.contains("x-content-type-options: nosniff"));
+                    assert_eq!(body, if method == "HEAD" { "" } else { "signed app" });
+                }
+            }
+        });
+    }
+
+    #[test]
     fn state_markdown_preserves_source_and_defaults_to_web_html() {
         let source = json!({"messageStart": 8, "messages": [
             {"speaker":"You", "text":"**question**"},
