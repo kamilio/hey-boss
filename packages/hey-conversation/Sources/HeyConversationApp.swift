@@ -407,19 +407,9 @@ struct ConversationView: View {
                         .foregroundStyle(store.snapshot?.muted == true ? ConversationColors.danger : ConversationColors.muted).disabled(store.voiceStarting)
                     if store.phase == "recording" {
                         icon("Send voice message", "arrow.up") { Task { await store.action("finish") } }
-                    } else if store.snapshot?.canPause == true {
-                        icon(store.snapshot?.paused == true ? "Resume reply" : "Pause reply", store.snapshot?.paused == true ? "play" : "pause") { Task { await store.action("pause") } }
                     }
-                    if store.snapshot?.interruptLabel != nil || store.snapshot?.voice.interrupt == true || store.snapshot?.canCancel == true {
-                        Menu {
-                            if store.snapshot?.interruptLabel != nil || store.snapshot?.voice.interrupt == true {
-                                Button("Speak now", systemImage: "mic") { Task { await store.action("interrupt") } }
-                            }
-                            if store.snapshot?.canCancel == true {
-                                Button("Stop reply", systemImage: "stop") { Task { await store.action("cancel") } }
-                            }
-                        } label: { Image(systemName: "ellipsis").font(.system(size: 18, weight: .regular)).frame(width: 44, height: 44) }
-                            .buttonStyle(ConversationButtonStyle()).accessibilityLabel("Reply controls")
+                    if store.snapshot?.canCancel == true {
+                        icon("Stop reply", "stop") { Task { await store.action("cancel") } }
                     }
                     icon("End voice", "xmark") { Task { await store.stopVoice() } }.accessibilityIdentifier("endVoice")
                 } else {
@@ -429,7 +419,7 @@ struct ConversationView: View {
                     if !store.connected { Text("Reconnecting").font(.footnote).foregroundStyle(ConversationColors.muted) }
                 }
                 if store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false {
-                    icon("Resume queued messages", "play") { Task { await store.resumeQueue() } }.disabled(!store.connected || store.busy)
+                    icon("Resume queued messages", "tray.and.arrow.up") { Task { await store.resumeQueue() } }.disabled(!store.connected || store.busy)
                 }
                 if !store.voiceOn && store.snapshot?.canCancel == true {
                     icon("Stop reply", "stop") { Task { await store.action("cancel") } }

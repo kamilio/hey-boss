@@ -156,7 +156,7 @@ async function handler(req,res) {
   if(req.url!=='/api')return json({},404);
   if(offline)return json({},503);
   const p=JSON.parse(bytes), chat=chats.get(p.chat)||chats.get(selected);
-  const action=['mute','pause','model','cancel_queued','resume_queue','allow','decline'].includes(p.action);
+  const action=['mute','pause','cancel','model','cancel_queued','resume_queue','allow','decline'].includes(p.action);
   const lifecycle=['list','open','new','stop','attachment'].includes(p.action);
   const deferred=action||lifecycle;
   if(deferred)actionRequests.push({action:p.action,session:p.session});
@@ -222,6 +222,9 @@ async function handler(req,res) {
       session=null;return reply({});
     case 'mute':muted=!muted;if(delayedMute)await new Promise(resolve=>setTimeout(resolve,600));return reply({});
     case 'pause':paused=!paused;return reply({});
+    case 'cancel':
+      if(!replyControls||p.message!=='fixture-turn')return json({status:'error',error:'Reply has ended.'});
+      replyControls=false;paused=false;queuePaused=true;revision++;return reply({chat:chat.id});
     case 'exchange':
       if(session!==p.session)return json({status:'error',error:'Voice session ended.'});
       playbackRequests.push({input:p.input||0,generation:p.generation,played:p.played,received:p.received,window:p.playbackMilliseconds??500});

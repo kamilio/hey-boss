@@ -290,25 +290,15 @@ final class ConversationUITests: XCTestCase {
         app.buttons["startVoice"].tap()
         XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 15))
         try control(["replyControls": true])
-        XCTAssertTrue(app.buttons["Reply controls"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Stop reply"].waitForExistence(timeout: 10))
         shot("03-speaking-with-queue")
-        let controls = ["Mute microphone", "Pause reply", "Reply controls", "End voice", "Resume queued messages"]
+        for name in ["Pause reply", "Resume reply", "Speak now", "Reply controls"] {
+            XCTAssertFalse(app.buttons[name].exists, name)
+        }
+        let controls = ["Mute microphone", "Stop reply", "End voice", "Resume queued messages"]
         for name in controls {
             let control = app.buttons[name]
-            if name == "Reply controls" {
-                // iOS 18 reports this native Menu as not hittable even when its edge opens it.
-                XCTAssertTrue(control.isEnabled)
-                control.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).withOffset(CGVector(dx: 18, dy: 0)).tap()
-                XCTAssertTrue(app.buttons["Speak now"].waitForExistence(timeout: 5), "Edge coordinate tap must open the native reply menu.")
-                XCTAssertTrue(app.buttons["Stop reply"].isHittable)
-                shot("reply-menu-edge-tap")
-                app.tap()
-                XCTAssertTrue(app.buttons["Speak now"].waitForNonExistence(timeout: 5))
-                let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                    self.app.buttons["End voice"].isHittable
-                }, object: nil)
-                XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
-            } else { XCTAssertTrue(control.isHittable, name) }
+            XCTAssertTrue(control.isHittable, name)
             XCTAssertGreaterThanOrEqual(control.frame.minX, app.frame.minX, name)
             XCTAssertLessThanOrEqual(control.frame.maxX, app.frame.maxX, name)
             XCTAssertGreaterThanOrEqual(control.frame.width, 44, name)
@@ -318,11 +308,20 @@ final class ConversationUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(voiceTitle.frame.minX, app.frame.minX)
         XCTAssertGreaterThanOrEqual(voiceTitle.frame.width, 50, "Speaking status must remain readable.")
         XCTAssertFalse(app.buttons["Send message"].exists)
-        app.buttons["Reply controls"].tap()
-        XCTAssertTrue(app.buttons["Speak now"].waitForExistence(timeout: 5))
+        app.buttons["Mute microphone"].tap()
+        XCTAssertTrue(app.buttons["Unmute microphone"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Stop reply"].isHittable)
-        shot("04-reply-menu")
-        app.tap()
+        app.buttons["Unmute microphone"].tap()
+        XCTAssertTrue(app.buttons["Mute microphone"].waitForExistence(timeout: 5))
+        app.buttons["Stop reply"].tap()
+        XCTAssertTrue(app.staticTexts["Listening"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["Stop reply"].exists)
+        XCTAssertFalse(app.buttons["Pause reply"].exists)
+        XCTAssertFalse(app.buttons["Resume reply"].exists)
+        XCTAssertTrue(app.buttons["End voice"].isHittable)
+        XCTAssertFalse(app.buttons["startVoice"].exists)
+        XCTAssertFalse(app.staticTexts["notice"].exists)
+        shot("04-listening-after-stop")
         app.buttons["endVoice"].tap()
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
     }

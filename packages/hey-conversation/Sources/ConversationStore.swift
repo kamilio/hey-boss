@@ -668,7 +668,7 @@ final class ConversationStore {
             guard voiceOn || voiceStarting, transport === currentTransport, selection == currentSelection, sessionID == requestedSession else { return }
             await stopVoice()
             guard !voiceOn, !voiceStarting, sessionID == nil, transport === currentTransport, selection == currentSelection else { return }
-            notice = "Voice paused by your iPhone. Tap Start voice when you’re ready."
+            notice = "Voice ended by your iPhone. Tap Start voice when you’re ready."
         }
     }
     func disconnect() async {
