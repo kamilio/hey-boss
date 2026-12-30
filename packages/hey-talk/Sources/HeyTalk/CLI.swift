@@ -21,6 +21,7 @@ enum CLI {
     hey-talk history [--json]                  Latest 50 saved transcripts
     hey-talk history --before ID [--json]      Older saved transcripts
     hey-talk history show                      Open history with Copy buttons
+    hey-talk recordings save DIRECTORY [--json]  Keep recent audio and transcripts for evaluation
     hey-talk devices                           List microphone names and UIDs
     hey-talk input UID|default                  Select microphone
     hey-talk auto [on|off|toggle|add BUNDLE_ID|remove BUNDLE_ID]  Hands-free dictation
@@ -44,7 +45,8 @@ enum CLI {
     Press Hyper+R to start; press again to finish. Esc cancels.
     \(DictationShortcut.help).
     Commands start the app on demand. No login service or account is required.
-    The last five finished microphone recordings are kept locally as WAV files. File transcription never modifies your clipboard.
+    The last \(RecordingArchive.retainedCount) finished microphone recordings are kept locally as WAV files. Saved evaluation directories never expire.
+    File transcription never modifies your clipboard.
     """
 
     static func submitOption(_ arguments: [String]) throws -> Bool? {
@@ -89,13 +91,19 @@ enum CLI {
             try output(["ok": true, "text": text.joined(separator: "\n\n")], json: json)
             return
         }
-        let known = ["start", "stop", "toggle", "cancel", "record", "transcribe", "status", "last", "history", "devices", "input", "auto", "correction", "speech", "enter-exceptions", "vocabulary", "overlay", "permissions", "warm", "doctor", "quit"]
+        let known = ["start", "stop", "toggle", "cancel", "record", "transcribe", "status", "last", "history", "recordings", "devices", "input", "auto", "correction", "speech", "enter-exceptions", "vocabulary", "overlay", "permissions", "warm", "doctor", "quit"]
         guard known.contains(verb) else { throw TalkError("Unknown command: \(verb). Run hey-talk --help.") }
         let needsValue = ["transcribe", "input", "overlay", "permissions"].contains(verb)
-        if !["history", "enter-exceptions", "auto", "correction", "vocabulary", "speech"].contains(verb) {
+        if !["history", "recordings", "enter-exceptions", "auto", "correction", "vocabulary", "speech"].contains(verb) {
             guard args.count == (needsValue ? 2 : 1) else { throw TalkError("Unexpected arguments. Run hey-talk --help.") }
         }
         var request: [String: Any] = ["command": verb]
+        if verb == "recordings" {
+            guard args.count == 3, args[1] == "save", arguments.count == (json ? 4 : 3) else {
+                throw TalkError("Use recordings save DIRECTORY [--json]")
+            }
+            request["directory"] = URL(fileURLWithPath: (args[2] as NSString).expandingTildeInPath).standardizedFileURL.path
+        }
         if let submit { request["submit"] = submit }
         if verb == "correction" {
             let values = Array(args.dropFirst())
@@ -161,7 +169,7 @@ enum CLI {
         if verb == "permissions" { request["kind"] = args[1] }
         if (try? ControlSocket.request(["command": "status"])) == nil {
             if ["status", "quit", "cancel"].contains(verb) { try output(["ok": true, "state": "stopped"], json: json); return }
-            try launch(headless: noOverlay || ["transcribe", "devices", "doctor", "input", "auto", "enter-exceptions", "vocabulary", "permissions", "warm", "history", "last"].contains(verb))
+            try launch(headless: noOverlay || ["transcribe", "devices", "doctor", "input", "auto", "enter-exceptions", "vocabulary", "permissions", "warm", "history", "recordings", "last"].contains(verb))
         }
         if verb == "record" {
             request["command"] = "start"

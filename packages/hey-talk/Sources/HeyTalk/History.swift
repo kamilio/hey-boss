@@ -12,6 +12,7 @@ final class DictationHistory: ObservableObject {
     let directory: URL
     private var loadedFirstPage = false
     private var store: HistoryStore? // Access only on queue.
+    private var recording: URL? // The current microphone take, also owned by queue.
 
     init(directory: URL = ControlSocket.directory) { self.directory = directory }
 
@@ -24,8 +25,9 @@ final class DictationHistory: ObservableObject {
 
     func saveRecording(_ samples: [Float], replacing recovery: URL? = nil) {
         queue.async {
+            self.recording = nil
             do {
-                try RecordingArchive.save(samples, in: self.directory.appendingPathComponent("recordings"))
+                self.recording = try RecordingArchive.save(samples, in: self.directory.appendingPathComponent("recordings"))
                 if let recovery { try FileManager.default.removeItem(at: recovery) }
             }
             catch { NSLog("Hey Talk could not save the recording: %@", error.localizedDescription) }
@@ -33,6 +35,10 @@ final class DictationHistory: ObservableObject {
     }
     func save(_ entry: Dictation, completion: @escaping (Bool) -> Void) {
         queue.async {
+            if entry.source == "microphone", let recording = self.recording {
+                do { try RecordingArchive.saveTranscript(entry, for: recording) }
+                catch { NSLog("Hey Talk could not save the recording transcript: %@", error.localizedDescription) }
+            }
             let result = Result { try self.database().append(entry) }
             DispatchQueue.main.async {
                 let cutoff = HistoryStore.cutoff
@@ -46,6 +52,13 @@ final class DictationHistory: ObservableObject {
                     completion(false)
                 }
             }
+        }
+    }
+
+    func exportRecordings(to destination: URL, completion: @escaping (Result<Int, Error>) -> Void) {
+        queue.async {
+            let result = Result { try RecordingArchive.export(from: self.directory, to: destination) }
+            DispatchQueue.main.async { completion(result) }
         }
     }
 
@@ -152,7 +165,7 @@ private struct HistoryView: View {
                 Text(DictationShortcut.hint).fontWeight(.medium)
                 Text("to start / stop")
                 Spacer()
-                Text("Last 5 microphone recordings kept locally")
+                Text("Last \(RecordingArchive.retainedCount) microphone recordings kept locally")
             }.font(.system(size: 11)).foregroundStyle(.secondary)
                 .padding(.horizontal, 26).padding(.vertical, 17)
         }

@@ -951,6 +951,16 @@ final class TalkService: NSObject, NSApplicationDelegate {
                 case .failure(let error): reply(self.failure(error.localizedDescription))
                 }
             }
+        case "recordings":
+            guard let path = request["directory"] as? String, path.hasPrefix("/") else {
+                reply(failure("Use recordings save DIRECTORY")); return
+            }
+            history.exportRecordings(to: URL(fileURLWithPath: path)) { result in
+                switch result {
+                case .success(let count): reply(["ok": true, "directory": path, "recordings": count])
+                case .failure(let error): reply(self.failure(error.localizedDescription))
+                }
+            }
         case "devices": reply(["ok": true, "devices": AudioDevices.list().map(\.json)])
         case "input":
             guard session.phase == .idle || session.phase == .failed else { reply(failure("Stop recording before changing input")); return }

@@ -417,8 +417,15 @@ recover one with `hey-talk transcribe-file PATH`. Explicit cancellation deletes 
 When you finish one, Hey Talk saves
 the untrimmed 16 kHz mono audio as a lossless WAV in
 `~/Library/Application Support/hey-talk/recordings/`, even if transcription fails.
-Only the latest five WAVs are kept; the highest numbered file is the newest. The recovery
+The latest 100 WAVs are kept; the highest numbered file is the newest. New recordings
+keep a matching JSON file with the raw and corrected transcripts when available.
+The recovery
 copy is removed only after the WAV is saved. File transcription leaves these folders unchanged.
+Use `hey-talk recordings save ~/speech-evals/2026-12-30` to copy the retained audio,
+matching transcript files and current vocabulary into a new directory that never expires.
+Existing destinations are not overwritten. Older recordings and failed or unfinished
+transcriptions may have no matching JSON. Raw transcripts are model output, not verified
+accuracy references; add reviewed references when scoring an evaluation.
 The microphone connection stays open for five minutes after a recording stops
 or is cancelled, so repeated dictations can reuse the Bluetooth connection.
 Idle audio is discarded before metering, buffering, or transcription. The macOS
