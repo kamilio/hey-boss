@@ -51,7 +51,7 @@ pub fn run(provider: Provider, resume: Option<String>) -> io::Result<()> {
         match input {
             Ok(line) => match serde_json::from_str::<Input>(&line?)? {
                 Input::Turn { turn } => {
-                    if let active_turn = session.state().turn {
+                    if let Some(active_turn) = session.state().turn {
                         session.steer(&active_turn, &turn)?;
                     } else {
                         session.prompt(&turn, None)?;
