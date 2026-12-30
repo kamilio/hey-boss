@@ -270,6 +270,26 @@ fn watch(req: Request, mut stream: UnixStream) -> io::Result<()> {
     Ok(())
 }
 
+fn install_asset(url: &str) -> Option<(&str, &str, &'static str)> {
+    let (revision, file) = url.strip_prefix("/install/")?.split_once('/')?;
+    if revision.len() != 64
+        || !revision
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let (file, mime) = match file {
+        "" | "index.html" => ("index.html", "text/html; charset=utf-8"),
+        "style.css" => ("style.css", "text/css"),
+        "icon.png" => ("icon.png", "image/png"),
+        "manifest.plist" => ("manifest.plist", "text/xml"),
+        "app.ipa" => ("app.ipa", "application/octet-stream"),
+        _ => return None,
+    };
+    Some((revision, file, mime))
+}
+
 fn handle(
     mut req: Request,
     host: &str,
@@ -287,6 +307,28 @@ fn handle(
     };
     if !field("Host").eq_ignore_ascii_case(host) {
         return reply(req, 403, "text/plain", vec![], None, None);
+    }
+    if matches!(req.method(), Method::Get | Method::Head) {
+        if let Some((revision, file, mime)) = install_asset(req.url()) {
+            let path = socket
+                .parent()
+                .unwrap()
+                .join("conversation-web/ios-install")
+                .join(revision)
+                .join(file);
+            let file = match fs::File::open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return reply(req, 404, "text/plain", vec![], None, None);
+                }
+                Err(error) => return Err(error),
+            };
+            return req.respond(Response::from_file(file)
+                .with_header(header("Content-Type", mime))
+                .with_header(header("Cache-Control", "no-store"))
+                .with_header(header("X-Content-Type-Options", "nosniff"))
+                .with_header(header("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'none'")));
+        }
     }
     if req.method() == &Method::Get && req.url() == "/health" {
         return reply(
@@ -540,7 +582,11 @@ pub(super) fn run(
         return Ok(());
     }
     let managed = web.join("https");
-    let tls = if managed.try_exists()? { &managed } else { &web };
+    let tls = if managed.try_exists()? {
+        &managed
+    } else {
+        &web
+    };
     let host = fs::read_to_string(tls.join("host"))?;
     if copy_link {
         copy_to_clipboard(format!("https://{}/#pair={key}", host.trim()).as_bytes())?;
@@ -619,6 +665,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn install_assets_cannot_expose_signing_keys_or_escape_the_release() {
+        let revision = "a".repeat(64);
+        for file in [
+            "",
+            "index.html",
+            "style.css",
+            "icon.png",
+            "manifest.plist",
+            "app.ipa",
+        ] {
+            assert!(install_asset(&format!("/install/{revision}/{file}")).is_some());
+        }
+        for path in [
+            format!("/install/{revision}/../server.key"),
+            format!("/install/{revision}/%2e%2e/server.key"),
+            format!("/install/{revision}/key.pem"),
+            format!("/install/{revision}/app.ipa/extra"),
+            "/install/../server.key".into(),
+            "/install/latest/app.ipa".into(),
+        ] {
+            assert!(install_asset(&path).is_none(), "{path}");
+        }
+    }
+
+    #[test]
     fn state_markdown_preserves_source_and_defaults_to_web_html() {
         let source = json!({"messageStart": 8, "messages": [
             {"speaker":"You", "text":"**question**"},
@@ -627,14 +698,22 @@ mod tests {
         let bytes = serde_json::to_vec(&source).unwrap();
         let markdown = json!({"action":"state", "format":"markdown"});
         assert_eq!(browser_response(&markdown, bytes.clone()).unwrap(), bytes);
-        for request in [json!({"action":"state"}), json!({"action":"state","format":"unknown"})] {
+        for request in [
+            json!({"action":"state"}),
+            json!({"action":"state","format":"unknown"}),
+        ] {
             let data = browser_response(&request, bytes.clone()).unwrap();
             let web: Value = serde_json::from_slice(&data).unwrap();
             assert_eq!(web["messageStart"], 8);
             assert_eq!(web["messages"][0], source["messages"][0]);
             let answer = &web["messages"][1];
             assert!(answer.get("text").is_none());
-            assert!(answer["html"].as_str().unwrap().contains("<strong>answer</strong>"));
+            assert!(
+                answer["html"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<strong>answer</strong>")
+            );
         }
     }
 

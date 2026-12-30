@@ -23,27 +23,33 @@ With a free Personal Team, repeat the install about every 7 days. Keep the same
 team and bundle ID; install over the app to retain sign-in and drafts. A paid
 Apple developer account normally permits longer development provisioning.
 
-## FlareStore
+## Local OTA install
 
 Run `./publish.sh` on the Mac to build, sign, and print an iPhone install link.
-It uses FlareStore's [signing API](https://flarestore.app/pages/api.html) and the
-certificate ZIP saved in Hey Boss secrets as `ios/flarestore/iphone-signing`.
-No browser or connected phone is needed to publish. Signing files are extracted
-privately and removed on exit; FlareStore receives them to sign the app.
+Install `zsign` with `brew install zsign`. The script retrieves the certificate
+ZIP from Hey Boss secrets (`ios/flarestore/iphone-signing`) and signs locally.
+Only the application identity, team identity, and one app-specific Keychain group
+are included; publishing rejects any added entitlement. Signing files are
+extracted privately and removed on exit. Nothing is uploaded to a signing service.
 
 ```text
-./publish.sh → build IPA → retrieve secret → sign → iPhone install link
+./publish.sh → build → sign locally → Hey Boss Wi-Fi HTTPS → iPhone
 ```
 
 The signed app is `.build/HeyConversation-signed.ipa`; the latest link is in
-`.build/flarestore-install-url`. Open it in Safari on the registered iPhone
-(iOS 18+), install, enable Developer Mode if prompted, then pair below.
+`.build/install-url`. It uses the existing `hey-boss chat web --install` service.
+Keep the Mac awake and the iPhone on the same Wi-Fi. Safari and the iOS installer
+must trust the existing Hey Boss Wi-Fi certificate: install its `.cer` file, then
+enable it in Settings → General → About → Certificate Trust Settings.
+Open the link in Safari on the registered iPhone (iOS 18+), install, then pair below.
 `./package.sh` builds only the unsigned `.build/HeyConversation.ipa`.
 
 Switching signing teams can require reinstalling and pairing again; send or copy
 unsent drafts first. For later updates, rebuild and sign with the same identity
 and bundle ID, then install over the app. Certificates expire and can be revoked.
 The IPA contains no pairing credentials.
+The purchased certificate still belongs to its provider's Apple team; local
+signing does not give us ownership of that team or prevent certificate revocation.
 
 ## Connect
 

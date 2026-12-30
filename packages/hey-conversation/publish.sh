@@ -1,7 +1,8 @@
 #!/bin/bash
-# Build, sign with the saved FlareStore certificate, and print the install link.
+# Build and sign locally, then serve the app through Hey Boss Wi-Fi HTTPS.
 set -euo pipefail
 cd "$(dirname "$0")"
+command -v zsign >/dev/null || { echo 'Install the local signer: brew install zsign' >&2; exit 1; }
 ./package.sh
 
 umask 077
@@ -19,24 +20,28 @@ fi
 folder=$(basename "$(dirname "${certificates[0]}")")
 awk -v prefix="$folder: " 'index($0, prefix) == 1 { sub(/\r$/, ""); printf "%s", substr($0, length(prefix) + 1) }' \
   "$staging/certs/password.txt" > "$staging/password"
-openssl pkcs12 -in "${certificates[0]}" -passin "file:$staging/password" -noout
-
-curl --fail --silent --show-error --max-time 360 https://flarestore.app/sign \
-  -F "ipa=@$PWD/.build/HeyConversation.ipa" \
-  -F "p12=@${certificates[0]}" -F "provision=@${profiles[0]}" \
-  -F "p12_password=<$staging/password" -o "$staging/response.json"
-install_url=$(node - "$staging/response.json" <<'JS'
-const fs = require('node:fs');
-const result = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-if (!result.success || !/^\/i\/[a-zA-Z0-9-]+$/.test(result.install_url)) {
-  throw new Error('FlareStore did not return an install link.');
-}
-console.log('https://flarestore.app' + result.install_url);
+openssl pkcs12 -in "${certificates[0]}" -passin "file:$staging/password" -nocerts -noenc -out "$staging/key.pem"
+openssl pkcs12 -in "${certificates[0]}" -passin "file:$staging/password" -clcerts -nokeys -out "$staging/cert.pem"
+security cms -D -i "${profiles[0]}" > "$staging/profile.plist"
+application=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$staging/profile.plist")
+team=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$staging/profile.plist")
+prefix=$(/usr/libexec/PlistBuddy -c 'Print :ApplicationIdentifierPrefix:0' "$staging/profile.plist")
+plutil -create xml1 "$staging/entitlements.plist"
+plutil -insert application-identifier -string "$application" "$staging/entitlements.plist"
+/usr/libexec/PlistBuddy -c "Add :com.apple.developer.team-identifier string $team" "$staging/entitlements.plist"
+plutil -insert keychain-access-groups -json "[\"$prefix.local.hey-boss.conversation\"]" "$staging/entitlements.plist"
+unzip -q .build/HeyConversation.ipa -d "$staging/app"
+zsign -q -f -z 6 -k "$staging/key.pem" -c "$staging/cert.pem" -m "${profiles[0]}" \
+  -e "$staging/entitlements.plist" -t "$staging" \
+  -o "$staging/HeyConversation-signed.ipa" "$staging/app"
+app="$staging/app/Payload/HeyConversation.app"
+codesign --verify --deep --strict "$app"
+codesign -d --entitlements "$staging/signed-entitlements.plist" "$app" 2>/dev/null
+node - "$staging/entitlements.plist" "$staging/signed-entitlements.plist" <<'JS'
+const {execFileSync} = require('node:child_process');
+const plist = file => JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', file]));
+require('node:assert/strict').deepEqual(plist(process.argv[2]), plist(process.argv[3]));
 JS
-)
-curl --fail --silent --show-error --max-time 120 "$install_url/app.ipa" \
-  -o "$staging/HeyConversation-signed.ipa"
 unzip -tq "$staging/HeyConversation-signed.ipa"
 mv "$staging/HeyConversation-signed.ipa" .build/HeyConversation-signed.ipa
-printf '%s\n' "$install_url" > .build/flarestore-install-url
-echo "Open on your iPhone: $install_url"
+node install/publish.mjs "$(command -v hey-boss)" "$app/Info.plist"
