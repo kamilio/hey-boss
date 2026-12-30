@@ -16,7 +16,7 @@ extension ConversationUITests {
         shot("media-falstad-portrait")
 
         for kind in ["Mermaid", "Graphviz", "SVG", "Image"] {
-            app.buttons["selectMedia"].tap()
+            app.descendants(matching: .any).matching(identifier: "selectMedia").firstMatch.tap()
             app.buttons[kind + " example"].tap()
             XCTAssertTrue(app.webViews.images[kind + " example"].waitForExistence(timeout: 10))
             XCTAssertTrue(app.buttons["endVoice"].isHittable)
