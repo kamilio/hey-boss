@@ -672,7 +672,7 @@ final class TalkService: NSObject, NSApplicationDelegate {
     private func status() -> [String: Any] {
         var value: [String: Any] = [
             "ok": true, "state": session.phase.rawValue, "pid": getpid(),
-            "model": "orukeet-v0.1.0", "model_ready": ModelPaths.available,
+            "model": "orukeet-v0.1.0-q8", "inference_runtime": "metal", "model_ready": ModelPaths.available,
             "hotkey_mode": "toggle", "hotkey": DictationShortcut.submit.name, "hotkey_registered": hotkey?.registered ?? false,
             "hotkeys": ["auto_submit": DictationShortcut.autoSubmit.name, "submit": DictationShortcut.submit.name, "insert_last": "Control+Command+Option+Shift+V", "conversation": "Control+Command+Option+Shift+C", "context": "Control+Command+Option+Shift+M"],
             "enter_exceptions": enterExceptions.bundleIDs, "enter_exception_sites": enterExceptions.sites,

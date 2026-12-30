@@ -89,7 +89,7 @@ final class SpeechInferenceTests: XCTestCase {
         let samples = try AudioCapture.readFile(temporary.path)
         let recognizer = Process(), ri = Pipe(), ro = Pipe()
         recognizer.executableURL = worker.executableURL
-        recognizer.arguments = ["--worker", ModelPaths.directory.path, app.appendingPathComponent("Contents/Frameworks/libsherpa-onnx-c-api.dylib").path, app.appendingPathComponent("Contents/Resources/vocabulary.md").path]
+        recognizer.arguments = ["--worker", ModelPaths.metalModel.path, app.appendingPathComponent("Contents/Frameworks/libnemo_speech_asr_c.1.dylib").path]
         recognizer.standardInput = ri; recognizer.standardOutput = ro
         try Wire.prepare(ri.fileHandleForWriting.fileDescriptor); try Wire.prepare(ro.fileHandleForReading.fileDescriptor)
         try recognizer.run()

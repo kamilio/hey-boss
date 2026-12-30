@@ -1,8 +1,22 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
+if [ "$(uname -m)" != arm64 ]; then
+  printf 'Hey Talk requires Apple Silicon for Orukeet Metal.\n' >&2
+  exit 1
+fi
 mkdir -p .build/vendor dist
 vendor="$PWD/.build/vendor"
+metal_archive="$vendor/nemo-speech-orukeet-0.1.1-macos-arm64-metal.tar.gz"
+metal_sha=aaf30beadcdb6ac2b6004bbe20d4a7601aa640c3f67be0e4668370a76fddcbc1
+if ! printf '%s  %s\n' "$metal_sha" "$metal_archive" | shasum -a 256 -c - >/dev/null 2>&1; then
+  curl -fL --retry 2 -o "$metal_archive.download" 'https://github.com/Oruk-AI/orukeet/releases/download/v0.1.1/nemo-speech-orukeet-0.1.1-macos-arm64-metal.tar.gz'
+  printf '%s  %s\n' "$metal_sha" "$metal_archive.download" | shasum -a 256 -c -
+  mv "$metal_archive.download" "$metal_archive"
+fi
+tar -xzf "$metal_archive" -C "$vendor"
+metal_runtime="$vendor/nemo-speech-orukeet-0.1.1-macos-arm64-metal"
+# ONNX remains only for word alignment during speech playback.
 # First upstream revision with the corrected NeMo TDT beam search (#4084).
 revision=3898de1380029e96a3b0a3df9e21e3f5ee5eb7fb
 source_dir="$vendor/sherpa-onnx-$revision"
@@ -42,6 +56,9 @@ cp "$vendor/$pocket/pocket-tts" "$app/Contents/Helpers/pocket-tts"
 cp "$runtime/lib/libsherpa-onnx-c-api.dylib" "$app/Contents/Frameworks/"
 cp "$runtime/_deps/onnxruntime-src/lib/libonnxruntime.dylib" "$app/Contents/Frameworks/"
 install_name_tool -change '@rpath/libonnxruntime.dylib' '@loader_path/libonnxruntime.dylib' "$app/Contents/Frameworks/libsherpa-onnx-c-api.dylib"
+cp -P "$metal_runtime/lib/"*.dylib "$app/Contents/Frameworks/"
+mkdir -p "$app/Contents/Resources/Licenses/OrukeetRuntime"
+cp -R "$metal_runtime/share/licenses/nemo-speech/." "$app/Contents/Resources/Licenses/OrukeetRuntime/"
 cp THIRD_PARTY.md "$app/Contents/Resources/"
 cp ../hey-t3/hey-t3.mjs "$app/Contents/Resources/"
 cp vocabulary.md Sources/HeyTalk/speech-model.json "$app/Contents/Resources/"

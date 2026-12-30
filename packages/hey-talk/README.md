@@ -240,7 +240,7 @@ on each build machine; builds refuse to silently fall back to ad-hoc signing.
 Only its public fingerprint is committed. No private keys or passwords belong in
 the checkout. An installed build does not need 1Password or the signing key to run.
 
-The development build can reuse OpenWhispr's existing Orukeet download.
+Requires Apple Silicon. The installer downloads Orukeet Q8 for Metal dictation; it also retains the ONNX model used for speech highlighting.
 `./prepare-model.sh` makes an independent, verified copy or downloads the model.
 
 Installation is explicit and local to the current Mac:
@@ -321,7 +321,7 @@ reports capture latency, inference duration, and real-time factor. `status
 --json` exposes readiness, measured microphone levels, hotkey registration,
 and process IDs. `last` reads the most recent transcript, including after restart.
 
-With AI correction on, say “Add word: Kunal Tum” in any app. Hey Talk saves “Kunal Tum” as one vocabulary entry and shows the spelling without pasting or submitting anything. Click the pencil beside the saved spelling to correct it, or open **Vocabulary…** from the waveform menu to search your saved entries. Use the pencil to edit a spelling or the trash button to delete a word from the shared list. Saving updates the dictionary used by both speech recognition and AI correction. File transcription and `--no-paste` leave the vocabulary unchanged.
+With AI correction on, say “Add word: Kunal Tum” in any app. Hey Talk saves “Kunal Tum” as one vocabulary entry and shows the spelling without pasting or submitting anything. Click the pencil beside the saved spelling to correct it, or open **Vocabulary…** from the waveform menu to search your saved entries. Use the pencil to edit a spelling or the trash button to delete a word from the shared list. Saving updates the dictionary used by AI correction. File transcription and `--no-paste` leave the vocabulary unchanged.
 
 Manage vocabulary hints from the CLI:
 
@@ -340,12 +340,12 @@ words, or [vocabulary.md](vocabulary.md) on a fresh installation. Empty lists su
 Quote phrases. Adding a term updates its preferred spelling; removal ignores case.
 The CLI refreshes the local copy immediately and works while Hey Talk is stopped.
 The running app checks for shared changes every 15 seconds, off the recording thread.
-Inference reads `~/Library/Application Support/hey-talk/vocabulary.md`, so dictation
-keeps working offline. Use the CLI to edit the shared list; this Markdown file is
+AI correction reads `~/Library/Application Support/hey-talk/vocabulary.md`.
+Local speech recognition works offline; the Metal decoder does not boost vocabulary terms. Use the CLI to edit the shared list; this Markdown file is
 its local cache. `--json` reports `source: fleet` or a cached result with `sync_error`.
 If Hey Boss is unavailable, edits fail visibly and the last good copy stays usable.
 Only the word list is shared; recordings, history, Auto mode and login startup stay
-on each Mac. Hints favor terms but do not guarantee spelling or replace text afterward.
+on each Mac. Vocabulary guides AI correction; it does not alter raw transcripts when correction is off.
 
 Right-click the pill and choose **Dictation History…**, the first item. During recording, the window opens without taking focus from your input. You can also use the waveform menu-bar icon or run `hey-talk
 history show`. Long transcripts open as previews; choose **Show full transcript** to expand one. Copy always copies the entire transcript. Expand **Original
@@ -404,8 +404,8 @@ use the unmuted built-in microphone for that recording, with a notice and
 `fallback_from` in status. This does not change the system input or saved choice;
 fallback is disabled when the laptop lid is closed or the input reports mute.
 With the MacBook lid closed, choose an external microphone as the system input.
-A separate disposable process runs Orukeet v0.1.0 INT8 through sherpa-onnx and
-ONNX Runtime. Private pipes carry PCM; the CLI uses a same-user Unix socket
+A separate disposable process runs Orukeet v0.1.0 Q8 through its native Metal runtime.
+Speech playback still uses sherpa-onnx and ONNX Runtime for word highlighting. Private pipes carry PCM; the CLI uses a same-user Unix socket
 with mode 0600. Hey Talk opens no network listener. Recognition runs locally;
 optional AI correction sends text through the local proxy as described above.
 Long dictations are transcribed in sections of at most 30 seconds, split near quiet points.
@@ -423,6 +423,7 @@ The recovery
 copy is removed only after the WAV is saved. File transcription leaves these folders unchanged.
 Use `hey-talk recordings save ~/speech-evals/2026-12-30` to copy the retained audio,
 matching transcript files and current vocabulary into a new directory that never expires.
+New transcript files identify the recognition model and runtime for later comparisons.
 Existing destinations are not overwritten. Older recordings and failed or unfinished
 transcriptions may have no matching JSON. Raw transcripts are model output, not verified
 accuracy references; add reviewed references when scoring an evaluation.
@@ -458,7 +459,7 @@ HEY_TALK_T3_SERVER_THREAD=THREAD_UUID swift test --filter T3ToolsTests.testLiveS
 ./test-login.sh # Installed app: login startup and explicit quit, while idle
 swift test --sanitize=thread
 ./test-integration.sh
-./test-vocabulary.sh # Separate worker: vocabulary reload, speech, silence, speed
+./test-vocabulary.sh # Separate worker: speech, silence, pauses, speed
 ./test-speech.sh # Real synthesis, recognition, word timing and playback state
 # To test the installed app instead:
 HEY_TALK_TEST_CLI="$HOME/.local/bin/hey-talk" ./test-integration.sh
@@ -487,7 +488,7 @@ microphone should reopen. Move between inputs while speaking and verify the
 recording stays pinned to its starting T3 field; return there to receive it. Also check Hyper+E toggles
 Auto Submit without interrupting recording, Hyper+R respects that setting, and switching away after paste but before Enter never submits in the new field.
 
-See [THIRD_PARTY.md](THIRD_PARTY.md) for the retained OpenWhispr, sherpa-onnx,
+See [THIRD_PARTY.md](THIRD_PARTY.md) for the retained OpenWhispr, Orukeet native runtime, sherpa-onnx,
 ONNX Runtime, and Orukeet licenses.
 
 **Stream Deck:** [Hey Talk for Stream Deck](../hey-talk-stream-deck/) provides live, icon-only keys and a two-page Mini profile.

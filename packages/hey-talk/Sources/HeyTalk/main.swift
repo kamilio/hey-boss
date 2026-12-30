@@ -13,8 +13,8 @@ do {
             library: arguments.count == 4 ? arguments[2] : ModelPaths.library.path,
             alignmentModel: arguments.count == 4 ? arguments[3] : ModelPaths.directory.path)
     } else if arguments.first == "--worker" {
-        guard arguments.count == 4 else { throw TalkError("Invalid worker arguments") }
-        try runInferenceWorker(model: arguments[1], library: arguments[2], vocabulary: arguments[3])
+        guard arguments.count == 3 else { throw TalkError("Invalid worker arguments") }
+        try runInferenceWorker(model: arguments[1], library: arguments[2])
     } else if arguments.contains("--serve") || (arguments.isEmpty && Bundle.main.bundleURL.pathExtension == "app") {
         let application = NSApplication.shared
         let delegate = TalkService(headless: arguments.contains("--headless"))

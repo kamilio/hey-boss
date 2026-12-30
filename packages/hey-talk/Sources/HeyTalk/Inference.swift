@@ -1,5 +1,5 @@
 import Foundation
-import CSherpa
+import COrukeet
 import TalkCore
 import Darwin
 import MachO
@@ -21,16 +21,16 @@ enum ModelPaths {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/openwhispr/parakeet-models/orukeet-v0.1.0")
     }
     static var library: URL { ModelPaths.contents.appendingPathComponent("Frameworks/libsherpa-onnx-c-api.dylib") }
+    static var metalModel: URL { ControlSocket.directory.appendingPathComponent("models/orukeet-v0.1.0/orukeet-v0.1.0-q8.gguf") }
+    static var metalLibrary: URL { contents.appendingPathComponent("Frameworks/libnemo_speech_asr_c.1.dylib") }
     static var vocabulary: URL { ModelPaths.contents.appendingPathComponent("Resources/vocabulary.md") }
     static var available: Bool {
-        ["encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt", "bpe.vocab"].allSatisfy {
-            FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
-        } && FileManager.default.fileExists(atPath: library.path)
-          && FileManager.default.isReadableFile(atPath: vocabulary.path)
+        FileManager.default.isReadableFile(atPath: metalModel.path)
+            && FileManager.default.isReadableFile(atPath: metalLibrary.path)
     }
 }
 
-// A persistent native worker owns ONNX. Pipes are private; no HTTP listener,
+// A persistent native worker owns Orukeet Metal. Pipes are private; no HTTP listener,
 // WebSocket server, JavaScript runtime, or model state in the desktop process.
 final class Inference {
     private let queue = DispatchQueue(label: "hey-talk.inference", qos: .userInitiated)
@@ -96,7 +96,7 @@ final class Inference {
         guard ModelPaths.available else { throw TalkError("Orukeet is missing. Run the hey-talk installer to prepare its model and runtime.") }
         let child = Process(), stdin = Pipe(), stdout = Pipe()
         child.executableURL = ModelPaths.contents.appendingPathComponent("Helpers/hey-talk-inference")
-        child.arguments = ["--worker", ModelPaths.directory.path, ModelPaths.library.path, try Vocabulary().prepare().path]
+        child.arguments = ["--worker", ModelPaths.metalModel.path, ModelPaths.metalLibrary.path]
         child.standardInput = stdin; child.standardOutput = stdout
         child.standardError = FileHandle.standardError
         child.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DYLD_") }
@@ -133,10 +133,9 @@ final class Inference {
     deinit { cancel() }
 }
 
-func runInferenceWorker(model: String, library: String, vocabulary: String) throws {
-    guard FileManager.default.isReadableFile(atPath: vocabulary),
-          FileManager.default.isReadableFile(atPath: URL(fileURLWithPath: model).appendingPathComponent("bpe.vocab").path) else {
-        throw TalkError("Vocabulary files are missing. Run the hey-talk installer.")
+func runInferenceWorker(model: String, library: String) throws {
+    guard FileManager.default.isReadableFile(atPath: model) else {
+        throw TalkError("Orukeet Metal model is missing. Run the hey-talk installer.")
     }
     try Wire.prepare(STDIN_FILENO)
     try Wire.prepare(STDOUT_FILENO)
@@ -145,10 +144,8 @@ func runInferenceWorker(model: String, library: String, vocabulary: String) thro
     let parentWatch = DispatchSource.makeProcessSource(identifier: parent, eventMask: .exit, queue: .global())
     parentWatch.setEventHandler { _exit(0) }
     parentWatch.resume()
-    let terms = Vocabulary(file: URL(fileURLWithPath: vocabulary), defaults: nil)
-    _ = try terms.words()
-    guard let recognizer = ht_create(library, model, 4) else { throw TalkError(String(cString: ht_error())) }
-    defer { ht_destroy(recognizer); parentWatch.cancel() }
+    guard let recognizer = hm_create(library, model) else { throw TalkError(String(cString: hm_error())) }
+    defer { hm_destroy(recognizer); parentWatch.cancel() }
     try Wire.write(Wire.json(["ready": true]), to: STDOUT_FILENO)
     while true {
         let header = try Wire.readExactly(4, from: STDIN_FILENO, timeout: 86_400)
@@ -156,18 +153,15 @@ func runInferenceWorker(model: String, library: String, vocabulary: String) thro
         guard length > 0, length <= PCMFrame.maxSamples * 4, length % 4 == 0 else { throw TalkError("Invalid audio length") }
         let payload = try Wire.readExactly(length, from: STDIN_FILENO)
         let samples = try PCMFrame.decode(header + payload)
-        // Snapshot the latest list for this utterance; updates never reload the model
-        // or interrupt an in-flight decode.
-        let hotwords = try terms.words().joined(separator: "/")
         var remaining = samples[...]
         var parts: [String] = []
         while !remaining.isEmpty {
             let chunk = AudioCapture.recognitionChunk(remaining)
             func recognize(_ audio: ArraySlice<Float>) throws -> String {
-                guard let result = audio.withUnsafeBufferPointer({ ht_transcribe(recognizer, $0.baseAddress, Int32($0.count), hotwords) }) else {
-                    throw TalkError("Orukeet could not decode audio")
+                guard let result = audio.withUnsafeBufferPointer({ hm_transcribe(recognizer, $0.baseAddress, Int32($0.count)) }) else {
+                    throw TalkError(String(cString: hm_error()))
                 }
-                defer { ht_free_text(result) }
+                defer { hm_free_text(result) }
                 return String(cString: result).trimmingCharacters(in: .whitespacesAndNewlines)
             }
             var text = try recognize(chunk)

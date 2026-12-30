@@ -86,6 +86,8 @@ final class RecordingArchiveTests: XCTestCase {
         XCTAssertEqual(json["id"] as? String, microphone.id.uuidString)
         XCTAssertEqual(json["original_text"] as? String, microphone.originalText)
         XCTAssertEqual(json["text"] as? String, microphone.text)
+        XCTAssertEqual(json["recognition_model"] as? String, "orukeet-v0.1.0-q8")
+        XCTAssertEqual(json["recognition_runtime"] as? String, "orukeet-metal-v0.1.1")
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("vocabulary.md"), encoding: .utf8), "Codex\n")
         XCTAssertEqual(try files.attributesOfItem(atPath: destination.path)[.posixPermissions] as? Int, 0o700)
         XCTAssertEqual(try files.attributesOfItem(atPath: destination.appendingPathComponent("recording-1.json").path)[.posixPermissions] as? Int, 0o600)
