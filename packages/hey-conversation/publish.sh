@@ -39,7 +39,7 @@ unzip -q .build/HeyConversation.ipa -d "$staging/app"
 app="$staging/app/Payload/HeyConversation.app"
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = "$bundle"
 codesign --verify --deep --strict "$app"
-codesign -d --entitlements "$staging/signed-entitlements.plist" "$app" 2>/dev/null
+codesign -d --entitlements :- "$app" > "$staging/signed-entitlements.plist" 2>/dev/null
 node - "$staging/entitlements.plist" "$staging/signed-entitlements.plist" <<'JS'
 const {execFileSync} = require('node:child_process');
 const plist = file => JSON.parse(execFileSync('plutil', ['-convert', 'json', '-o', '-', file]));
