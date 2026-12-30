@@ -7,7 +7,7 @@
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#11151d">
 <meta name="apple-mobile-web-app-capable" content="yes"><link rel="apple-touch-icon" href="/icon.png">
 <link rel="manifest" href="/manifest.webmanifest"><link rel="stylesheet" href="/components.css"><link rel="stylesheet" href="/app.css">
-<script type="module" src="/transport.js"></script><script defer src="/app.js"></script>
+<script type="module" src="/transport.js"></script><link rel="stylesheet" href="/media.css"><script defer src="/media.js"></script><script defer src="/app.js"></script>
 </head><body>
 <svg class="icons" aria-hidden="true"><defs>
   <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7z"/></symbol>
@@ -68,8 +68,6 @@
 <section id="presentation" aria-label="Live conversation" hidden>
   <div id="presentationContent">
     <section id="presentationMedia" aria-labelledby="presentationTitle" hidden>
-      <div class="bar"><div><span id="presentationKind"></span><h2 id="presentationTitle"></h2></div><button class="button" id="presentationFit">Fit</button><button class="icon-button" id="hidePresentationMedia" aria-label="Hide media" title="Hide media"><svg><use href="#i-close"/></svg></button></div>
-      <div id="presentationStage" tabindex="0" aria-label="Diagram"><div id="presentationPaper"><img id="presentationImage" alt=""><button class="button" id="presentationRetry" hidden>Image unavailable · retry</button></div></div>
     </section>
     <section id="presentationReply" aria-label="Live reply" tabindex="0"><article class="markdown" id="liveReply"></article><p id="presentationStatus" role="status"></p></section>
   </div>

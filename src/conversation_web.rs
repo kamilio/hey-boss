@@ -18,6 +18,16 @@ mod pair_app;
 
 const ASSETS: &[(&str, &str, &[u8])] = &[
     (
+        "/media.js",
+        "text/javascript",
+        include_bytes!("conversation_web/media.js"),
+    ),
+    (
+        "/media.css",
+        "text/css",
+        include_bytes!("conversation_web/media.css"),
+    ),
+    (
         "/circuits.js",
         "text/javascript",
         include_bytes!("../assets/circuit-preview/circuits.js"),

@@ -68,6 +68,9 @@ struct ConversationView: View {
     @State private var composerFocused = false
     @FocusState private var profileFocused: Bool
     @State private var welcomeScrollPosition = ScrollPosition()
+    @State private var presentingMedia = false
+    @State private var minimizedVoice = false
+    @State private var selectedVisual: String?
     @State private var atLatestMessage = true
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var visibleQueuedMessages = Set<String>()
@@ -79,6 +82,7 @@ struct ConversationView: View {
     }
     private var wide: Bool { sizeClass == .regular }
     private var voiceActive: Bool { store.voiceOn || store.voiceStarting }
+    private var presenting: Bool { presentingMedia || (voiceActive && !minimizedVoice) }
     private var currentNotice: String { store.notice.isEmpty ? store.connectionNotice : store.notice }
 
     var body: some View {
@@ -92,7 +96,7 @@ struct ConversationView: View {
                     if wide { history.frame(width: 290); Divider() }
                     VStack(spacing: 0) {
                         header
-                        if voiceActive { voicePresentation; composer.layoutPriority(1) }
+                        if presenting { voicePresentation; composer.layoutPriority(1) }
                         else { timeline }
                     }
                 }.accessibilityHidden(store.showChats && !wide)
@@ -110,11 +114,14 @@ struct ConversationView: View {
         .font(.system(size: messageSize))
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.showChats)
         .sheet(isPresented: $store.showSettings) { settings }
+        .onChange(of: store.snapshot?.visuals?.last?.id) { _, _ in selectedVisual = nil }
+        .onChange(of: voiceActive) { _, active in if active { minimizedVoice = false } }
         .quickLookPreview($previewURL)
         .onChange(of: previewURL) { oldURL, _ in
             if let oldURL { try? FileManager.default.removeItem(at: oldURL.deletingLastPathComponent()) }
         }
         .onChange(of: store.saved.chat) { _, _ in
+            presentingMedia = false; minimizedVoice = false; selectedVisual = nil
             download?.cancel(); previewURL = nil
         }
         .onChange(of: store.transport.map { ObjectIdentifier($0) }) { _, _ in
@@ -214,6 +221,11 @@ struct ConversationView: View {
                 Text("Conversations").font(.system(size: titleSize, weight: .semibold)).lineLimit(1)
             }
             Spacer(minLength: 0)
+            icon(presenting ? "Minimize conversation" : "Maximize conversation", presenting ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
+                composerFocused = false
+                if presenting { presentingMedia = false; minimizedVoice = true }
+                else { presentingMedia = true; minimizedVoice = false }
+            }.accessibilityIdentifier("maximizeConversation")
             if !wide { icon("Chats", "sidebar.left") { composerFocused = false; store.showChats = true } }
             icon("New conversation", "square.and.pencil") { composerFocused = false; Task { await store.select(nil) } }
                 .accessibilityIdentifier("newConversation").disabled(store.busy || !store.connected)
@@ -233,13 +245,14 @@ struct ConversationView: View {
                                 .font(.footnote).frame(maxWidth: .infinity, minHeight: 44)
                                 .disabled(store.busy || !store.connected)
                         }
-                        if store.messages.isEmpty && store.draft.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && (store.snapshot?.queue?.isEmpty ?? true) && store.snapshot?.approval == nil && !store.voiceOn && !store.voiceStarting && !composerFocused {
+                        if store.messages.isEmpty && (store.snapshot?.visuals?.isEmpty ?? true) && store.draft.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && (store.snapshot?.queue?.isEmpty ?? true) && store.snapshot?.approval == nil && !store.voiceOn && !store.voiceStarting && !composerFocused {
                             VStack(spacing: 12) {
                                 Image(systemName: "waveform").font(.system(size: 32)).foregroundStyle(ConversationColors.accent)
                                 Text(store.snapshot?.heading ?? "Start a conversation").font(.system(size: titleSize, weight: .semibold))
                                 if let hint = store.snapshot?.hint, !hint.isEmpty { Text(hint).font(.footnote).foregroundStyle(ConversationColors.muted) }
                             }.multilineTextAlignment(.center).frame(maxWidth: .infinity).frame(minHeight: max(0, geometry.size.height - 24))
                         }
+                        mediaCards(at: store.snapshot?.start ?? 0)
                         ForEach(store.messages) { message in
                             HStack(alignment: .top, spacing: 0) {
                                 if message.speaker == "You" { Spacer(minLength: geometry.size.width * 0.16) }
@@ -267,6 +280,7 @@ struct ConversationView: View {
                                 }
                                 if message.speaker != "You" { Spacer(minLength: 0) }
                             }.accessibilityElement(children: .contain).accessibilityLabel(message.speaker)
+                            mediaCards(at: message.id + 1)
                         }
                         ForEach(store.saved.outbox.filter { item in item.chat == store.saved.chat && !(store.snapshot?.queue?.contains { $0.id.lowercased() == item.id.lowercased() } ?? false) }) { item in
                           HStack(alignment: .top, spacing: 0) {
@@ -376,22 +390,54 @@ struct ConversationView: View {
         }
     }
 
-    // Like the web presentation, focus on the current reply instead of the transcript.
+    private func mediaCards(at position: Int) -> some View {
+        ForEach((store.snapshot?.visuals ?? []).filter { $0.at == position }) { visual in
+            Button {
+                selectedVisual = visual.id; presentingMedia = true; composerFocused = false
+            } label: {
+                Label(visual.title.isEmpty ? "Diagram" : visual.title, systemImage: "photo")
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                    .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 12))
+            }.buttonStyle(.plain).accessibilityLabel("Show media: " + visual.title)
+        }
+    }
+
     private var voicePresentation: some View {
-        VStack(spacing: 12) {
-            let reply = store.messages.last?.speaker == "You" ? nil : store.messages.last(where: { $0.speaker == "Hey Boss" || $0.speaker == "Codex" })?.text
-            if let reply, !reply.isEmpty {
-                ScrollView {
-                    ConversationMessage(text: reply)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(20)
-                }.defaultScrollAnchor(.bottom, for: .sizeChanges)
-                    .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
-                    .clipShape(RoundedRectangle(cornerRadius: 18))
-            } else { Spacer(minLength: 0) }
+        let visuals = store.snapshot?.visuals ?? []
+        let visual = visuals.first { $0.id == selectedVisual } ?? visuals.last
+        let reply = store.messages.last?.speaker == "You" ? nil : store.messages.last(where: { $0.speaker == "Hey Boss" || $0.speaker == "Codex" })?.text
+        return VStack(spacing: 8) {
+            if visuals.count > 1 {
+                Menu {
+                    ForEach(visuals) { item in
+                        Button(item.title.isEmpty ? "Diagram" : item.title) { selectedVisual = item.id }
+                    }
+                } label: { Label("Media", systemImage: "square.stack").frame(minHeight: 44) }
+                    .accessibilityIdentifier("selectMedia")
+            }
+            GeometryReader { geometry in
+                let horizontal = geometry.size.width > geometry.size.height
+                let layout = horizontal ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))
+                layout {
+                    if let visual, let chat = store.saved.chat, let transport = store.transport {
+                        ConversationMedia(visual: visual, chat: chat, transport: transport)
+                            .id(chat + "/" + visual.id)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    if let reply, !reply.isEmpty {
+                        ScrollView {
+                            ConversationMessage(text: reply).padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                        }.defaultScrollAnchor(.bottom, for: .sizeChanges)
+                            .frame(maxWidth: horizontal && visual != nil ? geometry.size.width * 0.36 : .infinity,
+                                   maxHeight: !horizontal && visual != nil ? geometry.size.height * 0.28 : .infinity)
+                            .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
+                            .clipShape(RoundedRectangle(cornerRadius: 18))
+                    } else if visual == nil { Color.clear }
+                }
+            }
             VoiceIndicator(store: store)
-            if reply?.isEmpty != false { Spacer(minLength: 0) }
-        }.padding(.horizontal, 16).padding(.top, 12)
-            .frame(maxWidth: 768, maxHeight: .infinity).frame(maxWidth: .infinity)
+        }.padding(.horizontal, 12).padding(.top, 8)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityIdentifier("voicePresentation")
             .task { if store.before != nil { await store.page(before: nil) } }
     }

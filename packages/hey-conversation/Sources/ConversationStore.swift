@@ -27,6 +27,7 @@ struct Snapshot: Decodable {
     var voice: Voice
     var revision: Int
     var messages: [Message]?
+    var visuals: [ConversationVisual]?
     var heading: String?
     var hint: String?
     var placeholder: String?
@@ -326,6 +327,7 @@ final class ConversationStore {
                 next.heading = next.heading ?? snapshot?.heading
                 next.hint = next.hint ?? snapshot?.hint
                 next.placeholder = next.placeholder ?? snapshot?.placeholder
+                next.visuals = next.visuals ?? snapshot?.visuals
             }
             if let pendingMute { next.muted = pendingMute }
             let changedChat = saved.chat != next.chat

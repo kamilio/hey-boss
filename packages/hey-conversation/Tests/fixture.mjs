@@ -5,6 +5,7 @@ import {readFileSync} from 'node:fs';
 import {spawn, execFileSync} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {resolve} from 'node:path';
+import {mediaControl,mediaReply} from './media-fixture.mjs';
 
 const root=resolve(import.meta.dirname,'..'), build=resolve(root,'.build/fixture');
 const origin='https://localhost:4788';
@@ -115,6 +116,7 @@ async function handler(req,res) {
     if('slowInput'in input)slowInput=input.slowInput;
     if('blockedInput'in input)blockedInput=input.blockedInput;
     if('deferIdleState'in input)deferIdleState=input.deferIdleState;
+    if(mediaControl(input,chats.get(selected)))revision++;
     if(input.longHistory){chats.get(selected).messages=Array.from({length:80},(_,index)=>({speaker:index%2?'Hey Boss':'You',text:`History message ${index+1}.`}));revision++;}
     if(input.richHistory){
       const content=readFileSync(resolve(root,'Tests/rich-content.md'),'utf8');
@@ -166,6 +168,7 @@ async function handler(req,res) {
     else complete(false);
   };
   switch(p.action) {
+    case 'image':return reply(mediaReply(chat,p.media));
     case 'allow':case 'decline':
       if(!approval||p.text!==approval.id)return json({status:'error',error:'This approval has ended.'});
       approvalDecisions.push({action:p.action,text:p.text});approval=null;revision++;return reply({});
@@ -183,6 +186,7 @@ async function handler(req,res) {
       });
       const state={chat:mismatchedChat?"22222222-2222-4222-8222-222222222222":chat.id,revision,probe:p.probe,mine:session===p.session,voice:{phase:session?'listening':'idle',message:session?'Listening':'Voice off'},...(p.revision===revision?{}:{messages,heading:chat.title,hint:'Start voice or type a message.',placeholder:'Message Hey Boss…'}),muted,paused,canPause:!!session,canSend:true,...(missingQueuedSend?{}:{queuedSend:true}),serverQueue:!missingQueuedSend,queuePaused,canSelectModel:!session,model:'default',models:[{id:'default',name:'Hey Boss'}],start,end,queue:chat.queue||[]};
       state.approval=approval;
+      if(p.revision!==revision)state.visuals=(chat.visuals||[]).filter(visual=>visual.at>=start&&visual.at<=end);
       if(replyControls&&session)Object.assign(state,{voice:{phase:'speaking',message:'Speaking',interrupt:true},canCancel:true,turn:'fixture-turn',interruptLabel:'Speak now'});
       if(deferIdleState&&!session){idleResponses.push(()=>reply(state));return;}
       return reply(state);

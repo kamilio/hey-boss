@@ -14,7 +14,15 @@ targets:
   HeyConversation:
     type: application
     platform: iOS
-    sources: [Sources, Assets.xcassets]
+    sources:
+      - Sources
+      - Assets.xcassets
+      - {path: ../../src/conversation_web/media.js, buildPhase: resources}
+      - {path: ../../src/conversation_web/media.css, buildPhase: resources}
+      - {path: ../../src/conversation_web/native-media.html, buildPhase: resources}
+      - {path: ../../src/conversation_web/native-media.js, buildPhase: resources}
+      - {path: ../../src/issues/web/components.css, buildPhase: resources}
+      - {path: ../../assets/circuit-preview/circuits.js, buildPhase: resources}
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: local.hey-boss.conversation

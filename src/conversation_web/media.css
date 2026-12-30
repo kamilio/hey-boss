@@ -1,0 +1,18 @@
+.conversation-media { flex: 3; min-width: 0; min-height: 0; display: flex; flex-direction: column; border: 1px solid #5c6182; border-radius: 24px; padding: 8px; background: #1c1f29; color: #f0f0f0; overflow: hidden }
+.conversation-media[hidden] { display: none }
+.conversation-media .bar { display: flex; align-items: center; gap: 8px; flex: none; min-height: 48px; padding: 0 0 6px 8px }
+.conversation-media .bar > div { flex: 1; min-width: 0 }
+#presentationKind { display: block; color: #a2afc1; font-size: 10px; font-weight: 700; line-height: 14px }
+#presentationTitle { margin: 0; font-size: 15px; font-weight: 600; line-height: 21px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.conversation-media button { flex: none; min-height: 44px; color: inherit; background: transparent }
+.conversation-media .icon-button { width: 44px; height: 44px }
+#presentationFit { padding-inline: 10px; font-size: 12px }
+#presentationStage { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; border-radius: 16px; background: white; color: #20242d }
+#presentationPaper { display: grid; place-items: center; min-width: 100%; min-height: 100%; width: max-content; padding: 16px }
+#presentationImage { display: block; max-width: none; flex: none }
+#presentationImage:not([src]) { display: none }
+.conversation-media #presentationRetry { color: #20242d }
+
+#presentationCircuit { width: 100% }
+.native-media { margin: 0; padding: 0; height: 100dvh; background: transparent; display: flex }
+.native-media .conversation-media { flex: 1; height: 100%; border-radius: 18px }

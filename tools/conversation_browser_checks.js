@@ -2,8 +2,8 @@
 const fs=require('fs'),http=require('http'),path=require('path'),vm=require('vm');
 const {webkit,chromium}=require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
 const root=path.resolve(__dirname,'..');
-const assets={'/':'src/conversation_web/index.html','/components.css':'src/issues/web/components.css','/brand.png':'src/issues/web/icon.png'};
-const shellAssets=['/','/app.js','/transport.js','/connection.json','/app.css','/components.css','/brand.png','/icon.png','/manifest.webmanifest','/mic.js','/tunnel/tunnel.js','/tunnel/http.js','/tunnel/identity.js','/tunnel/pkg/hey_tunnel.js','/tunnel/pkg/hey_tunnel_bg.wasm'];
+const assets={'/circuits.js':'assets/circuit-preview/circuits.js','/':'src/conversation_web/index.html','/components.css':'src/issues/web/components.css','/brand.png':'src/issues/web/icon.png'};
+const shellAssets=['/','/media.js','/media.css','/circuits.js','/app.js','/transport.js','/connection.json','/app.css','/components.css','/brand.png','/icon.png','/manifest.webmanifest','/mic.js','/tunnel/tunnel.js','/tunnel/http.js','/tunnel/identity.js','/tunnel/pkg/hey_tunnel.js','/tunnel/pkg/hey_tunnel_bg.wasm'];
 const watchers=new Set();
 const fixture=new Proxy({},{
  set(target,key,value){
@@ -79,7 +79,7 @@ const server=http.createServer((req,res)=>{
    res.setHeader('Content-Type','application/json');res.end(JSON.stringify(r));
   });return;
  }
- const file=assets[req.url]||(req.url.match(/^\/(app.js|transport.js|app.css|mic.js|sw.js|icon.png|manifest.webmanifest)$/)?'src/conversation_web'+req.url:null)
+ const file=assets[req.url]||(req.url.match(/^\/(app.js|media.js|media.css|transport.js|app.css|mic.js|sw.js|icon.png|manifest.webmanifest)$/)?'src/conversation_web'+req.url:null)
    || (['/tunnel/tunnel.js','/tunnel/http.js','/tunnel/identity.js','/tunnel/pkg/hey_tunnel.js','/tunnel/pkg/hey_tunnel_bg.wasm'].includes(req.url)?'assets/conversation-tunnel'+req.url.slice('/tunnel'.length):null);
  if(!file){res.writeHead(404);return res.end();}
  res.setHeader('Content-Type',req.url.endsWith('.js')?'text/javascript':req.url.endsWith('.wasm')?'application/wasm':req.url.endsWith('.css')?'text/css':req.url.endsWith('.png')?'image/png':req.url.endsWith('.webmanifest')?'application/manifest+json':'text/html');

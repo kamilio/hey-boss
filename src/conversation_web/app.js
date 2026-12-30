@@ -537,7 +537,7 @@ function renderState(s,cached=false) {
           delete card.loadImage;
           if(presentationMedia===card)displayPresentationImage(img);
           if(followImage)timeline.scrollTop=timeline.scrollHeight;
-        }catch(e){text(b,'Image unavailable · retry');b.disabled=false;b.onclick=load;if(presentationMedia===card)$('presentationRetry').hidden=false;}
+        }catch(e){text(b,'Image unavailable · retry');b.disabled=false;b.onclick=load;if(presentationMedia===card)presentationView.failed();}
         finally{card.loading=false;}};
         // Avoid decoding earlier diagrams on the Mac while opening the latest messages.
         card.loadImage=load;
@@ -1008,8 +1008,11 @@ $('unlockVoice').onpointerup=e=>{
 $('unlockVoice').onpointercancel=()=>{unlockStart=null;$('unlockVoice').value=0;};
 $('unlockVoice').onkeyup=()=>{if(Number($('unlockVoice').value)>=95)$('pocketLock').close();};
 $('pocketLock').oncancel=e=>e.preventDefault();
-let presentationChat, presentationMedia, presentationLatest, presentationFit=true, presentationWord='';
-let presentationCircuit;
+let presentationChat, presentationMedia, presentationLatest, presentationWord='';
+const presentationView=window.HeyBossMedia.mount($('presentationMedia'), {
+  retry:()=>void presentationMedia?.loadImage?.(),
+  hide:()=>{selectPresentationMedia(null);$('maximize').focus({preventScroll:true});}
+});
 let presentationFullscreen=false, timelinePosition=0;
 function maximizeConversation() {
   if(!$('presentation').hidden)return;
@@ -1025,10 +1028,10 @@ function maximizeConversation() {
   }
   if(before!=null){before=null;rendered=null;void refresh().catch(notice);}
   updatePresentation(snapshot);
-  presentationCircuit?.setActive(true);
+  presentationView.setActive(true);
 }
 function minimizeConversation() {
-  presentationCircuit?.setActive(false);
+  presentationView.setActive(false);
   $('presentation').hidden=true;document.body.classList.remove('maximized');
   $('maximize').ariaExpanded='false';$('maximize').ariaLabel=$('maximize').title='Maximize conversation';
   $('maximize').querySelector('use').setAttribute('href','#i-expand');
@@ -1041,57 +1044,27 @@ document.addEventListener('fullscreenchange',()=>{if(presentationFullscreen && !
 addEventListener('keydown',e=>{
   if(e.key==='Escape' && !$('presentation').hidden && !document.querySelector('dialog:modal')){e.preventDefault();minimizeConversation();}
 });
-function layoutPresentationMedia() {
-  const image=$('presentationImage'), stage=$('presentationStage');
-  if($('presentation').hidden || $('presentationMedia').hidden || !image.naturalWidth)return;
-  const size=presentationMedia?.visual.kind==='Mermaid'?1.4:1;
-  const width=image.naturalWidth*size,height=image.naturalHeight*size;
-  const fit=Math.max(0,Math.min(1,(stage.clientWidth-32)/width,(stage.clientHeight-32)/height));
-  $('presentationFit').hidden=fit>=.9;
-  const scale=presentationFit || fit>=.9?fit:1;
-  image.style.width=width*scale+'px';image.style.height=height*scale+'px';
-}
 function displayPresentationImage(source) {
-  const image=$('presentationImage');
-  image.alt=source.alt;image.onload=layoutPresentationMedia;image.src=source.src;
-  $('presentationRetry').hidden=true;
-  if(image.complete)layoutPresentationMedia();
+  presentationView.show(presentationMedia.visual,{src:source.src});
 }
 function displayPresentationCircuit(card) {
-  presentationCircuit?.dispose();$('presentationCircuit')?.remove();
-  const host=document.createElement('div');host.id='presentationCircuit';host.style.width='100%';
-  $('presentationStage').append(host);$('presentationImage').hidden=true;$('presentationFit').hidden=true;
-  presentationCircuit=window.HeyBossCircuits.mount(host,card.circuitSource);
-  presentationCircuit.setActive(!$('presentation').hidden);
+  presentationView.show(card.visual,{falstad:card.circuitSource});
 }
 function selectPresentationMedia(card) {
-  presentationCircuit?.dispose();presentationCircuit=null;$('presentationCircuit')?.remove();$('presentationImage').hidden=false;
-  presentationMedia=card;$('presentationMedia').hidden=!card;
-  $('presentationImage').removeAttribute('src');$('presentationRetry').hidden=true;
+  presentationView.clear();presentationMedia=card;$('presentationMedia').hidden=!card;
   if(!card)return;
-  const {title,kind}=card.visual;
-  text($('presentationTitle'),title || 'Diagram');$('presentationTitle').title=title || 'Diagram';
-  text($('presentationKind'),kind==='Image'?'IMAGE':kind?kind.toUpperCase()+' / DIAGRAM':'DIAGRAM');
-  presentationFit=!kind || kind==='Image' || kind==='Mermaid';
-  text($('presentationFit'),presentationFit?'Actual Size':'Fit');
-  $('presentationStage').scrollTop=$('presentationStage').scrollLeft=0;
+  presentationView.show(card.visual);
   if(card.circuitSource!=null){displayPresentationCircuit(card);return;}
   const image=card.querySelector('img');
   if(image)displayPresentationImage(image);else void card.loadImage?.();
 }
-$('hidePresentationMedia').onclick=()=>{selectPresentationMedia(null);$('maximize').focus({preventScroll:true});};
-$('presentationRetry').onclick=()=>{$('presentationRetry').hidden=true;void presentationMedia?.loadImage?.();};
-$('presentationFit').onclick=()=>{
-  presentationFit=!presentationFit;text($('presentationFit'),presentationFit?'Actual Size':'Fit');layoutPresentationMedia();
-  $('presentationStage').scrollTop=$('presentationStage').scrollLeft=0;
-};
 function layoutSpokenCaption() {
   const mark=$('spokenText').querySelector('mark');
   if(!mark || $('presentation').hidden)return;
   const line=$('spokenLine');
   line.scrollTop+=mark.getBoundingClientRect().top-line.getBoundingClientRect().top;
 }
-new ResizeObserver(()=>{layoutPresentationMedia();layoutSpokenCaption();}).observe($('presentationContent'));
+new ResizeObserver(()=>{layoutSpokenCaption();}).observe($('presentationContent'));
 function updatePresentation(s) {
   if(!s || $('presentation').hidden)return;
   if(presentationChat!==s.chat) {

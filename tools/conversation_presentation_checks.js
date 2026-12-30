@@ -21,7 +21,8 @@ async (page,fixture={})=>{
     if(p.action==='image'){
       images.push(p.media);
       if(failImage)return route.fulfill({status:503,body:'Unavailable'});
-      r.svg=Buffer.from(svg).toString('base64');
+      if(p.media==='circuit')r.falstad='$ 1 0.000005 10 50 5 50\nv 64 160 64 64 0 1 40 5 0\nr 64 64 224 64 0 1000\nc 224 64 224 160 0 0.000001 0\nw 224 160 64 160 0\ng 64 160 64 192 0';
+      else r.svg=Buffer.from(svg).toString('base64');
     }
     await route.fulfill({json:r});
   });
@@ -121,6 +122,16 @@ async (page,fixture={})=>{
     await check(()=>$('presentationTitle').textContent==='Conversation flow','Selecting a historical diagram should present it');
     await page.evaluate(()=>refresh());
     await check(()=>$('presentationTitle').textContent==='Conversation flow','Polling replaced a deliberately selected diagram');
+    visuals.push({id:'circuit',at:2,title:'Live RC circuit',kind:'Falstad'});revision++;
+    await page.evaluate(()=>refresh());
+    const circuit=page.locator('#presentationCircuit');
+    await circuit.locator('[data-circuit-preview] svg').waitFor();
+    await check(()=>{
+      const stage=$('presentationStage').getBoundingClientRect(),host=$('presentationCircuit').getBoundingClientRect();
+      return $('presentationPaper').hidden && host.top>=stage.top && host.top<stage.bottom;
+    },'Circuit must occupy the visible stage instead of following an empty image placeholder');
+    await circuit.getByRole('button',{name:'Pause',exact:true}).click();
+    await circuit.getByRole('button',{name:'Play',exact:true}).waitFor();
     await page.getByRole('button',{name:'Chats',exact:true}).click();await page.getByRole('button',{name:'Empty conversation',exact:true}).click();
     await page.waitForFunction(id=>snapshot.chat===id,second);
     await check(()=>$('presentationMedia').hidden && !$('liveReply').textContent && !$('spokenCaption').hasAttribute('data-reading'),'Switching chats leaked the old diagram or words');
