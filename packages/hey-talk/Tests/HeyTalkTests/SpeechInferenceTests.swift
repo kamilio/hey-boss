@@ -63,6 +63,10 @@ final class SpeechInferenceTests: XCTestCase {
             let samples = data.withUnsafeBytes { bytes in stride(from: 0, to: data.count, by: 4).map { bytes.loadUnaligned(fromByteOffset: $0, as: Float.self) } }
             XCTAssertTrue(samples.allSatisfy(\.isFinite))
             XCTAssertGreaterThan(samples.map { abs($0) }.max() ?? 0, 0.01)
+            let onset = try XCTUnwrap(samples.firstIndex { abs($0) > 65.0 / 32768 })
+            let ending = try XCTUnwrap(samples.lastIndex { abs($0) > 65.0 / 32768 })
+            XCTAssertLessThanOrEqual(onset, 600, "Leading padding must stay within 25 ms")
+            XCTAssertLessThanOrEqual(samples.count - ending - 1, 1200, "Trailing padding must stay within 50 ms")
             print("Speech model generation: \(Int((ProcessInfo.processInfo.systemUptime - start) * 1000))ms for \(String(format: "%.2f", Double(count) / 24_000))s audio")
             let alignment = try JSONSerialization.jsonObject(with: Wire.line(from: output.fileHandleForReading.fileDescriptor)) as? [String: Any]
             let words = SpeechTiming.align(text: text, tokens: alignment?["tokens"] as? [String] ?? [], times: alignment?["timestamps"] as? [Double] ?? [], duration: Double(count) / 24_000)

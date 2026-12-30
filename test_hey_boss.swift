@@ -5489,6 +5489,7 @@ func auditSpokenReview(_ id: String) {
     wait("load") { editor.session.ready }
     precondition(editor.previewing && editor.reviewButton.title == "Spoken comments")
     wait("render") { !editor.reviewButton.isHidden && editor.reviewButton.isEnabled }
+    precondition(editor.reader.selectedRange().location == 0, "The rendering placeholder must not move the reading cursor")
     precondition(editor.micIcon.isHidden && editor.micLabel.isHidden, "Idle reader has no microphone indicator")
     // Time the handoff from the end of one passage to the start of playback
     // for the next. This excludes pauses recorded in the narrator's own audio.
@@ -5513,9 +5514,11 @@ func auditSpokenReview(_ id: String) {
                 lock.lock(); defer { lock.unlock() }
                 for i in stride(from: 0, to: Int(buffer.frameLength), by: 220) {
                     let end = min(i + 220, Int(buffer.frameLength))
-                    var power: Float = 0
-                    for j in i..<end { power += samples[j] * samples[j] }
-                    if power > Float(end - i) * 0.000015 { voiced.append(start + Double(i) / rate) }
+                    // Match the worker's audible floor: an RMS gate mistakes
+                    // quiet consonants for padding and reports gaps inside speech.
+                    if (i..<end).contains(where: { abs(samples[$0]) > 65.0 / 32768 }) {
+                        voiced.append(start + Double(i) / rate)
+                    }
                 }
             }
         }
@@ -5697,7 +5700,7 @@ func auditSpokenReview(_ id: String) {
     intro.phrase = SpokenReview.passage(in: reopened.reader.string as NSString, from: 0)!
     intro.word = intro.phrase
     intro.receive(.candidate)
-    precondition(intro.anchor != nil && intro.anchor?.line == nil)
+    precondition(intro.anchor?.line == 1, "The source heading remains anchored to its Markdown line")
     intro.submit("Shorten the title.")
     wait("title comment saved") { !reopened.postingSpoken && reopened.pendingSpoken == nil }
     intro.stop()
@@ -5814,11 +5817,14 @@ import FoundationModels
     chat.connect(mic); chat.receive(.began); chat.receive(.pcm(Data(count: 640)))
     precondition(chat.phase == .recording && !chat.window.isVisible && !chat.window.isKeyWindow)
     precondition(!escapeAvailable(), "The pill must capture Escape while recording")
-    precondition(CGPreflightPostEventAccess(), "The keyboard check requires permission to post events")
-    for down in [true, false] {
-        let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_Escape), keyDown: down)!
-        event.flags = []; event.post(tap: .cghidEventTap)
-    }
+    // Deliver the Carbon event registered by GlobalShortcut inside this process.
+    // Registration above still proves Escape is reserved; no system-wide key injection is needed.
+    var event: EventRef?
+    precondition(CreateEvent(nil, OSType(kEventClassKeyboard), UInt32(kEventHotKeyPressed), GetCurrentEventTime(), 0, &event) == noErr)
+    var identity = EventHotKeyID(signature: 0x48424345, id: 1)
+    precondition(SetEventParameter(event!, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), MemoryLayout<EventHotKeyID>.size, &identity) == noErr)
+    precondition(SendEventToEventTarget(event!, GetApplicationEventTarget()) == noErr)
+    ReleaseEvent(event!)
     for _ in 0..<100 where chat.phase != .idle { try? await Task.sleep(for: .milliseconds(20)) }
     chat.receive(.ended)
     precondition(chat.phase == .idle && mic.stopped && chat.audio == nil && chat.recording == nil && chat.rows.isEmpty)

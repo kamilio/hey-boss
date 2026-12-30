@@ -134,8 +134,17 @@ final class LocalSpeechEngine: SpeechEngine {
 // finish playing while the next audio chunk waits for a second model to load.
 private final class SpeechAlignment {
     private let transcription = Transcription()
-    init() { transcription.warm() }
+    private let lock = NSLock()
+    private var ready = false
+    init() {
+        transcription.warm { [weak self] result in
+            guard let self, case .success = result else { return }
+            self.lock.lock(); self.ready = true; self.lock.unlock()
+        }
+    }
     func json(samples: [Float]) -> String? {
+        lock.lock(); let available = ready; lock.unlock()
+        guard available else { return nil }
         let finished = DispatchSemaphore(value: 0)
         var transcript: Transcript?
         transcription.transcribe(samples) { result in

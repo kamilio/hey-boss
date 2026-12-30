@@ -323,8 +323,8 @@ fn saved_review_comments() {
     else {
         panic!("expected seven saved comments")
     };
-    assert_eq!(title["body"], "Shorten the title.");
-    assert_eq!(title.get("quote"), Some(&Value::Null));
+    assert_eq!(title["body"], "Line 1 · revision 1\n\nShorten the title.");
+    assert_eq!(title["quote"], "First heading");
     assert_eq!(title.get("parent"), Some(&Value::Null));
     assert_eq!(typed["quote"], "First passage.");
     assert_eq!(typed["outdated"], false);

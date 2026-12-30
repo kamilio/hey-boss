@@ -7860,7 +7860,7 @@ final class ReaderVoice {
                 let reading = Self.spokenMeasurements(text)
                 var request = try JSONSerialization.data(withJSONObject: ["text": reading.text, "stream": true]); request.append(10)
                 try input.fileHandleForWriting.write(contentsOf: request)
-                var rate = 0, count = 0, first = 0, frames = 0, estimates: [(Int, NSRange)] = []
+                var rate = 0, count = 0, frames = 0, estimates: [(Int, NSRange)] = []
                 while true {
                     let header = try message()
                     guard let hz = header["rate"] as? Int, (8_000...96_000).contains(hz), rate == 0 || rate == hz,
@@ -7877,19 +7877,7 @@ final class ReaderVoice {
                         pending.copyBytes(to: pcm.advanced(by: offset).assumingMemoryBound(to: UInt8.self), count: size)
                         pending.removeFirst(size); offset += size
                     }
-                    // Trim only passage edges: pauses inside a streamed sentence belong to the voice.
-                    var start = 0, end = n
-                    if opening {
-                        while start < n && abs(samples[start]) < 0.002 { start += 1 }
-                        start = start == n ? 0 : max(0, start - hz / 40)
-                        first = start
-                    }
-                    if final {
-                        while end > start && abs(samples[end - 1]) < 0.002 { end -= 1 }
-                        end = min(n, end + hz / 20)
-                    }
-                    if start > 0 { memmove(samples, samples + start, (end - start) * MemoryLayout<Float>.size) }
-                    buffer.frameLength = AVAudioFrameCount(end - start); frames += end - start
+                    buffer.frameLength = AVAudioFrameCount(n); frames += n
                     var words: [(Int, NSRange)] = []
                     if opening || final {
                         let expected = Double(text.split(whereSeparator: \.isWhitespace).count) / 2.7 * Double(hz)
@@ -7906,7 +7894,7 @@ final class ReaderVoice {
                     if token.hasPrefix("▁") || token.hasPrefix(" ") || !subwords || spoken.isEmpty { spoken.append(("", Int(seconds * Double(rate)))) }
                     spoken[spoken.count-1].0 += token.trimmingCharacters(in: CharacterSet(charactersIn: "▁ ")).lowercased()
                 }
-                let words = spoken.isEmpty ? estimates : Self.wordTimings(text, spoken.map { ($0.0, $0.1 - first) }, frames: frames, fractions: reading.fractions)
+                let words = spoken.isEmpty ? estimates : Self.wordTimings(text, spoken.map { ($0.0, $0.1) }, frames: frames, fractions: reading.fractions)
                 onMain { timing(words) }
             } catch {
                 if !finishedAudio { onMain { audio(nil, [], true) } }
@@ -13421,7 +13409,8 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
                         self.renderTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: false) { [weak self] _ in self?.renderPreview() }
                         return
                     }
-                    let selection = self.reader.selectedRange(), position = self.readerScroll.contentView.bounds.origin
+                    let selection = self.previewSource == nil ? NSRange(location: 0, length: 0) : self.reader.selectedRange()
+                    let position = self.readerScroll.contentView.bounds.origin
                     self.installPreview(node, source: source, rendered: rendered); self.loadPreviewImages(generation: generation)
                     let length = (self.reader.string as NSString).length, location = min(selection.location, length)
                     self.reader.setSelectedRange(NSRange(location: location, length: min(selection.length, length - location)))
@@ -13879,7 +13868,6 @@ final class NativeArtifactEditor: NSObject, NSWindowDelegate, NSTextViewDelegate
             guard let window = NSApp.keyWindow else { return }
             Self.installMenu(for: (window.tabGroup?.selectedWindow ?? window).delegate as? NativeArtifactEditor)
         }
-        endReview()
         session.flush()
     }
     func windowDidResize(_ notification: Notification) { window.saveFrame(usingName: "hey-boss-artifact-editor"); resizePreviewImages() }
