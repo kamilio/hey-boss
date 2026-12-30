@@ -142,4 +142,3 @@ public final class Transcription {
     }
     deinit { cancel() }
 }
-

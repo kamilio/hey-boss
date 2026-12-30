@@ -11181,7 +11181,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         do {
             transcription.transcribe(try PCMFrame.samples(int16: samples)) { result in onMain {
                 finish(result.map { transcript, _ in
-                    times = transcript.words.map { ($0.end, $0.offset) }
+                    // Native word ends include the following pause. Place a selection
+                    // after the word already being spoken, not before that silent gap.
+                    times = transcript.words.map { ($0.start, $0.offset) }
                     return transcript
                 })
             } }
