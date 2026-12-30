@@ -59,7 +59,6 @@ struct ConversationView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var profile = ""
-    @State private var copiedPairingCommand = false
     @State private var updatingConnection = false
     @State private var pairing: Task<Void, Never>?
     @State private var downloading: String?
@@ -115,6 +114,18 @@ struct ConversationView: View {
             download?.cancel(); previewURL = nil
         }
         .onDisappear { download?.cancel(); previewURL = nil }
+        .onOpenURL { url in
+            guard !store.voiceOn, !store.voiceStarting else {
+                store.notice = "End voice, then open the pairing link again."; return
+            }
+            guard !store.busy else { return }
+            profile = ""
+            pairing = Task {
+                await store.connect(url.absoluteString)
+                if store.transport != nil { updatingConnection = false }
+                pairing = nil
+            }
+        }
         .task(id: wide && store.connected) { if wide && store.connected { await store.history() } }
     }
 
@@ -124,24 +135,20 @@ struct ConversationView: View {
                 Image("Brand").resizable().accessibilityHidden(true).frame(width: 36, height: 36)
                     .clipShape(RoundedRectangle(cornerRadius: 9)).padding(.bottom, 16)
                 Text(updatingConnection ? "Update connection" : "Connect to your Mac").font(.system(size: titleSize, weight: .semibold)).padding(.bottom, 16)
-                Button {
-                    UIPasteboard.general.string = store.pairingCommand
-                    copiedPairingCommand = true
-                } label: {
-                    Label("Copy pairing command", systemImage: copiedPairingCommand ? "checkmark" : "doc.on.doc")
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 9))
-                }.buttonStyle(.plain).accessibilityIdentifier("copyPairingCommand")
-                    .accessibilityLabel(copiedPairingCommand ? "Command copied" : "Copy pairing command")
+                    .accessibilityIdentifier("pairingTitle")
                     .contextMenu {
-                        Button("Create new pairing identity", systemImage: "arrow.triangle.2.circlepath") {
+                        Button("Copy pairing command") { UIPasteboard.general.string = store.pairingCommand }
+                            .accessibilityIdentifier("copyPairingCommand")
+                        Button("Create new pairing identity") {
                             store.replacePairingIdentity()
-                            if store.notice.isEmpty { profile = ""; UIPasteboard.general.string = store.pairingCommand; copiedPairingCommand = true }
-                        }.disabled(store.busy || store.voiceOn || store.voiceStarting)
+                            if store.notice.isEmpty { profile = ""; UIPasteboard.general.string = store.pairingCommand }
+                        }
+                            .disabled(store.busy || store.voiceOn || store.voiceStarting)
                     }
-                Text("Run on your Mac, then paste the profile.").font(.footnote).foregroundStyle(ConversationColors.muted).padding(.top, 8).padding(.bottom, 20)
-                Text("Connection profile").font(.footnote.weight(.semibold)).padding(.bottom, 8)
-                SecureField("Connection profile", text: $profile, prompt: Text("Paste profile").foregroundStyle(ConversationColors.muted))
+                Text("Open the pairing link from your Mac on this iPhone, or paste it below. Stay on the same Wi-Fi while pairing.")
+                    .font(.footnote).foregroundStyle(ConversationColors.muted).padding(.bottom, 20)
+                Text("Pairing link or code").font(.footnote.weight(.semibold)).padding(.bottom, 8)
+                SecureField("Pairing link or code", text: $profile, prompt: Text("Paste link or 8-character code").foregroundStyle(ConversationColors.muted))
                     .font(.system(size: messageSize)).autocorrectionDisabled().textInputAutocapitalization(.never)
                     .focused($profileFocused)
                     .padding(.horizontal, 12).frame(minHeight: 46)
@@ -150,8 +157,10 @@ struct ConversationView: View {
                     .accessibilityIdentifier("connectionProfile")
                 Button {
                     profileFocused = false
+                    let input = profile
+                    profile = ""
                     pairing = Task {
-                        await store.connect(profile)
+                        await store.connect(input)
                         guard !Task.isCancelled else { return }
                         if store.transport != nil && store.notice.isEmpty { profile = ""; updatingConnection = false }
                         pairing = nil
@@ -488,7 +497,7 @@ struct ConversationView: View {
                             .fixedSize(horizontal: false, vertical: true)
                             .foregroundStyle(ConversationColors.muted).accessibilityIdentifier("connectionRoute")
                     }
-                    Button { profile = ""; copiedPairingCommand = false; updatingConnection = true } label: {
+                    Button { profile = ""; updatingConnection = true } label: {
                         Text("Update connection").fixedSize(horizontal: false, vertical: true)
                     }
                         .disabled(store.voiceOn || store.voiceStarting)

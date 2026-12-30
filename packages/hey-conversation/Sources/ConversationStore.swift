@@ -189,6 +189,8 @@ final class ConversationStore {
         }
     }
     func connect(_ profile: String) async {
+        let profile = profile.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !profile.hasPrefix("{") { await pair(profile); return }
         guard !busy else { return }; busy = true; notice = ""
         defer { busy = false }
         let currentSelection = selection
@@ -221,6 +223,49 @@ final class ConversationStore {
             await refresh(); startPolling()
         } catch is CancellationError { }
         catch { if !Task.isCancelled, currentSelection == selection { notice = friendly(error) } }
+    }
+
+    private func pair(_ text: String) async {
+        guard !busy, !voiceOn, !voiceStarting else { return }
+        busy = true; notice = ""
+        defer { busy = false }
+        let currentSelection = selection
+        do {
+            let link = try PairingLink(text)
+            let connection = try await link.exchange()
+            try Task.checkCancellation()
+            guard currentSelection == selection else { return }
+            try savePairing(connection)
+            link.rememberServer()
+        } catch is CancellationError { return }
+        catch {
+            if !Task.isCancelled, currentSelection == selection { notice = friendly(error) }
+            return
+        }
+        // The code is consumed. Keep the valid profile even when its first connection fails.
+        let candidate = transport
+        do { _ = try await candidate?.verify() }
+        catch {
+            if transport === candidate, !Task.isCancelled { notice = friendly(error) }
+        }
+        guard transport === candidate, !Task.isCancelled else { return }
+        await refresh(); startPolling()
+    }
+
+    func savePairing(_ connection: Connection) throws {
+        let sameMac = transport?.connection.storageID == connection.storageID || saved.origin == connection.storageID
+        guard sameMac || (saved.outbox.isEmpty && !saved.drafts.values.contains(where: { !$0.isEmpty })) else {
+            throw ConversationError("Send or remove your saved messages before connecting to a different Mac.")
+        }
+        // Keep any legacy cache migration durable before replacing the credential.
+        try save(saved)
+        try connection.save()
+        selection += 1
+        polling?.cancel(); polling = nil
+        transport?.close(); transport = Transport(connection)
+        if !sameMac { saved = SavedConversation(); messages = [] }
+        saved.origin = connection.storageID; persist()
+        connected = false; snapshot = nil; before = nil; renderedBefore = nil
     }
     func replacePairingIdentity() {
         guard !busy, !voiceOn, !voiceStarting else { return }

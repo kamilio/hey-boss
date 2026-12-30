@@ -45,6 +45,7 @@ final class ConversationUITests: XCTestCase {
         }
         XCTAssertTrue(app.secureTextFields["connectionProfile"].waitForExistence(timeout: 5))
         shot("01-welcome")
+        app.staticTexts["pairingTitle"].press(forDuration: 1)
         app.buttons["copyPairingCommand"].tap()
         let connectionProfile = try copiedCommandProfile(copyToSimulator: true)
         let field = app.secureTextFields["connectionProfile"]
@@ -253,7 +254,7 @@ final class ConversationUITests: XCTestCase {
         shot("07-pairing-cancelled")
 
         app.buttons["Update connection"].tap()
-        app.buttons["copyPairingCommand"].press(forDuration: 1)
+        app.staticTexts["pairingTitle"].press(forDuration: 1)
         XCTAssertTrue(app.buttons["Create new pairing identity"].waitForExistence(timeout: 5))
         shot("08-new-identity-menu")
         app.buttons["Create new pairing identity"].tap()
@@ -497,6 +498,7 @@ final class ConversationUITests: XCTestCase {
         app.buttons["Connection settings"].tap()
         app.buttons["Update connection"].tap()
         XCTAssertTrue(app.secureTextFields["connectionProfile"].waitForExistence(timeout: 5))
+        app.staticTexts["pairingTitle"].press(forDuration: 1)
         app.buttons["copyPairingCommand"].tap()
         _ = try copiedCommandProfile(copyToSimulator: true)
         let field = app.secureTextFields["connectionProfile"]

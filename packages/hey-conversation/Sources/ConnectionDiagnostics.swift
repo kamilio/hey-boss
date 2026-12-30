@@ -91,7 +91,7 @@ final class ConnectionDiagnostics {
         return backend.url
     }
 
-    private static func isLANHost(_ value: String) -> Bool {
+    nonisolated static func isLANHost(_ value: String) -> Bool {
         var host = value
         if host.hasPrefix("["), host.hasSuffix("]") { host.removeFirst(); host.removeLast() }
         if host.hasSuffix(".") { host.removeLast() }
