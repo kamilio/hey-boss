@@ -9726,9 +9726,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     var recording: Data?
     private var heldReply = false {
         didSet {
-            if !heldReply { interruptionPassage = ""; interruptionAcknowledged = false; audio?.duck(false) }
+            if !heldReply { interruptionPassage = ""; interruptionUserTurn = nil; interruptionAcknowledged = false; audio?.duck(false) }
         }
     }
+    private var interruptionUserTurn: String?
     private var interruptionAcknowledged = false
     private var previewID: UUID?
     private var previewText = ""
@@ -10981,7 +10982,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             let partial = (playingPassage as NSString).substring(to: playingThrough)
             let spoken = (playedPassages + [partial]).filter { !$0.isEmpty }.joined(separator: " ")
             interruptedAfter = PlaybackInterruption(spoken: spoken,
-                unconfirmedUserTurn: turnDone || turnAccepted ? nil : messages.last(where: { $0.speaker == "You" })?.content,
+                unconfirmedUserTurn: interruptionUserTurn ?? (turnDone || turnAccepted ? nil : messages.last(where: { $0.speaker == "You" })?.content),
                 unfinishedReply: !turnDone && !stream.isEmpty ? stream : nil)
             save()
         }
@@ -11059,6 +11060,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if sustainedSpeech == 2 { audio?.pause() }
         case .began where phase == .listening || phase == .decoding || answering:
             if answering {
+                // Acceptance can arrive while recognition runs; retain the context at speech onset.
+                if !heldReply { interruptionUserTurn = turnDone || turnAccepted ? nil : messages.last(where: { $0.speaker == "You" })?.content }
                 interruptionPassage = reading ? playingPassage : ""
                 interruptionAcknowledged = false
                 sustainedSpeech = 0
