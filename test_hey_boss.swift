@@ -7841,6 +7841,7 @@ func auditPhoneQueue(_ path: String) throws {
     precondition(try! call("state")["canSend"] as? Bool == true)
     let accepted = try call("send", payload)
     precondition(accepted["accepted"] as? String == message && chat.phase == .thinking)
+    precondition((try! call("state")["messages"] as! [[String:Any]]).first?["phoneID"] as? String == message)
     precondition(try! call("state")["canSend"] as? Bool == true)
     for _ in 0..<5 { precondition(try! call("send", payload)["accepted"] as? String == message) }
     precondition(chat.conversationHistory.count == 1)

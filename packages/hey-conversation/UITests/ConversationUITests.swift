@@ -654,3 +654,51 @@ final class ConversationUITests: XCTestCase {
         shot("04-text-without-microphone")
     }
 }
+
+extension ConversationUITests {
+    @MainActor func testCalmLoadingAndVoiceReturn() throws {
+        let messageField = app.descendants(matching: .any).matching(identifier: "message").firstMatch
+        continueAfterFailure = false
+        _ = try pairFixture()
+        defer { app.terminate() }
+        XCTAssertFalse(app.activityIndicators.firstMatch.exists)
+        try control(["holdSend": true])
+        messageField.tap(); messageField.typeText("Keep this message visible.")
+        app.buttons["Send message"].tap()
+        XCTAssertTrue(app.staticTexts["Keep this message visible."].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Waiting to send"].exists)
+        try control(["deferIdleState": true, "releaseActions": true])
+        shot("loading-03-optimistic-message-awaiting-transcript")
+        XCTAssertEqual(app.staticTexts.matching(NSPredicate(format: "label == %@", "Keep this message visible.")).count, 1, "Polling before the send receipt must not duplicate the optimistic bubble.")
+        XCTAssertFalse(app.activityIndicators.firstMatch.exists)
+        try control(["releaseIdleState": true, "longHistory": true])
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
+        app.scrollViews.firstMatch.swipeDown()
+        app.scrollViews.firstMatch.swipeDown()
+        let visible = app.textViews.matching(NSPredicate(format: "label BEGINSWITH %@", "History message")).allElementsBoundByIndex.first { $0.isHittable }
+        let reading = try XCTUnwrap(visible)
+        let label = reading.label
+        let offset = reading.frame.minY
+        app.buttons["startVoice"].tap()
+        XCTAssertTrue(app.staticTexts["Listening"].waitForExistence(timeout: 15))
+        XCTAssertFalse(app.activityIndicators.firstMatch.exists)
+        shot("loading-04-voice-with-stable-indicator")
+        app.buttons["endVoice"].tap()
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+        let returned = app.textViews[label].firstMatch
+        XCTAssertTrue(returned.isHittable)
+        XCTAssertEqual(returned.frame.minY, offset, accuracy: 3, "Voice must preserve the transcript's reading position.")
+        shot("loading-05-return-to-reading-position")
+        app.buttons["Chats"].tap()
+        XCTAssertTrue(app.buttons["Plan for today"].waitForExistence(timeout: 5))
+        try control(["deferIdleState": true])
+        app.buttons["New chat"].tap()
+        shot("loading-06-drawer-retained-during-navigation")
+        XCTAssertTrue(app.buttons["Plan for today"].exists)
+        XCTAssertFalse(app.staticTexts["Start a conversation"].exists)
+        try control(["releaseIdleState": true])
+        XCTAssertTrue(app.buttons["Done"].waitForNonExistence(timeout: 10))
+        XCTAssertFalse(app.activityIndicators.firstMatch.exists)
+        shot("loading-07-new-chat-ready")
+    }
+}

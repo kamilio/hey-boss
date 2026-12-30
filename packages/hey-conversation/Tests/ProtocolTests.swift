@@ -1470,3 +1470,132 @@ extension ProtocolTests {
                              "A late cleanup from the previous session interrupted replacement capture.")
     }
 }
+
+extension ProtocolTests {
+    @MainActor func testChatSwitchKeepsTranscriptAndDraftUntilReplacementArrives() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport(); transport.close()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        await store.refresh()
+        let first = try XCTUnwrap(store.saved.chat)
+        await store.select(nil)
+        store.draft = "Keep this visible during the switch."
+        await store.send()
+        let second = store.saved.chat
+        let transcript = store.messages.compactMap(\.text)
+        store.draft = "Unsent draft"
+        _ = try await fixture(["deferIdleState": true])
+        let switching = Task { await store.select(first) }
+        defer { switching.cancel() }
+        do {
+            for _ in 0..<150 {
+                if try await fixture()["pendingIdleStates"] as? Int == 1 { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            let status = try await fixture()
+            XCTAssertEqual(status["pendingIdleStates"] as? Int, 1)
+            XCTAssertEqual(store.saved.chat, second)
+            XCTAssertEqual(store.snapshot?.chat, second)
+            XCTAssertEqual(store.messages.compactMap(\.text), transcript)
+            XCTAssertEqual(store.draft, "Unsent draft")
+            _ = try await fixture(["releaseIdleState": true])
+            await switching.value
+            XCTAssertEqual(store.saved.chat, first)
+            XCTAssertEqual(store.snapshot?.chat, first)
+            XCTAssertTrue(store.messages.isEmpty)
+            XCTAssertEqual(store.saved.drafts[try XCTUnwrap(second)], "Unsent draft")
+        } catch {
+            _ = try? await fixture(["releaseIdleState": true])
+            throw error
+        }
+    }
+
+    @MainActor func testAcknowledgedSendStaysVisibleUntilTranscriptArrives() async throws {
+        for offline in [false, true] {
+            _ = try await fixture(["reset": true])
+            let transport = try await pairedTransport(); transport.close()
+            try SavedConversation().save()
+            let store = ConversationStore()
+            defer { store.foreground(false); store.transport?.close() }
+            await store.refresh()
+            _ = try await fixture(["holdSend": true])
+            store.draft = "Keep my message on screen."
+            let sending = Task { await store.send() }
+            defer { sending.cancel() }
+            do {
+                for _ in 0..<150 {
+                    if (try await fixture()["pendingActions"] as? [Any])?.count == 1 { break }
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                XCTAssertEqual(store.saved.outbox.count, 1)
+                if !offline {
+                    await store.refresh()
+                    XCTAssertEqual(store.messages.first?.phoneID, store.saved.outbox.first?.id, "The transcript must identify a delivered message before its HTTP acknowledgement arrives.")
+                }
+                _ = try await fixture(offline ? ["offline": true] : ["deferIdleState": true])
+                _ = try await fixture(["releaseActions": true])
+                if offline { await sending.value }
+                else {
+                    for _ in 0..<150 {
+                        if try await fixture()["pendingIdleStates"] as? Int == 1 { break }
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    let status = try await fixture()
+                    XCTAssertEqual(status["pendingIdleStates"] as? Int, 1)
+                }
+                XCTAssertEqual(store.saved.outbox.map(\.text), ["Keep my message on screen."], "Acknowledgement alone must not remove the optimistic bubble.")
+                XCTAssertTrue(store.draft.isEmpty)
+                _ = try await fixture(["releaseIdleState": true, "offline": false])
+                await sending.value
+                await store.refresh()
+                XCTAssertTrue(store.saved.outbox.isEmpty)
+                XCTAssertEqual(store.messages.filter { $0.text == "Keep my message on screen." }.count, 1)
+                let status = try await fixture()
+                XCTAssertEqual(status["sendAttempts"] as? Int, 1, "An acknowledged message must not be sent again while its transcript catches up.")
+            } catch {
+                _ = try? await fixture(["releaseActions": true, "releaseIdleState": true, "offline": false])
+                throw error
+            }
+        }
+    }
+}
+
+extension ProtocolTests {
+    @MainActor func testChatSwitchRetriesItsDestinationAfterConnectionReturns() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport(); transport.close()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        await store.refresh()
+        let first = try XCTUnwrap(store.saved.chat)
+        store.draft = "First chat draft"
+        await store.select(nil)
+        let second = store.saved.chat
+        store.showChats = true
+        _ = try await fixture(["deferLifecycle": true])
+        let switching = Task { await store.select(first) }
+        defer { switching.cancel() }
+        do {
+            for _ in 0..<150 {
+                if (try await fixture()["pendingActions"] as? [Any])?.count == 1 { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            _ = try await fixture(["offline": true, "releaseActions": true])
+            await switching.value
+            XCTAssertEqual(store.saved.chat, second)
+            XCTAssertTrue(store.showChats)
+            XCTAssertFalse(store.connected)
+            _ = try await fixture(["offline": false])
+            await store.refresh()
+            XCTAssertEqual(store.saved.chat, first, "Recovery must finish the requested switch, not silently reopen the previous chat.")
+            XCTAssertEqual(store.draft, "First chat draft")
+            XCTAssertFalse(store.showChats)
+        } catch {
+            _ = try? await fixture(["releaseActions": true, "offline": false])
+            throw error
+        }
+    }
+}

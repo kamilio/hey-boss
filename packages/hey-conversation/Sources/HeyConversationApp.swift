@@ -96,23 +96,28 @@ struct ConversationView: View {
                     if wide { history.frame(width: 290); Divider() }
                     VStack(spacing: 0) {
                         header
-                        if presenting { voicePresentation; composer.layoutPriority(1) }
-                        else { timeline }
+                        ZStack {
+                            timeline.opacity(presenting ? 0 : 1)
+                                .allowsHitTesting(!presenting).accessibilityHidden(presenting)
+                            if presenting { voicePresentation.transition(.opacity) }
+                        }.animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: presenting)
+                        composer.layoutPriority(1)
                     }
                 }.accessibilityHidden(store.showChats && !wide)
-                if store.showChats && !wide {
-                    Color.black.opacity(0.22).ignoresSafeArea().onTapGesture { store.showChats = false }.accessibilityLabel("Close chats")
-                    history.frame(maxWidth: 320).background(ConversationColors.solid)
-                        .clipShape(UnevenRoundedRectangle(bottomTrailingRadius: 18, topTrailingRadius: 18))
-                        .transition(.move(edge: .leading))
-                        .simultaneousGesture(DragGesture().onEnded { if $0.translation.width < -60 && abs($0.translation.width) > abs($0.translation.height) { store.showChats = false } })
-                        .accessibilityAction(.escape) { store.showChats = false }
-                }
+                ZStack(alignment: .leading) {
+                    if store.showChats && !wide {
+                        Color.black.opacity(0.22).ignoresSafeArea().onTapGesture { store.showChats = false }.accessibilityLabel("Close chats")
+                        history.frame(maxWidth: 320).background(ConversationColors.solid)
+                            .clipShape(UnevenRoundedRectangle(bottomTrailingRadius: 18, topTrailingRadius: 18))
+                            .transition(.move(edge: .leading))
+                            .simultaneousGesture(DragGesture().onEnded { if $0.translation.width < -60 && abs($0.translation.width) > abs($0.translation.height) { store.showChats = false } })
+                            .accessibilityAction(.escape) { store.showChats = false }
+                    }
+                }.animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.showChats)
             }
         }
         .foregroundStyle(ConversationColors.text)
         .font(.system(size: messageSize))
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: store.showChats)
         .sheet(isPresented: $store.showSettings) { settings }
         .onChange(of: store.snapshot?.visuals?.last?.id) { _, _ in selectedVisual = nil }
         .onChange(of: voiceActive) { _, active in if active { minimizedVoice = false } }
@@ -182,7 +187,7 @@ struct ConversationView: View {
                         pairing = nil
                     }
                 } label: {
-                    HStack { if store.busy { ProgressView().tint(.white) }; Text("Connect").fontWeight(.semibold) }
+                    Text(store.busy ? "Connecting…" : "Connect").fontWeight(.semibold)
                         .frame(maxWidth: .infinity, minHeight: 44).foregroundStyle(.white)
                         .background(ConversationColors.primary, in: RoundedRectangle(cornerRadius: 9))
                 }.buttonStyle(ConversationButtonStyle()).disabled(profile.isEmpty || store.busy)
@@ -246,7 +251,7 @@ struct ConversationView: View {
                                 .font(.footnote).frame(maxWidth: .infinity, minHeight: 44)
                                 .disabled(store.busy || !store.connected)
                         }
-                        if store.messages.isEmpty && tools.isEmpty && (store.snapshot?.visuals?.isEmpty ?? true) && store.draft.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && (store.snapshot?.queue?.isEmpty ?? true) && store.snapshot?.approval == nil && !store.voiceOn && !store.voiceStarting && !composerFocused {
+                        if store.snapshot != nil && store.messages.isEmpty && tools.isEmpty && (store.snapshot?.visuals?.isEmpty ?? true) && store.draft.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && (store.snapshot?.queue?.isEmpty ?? true) && store.snapshot?.approval == nil && !store.voiceOn && !store.voiceStarting && !composerFocused {
                             VStack(spacing: 12) {
                                 Image(systemName: "waveform").font(.system(size: 32)).foregroundStyle(ConversationColors.accent)
                                 Text(store.snapshot?.heading ?? "Start a conversation").font(.system(size: titleSize, weight: .semibold))
@@ -273,11 +278,13 @@ struct ConversationView: View {
                                             Button { openAttachment(file, chat: chat) } label: {
                                                 HStack(spacing: 10) {
                                                     ConversationAttachmentLabel(file: file)
-                                                    if downloading == file.id { ProgressView() }
+                                                    Image(systemName: downloading == file.id ? "ellipsis" : "chevron.right")
+                                                        .font(.caption).frame(width: 16)
                                                 }.padding(.horizontal, 12).padding(.vertical, 6)
                                                     .background(ConversationColors.accentSoft, in: RoundedRectangle(cornerRadius: 9))
                                             }.buttonStyle(.plain).disabled(download != nil || !store.connected)
                                                 .accessibilityLabel("Open attachment: " + file.name)
+                                                .accessibilityValue(downloading == file.id ? "Opening" : "")
                                                 .accessibilityIdentifier("attachment-" + file.id)
                                         }
                                     }
@@ -289,7 +296,7 @@ struct ConversationView: View {
                             }
                             mediaCards(at: message.id + 1)
                         }
-                        ForEach(store.saved.outbox.filter { item in item.chat == store.saved.chat && !(store.snapshot?.queue?.contains { $0.id.lowercased() == item.id.lowercased() } ?? false) }) { item in
+                        ForEach(store.saved.outbox.filter { item in item.chat == store.saved.chat && !store.messages.contains(where: { $0.phoneID?.caseInsensitiveCompare(item.id) == .orderedSame }) && !(store.snapshot?.queue?.contains { $0.id.lowercased() == item.id.lowercased() } ?? false) }) { item in
                           HStack(alignment: .top, spacing: 0) {
                             Spacer(minLength: geometry.size.width * 0.16)
                             VStack(alignment: .trailing, spacing: 6) {
@@ -376,7 +383,6 @@ struct ConversationView: View {
                         }
                     }
             }.clipped()
-            composer.layoutPriority(1)
         }
     }
 
@@ -534,12 +540,12 @@ struct ConversationView: View {
             HStack { Text("Chats").font(.system(size: titleSize, weight: .semibold)); Spacer(); if !wide { Button { store.showChats = false } label: { Text("Done").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) } } }.frame(minHeight: 44).padding(.horizontal, 20)
             if !currentNotice.isEmpty { notice(currentNotice).padding(.horizontal, 20) }
             else if store.connectionInterrupted { Text("Chats will refresh when connected.").font(.footnote).foregroundStyle(ConversationColors.muted).padding(.horizontal, 20) }
-            Button { store.showChats = false; Task { await store.select(nil) } } label: { Label("New chat", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: 44) }.padding(.horizontal, 20)
+            Button { Task { await store.select(nil) } } label: { Label("New chat", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: 44) }.padding(.horizontal, 20)
                 .buttonStyle(ConversationButtonStyle())
                 .disabled(store.busy || !store.connected)
             List {
                 ForEach(store.chats) { chat in
-                    Button { store.showChats = false; if chat.id != store.saved.chat { Task { await store.select(chat.id) } } } label: {
+                    Button { if chat.id != store.saved.chat { Task { await store.select(chat.id) } } else { store.showChats = false } } label: {
                         HStack {
                             Text(chat.title).lineLimit(2).foregroundStyle(ConversationColors.text)
                             Spacer(minLength: 4)
@@ -706,12 +712,11 @@ private struct VoiceIndicator: View {
     var store: ConversationStore
     var body: some View {
         HStack(spacing: 6) {
-            if store.voiceStarting { ProgressView().controlSize(.small) }
-            else if store.voiceOn, ["listening", "recording"].contains(store.snapshot?.voice.phase ?? "listening"), store.snapshot?.muted != true,
+            if !store.voiceStarting, store.voiceOn, ["listening", "recording"].contains(store.snapshot?.voice.phase ?? "listening"), store.snapshot?.muted != true,
                     store.snapshot?.voice.listeningPaused != true, let microphone = store.microphone {
                 VoiceWaveform(microphone: microphone).id(ObjectIdentifier(microphone))
             }
-            else { Image(systemName: store.snapshot?.muted == true ? "mic.slash" : store.phase == "speaking" ? "speaker.wave.2" : "waveform") }
+            else { Image(systemName: store.snapshot?.muted == true ? "mic.slash" : store.phase == "speaking" ? "speaker.wave.2" : "waveform").frame(width: 54, height: 24).accessibilityHidden(true) }
             Text(store.voiceTitle)
         }.foregroundStyle(store.connectionInterrupted || store.snapshot?.muted == true ? ConversationColors.muted : ConversationColors.active)
             .font(.title3).multilineTextAlignment(.center)

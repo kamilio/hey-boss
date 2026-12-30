@@ -67,7 +67,7 @@ createInterface({input:peer.stdout}).once('line',async line=>{
 });
 function deliver(chat,text,id){
   delivered.add(id);
-  chat.messages.push({speaker:'You',text},{speaker:'Hey Boss',text:'Start with the proposal while you have a clear hour.\n\n- Finish the proposal\n- Review the conversation flow\n- Leave the evening open'});revision++;
+  chat.messages.push({speaker:'You',text,phoneID:id},{speaker:'Hey Boss',text:'Start with the proposal while you have a clear hour.\n\n- Finish the proposal\n- Review the conversation flow\n- Leave the evening open'});revision++;
 }
 async function handler(req,res) {
   if(localDown&&req.socket.localPort===8443){req.socket.destroy();return;}

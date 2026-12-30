@@ -10360,7 +10360,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                         result["messageStart"] = from
                     }
                 }
-                result["messages"] = messages[from..<end].map { ["speaker":$0.speaker, "text":$0.text, "files":($0.files ?? []).map(\.payload)] as [String:Any] }
+                result["messages"] = messages[from..<end].map { ["speaker":$0.speaker, "text":$0.text, "phoneID":$0.phoneID?.uuidString ?? NSNull(), "files":($0.files ?? []).map(\.payload)] as [String:Any] }
                 result["tools"] = activities.filter { $0.afterMessage >= start && $0.afterMessage <= end }.map {
                     var row: [String:Any] = ["id":$0.id,"at":$0.afterMessage,"label":$0.description,"state":$0.state]
                     if p.compactTools != true { row["detail"] = toolDetail($0) }
