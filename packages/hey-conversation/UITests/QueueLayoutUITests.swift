@@ -13,7 +13,7 @@ extension ConversationUITests {
         let message = "Keep this queued message in exactly the same place when the connection returns, without changing its wrapping."
         messageField.tap(); messageField.typeText(message)
         app.buttons["Send message"].tap()
-        XCTAssertTrue(app.staticTexts["Waiting to send"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForExistence(timeout: 10))
         app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
         let texts = app.staticTexts.matching(identifier: message)
@@ -23,7 +23,7 @@ extension ConversationUITests {
         let queued = texts.firstMatch.frame
 
         try control(["offline": false, "lost": true])
-        XCTAssertTrue(app.staticTexts["Waiting to send"].waitForNonExistence(timeout: 20))
+        XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForNonExistence(timeout: 20))
         XCTAssertEqual(texts.count, 1, "A lost acknowledgement must not produce a duplicate message.")
         XCTAssertTrue(texts.firstMatch.isHittable)
         shot("queue-layout-04-confirmed-message")
