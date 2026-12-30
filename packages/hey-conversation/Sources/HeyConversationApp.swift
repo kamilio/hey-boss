@@ -77,6 +77,7 @@ struct ConversationView: View {
         return max(44, ceil(UIFont.preferredFont(forTextStyle: .footnote, compatibleWith: traits).lineHeight * 2))
     }
     private var wide: Bool { sizeClass == .regular }
+    private var voiceActive: Bool { store.voiceOn || store.voiceStarting }
 
     var body: some View {
         ZStack(alignment: .leading) {
@@ -87,7 +88,11 @@ struct ConversationView: View {
             else {
                 HStack(spacing: 0) {
                     if wide { history.frame(width: 290); Divider() }
-                    VStack(spacing: 0) { header; timeline }
+                    VStack(spacing: 0) {
+                        header
+                        if voiceActive { voicePresentation; composer.layoutPriority(1) }
+                        else { timeline }
+                    }
                 }.accessibilityHidden(store.showChats && !wide)
                 if store.showChats && !wide {
                     Color.black.opacity(0.22).ignoresSafeArea().onTapGesture { store.showChats = false }.accessibilityLabel("Close chats")
@@ -359,6 +364,26 @@ struct ConversationView: View {
         }
     }
 
+    // Like the web presentation, focus on the current reply instead of the transcript.
+    private var voicePresentation: some View {
+        VStack(spacing: 12) {
+            let reply = store.messages.last?.speaker == "You" ? nil : store.messages.last(where: { $0.speaker == "Hey Boss" || $0.speaker == "Codex" })?.text
+            if let reply, !reply.isEmpty {
+                ScrollView {
+                    ConversationMessage(text: reply)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(20)
+                }.defaultScrollAnchor(.bottom, for: .sizeChanges)
+                    .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
+                    .clipShape(RoundedRectangle(cornerRadius: 18))
+            } else { Spacer(minLength: 0) }
+            VoiceIndicator(store: store)
+            if reply?.isEmpty != false { Spacer(minLength: 0) }
+        }.padding(.horizontal, 16).padding(.top, 12)
+            .frame(maxWidth: 768, maxHeight: .infinity).frame(maxWidth: .infinity)
+            .accessibilityIdentifier("voicePresentation")
+            .task { if store.before != nil { await store.page(before: nil) } }
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let approval = store.snapshot?.approval {
@@ -383,19 +408,18 @@ struct ConversationView: View {
                 if store.voiceOn || store.voiceStarting { Divider(); composerControls }
             } else {
                 if !store.notice.isEmpty { notice(store.notice) }
-                ConversationComposer(text: $store.draft, focused: $composerFocused, chat: store.saved.chat, font: .systemFont(ofSize: messageSize))
-                    .frame(minHeight: 24, alignment: .topLeading)
-                if store.voiceOn || store.voiceStarting {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 0) { VoiceIndicator(store: store).fixedSize(); composerControls }
-                        VStack(alignment: .leading, spacing: 0) { VoiceIndicator(store: store); composerControls }
-                    }
-                } else { composerControls }
+                if !voiceActive {
+                    ConversationComposer(text: $store.draft, focused: $composerFocused, chat: store.saved.chat, font: .systemFont(ofSize: messageSize))
+                        .frame(minHeight: 24, alignment: .topLeading)
+                }
+                composerControls
             }
         }.padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 4)
-            .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
-            .background(ConversationColors.background, in: RoundedRectangle(cornerRadius: 18))
-            .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(composerFocused ? ConversationColors.accent.opacity(0.35) : ConversationColors.line) }
+            .background(voiceActive ? .clear : ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
+            .background(voiceActive ? .clear : ConversationColors.background, in: RoundedRectangle(cornerRadius: 18))
+            .overlay {
+                if !voiceActive { RoundedRectangle(cornerRadius: 18).strokeBorder(composerFocused ? ConversationColors.accent.opacity(0.35) : ConversationColors.line) }
+            }
             .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 6).frame(maxWidth: 768).frame(maxWidth: .infinity)
     }
 
@@ -421,15 +445,16 @@ struct ConversationView: View {
                 if store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false {
                     icon("Resume queued messages", "tray.and.arrow.up") { Task { await store.resumeQueue() } }.disabled(!store.connected || store.busy)
                 }
-                if !store.voiceOn && store.snapshot?.canCancel == true {
+                if !voiceActive && store.snapshot?.canCancel == true {
                     icon("Stop reply", "stop") { Task { await store.action("cancel") } }
                 }
-                if (!store.voiceOn && !store.voiceStarting) || !store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !voiceActive {
                   Button { Task { await store.send() } } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.system(size: 27)).frame(width: 44, height: 44)
                 }.buttonStyle(ConversationButtonStyle()).foregroundStyle(ConversationColors.text)
                     .disabled(store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.saved.chat == nil).accessibilityLabel("Send message")
                 }
+                if voiceActive { Spacer(minLength: 0) }
             }.foregroundStyle(ConversationColors.muted).padding(.horizontal, -6)
     }
 
@@ -608,9 +633,10 @@ private struct VoiceIndicator: View {
     var body: some View {
         HStack(spacing: 6) {
             if store.voiceStarting { ProgressView().controlSize(.small) }
-            else { Image(systemName: store.snapshot?.muted == true ? "mic.slash" : store.phase == "speaking" ? "speaker.wave.2" : "waveform").font(.system(size: 18)) }
-            Text(store.voiceTitle).font(.footnote).lineLimit(1)
+            else { Image(systemName: store.snapshot?.muted == true ? "mic.slash" : store.phase == "speaking" ? "speaker.wave.2" : "waveform") }
+            Text(store.voiceTitle)
         }.foregroundStyle(store.reconnecting || store.snapshot?.muted == true ? ConversationColors.muted : ConversationColors.active)
+            .font(.title3).multilineTextAlignment(.center)
             .frame(minHeight: 44).padding(.horizontal, 6).accessibilityIdentifier("voiceTitle")
     }
 }

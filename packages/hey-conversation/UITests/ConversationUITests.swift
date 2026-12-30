@@ -273,6 +273,44 @@ final class ConversationUITests: XCTestCase {
         try denseVoiceControls()
     }
 
+    @MainActor func testVoicePresentationPreservesDraftFlow() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        _ = try pairFixture()
+        defer { XCUIDevice.shared.orientation = .portrait; app.terminate() }
+        let messageField = app.descendants(matching: .any).matching(identifier: "message").firstMatch
+        let draft = "Save this thought until voice ends."
+        messageField.tap(); messageField.typeText(draft)
+        app.buttons["startVoice"].tap()
+        XCTAssertTrue(app.staticTexts["Listening"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(messageField.exists)
+        XCTAssertFalse(app.buttons["startVoice"].exists)
+        XCTAssertFalse(app.buttons["Send message"].exists)
+        let presentation = app.descendants(matching: .any).matching(identifier: "voicePresentation").firstMatch
+        XCTAssertGreaterThan(presentation.frame.height, app.frame.height * 0.6)
+        XCTAssertTrue(app.buttons["endVoice"].isHittable)
+        shot("voice-fullscreen-portrait")
+        try control(["longHistory": true])
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.textViews["History message 78."].exists)
+        shot("voice-fullscreen-current-reply")
+        app.buttons["Mute microphone"].tap()
+        XCTAssertTrue(app.staticTexts["Muted"].waitForExistence(timeout: 5))
+        app.buttons["Unmute microphone"].tap()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let rotated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in self.app.frame.width > self.app.frame.height }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 5), .completed)
+        XCTAssertTrue(app.buttons["endVoice"].isHittable)
+        XCTAssertFalse(messageField.exists)
+        shot("voice-fullscreen-landscape")
+        app.buttons["endVoice"].tap()
+        XCTAssertTrue(messageField.waitForExistence(timeout: 10))
+        XCTAssertEqual(messageField.value as? String, draft)
+        XCTAssertTrue(app.buttons["startVoice"].exists)
+        XCTAssertFalse(presentation.exists)
+    }
+
     @MainActor func testDenseVoiceControlsLargeTextFlow() throws {
         app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
         defer { app.terminate(); app.launchArguments = [] }
