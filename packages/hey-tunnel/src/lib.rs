@@ -24,6 +24,8 @@ use wasm_bindgen::prelude::*;
 
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
 pub mod bridge;
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "ios")))]
+pub mod logging;
 
 const MTU: usize = 1280;
 const MAX_SOCKETS: usize = 32;

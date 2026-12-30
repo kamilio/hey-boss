@@ -24,11 +24,17 @@ struct Args {
     /// Use the reverse proxy's per-client limits. Requires a loopback listener.
     #[arg(long)]
     proxy_limits: bool,
+    /// Collect bounded JSON connection logs here (also emitted to stderr).
+    #[arg(long)]
+    log_directory: Option<PathBuf>,
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args = Args::parse();
+    if let Some(directory) = &args.log_directory {
+        hey_tunnel::logging::init(directory)?;
+    }
     let origin: tokio_tungstenite::tungstenite::http::Uri = args.origin.parse()?;
     let local_origin = matches!(origin.host(), Some("localhost" | "127.0.0.1" | "[::1]"));
     if origin.authority().is_none()

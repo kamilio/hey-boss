@@ -41,6 +41,13 @@ hey-tunnel --listen 0.0.0.0:8443 --router-endpoint router.example.com:51820 \
   --origin https://app.example.com --tls-cert fullchain.pem --tls-key privkey.pem
 ```
 
+Add `--log-directory DIRECTORY` to collect `bridge.jsonl` beside your local
+diagnostics. It retains two files of at most 5 MiB each, with owner-only access.
+Connection records include timestamps, peer address, stage, byte totals, and OS
+error codes; they never include packets, headers, keys, or error text. JSON is
+also emitted to stderr. `router_handshake_reply` means the router replied; only
+the client can verify WireGuard authentication.
+
 The router endpoint can be an IP or hostname; DNS is refreshed for each new
 connection. Restart after renewing the bridge's certificate. Without TLS,
 listeners must be on loopback. To use your existing HTTPS server instead:
