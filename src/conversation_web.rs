@@ -9,6 +9,8 @@ use std::{
 };
 use tiny_http::{Header, Method, Request, Response, Server, SslConfig};
 
+#[path = "conversation_web/diagnostics.rs"]
+mod diagnostics;
 #[path = "conversation_web/enrollment.rs"]
 mod enrollment;
 
@@ -363,12 +365,15 @@ fn handle(
             return reply(req, 200, mime, data, None, revision);
         }
     }
-    if req.method() != &Method::Post || !matches!(req.url(), "/pair" | "/api" | "/enroll") {
+    if req.method() != &Method::Post
+        || !matches!(req.url(), "/pair" | "/api" | "/enroll" | "/diagnostics")
+    {
         return reply(req, 404, "text/plain", vec![], None, None);
     }
     let pair = req.url() == "/pair";
     let local = field("Origin").eq_ignore_ascii_case(&format!("https://{host}"));
     let enroll = req.url() == "/enroll";
+    let diagnostics = req.url() == "/diagnostics";
     let cookie = field("Cookie")
         .split(';')
         .find_map(|s| s.trim().strip_prefix("__Host-conversations="))
@@ -379,8 +384,8 @@ fn handle(
         .strip_prefix("Bearer ")
         .unwrap_or("")
         .to_owned();
-    let website =
-        req.url() == "/api" && enrollment.is_some_and(|e| e.website_origin(field("Origin")));
+    let website = matches!(req.url(), "/api" | "/diagnostics")
+        && enrollment.is_some_and(|e| e.website_origin(field("Origin")));
     let credential = if !bearer.is_empty() {
         bearer.as_str()
     } else if local {
@@ -393,7 +398,18 @@ fn handle(
     if (!local && !website) || (!pair && !authenticated) {
         return reply(req, 403, "text/plain", vec![], None, None);
     }
-    let limit = if pair || enroll {
+    if diagnostics
+        && (!device
+            || bearer.is_empty()
+            || !req
+                .remote_addr()
+                .is_some_and(|peer| private_peer(peer.ip())))
+    {
+        return reply(req, 403, "text/plain", vec![], None, None);
+    }
+    let limit = if diagnostics {
+        diagnostics::MAX_BODY
+    } else if pair || enroll {
         65536
     } else {
         8 * 1024 * 1024 - 1024
@@ -407,6 +423,14 @@ fn handle(
         .read_to_end(&mut body)?;
     if body.len() > limit {
         return reply(req, 413, "text/plain", vec![], None, None);
+    }
+    if diagnostics {
+        let directory = socket
+            .parent()
+            .unwrap()
+            .join("conversation-web/diagnostics");
+        let code = diagnostics::collect(&directory, &body)?;
+        return reply(req, code, "text/plain", vec![], None, None);
     }
     if pair {
         let ok = body == key.as_bytes();
