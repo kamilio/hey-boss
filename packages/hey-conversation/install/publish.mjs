@@ -25,6 +25,7 @@ execFileSync('plutil', ['-convert', 'xml1', path.join(site, 'manifest.plist')]);
 fs.writeFileSync(path.join(site, 'index.html'), fs.readFileSync('install/index.html', 'utf8')
   .replaceAll('__INSTALL_URL__', 'itms-services://?action=download-manifest&amp;url=' + encodeURIComponent(base + 'manifest.plist'))
   .replaceAll('__VERSION__', info.CFBundleShortVersionString)
+  .replaceAll('__BUILD__', info.CFBundleVersion)
   .replaceAll('__SIZE__', (ipa.length / 1024 / 1024).toFixed(1)));
 for (const name of fs.readdirSync(root)) {
   if (name !== revision && /^[a-f0-9]{64}$/.test(name)) fs.rmSync(path.join(root, name), {recursive: true});

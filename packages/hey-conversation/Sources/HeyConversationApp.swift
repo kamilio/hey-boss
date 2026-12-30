@@ -164,6 +164,9 @@ struct ConversationView: View {
                     .accessibilityLabel(store.busy ? "Connecting…" : "Connect")
                     .padding(.top, 14).accessibilityIdentifier("connect")
                 if !store.notice.isEmpty { notice(store.notice).padding(.top, 12) }
+                if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+                    Text("Build \(build)").font(.caption).foregroundStyle(ConversationColors.muted).padding(.top, 16)
+                }
             }.padding(20).frame(maxWidth: 400)
                 .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
                 .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(ConversationColors.line) }
@@ -492,6 +495,10 @@ struct ConversationView: View {
                 }.listRowBackground(ConversationColors.solid)
                 Section {
                     Button(role: .destructive) { forget = true } label: { Text("Disconnect this iPhone").foregroundStyle(ConversationColors.danger) }
+                } footer: {
+                    if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+                        Text("Build \(build)").foregroundStyle(ConversationColors.muted)
+                    }
                 }.listRowBackground(ConversationColors.solid)
             }.font(.system(size: messageSize)).scrollContentBackground(.hidden).background(ConversationColors.background)
                 .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
