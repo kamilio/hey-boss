@@ -30,7 +30,7 @@ func installHeyBoss() -> [String: String] {
     let staging = root.appendingPathComponent("out/hey-boss-daemon")
     run("/usr/bin/env", ["cargo", "build", "--locked", "--release", "--manifest-path", root.appendingPathComponent("Cargo.toml").path])
     run("/usr/bin/swift", [root.appendingPathComponent("package_hey_boss.swift").path, "--cli", root.appendingPathComponent("target/release/hey-boss").path])
-    run("/usr/bin/xcrun", ["swiftc", "-target", nativeTarget, "-O", "-whole-module-optimization", "-parse-as-library", root.appendingPathComponent("hey_boss_daemon.swift").path, "-o", staging.path])
+    run("/usr/bin/xcrun", ["swiftc", "-target", nativeTarget, "-O", "-whole-module-optimization", "-parse-as-library", root.appendingPathComponent("hey_boss_daemon.swift").path] + ["Core.swift", "Transport.swift", "Transcription.swift"].map { root.appendingPathComponent("packages/hey-talk/Sources/TalkCore/" + $0).path } + ["-o", staging.path])
     let binary = binaries.appendingPathComponent("hey-boss")
     let app = state.appendingPathComponent("Hey Boss.app")
     let daemon = app.appendingPathComponent("Contents/MacOS/hey-boss-daemon")

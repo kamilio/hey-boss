@@ -35,7 +35,8 @@ func releaseHeyBoss(_ version: String, _ repository: String) {
         system "cargo", "install", "--locked", "--path", "packages/hey-airplay", "--root", libexec
         system "swift", "package_hey_boss.swift", "--cli", libexec/"bin/hey-boss"
         system "xcrun", "swiftc", "-target", "#{Hardware::CPU.arch}-apple-macos15.0", "-O", "-whole-module-optimization", "-parse-as-library",
-               "hey_boss_daemon.swift", "-o", "hey-boss-daemon"
+               "hey_boss_daemon.swift", "packages/hey-talk/Sources/TalkCore/Core.swift",
+               "packages/hey-talk/Sources/TalkCore/Transport.swift", "packages/hey-talk/Sources/TalkCore/Transcription.swift", "-o", "hey-boss-daemon"
         system "xcrun", "swiftc", "-target", "#{Hardware::CPU.arch}-apple-macos15.0", "-O", "setup_hey_boss.swift", "-o", "hey-boss-setup"
         system "swift", "package_hey_boss.swift", "hey-boss-daemon", "Hey Boss.app"
         libexec.install "Hey Boss.app", "hey-boss-setup"
