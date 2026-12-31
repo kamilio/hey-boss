@@ -53,6 +53,7 @@ async (page,fixture={})=>{
         await page.getByRole('button',{name:'Chats',exact:true}).click();
         await page.getByRole('button',{name:'Done',exact:true}).click();
       }
+      if(await page.getByRole('button',{name:'Read diagram',exact:true}).isVisible())await page.getByRole('button',{name:'Read diagram',exact:true}).click();
       const image=await page.locator('#presentationImage').boundingBox();
       await page.locator('#presentationImage').dblclick();
       if((await page.locator('#presentationImage').boundingBox()).width<image.width*1.9)throw Error('Double tap must zoom the diagram for reading');
