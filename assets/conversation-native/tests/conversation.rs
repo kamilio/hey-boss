@@ -1600,7 +1600,26 @@ async fn chat_commands_are_ordered_while_mac_work_can_start() -> Result<()> {
         call["call_id"] = json!(id);
         calls.push(call);
     }
-    let (url, server) = mock(vec![json!(calls), msg("Done.")]).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1/responses", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let mut first = Some(json!(calls));
+        loop {
+            let (socket, _) = listener.accept().await?;
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await?;
+            if let Some(start) = first.take() {
+                respond(&mut stream, start).await?;
+            } else if request["input"].as_array().unwrap().iter().any(|item|
+                item["output"] == r#"{"status":"running"}"#) {
+                // The host shell may finish before the viewer releases the first chat command.
+                respond(&mut stream, msg("")).await?;
+            } else {
+                respond(&mut stream, msg("Done.")).await?;
+                return Ok::<_, anyhow::Error>(request);
+            }
+        }
+    });
     let (ack, mut acks) = mpsc::unbounded_channel();
     let mut tools = Plugins {
         delegates: None, home: root, cwd: root, focus: None, login: Path::new("/bin/sh"),
@@ -1627,7 +1646,7 @@ async fn chat_commands_are_ordered_while_mac_work_can_start() -> Result<()> {
     };
     tokio::time::timeout(Duration::from_secs(10), async { tokio::try_join!(run, viewer) }).await??;
     let requests = server.await??;
-    let read = requests[1]["input"].as_array().unwrap().iter()
+    let read = requests["input"].as_array().unwrap().iter()
         .find(|item| item["type"] == "function_call_output" && item["call_id"] == "read").unwrap();
     assert_eq!(read["output"][0]["text"], "ordered");
     Ok(())

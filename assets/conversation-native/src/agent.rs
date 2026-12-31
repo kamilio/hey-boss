@@ -152,7 +152,68 @@ pub async fn run_with_input(
             }
         }
     };
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+    let (cwd, login, http, home, delegates) = (tools.cwd, tools.login, tools.http, tools.home, tools.delegates);
+    let mut slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+    let mut pending = std::collections::HashMap::new();
+    let mut orientation = request["orientation"].as_str().map(str::to_owned);
+    let base = prompt.len();
+
+    // Only one consumer can own the viewer acknowledgements and chat filesystem.
+    let serial = tokio::sync::Mutex::new((&mut *tools, &mut chat));
+    let mut running = FuturesUnordered::new();
+    let allowed = &schemas;
+    let serial = &serial;
+    let execute = |id: (usize, String), name: String, args: Value, history: Vec<Value>, slots: std::sync::Arc<tokio::sync::Semaphore>| async move {
+        let result: Result<Value> = async {
+            ensure!(!automatic, "Tools unavailable during automatic updates");
+            ensure!(allowed.iter().any(|t| t["name"] == name), "Tool unavailable: {name}");
+            match name.as_str() {
+                "speak" => {
+                    emit(json!({"Speak":{"text":field(&args,"text")?}}))?;
+                    return Ok(json!("Queued"));
+                }
+                "shell" | "batch" => {
+                    let permits = if name == "shell" { 1 } else {
+                        args["commands"].as_array().map_or(1, |v| v.len().clamp(1,8)) as u32
+                    };
+                    let _permit = slots.acquire_many(permits).await.context("Skipped after follow-up")?;
+                    return crate::plugins::commands(cwd, login, &name, &args).await;
+                }
+                "yield_to_user" => anyhow::bail!("Expected no arguments"),
+                _ => {}
+            }
+            let mut guard = serial.lock().await;
+            ensure!(!slots.is_closed(), "Skipped after follow-up");
+            let (tools, chat) = &mut *guard;
+            match name.as_str() {
+                "t3_read" | "t3_send" | "t3_answer" => crate::t3::call(
+                    tools, attached.context("No attached T3 thread")?, &name, &args,
+                ).await,
+                "delegate" => tools.delegates.context("Delegation requires an owned session")?
+                    .start(tools, url, &args, &history).map(|r| json!(r.to_string())),
+                "chat_bash" => {
+                    if chat.is_none() { **chat = Some(crate::chat_bash::ChatBash::open(state)?); }
+                    chat.as_mut().unwrap().call(&args, tools).await
+                }
+                _ => tools.call(&name, &args).await,
+            }
+        }.await;
+        (id, result.unwrap_or_else(|e| json!(e.to_string())))
+    };
+    let mut round = 0usize;
     loop {
+        round += 1;
+        let partial = !pending.is_empty();
+        prompt.truncate(base);
+        if !job {
+            match crate::airplay::orientation(home).or(orientation.as_deref()) {
+                Some("portrait") => prompt.push_str(include_str!("../../conversation-tools/portrait.md")),
+                Some("landscape") => prompt.push_str(include_str!("../../conversation-tools/landscape.md")),
+                _ => {}
+            }
+        }
+        if partial { prompt.push_str(include_str!("../../conversation-tools/pending.md")); }
         let (tx, mut ready) = tokio::sync::mpsc::unbounded_channel();
         let mut follow_up = None;
         let mut yielded = false;
@@ -160,62 +221,20 @@ pub async fn run_with_input(
         let mut results = std::collections::HashMap::new();
         let mut response = None;
         {
-            use futures_util::{StreamExt, stream::FuturesUnordered};
             let completion = provider::complete(
-                tools.http, url, key, model, &prompt, &book.messages, &schemas,
-                attached.is_none() && !job, Some(tx),
+                http, url, key, model, &prompt, &book.messages, &schemas,
+                !partial && attached.is_none() && !job, Some(tx),
             );
             tokio::pin!(completion);
-            let (cwd, login) = (tools.cwd, tools.login);
-            // Only one consumer can own the viewer acknowledgements and chat filesystem.
-            let serial = tokio::sync::Mutex::new((&mut *tools, &mut chat));
-            let slots = tokio::sync::Semaphore::new(8);
-            let mut running = FuturesUnordered::new();
-            let history = &book.messages;
-            let allowed = &schemas;
-            let serial = &serial;
-            let slots = &slots;
-            let execute = |id: String, name: String, args: Value| async move {
-                let result: Result<Value> = async {
-                    ensure!(!automatic, "Tools unavailable during automatic updates");
-                    ensure!(allowed.iter().any(|t| t["name"] == name), "Tool unavailable: {name}");
-                    match name.as_str() {
-                        "speak" => {
-                            emit(json!({"Speak":{"text":field(&args,"text")?}}))?;
-                            return Ok(json!("Queued"));
-                        }
-                        "shell" | "batch" => {
-                            let permits = if name == "shell" { 1 } else {
-                                args["commands"].as_array().map_or(1, |v| v.len().clamp(1,8)) as u32
-                            };
-                            let _permit = slots.acquire_many(permits).await.context("Skipped after follow-up")?;
-                            return crate::plugins::commands(cwd, login, &name, &args).await;
-                        }
-                        "yield_to_user" => anyhow::bail!("Expected no arguments"),
-                        _ => {}
-                    }
-                    let mut guard = serial.lock().await;
-                    ensure!(!slots.is_closed(), "Skipped after follow-up");
-                    let (tools, chat) = &mut *guard;
-                    match name.as_str() {
-                        "t3_read" | "t3_send" | "t3_answer" => crate::t3::call(
-                            tools, attached.context("No attached T3 thread")?, &name, &args,
-                        ).await,
-                        "delegate" => tools.delegates.context("Delegation requires an owned session")?
-                            .start(tools, url, &args, history).map(|r| json!(r.to_string())),
-                        "chat_bash" => {
-                            if chat.is_none() { **chat = Some(crate::chat_bash::ChatBash::open(state)?); }
-                            chat.as_mut().unwrap().call(&args, tools).await
-                        }
-                        _ => tools.call(&name, &args).await,
-                    }
-                }.await;
-                (id, result.unwrap_or_else(|e| json!(e.to_string())))
-            };
-            while !running.is_empty() || follow_up.is_none() && (response.is_none() || !ready.is_empty()) {
+            while follow_up.is_none() && (response.is_none() || !ready.is_empty()) {
                 tokio::select! {
                     biased;
                     Some(request) = input.recv(), if follow_up.is_none() => {
+                        if let Some(id) = request["delegate_result"]["id"].as_str()
+                            && book.delegations.contains(id) {
+                            if let Some(tasks) = delegates { tasks.accept(id)?; }
+                            continue;
+                        }
                         slots.close();
                         follow_up = Some(request);
                     }
@@ -224,7 +243,7 @@ pub async fn run_with_input(
                     }
                     Some(call) = ready.recv(), if follow_up.is_none() => {
                         let name = field(&call["function"], "name")?.to_owned();
-                        let id = field(&call,"id")?.to_owned();
+                        let id = (round, field(&call,"id")?.to_owned());
                         started.push(call.clone());
                         if yielded {
                             results.insert(id, json!("Skipped after yielding to the user."));
@@ -236,12 +255,13 @@ pub async fn run_with_input(
                             results.insert(id, json!(""));
                             continue;
                         }
-                        running.push(execute(id, name, args));
+                        let history = if name == "delegate" && args["fork"] == true { book.messages.clone() } else { vec![] };
+                        running.push(execute(id, name, args, history, slots.clone()));
                     }
                     result = &mut completion, if response.is_none() && follow_up.is_none() => {
                         if let Ok((msg, _)) = &result {
                             let text = msg["content"].as_str().unwrap_or("");
-                            if !text.is_empty() && (attached.is_none() || msg["tool_calls"].is_null()) {
+                            if !partial && !text.is_empty() && (attached.is_none() || msg["tool_calls"].is_null()) {
                                 emit(json!({"Message":{"text":text}}))?;
                             }
                         }
@@ -254,6 +274,7 @@ pub async fn run_with_input(
                             Ok((msg, usage))
                         });
                         if result.is_err() {
+                            slots.close();
                             ready.close();
                             while ready.try_recv().is_ok() {}
                         }
@@ -266,7 +287,8 @@ pub async fn run_with_input(
         let mut text = String::new();
         let mut error = None;
         let msg = match response {
-            Some(Ok((msg, reported))) => {
+            Some(Ok((mut msg, reported))) => {
+                if partial { msg["content"] = json!(""); }
                 add_usage(&reported);
                 text = msg["content"].as_str().unwrap_or("").to_owned();
                 msg
@@ -277,19 +299,52 @@ pub async fn run_with_input(
             }
         };
         let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
-        if !calls.is_empty() || error.is_none() && follow_up.is_none() {
+        if !calls.is_empty() || !partial && error.is_none() && follow_up.is_none() {
             book.push(msg)?;
         }
+        let mut useful = false;
         for call in &calls {
             let id = field(call, "id")?;
-            let content = results.remove(id).unwrap_or_else(|| json!("Skipped because the user submitted a follow-up."));
-            book.push(json!({"role":"tool","name":call["function"]["name"],"toolCallId":id,"content":content}))?;
+            let name = field(&call["function"], "name")?;
+            let key = (round, id.to_owned());
+            if let Some(content) = results.remove(&key) {
+                useful |= name != "speak";
+                book.push(json!({"role":"tool","name":name,"toolCallId":id,"content":content}))?;
+            } else if started.iter().any(|c| c["id"] == id) {
+                pending.insert(key, book.pending(id, name)?);
+            } else {
+                book.push(json!({"role":"tool","name":name,"toolCallId":id,"content":"Skipped after follow-up."}))?;
+            }
         }
-        if let Some(error) = error { return Err(error); }
-        if let Some(cut) = compact_at(&book.messages).filter(|_| !yielded && follow_up.is_none()) {
+        // Older calls may have finished while their running receipts were in flight.
+        for (key, content) in results {
+            book.resolve(pending.remove(&key).context("Unknown completed call")?, content)?;
+            useful = true;
+        }
+        // Coalesce nearby completions. A speech receipt alone never triggers inference.
+        let mut deadline = None;
+        while !running.is_empty() {
+            let can_resume = useful && !yielded && follow_up.is_none() && error.is_none();
+            let until = *deadline.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(30));
+            tokio::select! {
+                biased;
+                Some(request) = input.recv(), if follow_up.is_none() => {
+                    slots.close();
+                    follow_up = Some(request);
+                }
+                Some((key, content)) = running.next() => {
+                    let index = pending.remove(&key).context("Missing running receipt")?;
+                    useful |= book.messages[index]["name"] != "speak";
+                    book.resolve(index, content)?;
+                    if !can_resume { deadline = None; }
+                }
+                _ = tokio::time::sleep_until(until), if can_resume => break,
+            }
+        }
+        if let Some(cut) = compact_at(&book.messages).filter(|_| pending.is_empty() && !yielded && follow_up.is_none() && error.is_none()) {
             emit(json!({"AgentStatus":{"text":"Remembering the conversation…"}}))?;
             let (msg, reported) = provider::complete(
-                tools.http,
+                http,
                 url,
                 key,
                 model,
@@ -311,19 +366,25 @@ pub async fn run_with_input(
             );
             book.compact(cut,json!({"role":"system","name":"compaction","content":String::from_utf16(&formatted)?}))?;
         }
-        follow_up = follow_up.or_else(|| input.try_recv().ok());
+        if pending.is_empty() { follow_up = follow_up.or_else(|| input.try_recv().ok()); }
         if follow_up.is_some() {
             let mut accepted = false;
             while let Some(request) = follow_up {
-                accepted |= accept_input(&mut book, &request, tools, state, &mut chat)?;
+                if let Some(value) = request["orientation"].as_str() { orientation = Some(value.to_owned()); }
+                let mut guard = serial.lock().await;
+                let (tools, chat) = &mut *guard;
+                accepted |= accept_input(&mut book, &request, tools, state, chat)?;
                 follow_up = input.try_recv().ok();
             }
+            slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
             if accepted {
                 continue;
             }
         }
+        if let Some(error) = error { return Err(error); }
+        if partial || !pending.is_empty() { continue; }
         if calls.is_empty() || yielded {
-            if !job || !tools.delegates.is_some_and(|tasks| tasks.pending()) {
+            if !job || !delegates.is_some_and(|tasks| tasks.pending()) {
                 emit(
                     json!({"TurnCompleted":{"status":"Completed","output":if yielded { "" } else { &text },"usage":usage}}),
                 )?;
