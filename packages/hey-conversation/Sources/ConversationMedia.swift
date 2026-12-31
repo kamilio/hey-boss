@@ -14,6 +14,38 @@ struct ConversationSlideState: Decodable, Equatable {
     var highlight: String?
     var point: String?
     var serial: Int
+    var highlightBox: Box?
+    var pointBox: Box?
+
+    struct Box: Decodable, Equatable {
+        var ref: String
+        var x: Double?
+        var y: Double?
+        var w: Double?
+        var h: Double?
+        var component: Int?
+
+        var webValue: [String: Any] {
+            let values: [String: Any?] = ["ref": "s1-e1", "x": x, "y": y, "w": w, "h": h, "component": component]
+            return values.compactMapValues { $0 }
+        }
+
+        func rect(in size: CGSize) -> CGRect? {
+            guard let x, let y, let w, let h, x.isFinite, y.isFinite, w.isFinite, h.isFinite, w > 0, h > 0 else { return nil }
+            return CGRect(x: x * size.width, y: y * size.height, width: w * size.width, height: h * size.height)
+        }
+    }
+
+    func webCue(for ref: String?) -> [String: Any] {
+        var cue: [String: Any] = ["clear": true]
+        if let box = highlightBox {
+            if box.ref == (ref ?? "s1-e1") { cue["highlightBox"] = box.webValue }
+        } else if ref == nil && highlight == "s1-e1" { cue["highlight"] = highlight }
+        if let box = pointBox {
+            if box.ref == (ref ?? "s1-e1") { cue["pointBox"] = box.webValue }
+        } else if ref == nil && point == "s1-e1" { cue["point"] = point }
+        return cue
+    }
 }
 
 struct ConversationMedia: View {
@@ -32,7 +64,7 @@ struct ConversationMedia: View {
                     Task { _ = try? await transport.api(["action": "slide", "chat": chat, "media": visual.id, "slide": index]) }
                 }
             } else {
-                ConversationMediaWeb(visual: visual, payload: payload, active: scenePhase == .active, retry: { retry += 1 })
+                ConversationMediaWeb(visual: visual, payload: payload, cue: slideState?.id == visual.id ? slideState : nil, active: scenePhase == .active, retry: { retry += 1 })
             }
         }
             .clipShape(RoundedRectangle(cornerRadius: 18))
@@ -58,8 +90,7 @@ private struct ConversationSlides: View {
     let navigate: (Int) -> Void
     @State private var deck: ConversationSlideDeck?
     @State private var index = 1
-    @State private var highlight: String?
-    @State private var point: String?
+    @State private var cue: ConversationSlideState?
     @State private var serial: Int?
     @State private var failed = false
     @State private var contentHeight: CGFloat = 540
@@ -75,13 +106,19 @@ private struct ConversationSlides: View {
                     VStack(alignment: .leading, spacing: 22) {
                         ForEach(Array(deck.slides[index - 1].enumerated()), id: \.offset) { offset, block in
                             let ref = "s\(index)-e\(offset + 1)"
-                            ConversationSlideBlock(block: block, assets: deck.assets, cover: deck.slides[index - 1].count == 1,
+                            ConversationSlideBlock(block: block, assets: deck.assets, cue: cue, ref: ref, cover: deck.slides[index - 1].count == 1,
                                                    mediaHeight: max(230, height * (deck.slides[index - 1].count <= 2 ? 0.7 : 0.5)))
                                 .padding(4)
-                                .background(highlight == ref ? Color.indigo.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
-                                .overlay { if highlight == ref { RoundedRectangle(cornerRadius: 8).stroke(Color.indigo.opacity(0.6), lineWidth: 2) } }
-                                .overlay(alignment: .leading) {
-                                    if point == ref { Image(systemName: "arrow.right.circle.fill").font(.system(size: 28)).foregroundStyle(.indigo).offset(x: -36) }
+                                .background(cue?.highlight == ref && cue?.highlightBox == nil ? Color(red: 238 / 255, green: 236 / 255, blue: 255 / 255) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                                .overlay { if cue?.highlight == ref && cue?.highlightBox == nil { RoundedRectangle(cornerRadius: 5).stroke(Color(red: 155 / 255, green: 148 / 255, blue: 235 / 255), lineWidth: 2).padding(-6).allowsHitTesting(false) } }
+                                .overlay(alignment: .topLeading) {
+                                    if cue?.point == ref && cue?.pointBox == nil {
+                                        Circle().fill(Color(red: 79 / 255, green: 70 / 255, blue: 206 / 255))
+                                            .frame(width: 12, height: 12)
+                                            .background { Circle().fill(Color(red: 79 / 255, green: 70 / 255, blue: 206 / 255).opacity(0.1)).padding(-5) }
+                                            .offset(x: -27, y: block.heading == 1 ? 22 : block.heading == 2 ? 18 : block.heading > 0 ? 15 : 13)
+                                            .allowsHitTesting(false).accessibilityHidden(true)
+                                    }
                                 }
                                 .accessibilityIdentifier(ref)
                         }
@@ -110,7 +147,7 @@ private struct ConversationSlides: View {
             } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
         }.padding(8)
             .task(id: payload?["slides"]) {
-                deck = nil; failed = false; serial = nil
+                deck = nil; failed = false; serial = nil; cue = nil
                 guard let encoded = payload?["slides"] else { return }
                 do {
                     guard let data = Data(base64Encoded: encoded) else { throw CocoaError(.fileReadCorruptFile) }
@@ -122,18 +159,22 @@ private struct ConversationSlides: View {
     }
 
     private func applyCue() {
-        guard let deck, let state, state.id == visual.id, state.serial != serial else { return }
+        guard let deck else { return }
+        guard let state, state.id == visual.id else { cue = nil; serial = nil; return }
+        guard state.serial != serial else { return }
         index = min(max(1, state.index), max(1, deck.slides.count))
-        highlight = state.highlight; point = state.point; serial = state.serial
+        cue = state; serial = state.serial
     }
     private func move(_ next: Int) {
-        index = next; highlight = nil; point = nil; navigate(next)
+        index = next; cue = nil; navigate(next)
     }
 }
 
 private struct ConversationSlideBlock: View {
     let block: ConversationSlideDeck.Block
     let assets: [String: String]
+    let cue: ConversationSlideState?
+    let ref: String
     let cover: Bool
     let mediaHeight: CGFloat
     @Environment(\.scenePhase) private var scenePhase
@@ -163,10 +204,33 @@ private struct ConversationSlideBlock: View {
                         let circuit = url.hasPrefix("data:application/x-falstad")
                         ConversationMediaWeb(visual: ConversationVisual(id: path, at: 0, title: part.text, kind: circuit ? "Falstad" : "SVG"),
                                              payload: circuit ? ["falstad": String(decoding: data, as: UTF8.self)] : ["svg": data.base64EncodedString()],
-                                             active: scenePhase == .active, retry: {})
+                                             cue: cue, ref: ref, active: scenePhase == .active, retry: {})
                             .frame(height: mediaHeight)
                     } else if let image = UIImage(data: data) {
-                        Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: mediaHeight).accessibilityLabel(part.text)
+                        Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: mediaHeight)
+                            .overlay {
+                                GeometryReader { geometry in
+                                    let scale = min(geometry.size.width / image.size.width, geometry.size.height / image.size.height)
+                                    let size = CGSize(width: image.size.width * scale, height: image.size.height * scale)
+                                    ZStack(alignment: .topLeading) {
+                                        if let box = cue?.highlightBox, box.ref == ref, let rect = box.rect(in: size) {
+                                            RoundedRectangle(cornerRadius: 5)
+                                                .fill(Color(red: 155 / 255, green: 148 / 255, blue: 235 / 255).opacity(0.1))
+                                                .overlay { RoundedRectangle(cornerRadius: 5).stroke(Color(red: 155 / 255, green: 148 / 255, blue: 235 / 255), lineWidth: 2).padding(-4) }
+                                                .frame(width: rect.width, height: rect.height)
+                                                .position(x: rect.midX, y: rect.midY)
+                                        }
+                                        if let box = cue?.pointBox, box.ref == ref, let rect = box.rect(in: size) {
+                                            Circle().fill(Color(red: 79 / 255, green: 70 / 255, blue: 206 / 255))
+                                                .frame(width: 12, height: 12)
+                                                .background { Circle().fill(Color(red: 79 / 255, green: 70 / 255, blue: 206 / 255).opacity(0.1)).padding(-5) }
+                                                .position(x: rect.minX - 8, y: rect.midY)
+                                        }
+                                    }.frame(width: size.width, height: size.height)
+                                        .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
+                                }.allowsHitTesting(false).accessibilityHidden(true)
+                            }
+                            .accessibilityLabel(part.text)
                     }
                 } else if part.image != nil {
                     Label(part.text.isEmpty ? "Image unavailable" : part.text, systemImage: "photo")
@@ -279,6 +343,8 @@ struct ConversationSlideDeck: Decodable {
 private struct ConversationMediaWeb: UIViewRepresentable {
     let visual: ConversationVisual
     let payload: [String: String]?
+    let cue: ConversationSlideState?
+    var ref: String?
     let active: Bool
     let retry: () -> Void
 
@@ -289,6 +355,8 @@ private struct ConversationMediaWeb: UIViewRepresentable {
         var renderedVisual: ConversationVisual?
         var renderedPayload: [String: String]?
         var renderedActive: Bool?
+        var renderedCue: ConversationSlideState?
+        var renderedRef: String?
 
         init(_ parent: ConversationMediaWeb) { self.parent = parent }
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -298,12 +366,18 @@ private struct ConversationMediaWeb: UIViewRepresentable {
         }
         func update() {
             guard ready, let web else { return }
-            if renderedVisual != parent.visual || renderedPayload != parent.payload {
+            let changedMedia = renderedVisual != parent.visual || renderedPayload != parent.payload
+            if changedMedia {
                 renderedVisual = parent.visual; renderedPayload = parent.payload
                 web.callAsyncJavaScript("window.media.show(visual, data)", arguments: [
                     "visual": ["id": parent.visual.id, "title": parent.visual.title, "kind": parent.visual.kind],
                     "data": parent.payload as Any? ?? NSNull()
                 ], in: nil, in: .page, completionHandler: nil)
+            }
+            if changedMedia || renderedCue != parent.cue || renderedRef != parent.ref {
+                renderedCue = parent.cue; renderedRef = parent.ref
+                web.callAsyncJavaScript("window.media.cue(cue)", arguments: ["cue": parent.cue?.webCue(for: parent.ref) ?? ["clear": true]],
+                                        in: nil, in: .page, completionHandler: nil)
             }
             if renderedActive != parent.active {
                 renderedActive = parent.active
@@ -316,7 +390,7 @@ private struct ConversationMediaWeb: UIViewRepresentable {
             decisionHandler(navigationAction.request.url == Bundle.main.url(forResource: "native-media", withExtension: "html") ? .allow : .cancel)
         }
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-            ready = false; renderedVisual = nil; renderedPayload = nil; renderedActive = nil
+            ready = false; renderedVisual = nil; renderedPayload = nil; renderedActive = nil; renderedCue = nil; renderedRef = nil
             webView.reload()
         }
     }
