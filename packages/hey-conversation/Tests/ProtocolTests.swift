@@ -2,6 +2,23 @@ import XCTest
 @testable import HeyConversation
 
 final class ProtocolTests: XCTestCase {
+    private var previousCache: Data?
+
+    override func setUpWithError() throws {
+        if FileManager.default.fileExists(atPath: SavedConversation.url.path) {
+            previousCache = try Data(contentsOf: SavedConversation.url)
+        }
+        // Each fixture reset replaces its chats; no test may inherit a deleted selection.
+        try SavedConversation().save()
+    }
+
+    override func tearDownWithError() throws {
+        if let previousCache { try previousCache.write(to: SavedConversation.url, options: .atomic) }
+        else if FileManager.default.fileExists(atPath: SavedConversation.url.path) {
+            try FileManager.default.removeItem(at: SavedConversation.url)
+        }
+    }
+
     @MainActor func testSocketAbortNeverLeaksTheSystemErrorIntoTheComposer() {
         let store = ConversationStore()
         let error = NSError(domain: NSPOSIXErrorDomain, code: 53)
@@ -460,7 +477,10 @@ final class ProtocolTests: XCTestCase {
         await store.removeQueued(pending.id, chat: pending.chat)
         XCTAssertEqual(store.saved.outbox.first?.id, pending.id, "Offline cancellation must not silently discard an uncertain server receipt")
         _ = try await fixture(["offline": false])
-        await store.refresh()
+        try await waitForConversation(store) {
+            store.connected && !store.saved.outbox.contains { $0.id == pending.id }
+                && store.snapshot?.queue?.contains { $0.id == pending.id } == true
+        }
         await store.removeQueued(pending.id, chat: pending.chat)
         XCTAssertTrue(store.saved.outbox.isEmpty)
         let saved = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
@@ -577,7 +597,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(relaunched.notice.isEmpty, relaunched.notice)
         XCTAssertTrue(relaunched.messages.contains { $0.text == "This confirmed message survives an offline launch." })
         _ = try await fixture(["offline": false])
-        await relaunched.refresh(); await relaunched.refresh()
+        try await waitForConversation(relaunched) { relaunched.saved.outbox.isEmpty }
         XCTAssertTrue(relaunched.saved.outbox.isEmpty)
         XCTAssertEqual(relaunched.messages.filter { $0.text == "Send when the connection returns." }.count, 1)
         await relaunched.select(nil)

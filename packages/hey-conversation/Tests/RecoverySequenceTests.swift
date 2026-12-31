@@ -264,14 +264,26 @@ final class RecoverySequenceTests: XCTestCase {
                     let item = try XCTUnwrap(store.saved.outbox.first { $0.text == text }, context)
                     submitted[item.id] = (chat, text); drafts[chat] = nil
                 case 2:
-                    _ = try await fixture(["offline": false, "lost": false, "delayedSend": false])
+                    _ = try await fixture(["offline": false, "lost": false, "lostQueued": false, "delayedSend": false])
                     await store.refresh()
+                    try await waitForConversation(store) { store.connected && store.snapshot?.chat == chat }
+                    let beforeLoss = try await fixture()
+                    let attempts = try XCTUnwrap(beforeLoss["sendAttempts"] as? Int)
                     _ = try await fixture(["lostQueued": true])
                     store.draft = text; drafts[chat] = text
                     await store.send()
                     let item = try XCTUnwrap(store.saved.outbox.first { $0.text == text }, context)
                     submitted[item.id] = (chat, text); drafts[chat] = nil
-                    try await waitForConversation(store) { !store.connected }
+                    var status = try await fixture()
+                    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+                    while (status["offline"] as? Bool != true || (status["sendAttempts"] as? Int ?? 0) <= attempts || store.connected),
+                          ContinuousClock.now < deadline {
+                        await store.refresh()
+                        try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+                    }
+                    XCTAssertEqual(status["offline"] as? Bool, true, context)
+                    XCTAssertGreaterThan(status["sendAttempts"] as? Int ?? 0, attempts, "The lost-reply injection must be consumed before the next operation. \(context)")
+                    XCTAssertFalse(store.connected, context)
                 case 3:
                     _ = try await fixture(["offline": false, "lost": true, "delayedSend": true])
                     await store.refresh()
@@ -296,11 +308,17 @@ final class RecoverySequenceTests: XCTestCase {
                     await store.resumeQueue()
                     _ = try await fixture(["holdQueue": true, "queuePaused": true])
                 case 7:
-                    _ = try await fixture(["offline": false])
+                    _ = try await fixture(["offline": false, "lost": false, "lostQueued": false, "delayedSend": false])
                     await store.refresh()
+                    try await waitForConversation(store) {
+                        store.connected && store.snapshot?.chat == chat && !store.saved.outbox.contains { $0.chat == chat }
+                    }
                     if let item = store.snapshot?.queue?.randomElement(using: &random) {
                         XCTAssertNotNil(submitted[item.id], context)
                         await store.removeQueued(item.id, chat: chat)
+                        let status = try await fixture()
+                        XCTAssertEqual((status["cancelRequests"] as? [[String: String]])?.last, ["chat": chat, "message": item.id], context)
+                        XCTAssertFalse((status["queued"] as? [[String: Any]])?.contains { $0["id"] as? String == item.id } ?? true, context)
                         XCTAssertFalse(store.snapshot?.queue?.contains { $0.id == item.id } ?? false, context)
                         removed.insert(item.id)
                     }
