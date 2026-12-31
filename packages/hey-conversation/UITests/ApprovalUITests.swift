@@ -31,6 +31,27 @@ extension ConversationUITests {
     @MainActor func testLongApprovalFlow() throws { try longApprovalFlow(largeText: false) }
     @MainActor func testLongApprovalLargeTextFlow() throws { try longApprovalFlow(largeText: true) }
 
+    @MainActor func testApprovalInterruptsManualMediaAndRestoresReading() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        defer { try? control(["longApproval": false]); app.terminate() }
+        _ = try pairFixture()
+        try control(["mediaContent": true])
+        let card = app.buttons["Show media: Mermaid example"]
+        XCTAssertTrue(card.waitForExistence(timeout: 10))
+        card.tap()
+        XCTAssertTrue(app.webViews.buttons["Show whole diagram"].waitForExistence(timeout: 10))
+        _ = try approvalFixture(["longApproval": true])
+        XCTAssertTrue(app.buttons["Allow once"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.webViews.firstMatch.waitForNonExistence(timeout: 5))
+        approvalControlsRemainAccessible()
+        shot("approval-media-decision")
+        app.buttons["Decline"].tap()
+        XCTAssertTrue(app.webViews.buttons["Show whole diagram"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.webViews.buttons["Show whole diagram"].isHittable)
+        shot("approval-media-reading-restored")
+    }
+
     @MainActor func testApprovalArrivingDuringTypingAndVoiceFlow() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
