@@ -545,10 +545,10 @@ struct ConversationView: View {
         let layout = dynamicTypeSize >= .accessibility3 && verticalSizeClass != .compact ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
         return layout {
             Button { Task { await store.action("mute") } } label: {
-                Text(store.snapshot?.muted == true ? "Unmute" : "Mute")
+                Text(store.microphoneMuted ? "Unmute" : "Mute")
                     .fixedSize().padding(.horizontal, 16).frame(minWidth: 88, minHeight: 44)
                     .background(ConversationColors.accentSoft, in: Capsule())
-            }.accessibilityLabel(store.snapshot?.muted == true ? "Unmute microphone" : "Mute microphone")
+            }.accessibilityLabel(store.microphoneMuted ? "Unmute microphone" : "Mute microphone")
                 .accessibilityIdentifier("muteVoice")
             Button { store.endVoice() } label: {
                 Text("End").fixedSize().padding(.horizontal, 16).frame(minWidth: 80, minHeight: 44)
@@ -741,7 +741,7 @@ private struct ConversationButtonStyle: ButtonStyle {
 
 private struct VoiceIndicator: View {
     var store: ConversationStore
-    private var capturing: Bool { store.captureRunning && store.snapshot?.muted != true }
+    private var capturing: Bool { store.captureRunning && !store.microphoneMuted }
     private var title: String {
         if store.playbackRunning { return "Speaking" }
         if store.voiceOn, ["decoding", "thinking"].contains(store.snapshot?.voice.phase ?? "") { return "Processing" }
