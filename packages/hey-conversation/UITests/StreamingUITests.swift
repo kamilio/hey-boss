@@ -14,7 +14,7 @@ extension ConversationUITests {
         // The first word is 43 pt wide at the app's regular body size.
         let selectedWord = reply.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 20, dy: 10))
         selectedWord.press(forDuration: 1)
-        let copy = app.menuItems["Copy"].exists ? app.menuItems["Copy"] : app.buttons["Copy"]
+        let copy = app.descendants(matching: .any).matching(identifier: "Copy").firstMatch
         XCTAssertTrue(copy.waitForExistence(timeout: 5))
         shot("streaming-03-selected-before-update")
 

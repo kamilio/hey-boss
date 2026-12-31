@@ -15,7 +15,7 @@ extension ConversationUITests {
         XCTAssertTrue((reply.value as? String)?.contains("| Option | State |") == true,
                       "The pending table header must initially belong to the same text block.")
         reply.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 20, dy: 10)).press(forDuration: 1)
-        let copy = app.menuItems["Copy"].exists ? app.menuItems["Copy"] : app.buttons["Copy"]
+        let copy = app.descendants(matching: .any).matching(identifier: "Copy").firstMatch
         XCTAssertTrue(copy.waitForExistence(timeout: 5))
         shot("streaming-table-03-selected-before-delimiter")
 
@@ -30,7 +30,7 @@ extension ConversationUITests {
 
         let composer = messageField
         composer.tap(); composer.press(forDuration: 1)
-        let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
+        let paste = app.descendants(matching: .any).matching(identifier: "Paste").firstMatch
         XCTAssertTrue(paste.waitForExistence(timeout: 5))
         paste.tap()
         XCTAssertEqual(composer.value as? String, "Ready", "Copy must retain exactly the original selected word.")

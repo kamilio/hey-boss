@@ -143,7 +143,7 @@ final class ConversationUITests: XCTestCase {
             throw NSError(domain: "ConversationUITests.Keyboard", code: 1, userInfo: [NSLocalizedDescriptionKey: "Pairing field did not clear the keyboard."])
         }
         field.press(forDuration: 1)
-        let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
+        let paste = app.descendants(matching: .any).matching(identifier: "Paste").firstMatch
         XCTAssertTrue(paste.waitForExistence(timeout: 5))
         paste.tap()
         let allowPaste = app.buttons["Allow Paste"]
@@ -504,13 +504,13 @@ final class ConversationUITests: XCTestCase {
         shot("04-table-trailing-columns")
         table.swipeRight()
         cell("Ready").press(forDuration: 1)
-        let copy = app.menuItems["Copy"].exists ? app.menuItems["Copy"] : app.buttons["Copy"]
+        let copy = app.descendants(matching: .any).matching(identifier: "Copy").firstMatch
         XCTAssertTrue(copy.waitForExistence(timeout: 5))
         shot("05-table-selection-menu")
         copy.tap()
         let composer = messageField
         composer.tap(); composer.press(forDuration: 1)
-        let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
+        let paste = app.descendants(matching: .any).matching(identifier: "Paste").firstMatch
         XCTAssertTrue(paste.waitForExistence(timeout: 5))
         paste.tap()
         XCTAssertEqual(composer.value as? String, "Ready")
@@ -624,7 +624,7 @@ final class ConversationUITests: XCTestCase {
         let field = app.secureTextFields["connectionProfile"]
         field.tap(); field.press(forDuration: 1)
         shot("03-paste-menu")
-        let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
+        let paste = app.descendants(matching: .any).matching(identifier: "Paste").firstMatch
         XCTAssertTrue(paste.waitForExistence(timeout: 5))
         paste.tap()
         let allowPaste = app.buttons["Allow Paste"]
