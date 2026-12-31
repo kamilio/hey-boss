@@ -146,7 +146,7 @@ final class ConversationUITests: XCTestCase {
         return try XCTUnwrap(profile)
     }
     @MainActor func pairFixture() throws -> String {
-        try control(["reset": true])
+        try control(["reset": true, "silentPlayback": true])
         app.launch()
         // A previous run may have retained its Keychain connection.
         if app.buttons["Connection settings"].waitForExistence(timeout: 3) {
@@ -473,6 +473,10 @@ final class ConversationUITests: XCTestCase {
         let voiceTitle = app.descendants(matching: .any).matching(identifier: "voiceTitle").firstMatch
         XCTAssertTrue(voiceTitle.isHittable)
         XCTAssertEqual(voiceTitle.label, "Preparing reply", "Server speaking alone must not claim that audio is playing.")
+        try control(["silentPlayback": false])
+        let speaking = app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Speaking")).firstMatch
+        XCTAssertTrue(speaking.waitForExistence(timeout: 10), "Speaking must reflect local audio playback.")
+        shot("03-local-reply-playback")
         XCTAssertGreaterThanOrEqual(voiceTitle.frame.minX, app.frame.minX)
         XCTAssertLessThanOrEqual(voiceTitle.frame.maxX, app.frame.maxX, "The voice activity symbol must remain fully visible.")
         XCTAssertFalse(app.buttons["Send message"].exists)
@@ -481,6 +485,9 @@ final class ConversationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Stop reply"].isHittable)
         app.buttons["Unmute microphone"].tap()
         XCTAssertTrue(app.buttons["Mute microphone"].waitForExistence(timeout: 5))
+        try control(["silentPlayback": true])
+        let prepared = app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Preparing reply")).firstMatch
+        XCTAssertTrue(prepared.waitForExistence(timeout: 5), "Stopping local playback must clear Speaking even while the server still says speaking.")
         app.buttons["Stop reply"].tap()
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Listening")).firstMatch.waitForExistence(timeout: 10))
         XCTAssertFalse(app.buttons["Stop reply"].exists)
