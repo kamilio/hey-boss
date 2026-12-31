@@ -38,6 +38,6 @@ Requires Xcode and Rust targets `aarch64-apple-darwin`, `aarch64-apple-ios`, and
 assets/conversation-native/diagrams/apple/build.sh
 ```
 
-The build uses the standalone `../Cargo.toml` and the checkout's `.apple-target` Cargo directory. It creates `.build/ConversationDiagrams.zip` only after Swift smoke tests run on macOS and compile/link for iPhone and Simulator. The tests render real diagrams, validate SVG XML, and exercise rendering errors. The runnable example is also compiled and executed on macOS. Mobile checks do not run on a device or Simulator. Run `check.sh` to repeat these checks against the existing XCFramework.
+The build uses rustup's Cargo, the standalone `../Cargo.toml` with `--locked`, and `CARGO_TARGET_DIR` (default: the checkout's `.apple-target`). It creates `.build/ConversationDiagrams.zip` only after Swift smoke tests run on macOS and compile/link for iPhone and Simulator. The tests render real diagrams, validate SVG XML, and exercise rendering errors. The runnable example is also compiled and executed on macOS. Mobile checks do not run on a device or Simulator. Run `check.sh` to repeat these checks against the existing XCFramework.
 
 The C header documents buffer ownership. Swift uses `Data(bytesNoCopy:deallocator:)` to pass the Rust allocation directly to the caller; it does not keep input pointers beyond the render call.

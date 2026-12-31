@@ -4,13 +4,14 @@ set -euo pipefail
 apple="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$apple/../../../.." && pwd)"
 cd "$root"
-export CARGO_TARGET_DIR="$root/.apple-target"
+export PATH="$HOME/.cargo/bin:$PATH"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/.apple-target}"
 export MACOSX_DEPLOYMENT_TARGET=15.0
 export IPHONEOS_DEPLOYMENT_TARGET=18.0
 
-cargo build --manifest-path "$apple/../Cargo.toml" --release --lib --target aarch64-apple-darwin
-cargo build --manifest-path "$apple/../Cargo.toml" --release --lib --target aarch64-apple-ios
-cargo build --manifest-path "$apple/../Cargo.toml" --release --lib --target aarch64-apple-ios-sim
+cargo build --manifest-path "$apple/../Cargo.toml" --locked --release --lib --target aarch64-apple-darwin
+cargo build --manifest-path "$apple/../Cargo.toml" --locked --release --lib --target aarch64-apple-ios
+cargo build --manifest-path "$apple/../Cargo.toml" --locked --release --lib --target aarch64-apple-ios-sim
 
 sdk="$apple/.build/ConversationDiagrams"
 mkdir -p "$sdk"
