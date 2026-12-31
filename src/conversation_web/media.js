@@ -26,7 +26,7 @@ window.HeyBossMedia = {
       if(image.width>image.height)stage.scrollTop=(stage.scrollHeight-stage.clientHeight)/2;
       else stage.scrollLeft=(stage.scrollWidth-stage.clientWidth)/2;
     }
-    image.onload=()=>{get('presentationLoading').hidden=true;layout();readingOrigin();};
+    image.onload=()=>{dimensions??={width:image.naturalWidth,height:image.naturalHeight};get('presentationLoading').hidden=true;layout();readingOrigin();};
     image.onerror=failed;
     get('presentationFit').onclick=()=>{
       fit=!fit;zoom=1;layout();readingOrigin();
@@ -87,6 +87,7 @@ window.HeyBossMedia = {
           if(!url){failed();return;}
           if(image.getAttribute('src')!==url){
             dimensions=null;
+            image.style.width=image.style.height='';
             const svg=data.svg || (url.startsWith('data:image/svg+xml;base64,')?url.slice(26):null);
             if(svg) {
               try {

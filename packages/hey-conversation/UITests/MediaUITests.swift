@@ -109,6 +109,7 @@ extension ConversationUITests {
                 app.webViews.firstMatch.pinch(withScale: 0.5, velocity: -1)
                 shot("media-pinch-out")
                 app.webViews.firstMatch.pinch(withScale: 2, velocity: 1)
+                XCTAssertLessThanOrEqual(app.webViews.images["Mermaid example"].frame.width, 960 * 6 + 1, "Zoom must remain bounded by the fixture's original drawing dimensions.")
                 shot("media-pinch-in")
                 app.webViews.firstMatch.swipeLeft()
                 shot("media-pan-right")
