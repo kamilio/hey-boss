@@ -91,16 +91,66 @@ final class VoiceLifecycleTests: XCTestCase {
             XCTAssertEqual(store.snapshot?.muted, true, "Server readiness must not override intentional mute.")
             let muted = try await fixture()
             XCTAssertEqual(muted["inputBytes"] as? Int, 0)
-            await store.action("mute")
+            _ = try await fixture(["delayedMute": true])
+            let unmuting = Task { await store.action("mute") }
+            deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while store.microphoneMuted, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            try await Task.sleep(for: .milliseconds(150))
+            let first = try microphone.take()
+            XCTAssertFalse(first.0.isEmpty, "Unmute must capture the first words while its acknowledgement is held.")
+            let waiting = try await fixture()
+            XCTAssertEqual(waiting["inputBytes"] as? Int, 0, "An unconfirmed server mute must not discard the new capture.")
+            XCTAssertEqual(try microphone.take().0, first.0)
+            await unmuting.value
             deadline = ContinuousClock.now.advanced(by: .seconds(3))
             var status = try await fixture()
             while (status["inputBytes"] as? Int ?? 0) == 0, ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
             }
             XCTAssertGreaterThan(status["inputBytes"] as? Int ?? 0, 0)
+            XCTAssertEqual(status["firstInput"] as? String, first.0.base64EncodedString())
+            XCTAssertEqual(status["inputMismatches"] as? Int, 0)
             XCTAssertEqual(store.snapshot?.muted, false)
         } catch {
             _ = try? await fixture(["pendingStart": false])
+            await store.disconnect(); throw error
+        }
+        await store.disconnect()
+    }
+
+    @MainActor func testNewChatCanCaptureAndMuteBeforeItsFirstSnapshot() async throws {
+        _ = try await fixture(["reset": true])
+        let profile = try await fixtureProfile()
+        let store = ConversationStore()
+        await store.disconnect(); await store.connect(profile); store.foreground(false)
+        _ = try await fixture(["deferLifecycle": true])
+        do {
+            await store.select(nil)
+            let chat = try XCTUnwrap(store.saved.chat)
+            XCTAssertNil(store.snapshot)
+            store.startVoice()
+            await store.action("mute")
+            XCTAssertTrue(store.microphoneMuted, "Mute must work before any server snapshot or audio object exists.")
+            var deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while !store.captureRunning, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(store.captureRunning)
+            XCTAssertTrue(store.voiceStarting)
+            XCTAssertNil(store.snapshot)
+            let microphone = try XCTUnwrap(store.microphone)
+            XCTAssertTrue(try microphone.take().0.isEmpty)
+            _ = try await fixture(["releaseActions": true])
+            deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while !store.voiceOn || store.snapshot == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            XCTAssertTrue(store.microphoneMuted)
+            XCTAssertEqual(store.snapshot?.chat, chat)
+            XCTAssertEqual(store.snapshot?.muted, true)
+            XCTAssertEqual(store.saved.chat, chat)
+            let status = try await fixture()
+            XCTAssertEqual(status["inputBytes"] as? Int, 0)
+            XCTAssertEqual(store.saved.pendingChats, [])
+        } catch {
+            _ = try? await fixture(["releaseActions": true])
             await store.disconnect(); throw error
         }
         await store.disconnect()
