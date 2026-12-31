@@ -69,6 +69,8 @@ extension ConversationUITests {
                     XCTAssertFalse(app.staticTexts["Connecting…"].exists)
                     shot("replay-\(index)-media-\(end)")
                     if app.webViews.buttons["Show whole diagram"].exists {
+                        app.webViews.firstMatch.swipeUp()
+                        shot("replay-\(index)-pan-\(end)")
                         app.webViews.buttons["Show whole diagram"].tap()
                         shot("replay-\(index)-overview-\(end)")
                     }
@@ -103,6 +105,10 @@ extension ConversationUITests {
                 shot("media-pinch-out")
                 app.webViews.firstMatch.pinch(withScale: 2, velocity: 1)
                 shot("media-pinch-in")
+                app.webViews.firstMatch.swipeLeft()
+                shot("media-pan-right")
+                app.webViews.firstMatch.swipeRight()
+                shot("media-pan-left")
             }
         }
         XCUIDevice.shared.orientation = .landscapeLeft
