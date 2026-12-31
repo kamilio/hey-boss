@@ -579,7 +579,8 @@ struct ConversationView: View {
             }.listStyle(.sidebar).scrollContentBackground(.hidden)
                 .contentMargins(.top, 8, for: .scrollContent).clipped()
                 .refreshable { await store.history() }
-        }.font(.body).tint(ConversationColors.accent).accessibilityIdentifier("chatDrawer")
+        }.font(.body).tint(ConversationColors.accent)
+            .accessibilityElement(children: .contain).accessibilityIdentifier("chatDrawer")
     }
 
     private func icon(_ label: String, _ symbol: String, action: @escaping () -> Void) -> some View {

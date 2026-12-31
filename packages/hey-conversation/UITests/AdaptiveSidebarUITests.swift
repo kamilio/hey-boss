@@ -17,6 +17,7 @@ extension ConversationUITests {
             XCTAssertTrue(first.waitForExistence(timeout: 5))
             let close = app.buttons["Done"]
             let drawer = app.descendants(matching: .any).matching(identifier: "chatDrawer").firstMatch
+            XCTAssertGreaterThan(drawer.frame.width, app.frame.width / 2)
             XCTAssertLessThanOrEqual(drawer.frame.maxX, app.frame.maxX - 44, "Chats must open from the side with the conversation still exposed.")
             XCTAssertTrue(close.exists)
             XCTAssertTrue(close.isHittable)
