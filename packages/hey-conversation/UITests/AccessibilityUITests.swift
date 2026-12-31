@@ -107,7 +107,7 @@ extension ConversationUITests {
         for _ in 0..<3 where !disconnect.isHittable { app.swipeUp() }
         XCTAssertTrue(disconnect.isHittable)
         disconnect.tap()
-        let alert = app.sheets.firstMatch
+        let alert = app.alerts["Disconnect?"]
         XCTAssertTrue(alert.waitForExistence(timeout: 5))
         let body = alert.staticTexts["This removes the saved connection and unsent messages from this iPhone."]
         XCTAssertTrue(body.exists)
@@ -145,7 +145,7 @@ extension ConversationUITests {
         for _ in 0..<4 where !disconnect.isHittable { app.swipeUp() }
         XCTAssertTrue(disconnect.isHittable)
         disconnect.tap()
-        let alert = app.sheets.firstMatch
+        let alert = app.alerts["Disconnect?"]
         XCTAssertTrue(alert.waitForExistence(timeout: 5))
         let title = alert.staticTexts["Disconnect?"]
         let confirm = alert.buttons["Disconnect"]
@@ -156,9 +156,15 @@ extension ConversationUITests {
         XCTAssertTrue(body.exists)
         XCTAssertTrue(confirm.isHittable)
         XCTAssertTrue(cancel.isHittable)
+        XCTAssertEqual(confirm.label, "Disconnect")
+        XCTAssertEqual(cancel.label, "Cancel")
         for action in [confirm, cancel] {
+            XCTAssertGreaterThanOrEqual(action.frame.height, 44)
+            XCTAssertTrue(alert.frame.intersection(app.frame).contains(action.frame),
+                          "Each complete native action must fit in the visible alert.")
             XCTAssertFalse(title.frame.intersects(action.frame), "The alert title must not overlap either action.")
         }
+        XCTAssertFalse(confirm.frame.intersects(cancel.frame))
         XCTAssertGreaterThan(body.frame.height, 0)
         var startVisible = false, endVisible = false
         let scroll = alert.scrollViews.firstMatch
@@ -177,6 +183,12 @@ extension ConversationUITests {
         shot("disconnect-large-landscape-04-scrolled-alert")
         XCTAssertTrue(startVisible, "The beginning of the warning must be readable above the actions.")
         XCTAssertTrue(endVisible, "Native scrolling must reveal the end of the warning above the actions.")
+        try app.performAccessibilityAudit(for: .textClipped) { issue in
+            guard let element = issue.element else { return false }
+            // The warning scrolls; the two action labels must fit without clipped glyphs.
+            return !["Disconnect", "Cancel"].contains(element.label) &&
+                ![confirm, cancel].contains { $0.frame.intersects(element.frame) }
+        }
         cancel.tap()
         XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
         app.buttons["Done"].tap()

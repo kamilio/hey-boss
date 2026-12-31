@@ -653,7 +653,7 @@ struct ConversationView: View {
             }.font(.system(size: messageSize)).scrollContentBackground(.hidden).background(ConversationColors.background)
                 .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showSettings = false } } }
-                .confirmationDialog("Disconnect?", isPresented: $forget, titleVisibility: .visible) {
+                .alert("Disconnect?", isPresented: $forget) {
                     Button("Cancel", role: .cancel) { }
                     Button("Disconnect", role: .destructive) { Task { await store.disconnect() } }
                 } message: { Text("This removes the saved connection and unsent messages from this iPhone.") }
