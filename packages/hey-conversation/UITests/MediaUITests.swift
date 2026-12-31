@@ -1,6 +1,29 @@
 import XCTest
 
 extension ConversationUITests {
+    @MainActor func testNativeSlidesNavigationAndCues() throws {
+        continueAfterFailure = false
+        _ = try pairFixture()
+        defer { app.terminate() }
+        try control(["slidesContent": true])
+        let card = app.buttons["Show media: Slides example"]
+        XCTAssertTrue(card.waitForExistence(timeout: 10)); card.tap()
+        let position = app.staticTexts["slidePosition"]
+        XCTAssertTrue(position.waitForExistence(timeout: 10))
+        XCTAssertEqual(position.label, "1 / 2")
+        XCTAssertFalse(app.webViews.firstMatch.exists, "Slide text and layout must render natively.")
+        app.buttons["Next slide"].tap()
+        XCTAssertEqual(position.label, "2 / 2")
+        shot("slides-native-second")
+        try control(["slideCue": ["id": "slides", "index": 1, "highlight": "s1-e2", "point": "s1-e3", "serial": 10]])
+        let changed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in position.label == "1 / 2" }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 10), .completed)
+        shot("slides-native-cue")
+        try control(["slideCue": NSNull()])
+        let hidden = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !position.exists }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 10), .completed)
+    }
+
     @MainActor func testMediaReadingWithLargeText() throws {
         continueAfterFailure = false
         app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]

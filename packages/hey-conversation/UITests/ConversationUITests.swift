@@ -92,7 +92,7 @@ final class ConversationUITests: XCTestCase {
         // Keep each checkpoint visible in the requested 3 fps recording review.
         Thread.sleep(forTimeInterval: 0.75)
     }
-    func control(_ value: [String: Bool]) throws {
+    func control(_ value: [String: Any]) throws {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
         request.httpMethod = "POST"; request.httpBody = try JSONSerialization.data(withJSONObject: value)
         let done = expectation(description: "Fixture control")

@@ -194,6 +194,9 @@ async function handler(req,res) {
     else complete(false);
   };
   switch(p.action) {
+    case 'slide':
+      if(chat.slideState?.id!==p.media || !Number.isInteger(p.slide) || p.slide<1 || p.slide>2)return reply({status:'error',error:'Invalid slide.'});
+      chat.slideState={id:p.media,index:p.slide,serial:chat.slideState.serial+1};return reply({});
     case 'image':return reply(chat.media?.[p.media]??mediaReply(chat,p.media));
     case 'allow':case 'decline':
       if(!approval||p.text!==approval.id)return json({status:'error',error:'This approval has ended.'});
@@ -212,6 +215,7 @@ async function handler(req,res) {
       });
       const state={chat:mismatchedChat?"22222222-2222-4222-8222-222222222222":chat.id,revision,probe:p.probe,mine:session===p.session,voice:{phase:session?'listening':'idle',message:session?'Listening':'Voice off'},...(p.revision===revision?{}:{messages,heading:chat.title,hint:'Start voice or type a message.',placeholder:'Message Hey Boss…'}),muted,paused,canPause:!!session,canSend:true,...(missingQueuedSend?{}:{queuedSend:true}),serverQueue:!missingQueuedSend,queuePaused,canSelectModel:!session,model:'default',models:[{id:'default',name:'Hey Boss'}],start,end,queue:chat.queue||[]};
       state.approval=approval;
+      state.slideState=chat.slideState;
       if(p.revision!==revision)state.visuals=(chat.visuals||[]).filter(visual=>visual.at>=start&&visual.at<=end);
       if(p.revision!==revision)state.tools=(chat.tools||[]).filter(tool=>tool.at>=start&&tool.at<=end);
       if(replyControls&&session)Object.assign(state,{voice:{phase:'speaking',message:'Speaking',interrupt:true},canCancel:true,turn:'fixture-turn',interruptLabel:'Speak now'});

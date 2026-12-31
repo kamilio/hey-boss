@@ -31,6 +31,7 @@ struct Snapshot: Decodable {
     var revision: Int
     var messages: [Message]?
     var visuals: [ConversationVisual]?
+    var slideState: ConversationSlideState?
     var heading: String?
     var hint: String?
     var placeholder: String?

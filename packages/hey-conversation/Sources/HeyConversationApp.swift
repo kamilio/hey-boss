@@ -130,6 +130,9 @@ struct ConversationView: View {
         .sheet(isPresented: $store.showSettings) { settings }
         .onChange(of: wide) { _, wide in if wide { store.showChats = false } }
         .onChange(of: store.snapshot?.visuals?.last?.id) { _, _ in selectedVisual = nil }
+        .onChange(of: store.snapshot?.slideState) { previous, next in
+            if next != nil || selectedVisual == previous?.id { selectedVisual = nil }
+        }
         .onChange(of: voiceActive) { _, active in if active { minimizedVoice = false } }
         .quickLookPreview($previewURL)
         .onChange(of: previewURL) { oldURL, _ in
@@ -431,7 +434,9 @@ struct ConversationView: View {
 
     private var voicePresentation: some View {
         let visuals = store.snapshot?.visuals ?? []
-        let visual = visuals.first { $0.id == selectedVisual } ?? visuals.last
+        let visual = visuals.first { $0.id == selectedVisual }
+            ?? visuals.first { $0.id == store.snapshot?.slideState?.id }
+            ?? visuals.last.flatMap { $0.kind == "Slides" ? nil : $0 }
         let reply = store.messages.last?.speaker == "You" ? nil : store.messages.last(where: { $0.speaker == "Hey Boss" || $0.speaker == "Codex" })?.text
         let start = store.messages.last(where: { $0.speaker == "You" }).map { $0.id + 1 } ?? store.snapshot?.start ?? 0
         let tools = (store.snapshot?.tools ?? []).filter { $0.at >= start }
@@ -449,7 +454,7 @@ struct ConversationView: View {
                 let layout = horizontal ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))
                 layout {
                     if let visual, let chat = store.saved.chat, let transport = store.transport {
-                        ConversationMedia(visual: visual, chat: chat, transport: transport)
+                        ConversationMedia(visual: visual, slideState: store.snapshot?.slideState, chat: chat, transport: transport)
                             .id(chat + "/" + visual.id)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }

@@ -2,11 +2,43 @@ import XCTest
 @testable import HeyConversation
 
 final class MediaTests: XCTestCase {
-    private func fixture(_ fields: [String: Bool]) async throws {
+    private func fixture(_ fields: [String: Any]) async throws {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
         request.httpMethod = "POST"; request.httpBody = try JSONSerialization.data(withJSONObject: fields)
         let (_, response) = try await URLSession.shared.data(for: request)
         XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+    }
+
+    func testSlideBlocksKeepReferencesAcrossNotesAndFences() throws {
+        let markdown = "# Heading\n\nParagraph **bold**\n\n- First\n  - Nested\n- Second\n\n```text\n---\n# Still code\n```\n\nNotes:\nHidden\n---\n# Next\n\n![Diagram](diagram.svg)"
+        let data = try JSONSerialization.data(withJSONObject: ["markdown": markdown, "assets": ["diagram.svg": "data:image/svg+xml;base64,PHN2Zy8+"]])
+        let deck = try JSONDecoder().decode(ConversationSlideDeck.self, from: data)
+        XCTAssertEqual(deck.slides.map(\.count), [5, 2])
+        XCTAssertEqual(deck.slides[0][0].heading, 1)
+        XCTAssertEqual(deck.slides[0][4].text, "---\n# Still code")
+        XCTAssertTrue(deck.slides[0][4].code)
+        XCTAssertEqual(deck.slides[1][1].parts.first?.image, "diagram.svg")
+    }
+
+    @MainActor func testSlidesCuesArriveWithoutTranscriptRevisionAndDisappearWhenHidden() async throws {
+        try await fixture(["reset": true, "slidesContent": true])
+        let store = ConversationStore()
+        await store.disconnect(); await store.connect(try await fixtureProfile()); store.foreground(false)
+        defer { store.transport?.close() }
+        XCTAssertEqual(store.snapshot?.slideState?.index, 1)
+        let payload = try await store.call("image", ["media": "slides"])
+        XCTAssertNotNil(payload["slides"])
+        _ = try await store.call("slide", ["media": "slides", "slide": 2])
+        await store.refresh()
+        XCTAssertNil(store.snapshot?.messages)
+        XCTAssertEqual(store.snapshot?.slideState?.index, 2)
+        XCTAssertEqual(store.snapshot?.slideState?.serial, 2)
+        await store.refresh()
+        XCTAssertEqual(store.snapshot?.slideState?.serial, 2)
+        try await fixture(["slideCue": NSNull()])
+        await store.refresh()
+        XCTAssertNil(store.snapshot?.slideState)
+        await store.disconnect()
     }
 
     @MainActor func testMediaSurvivesUnchangedPollsAndStaysInItsChat() async throws {
