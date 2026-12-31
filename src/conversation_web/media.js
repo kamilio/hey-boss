@@ -5,10 +5,10 @@ window.HeyBossMedia = {
     root.innerHTML = `<div class="bar"><div><span id="presentationKind"></span><h2 id="presentationTitle"></h2></div><button class="button" id="presentationFit">Fit</button><button class="icon-button" id="hidePresentationMedia" aria-label="Hide media" title="Hide media">×</button></div>
       <div id="presentationStage" tabindex="0" aria-label="Diagram"><div id="presentationPaper"><img id="presentationImage" alt=""><span id="presentationLoading" role="status">Loading media…</span><button class="button" id="presentationRetry" hidden>Media unavailable · retry</button></div></div>`;
     const get=id=>root.querySelector('#'+id), image=get('presentationImage'), stage=get('presentationStage');
-    let visual, fit=false, circuit, active=true, source, zoom=1;
+    let visual, fit=false, circuit, active=true, source, dimensions, zoom=1;
     function layout() {
       if(!image.naturalWidth || image.hidden || !stage.clientHeight)return;
-      const size=visual?.kind==='Mermaid'?1.4:1, width=image.naturalWidth*size, height=image.naturalHeight*size;
+      const size=visual?.kind==='Mermaid'?1.4:1, width=(dimensions?.width || image.naturalWidth)*size, height=(dimensions?.height || image.naturalHeight)*size;
       const scale=Math.max(0,Math.min(1,(stage.clientWidth-24)/width,(stage.clientHeight-24)/height));
       // A tall diagram opens at reading width instead of shrinking every label to fit its height.
       const reading=Math.min(1,Math.max(1/size,(stage.clientWidth-24)/width));
@@ -20,10 +20,16 @@ window.HeyBossMedia = {
       image.style.height=height*actual+'px';
     }
     function failed() { get('presentationLoading').hidden=true;get('presentationRetry').hidden=false; }
-    image.onload=()=>{get('presentationLoading').hidden=true;layout();};
+    function readingOrigin() {
+      stage.scrollTop=stage.scrollLeft=0;
+      if(fit)return;
+      if(image.width>image.height)stage.scrollTop=(stage.scrollHeight-stage.clientHeight)/2;
+      else stage.scrollLeft=(stage.scrollWidth-stage.clientWidth)/2;
+    }
+    image.onload=()=>{get('presentationLoading').hidden=true;layout();readingOrigin();};
     image.onerror=failed;
     get('presentationFit').onclick=()=>{
-      fit=!fit;zoom=1;layout();stage.scrollTop=stage.scrollLeft=0;
+      fit=!fit;zoom=1;layout();readingOrigin();
     };
     function magnify(factor, x, y) {
       const oldWidth=image.getBoundingClientRect().width;
@@ -53,7 +59,7 @@ window.HeyBossMedia = {
     get('hidePresentationMedia').onclick=()=>hide?.();
     const observer=new ResizeObserver(()=>requestAnimationFrame(layout));observer.observe(stage);
     function clear() {
-      circuit?.dispose();circuit=null;source=null;get('presentationCircuit')?.remove();
+      circuit?.dispose();circuit=null;source=null;dimensions=null;get('presentationCircuit')?.remove();
       image.removeAttribute('src');image.hidden=false;image.style.width=image.style.height='';
       get('presentationPaper').hidden=false;
       get('presentationLoading').hidden=true;get('presentationRetry').hidden=true;get('presentationFit').hidden=true;
@@ -78,7 +84,14 @@ window.HeyBossMedia = {
         } else {
           const url=data.src || (data.svg?'data:image/svg+xml;base64,'+data.svg:data.png?'data:image/png;base64,'+data.png:null);
           if(!url){failed();return;}
-          if(image.getAttribute('src')!==url){get('presentationLoading').hidden=false;image.src=url;}
+          if(image.getAttribute('src')!==url){
+            dimensions=null;
+            if(data.svg) {
+              const bounds=new DOMParser().parseFromString(atob(data.svg),'image/svg+xml').documentElement.viewBox?.baseVal;
+              if(bounds?.width>0 && bounds.height>0)dimensions={width:bounds.width,height:bounds.height};
+            }
+            get('presentationLoading').hidden=false;image.src=url;
+          }
           else if(image.complete){get('presentationLoading').hidden=true;layout();}
         }
       },
