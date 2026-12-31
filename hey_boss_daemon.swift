@@ -1144,6 +1144,7 @@ func slideCue(_ tag: String) -> [String: Any]? {
 
 // Keep source Markdown intact for the phone, including code and escaped examples.
 func slideTags(_ source: String) -> [(range: NSRange, cue: [String: Any]?)] {
+    guard source.contains("<") else { return [] }
     var tags: [(range: NSRange, cue: [String: Any]?)] = []
     var cursor = source.startIndex, ticks = 0
     while cursor < source.endIndex {
@@ -1182,8 +1183,10 @@ func slideTags(_ source: String) -> [(range: NSRange, cue: [String: Any]?)] {
     return tags
 }
 func slideTranscript(_ source: String) -> String {
+    let tags = slideTags(source)
+    guard !tags.isEmpty else { return source }
     let result = NSMutableString(string: source)
-    for tag in slideTags(source).reversed() { result.deleteCharacters(in: tag.range) }
+    for tag in tags.reversed() { result.deleteCharacters(in: tag.range) }
     return result as String
 }
 func conversationMarkdown(_ source: String, size: CGFloat, color: NSColor, cue: @escaping (Int, [String: Any]) -> Void = { _, _ in }) -> NSAttributedString {
