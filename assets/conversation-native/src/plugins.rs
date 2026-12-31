@@ -114,6 +114,12 @@ async fn shell(cwd: &Path, login: &Path, args: &Value) -> Result<String> {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
+        if exit_code == Some(127) && ["show", "render", "hide"].iter().any(|name| {
+            e.lines().any(|line| line.ends_with(&format!("command not found: {name}"))
+                || line.ends_with(&format!("{name}: command not found")))
+        }) {
+            bail!("{combined}\n{}", include_str!("../../conversation-tools/shell-error.md").trim());
+        }
         ensure!(s.success(), "{s}: {combined}");
         Ok(if combined.is_empty() {
             "Command completed with no output".into()

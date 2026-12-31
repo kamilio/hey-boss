@@ -9209,13 +9209,16 @@ final class ConversationSlideView: NSView {
         needsDisplay = true
     }
 
+    private(set) var elements: [[String]] = []
     private func snapshot() -> String {
-        slides.enumerated().map { index, slide in
+        elements = []
+        return slides.enumerated().map { index, slide in
             var lines = ["Slide \(index + 1) of \(slides.count)"]
             for (number, block) in slide.blocks.enumerated() {
                 let text = plainText(block)
                 lines.append("[s\(index + 1)-e\(number + 1)] " + text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
             }
+            elements.append(Array(lines.dropFirst()))
             if !slide.notes.isEmpty { lines.append("Notes: " + markdown(slide.notes, size: 26, color: ink).string) }
             return lines.joined(separator: "\n")
         }.joined(separator: "\n\n")
@@ -11283,7 +11286,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         firstRendered = 0
         for row in turns.arrangedSubviews { row.removeFromSuperview() }
         interruptedAfter = nil
-        slideState = nil; slideSnapshot = ""; restoredDeck = nil
+        slideState = nil; slideSnapshot = ""; slideElements = []; cueError = nil; restoredDeck = nil
         selections = []; checkpoint = nil; visuals.removeAll(); pendingVisuals.removeAll(); media = ConversationMediaView()
         queuedMessages.removeAll(); cancelledMessages.removeAll(); queuePaused = false
         rows.removeAll(); messages.removeAll(); details.removeAll(); tools.removeAll(); activities.removeAll(); pendingCapture = nil
@@ -11893,8 +11896,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         guard save() else { state(.idle, status.stringValue); return false }
         state(.thinking, "Thinking…")
         var question = messageContent(messages.last!)
-        if let slideState, let index = slideState["index"] as? Int, let title = visuals.last?.title {
-            question += "\n\n[Presentation: \(title), slide \(index)/\(slideCount), highlight: \(slideState["highlight"] as? String ?? "none")]"
+        if slideState != nil {
+            question += "\n\n" + slideContext
+            cueError = nil
         }
         if let audio, let turn = activeTurn, !automatic {
             _ = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self, weak audio] _ in
@@ -12270,13 +12274,54 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
     }
     private var slideSnapshot = ""
-    private var slideCount = 0
+    private var slideElements: [[String]] = []
+    private var slideCount: Int { slideElements.count }
+    private var cueError: String?
+
+    var slideContext: String {
+        guard let state = slideState, let index = state["index"] as? Int,
+              index > 0, index <= slideCount else { return "" }
+        var lines = ["Current slide: \(index)/\(slideCount) (\(visuals.last?.title ?? ""))"]
+        for key in ["highlight", "point"] {
+            if let ref = state[key] as? String { lines.append("\(key): \(ref)") }
+        }
+        if let cueError { lines.append(cueError) }
+        for line in slideElements[index - 1] {
+            lines.append(String(line.prefix(160)))
+        }
+        return String(lines.joined(separator:"\n").prefix(2400))
+    }
+
+    private static func cueExamples(_ elements: [[String]], page: Int) -> String {
+        let count = elements[page - 1].count
+        var examples = ["<slide index=\"\(page)\"/>"]
+        if count > 0 {
+            let ref = "s\(page)-e\(min(2, count))"
+            examples += ["<highlight target=\"\(ref)\"/>", "<point target=\"\(ref)\"/>", "<clear/>"]
+        }
+        return "\nReply cues: " + examples.joined(separator:" ")
+    }
     private func applySlideCue(_ cue: [String:Any]) {
         guard var state = slideState else { return }
         let target = (cue["highlight"] ?? cue["point"]) as? String
         let page = target.flatMap { Int($0.dropFirst().prefix(while: { $0.isNumber })) }
+        if let target {
+            guard let page, page > 0, page <= slideCount else {
+                cueError = "Unknown target. Slides: 1–\(slideCount)."
+                return
+            }
+            let lines = slideElements[page - 1]
+            guard lines.contains(where: { $0.hasPrefix("[\(target)] ") }) else {
+                let refs = lines.indices.map { "s\(page)-e\($0 + 1)" }
+                cueError = "Unknown target. Available: " + refs.joined(separator:", ")
+                return
+            }
+        }
         if let index = cue["index"] as? Int ?? page, index != state["index"] as? Int {
-            guard index > 0, index <= slideCount else { return }
+            guard index > 0, index <= slideCount else {
+                cueError = "Unknown slide. Slides: 1–\(slideCount)."
+                return
+            }
             state["index"] = index
             state.removeValue(forKey:"highlight")
         }
@@ -12303,7 +12348,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     @objc func hideMedia() {
         let wasPresenting = slideState != nil
-        slideState = nil; slideSnapshot = ""; restoredDeck = nil
+        slideState = nil; slideSnapshot = ""; slideElements = []; cueError = nil; restoredDeck = nil
         if wasPresenting { save() }
         dismissMediaPanel()
     }
@@ -12394,13 +12439,14 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         var state: [String:Any] = ["file":visual.title]
         if let slideState {
             state["index"] = slideState["index"]; state["count"] = slideCount
+            state["point"] = slideState["point"]
             state["highlight"] = slideState["highlight"]; state["snapshot"] = slideSnapshot
         }
         return state
     }
     private var currentMediaDescription: String {
         if let index = slideState?["index"] as? Int {
-            return "Current slide: \(index)/\(slideCount)\n" + slideSnapshot
+            return slideContext + Self.cueExamples(slideElements, page:index) + "\n\n" + slideSnapshot
         }
         return slideSnapshot.isEmpty ? "No media displayed." : slideSnapshot
     }
@@ -12425,7 +12471,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         let snapshot = try deck.load(bundle)
         let requested = data["slide"] as? Int
         let first = requested ?? 1, last = requested ?? deck.slideCount
-        guard first >= 1, first <= last, last <= deck.slideCount else { throw StorageError(description:"Slide out of range.") }
+        guard first >= 1, first <= last, last <= deck.slideCount else { throw StorageError(description:"Choose a slide from 1 to \(deck.slideCount).") }
         var images: [String] = [], total = 0
         for page in first...last {
             deck.cue(["index":page])
@@ -12434,7 +12480,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             guard total <= 12 * 1024 * 1024 else { throw StorageError(description:"Preview is too large. Render one slide with --slide.") }
             images.append(image.base64EncodedString())
         }
-        return ["output":snapshot,"images":images]
+        let hints = kind == "Slides" ? Self.cueExamples(deck.elements, page:first) : ""
+        return ["output":snapshot + hints,"images":images]
     }
     private func showMedia(_ data: [String: Any]) throws {
         guard let encoded = data["data"] as? String else { hideMedia(); return }
@@ -12448,7 +12495,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             snapshot = try deck.load(bytes)
             if visuals.last?.title == title { page = min(deck.slideCount, slideState?["index"] as? Int ?? 1) }
             page = data["slide"] as? Int ?? page
-            guard page > 0, page <= deck.slideCount else { throw StorageError(description:"Slide out of range.") }
+            guard page > 0, page <= deck.slideCount else { throw StorageError(description:"Choose a slide from 1 to \(deck.slideCount).") }
         } else if kind == "Falstad" {
             guard bytes.count <= 1024 * 1024, let source = String(data: bytes, encoding: .utf8), !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw StorageError(description: "Expected Falstad circuit text within 1 MB.")
@@ -12473,8 +12520,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             throw StorageError(description: "Couldn’t save this visual in the chat.")
         }
         restoredDeck = nil; slideSnapshot = snapshot
+        slideElements = deck?.elements ?? []; cueError = nil
         if let deck {
-            slideCount = deck.slideCount
             bindDeck(deck, visual)
         }
         if !foreground || phonePresentation || audio?.phoneSession != nil {
@@ -12925,12 +12972,12 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return value
         }
         visuals = saved.visuals ?? []
-        slideState = nil; slideSnapshot = ""
+        slideState = nil; slideSnapshot = ""; slideElements = []; cueError = nil
         if let index = saved.slideIndex, let visual = visuals.last, visual.kind == "Slides",
            let data = try? Data(contentsOf:visualDirectory.appendingPathComponent(visual.id.uuidString)) {
             let deck = ConversationSlideView(frame:NSRect(x:0,y:0,width:960,height:540))
             if let snapshot = try? deck.load(data) {
-                slideSnapshot = snapshot; slideCount = deck.slideCount
+                slideSnapshot = snapshot; slideElements = deck.elements
                 var state: [String:Any] = ["id":visual.id.uuidString,"index":index,"serial":0]
                 state["highlight"] = saved.slideHighlight
                 slideState = state

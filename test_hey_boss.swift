@@ -8397,13 +8397,18 @@ func auditSlideNarration(_ path: String) throws {
     let bundle = try JSONSerialization.data(withJSONObject:["markdown":"# First\n\nHello\n\n---\n\n# Second\n\nWorld"])
     chat.event(["ConversationMedia":["id":"deck","kind":"Slides","title":"Narration audit","data":bundle.base64EncodedString()]])
     precondition(try! presentation()["index"] as? Int == 1)
-    chat.event(["TextDelta":["text":#"<slide index="2"/>Silent <highlight target="s2-e3"/>text"#]])
+    chat.event(["TextDelta":["text":#"<slide index="2"/>Silent <highlight target="s2-e2"/>text"#]])
     precondition(chat.rows.last?.stringValue == "Silent text")
     precondition(try! presentation()["index"] as? Int == 2)
-    precondition(try! presentation()["highlight"] as? String == "s2-e3")
+    precondition(try! presentation()["highlight"] as? String == "s2-e2")
+    precondition(chat.slideContext.contains("[s2-e2] World") && !chat.slideContext.contains("Hello"))
+    precondition(chat.slideContext.contains("highlight: s2-e2"))
     let serial = try presentation()["serial"] as! Int
-    chat.event(["Message":["text":#"<slide index="2"/>Silent <highlight target="s2-e3"/>text"#]])
+    chat.event(["Message":["text":#"<slide index="2"/>Silent <highlight target="s2-e2"/>text"#]])
     precondition(try! presentation()["serial"] as? Int == serial, "Final snapshot must not replay cues")
+    chat.event(["Message":["text":#"<point target="s1-e99"/>"#]])
+    precondition(chat.slideContext.contains("Available: s1-e1, s1-e2"))
+    precondition(try! presentation()["index"] as? Int == 2)
     chat.event(["Message":["text":"<clear/>"]])
     precondition(try! presentation()["highlight"] == nil, "Cue-only silent replies apply")
     chat.event(["Message":["text":#"<slide index="1"/>"#]])
@@ -8412,7 +8417,7 @@ func auditSlideNarration(_ path: String) throws {
     chat.event(["TextDelta":["text":#"<slide index="2"/>The first sentence. Another sentence"#]])
     precondition(chat.rows.last?.stringValue == "The first sentence.", "Leading cue must not block opening sentence streaming")
     precondition(try! presentation()["index"] as? Int == 1, "Phone cue waits for acknowledged audio")
-    chat.event(["TurnCompleted":["status":"Completed","output":#"<slide index="2"/>The first sentence. <highlight target="s2-e3"/>Another sentence.<clear/>"#]])
+    chat.event(["TurnCompleted":["status":"Completed","output":#"<slide index="2"/>The first sentence. <highlight target="s2-e2"/>Another sentence.<clear/>"#]])
     var generation = -1, received = 0, heard = false
     let deadline = Date().addingTimeInterval(45)
     while !heard && Date() < deadline {
@@ -8457,7 +8462,9 @@ func auditSlideNarration(_ path: String) throws {
     let preview = response["mediaResult"] as! [String:Any]
     let pngs = preview["images"] as! [String]
     precondition(pngs.count == 1 && NSImage(data:Data(base64Encoded:pngs[0])!) != nil)
-    precondition((preview["output"] as! String).contains("Private note"))
+    let output = preview["output"] as! String
+    precondition(output.contains("Private note") && output.contains("[s2-e2] Playback"))
+    precondition(output.contains(#"<point target="s2-e2"/>"#))
     let portrait = ConversationSlideView(frame:NSRect(x:0,y:0,width:1080,height:608))
     let svg = #"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="600"><rect width="320" height="600" fill="indigo"/></svg>"#
     let images = ["portrait.svg":"data:image/svg+xml;base64," + Data(svg.utf8).base64EncodedString()]
