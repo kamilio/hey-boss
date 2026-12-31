@@ -55,7 +55,7 @@ async (page,fixture={})=>{
       }
       if(await page.getByRole('button',{name:'Read diagram',exact:true}).isVisible())await page.getByRole('button',{name:'Read diagram',exact:true}).click();
       const image=await page.locator('#presentationImage').boundingBox();
-      await page.locator('#presentationImage').dblclick();
+      await page.locator('#presentationStage').dblclick({position:{x:30,y:30}});
       if((await page.locator('#presentationImage').boundingBox()).width<image.width*1.9)throw Error('Double tap must zoom the diagram for reading');
       await page.getByRole('button',{name:'Show whole diagram',exact:true}).click();
       await check(()=>$('presentationStage').scrollWidth<=$('presentationStage').clientWidth+1 && $('presentationStage').scrollHeight<=$('presentationStage').clientHeight+1,'Fit must include the entire image');
