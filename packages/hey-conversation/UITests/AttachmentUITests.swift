@@ -21,8 +21,9 @@ extension ConversationUITests {
             "A quiet afternoon begins with one clear next step.", "A quiet afternoon begins with one clear next step.")).firstMatch
         XCTAssertTrue(body.waitForExistence(timeout: 15), "Quick Look must show the authenticated attachment body.")
         shot("attachment-04-native-document")
-        let close = app.buttons["QLOverlayDoneButtonAccessibilityIdentifier"]
-        if close.exists { close.tap() } else { app.buttons["Done"].tap() }
+        let close = app.navigationBars.buttons["Done"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        close.tap()
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 5))
         XCTAssertEqual(messageField.value as? String, draft)
         shot("attachment-05-draft-retained")
@@ -34,7 +35,7 @@ extension ConversationUITests {
         let rotated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in self.app.frame.width > self.app.frame.height }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 5), .completed)
         shot("attachment-05b-landscape-document")
-        if close.exists { close.tap() } else { app.buttons["Done"].tap() }
+        close.tap()
         XCTAssertTrue(body.waitForNonExistence(timeout: 5))
         XCUIDevice.shared.orientation = .portrait
         try control(["queuedAttachment": true])
@@ -58,8 +59,7 @@ extension ConversationUITests {
             "label CONTAINS %@ OR value CONTAINS %@",
             "A quiet afternoon begins with one clear next step.", "A quiet afternoon begins with one clear next step.")).firstMatch
         XCTAssertTrue(body.waitForExistence(timeout: 15))
-        let overlayClose = app.buttons["QLOverlayDoneButtonAccessibilityIdentifier"]
-        let close = overlayClose.exists ? overlayClose : app.buttons["Done"]
+        let close = app.navigationBars.buttons["Done"]
         XCTAssertTrue(close.waitForExistence(timeout: 5))
         shot("attachment-refresh-01-reading")
 
