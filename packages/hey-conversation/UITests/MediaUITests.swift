@@ -65,7 +65,8 @@ extension ConversationUITests {
                     XCTAssertTrue(card.waitForExistence(timeout: 5))
                     card.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
                     XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 5))
-                    Thread.sleep(forTimeInterval: 1)
+                    let loaded = visual["kind"] as? String == "Falstad" ? "Pause" : visual["kind"] as? String == "Image" ? "Read diagram" : "Show whole diagram"
+                    XCTAssertTrue(app.webViews.buttons[loaded].waitForExistence(timeout: 15))
                     XCTAssertFalse(app.staticTexts["Connecting…"].exists)
                     shot("replay-\(index)-media-\(end)")
                     if app.webViews.buttons["Show whole diagram"].exists {
