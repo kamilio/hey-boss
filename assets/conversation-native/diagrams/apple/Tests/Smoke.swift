@@ -27,6 +27,8 @@ struct Smoke {
             precondition(text.contains("<svg") && text.contains("</svg>"), "Expected SVG")
             precondition(XMLParser(data: svg).parse(), "Expected well-formed XML")
         }
+        precondition(String(decoding: mermaid, as: UTF8.self).contains(">Command</text>"))
+        precondition(String(decoding: graphviz, as: UTF8.self).contains("Command café"))
         try expectError { try ConversationDiagrams.mermaid("not a diagram") }
         try expectError { try ConversationDiagrams.graphviz("digraph {") }
         try expectError { try ConversationDiagrams.mermaid("") }
