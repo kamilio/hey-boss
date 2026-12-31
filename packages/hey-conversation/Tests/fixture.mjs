@@ -27,7 +27,7 @@ const delivered=new Set(), cancelRequests=[], resumeRequests=[];
 let deferIdleState=false, verifyDelay=false;
 const verifyingReplies=[];
 let deferActions=false, deferLifecycle=false, holdSend=false;
-let replyControls=false, decoding=false, silentPlayback=false;
+let replyControls=false, decoding=false, silentPlayback=false, rejectMute=false, legacyMuteAck=false;
 let approval=null;
 const approvalDecisions=[];
 const attachmentData=readFileSync(resolve(root,'Tests/attachment.md'));
@@ -92,6 +92,9 @@ async function handler(req,res) {
     if(input.reset){replyControls=false;decoding=false;silentPlayback=false;pendingStart=false;lostStart=false;startRequests.length=0;}
     if('decoding'in input){decoding=input.decoding;revision++;}
     if('silentPlayback'in input){silentPlayback=input.silentPlayback;played=0;outputSent=0;}
+    if(input.reset){rejectMute=false;legacyMuteAck=false;}
+    if('rejectMute'in input)rejectMute=input.rejectMute;
+    if('legacyMuteAck'in input)legacyMuteAck=input.legacyMuteAck;
     if('pendingStart'in input)pendingStart=input.pendingStart;
     if('lostStart'in input)lostStart=input.lostStart;
     if(input.endVoice)session=null;
@@ -264,7 +267,10 @@ async function handler(req,res) {
       session=p.session;muted=false;paused=false;played=0;outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();if(lostStart){lostStart=false;res.destroy();return;}return reply({chat:chat.id,duplex:p.duplex===true&&!noDuplex,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
     case 'stop':
       if(session===p.session)session=null;return reply({});
-    case 'mute':muted=typeof p.muted==='boolean'?p.muted:!muted;if(delayedMute)await new Promise(resolve=>setTimeout(resolve,600));return reply({});
+    case 'mute':
+      if(!rejectMute)muted=!legacyMuteAck&&typeof p.muted==='boolean'?p.muted:!muted;
+      if(delayedMute)await new Promise(resolve=>setTimeout(resolve,600));
+      return reply(legacyMuteAck?{}:{muted});
     case 'pause':paused=!paused;return reply({});
     case 'cancel':
       if(!replyControls||p.message!=='fixture-turn')return json({status:'error',error:'Reply has ended.'});

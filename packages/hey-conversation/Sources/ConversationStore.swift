@@ -360,7 +360,7 @@ final class ConversationStore {
                 next.visuals = next.visuals ?? snapshot?.visuals
                 if next.messages == nil { next.tools = snapshot?.tools }
             }
-            if pendingMute != nil { next.muted = microphoneMuted }
+            if pendingMute != nil || microphoneMuted { next.muted = microphoneMuted }
             else if voiceOn {
                 microphoneMuted = next.muted
                 audio?.microphone.mute(next.muted)
@@ -614,9 +614,24 @@ final class ConversationStore {
                     let target = microphoneMuted
                     pendingMute = target
                     fields["muted"] = target
-                    _ = try await call(action, fields)
+                    var result = try await call(action, fields)
                     guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
-                    serverMuted = target
+                    if result["muted"] == nil {
+                        // Older Macs return no mute receipt. Keep PCM buffered
+                        // until their state confirms whether capture is allowed.
+                        result = try await call("state", ["session": id])
+                    }
+                    guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
+                    guard let confirmed = result["muted"] as? Bool else { throw ConversationError("Your Mac couldn’t confirm the microphone change. Start voice again.") }
+                    if confirmed != target, confirmed != microphoneMuted {
+                        if microphoneMuted {
+                            pendingMute = nil; refreshing = nil
+                            notice = "Your microphone is muted on this iPhone. Your Mac hasn’t confirmed the change."
+                            return
+                        }
+                        throw ConversationError("Your Mac couldn’t unmute the microphone. Start voice again.")
+                    }
+                    serverMuted = confirmed
                 }
                 pendingMute = nil
                 refreshing = nil // Discard state captured before the confirmed mute change.
@@ -724,9 +739,20 @@ final class ConversationStore {
                 var serverMuted = false
                 while serverMuted != microphoneMuted {
                     let target = microphoneMuted
-                    _ = try await call("mute", ["chat": chat, "session": id, "muted": target])
+                    var result = try await call("mute", ["chat": chat, "session": id, "muted": target])
+                    guard !Task.isCancelled, audio === engine, sessionID == id,
+                          transport === currentTransport, selection == currentSelection else { throw CancellationError() }
+                    if result["muted"] == nil { result = try await call("state", ["chat": chat, "session": id]) }
                     guard !Task.isCancelled, audio === engine, sessionID == id else { throw CancellationError() }
-                    serverMuted = target
+                    guard let confirmed = result["muted"] as? Bool else { throw ConversationError("Your Mac couldn’t confirm the microphone change. Start voice again.") }
+                    if confirmed != target, confirmed != microphoneMuted {
+                        if microphoneMuted {
+                            notice = "Your microphone is muted on this iPhone. Your Mac hasn’t confirmed the change."
+                            break
+                        }
+                        throw ConversationError("Your Mac couldn’t unmute the microphone. Start voice again.")
+                    }
+                    serverMuted = confirmed
                 }
                 voiceStarting = false; voiceOn = true; reconnecting = false
                 pumping?.cancel()
