@@ -7015,7 +7015,7 @@ func auditConversation(_ root: String) {
         precondition(preparing.phase == .listening && preparing.audio === voice && preparing.rows.last?.stringValue.contains("pineapple") == true)
         preparing.respond("Hello"); preparing.input.stringValue = "Follow-up draft"
         preparing.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: preparing.input))
-        precondition(!preparing.listenNext.isHidden && preparing.listenNext.accessibilityLabel() == "Speak now" && preparing.send.isEnabled && preparing.send.toolTip == "Queue message after this reply")
+        precondition(!preparing.listenNext.isHidden && preparing.listenNext.accessibilityLabel() == "Speak now" && preparing.send.isEnabled && preparing.send.toolTip == "Send follow-up after the current tool · Option-click to queue")
         preparing.receive(.began); preparing.receive(.pcm(preRoll))
         precondition(preparing.phase == .recording && preparing.recording == preRoll && preparing.audio === voice && !voice.stopped && preparing.reply != nil,
                      "Keep the pending reply until the interruption is transcribed")
@@ -7078,7 +7078,7 @@ func auditConversation(_ root: String) {
     precondition(!ui.send.isEnabled, "An empty draft cannot be sent")
     ui.input.stringValue = "Follow-up draft"
     ui.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: ui.input))
-    precondition(ui.send.isEnabled && ui.send.toolTip == "Queue message after this reply", "Typed input queues while the current model turn is still arriving")
+    precondition(ui.send.isEnabled && ui.send.toolTip == "Send follow-up after the current tool · Option-click to queue", "Typed input offers follow-up and queue actions during a reply")
     precondition(ui.meter.phase == .speaking && audio.readerVoice != nil && ui.rows.last!.stringValue == opening)
     ui.event(["TextDelta": ["text": "**early words** can play while the rest is still arriving.\n\nAnother paragraph"]])
     precondition(ui.rows.last!.stringValue.contains("The early words"))
