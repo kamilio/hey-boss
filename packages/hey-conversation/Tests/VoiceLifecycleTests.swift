@@ -366,7 +366,7 @@ final class VoiceLifecycleTests: XCTestCase {
             XCTAssertTrue(store.notice.isEmpty, "A failed previous start must not overwrite the live session's notice: \(store.notice)")
             XCTAssertTrue(store.voiceOn)
             XCTAssertEqual(status["session"] as? String, replacement)
-            XCTAssertEqual(UserDefaults.standard.dictionary(forKey: "voiceStop")?["session"] as? String, replacement)
+            XCTAssertEqual((UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]])?[replacement]?["session"], replacement)
         } catch {
             _ = try? await fixture(["releaseActions": true])
             await store.disconnect()
