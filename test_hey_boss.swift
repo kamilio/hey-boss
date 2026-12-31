@@ -6282,7 +6282,9 @@ func auditParallelChats(_ path: String) throws {
     }
     desktop.input.stringValue = "Keep the Mac draft"
     precondition(desktop.beginSession()); desktop.state(.thinking,"Desktop reply")
-    let a = try call("new")["chat"] as! String, b = try call("new")["chat"] as! String
+    let requested = UUID().uuidString
+    let a = try call("new", ["message":requested])["chat"] as! String, b = try call("new")["chat"] as! String
+    precondition(a == requested && (try! call("new", ["message":requested])["chat"] as? String) == a)
     precondition(a != b && sessions.current === desktop && desktop.input.stringValue == "Keep the Mac draft")
     _ = try call("send",["chat":a,"message":UUID().uuidString,"text":"First phone conversation"])
     _ = try call("send",["chat":b,"message":UUID().uuidString,"text":"Second phone conversation"])
@@ -6325,6 +6327,38 @@ func auditParallelChats(_ path: String) throws {
     _ = try call("stop",["chat":b,"session":voiceA.phoneSession!.uuidString])
     precondition(first.audio == nil && second.audio == nil)
     precondition(try! call("state",["chat":a])["chat"] as? String == a)
+    let original = try call("state", ["chat":a])["messages"] as! [[String:Any]]
+    _ = try call("new", ["message":a])
+    let retried = try call("state", ["chat":a])["messages"] as! [[String:Any]]
+    precondition(NSArray(array:retried).isEqual(to:original), "Retrying new must keep the live conversation")
+    let restored = VoiceConversation(cli:desktop.cli, saveURL:URL(fileURLWithPath:path).appendingPathComponent("current.json"))
+    let reopened = VoiceConversation.Sessions(restored)
+    _ = try reopened.phone(request("new", ["message":a]))
+    let afterRestart = try reopened.phone(request("state", ["chat":a]))["messages"] as! [[String:Any]]
+    precondition(NSArray(array:afterRestart).isEqual(to:original), "Retrying new after a daemon restart must preserve saved messages")
+
+    let root = URL(fileURLWithPath:path), orphan = root.appendingPathComponent("orphan")
+    try FileManager.default.createDirectory(at: orphan, withIntermediateDirectories: true)
+    try FileManager.default.copyItem(at:root.appendingPathComponent(a + ".jsonl"), to:orphan.appendingPathComponent(a + ".jsonl"))
+    let orphaned = VoiceConversation.Sessions(VoiceConversation(cli:desktop.cli, saveURL:orphan.appendingPathComponent("current.json")))
+    _ = try orphaned.phone(request("new", ["message":a]))
+    let recovered = try orphaned.phone(request("state", ["chat":a]))["messages"] as! [[String:Any]]
+    precondition(NSArray(array:recovered).isEqual(to:original), "A transcript written before its index must survive creation retry")
+
+    let failedIndex = root.appendingPathComponent("failed/current.json"), failedID = UUID().uuidString
+    let retrying = VoiceConversation.Sessions(VoiceConversation(cli:desktop.cli, saveURL:failedIndex))
+    try FileManager.default.createDirectory(at:failedIndex, withIntermediateDirectories:true)
+    do { _ = try retrying.phone(request("new", ["message":failedID])); preconditionFailure("Creation acknowledged a failed index write") }
+    catch {}
+    let failedList = try retrying.phone(request("list"))["chats"] as! [[String:Any]]
+    precondition(!failedList.contains { $0["id"] as? String == failedID }, "Failed creation must roll back its in-memory index")
+    let notebook = failedIndex.deletingLastPathComponent().appendingPathComponent(failedID + ".jsonl")
+    let recorded = try Data(contentsOf:notebook)
+    try FileManager.default.removeItem(at:failedIndex)
+    _ = try retrying.phone(request("new", ["message":failedID]))
+    let persisted = try JSONSerialization.jsonObject(with:Data(contentsOf:failedIndex)) as! [String:Any]
+    precondition((persisted["chats"] as! [[String:Any]]).filter { $0["id"] as? String == failedID }.count == 1)
+    precondition(try! Data(contentsOf:notebook).starts(with:recorded), "Retry must retain the notebook saved before the index failed")
     print("PASS independent phone chats, simultaneous replies/voice, isolated approvals and desktop selection")
 }
 

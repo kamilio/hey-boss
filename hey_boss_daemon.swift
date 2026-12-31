@@ -9878,7 +9878,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 guard fresh || current.library.chats.contains(where: { $0.id == id && $0.archived != true }) else { throw StorageError(description:"Chat not found.") }
                 target = VoiceConversation(cli:current.cli, saveURL:current.saveURL, chat:id)
                 if creating {
-                    if FileManager.default.fileExists(atPath: target.chatURL(id).path) {
+                    let legacy = target.chatURL(id), notebook = legacy.deletingPathExtension().appendingPathExtension("jsonl")
+                    if FileManager.default.fileExists(atPath: legacy.path) || FileManager.default.fileExists(atPath: notebook.path) {
                         let loaded = try target.readChat(id); target.checkpoint = loaded; target.apply(loaded.saved)
                     } else {
                         target.restoreError = nil; target.clearTurns(); target.input.stringValue = ""
@@ -9889,7 +9890,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 target.library = current.library; target.sessions = self; chats[id] = target
                 if creating {
                     target.library.chats.insert(Chat(id:id,title:"New chat",workspace:target.modelName,updated:Date()), at:0)
-                    guard target.save() else { chats.removeValue(forKey:id); throw StorageError(description:target.status.stringValue) }
+                    guard target.save() else {
+                        target.library.chats.removeAll { $0.id == id }; chats.removeValue(forKey:id)
+                        throw StorageError(description:target.status.stringValue)
+                    }
                 }
             }
             if fresh || request.action == "open" {
