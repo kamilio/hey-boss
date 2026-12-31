@@ -326,7 +326,7 @@ final class ConversationUITests: XCTestCase {
         app.secureTextFields["connectionProfile"].tap(); app.secureTextFields["connectionProfile"].typeText(profile)
         try control(["deferIdleState": true])
         app.buttons["connect"].tap()
-        let verifying = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Connecting"), object: app.buttons["connect"])
+        let verifying = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false AND label == %@", "Connect"), object: app.buttons["connect"])
         XCTAssertEqual(XCTWaiter.wait(for: [verifying], timeout: 5), .completed)
         shot("06-pairing-in-progress")
         app.buttons["Cancel"].tap()
