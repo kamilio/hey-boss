@@ -11370,7 +11370,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return result
     }
     private var canPauseListening: Bool {
-        pauseID == nil && approvalSheet == nil && audio?.stopped == false && (phase == .listening || phase == .recording)
+        pauseID == nil && audio?.stopped == false && (phase == .listening || phase == .recording)
     }
     private var canPausePlayback: Bool {
         pauseID == nil && approvalSheet == nil && audio?.stopped == false && answering

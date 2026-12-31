@@ -5975,7 +5975,35 @@ func auditMutedInterruption(_ path: String) throws {
     precondition(!audio.inputMuted, "Retrying an explicit unmute must keep capture enabled")
     try mute(nil)
     precondition(audio.inputMuted, "Existing clients retain the toggle protocol")
-    print("PASS muted interruption releases reply PCM, keeps mic muted, accepts a fresh interruption, and preserves paused dictation")
+
+    try mute(false)
+    chat.state(.thinking, "Thinking…")
+    chat.event(["Approval":["id":"synthetic-approval", "payload":["params":["command":"synthetic audit"]]]])
+    let approval = chat.approvalSheet
+    precondition(approval != nil)
+    audio.auditPhonePlayback(pcm)
+    chat.receive(.began); chat.receive(.pcm(opening))
+    precondition(chat.phase == .recording && chat.recording == opening && (try! exchange())["paused"] as? Bool == true)
+    try mute(true); try mute(true)
+    precondition(audio.inputMuted && chat.recording == nil && chat.phase == .thinking,
+                 "An approval must not reject microphone mute or strand the interrupted reply")
+    let approvedMute = try chat.phone(JSONDecoder().decode(PhoneRequest.self, from:Data(#"{"action":"state"}"#.utf8)))
+    precondition(approvedMute["muted"] as? Bool == true && approvedMute["canPause"] as? Bool == false,
+                 "Refreshing while approval blocks playback controls must retain microphone mute")
+    precondition((approvedMute["approval"] as? [String:Any])?["id"] as? String == "synthetic-approval")
+    let approvalReply = try exchange()
+    precondition(approvalReply["paused"] as? Bool == false && (approvalReply["pcm"] as? String)?.isEmpty == false)
+    chat.receive(.began); chat.receive(.pcm(opening)); chat.receive(.ended)
+    precondition(chat.recording == nil && chat.approvalSheet === approval)
+    chat.state(.listening, "Listening")
+    try mute(false); try mute(false)
+    chat.receive(.began); chat.receive(.pcm(opening))
+    try mute(true)
+    precondition(audio.inputMuted && chat.phase == .recording && chat.recording == opening && chat.voiceStatus["listeningPaused"] as? Bool == true,
+                 "Approval-visible mute must preserve ordinary unfinished dictation")
+    try mute(false); chat.receive(.pcm(opening))
+    precondition(!audio.inputMuted && chat.recording == opening + opening && chat.approvalSheet === approval)
+    print("PASS mute remains independent of approval, releases held reply PCM, survives refresh/replay, and preserves paused dictation")
 }
 
 @available(macOS 26, *)
