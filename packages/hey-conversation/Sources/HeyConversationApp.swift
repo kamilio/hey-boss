@@ -109,28 +109,27 @@ struct ConversationView: View {
                     }
                 }.accessibilityHidden(store.showChats && !wide)
                 if !wide {
-                    Color.black.opacity(showChats ? 0.22 : 0).ignoresSafeArea()
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: showChats)
-                        .onTapGesture { store.showChats = false }.accessibilityLabel("Close chats")
-                        .allowsHitTesting(showChats).accessibilityHidden(!showChats)
-                    // Keep the drawer laid out while the keyboard dismisses.
-                    history.frame(maxWidth: 360)
-                        .background {
-                            UnevenRoundedRectangle(bottomTrailingRadius: 28, topTrailingRadius: 28)
-                                .fill(.regularMaterial).ignoresSafeArea(.container, edges: .vertical)
-                        }
-                        .padding(.trailing, 44)
-                        .ignoresSafeArea(.keyboard, edges: .bottom)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.22)) { content in
-                            content.visualEffect { content, geometry in
-                                content.offset(x: showChats ? 0 : -geometry.size.width)
+                    GeometryReader { geometry in
+                        ZStack(alignment: .leading) {
+                            if showChats {
+                                Color.black.opacity(0.22).ignoresSafeArea()
+                                    .onTapGesture { store.showChats = false }.accessibilityLabel("Close chats")
+                                history.frame(width: min(360, geometry.size.width - 44), height: geometry.size.height)
+                                    .background {
+                                        UnevenRoundedRectangle(bottomTrailingRadius: 28, topTrailingRadius: 28)
+                                            .fill(.regularMaterial).ignoresSafeArea(.container, edges: .vertical)
+                                    }
+                                    .transaction { $0.animation = nil }
+                                    .transition(.move(edge: .leading))
+                                    .simultaneousGesture(DragGesture().onEnded {
+                                        if $0.translation.width < -60 && abs($0.translation.width) > abs($0.translation.height) { store.showChats = false }
+                                    })
+                                    .accessibilityAction(.escape) { store.showChats = false }
                             }
                         }
-                        .allowsHitTesting(showChats).accessibilityHidden(!showChats)
-                        .simultaneousGesture(DragGesture().onEnded {
-                            if $0.translation.width < -60 && abs($0.translation.width) > abs($0.translation.height) { store.showChats = false }
-                        })
-                        .accessibilityAction(.escape) { store.showChats = false }
+                        .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: showChats)
+                    }.ignoresSafeArea(.keyboard, edges: .bottom)
                 }
             }
         }
