@@ -129,6 +129,7 @@ struct ConversationView: View {
                         .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
                         .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: showChats)
                     }.ignoresSafeArea(.keyboard, edges: .bottom)
+                        .allowsHitTesting(showChats)
                 }
             }
         }
