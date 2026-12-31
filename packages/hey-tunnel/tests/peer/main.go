@@ -226,7 +226,7 @@ func certificates() (string, tls.Certificate, tls.Certificate) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Tunnel test CA"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Tunnel test CA"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
 	der, err := x509.CreateCertificate(rand.Reader, ca, ca, &key.PublicKey, key)
 	if err != nil {
 		log.Fatal(err)
@@ -240,7 +240,7 @@ func certificates() (string, tls.Certificate, tls.Certificate) {
 		if err != nil {
 			log.Fatal(err)
 		}
-		leaf := &x509.Certificate{SerialNumber: big.NewInt(2), DNSNames: []string{"backend.internal", "expired.internal"}, IPAddresses: []net.IP{net.ParseIP("10.254.254.1"), net.ParseIP("fd77::1")}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, KeyUsage: x509.KeyUsageDigitalSignature}
+		leaf := &x509.Certificate{SerialNumber: big.NewInt(2), DNSNames: []string{"backend.internal", "expired.internal"}, IPAddresses: []net.IP{net.ParseIP("10.254.254.1"), net.ParseIP("fd77::1")}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, KeyUsage: x509.KeyUsageDigitalSignature}
 		if expired {
 			leaf.NotBefore = time.Now().Add(-2 * time.Hour)
 			leaf.NotAfter = time.Now().Add(-time.Hour)
