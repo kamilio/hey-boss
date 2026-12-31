@@ -249,7 +249,10 @@ async function handler(req,res) {
       resumeRequests.push({chat:p.chat});queuePaused=false;holdQueue=false;
       for(const item of chat.queue||[])deliver(chat,item.text,item.id);chat.queue=[];revision++;
       return reply({chat:chat.id});
-    case 'new': selected=crypto.randomUUID();chats.set(selected,{id:selected,title:'New conversation',messages:[]});revision++;return reply({chat:selected});
+    case 'new':
+      selected=p.message||crypto.randomUUID();
+      if(!chats.has(selected)){chats.set(selected,{id:selected,title:'New conversation',messages:[]});revision++;}
+      return reply({chat:selected});
     case 'open':selected=p.chat;revision++;return reply({chat:selected});
     case 'start':
       startRequests.push(p.session);

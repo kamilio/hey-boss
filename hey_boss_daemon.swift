@@ -9870,19 +9870,24 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 return try source.phone(request)
             }
             let fresh = request.action == "new"
-            let id = fresh ? UUID() : request.chat ?? current.selected
+            let id = fresh ? request.message ?? UUID() : request.chat ?? current.selected
+            let creating = fresh && !current.library.chats.contains(where: { $0.id == id })
             let target: VoiceConversation
             if let existing = chats[id] { target = existing }
             else {
                 guard fresh || current.library.chats.contains(where: { $0.id == id && $0.archived != true }) else { throw StorageError(description:"Chat not found.") }
                 target = VoiceConversation(cli:current.cli, saveURL:current.saveURL, chat:id)
-                if fresh {
-                    target.restoreError = nil; target.clearTurns(); target.input.stringValue = ""
-                    target.directory = nil; target.selections = []; target.pendingCapture = nil; target.refreshScope()
+                if creating {
+                    if FileManager.default.fileExists(atPath: target.chatURL(id).path) {
+                        let loaded = try target.readChat(id); target.checkpoint = loaded; target.apply(loaded.saved)
+                    } else {
+                        target.restoreError = nil; target.clearTurns(); target.input.stringValue = ""
+                        target.directory = nil; target.selections = []; target.pendingCapture = nil; target.refreshScope()
+                    }
                 }
                 guard target.restoreError == nil else { throw StorageError(description:target.restoreError!) }
                 target.library = current.library; target.sessions = self; chats[id] = target
-                if fresh {
+                if creating {
                     target.library.chats.insert(Chat(id:id,title:"New chat",workspace:target.modelName,updated:Date()), at:0)
                     guard target.save() else { chats.removeValue(forKey:id); throw StorageError(description:target.status.stringValue) }
                 }
