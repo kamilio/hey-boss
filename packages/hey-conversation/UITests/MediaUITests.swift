@@ -68,7 +68,10 @@ extension ConversationUITests {
                 for visual in (chat["visuals"] as? [[String: Any]] ?? []).filter({ $0["at"] as? Int == end }) {
                     let id = try XCTUnwrap(visual["id"] as? String)
                     let card = app.buttons["media-" + id]
-                    if !card.isHittable { app.swipeUp() }
+                    for _ in 0..<12 {
+                        if card.exists && card.isHittable { break }
+                        app.swipeUp()
+                    }
                     XCTAssertTrue(card.waitForExistence(timeout: 5))
                     XCTAssertTrue(card.isHittable, "The saved media card must be visible before opening it.")
                     card.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
