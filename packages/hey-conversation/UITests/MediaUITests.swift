@@ -1,6 +1,54 @@
 import XCTest
 
 extension ConversationUITests {
+    @MainActor func testSavedConversationReplay() throws {
+        let request = URLRequest(url: URL(string: "http://127.0.0.1:4787/replays")!)
+        let loaded = expectation(description: "Saved conversation inventory")
+        var inventory: [[String: Any]] = []
+        URLSession.shared.dataTask(with: request) { data, _, error in
+            XCTAssertNil(error)
+            if let data { inventory = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? [] }
+            loaded.fulfill()
+        }.resume()
+        wait(for: [loaded], timeout: 10)
+        guard !inventory.isEmpty else { throw XCTSkip("Set CONVERSATION_REPLAY on the fixture to replay saved conversations.") }
+        continueAfterFailure = false
+        _ = try pairFixture()
+        defer { app.terminate() }
+        for (index, chat) in inventory.enumerated() {
+            let count = try XCTUnwrap(chat["messages"] as? Int)
+            for end in 1...max(1, count) {
+                var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
+                request.httpMethod = "POST"
+                request.httpBody = try JSONSerialization.data(withJSONObject: ["replayChat": index, "replayEnd": end])
+                let applied = expectation(description: "Replay \(index):\(end)")
+                URLSession.shared.dataTask(with: request) { _, _, error in XCTAssertNil(error); applied.fulfill() }.resume()
+                wait(for: [applied], timeout: 5)
+                Thread.sleep(forTimeInterval: 1.1)
+                XCTAssertTrue(app.buttons["startVoice"].isHittable)
+                XCTAssertFalse(app.staticTexts["Connecting…"].exists)
+                XCTAssertFalse(app.staticTexts["Reconnecting"].exists)
+                shot("replay-\(index)-message-\(end)")
+                for visual in (chat["visuals"] as? [[String: Any]] ?? []).filter({ $0["at"] as? Int == end }) {
+                    let title = try XCTUnwrap(visual["title"] as? String)
+                    let card = app.buttons["Show media: " + title].firstMatch
+                    if !card.isHittable { app.swipeUp() }
+                    XCTAssertTrue(card.waitForExistence(timeout: 5))
+                    card.tap()
+                    XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 5))
+                    Thread.sleep(forTimeInterval: 1)
+                    XCTAssertFalse(app.staticTexts["Connecting…"].exists)
+                    shot("replay-\(index)-media-\(end)")
+                    if app.webViews.buttons["Show whole diagram"].exists {
+                        app.webViews.buttons["Show whole diagram"].tap()
+                        shot("replay-\(index)-overview-\(end)")
+                    }
+                    app.buttons["maximizeConversation"].tap()
+                }
+            }
+        }
+    }
+
     @MainActor func testVoiceMediaPresentationAndRecovery() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait

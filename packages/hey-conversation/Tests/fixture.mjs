@@ -8,6 +8,7 @@ import {resolve} from 'node:path';
 import {mediaControl,mediaReply} from './media-fixture.mjs';
 
 const root=resolve(import.meta.dirname,'..'), build=resolve(root,'.build/fixture');
+const replays=process.env.CONVERSATION_REPLAY?JSON.parse(readFileSync(process.env.CONVERSATION_REPLAY,'utf8')):[];
 const origin='https://localhost:4788';
 let offline=false, remote=false, lost=false, delayedMute=false, revision=1, selected='11111111-1111-4111-8111-111111111111', session=null, muted=false, paused=false, played=0;
 let localDown=false, localHang=false, leaveAfterSend=false, sendAttempts=0, bridgeOpens=0;
@@ -77,6 +78,7 @@ async function handler(req,res) {
   try { for await(const part of req)bytes+=part; }
   catch(error) { if(req.aborted)return; throw error; }
   const json=(value,status=200)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(value));};
+  if(req.url==='/replays' && req.socket.localPort===4787)return json(replays.map(({title,messages,visuals})=>({title,messages:messages.length,visuals})));
   if(req.url==='/control') {
     const input=bytes?JSON.parse(bytes):{};
     if(input.reset||input.releaseIdleState){deferIdleState=false;for(const reply of idleResponses.splice(0))reply();}
@@ -121,6 +123,10 @@ async function handler(req,res) {
     if('blockedInput'in input)blockedInput=input.blockedInput;
     if('deferIdleState'in input)deferIdleState=input.deferIdleState;
     if(mediaControl(input,chats.get(selected)))revision++;
+    if(Number.isInteger(input.replayChat)){
+      const replay=replays[input.replayChat],chat=chats.get(selected),end=input.replayEnd??replay.messages.length;
+      chat.messages=replay.messages.slice(0,end);chat.visuals=replay.visuals.filter(v=>v.at<=end);chat.tools=replay.tools.filter(t=>t.at<=end);chat.media=replay.media;revision++;
+    }
     if(input.longHistory){chats.get(selected).messages=Array.from({length:80},(_,index)=>({speaker:index%2?'Hey Boss':'You',text:`History message ${index+1}.`}));revision++;}
     if('toolActivity'in input){
       chats.get(selected).tools=input.toolActivity?[
@@ -183,7 +189,7 @@ async function handler(req,res) {
     else complete(false);
   };
   switch(p.action) {
-    case 'image':return reply(mediaReply(chat,p.media));
+    case 'image':return reply(chat.media?.[p.media]??mediaReply(chat,p.media));
     case 'allow':case 'decline':
       if(!approval||p.text!==approval.id)return json({status:'error',error:'This approval has ended.'});
       approvalDecisions.push({action:p.action,text:p.text});approval=null;revision++;return reply({});
