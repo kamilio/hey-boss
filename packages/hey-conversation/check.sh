@@ -15,7 +15,7 @@ go build -C ../hey-tunnel/tests/peer -o "$PWD/.build/fixture/peer" .
 if [[ ! -x ../hey-tunnel/target/release/hey-tunnel ]]; then
   CARGO_TARGET_DIR="$PWD/../hey-tunnel/target" cargo build --manifest-path ../hey-tunnel/Cargo.toml --release --bin hey-tunnel
 fi
-node Tests/fixture.mjs > .build/fixture/server.log 2>&1 &
+CONVERSATION_SIMULATOR="$device" node Tests/fixture.mjs > .build/fixture/server.log 2>&1 &
 fixture=$!
 test_result=0
 cleanup() {

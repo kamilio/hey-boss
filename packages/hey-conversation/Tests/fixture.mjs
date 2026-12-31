@@ -161,14 +161,14 @@ async function handler(req,res) {
       const input=JSON.parse(bytes);
       // Read the simulator's copied public command without a second app's paste prompt.
       const public_key=input.copiedCommand
-        ? execFileSync('xcrun',['simctl','pbpaste','booted'],{encoding:'utf8'}).trim().match(/^hey-boss chat web --pair-browser ([A-Za-z0-9+/]{43}=)$/)?.[1]
+        ? execFileSync('xcrun',['simctl','pbpaste',process.env.CONVERSATION_SIMULATOR||'booted'],{encoding:'utf8'}).trim().match(/^hey-boss chat web --pair-browser ([A-Za-z0-9+/]{43}=)$/)?.[1]
         : input.public_key;
       const key=Buffer.from(public_key||'','base64');
       if(key.length!==32 || key.toString('base64')!==public_key)return json({},400);
       const enrolled=await fetch(peerConfig.control_url,{method:'POST',body:JSON.stringify({public_key,address:'10.254.254.2'})});
       if(!enrolled.ok)return json({},503);
       const profile={public_key,bridge_url:'wss://localhost:4788/tunnel',router_public_key:peerConfig.router_public_key,tunnel_address:'10.254.254.2',backend_url:'https://backend.internal:8443/',backend_address:'10.254.254.1',ca_certificate:peerConfig.ca_certificate,token:'fixture-token',local_url:'https://localhost:8443'};
-      if(input.copyToSimulator)execFileSync('xcrun',['simctl','pbcopy','booted'],{input:JSON.stringify(profile)});
+      if(input.copyToSimulator)execFileSync('xcrun',['simctl','pbcopy',process.env.CONVERSATION_SIMULATOR||'booted'],{input:JSON.stringify(profile)});
       return json(profile);
     } catch(error) {
       console.error('Fixture pairing failed:',error.message);
