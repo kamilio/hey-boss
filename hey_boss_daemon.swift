@@ -13320,7 +13320,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             let description = (item["description"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let fallback = item["provider"] != nil ? "Delegation" : files != nil ? "Edit files" : item["command"] != nil ? "Run command" : item["tool"] as? String ?? data["name"] as? String ?? "Tool call"
             let isNew = !activities.contains { $0.id == id }
-            if isNew && !stream.isEmpty { finishMessage(stream) }
+            if directory != nil && isNew && !stream.isEmpty { finishMessage(stream) }
             let activity = ToolActivity(id: id, afterMessage: messages.count, description: description.isEmpty ? fallback : description,
                 command: item["command"] as? String ?? files, output: item["description"] == nil ? String(result.prefix(10000)) : result,
                 state: kind == "ToolStarted" ? "Running" : data["failed"] as? Bool == true ? "Failed" : "Completed",

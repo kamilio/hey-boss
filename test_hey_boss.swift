@@ -7979,6 +7979,10 @@ func auditSpeak(_ root: String) throws {
     speak("Finishing the check.")
     precondition(passage() == "Checking the result.", "Progress must queue behind existing speech")
     precondition(chat.rows.count == 1 && chat.conversationHistory.count == 1, "Progress must not add transcript messages")
+    chat.event(["TextDelta":["text":"The check "]])
+    chat.event(["ToolStarted":["id":"parallel", "input":["command":"true", "description":"Check"]]])
+    chat.event(["ToolCompleted":["id":"parallel", "output":["command":"true", "description":"Check"]]])
+    chat.event(["TextDelta":["text":"passed."]])
     chat.event(["Message":["text":"The check passed."]])
     chat.event(["TurnCompleted":["status":"Completed", "output":"The check passed."]])
     var heard: [String] = []
