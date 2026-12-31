@@ -19,6 +19,12 @@ const checkBox=async(page,selector,box)=>{
     return Math.abs(mark.left-left-width*box.x)<1 && Math.abs(mark.top-top-height*box.y)<1 && Math.abs(mark.width-width*box.w)<1 && Math.abs(mark.height-height*box.h)<1;
   },{selector,box});
 };
+const checkCueVisible=async(page,name)=>page.waitForFunction(name=>{
+  const cue=document.querySelector('.media-'+name),stage=document.querySelector('#presentationStage');
+  if(!cue || cue.hidden)return false;
+  const mark=cue.getBoundingClientRect(),viewport=stage.getBoundingClientRect();
+  return mark.left>=viewport.left && mark.right<=viewport.left+stage.clientWidth && mark.top>=viewport.top && mark.bottom<=viewport.top+stage.clientHeight;
+},name);
 const html='<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/components.css"><link rel="stylesheet" href="/media.css"><style>body{margin:0;padding:12px;height:100dvh;box-sizing:border-box;display:flex}#media{flex:1}</style><section id="media"></section><script src="/media.js"></script><script>window.media=HeyBossMedia.mount(document.getElementById("media"));window.changes=[];window.addEventListener("slidechange",e=>changes.push(e.detail.index));</script>';
 const server=http.createServer((req,res)=>{
   if(req.url==='/'){res.setHeader('Content-Type','text/html');return res.end(html);}
@@ -161,6 +167,64 @@ const server=http.createServer((req,res)=>{
         await page.evaluate(()=>media.cue({clear:true}));
         assert.equal(await page.locator('.media-cue').count(),0);
         await page.setViewportSize({width:390,height:844});
+        // Standalone Read mode must follow narration on both axes without changing zoom
+        // or scrolling the conversation around the viewer.
+        const wide=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"><rect width="1600" height="1000" fill="#dfe4fa"/></svg>').toString('base64');
+        const near={ref:'s1-e1',x:.1,y:.1,w:.05,h:.05},far={...near,x:.85,y:.85};
+        await page.evaluate(async({svg,box})=>{
+          document.body.style.height='1800px';
+          document.querySelector('#media').style.cssText='height:800px;align-self:start';
+          await media.show({kind:'Mermaid',id:'pan'});
+          media.cue({clear:true,highlight:'far',highlightBox:box});
+          await media.show({kind:'Mermaid',id:'pan'},{svg});
+          window.scrollTo(0,40);
+        },{svg:wide,box:far});
+        await checkCueVisible(page,'highlight');
+        const outerScroll=await page.evaluate(()=>({x:scrollX,y:scrollY}));
+        assert.ok(outerScroll.y>0,'Fixture must allow outer-page scrolling');
+        assert.equal(await page.locator('#presentationImage').evaluate(image=>image.width),1600,'Early cue must retain Read scale');
+        assert.equal(await page.locator('#presentationStage').evaluate(stage=>stage.scrollLeft>0 && stage.scrollTop>0),true,'Early cue must pan both axes');
+        await page.locator('#presentationStage').dblclick({position:{x:160,y:200}});
+        const zoomed=await page.locator('#presentationImage').evaluate(image=>({width:image.width,height:image.height}));
+        assert.equal(zoomed.width,3200);
+        await page.evaluate(box=>media.cue({point:'far',pointBox:box}),far);
+        await checkCueVisible(page,'point');
+        await page.evaluate(({near,far})=>media.cue({clear:true,highlight:'near',highlightBox:near,point:'far',pointBox:far}),{near,far});
+        await checkCueVisible(page,'highlight');
+        const manuallyPanned=await page.locator('#presentationStage').evaluate(stage=>{
+          stage.scrollLeft=100;stage.scrollTop=180;return {x:stage.scrollLeft,y:stage.scrollTop};
+        });
+        // Full state replays include clear:true and fresh box objects, sometimes reordered.
+        await page.evaluate(({near,far})=>{
+          media.cue({clear:true,highlight:'near',highlightBox:{h:near.h,w:near.w,y:near.y,x:near.x,ref:near.ref},point:'far',pointBox:far});
+          media.setActive(true);
+        },{near,far});
+        await page.setViewportSize({width:400,height:850});
+        await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+        assert.deepEqual(await page.locator('#presentationStage').evaluate(stage=>({x:stage.scrollLeft,y:stage.scrollTop})),manuallyPanned,'Repeated cues and resize must retain manual pan');
+        const nextPoint={...far,x:.72,y:.72};
+        await page.evaluate(box=>media.cue({point:'next',pointBox:box}),nextPoint);
+        await checkCueVisible(page,'point');
+        assert.deepEqual(await page.locator('#presentationImage').evaluate(image=>({width:image.width,height:image.height})),zoomed,'New cues must retain current zoom');
+        await page.evaluate(box=>media.cue({clear:true,highlight:'back',highlightBox:box}),near);
+        await checkCueVisible(page,'highlight');
+        assert.deepEqual(await page.evaluate(()=>({x:scrollX,y:scrollY})),outerScroll,'Cue panning must not scroll the outer page');
+        // Loading in a hidden surface defers panning until ResizeObserver sees its viewport.
+        await page.evaluate(async({svg,box})=>{
+          document.querySelector('#media').hidden=true;
+          await media.show({kind:'Mermaid',id:'hidden-pan'},{svg});
+          media.cue({highlight:'far',highlightBox:box});
+        },{svg:wide,box:far});
+        await page.waitForFunction(()=>document.querySelector('#presentationImage').complete && document.querySelector('#presentationImage').naturalWidth===1600);
+        await page.setViewportSize({width:390,height:844});
+        await page.evaluate(()=>{document.querySelector('#media').hidden=false;});
+        await checkCueVisible(page,'highlight');
+        await page.evaluate(box=>{media.setActive(false);media.cue({highlight:'near',highlightBox:box});},near);
+        await page.evaluate(()=>media.setActive(true));
+        await checkCueVisible(page,'highlight');
+        await page.evaluate(()=>{
+          document.body.style.height='';document.querySelector('#media').style.cssText='';window.scrollTo(0,0);
+        });
         await page.evaluate(svg=>media.show({kind:'Mermaid',id:'portrait'},{svg}),Buffer.from(tall).toString('base64'));
         await page.getByRole('button',{name:'Show whole diagram',exact:true}).click();
         await page.waitForFunction(()=>{
@@ -168,7 +232,7 @@ const server=http.createServer((req,res)=>{
           return Math.abs(image.top-stage.top-12)<1 && Math.abs(image.width/image.height-320/600)<.001 && image.bottom<=stage.bottom;
         });
         assert.deepEqual(errors,[]);
-        console.log(name+': snapshots, references, early cues, image regions, zoom, navigation, 4 layouts, SVG security, circuits and cleanup passed');
+        console.log(name+': snapshots, references, early cues, image regions, zoom, cue auto-pan, manual pan, hidden/resize, navigation, 4 layouts, SVG security, circuits and cleanup passed');
       } finally {await browser.close();}
     }
   } finally {server.close();}

@@ -46,7 +46,7 @@ window.HeyBossMedia = {
       <div id="presentationStage" tabindex="0" aria-label="Diagram"><div id="presentationPaper"><img id="presentationImage" alt=""><span id="presentationLoading" role="status" aria-label="Loading media"></span><button class="button" id="presentationRetry" hidden>Media unavailable · retry</button></div></div>`;
     const get=id=>root.querySelector('#'+id), image=get('presentationImage'), stage=get('presentationStage');
     let visual, fit=false, circuit, active=true, source, dimensions, zoom=1, deck;
-    let cues={}, boxes=[];
+    let cues={}, boxes=[], pendingPan=[];
     function layout() {
       if(deck) {
         const viewport=deck.host.querySelector('.slide-viewport');
@@ -66,15 +66,16 @@ window.HeyBossMedia = {
         layoutCues();return;
       }
       if(circuit){layoutCues();return;}
-      if(!image.naturalWidth || image.hidden || !stage.clientHeight)return;
+      if(!image.naturalWidth || image.hidden)return;
+      get('presentationFit').hidden=false;
+      get('presentationFit').textContent=fit?'Read':'Show all';
+      get('presentationFit').ariaLabel=fit?'Read diagram':'Show whole diagram';
+      if(!stage.clientHeight)return;
       const size=visual?.kind==='Mermaid'?1.4:1, width=(dimensions?.width || image.naturalWidth)*size, height=(dimensions?.height || image.naturalHeight)*size;
       const scale=Math.max(0,Math.min(1,(stage.clientWidth-24)/width,(stage.clientHeight-24)/height));
       // A tall diagram opens at reading width instead of shrinking every label to fit its height.
       const reading=Math.min(1,Math.max(1/size,(stage.clientWidth-24)/width));
       const actual=(fit?scale:reading)*zoom;
-      get('presentationFit').hidden=false;
-      get('presentationFit').textContent=fit?'Read':'Show all';
-      get('presentationFit').ariaLabel=fit?'Read diagram':'Show whole diagram';
       image.style.width=width*actual+'px';
       image.style.height=height*actual+'px';
       image.style.alignSelf=visual?.kind==='Mermaid' && height>width && stage.clientHeight>stage.clientWidth?'start':'';
@@ -87,7 +88,7 @@ window.HeyBossMedia = {
       if(image.width>image.height)stage.scrollTop=(stage.scrollHeight-stage.clientHeight)/2;
       else stage.scrollLeft=(stage.scrollWidth-stage.clientWidth)/2;
     }
-    image.onload=()=>{dimensions??={width:image.naturalWidth,height:image.naturalHeight};get('presentationLoading').hidden=true;layout();readingOrigin();};
+    image.onload=()=>{dimensions??={width:image.naturalWidth,height:image.naturalHeight};get('presentationLoading').hidden=true;layout();readingOrigin();panCues();};
     image.onerror=failed;
     get('presentationFit').onclick=()=>{
       fit=!fit;zoom=1;layout();readingOrigin();
@@ -119,7 +120,7 @@ window.HeyBossMedia = {
     get('presentationRetry').onclick=()=>{get('presentationRetry').hidden=true;get('presentationLoading').hidden=false;retry?.();};
     get('hidePresentationMedia').hidden=!hide;
     get('hidePresentationMedia').onclick=()=>hide?.();
-    const observer=new ResizeObserver(layout);observer.observe(stage);
+    const observer=new ResizeObserver(()=>{layout();panCues();});observer.observe(stage);
     function layoutCues() {
       for(const {element,target,box} of boxes) {
         const bounds=target.getBoundingClientRect(),parent=element.parentElement,parentBounds=parent.getBoundingClientRect();
@@ -137,6 +138,20 @@ window.HeyBossMedia = {
         element.style.left=left+(box?.x || 0)*width+'px';element.style.top=top+(box?.y || 0)*height+'px';
         element.style.width=(box?.w ?? 1)*width+'px';element.style.height=(box?.h ?? 1)*height+'px';
       }
+    }
+    function panCues() {
+      // onload must establish the reading origin before a cue consumes its pending pan.
+      if(!pendingPan.length || deck || circuit || !active || !get('presentationLoading').hidden || !image.complete || !image.naturalWidth || !stage.clientWidth || !stage.clientHeight)return;
+      const targets=boxes.filter(({name,element})=>pendingPan.includes(name) && !element.hidden);
+      if(!targets.length)return;
+      const bounds=targets.map(({element})=>element.getBoundingClientRect());
+      const left=Math.min(...bounds.map(box=>box.left)),right=Math.max(...bounds.map(box=>box.right));
+      const top=Math.min(...bounds.map(box=>box.top)),bottom=Math.max(...bounds.map(box=>box.bottom));
+      const viewport=stage.getBoundingClientRect(),x=viewport.left+stage.clientLeft,y=viewport.top+stage.clientTop;
+      // Only new targets move the viewport. Replayed state and later layouts retain manual pan.
+      pendingPan=[];
+      if(left<x+24 || right>x+stage.clientWidth-24)stage.scrollLeft+=(left+right)/2-x-stage.clientWidth/2;
+      if(top<y+24 || bottom>y+stage.clientHeight-24)stage.scrollTop+=(top+bottom)/2-y-stage.clientHeight/2;
     }
     function renderCues() {
       for(const element of root.querySelectorAll('.slide-highlight,.slide-point'))element.classList.remove('slide-highlight','slide-point');
@@ -158,13 +173,13 @@ window.HeyBossMedia = {
         if(!target)continue;
         if(box && !['x','y','w','h'].every(key=>Number.isFinite(box[key])))continue;
         const element=document.createElement('span');element.className='media-cue media-'+name;element.setAttribute('aria-hidden','true');
-        (deck || circuit?block:get('presentationPaper')).append(element);boxes.push({element,target,box});
+        (deck || circuit?block:get('presentationPaper')).append(element);boxes.push({name,element,target,box});
       }
       for(const [instance,mark] of marks)instance.mark(mark);
-      layoutCues();
+      layoutCues();panCues();
     }
     function clearCues() {
-      cues={};renderCues();
+      cues={};pendingPan=[];renderCues();
     }
     function navigate(index,manual=false) {
       if(!deck || !Number.isInteger(index) || index<1 || index>deck.pages.length || index===deck.index)return;
@@ -180,11 +195,17 @@ window.HeyBossMedia = {
       const ref=highlightBox?.ref || pointBox?.ref || highlight || point;
       const next=index??(ref?Number(ref.match(/^s(\d+)/)?.[1]):deck?.index);
       navigate(next);
+      const previous={...cues};
       if(reset)cues={};
       cues.index=next;
       for(const [name,value,box] of [['highlight',highlight,highlightBox],['point',point,pointBox]]) {
         if(value!==undefined || box!==undefined){cues[name]=value;cues[name+'Box']=box;}
+        const before=previous[name+'Box'],after=cues[name+'Box'];
+        if(previous[name]!==cues[name] || ['ref','x','y','w','h','component'].some(key=>before?.[key]!==after?.[key])) {
+          if(!pendingPan.includes(name))pendingPan.push(name);
+        }
       }
+      pendingPan=pendingPan.filter(name=>cues[name] || cues[name+'Box']);
       renderCues();
     }
     stage.addEventListener('keydown',event=>{
@@ -269,7 +290,7 @@ window.HeyBossMedia = {
       return current.ready;
     }
     function clear(keepCues=false) {
-      if(!keepCues)cues={};
+      if(!keepCues){cues={};pendingPan=[];}
       for(const {element} of boxes)element.remove();boxes=[];
       for(const preview of deck?.circuits || [])preview.instance.dispose();
       for(const page of deck?.pages || [])observer.unobserve(page.firstElementChild);
@@ -323,7 +344,7 @@ window.HeyBossMedia = {
       cue,
       get slideCount() {return deck?.pages.length || 0;},
       failed,
-      setActive(value) {active=value;circuit?.setActive(value);for(const preview of deck?.circuits || [])preview.instance.setActive(value && preview.index===deck.index);if(value)layout();},
+      setActive(value) {active=value;circuit?.setActive(value);for(const preview of deck?.circuits || [])preview.instance.setActive(value && preview.index===deck.index);if(value){layout();panCues();}},
       dispose() {clear();observer.disconnect();}
     };
   }
