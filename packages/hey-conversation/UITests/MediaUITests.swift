@@ -1,6 +1,31 @@
 import XCTest
 
 extension ConversationUITests {
+    @MainActor func testMediaReadingWithLargeText() throws {
+        continueAfterFailure = false
+        app.launchArguments = ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        XCUIDevice.shared.orientation = .portrait
+        defer { app.terminate(); app.launchArguments = []; XCUIDevice.shared.orientation = .portrait }
+        _ = try pairFixture()
+        try control(["mediaContent": true])
+        let card = app.buttons["Show media: Mermaid example"]
+        XCTAssertTrue(card.waitForExistence(timeout: 10))
+        card.tap()
+        let overview = app.webViews.buttons["Show whole diagram"]
+        XCTAssertTrue(overview.waitForExistence(timeout: 10))
+        XCTAssertTrue(overview.isHittable)
+        XCTAssertGreaterThanOrEqual(overview.frame.height, 44)
+        shot("media-large-reading")
+        overview.tap()
+        XCTAssertTrue(app.webViews.buttons["Read diagram"].isHittable)
+        shot("media-large-overview")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        XCTAssertTrue(app.buttons["maximizeConversation"].isHittable)
+        shot("media-large-landscape")
+        app.buttons["maximizeConversation"].tap()
+        XCTAssertTrue(messageField.waitForExistence(timeout: 5))
+    }
+
     @MainActor func testSavedConversationReplay() throws {
         let request = URLRequest(url: URL(string: "http://127.0.0.1:4787/replays")!)
         let loaded = expectation(description: "Saved conversation inventory")
