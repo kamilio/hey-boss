@@ -3,7 +3,7 @@ window.HeyBossMedia = {
   mount(root, {retry, hide} = {}) {
     root.classList.add('conversation-media');
     root.innerHTML = `<div class="bar"><div><span id="presentationKind"></span><h2 id="presentationTitle"></h2></div><button class="button" id="presentationFit">Fit</button><button class="icon-button" id="hidePresentationMedia" aria-label="Hide media" title="Hide media">×</button></div>
-      <div id="presentationStage" tabindex="0" aria-label="Diagram"><div id="presentationPaper"><img id="presentationImage" alt=""><span id="presentationLoading" role="status">Loading media…</span><button class="button" id="presentationRetry" hidden>Media unavailable · retry</button></div></div>`;
+      <div id="presentationStage" tabindex="0" aria-label="Diagram"><div id="presentationPaper"><img id="presentationImage" alt=""><span id="presentationLoading" role="status" aria-label="Loading media"></span><button class="button" id="presentationRetry" hidden>Media unavailable · retry</button></div></div>`;
     const get=id=>root.querySelector('#'+id), image=get('presentationImage'), stage=get('presentationStage');
     let visual, fit=false, circuit, active=true, source, dimensions, zoom=1;
     function layout() {
