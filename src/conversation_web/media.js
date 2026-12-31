@@ -36,7 +36,8 @@ window.HeyBossMedia = {
       if(!oldWidth || image.hidden)return;
       const bounds=stage.getBoundingClientRect(),left=x-bounds.left,top=y-bounds.top;
       const anchorX=stage.scrollLeft+left,anchorY=stage.scrollTop+top;
-      zoom=Math.min(6,Math.max(1,zoom*factor));layout();
+      const minimum=Math.min(1,(stage.clientWidth-24)/oldWidth*zoom,(stage.clientHeight-24)/image.getBoundingClientRect().height*zoom);
+      zoom=Math.min(6,Math.max(minimum,zoom*factor));layout();
       const ratio=image.getBoundingClientRect().width/oldWidth;
       stage.scrollLeft=anchorX*ratio-left;stage.scrollTop=anchorY*ratio-top;
     }
