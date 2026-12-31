@@ -1,0 +1,4 @@
+module CConversationDiagrams {
+    header "ConversationDiagrams.h"
+    export *
+}
