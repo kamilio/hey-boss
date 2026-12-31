@@ -24,9 +24,13 @@ extension ConversationUITests {
 
         scroll.swipeDown()
         XCTAssertTrue(app.buttons["Back to latest"].waitForExistence(timeout: 5))
-        // Appending a message changes accessibility traversal indices. Follow the same visible text.
-        let reading = app.links["A focused conversation"]
-        XCTAssertTrue(reading.isHittable)
+        // UIKit exposes this linked heading as a TextView; traversal indices change when a reply arrives.
+        let headings = app.textViews.matching(NSPredicate(format: "label == %@", "A focused conversation"))
+        let reading = headings.firstMatch
+        XCTAssertTrue(reading.waitForExistence(timeout: 5))
+        XCTAssertEqual(headings.count, 1, "Track one exact heading across the appended reply.")
+        XCTAssertGreaterThan(reading.frame.width, 0)
+        XCTAssertGreaterThan(reading.frame.height, 0)
         XCTAssertGreaterThanOrEqual(reading.frame.minY, scroll.frame.minY)
         XCTAssertLessThanOrEqual(reading.frame.maxY, scroll.frame.maxY)
         shot("follow-latest-older-reading-before-reply")
