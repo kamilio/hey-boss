@@ -22,7 +22,7 @@ var resolvedAgentRevision: String?
 func agentRevision() throws -> String {
     if let revision = resolvedAgentRevision { return revision }
     let lock = try String(contentsOf: root.appendingPathComponent("assets/conversation-native/Cargo.lock"), encoding: .utf8)
-    let upstream = lock.components(separatedBy: .newlines).first { $0.hasPrefix("source = \"git+https://github.com/poe-platform/poe-code?branch=main#") }
+    let upstream = lock.components(separatedBy: .newlines).first { $0.hasPrefix("source = \"git+https://github.com/poe-platform/poe-code?rev=") }
     let revision = String(upstream?.split(separator: "#").last?.dropLast() ?? "")
     require(revision.count == 40 && revision.allSatisfy { $0.isHexDigit }, "Cargo.lock must pin Nova Agent’s GitHub revision")
     resolvedAgentRevision = revision; return revision
