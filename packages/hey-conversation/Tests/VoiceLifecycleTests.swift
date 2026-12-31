@@ -53,15 +53,18 @@ final class VoiceLifecycleTests: XCTestCase {
             _ = try await fixture(["pendingStart": false, "lostInput": true, "partialInput": true])
             deadline = released.advanced(by: .seconds(5))
             var status = try await fixture()
+            var readyAt: ContinuousClock.Instant?
             while (!store.voiceOn || (status["inputRetries"] as? Int ?? 0) < 2), ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(10)); status = try await fixture()
+                if store.voiceOn, readyAt == nil { readyAt = .now }
             }
             XCTAssertTrue(store.voiceOn, store.notice)
             XCTAssertEqual(status["firstInput"] as? String, first.0.base64EncodedString())
             XCTAssertGreaterThanOrEqual(status["inputRetries"] as? Int ?? 0, 2)
             XCTAssertEqual(status["inputMismatches"] as? Int, 0)
             XCTAssertGreaterThanOrEqual(status["inputBytes"] as? Int ?? 0, first.0.count)
-            print("Voice startup: local feedback \(feedback), first observed capture \(capture); ready/retried input after release \(released.duration(to: .now)). Capture target is 100 ms; simulator hardware timing is reported, not hidden.")
+            let ready = try XCTUnwrap(readyAt)
+            print("Voice startup: local feedback \(feedback), first observed capture \(capture), server ready \(tapped.duration(to: ready)) after tap / \(released.duration(to: ready)) after release, retried input \(released.duration(to: .now)) after release. Capture target is 100 ms; simulator hardware timing is reported, not hidden.")
         } catch {
             _ = try? await fixture(["pendingStart": false])
             await store.disconnect(); throw error
