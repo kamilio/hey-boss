@@ -10,7 +10,7 @@ extension ConversationUITests {
         _ = try pairFixture()
         try control(["offline": true])
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
+        XCTAssertTrue(app.buttons["startVoice"].isEnabled, "Local capture remains available while the Mac is offline.")
         let message = "Keep this queued message in exactly the same place when the connection returns, without changing its wrapping."
         messageField.tap(); messageField.typeText(message)
         app.buttons["Send message"].tap()
