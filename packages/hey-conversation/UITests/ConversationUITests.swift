@@ -409,9 +409,21 @@ final class ConversationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["endVoice"].isHittable)
         shot("voice-transcript-portrait")
         try control(["longHistory": true])
-        XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.textViews["History message 78."].isHittable, "Voice must leave earlier transcript readable.")
+        let latest = app.textViews["History message 80."].firstMatch
+        let earlier = app.textViews["History message 78."].firstMatch
+        XCTAssertTrue(latest.waitForExistence(timeout: 10))
+        let readable = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            [earlier, latest].allSatisfy { row in
+                row.exists && row.frame.width > 0 && row.frame.height > 0 &&
+                    row.frame.minX >= transcript.frame.minX && row.frame.maxX <= transcript.frame.maxX &&
+                    row.frame.minY >= transcript.frame.minY && row.frame.maxY <= transcript.frame.maxY
+            }
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [readable], timeout: 5), .completed,
+                       "Voice must leave the complete latest and earlier transcript rows readable.")
+        shot("voice-transcript-rows-visible")
         transcript.swipeDown()
+        XCTAssertTrue(app.buttons["Back to latest"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Back to latest"].isHittable, "Voice must preserve transcript scrolling.")
         shot("voice-transcript-current-reply")
         app.buttons["Mute microphone"].tap()
