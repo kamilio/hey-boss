@@ -101,7 +101,9 @@ struct ConversationView: View {
                                 .allowsHitTesting(!presenting).accessibilityHidden(presenting)
                             if presenting { voicePresentation.transition(.opacity) }
                         }.animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: presenting)
-                        composer.layoutPriority(1)
+                        if !presentingMedia || voiceActive || (store.snapshot?.visuals?.isEmpty ?? true) {
+                            composer.layoutPriority(1)
+                        }
                     }
                 }.accessibilityHidden(store.showChats && !wide)
                 ZStack(alignment: .leading) {
@@ -439,7 +441,7 @@ struct ConversationView: View {
                             .id(chat + "/" + visual.id)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    if reply?.isEmpty == false || !tools.isEmpty {
+                    if (voiceActive || visual == nil) && (reply?.isEmpty == false || !tools.isEmpty) {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 12) {
                                 if !tools.isEmpty { ConversationTools(tools: tools).id(start) }

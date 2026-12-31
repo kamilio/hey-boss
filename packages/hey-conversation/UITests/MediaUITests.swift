@@ -8,6 +8,8 @@ extension ConversationUITests {
         defer { app.terminate(); app.launchArguments = []; XCUIDevice.shared.orientation = .portrait }
         _ = try pairFixture()
         try control(["mediaContent": true])
+        messageField.tap(); messageField.typeText("Keep this thought.")
+        app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
         let card = app.buttons["Show media: Mermaid example"]
         XCTAssertTrue(card.waitForExistence(timeout: 10))
         card.tap()
@@ -15,6 +17,7 @@ extension ConversationUITests {
         XCTAssertTrue(overview.waitForExistence(timeout: 10))
         XCTAssertTrue(overview.isHittable)
         XCTAssertGreaterThanOrEqual(overview.frame.height, 44)
+        XCTAssertFalse(messageField.exists)
         shot("media-large-reading")
         overview.tap()
         XCTAssertTrue(app.webViews.buttons["Read diagram"].isHittable)
@@ -24,6 +27,7 @@ extension ConversationUITests {
         shot("media-large-landscape")
         app.buttons["maximizeConversation"].tap()
         XCTAssertTrue(messageField.waitForExistence(timeout: 5))
+        XCTAssertEqual(messageField.value as? String, "Keep this thought.")
     }
 
     @MainActor func testSavedConversationReplay() throws {
