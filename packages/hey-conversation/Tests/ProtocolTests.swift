@@ -74,6 +74,7 @@ final class ProtocolTests: XCTestCase {
         while store.voiceOn, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertFalse(store.voiceOn)
         XCTAssertTrue(store.notice.isEmpty, store.notice)
+        try await waitForConversation(store) { UserDefaults.standard.dictionary(forKey: "voiceStops") == nil }
         XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStops"))
     }
 
