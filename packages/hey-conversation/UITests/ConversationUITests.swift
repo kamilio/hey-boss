@@ -410,8 +410,9 @@ final class ConversationUITests: XCTestCase {
         shot("voice-transcript-portrait")
         try control(["longHistory": true])
         XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
-        transcript.swipeDown()
         XCTAssertTrue(app.textViews["History message 78."].isHittable, "Voice must leave earlier transcript readable.")
+        transcript.swipeDown()
+        XCTAssertTrue(app.buttons["Back to latest"].isHittable, "Voice must preserve transcript scrolling.")
         shot("voice-transcript-current-reply")
         app.buttons["Mute microphone"].tap()
         XCTAssertTrue(app.buttons["Unmute microphone"].waitForExistence(timeout: 5))
@@ -467,6 +468,7 @@ final class ConversationUITests: XCTestCase {
             XCTAssertGreaterThanOrEqual(control.frame.minX, app.frame.minX, name)
             XCTAssertLessThanOrEqual(control.frame.maxX, app.frame.maxX, name)
             XCTAssertGreaterThanOrEqual(control.frame.width, 44, name)
+            XCTAssertGreaterThanOrEqual(control.frame.height, 44, name)
         }
         let voiceTitle = app.descendants(matching: .any).matching(identifier: "voiceTitle").firstMatch
         XCTAssertTrue(voiceTitle.isHittable)
