@@ -46,6 +46,11 @@ pub fn input(messages: &[Value]) -> Result<Vec<Value>> {
     }
     Ok(input)
 }
+fn function_call(item: &Value) -> Result<Value> {
+    Ok(json!({"id":field(item,"call_id")?, "type":"function",
+        "function":{"name":field(item,"name")?, "arguments":item["arguments"]}}))
+}
+
 pub async fn complete(
     client: &reqwest::Client,
     url: &str,
@@ -55,6 +60,7 @@ pub async fn complete(
     messages: &[Value],
     tools: &[Value],
     speak: bool,
+    ready_calls: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
 ) -> Result<(Value, Value)> {
     let chat = model == "poe/Gemini-4-Neon";
     let body = if chat {
@@ -88,6 +94,7 @@ pub async fn complete(
     };
     let res = client
         .post(endpoint)
+        .timeout(std::time::Duration::from_secs(180))
         .bearer_auth(key)
         .json(&body)
         .send()
@@ -105,6 +112,22 @@ pub async fn complete(
     let mut items = vec![];
     let mut delta = String::new();
     let mut calls = std::collections::BTreeMap::<u64, Value>::new();
+    let mut sent = std::collections::HashMap::new();
+    let mut ready = |call: &Value| -> Result<()> {
+        let Some(tx) = &ready_calls else { return Ok(()) };
+        let id = field(call, "id")?;
+        let args = field(&call["function"], "arguments")?;
+        let signature = (field(&call["function"], "name")?.to_owned(), args.trim().to_owned());
+        if let Some(previous) = sent.get(id) {
+            ensure!(previous == &signature, "Provider changed a completed tool call");
+        } else {
+            serde_json::from_str::<Value>(args)?;
+            sent.insert(id.to_owned(), signature);
+            tx.send(call.clone())?;
+        }
+        Ok(())
+    };
+    let mut pending = std::collections::HashMap::new();
     let mut finished = false;
     let mut usage = Value::Null;
     loop {
@@ -127,6 +150,7 @@ pub async fn complete(
                         "Incomplete tool call"
                     );
                     serde_json::from_str::<Value>(field(&call["function"], "arguments")?)?;
+                    ready(call)?;
                 }
                 message["tool_calls"] = json!(calls.into_values().collect::<Vec<_>>());
             }
@@ -157,9 +181,18 @@ pub async fn complete(
                         let call = calls.entry(index).or_insert_with(|| json!({"id":"","type":"function","function":{"name":"","arguments":""}}));
                         for path in ["/id", "/function/name", "/function/arguments"] {
                             if let Some(text) = part.pointer(path).and_then(Value::as_str) {
-                                let target = call.pointer_mut(path).unwrap();
-                                *target = json!(format!("{}{text}", target.as_str().unwrap()));
+                                if let Some(Value::String(target)) = call.pointer_mut(path) {
+                                    target.push_str(text);
+                                }
                             }
+                        }
+                        // Chat Completions has no per-call done event. Wait for a full object.
+                        if field(call, "id").is_ok() && field(&call["function"], "name").is_ok()
+                            && let Some(raw) = call["function"]["arguments"].as_str()
+                            && raw.trim_end().ends_with('}')
+                            && serde_json::from_str::<serde_json::Map<String, Value>>(raw).is_ok()
+                        {
+                            ready(call)?;
                         }
                     }
                     if let Some(reason) = choice["finish_reason"].as_str() {
@@ -181,7 +214,24 @@ pub async fn complete(
                         emit(json!({"TextDelta":{"text":s}}))?;
                     }
                 }
-                Some("response.output_item.done") => items.push(event["item"].clone()),
+                Some("response.output_item.added") if event["item"]["type"] == "function_call" => {
+                    if let Some(id) = event["item"]["id"].as_str() {
+                        pending.insert(id.to_owned(), event["item"].clone());
+                    }
+                }
+                Some("response.function_call_arguments.done") => {
+                    if let Some(mut item) = event["item_id"].as_str().and_then(|id| pending.remove(id)) {
+                        item["arguments"] = event["arguments"].clone();
+                        ready(&function_call(&item)?)?;
+                    }
+                }
+                Some("response.output_item.done") => {
+                    let item = &event["item"];
+                    if item["type"] == "function_call" {
+                        ready(&function_call(item)?)?;
+                    }
+                    items.push(item.clone());
+                }
                 Some("response.completed") => {
                     if let Some(output) = event["response"]["output"]
                         .as_array()
@@ -193,10 +243,11 @@ pub async fn complete(
                     let mut texts = vec![];
                     for item in items {
                         match item["type"].as_str(){
-                        Some("function_call") => calls.push(json!({
-                            "id": field(&item,"call_id")?, "type":"function",
-                            "function": {"name":field(&item,"name")?, "arguments":item["arguments"]}
-                        })),
+                        Some("function_call") => {
+                            let call = function_call(&item)?;
+                            ready(&call)?;
+                            calls.push(call);
+                        }
                         Some("message") => {
                             for part in item["content"].as_array().into_iter().flatten() {
                                 if let Some(text) = part["text"].as_str().or_else(|| part["refusal"].as_str()) {
@@ -349,6 +400,7 @@ mod tests {
                     &messages,
                     &[json!({"type":"function","name":"shell","parameters":{"type":"object"}})],
                     true,
+                    None,
                 ),
             )
             .await?;
@@ -410,7 +462,8 @@ mod tests {
                     "Test",
                     &[],
                     &[],
-                    false
+                    false,
+                    None,
                 )
                 .await
                 .is_err()

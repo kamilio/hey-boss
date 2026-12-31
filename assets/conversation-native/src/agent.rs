@@ -153,86 +153,140 @@ pub async fn run_with_input(
         }
     };
     loop {
-        let completion = provider::complete(
-            tools.http,
-            url,
-            key,
-            model,
-            &prompt,
-            &book.messages,
-            &schemas,
-            attached.is_none() && !job,
-        );
-        // A newer input invalidates inference that has not committed any tool calls.
-        let (msg, reported) = tokio::select! {
-            biased;
-            Some(request) = input.recv() => {
-                accept_input(&mut book, &request, tools, state, &mut chat)?;
-                while let Ok(request) = input.try_recv() { accept_input(&mut book, &request, tools, state, &mut chat)?; }
-                continue;
-            }
-            result = completion => result?,
-        };
-        add_usage(&reported);
-        let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
-        let text = msg["content"].as_str().unwrap_or("").to_owned();
-        book.push(msg)?;
-        if !text.is_empty() && (attached.is_none() || calls.is_empty()) {
-            emit(json!({"Message":{"text":text}}))?;
-        }
-        let mut follow_up = input.try_recv().ok();
+        let (tx, mut ready) = tokio::sync::mpsc::unbounded_channel();
+        let mut follow_up = None;
         let mut yielded = false;
-        for call in &calls {
-            let name = field(&call["function"], "name")?;
-            let id = field(call, "id")?;
-            if follow_up.is_some() {
-                book.push(json!({"role":"tool","name":name,"toolCallId":id,"content":"Skipped because the user submitted a follow-up."}))?;
-                continue;
+        let mut started = Vec::new();
+        let mut results = std::collections::HashMap::new();
+        let mut response = None;
+        {
+            use futures_util::{StreamExt, stream::FuturesUnordered};
+            let completion = provider::complete(
+                tools.http, url, key, model, &prompt, &book.messages, &schemas,
+                attached.is_none() && !job, Some(tx),
+            );
+            tokio::pin!(completion);
+            let (cwd, login) = (tools.cwd, tools.login);
+            // Only one consumer can own the viewer acknowledgements and chat filesystem.
+            let serial = tokio::sync::Mutex::new((&mut *tools, &mut chat));
+            let slots = tokio::sync::Semaphore::new(8);
+            let mut running = FuturesUnordered::new();
+            let history = &book.messages;
+            let allowed = &schemas;
+            let serial = &serial;
+            let slots = &slots;
+            let execute = |id: String, name: String, args: Value| async move {
+                let result: Result<Value> = async {
+                    ensure!(!automatic, "Tools unavailable during automatic updates");
+                    ensure!(allowed.iter().any(|t| t["name"] == name), "Tool unavailable: {name}");
+                    match name.as_str() {
+                        "speak" => {
+                            emit(json!({"Speak":{"text":field(&args,"text")?}}))?;
+                            return Ok(json!("Queued"));
+                        }
+                        "shell" | "batch" => {
+                            let permits = if name == "shell" { 1 } else {
+                                args["commands"].as_array().map_or(1, |v| v.len().clamp(1,8)) as u32
+                            };
+                            let _permit = slots.acquire_many(permits).await.context("Skipped after follow-up")?;
+                            return crate::plugins::commands(cwd, login, &name, &args).await;
+                        }
+                        "yield_to_user" => anyhow::bail!("Expected no arguments"),
+                        _ => {}
+                    }
+                    let mut guard = serial.lock().await;
+                    ensure!(!slots.is_closed(), "Skipped after follow-up");
+                    let (tools, chat) = &mut *guard;
+                    match name.as_str() {
+                        "t3_read" | "t3_send" | "t3_answer" => crate::t3::call(
+                            tools, attached.context("No attached T3 thread")?, &name, &args,
+                        ).await,
+                        "delegate" => tools.delegates.context("Delegation requires an owned session")?
+                            .start(tools, url, &args, history).map(|r| json!(r.to_string())),
+                        "chat_bash" => {
+                            if chat.is_none() { **chat = Some(crate::chat_bash::ChatBash::open(state)?); }
+                            chat.as_mut().unwrap().call(&args, tools).await
+                        }
+                        _ => tools.call(&name, &args).await,
+                    }
+                }.await;
+                (id, result.unwrap_or_else(|e| json!(e.to_string())))
+            };
+            while !running.is_empty() || follow_up.is_none() && (response.is_none() || !ready.is_empty()) {
+                tokio::select! {
+                    biased;
+                    Some(request) = input.recv(), if follow_up.is_none() => {
+                        slots.close();
+                        follow_up = Some(request);
+                    }
+                    Some((id, result)) = running.next(), if !running.is_empty() => {
+                        results.insert(id, result);
+                    }
+                    Some(call) = ready.recv(), if follow_up.is_none() => {
+                        let name = field(&call["function"], "name")?.to_owned();
+                        let id = field(&call,"id")?.to_owned();
+                        started.push(call.clone());
+                        if yielded {
+                            results.insert(id, json!("Skipped after yielding to the user."));
+                            continue;
+                        }
+                        let args = serde_json::from_str::<Value>(field(&call["function"], "arguments")?)?;
+                        if name == "yield_to_user" && !job && !automatic && args == json!({}) {
+                            yielded = true;
+                            results.insert(id, json!(""));
+                            continue;
+                        }
+                        running.push(execute(id, name, args));
+                    }
+                    result = &mut completion, if response.is_none() && follow_up.is_none() => {
+                        if let Ok((msg, _)) = &result {
+                            let text = msg["content"].as_str().unwrap_or("");
+                            if !text.is_empty() && (attached.is_none() || msg["tool_calls"].is_null()) {
+                                emit(json!({"Message":{"text":text}}))?;
+                            }
+                        }
+                        let result = result.and_then(|(msg, usage)| {
+                            let mut ids = std::collections::HashSet::new();
+                            for call in msg["tool_calls"].as_array().into_iter().flatten() {
+                                ensure!(ids.insert(field(call, "id")?), "Duplicate tool call ID");
+                            }
+                            ensure!(ids.len() == started.len() + ready.len(), "Provider omitted a streamed tool call");
+                            Ok((msg, usage))
+                        });
+                        if result.is_err() {
+                            ready.close();
+                            while ready.try_recv().is_ok() {}
+                        }
+                        response = Some(result);
+                    }
+                    else => break,
+                }
             }
-            let content: Result<Value> = async {
-                ensure!(
-                    !job || schemas.iter().any(|tool| tool["name"] == name),
-                    "Tool unavailable in a background job"
-                );
-                ensure!(!automatic, "Tools unavailable during automatic updates");
-                let args: Value = serde_json::from_str(field(&call["function"], "arguments")?)?;
-                if name == "yield_to_user" {
-                    ensure!(
-                        args.as_object().is_some_and(|v| v.is_empty()),
-                        "Expected no arguments"
-                    );
-                    yielded = true;
-                    return Ok(json!(""));
-                }
-                if matches!(name, "t3_read" | "t3_send" | "t3_answer") {
-                    return crate::t3::call(
-                        tools,
-                        attached.context("No attached T3 thread")?,
-                        name,
-                        &args,
-                    )
-                    .await;
-                }
-                if name == "delegate" {
-                    return tools
-                        .delegates
-                        .context("Delegation requires an owned session")?
-                        .start(tools, url, &args, &book.messages)
-                        .map(|receipt| json!(receipt.to_string()));
-                }
-                if name == "chat_bash" {
-                    if chat.is_none() { chat = Some(crate::chat_bash::ChatBash::open(state)?); }
-                    return chat.as_mut().unwrap().call(&args, tools).await;
-                }
-                tools.call(name, &args).await
-            }
-            .await;
-            let content = content.unwrap_or_else(|e| json!(e.to_string()));
-            let record = json!({"role":"tool","name":name,"toolCallId":id,"content":content});
-            book.push(record)?;
-            follow_up = input.try_recv().ok();
         }
-        if let Some(cut) = compact_at(&book.messages).filter(|_| !yielded) {
+        let mut text = String::new();
+        let mut error = None;
+        let msg = match response {
+            Some(Ok((msg, reported))) => {
+                add_usage(&reported);
+                text = msg["content"].as_str().unwrap_or("").to_owned();
+                msg
+            }
+            other => {
+                error = other.and_then(Result::err);
+                json!({"role":"assistant","content":"","tool_calls":started})
+            }
+        };
+        let calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+        if !calls.is_empty() || error.is_none() && follow_up.is_none() {
+            book.push(msg)?;
+        }
+        for call in &calls {
+            let id = field(call, "id")?;
+            let content = results.remove(id).unwrap_or_else(|| json!("Skipped because the user submitted a follow-up."));
+            book.push(json!({"role":"tool","name":call["function"]["name"],"toolCallId":id,"content":content}))?;
+        }
+        if let Some(error) = error { return Err(error); }
+        if let Some(cut) = compact_at(&book.messages).filter(|_| !yielded && follow_up.is_none()) {
             emit(json!({"AgentStatus":{"text":"Remembering the conversation…"}}))?;
             let (msg, reported) = provider::complete(
                 tools.http,
@@ -243,6 +297,7 @@ pub async fn run_with_input(
                 &book.messages[..cut],
                 &[],
                 false,
+                None,
             )
             .await?;
             add_usage(&reported);

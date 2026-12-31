@@ -1584,3 +1584,51 @@ async fn spoken_follow_up_preserves_automatic_delegate_delivery() -> Result<()> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn chat_commands_are_ordered_while_mac_work_can_start() -> Result<()> {
+    let tmp = scratch();
+    let root = tmp.path();
+    fs::write(root.join("AGENTS.md"), "")?;
+    let mut calls = vec![];
+    for (id, name, command) in [
+        ("write", "chat_bash", "printf ordered > note"),
+        ("read", "chat_bash", "cat note"),
+        ("mac", "shell", "touch mac-started"),
+    ] {
+        let mut call = tool(name, json!({"command":command,"description":id}));
+        call["call_id"] = json!(id);
+        calls.push(call);
+    }
+    let (url, server) = mock(vec![json!(calls), msg("Done.")]).await?;
+    let (ack, mut acks) = mpsc::unbounded_channel();
+    let mut tools = Plugins {
+        delegates: None, home: root, cwd: root, focus: None, login: Path::new("/bin/sh"),
+        resources: root, http: &reqwest::Client::new(), acks: &mut acks,
+    };
+    let (events, mut stream) = mpsc::unbounded_channel();
+    let state = root.join("session.json");
+    let request = json!({"turn":"Run checks"});
+    let run = hey_boss_conversation::EVENTS.scope(events, agent::run(&state, &url, &request, &mut tools));
+    let viewer = async {
+        let mut inspections = 0;
+        while let Some(event) = stream.recv().await {
+            if let Some(media) = event.get("ConversationMedia") {
+                assert_eq!(media["action"], "inspect");
+                while !root.join("mac-started").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                ack.send(json!({"id":media["id"],"state":{}}))?;
+                inspections += 1;
+            }
+        }
+        assert_eq!(inspections, 2);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(10), async { tokio::try_join!(run, viewer) }).await??;
+    let requests = server.await??;
+    let read = requests[1]["input"].as_array().unwrap().iter()
+        .find(|item| item["type"] == "function_call_output" && item["call_id"] == "read").unwrap();
+    assert_eq!(read["output"][0]["text"], "ordered");
+    Ok(())
+}

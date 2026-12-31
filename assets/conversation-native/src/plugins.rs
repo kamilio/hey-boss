@@ -26,6 +26,7 @@ pub fn schemas() -> Vec<Value> {
         &[],
     );
     [
+        ("speak",include_str!("../../conversation-tools/speak.md"),object(json!({"text":s}),&["text"])),
         ("yield_to_user",include_str!("../../conversation-tools/yield_to_user.md"),object(json!({}),&[])),
         ("delegate",include_str!("../../conversation-tools/delegate.md"),object(json!({"request":s,"description":s,"provider":{"type":"string","enum":["poe","t3","claude","codex","pi"],"default":"poe"},"fork":{"type":"boolean"}}),&["request"])),
         ("pronunciation_feedback",include_str!("../../conversation-tools/pronunciation_feedback.md"),object(json!({}),&[])),
@@ -247,25 +248,7 @@ impl Plugins<'_> {
                 );
                 Ok(json!(String::from_utf8_lossy(&result.stdout)))
             }
-            "shell" => Ok(json!(shell(self.cwd, self.login, args).await?)),
-            "batch" => {
-                let list = args["commands"].as_array().context("Missing commands")?;
-                ensure!((1..=8).contains(&list.len()), "batch requires 1–8 commands");
-                for a in list {
-                    field(a, "command")?;
-                    field(a, "description")?;
-                }
-                let outputs = join_all(list.iter().map(|a| async {
-                    let mut out = a.clone();
-                    match shell(self.cwd, self.login, a).await {
-                        Ok(s) => out["output"] = json!(s),
-                        Err(e) => out["error"] = json!(e.to_string()),
-                    };
-                    out
-                }))
-                .await;
-                Ok(json!(serde_json::to_string(&outputs)?))
-            }
+            "shell" | "batch" => commands(self.cwd, self.login, name, args).await,
             "show_media" | "hide_media" => {
                 let data = if name == "hide_media" {
                     json!({})
@@ -335,5 +318,30 @@ impl Plugins<'_> {
             }
             _ => bail!("Unknown conversation tool: {name}"),
         }
+    }
+}
+
+pub async fn commands(cwd: &Path, login: &Path, name: &str, args: &Value) -> Result<Value> {
+    match name {
+        "shell" => Ok(json!(shell(cwd, login, args).await?)),
+        "batch" => {
+            let list = args["commands"].as_array().context("Missing commands")?;
+            ensure!((1..=8).contains(&list.len()), "batch requires 1–8 commands");
+            for a in list {
+                field(a, "command")?;
+                field(a, "description")?;
+            }
+            let outputs = join_all(list.iter().map(|a| async {
+                let mut out = a.clone();
+                match shell(cwd, login, a).await {
+                    Ok(s) => out["output"] = json!(s),
+                    Err(e) => out["error"] = json!(e.to_string()),
+                };
+                out
+            }))
+            .await;
+            Ok(json!(serde_json::to_string(&outputs)?))
+        }
+        _ => unreachable!(),
     }
 }
