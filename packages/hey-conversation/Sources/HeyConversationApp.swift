@@ -58,6 +58,7 @@ struct ConversationView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var profile = ""
     @State private var updatingConnection = false
     @State private var pairing: Task<Void, Never>?
@@ -474,8 +475,8 @@ struct ConversationView: View {
                         if !currentNotice.isEmpty { notice(currentNotice) }
                         Text(approval.text).font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                     }
-                }.frame(minHeight: max(44, approvalMinimumHeight), maxHeight: max(160, approvalMinimumHeight))
-                let actions = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout())
+                }.frame(minHeight: approvalMinimumHeight, maxHeight: .infinity)
+                let actions = dynamicTypeSize.isAccessibilitySize && verticalSizeClass != .compact ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout())
                 actions {
                     Button { Task { await store.action("decline", ["text": approval.id]) } } label: {
                         Text("Decline").fixedSize(horizontal: false, vertical: true)
