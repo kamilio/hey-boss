@@ -686,6 +686,7 @@ final class ConversationStore {
                 } while ready["pending"] as? Bool == true
                 guard !Task.isCancelled, audio === engine, sessionID == id,
                       transport === currentTransport, selection == currentSelection else { throw CancellationError() }
+                if ready["ended"] as? Bool == true { throw CancellationError() }
                 guard ready["duplex"] as? Bool == true, ready["inputAcknowledged"] as? Bool == true else { throw ConversationError("Update Hey Boss on your Mac to start voice.") }
                 let inputBytes = min(32768, max(4, ready["inputBytes"] as? Int ?? 16384)) / 4 * 4
                 try Task.checkCancellation()

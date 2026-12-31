@@ -304,7 +304,7 @@ final class Transport {
             guard !closed, !Task.isCancelled else { return false }
             var request = URLRequest(url: localOrigin.appendingPathComponent("health")); request.timeoutInterval = 1.2
             let reachable: Bool
-            if let (data, result) = try? await session.data(for: request), (result as? HTTPURLResponse)?.statusCode == 200,
+            if let (data, result) = try? await data(for: request), (result as? HTTPURLResponse)?.statusCode == 200,
                let health = try? JSONSerialization.jsonObject(with: data) as? [String: Any], health["local"] as? Bool == true { reachable = true }
             else { reachable = false }
             guard !Task.isCancelled, revision == networkRevision else { return false }
@@ -394,13 +394,32 @@ final class Transport {
         if let token = connection.remote?.token { request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         diagnostics.record(.request_start)
         do {
-            let (data, result) = try await session.data(for: request)
+            let (data, result) = try await data(for: request)
             let status = (result as? HTTPURLResponse)?.statusCode ?? 0
             diagnostics.record(.request_complete, status: status)
             return (status, data)
         } catch {
             diagnostics.record(.request_failed, error: error)
             throw error
+        }
+    }
+    private func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        var task: URLSessionDataTask?
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                guard !closed else { continuation.resume(throwing: CancellationError()); return }
+                // Create on the actor before suspension. URLSession.data(for:)
+                // creates off-actor and can race close()/invalidateAndCancel().
+                task = session.dataTask(with: request) { data, response, error in
+                    if let error { continuation.resume(throwing: error) }
+                    else if let data, let response { continuation.resume(returning: (data, response)) }
+                    else { continuation.resume(throwing: URLError(.badServerResponse)) }
+                }
+                task?.resume()
+            }
+        } onCancel: {
+            Task { @MainActor in task?.cancel() }
         }
     }
 }
