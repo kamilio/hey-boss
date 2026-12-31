@@ -116,6 +116,7 @@ struct ConversationView: View {
                                 .fill(.regularMaterial).ignoresSafeArea(.container, edges: .vertical)
                         }
                         .padding(.trailing, 44)
+                        .geometryGroup()
                         .transition(.move(edge: .leading))
                         .simultaneousGesture(DragGesture().onEnded {
                             if $0.translation.width < -60 && abs($0.translation.width) > abs($0.translation.height) { store.showChats = false }
