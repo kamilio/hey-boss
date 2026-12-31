@@ -460,7 +460,7 @@ struct ConversationView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("voicePresentation")
-            .task { if store.before != nil { await store.page(before: nil) } }
+            .task { if voiceActive, store.before != nil { await store.page(before: nil) } }
     }
 
     private var composer: some View {

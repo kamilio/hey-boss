@@ -40,7 +40,7 @@ extension ConversationUITests {
         app.launchArguments = []
         defer { app.terminate(); app.launchArguments = [] }
         _ = try pairFixture()
-        try control(["longHistory": true])
+        try control(["longHistory": true, "mediaContent": true])
         XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
 
         let scroll = app.scrollViews.firstMatch
@@ -63,6 +63,17 @@ extension ConversationUITests {
             XCTAssertFalse(earlier.exists)
             shot("history-reading-oldest-held-\(checkpoint)")
         }
+
+        let readingPosition = first.frame.minY
+        app.buttons["Show media: Mermaid example"].tap()
+        XCTAssertTrue(app.webViews.images["Mermaid example"].waitForExistence(timeout: 10))
+        Thread.sleep(forTimeInterval: 2)
+        XCTAssertTrue(app.webViews.images["Mermaid example"].exists, "Opening old media must not fetch a page that replaces it.")
+        shot("history-reading-old-media")
+        app.buttons["maximizeConversation"].tap()
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        XCTAssertEqual(first.frame.minY, readingPosition, accuracy: 2, "Closing media must preserve the history reading position.")
+        shot("history-reading-returned-to-same-position")
 
         // Read to the end of this twenty-message page, without jumping to latest.
         for checkpoint in 1...3 {
