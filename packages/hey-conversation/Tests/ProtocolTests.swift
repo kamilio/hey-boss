@@ -2,6 +2,12 @@ import XCTest
 @testable import HeyConversation
 
 final class ProtocolTests: XCTestCase {
+    @MainActor func testSocketAbortNeverLeaksTheSystemErrorIntoTheComposer() {
+        let store = ConversationStore()
+        let error = NSError(domain: NSPOSIXErrorDomain, code: 53)
+        XCTAssertEqual(store.friendly(error), "Couldn’t reach your Mac. Check that it’s awake and try again.")
+    }
+
     @MainActor func testVoiceStartWaitsQuietlyAndCanBeCancelled() async throws {
         _ = try await fixture(["reset": true, "pendingStart": true])
         let transport = try await pairedTransport(); transport.close()
