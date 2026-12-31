@@ -53,6 +53,7 @@ async (page,fixture={}) => {
     if (p.action === "list") r.chats=[{id:firstChat,title:"Current chat"},{id:secondChat,title:"Second chat"}];
     if (p.action === 'open') {chat=p.chat;phase='listening';r.chat=chat;}
     if (p.action === "start") {
+      if(!['portrait','landscape'].includes(p.orientation))throw Error('Voice start omitted the phone orientation');
       startSessions.push(p.session);
       if(pendingStart)return route.fulfill({json:{status:"ok",pending:true}});
       if(!p.keepRecording)throw Error('Voice did not request retention during outages');

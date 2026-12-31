@@ -28,6 +28,21 @@ function modelSettings() {
   text($('modelHint'),!models.length ? 'Folder conversations use your configured Codex model.' : !snapshot.canSelectModel ? 'Finish the current turn to change models.' : 'Saved for this conversation.');
 }
 const wide = matchMedia('(min-width: 800px) and (min-height: 500px)');
+function phoneOrientation() {
+  if(screen.orientation?.type)return screen.orientation.type.split('-')[0];
+  if(typeof window.orientation==='number')return Math.abs(window.orientation)===90 ? 'landscape' : 'portrait';
+  return innerWidth>innerHeight ? 'landscape' : 'portrait';
+}
+let lastOrientation=phoneOrientation();
+function orientationChanged() {
+  const orientation=phoneOrientation();
+  if(orientation===lastOrientation)return;
+  lastOrientation=orientation;
+  if(connected)void api('state',{controlsOnly:true}).catch(e=>notice(e,true));
+}
+screen.orientation?.addEventListener('change',orientationChanged);
+addEventListener('orientationchange',orientationChanged);
+addEventListener('resize',orientationChanged);
 const draftKey = id => 'conversation-draft:' + (id || 'new');
 const queuePrefix = 'conversation-send:';
 const filesKey = id => 'conversation-files:' + id;
@@ -330,7 +345,7 @@ async function api(action, fields = {}) {
   };
   let res;
   try { res = await (await transport()).request('/api', {method:'POST', headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({action, chat, session:voice?.id, ...fields}), signal:AbortSignal.timeout(action==='upload'?30000:6500)}); }
+    body:JSON.stringify({action, chat, session:voice?.id, ...fields, orientation:phoneOrientation()}), signal:AbortSignal.timeout(action==='upload'?30000:6500)}); }
   catch { throw unavailable('The Mac is unavailable. Check the connection and try again.'); }
   if (res.status === 403) {
     requirePair();
@@ -1540,7 +1555,7 @@ async function subscribe(stream) {
     deadline(15000);
     const response=await (await transport()).request('/api',{method:'POST',
       headers:{'Content-Type':'application/json',Accept:'application/x-ndjson'},
-      body:JSON.stringify({action:'watch',chat:stream.chat,session:stream.session,revision:rendered}),
+      body:JSON.stringify({action:'watch',chat:stream.chat,session:stream.session,revision:rendered,orientation:phoneOrientation()}),
       signal:stream.controller.signal});
     if(watch!==stream)return;
     if(response.status===403){requirePair();return;}
