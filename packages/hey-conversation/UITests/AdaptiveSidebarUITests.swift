@@ -39,7 +39,7 @@ extension ConversationUITests {
             XCTAssertEqual(messageField.value as? String, draft)
             app.buttons["Chats"].tap()
             XCTAssertTrue(bar.buttons["Done"].waitForExistence(timeout: 5))
-            app.swipeLeft()
+            bar.swipeDown()
             XCTAssertTrue(bar.waitForNonExistence(timeout: 5))
             XCTAssertEqual(messageField.value as? String, draft)
             shot(category.isEmpty ? "sidebar-05-dismissed" : "sidebar-09-large-dismissed")

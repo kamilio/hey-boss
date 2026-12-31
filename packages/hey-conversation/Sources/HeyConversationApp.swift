@@ -106,30 +106,16 @@ struct ConversationView: View {
                             composer.layoutPriority(1)
                         }
                     }
-                }.accessibilityHidden(store.showChats && !wide)
-                if !wide {
-                    GeometryReader { geometry in
-                        ZStack(alignment: .leading) {
-                            if store.showChats {
-                                Color.black.opacity(0.22).ignoresSafeArea()
-                                    .onTapGesture { store.showChats = false }.accessibilityLabel("Close chats")
-                            }
-                            history.frame(width: min(360, geometry.size.width - 44))
-                                .ignoresSafeArea(.container, edges: .vertical)
-                                .clipShape(UnevenRoundedRectangle(bottomTrailingRadius: 28, topTrailingRadius: 28))
-                                .offset(x: store.showChats ? 0 : -geometry.size.width)
-                                .accessibilityHidden(!store.showChats)
-                                .simultaneousGesture(DragGesture().onEnded { if $0.translation.width < -60 && abs($0.translation.width) > abs($0.translation.height) { store.showChats = false } })
-                                .accessibilityAction(.escape) { store.showChats = false }
-                        }
-                    }.allowsHitTesting(store.showChats)
-                        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: store.showChats)
                 }
             }
         }
         .foregroundStyle(ConversationColors.text)
         .font(.system(size: messageSize))
         .sheet(isPresented: $store.showSettings) { settings }
+        .sheet(isPresented: $store.showChats) {
+            history.presentationDetents([.large]).presentationDragIndicator(.visible)
+        }
+        .onChange(of: wide) { _, wide in if wide { store.showChats = false } }
         .onChange(of: store.snapshot?.visuals?.last?.id) { _, _ in selectedVisual = nil }
         .onChange(of: voiceActive) { _, active in if active { minimizedVoice = false } }
         .quickLookPreview($previewURL)
