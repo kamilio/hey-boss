@@ -30,11 +30,11 @@ extension ConversationUITests {
                 XCTAssertFalse(app.staticTexts["Reconnecting"].exists)
                 shot("replay-\(index)-message-\(end)")
                 for visual in (chat["visuals"] as? [[String: Any]] ?? []).filter({ $0["at"] as? Int == end }) {
-                    let title = try XCTUnwrap(visual["title"] as? String)
-                    let card = app.buttons["Show media: " + title].firstMatch
+                    let id = try XCTUnwrap(visual["id"] as? String)
+                    let card = app.buttons["media-" + id]
                     if !card.isHittable { app.swipeUp() }
                     XCTAssertTrue(card.waitForExistence(timeout: 5))
-                    card.tap()
+                    card.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
                     XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 5))
                     Thread.sleep(forTimeInterval: 1)
                     XCTAssertFalse(app.staticTexts["Connecting…"].exists)

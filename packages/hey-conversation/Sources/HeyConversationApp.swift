@@ -411,6 +411,7 @@ struct ConversationView: View {
                     .frame(minHeight: 44).contentShape(Rectangle())
                     .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 12))
             }.buttonStyle(.plain).accessibilityLabel("Show media: " + visual.title)
+                .accessibilityIdentifier("media-" + visual.id)
         }
     }
 
