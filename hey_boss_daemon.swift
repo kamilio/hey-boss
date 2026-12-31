@@ -9814,6 +9814,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private final class Library: Codable {
         var speechVoice: String? { didSet { dirty = true } }
         var speechVoices: [String: String]? { didSet { dirty = true } }
+        var endedPhoneSessions: Set<UUID>? { didSet { dirty = true } }
         var selected = UUID() { didSet { dirty = true } }
         var draftDirectory: URL?
         var draftSelections: [Selection]?
@@ -9829,7 +9830,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
         }
         var dirty = true
-        enum CodingKeys: String, CodingKey { case selected, draftDirectory, draftSelections, draftCapture, draftText, chats, speechVoice, speechVoices }
+        enum CodingKeys: String, CodingKey { case selected, draftDirectory, draftSelections, draftCapture, draftText, chats, speechVoice, speechVoices, endedPhoneSessions }
     }
     private var library = Library()
     private var chatID: UUID?
@@ -9864,9 +9865,12 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return chats.values.allSatisfy { $0.save() }
         }
         func phone(_ request: PhoneRequest) throws -> [String:Any] {
+            if request.action == "start", let session = request.session,
+               current.library.endedPhoneSessions?.contains(session) == true { return ["ended":true] }
             let source = request.session.flatMap { id in chats.values.first { $0.audio?.phoneSession == id } }
-            if request.action == "exchange" || request.action == "stop" {
-                guard let source else { return request.action == "exchange" ? ["ended":true] : [:] }
+            if request.action == "stop" { return try (source ?? current).phone(request) }
+            if request.action == "exchange" {
+                guard let source else { return ["ended":true] }
                 return try source.phone(request)
             }
             let fresh = request.action == "new"
@@ -10831,6 +10835,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             applySlideCue(["index":index])
             return [:]
         }
+        if p.action == "start", let session = p.session,
+           library.endedPhoneSessions?.contains(session) == true { return ["ended":true] }
         if p.action == "model", p.chat == selected, let model = p.text {
             guard canSelectModel else { return ["chat":selected.uuidString, "stale":true] }
             try selectModel(model)
@@ -10943,7 +10949,15 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return result
         }
         if p.action == "stop" {
+            guard let session = p.session else { throw StorageError(description:"Missing voice session.") }
             if owns { voiceFailed("Voice off") }
+            if let restoreError { throw StorageError(description:restoreError) }
+            // End can arrive before an in-flight Start. Retain its UUID across
+            // daemon restarts, and acknowledge only after the rejection is saved.
+            if library.endedPhoneSessions == nil { library.endedPhoneSessions = [] }
+            library.endedPhoneSessions?.insert(session)
+            try FileManager.default.createDirectory(at: saveURL.deletingLastPathComponent(), withIntermediateDirectories:true, attributes:[.posixPermissions:0o700])
+            try writeLibrary()
             return [:]
         }
         if p.action == "allow" || p.action == "decline" {

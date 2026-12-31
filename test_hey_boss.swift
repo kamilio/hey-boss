@@ -386,6 +386,9 @@ func audit() {
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_MUTED_INTERRUPTION"] {
         app.finishLaunching(); try! auditMutedInterruption(root); return
     }
+    if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_ENDED_PHONE_SESSION"] {
+        app.finishLaunching(); try! auditEndedPhoneSession(root); return
+    }
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_QUEUE"] {
         app.finishLaunching(); try! auditPhoneQueue(root); return
     }
@@ -5855,6 +5858,62 @@ import FoundationModels
 }
 
 @available(macOS 26, *)
+func auditEndedPhoneSession(_ path: String) throws {
+    let root = URL(fileURLWithPath:path), saveURL = root.appendingPathComponent("current.json")
+    let chat = VoiceConversation(cli:"/usr/bin/false", saveURL:saveURL)
+    let sessions = VoiceConversation.Sessions(chat), ended = UUID(), missingChat = UUID()
+    func request(_ action: String, _ session: UUID, chat: UUID? = nil) throws -> PhoneRequest {
+        var fields = ["action":action, "session":session.uuidString]
+        fields["chat"] = chat?.uuidString
+        return try JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:fields))
+    }
+    // A stop can beat its start, even before the requested chat reaches the Mac.
+    _ = try sessions.phone(request("stop", ended, chat:missingChat))
+    let rejected = try sessions.phone(request("start", ended, chat:missingChat))
+    precondition(rejected["ended"] as? Bool == true && chat.audio == nil)
+    _ = try sessions.phone(request("stop", ended))
+    let stored = try JSONSerialization.jsonObject(with:Data(contentsOf:saveURL)) as! [String:Any]
+    precondition((stored["endedPhoneSessions"] as? [String]) == [ended.uuidString])
+    let restored = VoiceConversation(cli:chat.cli, saveURL:saveURL)
+    let relaunched = VoiceConversation.Sessions(restored)
+    let afterRestart = try relaunched.phone(request("start", ended, chat:missingChat))
+    precondition(afterRestart["ended"] as? Bool == true && restored.audio == nil,
+                 "A delayed Start must not resurrect an ended session after daemon restart")
+    let direct = try restored.phone(request("start", ended))
+    precondition(direct["ended"] as? Bool == true)
+
+    let next = UUID(), audio = ReviewAudio()
+    audio.phoneSession = next; restored.audio = audio
+    restored.state(.listening,"Listening")
+    let state = try restored.phone(JSONDecoder().decode(PhoneRequest.self, from:Data(#"{"action":"state"}"#.utf8)))
+    let chatID = UUID(uuidString:state["chat"] as! String)!
+    _ = try relaunched.phone(request("stop", ended))
+    precondition(restored.audio === audio && !audio.stopped, "An old stop must leave a newer session alone")
+    let accepted = try relaunched.phone(request("start", next, chat:chatID))
+    precondition(accepted["inputAcknowledged"] as? Bool == true)
+    _ = try relaunched.phone(request("stop", next, chat:chatID))
+    precondition(audio.stopped && restored.audio == nil)
+    let stoppedAgain = try relaunched.phone(request("start", next, chat:chatID))
+    precondition(stoppedAgain["ended"] as? Bool == true)
+
+    let failedURL = root.appending(path:"failed/current.json")
+    let failed = VoiceConversation(cli:chat.cli, saveURL:failedURL), unsaved = UUID()
+    try FileManager.default.createDirectory(at:failedURL, withIntermediateDirectories:true)
+    do {
+        _ = try failed.phone(request("stop", unsaved))
+        preconditionFailure("Stop must not acknowledge a failed durable write")
+    } catch { }
+    let held = try failed.phone(request("start", unsaved))
+    precondition(held["ended"] as? Bool == true)
+    try FileManager.default.removeItem(at:failedURL)
+    _ = try failed.phone(request("stop", unsaved))
+    let recovered = VoiceConversation(cli:chat.cli, saveURL:failedURL)
+    let retried = try recovered.phone(request("start", unsaved))
+    precondition(retried["ended"] as? Bool == true)
+    print("PASS stop-before-start survives restart, rejects late starts, isolates newer sessions, and retries failed durable writes")
+}
+
+@available(macOS 26, *)
 func auditMutedInterruption(_ path: String) throws {
     let root = URL(fileURLWithPath: path)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -5903,8 +5962,9 @@ func auditMutedInterruption(_ path: String) throws {
                  "Ordinary unfinished dictation retains its existing pause behavior")
     chat.setListeningPaused(false); chat.receive(.pcm(opening))
     precondition(chat.recording == opening + opening)
+    let state = try chat.phone(JSONDecoder().decode(PhoneRequest.self, from:Data(#"{"action":"state"}"#.utf8)))
     func mute(_ value: Bool?) throws {
-        var fields: [String: Any] = ["action":"mute", "chat":chat.selected.uuidString, "session":session.uuidString]
+        var fields: [String: Any] = ["action":"mute", "chat":state["chat"]!, "session":session.uuidString]
         fields["muted"] = value
         let response = try chat.phone(JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject: fields)))
         precondition(response["muted"] as? Bool == audio.inputMuted)
