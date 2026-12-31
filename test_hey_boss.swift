@@ -24,6 +24,9 @@ func audit() {
     if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SPEECH"] {
         app.finishLaunching(); try! auditSpeechConfiguration(path); return
     }
+    if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SPEAK"] {
+        app.finishLaunching(); try! auditSpeak(path); return
+    }
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_WATCH"] {
         let chat = VoiceConversation(cli:"/usr/bin/false", saveURL:URL(fileURLWithPath:root).appendingPathComponent("current.json"))
         let sessions = VoiceConversation.Sessions(chat)
@@ -7945,6 +7948,66 @@ func auditConversationAgent(_ root: String) {
     if ProcessInfo.processInfo.environment["HEY_BOSS_AGENT_INSPECT"] == "1" {
         resumed.show(); withExtendedLifetime(resumed) { NSApp.run() }
     }
+}
+
+@available(macOS 26, *)
+func auditSpeak(_ root: String) throws {
+    let saved = URL(fileURLWithPath: root).appendingPathComponent("current.json")
+    try FileManager.default.createDirectory(at:saved.deletingLastPathComponent(), withIntermediateDirectories:true)
+    try JSONSerialization.data(withJSONObject:["messages":[["speaker":"You", "text":"Check the result."]]]).write(to:saved)
+    let chat = VoiceConversation(cli: "/usr/bin/false", saveURL: saved)
+    let audio = ReviewAudio(); audio.phoneSession = UUID()
+    chat.connect(audio); chat.state(.thinking, "Thinking…")
+    func request(_ fields: [String:Any]) throws -> PhoneRequest {
+        try JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject: fields))
+    }
+    func passage() -> String {
+        try! chat.phone(request(["action":"state", "session":audio.phoneSession!.uuidString]))["passage"] as! String
+    }
+    func speak(_ text: String) { chat.event(["Speak":["text":text]]) }
+    speak(" \n "); precondition(passage().isEmpty)
+    chat.toggleMute(); speak("Muted progress."); chat.toggleMute()
+    chat.setPlaybackPaused(true); speak("Paused progress."); chat.setPlaybackPaused(false)
+    chat.approvalSheet = NSAlert(); speak("Approval progress."); chat.approvalSheet = nil
+    chat.listenForNextTurn(); speak("Interrupted progress."); chat.togglePlayback()
+    audio.auditPhoneAway(4); speak("Disconnected progress.")
+    _ = try audio.exchange(request(["action":"exchange"]))
+    precondition(passage().isEmpty, "Muted, paused, interrupted and disconnected progress must not queue")
+    chat.event(["ToolStarted":["id":"work", "input":["command":"pwd"]]])
+    speak("Checking the result.")
+    precondition(passage() == "Checking the result.")
+    speak("Finishing the check.")
+    precondition(passage() == "Checking the result.", "Progress must queue behind existing speech")
+    precondition(chat.rows.count == 1 && chat.conversationHistory.count == 1, "Progress must not add transcript messages")
+    chat.event(["Message":["text":"The check passed."]])
+    chat.event(["TurnCompleted":["status":"Completed", "output":"The check passed."]])
+    var heard: [String] = []
+    var exchange: [String:Any] = ["action":"exchange"]
+    let deadline = Date().addingTimeInterval(90)
+    while Date() < deadline {
+        let current = passage()
+        if current.isEmpty { break }
+        if heard.last != current { heard.append(current) }
+        let packet = try audio.exchange(request(exchange))
+        if let pcm = packet["pcm"] as? String, let bytes = Data(base64Encoded:pcm), !bytes.isEmpty {
+            exchange = ["action":"exchange", "generation":packet["generation"]!,
+                        "played":(packet["offset"] as! Int) + bytes.count / 2]
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    precondition(passage().isEmpty, "Phone speech must finish through actual audio acknowledgments")
+    precondition(heard == ["Checking the result.", "Finishing the check.", "The check passed."], "Progress and final speech must play once in order: \(heard)")
+    precondition(!audio.engine.isRunning && !audio.player.isPlaying, "Phone progress must not play on the desktop")
+    let transcript = ["Check the result.", "The check passed."]
+    precondition(chat.rows.map(\.stringValue) == transcript)
+    speak("Late progress."); precondition(passage().isEmpty)
+    chat.stop("Done")
+    let restored = VoiceConversation(cli:chat.cli, saveURL:saved)
+    precondition(restored.rows.map(\.stringValue) == transcript, "Progress must not persist or duplicate the final response")
+    restored.state(.thinking, "Thinking…"); restored.event(["Speak":["text":"Voice off progress."]])
+    precondition(restored.rows.map(\.stringValue) == transcript)
+    restored.stop("Done")
+    print("PASS Speak: queued phone audio, mute, pause, interruption, disconnection, voice off, and one persisted final response")
 }
 
 @available(macOS 26, *)

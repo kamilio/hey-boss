@@ -13225,7 +13225,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if (kind == "AgentAccepted" || kind == "InputAccepted"),
                let message = data["message"] as? String, message == activeTurn?.uuidString {
                 discardingReply = false
-            } else if ["TextDelta", "Message", "AgentAccepted", "AgentStatus", "TurnCompleted", "InputAccepted"].contains(kind) {
+            } else if ["TextDelta", "Message", "Speak", "AgentAccepted", "AgentStatus", "TurnCompleted", "InputAccepted"].contains(kind) {
                 return
             }
         }
@@ -13296,6 +13296,15 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             updateComposerActions(); save(unfinishedWorkspace: turnAccepted)
         case "TextDelta":
             if let delta = data["text"] as? String { stream += delta; if audio == nil || messageLabel == nil || delta.rangeOfCharacter(from: .newlines) != nil { publish(final: false) } }
+        case "Speak":
+            guard let audio, !audio.stopped, audio.canHearProgress, answering, !turnDone,
+                  approvalSheet == nil, pauseID == nil, !playbackPaused, !micMuted, !heldReply,
+                  let text = data["text"] as? String else { return }
+            let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { return }
+            let label = ConversationText(wrappingLabelWithString: line)
+            speech.append((label, NSRange(location: 0, length: line.utf16.count), line, false, []))
+            playNext()
         case "Message":
             if let text = data["text"] as? String {
                 if lastMessage != text || !stream.isEmpty { finishMessage(text) }
