@@ -551,13 +551,12 @@ struct ConversationView: View {
     private var history: some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                Text("Chats").font(.title2.bold()).lineLimit(1)
+                Text("Chats").font(.title2.bold()).lineLimit(1).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 icon("New chat", "square.and.pencil") { Task { await store.select(nil) } }
                     .disabled(store.busy || !store.connected)
                 if !wide { icon("Done", "xmark") { store.showChats = false } }
             }.padding(.leading, 20).padding(.trailing, 12).padding(.vertical, 8)
-                .accessibilityElement(children: .contain).accessibilityIdentifier("chatHeader")
             List {
                 if !currentNotice.isEmpty { notice(currentNotice) }
                 ForEach(store.chats) { chat in
