@@ -9,7 +9,7 @@ async (page,fixture={})=>{
   let messages=[{speaker:'You',text:'Explain how the conversation stays in sync.'},{speaker:'Hey Boss',html:'<h2>One conversation, on every screen</h2><p>'+passage+'</p><p>Messages stream into the reply as they arrive.</p>'}];
   let visuals=[{id:'diagram-1',at:1,title:'Conversation flow',kind:'Mermaid'}];
   const images=[];
-  const svg='<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540"><rect width="960" height="540" fill="white"/><g font-family="system-ui" text-anchor="middle"><text x="480" y="100" font-size="28" fill="#202938">Your conversation stays in sync</text><path d="M260 270H390M570 270H700" stroke="#67718a" stroke-width="3"/><path d="m380 264 10 6-10 6m310-12 10 6-10 6" fill="none" stroke="#67718a" stroke-width="3"/><rect x="80" y="220" width="180" height="100" rx="18" fill="#eef0f4"/><rect x="390" y="220" width="180" height="100" rx="18" fill="#e6dcff" stroke="#7456b2" stroke-width="3"/><rect x="700" y="220" width="180" height="100" rx="18" fill="#eef0f4"/><g font-size="23" fill="#202938"><text x="170" y="278">Message</text><text x="480" y="278">Queue</text><text x="790" y="278">Reply</text></g><text x="480" y="420" font-size="19" fill="#59677c">The highlighted step follows the explanation.</text></g></svg>';
+  const svg='<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 960 540"><rect width="960" height="540" fill="white"/><g font-family="system-ui" text-anchor="middle"><text x="480" y="100" font-size="28" fill="#202938">Your conversation stays in sync</text><path d="M260 270H390M570 270H700" stroke="#67718a" stroke-width="3"/><path d="m380 264 10 6-10 6m310-12 10 6-10 6" fill="none" stroke="#67718a" stroke-width="3"/><rect x="80" y="220" width="180" height="100" rx="18" fill="#eef0f4"/><rect x="390" y="220" width="180" height="100" rx="18" fill="#e6dcff" stroke="#7456b2" stroke-width="3"/><rect x="700" y="220" width="180" height="100" rx="18" fill="#eef0f4"/><g font-size="23" fill="#202938"><text x="170" y="278">Message</text><text x="480" y="278">Queue</text><text x="790" y="278">Reply</text></g><text x="480" y="420" font-size="19" fill="#59677c">The highlighted step follows the explanation.</text></g></svg>';
   await context.route('**/api',async route=>{
     const p=route.request().postDataJSON(),r={status:'ok'};
     if(p.action==='list')r.chats=[{id:first,title:'Conversation flow'},{id:second,title:'Empty conversation'}];
@@ -54,6 +54,7 @@ async (page,fixture={})=>{
         await page.getByRole('button',{name:'Done',exact:true}).click();
       }
       if(await page.getByRole('button',{name:'Read diagram',exact:true}).isVisible())await page.getByRole('button',{name:'Read diagram',exact:true}).click();
+      await check(()=>$('presentationImage').width>=960,'Percentage-sized SVG labels must use the drawing dimensions');
       const image=await page.locator('#presentationImage').boundingBox();
       await page.locator('#presentationStage').dblclick({position:{x:30,y:30}});
       if((await page.locator('#presentationImage').boundingBox()).width<image.width*1.9)throw Error('Double tap must zoom the diagram for reading');
