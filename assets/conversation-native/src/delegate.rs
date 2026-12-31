@@ -74,13 +74,20 @@ impl Delegates {
     }
     pub fn cancel(&self) -> Result<()> {
         let tasks: Vec<_> = self.tasks.lock().unwrap().drain().collect();
-        for (id, task) in tasks {
+        for (_, task) in &tasks {
             if let Some(task) = task {
                 task.abort();
             }
-            self.accept(&id)?;
         }
-        Ok(())
+        let mut result = Ok(());
+        for (id, _) in tasks {
+            if let Err(error) = self.accept(&id) {
+                if result.is_ok() {
+                    result = Err(error);
+                }
+            }
+        }
+        result
     }
     pub fn accept(&self, id: &str) -> Result<()> {
         ensure!(Uuid::parse_str(id).is_ok(), "Invalid delegate ID");
@@ -316,4 +323,38 @@ fn save(path: &Path, item: &Value) -> Result<()> {
 
 pub fn follow_up(item: Value) -> Value {
     json!({"turn":item.to_string(),"delegate_result":item})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_aborts_every_task_even_when_receipt_cleanup_fails() -> Result<()> {
+        let directory = tempfile::tempdir_in(std::env::current_dir()?)?;
+        let (delegates, _ready) = Delegates::open(&directory.path().join("parent.json"))?;
+        fs::create_dir_all(&delegates.directory)?;
+        let mut children = Vec::new();
+        for _ in 0..2 {
+            let id = Uuid::new_v4().to_string();
+            // A directory at the receipt path makes remove_file fail for either order.
+            fs::create_dir(delegates.directory.join(format!("{id}.json")))?;
+            let child = tokio::spawn(std::future::pending::<()>());
+            delegates
+                .tasks
+                .lock()
+                .unwrap()
+                .insert(id, Some(child.abort_handle()));
+            children.push(child);
+        }
+        assert!(delegates.cancel().is_err());
+        assert!(!delegates.pending());
+        for child in children {
+            let error = tokio::time::timeout(std::time::Duration::from_secs(1), child)
+                .await?
+                .unwrap_err();
+            assert!(error.is_cancelled());
+        }
+        Ok(())
+    }
 }
