@@ -30,6 +30,7 @@ pub fn schemas() -> Vec<Value> {
         ("delegate",include_str!("../../conversation-tools/delegate.md"),object(json!({"request":s,"description":s,"provider":{"type":"string","enum":["poe","t3","claude","codex","pi"],"default":"poe"},"fork":{"type":"boolean"}}),&["request"])),
         ("pronunciation_feedback",include_str!("../../conversation-tools/pronunciation_feedback.md"),object(json!({}),&[])),
         ("shell",include_str!("../../conversation-tools/shell.md"),cmd.clone()),
+        ("chat_bash",include_str!("../../conversation-tools/chat_bash.md"),cmd.clone()),
         ("batch",include_str!("../../conversation-tools/batch.md"),object(json!({"commands":{"type":"array","items":cmd,"minItems":1,"maxItems":8}}),&["commands"])),
         ("inspect_window",include_str!("../../conversation-tools/inspect_window.md"),object(json!({"target":s,"mode":{"type":"string","enum":["accessibility","screenshot","both"]}}),&["target","mode"])),
         ("show_media",include_str!("../../conversation-tools/show_media.md"),object(json!({"title":s,"file":s,"url":s,"image":image,"svg":s,"graphviz":s,"mermaid":s,"falstad":s}),&[])),
@@ -141,6 +142,24 @@ pub struct Plugins<'a> {
     pub acks: &'a mut mpsc::UnboundedReceiver<Value>,
 }
 impl Plugins<'_> {
+    pub async fn present(&mut self, mut data: Value) -> Result<Value> {
+        let id = Uuid::new_v4().to_string();
+        data["id"] = json!(id);
+        emit(json!({"ConversationMedia":data}))?;
+        timeout(Duration::from_secs(60), async {
+            while let Some(ack) = self.acks.recv().await {
+                if ack["id"] == id {
+                    if let Some(error) = ack["error"].as_str() {
+                        bail!("{error}");
+                    }
+                    return Ok(ack);
+                }
+            }
+            bail!("Conversation closed")
+        })
+        .await
+        .context("Desktop did not acknowledge the media within 60 seconds")?
+    }
     pub async fn talk(&self, request: Value) -> Result<Value> {
         let mut sock = UnixStream::connect(
             self.home

@@ -94,6 +94,8 @@ async fn yield_to_user_is_silent_and_the_next_turn_resumes() -> Result<()> {
         acks: &mut acks,
     };
     let state = root.join("session.json");
+    // Plain voice turns must not load the optional chat workspace.
+    fs::write(state.with_extension("files.json"), "unreadable workspace")?;
     // A long history must not trigger a compaction request before giving the mic back.
     let history = vec![json!({"role":"user","content":"x".repeat(60000)}); 4];
     let (url, server) = mock(vec![tool("yield_to_user", json!({}))]).await?;

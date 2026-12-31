@@ -7,8 +7,11 @@ publish = false
 [workspace]
 
 [dependencies]
-diagram-renderer-rust = { git = "https://github.com/poe-platform/poe-code", branch = "main" }
-poe-agent-rust = { git = "https://github.com/poe-platform/poe-code", branch = "main" }
+# Later revisions require generated Node assets absent from Git checkouts.
+diagram-renderer-rust = { git = "https://github.com/poe-platform/poe-code", rev = "8b8bf53e12eeb37000f3ec9bc02d019b47740e28" }
+poe-agent-rust = { git = "https://github.com/poe-platform/poe-code", rev = "8b8bf53e12eeb37000f3ec9bc02d019b47740e28" }
+safe-bash-rust = { git = "https://github.com/poe-platform/poe-code", rev = "8b8bf53e12eeb37000f3ec9bc02d019b47740e28", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false }
 anyhow = "1"
 base64 = "0.22"
 futures-util = "0.3"

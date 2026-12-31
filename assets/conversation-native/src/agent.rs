@@ -85,6 +85,7 @@ pub async fn run_with_input(
         "local"
     };
     let mut book = crate::notebook::Notebook::open(state, &request["history"])?;
+    let mut chat = None;
     let job = request["job"] == true;
     let observation = if job || attached.is_some() {
         None
@@ -129,7 +130,7 @@ pub async fn run_with_input(
         } else {
             format!("Observed pre-focus desktop context: {observed}\n\n{turn}")
         };
-        book.push(json!({"role":"user","content":user_content(&text, &request["files"])?}))?;
+        book.push(json!({"role":"user","content":chat_content(&text, &request["files"], state, &mut chat)?}))?;
     }
     emit(json!({"AgentAccepted":{"root":tools.cwd,"message":request["message"]}}))?;
     let mut usage = Value::Null;
@@ -166,8 +167,8 @@ pub async fn run_with_input(
         let (msg, reported) = tokio::select! {
             biased;
             Some(request) = input.recv() => {
-                accept_input(&mut book, &request, tools)?;
-                while let Ok(request) = input.try_recv() { accept_input(&mut book, &request, tools)?; }
+                accept_input(&mut book, &request, tools, state, &mut chat)?;
+                while let Ok(request) = input.try_recv() { accept_input(&mut book, &request, tools, state, &mut chat)?; }
                 continue;
             }
             result = completion => result?,
@@ -219,6 +220,10 @@ pub async fn run_with_input(
                         .start(tools, url, &args, &book.messages)
                         .map(|receipt| json!(receipt.to_string()));
                 }
+                if name == "chat_bash" {
+                    if chat.is_none() { chat = Some(crate::chat_bash::ChatBash::open(state)?); }
+                    return chat.as_mut().unwrap().call(&args, tools).await;
+                }
                 tools.call(name, &args).await
             }
             .await;
@@ -255,7 +260,7 @@ pub async fn run_with_input(
         if follow_up.is_some() {
             let mut accepted = false;
             while let Some(request) = follow_up {
-                accepted |= accept_input(&mut book, &request, tools)?;
+                accepted |= accept_input(&mut book, &request, tools, state, &mut chat)?;
                 follow_up = input.try_recv().ok();
             }
             if accepted {
@@ -276,14 +281,23 @@ fn accept_input(
     book: &mut crate::notebook::Notebook,
     request: &Value,
     tools: &Plugins<'_>,
+    state: &Path,
+    chat: &mut Option<crate::chat_bash::ChatBash>,
 ) -> Result<bool> {
     if request.get("delegate_result").is_some() {
         return accept_follow_up(book, request, tools);
     }
     let text = field(request, "turn")?;
-    book.push(json!({"role":"user","content":user_content(text, &request["files"])?}))?;
+    book.push(json!({"role":"user","content":chat_content(text, &request["files"], state, chat)?}))?;
     emit(json!({"InputAccepted":{"text":text,"message":request["message"]}}))?;
     Ok(true)
+}
+fn chat_content(text: &str, files: &Value, state: &Path, chat: &mut Option<crate::chat_bash::ChatBash>) -> Result<Value> {
+    if files.as_array().is_none_or(Vec::is_empty) { return user_content(text, files); }
+    if chat.is_none() { *chat = Some(crate::chat_bash::ChatBash::open(state)?); }
+    let paths = chat.as_ref().unwrap().import(files)?;
+    let text = format!("{text}\n\nFiles in chat_bash:\n{}", paths.join("\n"));
+    user_content(&text, files)
 }
 fn user_content(text: &str, files: &Value) -> Result<Value> {
     let mut parts = vec![json!({"type":"input_text","text":text})];

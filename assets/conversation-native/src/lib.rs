@@ -1,5 +1,6 @@
 pub mod airplay;
 pub mod agent;
+pub mod chat_bash;
 pub mod context;
 pub mod delegate;
 pub mod media;
