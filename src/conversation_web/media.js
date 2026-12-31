@@ -11,7 +11,7 @@ window.HeyBossMedia = {
       const size=visual?.kind==='Mermaid'?1.4:1, width=image.naturalWidth*size, height=image.naturalHeight*size;
       const scale=Math.max(0,Math.min(1,(stage.clientWidth-24)/width,(stage.clientHeight-24)/height));
       // A tall diagram opens at reading width instead of shrinking every label to fit its height.
-      const reading=Math.min(1,(stage.clientWidth-24)/width);
+      const reading=Math.min(1,Math.max(1/size,(stage.clientWidth-24)/width));
       const actual=(fit?scale:reading)*zoom;
       get('presentationFit').hidden=false;
       get('presentationFit').textContent=fit?'Read':'Show all';
@@ -51,7 +51,7 @@ window.HeyBossMedia = {
     get('presentationRetry').onclick=()=>{get('presentationRetry').hidden=true;get('presentationLoading').hidden=false;retry?.();};
     get('hidePresentationMedia').hidden=!hide;
     get('hidePresentationMedia').onclick=()=>hide?.();
-    const observer=new ResizeObserver(layout);observer.observe(stage);
+    const observer=new ResizeObserver(()=>requestAnimationFrame(layout));observer.observe(stage);
     function clear() {
       circuit?.dispose();circuit=null;source=null;get('presentationCircuit')?.remove();
       image.removeAttribute('src');image.hidden=false;image.style.width=image.style.height='';
