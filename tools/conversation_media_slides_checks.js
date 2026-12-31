@@ -67,6 +67,13 @@ const server=http.createServer((req,res)=>{
           const canvas=document.querySelector('.slide-canvas').getBoundingClientRect(),content=document.querySelector('.slide-content').getBoundingClientRect();
           return content.top>=canvas.top && content.bottom<=canvas.bottom && content.left>=canvas.left && content.right<=canvas.right;
         }),true,name+': dense content clipped');
+        await page.setViewportSize({width:1200,height:800});
+        const tall='<svg xmlns="http://www.w3.org/2000/svg" width="320" height="600"><rect width="320" height="600" fill="#4f46ce"/></svg>';
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'tall'},{slides}),encode({markdown:'![Tall diagram](tall.svg)',assets:{'tall.svg':'data:image/svg+xml;base64,'+Buffer.from(tall).toString('base64')}}));
+        await page.waitForFunction(()=>{
+          const canvas=document.querySelector('.slide-canvas').getBoundingClientRect(),image=document.querySelector('.slide-page img').getBoundingClientRect();
+          return canvas.height>canvas.width && image.height>canvas.height*.75 && image.bottom<=canvas.bottom;
+        });
         // Author HTML, Markdown links and asset URLs cannot execute or request anything.
         const evilSvg='<svg xmlns="http://www.w3.org/2000/svg"><script>parent.pwned=1</script><image href="https://remote.invalid/svg"/><style>@import url(https://remote.invalid/css);</style></svg>';
         const evil={markdown:'# Safe\n\n<img src="https://remote.invalid/html" onerror="window.pwned=1">\n\n![remote](https://remote.invalid/image)\n\n[script](javascript:window.pwned=1)\n\n![SVG](svg)\n\n![mapped](bad)\n\n<iframe src="https://remote.invalid/frame"></iframe>',assets:{svg:'data:image/svg+xml;base64,'+Buffer.from(evilSvg).toString('base64'),bad:'https://remote.invalid/mapped'}};

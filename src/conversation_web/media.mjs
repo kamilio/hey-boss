@@ -49,10 +49,19 @@ window.HeyBossMedia = {
     function layout() {
       if(deck) {
         const viewport=deck.host.querySelector('.slide-viewport');
-        const scale=Math.min(viewport.clientWidth/960,viewport.clientHeight/540);
+        const w=viewport.clientWidth,h=viewport.clientHeight;
+        if(!w || !h)return;
+        // Reflow narrow slides before scaling so portrait screens retain readable text.
+        const images=deck.pages[deck.index-1]?.querySelectorAll("img");
+        const portrait=images?.length===1 && images[0].naturalHeight>images[0].naturalWidth;
+        const width=portrait?540:Math.round(Math.max(540,Math.min(960,540*w/h)));
+        const height=portrait?960:Math.round(Math.max(540,Math.min(960,width*h/w)));
+        deck.canvas.style.width=width+'px';deck.canvas.style.height=height+'px';
+        deck.canvas.style.setProperty('--slide-media-height',height-204+'px');
+        const scale=Math.min(w/width,h/height);
         deck.canvas.style.transform=`translate(-50%, -50%) scale(${Math.max(0,scale)})`;
         const content=deck.pages[deck.index-1]?.firstElementChild;
-        if(content)content.style.transform=`translateY(-50%) scale(${Math.min(1,444/(content.offsetHeight || 444))})`;
+        if(content)content.style.transform=`translateY(-50%) scale(${Math.min(1,(height-84)/(content.offsetHeight || height))})`;
         return;
       }
       if(!image.naturalWidth || image.hidden || !stage.clientHeight)return;

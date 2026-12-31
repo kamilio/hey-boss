@@ -14,6 +14,13 @@ func audit() {
     setbuf(stdout, nil)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SLIDES"] {
+        Task { @MainActor in try! await auditPresentation(path); exit(0) }
+        app.run(); return
+    }
+    if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SLIDE_NARRATION"] {
+        app.finishLaunching(); try! auditSlideNarration(path); return
+    }
     if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SPEECH"] {
         app.finishLaunching(); try! auditSpeechConfiguration(path); return
     }
@@ -8347,4 +8354,135 @@ func auditSpeechConfiguration(_ path: String) throws {
     while !failure && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
     precondition(failure)
     print("speech: native voice selection, CLI scopes, restart, validation, legacy speed removal, save rollback, prefetch replacement and real phone synthesis passed")
+}
+
+func auditSlideCueParsing() {
+    let source = #"<slide index="2"/>**Emoji 😀** then <highlight target="s2-e3"/>highlight <point target="s2-e3"/>point.<clear/>"#
+    var cues: [(offset: Int, value: [String:Any])] = []
+    let rendered = conversationMarkdown(source, size:15, color:.labelColor) { cues.append(($0, $1)) }
+    precondition(rendered.string == "Emoji 😀 then highlight point.")
+    precondition(cues.map(\.offset) == [0, 14, 24, 30], "Cue offsets follow rendered UTF-16, including Markdown and emoji")
+    precondition(cues[0].value["index"] as? Int == 2 && cues[1].value["highlight"] as? String == "s2-e3" && cues[2].value["point"] as? String == "s2-e3" && cues[3].value["clear"] as? Bool == true)
+    precondition(slideTranscript(source) == "**Emoji 😀** then highlight point.", "Phone transcript preserves Markdown")
+    for literal in [#"`<slide index="2"/>`"#, "```xml\n<clear/>\n```", #"\<point target="s2-e3"/>"#, "<!-- <clear/> -->"] {
+        precondition(slideTranscript(literal) == literal, "Literal tag changed: " + literal)
+        var fired = false
+        _ = conversationMarkdown(literal,size:15,color:.labelColor) { _, _ in fired = true }
+        precondition(!fired, "Literal cue executed: " + literal)
+    }
+    for invalid in [#"<slide index="0"/>"#, #"<slide index="-2"/>"#, #"<slide index="99999999999999999999999999999"/>"#, #"<highlight target=""/>"#, #"<point target="s2-e3" extra="x"/>"#] {
+        precondition(slideCue(invalid) == nil)
+        precondition(slideTranscript(invalid) == invalid)
+    }
+    for tag in [#"<slide index="2"/>"#, #"<highlight target="s2-e3"/>"#, #"<point target="s2-e3"/>"#, "<clear/>"] {
+        for end in tag.indices.dropFirst() {
+            let partial = "Spoken text " + tag[..<end]
+            precondition(slideTranscript(partial) == "Spoken text ", "Partial cue leaked: " + partial)
+            precondition(conversationMarkdown(partial,size:15,color:.labelColor).string == "Spoken text ")
+        }
+    }
+    print("PASS narration cue parser: all cues, Markdown offsets, emoji, literal code, invalid and split tags")
+}
+
+@available(macOS 26, *)
+func auditSlideNarration(_ path: String) throws {
+    auditSlideCueParsing()
+    let root = URL(fileURLWithPath:path)
+    let chat = VoiceConversation(cli:"/usr/bin/false", saveURL:root.appendingPathComponent("current.json"))
+    defer { chat.stop("Audit finished") }
+    func state() throws -> [String:Any] {
+        try chat.phone(JSONDecoder().decode(PhoneRequest.self, from:Data(#"{"action":"state"}"#.utf8)))
+    }
+    func presentation() throws -> [String:Any] { try state()["slideState"] as! [String:Any] }
+    let bundle = try JSONSerialization.data(withJSONObject:["markdown":"# First\n\nHello\n\n---\n\n# Second\n\nWorld"])
+    chat.event(["ConversationMedia":["id":"deck","kind":"Slides","title":"Narration audit","data":bundle.base64EncodedString()]])
+    precondition(try! presentation()["index"] as? Int == 1)
+    chat.event(["TextDelta":["text":#"<slide index="2"/>Silent <highlight target="s2-e3"/>text"#]])
+    precondition(chat.rows.last?.stringValue == "Silent text")
+    precondition(try! presentation()["index"] as? Int == 2)
+    precondition(try! presentation()["highlight"] as? String == "s2-e3")
+    let serial = try presentation()["serial"] as! Int
+    chat.event(["Message":["text":#"<slide index="2"/>Silent <highlight target="s2-e3"/>text"#]])
+    precondition(try! presentation()["serial"] as? Int == serial, "Final snapshot must not replay cues")
+    chat.event(["Message":["text":"<clear/>"]])
+    precondition(try! presentation()["highlight"] == nil, "Cue-only silent replies apply")
+    chat.event(["Message":["text":#"<slide index="1"/>"#]])
+    let remote = ReviewAudio(); remote.phoneSession = UUID(); chat.connect(remote)
+    chat.state(.thinking,"Thinking…")
+    chat.event(["TextDelta":["text":#"<slide index="2"/>The first sentence. Another sentence"#]])
+    precondition(chat.rows.last?.stringValue == "The first sentence.", "Leading cue must not block opening sentence streaming")
+    precondition(try! presentation()["index"] as? Int == 1, "Phone cue waits for acknowledged audio")
+    chat.event(["TurnCompleted":["status":"Completed","output":#"<slide index="2"/>The first sentence. <highlight target="s2-e3"/>Another sentence.<clear/>"#]])
+    var generation = -1, received = 0, heard = false
+    let deadline = Date().addingTimeInterval(45)
+    while !heard && Date() < deadline {
+        let request = try JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:["action":"exchange","generation":generation,"received":received,"played":received]))
+        let packet = try remote.exchange(request)
+        if packet["generation"] as? Int != generation { generation = packet["generation"] as! Int; received = 0 }
+        if let pcm = packet["pcm"] as? String { received = (packet["offset"] as! Int) + Data(base64Encoded:pcm)!.count / 2 }
+        RunLoop.main.run(until:Date().addingTimeInterval(0.02))
+        heard = try presentation()["index"] as? Int == 2
+    }
+    precondition(heard,"Phone playback did not apply leading cue")
+    precondition(try! presentation()["highlight"] == nil,"Future passage cue must wait")
+    chat.stopCurrentReply()
+    let stopped = try presentation()["serial"] as! Int
+    RunLoop.main.run(until:Date().addingTimeInterval(0.15))
+    precondition(try! presentation()["serial"] as? Int == stopped,"Interrupted cues must stay cancelled")
+    print("PASS narration: silent and cue-only replies, deduplicated final snapshots, opening stream, phone playback timing and interruption")
+}
+
+@available(macOS 26, *)
+@MainActor func auditPresentation(_ path: String) async throws {
+    let root = URL(fileURLWithPath:path)
+    try FileManager.default.createDirectory(at:root, withIntermediateDirectories:true)
+    let library = root.appendingPathComponent("current.json")
+    try Data(#"{"messages":[{"text":"Present this","speaker":"You"}]}"#.utf8).write(to:library)
+    let ui = VoiceConversation(cli:"/usr/bin/false", saveURL:library)
+    let replies = root.appendingPathComponent("replies")
+    FileManager.default.createFile(atPath:replies.path, contents:nil)
+    ui.writer = try FileHandle(forWritingTo:replies)
+    func phone(_ chat: VoiceConversation, _ request: [String:Any] = ["action":"state"]) throws -> [String:Any] {
+        try chat.phone(JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:request)))
+    }
+    let markdown = "# Introduction\n\n---\n\n# Timing\n\n- Playback\n- Pausing\n\nNotes: Private note."
+    let bundle = try JSONSerialization.data(withJSONObject:["markdown":markdown,"assets":[:]] as [String:Any])
+    var media: [String:Any] = ["kind":"Slides","title":"deck.md","data":bundle.base64EncodedString(),"id":"preview","action":"render","slide":2]
+    ui.event(["ConversationMedia":media])
+    for _ in 0..<100 {
+        if try !Data(contentsOf:replies).isEmpty { break }
+        try await Task.sleep(for:.milliseconds(20))
+    }
+    let response = try JSONSerialization.jsonObject(with:Data(contentsOf:replies)) as! [String:Any]
+    let preview = response["mediaResult"] as! [String:Any]
+    let pngs = preview["images"] as! [String]
+    precondition(pngs.count == 1 && NSImage(data:Data(base64Encoded:pngs[0])!) != nil)
+    precondition((preview["output"] as! String).contains("Private note"))
+    let portrait = ConversationSlideView(frame:NSRect(x:0,y:0,width:1080,height:608))
+    let svg = #"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="600"><rect width="320" height="600" fill="indigo"/></svg>"#
+    let images = ["portrait.svg":"data:image/svg+xml;base64," + Data(svg.utf8).base64EncodedString()]
+    _ = try portrait.load(JSONSerialization.data(withJSONObject:["markdown":"![Tall diagram](portrait.svg)","assets":images] as [String:Any]))
+    let tall = try await portrait.png()
+    let bitmap = NSBitmapImageRep(data:tall)!
+    precondition(bitmap.pixelsHigh > bitmap.pixelsWide, "Tall graphics should get portrait previews even on wide screens")
+    let before = try phone(ui)
+    precondition(before["slideState"] == nil && (before["visuals"] as! [Any]).isEmpty)
+    media["action"] = "show"; media["id"] = "live"; media["slide"] = 1
+    ui.event(["ConversationMedia":media])
+    let live = try phone(ui), chat = live["chat"] as! String
+    let id = (live["slideState"] as! [String:Any])["id"] as! String
+    _ = try phone(ui, ["action":"slide","chat":chat,"media":id,"slide":2])
+    ui.event(["ChatFiles":["files":[["path":"deck.md","data":Data(markdown.utf8).base64EncodedString()]]]])
+    ui.event(["Message":["text":#"<highlight target="s2-e2"/>Watch this."#]])
+    let state = try phone(ui), message = (state["messages"] as! [[String:Any]]).last!
+    precondition(message["text"] as? String == "Watch this." && ui.rows.last?.superview?.isHidden == false)
+    let file = (message["files"] as! [[String:Any]])[0]
+    let download = try phone(ui, ["action":"attachment","chat":chat,"media":file["id"]!])
+    precondition(download["data"] as? String == Data(markdown.utf8).base64EncodedString())
+    let restored = VoiceConversation(cli:ui.cli, saveURL:library)
+    let position = try phone(restored)["slideState"] as! [String:Any]
+    precondition(position["index"] as? Int == 2 && position["highlight"] as? String == "s2-e2")
+    restored.event(["ConversationMedia":["action":"hide","id":"hide"]])
+    precondition(try! phone(restored)["slideState"] == nil)
+    print("PASS private slide preview, manual navigation, generated attachments, reload and hide")
 }

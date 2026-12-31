@@ -54,6 +54,7 @@ struct PhoneRequest: Codable {
     let stableEnd: Int?
     let controlsOnly: Bool?
     let media: UUID?
+    var slide: Int? = nil
     let compactTools: Bool?
     let toolID: String?
     let preferSVG: Bool?
@@ -1127,7 +1128,71 @@ func markdownLinkURL(_ link: URL) -> URL? {
 
 // Only parser-recognized HTML changes pronunciation; code and escaped examples stay literal.
 let pronunciationAttribute = NSAttributedString.Key("HeyPronounce")
-func pronunciationHTML(_ source: String, depth: inout Int) -> String {
+private let slideCuePattern = try! NSRegularExpression(pattern: #"^<(?:slide\s+index\s*=\s*(["'])([0-9]+)\1|highlight\s+target\s*=\s*(["'])([^"'<>\s]+)\3|point\s+target\s*=\s*(["'])([^"'<>\s]+)\5|clear)\s*/>$"#)
+func slideCue(_ tag: String) -> [String: Any]? {
+    let source = tag as NSString
+    guard let match = slideCuePattern.firstMatch(in: tag, range: NSRange(location: 0, length: source.length)) else { return nil }
+    if match.range(at: 2).location != NSNotFound {
+        guard let index = Int(source.substring(with: match.range(at: 2))), index > 0 else { return nil }
+        return ["index": index]
+    }
+    for (capture, key) in [(4, "highlight"), (6, "point")] where match.range(at: capture).location != NSNotFound {
+        return [key: source.substring(with: match.range(at: capture))]
+    }
+    return ["clear": true]
+}
+
+// Keep source Markdown intact for the phone, including code and escaped examples.
+func slideTags(_ source: String) -> [(range: NSRange, cue: [String: Any]?)] {
+    var tags: [(range: NSRange, cue: [String: Any]?)] = []
+    var cursor = source.startIndex, ticks = 0
+    while cursor < source.endIndex {
+        if source[cursor] == "\\", ticks == 0 {
+            cursor = source.index(after: cursor)
+            if cursor < source.endIndex { cursor = source.index(after: cursor) }
+            continue
+        }
+        if source[cursor] == "`" {
+            let end = source[cursor...].firstIndex(where: { $0 != "`" }) ?? source.endIndex
+            let count = source.distance(from: cursor, to: end)
+            if ticks == 0 { ticks = count } else if ticks == count { ticks = 0 }
+            cursor = end; continue
+        }
+        guard ticks == 0, source[cursor] == "<" else { cursor = source.index(after: cursor); continue }
+        if source[cursor...].hasPrefix("<!--") {
+            cursor = source.range(of: "-->", range: cursor..<source.endIndex)?.upperBound ?? source.endIndex
+            continue
+        }
+        if let close = source[cursor...].firstIndex(of: ">") {
+            let end = source.index(after: close)
+            if let cue = slideCue(String(source[cursor..<end])) { tags.append((NSRange(cursor..<end, in: source), cue)) }
+            cursor = end
+        } else {
+            let tail = String(source[cursor...])
+            if ["<slide", "<highlight", "<point", "<clear"].contains(where: { name in
+                if name.hasPrefix(tail) { return true }
+                guard tail.hasPrefix(name), let next = tail.dropFirst(name.count).first else { return false }
+                return next.isWhitespace || next == "/"
+            }) {
+                tags.append((NSRange(cursor..<source.endIndex, in: source), nil))
+            }
+            break
+        }
+    }
+    return tags
+}
+func slideTranscript(_ source: String) -> String {
+    let result = NSMutableString(string: source)
+    for tag in slideTags(source).reversed() { result.deleteCharacters(in: tag.range) }
+    return result as String
+}
+func conversationMarkdown(_ source: String, size: CGFloat, color: NSColor, cue: @escaping (Int, [String: Any]) -> Void = { _, _ in }) -> NSAttributedString {
+    let tags = slideTags(source)
+    let complete = tags.last.flatMap { $0.cue == nil ? (source as NSString).substring(to: $0.range.location) : nil } ?? source
+    return markdown(complete, size: size, color: color, slideCue: cue)
+}
+
+func pronunciationHTML(_ source: String, depth: inout Int, cue: ((Int, [String: Any]) -> Void)? = nil) -> String {
     var visible = "", start = source.startIndex
     while start < source.endIndex {
         guard source[start] == "<" else { visible.append(source[start]); start = source.index(after: start); continue }
@@ -1149,13 +1214,14 @@ func pronunciationHTML(_ source: String, depth: inout Int) -> String {
         end = source.index(after: end)
         if tag == "pronounce" { depth += 1 }
         else if tag == "/pronounce" { depth = max(0, depth - 1) }
+        else if let cue, let value = slideCue(String(source[start..<end])) { cue(visible.utf16.count, value) }
         else { visible += source[start..<end] }
         start = end
     }
     return visible
 }
 
-func markdown(_ source: String, size: CGFloat, color: NSColor) -> NSAttributedString {
+func markdown(_ source: String, size: CGFloat, color: NSColor, slideCue: ((Int, [String: Any]) -> Void)? = nil) -> NSAttributedString {
     let output = NSMutableAttributedString(string: "")
     let lines = source.components(separatedBy: "\n")
     var fence: (ticks: Int, indent: Int)?
@@ -1194,7 +1260,7 @@ func markdown(_ source: String, size: CGFloat, color: NSColor) -> NSAttributedSt
             for run in parsed.runs {
                 let text = String(parsed[run.range].characters)
                 if run.inlinePresentationIntent?.contains(.inlineHTML) == true {
-                    let visible = pronunciationHTML(text, depth: &pronunciationDepth)
+                    let visible = pronunciationHTML(text, depth: &pronunciationDepth, cue: slideCue.map { callback in { offset, cue in callback(output.length + offset, cue) } })
                     output.append(NSAttributedString(string: visible, attributes: [.font: font, .foregroundColor: color, .paragraphStyle: paragraph]))
                     continue
                 }
@@ -8988,6 +9054,11 @@ final class ConversationCaption: NSPanel {
         media.display(image, title: title, kind: kind, svg: nil)
         arrange(); imagePanel.orderFrontRegardless()
     }
+    func showSlides(_ deck: ConversationSlideView, title: String) {
+        _ = imagePanel
+        media.displaySlides(deck, title: title)
+        arrange(); imagePanel.orderFrontRegardless()
+    }
     func showCircuit(_ bytes: Data, title: String) {
         _ = imagePanel
         media.displayCircuit(bytes, title: title)
@@ -9042,6 +9113,457 @@ final class ConversationWindow: NSWindow {
     }
 }
 
+final class ConversationSlideView: NSView {
+    private struct Block {
+        var kind: String
+        var source: String
+        var level = 0
+        var destination: String?
+    }
+    private struct Slide {
+        var blocks: [Block]
+        var notes: String
+    }
+    private struct Item {
+        var ref: String
+        var text: NSAttributedString?
+        var image: NSImage?
+        var media: ConversationMediaView?
+        var rect: NSRect
+        var vectorPending = false
+    }
+    private var slides: [Slide] = []
+    private var assets: [String: String] = [:]
+    private var items: [Item] = []
+    private var current = 0
+    private var highlighted: String?
+    private var pointed: String?
+    private var generation = 0
+    private var contentScale: CGFloat = 1
+    private var contentOrigin = NSPoint(x: 64, y: 64)
+    private let previous = NSButton(title: "Previous", target: nil, action: nil)
+    private let next = NSButton(title: "Next", target: nil, action: nil)
+    private let position = NSTextField(labelWithString: "")
+    private let ink = NSColor(srgbRed: 23 / 255, green: 34 / 255, blue: 57 / 255, alpha: 1)
+    private let accent = NSColor(srgbRed: 79 / 255, green: 70 / 255, blue: 206 / 255, alpha: 1)
+    var onSlide: ((Int) -> Void)?
+    var slideCount: Int { slides.count }
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.masksToBounds = true
+        previous.target = self; previous.action = #selector(goBack)
+        next.target = self; next.action = #selector(goNext)
+        for button in [previous, next] {
+            button.bezelStyle = .recessed
+            button.isBordered = false
+            button.font = .systemFont(ofSize: 24, weight: .medium)
+            button.contentTintColor = accent
+            button.controlSize = .small
+            addSubview(button)
+        }
+        previous.title = "‹"; next.title = "›"
+        previous.setAccessibilityLabel("Previous slide"); next.setAccessibilityLabel("Next slide")
+        position.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        position.textColor = .secondaryLabelColor
+        position.alignment = .center
+        addSubview(position)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Slide presentation")
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func load(_ bytes: Data) throws -> String {
+        guard let payload = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+              let source = payload["markdown"] as? String else {
+            throw StorageError(description: "Expected a slide deck with markdown and assets.")
+        }
+        let parsed = Self.parse(source)
+        guard !parsed.isEmpty else { throw StorageError(description: "The slide deck is empty.") }
+        slides = parsed
+        assets = payload["assets"] as? [String: String] ?? [:]
+        current = 0; highlighted = nil; pointed = nil
+        renderSlide()
+        return snapshot()
+    }
+
+    func cue(_ cue: [String: Any]) {
+        let ref = (cue["highlight"] as? String) ?? (cue["point"] as? String)
+        let referencedIndex = ref.flatMap { Int($0.dropFirst().prefix(while: { $0.isNumber })) }
+        if let index = (cue["index"] as? Int) ?? referencedIndex, slides.indices.contains(index - 1), current != index - 1 {
+            current = index - 1; highlighted = nil; pointed = nil
+            renderSlide()
+        }
+        if cue["clear"] as? Bool == true { highlighted = nil; pointed = nil }
+        if let ref = cue["highlight"] as? String { highlighted = ref }
+        if let ref = cue["point"] as? String { pointed = ref }
+        needsDisplay = true
+    }
+
+    private func snapshot() -> String {
+        slides.enumerated().map { index, slide in
+            var lines = ["Slide \(index + 1) of \(slides.count)"]
+            for (number, block) in slide.blocks.enumerated() {
+                let text = plainText(block)
+                lines.append("[s\(index + 1)-e\(number + 1)] " + text.split(whereSeparator: \.isWhitespace).joined(separator: " "))
+            }
+            if !slide.notes.isEmpty { lines.append("Notes: " + markdown(slide.notes, size: 26, color: ink).string) }
+            return lines.joined(separator: "\n")
+        }.joined(separator: "\n\n")
+    }
+
+    private func plainText(_ block: Block) -> String {
+        if block.kind == "code" || block.kind == "image" { return block.source }
+        let source = block.kind == "listitem" ? block.source.replacingOccurrences(of: #"(?m)^\s*(?:[-+*]|\d+[.)])\s+"#, with: "", options: .regularExpression) : block.source
+        return markdown(source, size: 26, color: ink).string
+    }
+
+    // Parse slide boundaries before blocks so separators inside code stay literal.
+    private static func parse(_ source: String) -> [Slide] {
+        var chunks: [(body: [String], notes: [String])] = []
+        var body: [String] = [], notes: [String] = []
+        var inNotes = false
+        var fence: Character?, fenceLength = 0
+        for line in source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if let marker = trimmed.first, marker == "`" || marker == "~" {
+                let length = trimmed.prefix(while: { $0 == marker }).count
+                if length >= 3 {
+                    if fence == nil { fence = marker; fenceLength = length }
+                    else if fence == marker && length >= fenceLength && trimmed.dropFirst(length).allSatisfy(\.isWhitespace) { fence = nil }
+                    if inNotes { notes.append(line) } else { body.append(line) }
+                    continue
+                }
+            }
+            if fence == nil && (trimmed == "---" || trimmed == "--") {
+                chunks.append((body, notes)); body = []; notes = []; inNotes = false
+            } else if fence == nil, let match = trimmed.range(of: #"^Notes?:\s*"#, options: [.regularExpression, .caseInsensitive]) {
+                inNotes = true
+                notes.append(String(trimmed[match.upperBound...]))
+            } else if inNotes { notes.append(line) }
+            else { body.append(line) }
+        }
+        chunks.append((body, notes))
+        return chunks.compactMap { chunk in
+            let blocks = parseBlocks(chunk.body)
+            let notes = chunk.notes.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return blocks.isEmpty && notes.isEmpty ? nil : Slide(blocks: blocks, notes: notes)
+        }
+    }
+
+    private static func parseBlocks(_ lines: [String]) -> [Block] {
+        var blocks: [Block] = []
+        var i = 0
+        let heading = try! NSRegularExpression(pattern: #"^(#{1,6})\s+(.*)$"#)
+        let list = try! NSRegularExpression(pattern: #"^ {0,3}(?:[-+*]|\d+[.)])\s+"#)
+        let image = try! NSRegularExpression(pattern: #"^!\[([^\]]*)\]\(\s*(?:<([^>]+)>|([^\s]+?))(?:\s+[\"'][^\"']*[\"'])?\s*\)$"#)
+        func matches(_ regex: NSRegularExpression, _ line: String) -> Bool {
+            regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+        }
+        func special(_ line: String) -> Bool {
+            let value = line.trimmingCharacters(in: .whitespaces)
+            return value.isEmpty || matches(heading, value) || matches(list, line) || value.hasPrefix(">") || value.hasPrefix("```") || value.hasPrefix("~~~") || value.hasPrefix("<")
+        }
+        while i < lines.count {
+            let line = lines[i], value = line.trimmingCharacters(in: .whitespaces)
+            if value.isEmpty { i += 1; continue }
+            if value.hasPrefix("<!--") {
+                repeat { let done = lines[i].contains("-->"); i += 1; if done { break } } while i < lines.count
+                continue
+            }
+            if value.hasPrefix("<") { i += 1; continue }
+            if value.hasPrefix("```") || value.hasPrefix("~~~") {
+                let marker = value.first!, count = value.prefix(while: { $0 == marker }).count
+                i += 1; var code: [String] = []
+                while i < lines.count {
+                    let end = lines[i].trimmingCharacters(in: .whitespaces)
+                    if end.prefix(while: { $0 == marker }).count >= count && end.dropFirst(count).allSatisfy(\.isWhitespace) { i += 1; break }
+                    code.append(lines[i]); i += 1
+                }
+                blocks.append(Block(kind: "code", source: code.joined(separator: "\n"))); continue
+            }
+            if let match = heading.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) {
+                blocks.append(Block(kind: "heading", source: (value as NSString).substring(with: match.range(at: 2)), level: match.range(at: 1).length)); i += 1; continue
+            }
+            if matches(list, line) {
+                let indent = line.prefix(while: { $0 == " " }).count
+                var item = [line]; i += 1
+                while i < lines.count {
+                    if (matches(list, lines[i]) && lines[i].prefix(while: { $0 == " " }).count <= indent) || (!lines[i].hasPrefix(" ") && !lines[i].isEmpty) { break }
+                    if lines[i].isEmpty && (i + 1 >= lines.count || !lines[i + 1].hasPrefix(" ")) { break }
+                    item.append(lines[i]); i += 1
+                }
+                blocks.append(Block(kind: "listitem", source: item.joined(separator: "\n"))); continue
+            }
+            if value.hasPrefix(">") {
+                var quote: [String] = []
+                while i < lines.count && lines[i].trimmingCharacters(in: .whitespaces).hasPrefix(">") {
+                    quote.append(lines[i].trimmingCharacters(in: .whitespaces).dropFirst().trimmingCharacters(in: .whitespaces)); i += 1
+                }
+                blocks.append(Block(kind: "blockquote", source: quote.joined(separator: "\n"))); continue
+            }
+            var paragraph = [line]; i += 1
+            while i < lines.count && !special(lines[i]) { paragraph.append(lines[i]); i += 1 }
+            let source = paragraph.joined(separator: "\n")
+            if let match = image.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)) {
+                let pathRange = match.range(at: 2).location == NSNotFound ? match.range(at: 3) : match.range(at: 2)
+                blocks.append(Block(kind: "image", source: (source as NSString).substring(with: match.range(at: 1)), destination: (source as NSString).substring(with: pathRange)))
+            } else {
+                let table = paragraph.count > 1 && paragraph[1].range(of: #"^\s*\|?\s*:?-{3,}"#, options: .regularExpression) != nil
+                blocks.append(Block(kind: table ? "table" : "paragraph", source: source))
+            }
+        }
+        return blocks
+    }
+
+    private func attributed(_ block: Block) -> NSAttributedString {
+        let cover = slides[current].blocks.count <= 2 && slides[current].blocks.allSatisfy { $0.kind == "heading" || $0.kind == "paragraph" }
+        let size: CGFloat = block.kind == "heading" ? (cover && block.level == 1 ? 64 : block.level == 1 ? 44 : block.level == 2 ? 36 : block.level == 3 ? 30 : 26) : 26
+        let value: NSMutableAttributedString
+        if block.kind == "code" || block.kind == "table" {
+            value = NSMutableAttributedString(string: block.source, attributes: [.font: NSFont.monospacedSystemFont(ofSize: 22, weight: .regular), .foregroundColor: ink])
+        } else {
+            let source = block.kind == "listitem" ? block.source.replacingOccurrences(of: #"(?m)^( +)[-+*]\s+"#, with: "$1◦  ", options: .regularExpression) : block.source
+            value = NSMutableAttributedString(attributedString: markdown(source, size: size, color: ink))
+            if block.kind == "heading" { value.addAttribute(.font, value: NSFont.systemFont(ofSize: size, weight: .bold), range: NSRange(location: 0, length: value.length)) }
+        }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.minimumLineHeight = size * (block.kind == "heading" ? (cover && block.level == 1 ? 1.05 : 1.15) : 1.4)
+        paragraph.maximumLineHeight = paragraph.minimumLineHeight
+        paragraph.lineBreakMode = .byWordWrapping
+        if block.kind == "listitem" { paragraph.headIndent = 28 }
+        value.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: value.length))
+        return value
+    }
+
+    private func asset(_ destination: String) -> (Data, String)? {
+        let source = assets[destination] ?? assets[destination.removingPercentEncoding ?? destination] ?? assets[destination.hasPrefix("./") ? String(destination.dropFirst(2)) : destination] ?? destination
+        guard source.hasPrefix("data:"), let comma = source.firstIndex(of: ",") else { return nil }
+        let header = String(source[source.index(source.startIndex, offsetBy: 5)..<comma])
+        let body = String(source[source.index(after: comma)...])
+        let data = header.contains(";base64") ? Data(base64Encoded: body, options: .ignoreUnknownCharacters) : body.removingPercentEncoding?.data(using: .utf8)
+        return data.map { ($0, header) }
+    }
+
+    private var pageSize = NSSize(width:960, height:540)
+    private var portraitImage = false
+    private var contentWidth: CGFloat { pageSize.width - 128 }
+    private func renderSlide() {
+        generation += 1
+        for item in items { item.media?.clear(); item.media?.removeFromSuperview() }
+        items = []
+        guard slides.indices.contains(current) else { return }
+        let token = generation
+        portraitImage = false
+        for (index, block) in slides[current].blocks.enumerated() {
+            let ref = "s\(current + 1)-e\(index + 1)"
+            var item = Item(ref: ref, rect: NSRect(x: 64, y: 64, width: contentWidth, height: 0))
+            if block.kind == "image", let destination = block.destination, let (bytes, type) = asset(destination) {
+                if type.hasPrefix("application/x-falstad") {
+                    let media = ConversationMediaView(frame: .zero)
+                    media.close.isHidden = true; media.title.isHidden = true; media.kind.isHidden = true
+                    media.displayCircuit(bytes, title: block.source)
+                    item.media = media
+                    addSubview(media)
+                } else if let image = NSImage(data: bytes), image.size.width > 0, image.size.height > 0 {
+                    item.image = image
+                    portraitImage = image.size.height > image.size.width && slides[current].blocks.filter { $0.kind == "image" }.count == 1
+                    if type.hasPrefix("image/svg+xml") {
+                        let media = ConversationMediaView(frame: NSRect(origin: .zero, size: image.size))
+                        item.media = media; item.vectorPending = true
+                        media.didRenderVector = { [weak self] image in
+                            guard let self, self.generation == token, self.items.indices.contains(index) else { return }
+                            self.items[index].image = image
+                            self.items[index].vectorPending = false
+                            self.needsDisplay = true
+                        }
+                        media.display(image, title: block.source, kind: "SVG", svg: bytes.base64EncodedString())
+                    }
+                }
+            }
+            if item.image == nil && item.media == nil {
+                item.text = attributed(block.kind == "image" ? Block(kind: "paragraph", source: "Image: \(block.source)") : block)
+            }
+            items.append(item)
+        }
+        reflow()
+        previous.isEnabled = current > 0
+        next.isEnabled = current + 1 < slides.count
+        position.stringValue = "\(current + 1) / \(slides.count)"
+        setAccessibilityValue(snapshotForCurrentSlide())
+        needsLayout = true; needsDisplay = true
+    }
+
+    private func snapshotForCurrentSlide() -> String {
+        guard slides.indices.contains(current) else { return "" }
+        return "Slide \(current + 1) of \(slides.count). " + slides[current].blocks.map { plainText($0) }.joined(separator: ". ")
+    }
+    private var preferredSize: NSSize {
+        if portraitImage { return NSSize(width:540, height:960) }
+        let ratio = max(1, bounds.width) / max(1, bounds.height - 44)
+        let width = min(960, max(540, (ratio * 540).rounded()))
+        return NSSize(width:width, height:min(960, max(540, (width / ratio).rounded())))
+    }
+    private func reflow() {
+        pageSize = preferredSize
+        var y: CGFloat = 64
+        let available = pageSize.height - (items.count == 1 ? 96 : 204)
+        for index in items.indices {
+            let block = slides[current].blocks[index]
+            var rect = NSRect(x:64, y:y, width:contentWidth, height:available)
+            if let image = items[index].image {
+                let scale = min(contentWidth / image.size.width, available / image.size.height)
+                rect.size = NSSize(width:image.size.width * scale, height:image.size.height * scale)
+                rect.origin.x = (pageSize.width - rect.width) / 2
+            } else if let text = items[index].text {
+                let inset: CGFloat = block.kind == "code" || block.kind == "blockquote" ? 24 : 0
+                let size = text.boundingRect(with:NSSize(width:contentWidth - inset, height:.greatestFiniteMagnitude), options:[.usesLineFragmentOrigin,.usesFontLeading])
+                rect.size.height = ceil(size.height) + inset
+            }
+            items[index].rect = rect
+            y += rect.height + (block.kind == "listitem" ? 10 : block.kind == "heading" ? 24 : 20)
+        }
+        let height = max(1, (items.last?.rect.maxY ?? 64) - 64)
+        contentScale = min(1, (pageSize.height - 96) / height)
+        contentOrigin = NSPoint(x:(pageSize.width - contentWidth * contentScale) / 2, y:(pageSize.height - height * contentScale) / 2)
+    }
+    private var canvas: NSRect {
+        let scale = max(0, min(bounds.width / pageSize.width, (bounds.height - 44) / pageSize.height))
+        return NSRect(x: (bounds.width - pageSize.width * scale) / 2, y: max(0, (bounds.height - 44 - pageSize.height * scale) / 2), width: pageSize.width * scale, height: pageSize.height * scale)
+    }
+    private func contentRect(_ rect: NSRect) -> NSRect {
+        NSRect(x: contentOrigin.x + (rect.minX - 64) * contentScale, y: contentOrigin.y + (rect.minY - 64) * contentScale, width: rect.width * contentScale, height: rect.height * contentScale)
+    }
+    override func layout() {
+        super.layout()
+        if !items.isEmpty, preferredSize != pageSize { reflow() }
+        previous.frame = NSRect(x: max(8, bounds.midX - 150), y: bounds.height - 36, width: 90, height: 28)
+        position.frame = NSRect(x: bounds.midX - 45, y: bounds.height - 31, width: 90, height: 20)
+        next.frame = NSRect(x: bounds.midX + 60, y: bounds.height - 36, width: 90, height: 28)
+        let stage = canvas, scale = stage.width / pageSize.width
+        for item in items where item.image == nil {
+            guard let media = item.media else { continue }
+            let rect = contentRect(item.rect)
+            media.frame = NSRect(x: stage.minX + rect.minX * scale, y: stage.minY + rect.minY * scale, width: rect.width * scale, height: rect.height * scale)
+            media.layoutSubtreeIfNeeded()
+            media.subviews.compactMap { $0 as? WKWebView }.first?.frame = media.bounds
+        }
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.controlBackgroundColor.setFill(); bounds.fill()
+        let stage = canvas
+        guard stage.width > 0 else { return }
+        NSGraphicsContext.saveGraphicsState()
+        let transform = AffineTransform(translationByX: stage.minX, byY: stage.minY)
+        (transform as NSAffineTransform).concat()
+        let scaling = NSAffineTransform(); scaling.scale(by: stage.width / pageSize.width); scaling.concat()
+        drawSlide()
+        NSGraphicsContext.restoreGraphicsState()
+    }
+    private func drawSlide(_ circuits: [String: NSImage] = [:]) {
+        NSColor(srgbRed: 250 / 255, green: 249 / 255, blue: 245 / 255, alpha: 1).setFill(); NSRect(origin:.zero, size:pageSize).fill()
+        if slides.indices.contains(current), slides[current].blocks.first?.kind == "heading" {
+            accent.setFill(); NSBezierPath(roundedRect: NSRect(x: contentOrigin.x, y: contentOrigin.y - 22, width: 42, height: 4), xRadius: 2, yRadius: 2).fill()
+        }
+        NSGraphicsContext.saveGraphicsState()
+        let transform = NSAffineTransform()
+        transform.translateX(by: contentOrigin.x, yBy: contentOrigin.y); transform.scale(by: contentScale); transform.translateX(by: -64, yBy: -64); transform.concat()
+        for (index, item) in items.enumerated() {
+            let block = slides[current].blocks[index]
+            if item.ref == highlighted {
+                NSColor(srgbRed: 238 / 255, green: 236 / 255, blue: 1, alpha: 1).setFill()
+                let shape = NSBezierPath(roundedRect: item.rect.insetBy(dx: -8, dy: -5), xRadius: 8, yRadius: 8)
+                shape.fill(); NSColor(srgbRed: 155 / 255, green: 148 / 255, blue: 235 / 255, alpha: 1).setStroke(); shape.lineWidth = 2; shape.stroke()
+            } else if block.kind == "code" || block.kind == "blockquote" {
+                NSColor(srgbRed: 0.95, green: 0.96, blue: 0.98, alpha: 1).setFill()
+                NSBezierPath(roundedRect: item.rect, xRadius: 8, yRadius: 8).fill()
+            }
+            if let image = item.image ?? circuits[item.ref] {
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath(roundedRect: item.rect, xRadius: 10, yRadius: 10).addClip()
+                image.draw(in: item.rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high])
+                NSGraphicsContext.restoreGraphicsState()
+            } else if let text = item.text {
+                let rect = block.kind == "code" || block.kind == "blockquote" ? item.rect.insetBy(dx: 12, dy: 12) : item.rect
+                text.draw(with: rect, options: [.usesLineFragmentOrigin, .usesFontLeading])
+                if block.kind == "blockquote" { accent.withAlphaComponent(0.45).setFill(); NSRect(x: item.rect.minX, y: item.rect.minY, width: 4, height: item.rect.height).fill() }
+            }
+            if item.ref == pointed {
+                accent.setFill()
+                let dot = NSRect(x: item.rect.minX - 24, y: item.rect.minY + 10, width: 12, height: 12)
+                accent.withAlphaComponent(0.12).setFill(); NSBezierPath(ovalIn: dot.insetBy(dx: -5, dy: -5)).fill()
+                accent.setFill(); NSBezierPath(ovalIn: dot).fill()
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
+
+    @objc private func goBack() { navigate(current - 1) }
+    @objc private func goNext() { navigate(current + 1) }
+    private func navigate(_ index: Int) {
+        guard slides.indices.contains(index), index != current else { return }
+        current = index; highlighted = nil; pointed = nil
+        renderSlide(); onSlide?(current + 1)
+        NSAccessibility.post(element: self, notification: .valueChanged)
+    }
+    override func mouseDown(with event: NSEvent) { window?.makeFirstResponder(self) }
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 123, 126, 116: goBack()
+        case 124, 125, 121: goNext()
+        case 49: event.modifierFlags.contains(.shift) ? goBack() : goNext()
+        case 115: navigate(0)
+        case 119: navigate(slides.count - 1)
+        default: super.keyDown(with: event)
+        }
+    }
+    override func accessibilityPerformIncrement() -> Bool { guard current + 1 < slideCount else { return false }; goNext(); return true }
+    override func accessibilityPerformDecrement() -> Bool { guard current > 0 else { return false }; goBack(); return true }
+
+    func png() async throws -> Data {
+        guard !slides.isEmpty else { throw StorageError(description: "No slide deck is loaded.") }
+        let token = generation
+        layoutSubtreeIfNeeded()
+        for _ in 0..<100 {
+            let loading = items.contains { $0.vectorPending || ($0.image == nil && $0.media?.subviews.compactMap { $0 as? WKWebView }.first?.isLoading == true) }
+            if !loading { break }
+            try await Task.sleep(nanoseconds: 50_000_000)
+            guard generation == token else { throw StorageError(description: "Slide changed during snapshot.") }
+        }
+        guard !items.contains(where: \.vectorPending) else { throw StorageError(description: "SVG is still rendering.") }
+        var circuits: [String: NSImage] = [:]
+        for item in items where item.image == nil {
+            guard let media = item.media, let web = media.subviews.compactMap({ $0 as? WKWebView }).first else { continue }
+            guard !web.isLoading else { throw StorageError(description: "Circuit is still rendering.") }
+            let image: NSImage = try await withCheckedThrowingContinuation { continuation in
+                let configuration = WKSnapshotConfiguration(); configuration.snapshotWidth = NSNumber(value: Double(item.rect.width * 2))
+                web.takeSnapshot(with: configuration) { image, error in
+                    if let image { continuation.resume(returning: image) }
+                    else { continuation.resume(throwing: error ?? StorageError(description: "Could not capture circuit.")) }
+                }
+            }
+            circuits[item.ref] = image
+        }
+        guard generation == token else { throw StorageError(description: "Slide changed during snapshot.") }
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(pageSize.width * 2), pixelsHigh: Int(pageSize.height * 2), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = NSGraphicsContext(bitmapImageRep: bitmap) else { throw StorageError(description: "Could not create slide snapshot.") }
+        NSGraphicsContext.saveGraphicsState()
+        context.cgContext.translateBy(x: 0, y: pageSize.height * 2)
+        context.cgContext.scaleBy(x: 2, y: -2)
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context.cgContext, flipped: true)
+        drawSlide(circuits)
+        NSGraphicsContext.restoreGraphicsState()
+        guard let data = bitmap.representation(using: .png, properties: [:]) else { throw StorageError(description: "Could not encode slide snapshot.") }
+        return data
+    }
+}
+
 /// The canvas keeps a diagram at reading size; Fit gives an overview of the whole drawing.
 final class ConversationMediaView: NSView, WKNavigationDelegate {
     let title = NSTextField(labelWithString: "")
@@ -9058,7 +9580,14 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
     private var fit = false
     private var circuit: WKWebView?
     private var circuitActive: Bool?
-    var drawingSize: NSSize? { circuit == nil ? picture.image?.size : NSSize(width: 640, height: 340) }
+    private(set) var deck: ConversationSlideView?
+    func displaySlides(_ view: ConversationSlideView, title: String) {
+        clear()
+        self.title.stringValue = title; kind.stringValue = "SLIDES"
+        deck = view; addSubview(view); viewport.isHidden = true
+        isHidden = false; needsLayout = true
+    }
+    var drawingSize: NSSize? { deck != nil ? NSSize(width: 1080, height: 608) : circuit == nil ? picture.image?.size : NSSize(width: 640, height: 340) }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -9097,6 +9626,7 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
         let inset: CGFloat = window is NSPanel ? 8 : 1
         viewport.frame = NSRect(x: inset, y: inset, width: max(0, w - 2 * inset), height: max(0, h - 56 - inset))
         if window is NSPanel { viewport.wantsLayer = true; viewport.layer?.cornerRadius = 16; viewport.layer?.masksToBounds = true }
+        if let deck { deck.frame = viewport.frame; zoom.isHidden = true; return }
         if let circuit { circuit.frame = viewport.frame; zoom.isHidden = true; updateCircuitVisibility(); return }
         guard let size = picture.image?.size, size.width > 0, size.height > 0 else { return }
         let area = viewport.contentSize
@@ -9109,6 +9639,7 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
         picture.frame = NSRect(x: (paper.frame.width - image.width) / 2, y: (paper.frame.height - image.height) / 2, width: image.width, height: image.height)
     }
     func clear() {
+        deck?.removeFromSuperview(); deck = nil
         circuit?.evaluateJavaScript("window.circuitPreview?.dispose()"); circuit?.stopLoading(); circuit?.removeFromSuperview(); circuit = nil; circuitActive = nil
         viewport.isHidden = false
         vector?.stopLoading(); vector = nil; drawing = nil; picture.image = nil
@@ -9631,6 +10162,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         var queuePaused: Bool?
         var cancelledMessages: [QueuedMessage]?
         var model: String?
+        var slideIndex: Int?
+        var slideHighlight: String?
     }
     // Each line replaces only the changed suffixes; composer state travels with the
     // same record so an interrupted turn never restores mismatched text and tools.
@@ -9752,7 +10285,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private let openingSentence = NLTokenizer(unit: .sentence)
     private var lastTextUpdate: TimeInterval = 0
     private var textFlush: Timer?
-    private var speech: [(label: ConversationText, span: NSRange, text: String, pronunciation: Bool)] = []
+    private var speech: [(label: ConversationText, span: NSRange, text: String, pronunciation: Bool, cues: [(offset: Int, value: [String: Any])])] = []
+    private var publishedCueCount = 0
+    private var playbackGeneration = 0
     private var narratedItems: [String: Int] = [:]
     private var reading = false, turnDone = false
     private var lit: (ConversationText, NSRange)?
@@ -10237,7 +10772,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         case "chat_delete":
             try ConversationPronunciation.remove(id)
             let base = chatURL(id).deletingPathExtension(), root = base.deletingLastPathComponent()
-            for path in ["json", "jsonl", "agent.json", "agent.jsonl"].map({ base.appendingPathExtension($0) }) +
+            for path in ["json", "jsonl", "agent.json", "agent.jsonl", "agent.files.json", "agent.files.lock"].map({ base.appendingPathExtension($0) }) +
                 [root.appending(path: "Media/" + id.uuidString), root.appending(path:"Attachments/" + id.uuidString), recordingsURL.appendingPathComponent(id.uuidString)] {
                 do { try FileManager.default.removeItem(at: path) }
                 catch let e as CocoaError where e.code == .fileNoSuchFile { continue }
@@ -10264,6 +10799,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         var state: [String: Any] = ["chat":selected.uuidString, "voice":voiceStatus, "mine":owns,
             "passage":reading ? playingPassage : "", "spoken":playingThrough,
             "paused":playbackPaused || heldReply, "canPause":canPausePlayback || canResumeHeldReply, "muted":micMuted]
+        if let slideState { state["slideState"] = slideState }
         if reading { state["word"] = ["location":playingWord.location, "length":playingWord.length] }
         if owns {
             if lastVoiceState?.isEqual(to: state) != true {
@@ -10279,6 +10815,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return try sessions.phone(p)
         }
         let owns = p.session != nil && audio?.phoneSession == p.session
+        if p.action == "slide", p.chat == selected, let id = p.media, id.uuidString == slideState?["id"] as? String, let index = p.slide {
+            applySlideCue(["index":index])
+            return [:]
+        }
         if p.action == "model", p.chat == selected, let model = p.text {
             guard canSelectModel else { return ["chat":selected.uuidString, "stale":true] }
             try selectModel(model)
@@ -10367,7 +10907,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                         result["messageStart"] = from
                     }
                 }
-                result["messages"] = messages[from..<end].map { ["speaker":$0.speaker, "text":$0.text, "phoneID":$0.phoneID?.uuidString ?? NSNull(), "files":($0.files ?? []).map(\.payload)] as [String:Any] }
+                result["messages"] = messages[from..<end].map { ["speaker":$0.speaker, "text":$0.speaker == "Hey Boss" || $0.speaker == "Codex" ? slideTranscript($0.text) : $0.text, "phoneID":$0.phoneID?.uuidString ?? NSNull(), "files":($0.files ?? []).map(\.payload)] as [String:Any] }
                 result["tools"] = activities.filter { $0.afterMessage >= start && $0.afterMessage <= end }.map {
                     var row: [String:Any] = ["id":$0.id,"at":$0.afterMessage,"label":$0.description,"state":$0.state]
                     if p.compactTools != true { row["detail"] = toolDetail($0) }
@@ -10381,6 +10921,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         if p.action == "image", p.chat == selected, let id = p.media, let visual = visuals.first(where: { $0.id == id }) {
             let bytes = try Data(contentsOf: visualDirectory.appendingPathComponent(id.uuidString))
+            if visual.kind == "Slides" { return ["slides":bytes.base64EncodedString()] }
             if visual.kind == "Falstad" { return ["falstad":String(decoding: bytes, as: UTF8.self)] }
             if visual.kind != "Image", p.preferSVG == true { return ["svg":bytes.base64EncodedString()] }
             guard let image = NSImage(data: bytes), let tiff = image.tiffRepresentation,
@@ -10620,6 +11161,23 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var recordingsURL: URL { saveURL.deletingLastPathComponent().appendingPathComponent("Recordings") }
     private var attachmentDirectory: URL { saveURL.deletingLastPathComponent().appending(path:"Attachments/" + selected.uuidString) }
     private func attachmentURL(_ file: ConversationFile) -> URL { attachmentDirectory.appending(path:file.id.uuidString).appendingPathComponent(file.name) }
+    private var generatedFiles: [String:Data] = [:]
+    private func takeGeneratedFiles() -> [ConversationFile] {
+        defer { generatedFiles.removeAll() }
+        return generatedFiles.keys.sorted().compactMap { path in
+            let name = (path as NSString).lastPathComponent
+            guard let bytes = generatedFiles[path], !name.isEmpty, name != ".", name != "..",
+                  name.utf8.count <= 255, name.rangeOfCharacter(from:.controlCharacters) == nil else { return nil }
+            let type = UTType(filenameExtension:(name as NSString).pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+            let file = ConversationFile(id:UUID(), name:name, type:type, size:bytes.count)
+            do {
+                let url = attachmentURL(file)
+                try FileManager.default.createDirectory(at:url.deletingLastPathComponent(), withIntermediateDirectories:true, attributes:[.posixPermissions:0o700])
+                try bytes.write(to:url, options:.atomic)
+                return file
+            } catch { status.stringValue = error.localizedDescription; return nil }
+        }
+    }
     private func attachmentFiles(_ ids: [UUID]?) throws -> [ConversationFile] {
         let ids = ids ?? []
         guard ids.count <= 5, Set(ids).count == ids.count else { throw StorageError(description:"Attach up to five files per message.") }
@@ -10630,7 +11188,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
     }
     private func messageContent(_ message: Message) -> String {
-        let files = (message.files ?? []).map { $0.name + ": " + attachmentURL($0).path }
+        let files = (message.files ?? []).map { file in
+            if message.speaker == "Hey Boss" { return file.name }
+            return file.name + ": " + attachmentURL(file).path
+        }
         return message.content + (files.isEmpty ? "" : "\n\nAttachments:\n" + files.joined(separator:"\n"))
     }
     @objc private func openAttachment(_ button: NSButton) {
@@ -10719,6 +11280,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         firstRendered = 0
         for row in turns.arrangedSubviews { row.removeFromSuperview() }
         interruptedAfter = nil
+        slideState = nil; slideSnapshot = ""; restoredDeck = nil
         selections = []; checkpoint = nil; visuals.removeAll(); pendingVisuals.removeAll(); media = ConversationMediaView()
         queuedMessages.removeAll(); cancelledMessages.removeAll(); queuePaused = false
         rows.removeAll(); messages.removeAll(); details.removeAll(); tools.removeAll(); activities.removeAll(); pendingCapture = nil
@@ -10989,6 +11551,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         updateComposerActions()
     }
     private func interruptPlayback() {
+        playbackGeneration += 1
+        speech.removeAll()
         if reading || heldReply || playbackPaused {
             playbackPaused = false
             audio?.stopPlayback()
@@ -11057,7 +11621,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         releaseStandby()
         self.audio = audio
         phonePresentation = audio.phoneSession != nil
-        if phonePresentation { hideMedia(); caption.orderOut(nil) }
+        if phonePresentation { dismissMediaPanel(); caption.orderOut(nil) }
         audio.failed = { [weak self] message in self?.voiceFailed(message) }
         ReviewAudio.log.notice("Chat \(self.selected.uuidString, privacy: .public): active microphone; headphones=\(audio.headphoneOutput)")
         audio.recordConversation(ConversationRecording(root: recordingsURL, chat: selected))
@@ -11255,7 +11819,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         label.font = .systemFont(ofSize: 15); label.setContentCompressionResistancePriority(.required, for: .vertical)
         if !mine {
             label.allowsEditingTextAttributes = true
-            label.attributedStringValue = markdown(text, size: 15, color: .labelColor)
+            label.attributedStringValue = speaker == "Hey Boss" || speaker == "Codex" ? conversationMarkdown(text, size: 15, color: .labelColor) : markdown(text, size: 15, color: .labelColor)
         }
         placeTurn(row)
         for v in [card,label] { v.translatesAutoresizingMaskIntoConstraints = false; row.addSubview(v) }
@@ -11325,7 +11889,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         rememberTurn()
         guard save() else { state(.idle, status.stringValue); return false }
         state(.thinking, "Thinking…")
-        let question = messageContent(messages.last!)
+        var question = messageContent(messages.last!)
+        if let slideState, let index = slideState["index"] as? Int, let title = visuals.last?.title {
+            question += "\n\n[Presentation: \(title), slide \(index)/\(slideCount), highlight: \(slideState["highlight"] as? String ?? "none")]"
+        }
         if let audio, let turn = activeTurn, !automatic {
             _ = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self, weak audio] _ in
                 guard let self, let audio, self.audio === audio, audio.canHearProgress,
@@ -11337,7 +11904,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 // Ephemeral reassurance only. Never insert a message into the chat.
                 let line = "I’m still working on it."
                 let label = ConversationText(wrappingLabelWithString: line)
-                self.speech.append((label, NSRange(location: 0, length: line.utf16.count), line, false))
+                self.speech.append((label, NSRange(location: 0, length: line.utf16.count), line, false, []))
                 self.playNext()
             }
         }
@@ -11354,7 +11921,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return true
         }
         var request: [String: Any] = ["turn": question, "mode": "follow-up", "model":model]
-        if !files.isEmpty { request["files"] = files.map { ["name":$0.name,"type":$0.type,"path":self.attachmentURL($0).path] } }
+        if !files.isEmpty { request["files"] = files.map { ["id":$0.id.uuidString,"name":$0.name,"type":$0.type,"path":self.attachmentURL($0).path] } }
         request["message"] = activeTurn?.uuidString
         if let t3Thread {
             request["t3_thread"] = t3Thread; request["automatic"] = automatic
@@ -11398,6 +11965,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     private var agentStateURL: URL { chatURL(selected).deletingPathExtension().appendingPathExtension("agent.json") }
     func generationFailed(_ error: Error) {
+        generatedFiles.removeAll()
         if let key = t3Processing, t3Pending?.key == key { t3Pending = nil }
         t3Processing = nil
         failTerminal(error.localizedDescription)
@@ -11431,44 +11999,53 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         if final || audio == nil {
             text = stream
         } else {
-            let raw = stream as NSString, start = min(published.utf16.count, raw.length)
+            let source = slideTranscript(stream)
+            let raw = source as NSString, start = min(slideTranscript(published).utf16.count, raw.length)
+            let selected: String
             let tail = NSRange(location: start, length: raw.length - start)
             var openingEnd = 0
-            if messageLabel == nil, !stream.isEmpty {
-                openingSentence.string = stream
-                let first = openingSentence.tokenRange(at: stream.startIndex)
-                if stream[first].split(whereSeparator: { $0.isWhitespace }).count < 3 {
-                    guard let next = stream[first.upperBound...].firstIndex(where: { $0.isLetter || $0.isNumber }) else { return }
+            if messageLabel == nil, !source.isEmpty {
+                openingSentence.string = source
+                let first = openingSentence.tokenRange(at: source.startIndex)
+                if source[first].split(whereSeparator: { $0.isWhitespace }).count < 3 {
+                    guard let next = source[first.upperBound...].firstIndex(where: { $0.isLetter || $0.isNumber }) else { return }
                     let second = openingSentence.tokenRange(at: next)
-                    let end = stream[second].lastIndex(where: { !$0.isWhitespace }).map { stream.index(after: $0) } ?? second.upperBound
-                    let rest = String(stream[end...])
+                    let end = source[second].lastIndex(where: { !$0.isWhitespace }).map { source.index(after: $0) } ?? second.upperBound
+                    let rest = String(source[end...])
                     guard rest.contains(where: { !$0.isWhitespace }) || Self.paragraphBreak.firstMatch(in: rest, range: NSRange(location: 0, length: rest.utf16.count)) != nil else { return }
-                    openingEnd = NSRange(stream.startIndex..<end, in: stream).length
+                    openingEnd = NSRange(source.startIndex..<end, in: source).length
                 }
             }
-            if let boundary = Self.paragraphBreak.matches(in: stream, range: tail).last, boundary.range.location > start {
+            if let boundary = Self.paragraphBreak.matches(in: source, range: tail).last, boundary.range.location > start {
                 // Formatted openings still need a complete paragraph to render safely.
                 guard openingEnd <= boundary.range.location || raw.substring(to: openingEnd).rangeOfCharacter(from: CharacterSet(charactersIn: "`*_[]<>|\\")) == nil else { return }
-                text = raw.substring(to: max(openingEnd, boundary.range.location))
+                selected = raw.substring(to: max(openingEnd, boundary.range.location))
             } else {
-                guard messageLabel == nil, stream.first?.isLetter == true else { return }
-                openingSentence.string = stream
-                let range = openingSentence.tokenRange(at: stream.startIndex)
-                guard stream[range.upperBound...].contains(where: { !$0.isWhitespace }) else { return }
-                let sentence = raw.substring(to: max(openingEnd, NSRange(range, in: stream).length)).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard messageLabel == nil, source.first(where: { !$0.isWhitespace })?.isLetter == true else { return }
+                openingSentence.string = source
+                let range = openingSentence.tokenRange(at: source.startIndex)
+                guard source[range.upperBound...].contains(where: { !$0.isWhitespace }) else { return }
+                let sentence = raw.substring(to: max(openingEnd, NSRange(range, in: source).length)).replacingOccurrences(of: #"\s+$"#, with: "", options: .regularExpression)
                 guard sentence.rangeOfCharacter(from: CharacterSet(charactersIn: "`*_[]<>|\\")) == nil else { return }
-                text = sentence
+                selected = sentence
             }
+            var end = selected.utf16.count
+            for tag in slideTags(stream) where tag.cue != nil && tag.range.location <= end { end += tag.range.length }
+            text = (stream as NSString).substring(to: end)
         }
         guard !text.isEmpty, text != published else { return }
         let follow = atEndOfChat
         if messageLabel == nil {
-            append("", from: directory == nil ? "Hey Boss" : "Codex"); messageLabel = rows.last
+            append("", from: directory == nil ? "Hey Boss" : "Codex", files:takeGeneratedFiles()); messageLabel = rows.last
             updateWaiting()
         }
         guard let label = messageLabel else { return }
         let old = label.stringValue
-        let rendered = markdown(text, size: 15, color: .labelColor)
+        var cues: [(offset: Int, value: [String: Any])] = []
+        let rendered = conversationMarkdown(text, size: 15, color: .labelColor) { cues.append(($0, $1)) }
+        var firstNewCue = min(publishedCueCount, cues.count)
+        publishedCueCount = cues.count
+        label.superview?.isHidden = false
         label.attributedStringValue = rendered; published = text; messages[messages.count-1].text = text
         let visible = rendered.string as NSString
         // A final provider snapshot can correct an earlier paragraph. Keep
@@ -11479,8 +12056,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             narratedItems.removeAll()
             speech.removeAll { $0.label === label }
             offset = min(offset, visible.length)
+            firstNewCue = min(firstNewCue, cues.prefix(while: { $0.offset < offset }).count)
         }
         if let (field, range) = lit, field === label { highlight(label, range) }
+        let firstNewPassage = speech.count
         if audio != nil {
             var runs = Self.repeatedDigit.matches(in: rendered.string, range: NSRange(location: offset, length: visible.length - offset)).makeIterator()
             var run = runs.next()?.range
@@ -11518,17 +12097,25 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     // A generated URL or numeric identifier can repeat a digit across many passages.
                     if span.location < r.location {
                         let prefix = NSRange(location: span.location, length: r.location - span.location)
-                        speech.append((label, prefix, visible.substring(with: prefix), rendered.attribute(pronunciationAttribute, at: prefix.location, effectiveRange: nil) as? Bool == true))
+                        speech.append((label, prefix, visible.substring(with: prefix), rendered.attribute(pronunciationAttribute, at: prefix.location, effectiveRange: nil) as? Bool == true, []))
                     }
                     let digit = visible.substring(with: NSRange(location: r.location, length: 1))
-                    speech.append((label, r, "\(digit) repeated \(r.length) times", rendered.attribute(pronunciationAttribute, at: r.location, effectiveRange: nil) as? Bool == true))
+                    speech.append((label, r, "\(digit) repeated \(r.length) times", rendered.attribute(pronunciationAttribute, at: r.location, effectiveRange: nil) as? Bool == true, []))
                     offset = NSMaxRange(r); run = runs.next()?.range
                 } else {
                     rendered.enumerateAttribute(pronunciationAttribute, in: span) { value, range, _ in
                         let text = visible.substring(with: range)
-                        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { speech.append((label, range, text, value as? Bool == true)) }
+                        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { speech.append((label, range, text, value as? Bool == true, [])) }
                     }
                 }
+            }
+        }
+        for cue in cues.dropFirst(firstNewCue) {
+            if audio == nil { self.applySlideCue(cue.value); continue }
+            if let index = speech.indices.dropFirst(firstNewPassage).first(where: { cue.offset < NSMaxRange(speech[$0].span) }) {
+                speech[index].cues.append(cue)
+            } else {
+                speech.append((label, NSRange(location: cue.offset, length: 0), "", false, [cue]))
             }
         }
         if follow { revealLatest() }
@@ -11539,7 +12126,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     private func finishMessage(_ text: String) {
         stream = text; publish(final: true); lastMessage = text
-        stream = ""; published = ""; messageLabel = nil; narratedItems.removeAll()
+        stream = ""; published = ""; messageLabel = nil; narratedItems.removeAll(); publishedCueCount = 0
     }
     private func finishTurn(_ text: String) {
         if let key = t3Processing {
@@ -11548,6 +12135,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             t3Processing = nil
         }
         if !text.isEmpty && (lastMessage != text || !stream.isEmpty) { finishMessage(text) }
+        if !generatedFiles.isEmpty { append("", from:"Hey Boss", files:takeGeneratedFiles()) }
         dismissApprovals(); turnDone = true; updateComposerActions()
         if !save() { failTerminal(status.stringValue) }
         playNext(); generateTitle()
@@ -11566,20 +12154,31 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     private func playNext() {
         guard pauseID == nil, !reading, (!heldReply || interruptionAcknowledged || audio?.isDucked == true), !playbackPaused else { return }
+        while let part = speech.first, part.text.isEmpty {
+            speech.removeFirst()
+            for cue in part.cues { self.applySlideCue(cue.value) }
+        }
         if let audio, !speech.isEmpty {
             let part = speech.removeFirst()
+            let generation = playbackGeneration
+            var nextCue = 0
             reading = true; playingPassage = part.text; playingThrough = 0; playingWord = NSRange()
             let speaksCount = part.text.utf16.count != part.span.length
-            audio.speak(part.text, pronunciation: part.pronunciation, voice: effectiveSpeechVoice(selected), following: speech.prefix(3).map { ($0.text, $0.pronunciation) }, highlight: { [weak self] word in
-                guard let self, NSMaxRange(word) <= part.text.utf16.count else { return }
+            audio.speak(part.text, pronunciation: part.pronunciation, voice: effectiveSpeechVoice(selected), following: speech.lazy.filter { !$0.text.isEmpty }.prefix(3).map { ($0.text, $0.pronunciation) }, highlight: { [weak self, weak audio] word in
+                guard let self, self.playbackGeneration == generation, self.audio === audio, self.reading,
+                      NSMaxRange(word) <= part.text.utf16.count else { return }
                 if self.foreground, !self.phonePresentation, self.audio?.phoneSession == nil,
                    self.phase == .speaking, !self.playbackPaused { self.caption.display(part.text, word: word) }
                 self.playingThrough = NSMaxRange(word)
                 self.playingWord = word
                 let span = speaksCount ? part.span : NSRange(location: part.span.location + word.location, length: word.length)
+                while nextCue < part.cues.count, part.cues[nextCue].offset < NSMaxRange(span) {
+                    self.applySlideCue(part.cues[nextCue].value); nextCue += 1
+                }
                 if self.lit?.0 !== part.label || self.lit?.1 != span { self.highlight(part.label, span) }
-            }, finished: { [weak self] in
-                guard let self else { return }
+            }, finished: { [weak self, weak audio] in
+                guard let self, self.playbackGeneration == generation, self.audio === audio, self.reading else { return }
+                for cue in part.cues.dropFirst(nextCue) { self.applySlideCue(cue.value) }
                 self.caption.orderOut(nil)
                 self.playedPassages.append(part.text); self.playingPassage = ""; self.playingThrough = 0
                 self.highlight(part.label, nil); self.reading = false; self.playNext()
@@ -11658,7 +12257,54 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         guard let writer else { throw CocoaError(.fileWriteUnknown) }
         var data = try JSONSerialization.data(withJSONObject: command); data.append(10); try writer.write(contentsOf: data)
     }
+    private var slideState: [String:Any]? { didSet { phoneChanged() } }
+    private var restoredDeck: ConversationSlideView?
+    private func bindDeck(_ deck: ConversationSlideView, _ visual: Visual) {
+        if let state = slideState { deck.cue(state) }
+        deck.onSlide = { [weak self] index in
+            guard let self, self.slideState?["id"] as? String == visual.id.uuidString else { return }
+            self.applySlideCue(["index":index])
+        }
+    }
+    private var slideSnapshot = ""
+    private var slideCount = 0
+    private func applySlideCue(_ cue: [String:Any]) {
+        guard var state = slideState else { return }
+        let target = (cue["highlight"] ?? cue["point"]) as? String
+        let page = target.flatMap { Int($0.dropFirst().prefix(while: { $0.isNumber })) }
+        if let index = cue["index"] as? Int ?? page, index != state["index"] as? Int {
+            guard index > 0, index <= slideCount else { return }
+            state["index"] = index
+            state.removeValue(forKey:"highlight")
+        }
+        state.removeValue(forKey:"point")
+        if cue["clear"] as? Bool == true { state.removeValue(forKey:"highlight") }
+        for key in ["highlight", "point"] {
+            if let ref = cue[key] as? String { state[key] = ref }
+        }
+        state["serial"] = (state["serial"] as? Int ?? 0) + 1
+        slideState = state
+        var display = state
+        display["clear"] = true
+        media.deck?.cue(display); caption.media.deck?.cue(display); restoredDeck?.cue(display)
+        if cue["point"] != nil {
+            let serial = state["serial"] as? Int, id = state["id"] as? String
+            DispatchQueue.main.asyncAfter(deadline:.now() + 2) { [weak self] in
+                guard let self, self.slideState?["id"] as? String == id, self.slideState?["serial"] as? Int == serial else { return }
+                var reset: [String:Any] = ["clear":true]
+                reset["highlight"] = self.slideState?["highlight"]
+                self.applySlideCue(reset)
+            }
+        }
+        if state["index"] as? Int != checkpoint?.saved.slideIndex || state["highlight"] as? String != checkpoint?.saved.slideHighlight { save() }
+    }
     @objc func hideMedia() {
+        let wasPresenting = slideState != nil
+        slideState = nil; slideSnapshot = ""; restoredDeck = nil
+        if wasPresenting { save() }
+        dismissMediaPanel()
+    }
+    private func dismissMediaPanel() {
         guard compactFrame != nil else { return }
         caption.hideMedia(); media.close.isHidden = true
         if let frame = compactFrame, !window.styleMask.contains(.fullScreen) { window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true) }
@@ -11684,7 +12330,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
         }
     }
-    private func appendVisual(_ visual: Visual, image: NSImage? = nil, bytes: Data? = nil) {
+    private func appendVisual(_ visual: Visual, image: NSImage? = nil, bytes: Data? = nil, deck: ConversationSlideView? = nil) {
         let live = bytes != nil
         media.close.isHidden = true
         let card = ConversationMediaView()
@@ -11705,6 +12351,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             height.constant = min(440, max(170, image.size.height + 94))
             card.display(image, title: visual.title, kind: visual.kind, svg: svg)
         }
+        if let deck { card.displaySlides(deck, title: visual.title); return }
+        if let deck = restoredDeck, slideState?["id"] as? String == visual.id.uuidString {
+            restoredDeck = nil; card.displaySlides(deck, title: visual.title); return
+        }
         if visual.kind == "Falstad", let bytes { card.displayCircuit(bytes, title: visual.title); return }
         if let image, let bytes {
             display(card, image, visual.kind == "Image" ? nil : bytes.base64EncodedString())
@@ -11720,6 +12370,12 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     let svg = visual.kind == "Image" ? nil : data?.base64EncodedString()
                     onMain {
                         guard let card, card.superview != nil else { return }
+                        if visual.kind == "Slides", let data {
+                            let deck = ConversationSlideView(frame: card.bounds)
+                            do { _ = try deck.load(data); card.displaySlides(deck, title: visual.title) }
+                            catch { card.title.stringValue = error.localizedDescription }
+                            return
+                        }
                         if visual.kind == "Falstad", let data { card.displayCircuit(data, title: visual.title); return }
                         guard let data, let image = NSImage(data: data) else {
                             card.title.stringValue = "Image unavailable: " + visual.title; return
@@ -11730,12 +12386,67 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
         }
     }
+    private var presentationState: [String:Any] {
+        guard !slideSnapshot.isEmpty, let visual = visuals.last else { return [:] }
+        var state: [String:Any] = ["file":visual.title]
+        if let slideState {
+            state["index"] = slideState["index"]; state["count"] = slideCount
+            state["highlight"] = slideState["highlight"]; state["snapshot"] = slideSnapshot
+        }
+        return state
+    }
+    private var currentMediaDescription: String {
+        if let index = slideState?["index"] as? Int {
+            return "Current slide: \(index)/\(slideCount)\n" + slideSnapshot
+        }
+        return slideSnapshot.isEmpty ? "No media displayed." : slideSnapshot
+    }
+    @MainActor private func previewMedia(_ data: [String:Any]) async throws -> [String:Any] {
+        guard let encoded = data["data"] as? String, let bytes = Data(base64Encoded: encoded) else {
+            throw StorageError(description:"Missing preview data.")
+        }
+        let kind = data["kind"] as? String ?? "Image"
+        let deck = ConversationSlideView(frame:NSRect(x:0,y:0,width:1024,height:576))
+        let bundle: Data
+        if kind == "Slides" { bundle = bytes }
+        else if kind == "Image" {
+            guard let image = NSImage(data: bytes), let tiff = image.tiffRepresentation,
+                  let png = NSBitmapImageRep(data:tiff)?.representation(using:.png,properties:[:]) else {
+                throw StorageError(description:"Invalid image.")
+            }
+            return ["images":[png.base64EncodedString()],"output":kind]
+        } else {
+            let type = kind == "Falstad" ? "application/x-falstad" : "image/svg+xml"
+            bundle = try JSONSerialization.data(withJSONObject:["markdown":"![Diagram](embed)", "assets":["embed":"data:\(type);base64," + encoded]])
+        }
+        let snapshot = try deck.load(bundle)
+        let requested = data["slide"] as? Int
+        let first = requested ?? 1, last = requested ?? deck.slideCount
+        guard first >= 1, first <= last, last <= deck.slideCount else { throw StorageError(description:"Slide out of range.") }
+        var images: [String] = [], total = 0
+        for page in first...last {
+            deck.cue(["index":page])
+            let image = try await deck.png()
+            total += image.count
+            guard total <= 12 * 1024 * 1024 else { throw StorageError(description:"Preview is too large. Render one slide with --slide.") }
+            images.append(image.base64EncodedString())
+        }
+        return ["output":snapshot,"images":images]
+    }
     private func showMedia(_ data: [String: Any]) throws {
         guard let encoded = data["data"] as? String else { hideMedia(); return }
         let title = data["title"] as? String ?? "Image", kind = data["kind"] as? String ?? "Image"
         guard let bytes = Data(base64Encoded: encoded) else { throw StorageError(description: "Invalid media data.") }
-        let image = kind == "Falstad" ? nil : NSImage(data: bytes)
-        if kind == "Falstad" {
+        let deck = kind == "Slides" ? ConversationSlideView(frame:NSRect(x:0,y:0,width:960,height:540)) : nil
+        let image = kind == "Falstad" || deck != nil ? nil : NSImage(data: bytes)
+        var snapshot = title
+        var page = 1
+        if let deck {
+            snapshot = try deck.load(bytes)
+            if visuals.last?.title == title { page = min(deck.slideCount, slideState?["index"] as? Int ?? 1) }
+            page = data["slide"] as? Int ?? page
+            guard page > 0, page <= deck.slideCount else { throw StorageError(description:"Slide out of range.") }
+        } else if kind == "Falstad" {
             guard bytes.count <= 1024 * 1024, let source = String(data: bytes, encoding: .utf8), !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw StorageError(description: "Expected Falstad circuit text within 1 MB.")
             }
@@ -11745,18 +12456,29 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         } else {
             throw StorageError(description: "Couldn’t display this image. Use a supported image or diagram file.")
         }
-        let size = image?.size ?? NSSize(width: 640, height: 340)
+        let size = image?.size ?? deck?.frame.size ?? NSSize(width: 640, height: 340)
         let visual = Visual(id: UUID(), afterMessage: messages.count, title: title, kind: kind, cardHeight: min(440, max(170, size.height * (kind == "Mermaid" ? 1.4 : 1) + 94)))
         try FileManager.default.createDirectory(at: visualDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let url = visualDirectory.appendingPathComponent(visual.id.uuidString)
         try bytes.write(to: url, options: .atomic)
+        let prior = slideState
         visuals.append(visual)
+        slideState = deck == nil ? nil : ["id":visual.id.uuidString, "index":page, "serial":0]
         guard save(unfinishedWorkspace: directory != nil) else {
+            slideState = prior
             visuals.removeLast(); try? FileManager.default.removeItem(at: url)
-            throw StorageError(description: "Couldn’t save this image in the chat.")
+            throw StorageError(description: "Couldn’t save this visual in the chat.")
         }
-        if !foreground || phonePresentation || audio?.phoneSession != nil { appendVisual(visual); return }
-        appendVisual(visual, image: image, bytes: bytes)
+        restoredDeck = nil; slideSnapshot = snapshot
+        if let deck {
+            slideCount = deck.slideCount
+            bindDeck(deck, visual)
+        }
+        if !foreground || phonePresentation || audio?.phoneSession != nil {
+            appendVisual(visual, bytes:deck == nil ? nil : bytes, deck:deck)
+            return
+        }
+        appendVisual(visual, image: image, bytes: bytes, deck:deck)
         let original = compactFrame ?? window.frame; compactFrame = original
         let screen = (window.screen ?? NSScreen.main)?.visibleFrame ?? window.frame
         let side = split.splitViewItems.first?.isCollapsed == true ? 0 : split.splitViewItems.first?.viewController.view.frame.width ?? 0
@@ -11769,7 +12491,12 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         }
         window.contentView?.layoutSubtreeIfNeeded()
         if let image { caption.showMedia(image, title: title, kind: kind) }
-        else { caption.showCircuit(bytes, title: title) }
+        else if let deck {
+            let floating = ConversationSlideView(frame:deck.bounds)
+            _ = try floating.load(bytes)
+            floating.cue(["index":page]); floating.onSlide = deck.onSlide
+            caption.showSlides(floating, title:title)
+        } else { caption.showCircuit(bytes, title: title) }
         revealLatest()
     }
     func event(_ envelope: [String:Any]) {
@@ -11815,9 +12542,33 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if starting { activeTurn = UUID() }
             turnDone = false; lastMessage = nil; turnAccepted = true
             save(); state(.thinking, "Thinking…")
+        case "ChatFiles":
+            guard !discardingReply, let files = data["files"] as? [[String:String]] else { return }
+            for file in files {
+                if let path = file["path"], let encoded = file["data"], let bytes = Data(base64Encoded:encoded) {
+                    generatedFiles[path] = bytes
+                }
+            }
         case "ConversationMedia":
-            var result = ["id": id]
-            do { try showMedia(data) } catch { result["error"] = error.localizedDescription }
+            guard !discardingReply else { return }
+            if data["action"] as? String == "render" {
+                Task { @MainActor [weak self, weak process] in
+                    guard let self else { return }
+                    var result: [String:Any]
+                    do { result = try await self.previewMedia(data) }
+                    catch { result = ["error":error.localizedDescription] }
+                    guard self.process === process else { return }
+                    result["id"] = id; result["state"] = self.presentationState
+                    try? self.write(["mediaResult":result])
+                }
+                return
+            }
+            var result: [String:Any] = ["id": id]
+            do {
+                if data["action"] as? String != "inspect" { try showMedia(data) }
+                result["output"] = currentMediaDescription
+                result["state"] = presentationState
+            } catch { result["error"] = error.localizedDescription }
             try? write(["mediaResult": result])
         case "AgentAccepted":
             turnAccepted = true
@@ -12026,6 +12777,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         state(audio == nil ? .idle : .listening, message)
     }
     private func cancelTurn(failure: String? = nil, preserveDelegates: Bool = false) {
+        generatedFiles.removeAll()
         let keptSession = preserveDelegates && directory == nil && process != nil
         if keptSession { discardingReply = true }
         activeTurn = nil
@@ -12042,8 +12794,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         save()
         textFlush?.invalidate(); textFlush = nil
         if let (field, _) = lit { highlight(field, nil) }
+        playbackGeneration += 1
         speech.removeAll(); narratedItems.removeAll(); reading = false; turnDone = false
-        stream = ""; published = ""; messageLabel = nil; lastMessage = nil
+        stream = ""; published = ""; messageLabel = nil; lastMessage = nil; publishedCueCount = 0
         reply?.cancel(); reply = nil; timeout?.invalidate(); timeout = nil
         if !keptSession { closeWorkspace() }
         dismissApprovals()
@@ -12100,7 +12853,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     func stop(_ message: String) {
         if let watcher = t3Watcher { t3Watcher = nil; if watcher.isRunning { watcher.terminate() } }
         t3Pending = nil; t3Processing = nil
-        hideMedia()
+        dismissMediaPanel()
         pauseID = nil
         if answering || heldReply { interruptPlayback() }
         heldReply = false; discardPendingSpeech()
@@ -12130,7 +12883,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             if !messages.isEmpty || library.chats.contains(where: { $0.id == selected }) {
                 // Only a relaunch before the next checkpoint sees this notice.
                 let rows = unfinishedWorkspace ? messages + [Message(text: "No final workspace reply was saved.", speaker: "Conversation")] : messages
-                let saved = Saved(messages: rows, selections: selections.isEmpty ? nil : selections, pendingCapture: pendingCapture, draftText: input.stringValue.isEmpty ? nil : input.stringValue, directory: directory, thread: thread, visuals: visuals.isEmpty ? nil : visuals, activities: activities, interruptedAfter: interruptedAfter, t3Thread: t3Thread, t3LastUpdate: t3LastUpdate, queuedMessages: queuedMessages.isEmpty ? nil : queuedMessages, queuePaused: queuePaused, cancelledMessages: cancelledMessages.isEmpty ? nil : cancelledMessages, model:model)
+                let saved = Saved(messages: rows, selections: selections.isEmpty ? nil : selections, pendingCapture: pendingCapture, draftText: input.stringValue.isEmpty ? nil : input.stringValue, directory: directory, thread: thread, visuals: visuals.isEmpty ? nil : visuals, activities: activities, interruptedAfter: interruptedAfter, t3Thread: t3Thread, t3LastUpdate: t3LastUpdate, queuedMessages: queuedMessages.isEmpty ? nil : queuedMessages, queuePaused: queuePaused, cancelledMessages: cancelledMessages.isEmpty ? nil : cancelledMessages, model:model,
+                    slideIndex:slideState?["index"] as? Int, slideHighlight:slideState?["highlight"] as? String)
                 try recordChat(saved)
             }
             try writeLibrary(); return true
@@ -12168,6 +12922,19 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return value
         }
         visuals = saved.visuals ?? []
+        slideState = nil; slideSnapshot = ""
+        if let index = saved.slideIndex, let visual = visuals.last, visual.kind == "Slides",
+           let data = try? Data(contentsOf:visualDirectory.appendingPathComponent(visual.id.uuidString)) {
+            let deck = ConversationSlideView(frame:NSRect(x:0,y:0,width:960,height:540))
+            if let snapshot = try? deck.load(data) {
+                slideSnapshot = snapshot; slideCount = deck.slideCount
+                var state: [String:Any] = ["id":visual.id.uuidString,"index":index,"serial":0]
+                state["highlight"] = saved.slideHighlight
+                slideState = state
+                bindDeck(deck, visual)
+                restoredDeck = deck
+            }
+        }
         phoneHistory = UUID()
         messages = saved.messages; firstRendered = messages.count
         showEarlier()

@@ -5,6 +5,8 @@ root=$(mktemp -d "$PWD/.conversation-test.XXXXXX")
 trap 'rm -rf "$root"' EXIT
 export HEY_PRONOUNCE_TEST_HOME="$root"
 HEY_BOSS_CLI_PATH="$1" HEY_BOSS_AUDIT_SPEECH="$root/speech" "$2"
+HEY_BOSS_AUDIT_SLIDE_NARRATION="$root/slide-narration" "$2"
+HEY_BOSS_AUDIT_SLIDES="$root/slides" "$2"
 HEY_BOSS_AUDIT_PHONE_WATCH="$root/watch" "$2"
 HEY_BOSS_AUDIT_PHONE_HANDOFF=1 "$2"
 HEY_BOSS_AUDIT_CHAT_OPEN="$root/open" "$2"
