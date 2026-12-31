@@ -515,7 +515,8 @@ final class ConversationUITests: XCTestCase {
         let paste = app.descendants(matching: .any).matching(identifier: "Paste").firstMatch
         XCTAssertTrue(paste.waitForExistence(timeout: 5))
         paste.tap()
-        XCTAssertEqual(composer.value as? String, "Ready")
+        let pasted = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "Ready"), object: composer)
+        XCTAssertEqual(XCTWaiter.wait(for: [pasted], timeout: 5), .completed)
         shot("06-table-text-pasted")
         composer.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 5))
         XCTAssertFalse(app.buttons["Send message"].isEnabled)
