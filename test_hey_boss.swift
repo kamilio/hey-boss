@@ -5903,6 +5903,18 @@ func auditMutedInterruption(_ path: String) throws {
                  "Ordinary unfinished dictation retains its existing pause behavior")
     chat.setListeningPaused(false); chat.receive(.pcm(opening))
     precondition(chat.recording == opening + opening)
+    func mute(_ value: Bool?) throws {
+        var fields: [String: Any] = ["action":"mute", "chat":chat.selected.uuidString, "session":session.uuidString]
+        fields["muted"] = value
+        let response = try chat.phone(JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject: fields)))
+        precondition(response["muted"] as? Bool == audio.inputMuted)
+    }
+    try mute(true); try mute(true)
+    precondition(audio.inputMuted, "Retrying an explicit mute must never unmute capture")
+    try mute(false); try mute(false)
+    precondition(!audio.inputMuted, "Retrying an explicit unmute must keep capture enabled")
+    try mute(nil)
+    precondition(audio.inputMuted, "Existing clients retain the toggle protocol")
     print("PASS muted interruption releases reply PCM, keeps mic muted, accepts a fresh interruption, and preserves paused dictation")
 }
 

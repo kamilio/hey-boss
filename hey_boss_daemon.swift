@@ -58,7 +58,7 @@ struct PhoneRequest: Codable {
     let compactTools: Bool?
     let toolID: String?
     let preferSVG: Bool?
-    let duplex, keepRecording: Bool?
+    let duplex, keepRecording, muted: Bool?
     let file: ConversationFile?
     let data: String?
     let files: [UUID]?
@@ -11037,7 +11037,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         default:
             guard owns, pauseID == nil, terminal == nil else { return ["chat":selected.uuidString, "stale":true] }
             switch p.action {
-            case "mute": toggleMute()
+            case "mute":
+                if p.muted == nil || p.muted != micMuted { toggleMute() }
+                return ["chat":selected.uuidString, "muted":micMuted]
             case "pause": togglePlayback()
             case "interrupt": listenForNextTurn()
             case "finish": if phase == .recording { endRecording("manual") }
