@@ -34,7 +34,7 @@ const server=http.createServer((req,res)=>{
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const origin='http://127.0.0.1:'+server.address().port;
   try{for(const [name,engine] of [['webkit',webkit],['chrome',chromium]]){
-    const browser=await engine.launch({headless:true});
+    const browser=await engine.launch({headless:true,...(name==='chrome'?{channel:'chrome'}:{})});
     try{
       const page=await browser.newPage({viewport:{width:390,height:844},serviceWorkers:'block'}),errors=[];
       page.on('pageerror',e=>errors.push(e.message));
@@ -57,6 +57,7 @@ const server=http.createServer((req,res)=>{
       }
       await page.getByRole('button',{name:'Maximize conversation',exact:true}).click();
       await page.locator('#presentationCircuit').locator('svg[role=img]').waitFor();
+      await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
       const inline=await frame();await page.waitForTimeout(180);assert.equal(await frame(),inline,'Hidden transcript pauses');
       await page.getByRole('button',{name:'Minimize conversation',exact:true}).click();
       await page.reload();await card.locator('svg[role=img]').waitFor();
@@ -91,6 +92,26 @@ const server=http.createServer((req,res)=>{
       await page.getByRole('dialog',{name:'filter.falstad'}).locator('svg[role=img]').waitFor();
       await page.getByRole('button',{name:'Close circuit',exact:true}).click();
       await page.evaluate(()=>{document.getElementById('circuit-attachments').remove();document.getElementById('circuit-document').remove();});
+      await page.evaluate(source=>{
+        const host=document.createElement('div');host.id='pan-circuit';host.style.width='300px';document.body.prepend(host);
+        window.panPreview=HeyBossCircuits.mount(host,source+'\nr 1000 1000 1100 1000 0 1000');
+      },source);
+      const pan=page.locator('#pan-circuit');await pan.getByRole('button',{name:'Actual size',exact:true}).click();
+      const panResult=await page.evaluate(()=>{
+        const shadow=document.querySelector('#pan-circuit').shadowRoot,stage=shadow.querySelector('.stage');
+        const component=panPreview.targets().at(-1).component;
+        panPreview.mark({highlight:component,point:null});
+        const moved=stage.scrollLeft>0&&stage.scrollTop>0;
+        stage.scrollLeft=0;stage.scrollTop=0;panPreview.mark({highlight:component,point:null});
+        return {moved,repeated:stage.scrollLeft===0&&stage.scrollTop===0};
+      });
+      assert(panResult.moved,'Changed offscreen highlight pans both axes');assert(panResult.repeated,'Repeated mark preserves manual pan');
+      await page.waitForTimeout(180);
+      assert(await pan.locator('.stage').evaluate(stage=>stage.scrollLeft===0&&stage.scrollTop===0),'Animation preserves manual pan');
+      assert(await page.evaluate(()=>{const stage=document.querySelector('#pan-circuit').shadowRoot.querySelector('.stage');panPreview.mark({highlight:panPreview.targets().at(-1).component,point:panPreview.targets().at(-1).component});return stage.scrollLeft>0&&stage.scrollTop>0;}),'Changed point pans with unchanged highlight');
+      await pan.getByRole('button',{name:'Fit',exact:true}).click();
+      assert(await page.evaluate(()=>{const stage=document.querySelector('#pan-circuit').shadowRoot.querySelector('.stage');stage.scrollTop=0;panPreview.mark({highlight:0,point:null});return stage.scrollTop===0;}),'Fit mode does not pan');
+      await page.evaluate(()=>document.querySelector('#pan-circuit').remove());
       await page.evaluate(()=>{const host=document.createElement('div');host.id='bad-circuit';document.body.append(host);HeyBossCircuits.mount(host,'unsupported 0 0 10 10 0');});
       assert.match(await page.locator('#bad-circuit').getByRole('alert').textContent(),/unsupported/i);
       await page.evaluate(source=>{
@@ -101,7 +122,7 @@ const server=http.createServer((req,res)=>{
       await page.evaluate(()=>{document.querySelector('#hostile-circuit').remove();document.querySelector('#bad-circuit').remove();document.querySelector('.visual-card').remove();});
       await page.waitForTimeout(100);
       assert.deepEqual(errors,[]);assert.deepEqual(await page.evaluate(()=>window.violations),[]);
-      console.log(name+': RC/555 animation, pause/resume, resize/theme, presentation, reload, attachments, Markdown retention, invalid/hostile input, CSP, disposal passed');
+      console.log(name+': RC/555 animation, pause/resume, resize/theme, presentation, reload, attachments, Markdown retention, mark auto-pan/repeat/animation/fit, invalid/hostile input, CSP, disposal passed');
     }finally{await browser.close();}
   }}finally{server.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;server.close();});

@@ -6,7 +6,7 @@ style.replaceSync(`
     *{box-sizing:border-box}section{font:13px system-ui,sans-serif;color:#263449;background:#f6f8fc;border:1px solid #d8e0ec;border-radius:12px;overflow:hidden}
     header{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid #d8e0ec}strong{margin-right:auto;font-size:12px;letter-spacing:.03em}
     button,summary{font:inherit;color:inherit;cursor:pointer}button{border:1px solid #c4cede;border-radius:7px;background:transparent;padding:5px 10px}button:focus-visible,summary:focus-visible{outline:2px solid #438cf5;outline-offset:2px}
-    .stage{height:min(400px,65vh);min-height:180px;overflow:auto;padding:12px}.stage svg[role=img]{display:block;width:100%;height:auto;max-height:100%}section.expanded .stage svg[role=img]{width:auto;max-width:none!important;max-height:none!important}
+    .stage{height:min(400px,65vh);min-height:180px;overflow:auto;padding:12px}.stage svg[role=img]{display:block;width:100%;height:auto;max-height:100%}section.expanded [data-circuit-preview]{justify-content:flex-start!important;align-items:flex-start!important;width:max-content!important;min-width:100%;height:auto!important;overflow:visible!important}section.expanded .stage svg[role=img]{width:auto;max-width:none!important;max-height:none!important}
     [data-circuit-mark]{pointer-events:none;vector-effect:non-scaling-stroke}[data-circuit-mark=highlight]{stroke:#9b94eb;stroke-width:2;fill:#9b94eb;fill-opacity:.1}[data-circuit-mark=point]{fill:#4f46ce;stroke:#4f46ce1a;stroke-width:10;paint-order:stroke fill}
     p{margin:0;padding:12px;color:#b13f53}p:empty{display:none}details{border-top:1px solid #d8e0ec;padding:8px 12px}summary{width:fit-content;color:#62718a}pre{overflow:auto;max-height:220px;white-space:pre;font:12px ui-monospace,monospace}
     @media(prefers-color-scheme:dark){section{color:#e1e9f5;background:#101827;border-color:#303e53}header,details{border-color:#303e53}button{border-color:#465770}summary{color:#9daec5}p{color:#ffa6b3}}
@@ -68,7 +68,18 @@ function mount(root,source){
         shadow.querySelector('details').open=true;play.disabled=true;
       }
     },
-    mark(value){highlight=value.highlight;point=value.point;if(!disposed)drawMarks();},
+    mark(value){
+      const changed=Number.isInteger(value.point)&&value.point!==point?'point':Number.isInteger(value.highlight)&&value.highlight!==highlight?'highlight':null;
+      highlight=value.highlight;point=value.point;
+      if(disposed)return;
+      drawMarks();
+      if(!changed||!shadow.querySelector('section').classList.contains('expanded'))return;
+      const mark=stage.querySelector('[data-circuit-mark="'+changed+'"]');
+      if(!mark)return;
+      const box=mark.getBoundingClientRect(),view=stage.getBoundingClientRect();
+      if(box.left<view.left||box.right>view.left+stage.clientWidth)stage.scrollLeft+=(box.left+box.right)/2-view.left-stage.clientWidth/2;
+      if(box.top<view.top||box.bottom>view.top+stage.clientHeight)stage.scrollTop+=(box.top+box.bottom)/2-view.top-stage.clientHeight/2;
+    },
     targets(){return Array.from(stage.querySelectorAll('[data-element]'),element=>({
       component:Number(element.dataset.element),
       label:[element.querySelector('title')?.textContent.split(':')[0] || element.dataset.kind,...Array.from(element.querySelectorAll('text'),text=>text.textContent)].filter(Boolean).join(' · '),
