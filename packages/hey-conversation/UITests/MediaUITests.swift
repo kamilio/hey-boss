@@ -58,6 +58,9 @@ extension ConversationUITests {
                 URLSession.shared.dataTask(with: request) { _, _, error in XCTAssertNil(error); applied.fulfill() }.resume()
                 wait(for: [applied], timeout: 5)
                 Thread.sleep(forTimeInterval: 1.1)
+                for title in ["Back to latest", "Latest messages"] where app.buttons[title].isHittable {
+                    app.buttons[title].tap()
+                }
                 XCTAssertTrue(app.buttons["startVoice"].isHittable)
                 XCTAssertFalse(app.staticTexts["Connecting…"].exists)
                 XCTAssertFalse(app.staticTexts["Reconnecting"].exists)
@@ -67,6 +70,7 @@ extension ConversationUITests {
                     let card = app.buttons["media-" + id]
                     if !card.isHittable { app.swipeUp() }
                     XCTAssertTrue(card.waitForExistence(timeout: 5))
+                    XCTAssertTrue(card.isHittable, "The saved media card must be visible before opening it.")
                     card.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
                     XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 5))
                     let loaded = visual["kind"] as? String == "Falstad" ? "Pause" : visual["kind"] as? String == "Image" ? "Read diagram" : "Show whole diagram"
