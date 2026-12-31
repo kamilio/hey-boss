@@ -24,6 +24,10 @@ extension ConversationUITests {
         try control(["slideCue": NSNull()])
         let hidden = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !position.exists }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 10), .completed)
+        XCTAssertTrue(messageField.waitForExistence(timeout: 5), "Ending the presentation must restore the conversation.")
+        card.tap()
+        XCTAssertTrue(position.waitForExistence(timeout: 5), "The saved slide card must remain available for manual review.")
+        shot("slides-native-reopened")
     }
 
     @MainActor func testMediaReadingWithLargeText() throws {

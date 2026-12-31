@@ -138,6 +138,9 @@ struct ConversationView: View {
         .onChange(of: wide) { _, wide in if wide { store.showChats = false } }
         .onChange(of: store.snapshot?.visuals?.last?.id) { _, _ in selectedVisual = nil }
         .onChange(of: store.snapshot?.slideState) { previous, next in
+            if next == nil, let previous, selectedVisual == nil || selectedVisual == previous.id {
+                presentingMedia = false
+            }
             if next != nil || selectedVisual == previous?.id { selectedVisual = nil }
         }
         .quickLookPreview($previewURL)
@@ -452,7 +455,7 @@ struct ConversationView: View {
         let visuals = store.snapshot?.visuals ?? []
         let visual = visuals.first { $0.id == selectedVisual }
             ?? visuals.first { $0.id == store.snapshot?.slideState?.id }
-            ?? visuals.last
+            ?? visuals.last.flatMap { $0.kind == "Slides" ? nil : $0 }
         return VStack(spacing: 8) {
             if visuals.count > 1 {
                 Menu {
