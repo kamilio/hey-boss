@@ -7966,7 +7966,7 @@ func auditSynthesisInterruption(_ path: String) throws {
     let gateFD = open(gate.path, O_RDWR | O_NONBLOCK)
     precondition(gateFD >= 0)
     defer {
-        ReaderVoice.auditExecutable = nil; ReaderVoice.auditDelivery = nil
+        ReaderVoice.auditExecutable = nil
         close(gateFD)
         try? files.removeItem(at:root)
     }
@@ -8048,12 +8048,12 @@ func auditSynthesisInterruption(_ path: String) throws {
     let warm = ReaderVoice()!
     defer { warm.stop() }
     var delayed: [() -> Void] = []
-    ReaderVoice.auditDelivery = { delayed.append($0) }
+    warm.auditDelivery = { delayed.append($0) }
     warm.generate("Old reply.", audio:{ _, _, _ in callbacks += 1 }, timing:{ _ in callbacks += 1 })
     wait("Did not capture both late PCM and alignment callbacks") { delayed.count == 2 && warm.auditPending == 0 }
     let warmPID = warm.auditPID
     precondition(!warm.cancel() && warm.auditPID == warmPID && !warm.auditStopped, "Cancelling idle speech must preserve the warm helper")
-    ReaderVoice.auditDelivery = nil
+    warm.auditDelivery = nil
     delayed.forEach { $0() }; delayed.removeAll()
     precondition(callbacks == 0, "Late audio or word timings survived cancellation")
     warm.generate("Replacement reply.", audio:{ buffer, _, final in
@@ -8099,11 +8099,12 @@ func auditSynthesisInterruption(_ path: String) throws {
     defer { audio.stop() }
     audio.failed = { preconditionFailure($0) }
     var finishes = 0
-    ReaderVoice.auditDelivery = { delayed.append($0) }
+    audio.prepareVoice(nil)
+    audio.readerVoice?.auditDelivery = { delayed.append($0) }
     audio.speak("Old reply.", highlight:{ _ in preconditionFailure("Late highlight") }, finished:{ preconditionFailure("Late completion") })
     wait("Old passage callbacks were not captured") { delayed.count == 2 && audio.readerVoice?.auditPending == 0 }
     audio.stopPlayback()
-    ReaderVoice.auditDelivery = nil
+    audio.readerVoice?.auditDelivery = nil
     audio.speak("Replacement reply.", highlight:{ _ in }, finished:{ finishes += 1 })
     let replacement = received(audio)
     delayed.forEach { $0() }; delayed.removeAll()

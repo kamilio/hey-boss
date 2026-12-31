@@ -7814,7 +7814,7 @@ final class ReaderVoice {
     #if HEY_BOSS_AUDIT
     private(set) var auditVoice: String?
     static var auditExecutable: URL?
-    static var auditDelivery: ((@escaping () -> Void) -> Void)?
+    var auditDelivery: ((@escaping () -> Void) -> Void)?
     var auditPID: Int32? { child.isRunning ? child.processIdentifier : nil }
     var auditStopped: Bool { state.withLock { $0.stopped } }
     var auditPending: Int { state.withLock { $0.pending } }
@@ -7859,7 +7859,7 @@ final class ReaderVoice {
         let delivery = { [self] in guard current(generation) else { return }; action() }
         onMain {
             #if HEY_BOSS_AUDIT
-            if let intercept = Self.auditDelivery { intercept(delivery); return }
+            if let intercept = self.auditDelivery { intercept(delivery); return }
             #endif
             delivery()
         }
