@@ -49,6 +49,7 @@ struct PhoneRequest: Codable {
     let action: String
     let session, chat, message: UUID?
     let pcm, text: String?
+    var orientation: String? = nil
     let generation, played, received, revision, before, input: Int?
     let playbackMilliseconds, voiceStamp: Int?
     let history: UUID?
@@ -7808,26 +7809,76 @@ final class ReaderVoice {
     }
     private let child = Process(), input = Pipe(), output = Pipe()
     private let queue = DispatchQueue(label: "reader.speech", qos: .userInitiated)
+    private let state = OSAllocatedUnfairLock(initialState: (stopped: false, failed: false, generation: 0, pending: 0))
     private var ready = false
     #if HEY_BOSS_AUDIT
     private(set) var auditVoice: String?
+    static var auditExecutable: URL?
+    static var auditDelivery: ((@escaping () -> Void) -> Void)?
+    var auditPID: Int32? { child.isRunning ? child.processIdentifier : nil }
+    var auditStopped: Bool { state.withLock { $0.stopped } }
+    var auditPending: Int { state.withLock { $0.pending } }
     #endif
     init?(voice: String? = nil) {
-        guard let app = Self.application else { return nil }
-        child.executableURL = app.appendingPathComponent("Contents/Helpers/hey-talk-inference")
+        var executable = Self.application?.appendingPathComponent("Contents/Helpers/hey-talk-inference")
+        #if HEY_BOSS_AUDIT
+        executable = Self.auditExecutable ?? executable
+        #endif
+        guard let executable else { return nil }
+        child.executableURL = executable
         child.arguments = ["--speech-worker"] + (voice.map { ["--voice", $0] } ?? [])
         child.standardInput = input; child.standardOutput = output; child.standardError = FileHandle.nullDevice
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         do { try child.run() } catch { return nil }
     }
     func stop() {
+        guard state.withLock({ state in
+            state.generation += 1; state.failed = false
+            guard !state.stopped else { return false }
+            state.stopped = true
+            return true
+        }) else { return }
+        closeWorker()
+    }
+    private func closeWorker() {
         if child.isRunning { child.terminate() }
         let writer = input.fileHandleForWriting, reader = output.fileHandleForReading
         queue.async { try? writer.close(); try? reader.close() }
     }
+    @discardableResult func cancel() -> Bool {
+        let busy = state.withLock { state in
+            state.generation += 1
+            return state.stopped || state.pending > 0
+        }
+        if busy { stop() }
+        return busy
+    }
     deinit { stop() }
+    private func current(_ generation: Int) -> Bool { state.withLock { $0.generation == generation } }
+    private func deliver(_ generation: Int, _ action: @escaping () -> Void) {
+        let delivery = { [self] in guard current(generation) else { return }; action() }
+        onMain {
+            #if HEY_BOSS_AUDIT
+            if let intercept = Self.auditDelivery { intercept(delivery); return }
+            #endif
+            delivery()
+        }
+    }
+    private func fail(_ generation: Int, _ action: @escaping () -> Void) {
+        onMain { [self] in
+            guard current(generation) else { return }
+            // A failed worker still owes queued passages their fallback callback.
+            // Explicit cancellation invalidates those callbacks instead.
+            if state.withLock({ state in
+                guard !state.stopped else { return false }
+                state.stopped = true; state.failed = true; return true
+            }) { closeWorker() }
+            action()
+        }
+    }
     private var pending = Data()
     private func refill() throws {
+        guard !state.withLock({ $0.stopped }) else { throw CancellationError() }
         let data = output.fileHandleForReading.availableData
         guard !data.isEmpty else { throw CocoaError(.fileReadUnknown) }
         pending.append(data)
@@ -7912,12 +7963,22 @@ final class ReaderVoice {
     }
     func generate(_ text: String, audio: @escaping (AVAudioPCMBuffer?, [(Int, NSRange)], Bool) -> Void,
                   timing: @escaping ([(Int, NSRange)]) -> Void) {
+        guard let generation = state.withLock({ state -> Int? in
+            guard !state.stopped || state.failed else { return nil }
+            state.pending += 1
+            return state.generation
+        }) else { return }
         queue.async { [self] in
-            let timeout = DispatchWorkItem { [weak self] in self?.stop() }
+            defer { state.withLock { $0.pending -= 1 } }
+            guard current(generation) else { return }
+            let timeout = DispatchWorkItem { [weak self] in
+                self?.fail(generation) {}
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: timeout)
             var finishedAudio = false
             defer { timeout.cancel() }
             do {
+                guard !state.withLock({ $0.stopped }) else { throw CocoaError(.fileReadUnknown) }
                 if !ready {
                     let status = try message()
                     guard status["ready"] as? Bool == true else { throw CocoaError(.fileReadCorruptFile) }
@@ -7927,11 +7988,13 @@ final class ReaderVoice {
                     ReviewAudio.log.info("Speech helper ready: \(status["engine"] as? String ?? "local", privacy: .public), voice \(status["voice"] as? String ?? "default", privacy: .public)")
                     ready = true
                 }
+                guard current(generation) else { return }
                 let reading = Self.spokenMeasurements(text)
                 var request = try JSONSerialization.data(withJSONObject: ["text": reading.text, "stream": true]); request.append(10)
                 try input.fileHandleForWriting.write(contentsOf: request)
                 var rate = 0, count = 0, frames = 0, estimates: [(Int, NSRange)] = []
                 while true {
+                    guard current(generation) else { return }
                     let header = try message()
                     guard let hz = header["rate"] as? Int, (8_000...96_000).contains(hz), rate == 0 || rate == hz,
                           let n = header["count"] as? Int, n > 0, n <= hz * 120 - count,
@@ -7942,6 +8005,7 @@ final class ReaderVoice {
                     let samples = buffer.floatChannelData![0], pcm = UnsafeMutableRawPointer(samples)
                     var offset = 0
                     while offset < n * 4 {
+                        guard current(generation) else { return }
                         if pending.isEmpty { try refill() }
                         let size = min(pending.count, n * 4 - offset)
                         pending.copyBytes(to: pcm.advanced(by: offset).assumingMemoryBound(to: UInt8.self), count: size)
@@ -7954,10 +8018,12 @@ final class ReaderVoice {
                         words = Self.wordTimings(text, [], frames: final ? frames : max(frames, Int(expected)), fractions: reading.fractions)
                         estimates = words
                     }
-                    onMain { audio(buffer, words, final) }
+                    deliver(generation) { audio(buffer, words, final) }
                     if final { finishedAudio = true; break }
                 }
+                guard current(generation) else { return }
                 let alignment = try message(), tokens = alignment["tokens"] as? [String] ?? [], times = alignment["timestamps"] as? [Double] ?? []
+                guard current(generation) else { return }
                 var spoken: [(String, Int)] = []
                 let subwords = tokens.contains { $0.hasPrefix("▁") || $0.hasPrefix(" ") }
                 for (token, seconds) in zip(tokens, times) where seconds >= 0 && seconds < Double(count) / Double(rate) {
@@ -7965,10 +8031,11 @@ final class ReaderVoice {
                     spoken[spoken.count-1].0 += token.trimmingCharacters(in: CharacterSet(charactersIn: "▁ ")).lowercased()
                 }
                 let words = spoken.isEmpty ? estimates : Self.wordTimings(text, spoken.map { ($0.0, $0.1) }, frames: frames, fractions: reading.fractions)
-                onMain { timing(words) }
+                deliver(generation) { timing(words) }
             } catch {
-                if !finishedAudio { onMain { audio(nil, [], true) } }
-                stop() // Already playing: never repeat this passage in the fallback voice.
+                fail(generation) {
+                    if !finishedAudio { audio(nil, [], true) }
+                }
             }
         }
     }
@@ -8599,8 +8666,9 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
                 if !words.isEmpty { passage.words = words }
                 passage.append(buffer)
                 if final { complete() }
-            }, timing: { [weak passage] words in
-                passage?.words = words
+            }, timing: { [weak self, weak passage] words in
+                guard let self, let passage, self.passages.contains(where: { $0 === passage }) else { return }
+                passage.words = words
             })
         } else if !passage.pronunciation, speechVoice != nil {
             failed("The configured speech voice is unavailable. Install Hey Talk or use hey-boss chat speech --reset.")
@@ -8608,8 +8676,7 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     }
     func prepareVoice(_ voice: String?) {
         if speechVoice != voice {
-            passages.removeAll(); rendering = nil
-            synth?.stopSpeaking(at: .immediate)
+            stopPlayback()
             readerVoice?.stop(); readerVoice = nil
             speechVoice = voice
         }
@@ -8617,11 +8684,11 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
     }
     func speak(_ text: String, pronunciation: Bool = false, voice: String? = nil, following: [(text: String, pronunciation: Bool)] = [], highlight: @escaping (NSRange) -> Void, finished: @escaping () -> Void) {
         guard !stopped else { return }
-        if speechVoice != voice { prepareVoice(voice) }
-        let window = [(text: text, pronunciation: pronunciation)] + following
         if let first = passages.first, first.utterance.speechString != text || first.pronunciation != pronunciation {
-            passages.removeAll(); rendering = nil
+            stopPlayback()
         }
+        if speechVoice != voice || readerVoice == nil { prepareVoice(voice) }
+        let window = [(text: text, pronunciation: pronunciation)] + following
         passages.append(contentsOf: window.dropFirst(passages.count).map { Passage($0.text, pronunciation: $0.pronunciation) })
         let passage = passages[0]
         if phoneSession != nil {
@@ -8775,6 +8842,10 @@ final class ReviewAudio: NSObject, AVSpeechSynthesizerDelegate, @unchecked Senda
         paused = false
         passages.forEach { $0.deliver = nil }; passages.removeAll(); rendering = nil
         timer?.invalidate(); synth?.stopSpeaking(at: .immediate)
+        // A final PCM chunk can leave alignment or the next prefetched passage in flight.
+        // Invalidate their callbacks too, while retaining an idle, warm model.
+        if readerVoice?.cancel() == true { readerVoice = nil }
+        if pronunciationReader?.cancel() == true { pronunciationReader = nil }
         if player.engine != nil { player.stop() }
     }
     func stop() {
@@ -10185,10 +10256,24 @@ final class ConversationMediaView: NSView, WKNavigationDelegate {
 
     func cue(_ cue: [String: Any]) {
         if let deck { deck.cue(cue); return }
+        layoutSubtreeIfNeeded()
+        let previousHighlight = marks.highlight, previousPoint = marks.point
         if cue["clear"] as? Bool == true { highlighted = nil; pointed = nil; highlightBox = nil; pointBox = nil }
         if cue["highlight"] != nil || cue["highlightBox"] != nil { highlighted = cue["highlight"] as? String; highlightBox = cue["highlightBox"] as? [String: Any] }
         if cue["point"] != nil || cue["pointBox"] != nil { pointed = cue["point"] as? String; pointBox = cue["pointBox"] as? [String: Any] }
         updateMarks(); updateCircuitMarks()
+        guard circuit == nil, picture.image != nil else { return }
+        var target = marks.highlight != previousHighlight ? marks.highlight : nil
+        if let point = marks.point, point != previousPoint {
+            target = NSRect(x: point.x - 11, y: point.y - 11, width: 22, height: 22)
+        }
+        guard let target else { return }
+        let rect = marks.convert(target, to: paper).insetBy(dx: -16, dy: -16)
+        let visible = viewport.documentVisibleRect
+        guard visible.width > 0, visible.height > 0, !visible.contains(rect) else { return }
+        // Keep the user's zoom and pan only far enough to reveal the new cue.
+        let width = min(rect.width, visible.width), height = min(rect.height, visible.height)
+        paper.scrollToVisible(NSRect(x: rect.midX - width / 2, y: rect.midY - height / 2, width: width, height: height))
     }
     private func updateMarks() {
         marks.frame = (circuit?.frame ?? picture.frame).insetBy(dx: -28, dy: -12)
@@ -10535,11 +10620,16 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     let phase = target.phase
                     target.interruptPlayback(); target.heldReply = false
                     target.audio?.stop(); target.playbackPaused = false
+                    target.phoneOrientation = source.phoneOrientation
                     target.connect(audio)
                     if phase == .decoding { target.state(.decoding,"Transcribing…") }
                     else if phase == .thinking || (phase == .speaking && !target.turnDone) { target.state(.thinking,"Thinking…") }
                     if source.phase == .listening || (source.phase == .speaking && source.turnDone) { source.state(.idle,"Voice off") }
                     retire(source)
+                }
+                if let session = request.session, target.audio?.phoneSession == session,
+                   let orientation = request.orientation, orientation == "portrait" || orientation == "landscape" {
+                    target.phoneOrientation = orientation
                 }
                 return ["chat":id.uuidString]
             }
@@ -10648,6 +10738,15 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private var micMuted: Bool { audio?.inputMuted == true }
     private var sessionLock: FileHandle?
     private var phonePresentation = false
+    private var phoneOrientation = "portrait"
+    private var displayOrientation: String {
+        if phonePresentation { return phoneOrientation }
+        let screen = (caption.imagePanel.isVisible ? caption.imagePanel.screen : nil)
+            ?? (window.isVisible ? window.screen : nil)
+            ?? NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        let size = screen?.frame.size ?? window.frame.size
+        return size.height > size.width ? "portrait" : "landscape"
+    }
     let welcome = NSStackView()
     let headline = NSTextField(labelWithString: "")
     let hint = NSTextField(wrappingLabelWithString: "")
@@ -11453,6 +11552,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return try sessions.phone(p)
         }
         let owns = p.session != nil && audio?.phoneSession == p.session
+        if owns, let orientation = p.orientation, orientation == "portrait" || orientation == "landscape" {
+            phoneOrientation = orientation
+        }
         if p.action == "slide", p.chat == selected, let id = p.media, id.uuidString == slideState?["id"] as? String, let index = p.slide {
             applySlideCue(["index":index])
             return [:]
@@ -11620,6 +11722,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                     throw StorageError(description: "Add a message or attachment.")
                 }
                 let files = try attachmentFiles(p.files)
+                if let orientation = p.orientation, orientation == "portrait" || orientation == "landscape" {
+                    phoneOrientation = orientation
+                }
                 if pauseID != nil || terminal != nil || approvalSheet != nil || phase == .recording || !(acceptsTypedMessage || answering)
                     || !queuedMessages.isEmpty || (p.action == "queue" && answering && !turnDone) {
                     guard let id = p.message else { throw StorageError(description: "A queued message needs an ID.") }
@@ -11654,6 +11759,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 guard Transcription.available else { throw StorageError(description: "Install Hey Talk to enable local speech recognition on the Mac.") }
                 guard beginSession() else { throw StorageError(description: status.stringValue) }
                 let remote = ReviewAudio(); remote.conversation = true; remote.phoneSession = session
+                phoneOrientation = p.orientation == "landscape" ? "landscape" : "portrait"
                 remote.phoneDuplex = p.duplex == true
                 remote.phoneKeepRecording = p.keepRecording == true
                 remote.setHeadphoneOutput(!remote.phoneDuplex)
@@ -11925,6 +12031,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     func clearTurns() {
         phoneHistory = UUID()
+        phoneOrientation = "portrait"
         model = "poe/Gemini-4-Neon"
         t3Thread = nil; t3LastUpdate = nil; t3Pending = nil; t3Processing = nil
         firstRendered = 0
@@ -12213,9 +12320,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private func interruptPlayback() {
         playbackGeneration += 1
         speech.removeAll()
+        audio?.stopPlayback()
         if reading || heldReply || playbackPaused {
             playbackPaused = false
-            audio?.stopPlayback()
             if let (field, _) = lit { highlight(field, nil) }
             speech.removeAll(); reading = false
         }
@@ -12920,7 +13027,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     }
     func write(_ command: [String:Any]) throws {
         guard let writer else { throw CocoaError(.fileWriteUnknown) }
-        var data = try JSONSerialization.data(withJSONObject: command); data.append(10); try writer.write(contentsOf: data)
+        var request = command
+        if request["turn"] != nil { request["orientation"] = displayOrientation }
+        var data = try JSONSerialization.data(withJSONObject: request); data.append(10); try writer.write(contentsOf: data)
     }
     private var slideState: [String:Any]? { didSet { phoneChanged() } }
     private var restoredDeck: ConversationSlideView?
