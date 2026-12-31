@@ -86,8 +86,9 @@ window.HeyBossMedia = {
           if(!url){failed();return;}
           if(image.getAttribute('src')!==url){
             dimensions=null;
-            if(data.svg) {
-              const bounds=new DOMParser().parseFromString(atob(data.svg),'image/svg+xml').documentElement.viewBox?.baseVal;
+            const svg=data.svg || (url.startsWith('data:image/svg+xml;base64,')?url.slice(26):null);
+            if(svg) {
+              const bounds=new DOMParser().parseFromString(atob(svg),'image/svg+xml').documentElement.viewBox?.baseVal;
               if(bounds?.width>0 && bounds.height>0)dimensions={width:bounds.width,height:bounds.height};
             }
             get('presentationLoading').hidden=false;image.src=url;
