@@ -408,6 +408,7 @@ struct ConversationView: View {
             } label: {
                 Label(visual.title.isEmpty ? "Diagram" : visual.title, systemImage: "photo")
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                    .frame(minHeight: 44).contentShape(Rectangle())
                     .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 12))
             }.buttonStyle(.plain).accessibilityLabel("Show media: " + visual.title)
         }
