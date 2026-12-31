@@ -654,10 +654,29 @@ struct ConversationView: View {
             }.font(.system(size: messageSize)).scrollContentBackground(.hidden).background(ConversationColors.background)
                 .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showSettings = false } } }
-                .alert("Disconnect?", isPresented: $forget) {
-                    Button("Cancel", role: .cancel) { }
-                    Button("Disconnect", role: .destructive) { Task { await store.disconnect() } }
-                } message: { Text("This removes the saved connection and unsent messages from this iPhone.") }
+                .sheet(isPresented: $forget) {
+                    VStack(spacing: 20) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("Disconnect?").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                                Text("This removes the saved connection and unsent messages from this iPhone.")
+                            }.fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+                        }.accessibilityIdentifier("disconnectWarningScroll")
+                        let actions = verticalSizeClass == .compact ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 12))
+                        actions {
+                            Button(role: .cancel) { forget = false } label: {
+                                Text("Cancel").fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, minHeight: 44)
+                            }.buttonStyle(.bordered)
+                            Button(role: .destructive) { forget = false; Task { await store.disconnect() } } label: {
+                                Text("Disconnect").fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, minHeight: 44)
+                            }.buttonStyle(.borderedProminent).tint(ConversationColors.danger)
+                        }.font(.body.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true).layoutPriority(1)
+                    }.font(.body).padding(20).background(ConversationColors.background)
+                        .accessibilityElement(children: .contain).accessibilityIdentifier("disconnectConfirmation")
+                        .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
+                        .presentationDragIndicator(.visible)
+                }
         }.presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large]).presentationDragIndicator(.visible)
             .sheet(isPresented: $updatingConnection) {
                 NavigationStack {
