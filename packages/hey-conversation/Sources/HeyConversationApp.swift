@@ -110,8 +110,10 @@ struct ConversationView: View {
                 ZStack(alignment: .leading) {
                     if store.showChats && !wide {
                         Color.black.opacity(0.22).ignoresSafeArea().onTapGesture { store.showChats = false }.accessibilityLabel("Close chats")
-                        history.frame(maxWidth: 320).background(ConversationColors.solid)
-                            .clipShape(UnevenRoundedRectangle(bottomTrailingRadius: 18, topTrailingRadius: 18))
+                        history.frame(maxWidth: 360)
+                            .ignoresSafeArea(.container, edges: .vertical)
+                            .clipShape(UnevenRoundedRectangle(bottomTrailingRadius: 28, topTrailingRadius: 28))
+                            .padding(.trailing, 44)
                             .transition(.move(edge: .leading))
                             .simultaneousGesture(DragGesture().onEnded { if $0.translation.width < -60 && abs($0.translation.width) > abs($0.translation.height) { store.showChats = false } })
                             .accessibilityAction(.escape) { store.showChats = false }
@@ -542,27 +544,41 @@ struct ConversationView: View {
     }
 
     private var history: some View {
-        VStack(spacing: 0) {
-            HStack { Text("Chats").font(.system(size: titleSize, weight: .semibold)); Spacer(); if !wide { Button { store.showChats = false } label: { Text("Done").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) } } }.frame(minHeight: 44).padding(.horizontal, 20)
-            if !currentNotice.isEmpty { notice(currentNotice).padding(.horizontal, 20) }
-            Button { Task { await store.select(nil) } } label: { Label("New chat", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: 44) }.padding(.horizontal, 20)
-                .buttonStyle(ConversationButtonStyle())
-                .disabled(store.busy || !store.connected)
+        NavigationStack {
             List {
+                if !currentNotice.isEmpty { notice(currentNotice) }
                 ForEach(store.chats) { chat in
                     Button { if chat.id != store.saved.chat { Task { await store.select(chat.id) } } else { store.showChats = false } } label: {
                         HStack {
-                            Text(chat.title).lineLimit(2).foregroundStyle(ConversationColors.text)
-                            Spacer(minLength: 4)
-                            if chat.id == store.saved.chat { Circle().fill(ConversationColors.accent).frame(width: 6, height: 6) }
-                        }
+                            Text(chat.title).lineLimit(2)
+                                .fontWeight(chat.id == store.saved.chat ? .semibold : .regular)
+                            Spacer(minLength: 8)
+                            if chat.id == store.saved.chat {
+                                Image(systemName: "checkmark").font(.body.weight(.semibold))
+                                    .foregroundStyle(ConversationColors.accent).accessibilityHidden(true)
+                            }
+                        }.padding(.vertical, 4).foregroundStyle(.primary)
                     }.disabled(store.busy || !store.connected).accessibilityIdentifier("chat-\(chat.id)")
                         .accessibilityAddTraits(chat.id == store.saved.chat ? .isSelected : [])
-                        .listRowInsets(EdgeInsets(top: 8, leading: 20, bottom: 8, trailing: 20)).listRowBackground(chat.id == store.saved.chat ? ConversationColors.accentSoft : .clear).listRowSeparator(.hidden)
+                        .listRowBackground(RoundedRectangle(cornerRadius: 10)
+                            .fill(chat.id == store.saved.chat ? ConversationColors.accentSoft : .clear))
                 }
-                if store.chatNext != nil { Button("More chats") { Task { await store.history(more: true) } }.disabled(!store.connected).listRowBackground(Color.clear) }
-            }.environment(\.defaultMinListRowHeight, 44).listStyle(.plain).scrollContentBackground(.hidden).refreshable { await store.history() }
-        }.background(ConversationColors.solid).accessibilityIdentifier("chatDrawer")
+                if store.chatNext != nil { Button("More chats") { Task { await store.history(more: true) } }.disabled(!store.connected) }
+            }.listStyle(.sidebar).refreshable { await store.history() }
+                .navigationTitle("Chats").navigationBarTitleDisplayMode(wide ? .inline : .large)
+                .toolbar {
+                    if !wide {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { store.showChats = false }
+                        }
+                    }
+                    ToolbarItem(placement: .primaryAction) {
+                        Button { Task { await store.select(nil) } } label: {
+                            Label("New chat", systemImage: "square.and.pencil")
+                        }.disabled(store.busy || !store.connected)
+                    }
+                }
+        }.font(.body).tint(ConversationColors.accent).accessibilityIdentifier("chatDrawer")
     }
 
     private func icon(_ label: String, _ symbol: String, action: @escaping () -> Void) -> some View {
