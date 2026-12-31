@@ -15,7 +15,8 @@ const localSockets=new Set(), bridgeSockets=new Set();
 const chats=new Map([[selected,{id:selected,title:'Plan for today',messages:[]}]]), receipts=new Map();
 let inputSequence=0,inputAccepted=0,inputOffset=0,inputBytes=0,inputRetries=0,inputMismatches=0;
 let lostInput=false,leaveAfterInput=false,partialInput=false,noInputAcknowledgements=false,noDuplex=false,slowInput=false,blockedInput=false;
-let holdRemoteInput=false;
+let holdRemoteInput=false, pendingStart=false, lostStart=false;
+const startRequests=[];
 const remoteInputReplies=[];
 const inputPackets=new Map();
 let outputSent=0, maxPlaybackLead=0;
@@ -86,7 +87,10 @@ async function handler(req,res) {
     if('deferActions'in input)deferActions=input.deferActions;
     if('deferLifecycle'in input)deferLifecycle=input.deferLifecycle;
     if('holdSend'in input)holdSend=input.holdSend;
-    if(input.reset)replyControls=false;
+    if(input.reset){replyControls=false;pendingStart=false;lostStart=false;startRequests.length=0;}
+    if('pendingStart'in input)pendingStart=input.pendingStart;
+    if('lostStart'in input)lostStart=input.lostStart;
+    if(input.endVoice)session=null;
     if(input.reset){approval=null;approvalDecisions.length=0;}
     if(input.reset){attachmentWrongMetadata=false;attachmentWrongByteCount=false;attachmentRequests.length=0;}
     if('attachmentWrongMetadata'in input)attachmentWrongMetadata=input.attachmentWrongMetadata;
@@ -142,7 +146,7 @@ async function handler(req,res) {
     if(input.appendStreamingTableSelection){chats.get(selected).messages[0].text=readFileSync(resolve(root,'Tests/streaming-table-selection.md'),'utf8');revision++;}
     if(input.attachmentContent){chats.get(selected).messages=[{speaker:'You',text:'',files:[attachmentFile]}];revision++;}
     if(input.queuedAttachment){chats.get(selected).messages=[];chats.get(selected).queue=[{id:'88888888-8888-4888-8888-888888888888',text:'',files:[attachmentFile]}];revision++;}
-    return json({offline,remote,localDown,receipts:receipts.size,receiptChats:Object.fromEntries(receipts),sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingRemoteInput:remoteInputReplies.length,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,approval,approvalDecisions,attachmentRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
+    return json({startRequests,offline,remote,localDown,receipts:receipts.size,receiptChats:Object.fromEntries(receipts),sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingRemoteInput:remoteInputReplies.length,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,approval,approvalDecisions,attachmentRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
   }
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
   if(req.url==='/test-profile' && req.socket.localPort===4787) {
@@ -232,17 +236,20 @@ async function handler(req,res) {
       return reply({chat:chat.id});
     case 'new': selected=crypto.randomUUID();chats.set(selected,{id:selected,title:'New conversation',messages:[]});revision++;return reply({chat:selected});
     case 'open':selected=p.chat;revision++;return reply({chat:selected});
-    case 'start':session=p.session;muted=false;paused=false;played=0;outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();return reply({chat:chat.id,duplex:p.duplex===true&&!noDuplex,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
+    case 'start':
+      startRequests.push(p.session);
+      if(pendingStart)return reply({pending:true});
+      if(session===p.session)return reply({chat:chat.id,duplex:p.duplex===true&&!noDuplex,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
+      session=p.session;muted=false;paused=false;played=0;outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();if(lostStart){lostStart=false;res.destroy();return;}return reply({chat:chat.id,duplex:p.duplex===true&&!noDuplex,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
     case 'stop':
-      if(session!==p.session)return json({status:'error',error:'Voice session ended.'});
-      session=null;return reply({});
+      if(session===p.session)session=null;return reply({});
     case 'mute':muted=!muted;if(delayedMute)await new Promise(resolve=>setTimeout(resolve,600));return reply({});
     case 'pause':paused=!paused;return reply({});
     case 'cancel':
       if(!replyControls||p.message!=='fixture-turn')return json({status:'error',error:'Reply has ended.'});
       replyControls=false;paused=false;queuePaused=true;revision++;return reply({chat:chat.id});
     case 'exchange':
-      if(session!==p.session)return json({status:'error',error:'Voice session ended.'});
+      if(session!==p.session)return reply({ended:true});
       playbackRequests.push({input:p.input||0,generation:p.generation,played:p.played,received:p.received,window:p.playbackMilliseconds??500});
       if(playbackRequests.length>32)playbackRequests.shift();
       if(p.pcm){

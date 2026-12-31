@@ -134,12 +134,10 @@ struct ConversationView: View {
         }
         .onDisappear { download?.cancel(); previewURL = nil }
         .onOpenURL { url in
-            guard !store.voiceOn, !store.voiceStarting else {
-                store.notice = "End voice, then open the pairing link again."; return
-            }
             guard !store.busy else { return }
             profile = ""
             pairing = Task {
+                await store.stopVoice()
                 await store.connect(url.absoluteString)
                 if store.transport != nil { updatingConnection = false }
                 pairing = nil

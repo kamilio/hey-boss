@@ -2,6 +2,58 @@ import XCTest
 @testable import HeyConversation
 
 final class ProtocolTests: XCTestCase {
+    @MainActor func testVoiceStartWaitsQuietlyAndCanBeCancelled() async throws {
+        _ = try await fixture(["reset": true, "pendingStart": true])
+        let transport = try await pairedTransport(); transport.close()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        await store.refresh(); store.startVoice()
+        var status = try await fixture()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while (status["startRequests"] as? [String] ?? []).count < 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50)); status = try await fixture()
+        }
+        let requests = try XCTUnwrap(status["startRequests"] as? [String])
+        XCTAssertGreaterThanOrEqual(requests.count, 2)
+        XCTAssertEqual(Set(requests).count, 1, "A pending start must keep the same session identity.")
+        XCTAssertTrue(store.voiceStarting)
+        XCTAssertFalse(store.voiceOn)
+        XCTAssertEqual(status["inputBytes"] as? Int, 0, "Waiting must not record or send audio.")
+        XCTAssertTrue(store.notice.isEmpty, store.notice)
+        await store.stopVoice()
+        _ = try await fixture(["pendingStart": false])
+        try await Task.sleep(for: .milliseconds(750))
+        XCTAssertFalse(store.voiceOn)
+        XCTAssertFalse(store.voiceStarting)
+        XCTAssertTrue(store.notice.isEmpty, store.notice)
+        status = try await fixture()
+        XCTAssertEqual((status["startRequests"] as? [String])?.count, requests.count)
+        XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStop"))
+    }
+
+    @MainActor func testVoiceStartRecoversLostReplyAndHandoffEndsQuietly() async throws {
+        _ = try await fixture(["reset": true, "lostStart": true])
+        let transport = try await pairedTransport(); transport.close()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        await store.refresh(); store.startVoice()
+        var deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while store.voiceStarting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertTrue(store.voiceOn, store.notice)
+        let status = try await fixture()
+        let requests = try XCTUnwrap(status["startRequests"] as? [String])
+        XCTAssertGreaterThanOrEqual(requests.count, 2)
+        XCTAssertEqual(Set(requests).count, 1)
+        _ = try await fixture(["endVoice": true])
+        deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while store.voiceOn, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertFalse(store.voiceOn)
+        XCTAssertTrue(store.notice.isEmpty, store.notice)
+        XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStop"))
+    }
+
     @MainActor func testToolActivitySurvivesPollingAndFollowsTranscriptPages() async throws {
         _ = try await fixture(["reset": true, "toolActivity": true])
         let transport = try await pairedTransport(); transport.close()

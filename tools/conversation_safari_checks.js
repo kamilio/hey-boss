@@ -34,7 +34,8 @@ async (page,fixture={}) => {
   let phase = 'listening', paused = false, approval = null, failStartState = true, interruptLabel = 'Interrupt reply', held = false;
   const frames = [];
   const requests = [];
-  let releaseStart;
+  let releaseStart, pendingStart=false;
+  const startSessions=[];
   let offline=false, continuous=false, loseReply=false, exchangesAfterLoss=[], inputAcknowledged=0;
   let transcript='', exchangeVoice;
   let holdMute=false, releaseMute, holdState=false, releaseState, loseMute=false, failMuteState=false;
@@ -52,6 +53,8 @@ async (page,fixture={}) => {
     if (p.action === "list") r.chats=[{id:firstChat,title:"Current chat"},{id:secondChat,title:"Second chat"}];
     if (p.action === 'open') {chat=p.chat;phase='listening';r.chat=chat;}
     if (p.action === "start") {
+      startSessions.push(p.session);
+      if(pendingStart)return route.fulfill({json:{status:"ok",pending:true}});
       if(!p.keepRecording)throw Error('Voice did not request retention during outages');
       if (!releaseStart) await new Promise(resolve=>releaseStart=resolve);
       active = true; r.duplex=p.duplex; r.inputAcknowledged=true; inputAcknowledged=0;
@@ -193,6 +196,18 @@ async (page,fixture={}) => {
   if (await page.evaluate(()=>window.deniedContext.state!=='closed'))
     throw Error('Denied microphone left playback running');
   await page.evaluate(()=>window.denyMic=false);
+  pendingStart=true;
+  await page.getByRole("button",{name:"Start voice"}).click();
+  while(startSessions.length<2)await page.waitForTimeout(50);
+  if(new Set(startSessions).size!==1 || !await page.evaluate(()=>starting.muted && !starting.input.length && !$("notice").textContent))
+    throw Error("A pending start must retry quietly without recording or changing sessions");
+  await page.getByRole("button",{name:"Cancel voice start"}).click();
+  const cancelledStarts=startSessions.length;
+  pendingStart=false;
+  await page.waitForTimeout(750);
+  if(startSessions.length!==cancelledStarts || await page.evaluate(()=>!!voice || !!starting || !!$("notice").textContent))
+    throw Error("Cancelling a pending start must remain stopped and quiet");
+  requests.length=0;
   await page.evaluate(()=>{
     window.screenLocks=0;
     Object.defineProperty(navigator,'wakeLock',{value:{request:async type=>{
@@ -202,9 +217,9 @@ async (page,fixture={}) => {
     }}});
   });
   await page.getByRole("button",{name:"Start voice"}).click();
-  await page.waitForFunction(()=>starting?.input.length>=2);
+  await page.waitForFunction(()=>starting?.muted && starting.input.length===0);
   if(requests.includes('exchange') || !await page.locator('#processing').isVisible())
-    throw Error('Microphone feedback or pre-acknowledgment buffering failed');
+    throw Error('Waiting for voice must show progress without capturing audio');
   releaseStart();
   await page.getByRole("button",{name:"End voice"}).waitFor();
   await page.waitForFunction(()=>voice && snapshot?.mine && !$('empty').checkVisibility());

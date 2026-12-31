@@ -373,6 +373,9 @@ func audit() {
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_ASYNC_DELEGATE"] {
         app.finishLaunching(); try! auditAsyncDelegate(root); return
     }
+    if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_TRANSITIONS"] {
+        app.finishLaunching(); try! auditPhoneTransitions(root); return
+    }
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_QUEUE"] {
         app.finishLaunching(); try! auditPhoneQueue(root); return
     }
@@ -6238,13 +6241,15 @@ func auditParallelChats(_ path: String) throws {
     let voiceA = ReviewAudio(), voiceB = ReviewAudio()
     voiceA.phoneSession = UUID(); voiceB.phoneSession = UUID()
     first.connect(voiceA); second.connect(voiceB)
-    precondition((try? call("open",["chat":b,"session":voiceA.phoneSession!.uuidString])) == nil)
     _ = try sessions.select(UUID(uuidString:a))
     _ = try sessions.select(nil)
     precondition(first.audio === voiceA && second.audio === voiceB, "Desktop navigation cannot move either phone's microphone")
-    _ = try call("stop",["chat":b,"session":voiceA.phoneSession!.uuidString])
-    precondition(first.audio == nil && second.audio === voiceB, "Stop routes to the owning session even after its tab switches")
+    _ = try call("open",["chat":b,"session":voiceA.phoneSession!.uuidString])
+    precondition(first.audio == nil && second.audio === voiceA && voiceB.stopped, "Opening a chat transfers voice without asking the user to end its other microphone")
     _ = try call("stop",["chat":b,"session":voiceB.phoneSession!.uuidString])
+    precondition(second.audio === voiceA, "An old device cannot stop the replacement microphone")
+    _ = try call("stop",["chat":b,"session":voiceA.phoneSession!.uuidString])
+    precondition(first.audio == nil && second.audio == nil)
     precondition(try! call("state",["chat":a])["chat"] as? String == a)
     print("PASS independent phone chats, simultaneous replies/voice, isolated approvals and desktop selection")
 }
@@ -6351,7 +6356,7 @@ func auditPhone(_ path: String) throws {
     precondition(started["duplex"] as? Bool == true)
     precondition(chat.phase == .listening && !chat.audio!.engine.isRunning)
     precondition(chat.backgroundEscape == nil, "Phone voice must leave the Mac's global Escape key alone")
-    let stale = try? call("stop", ["session":UUID().uuidString]); precondition(stale == nil)
+    _ = try call("stop", ["session":UUID().uuidString]); precondition(chat.audio != nil)
     _ = try call("mute"); precondition(chat.audio!.inputMuted); _ = try call("mute")
     // Keep the agent side deterministic; the detector, Mac transcription and voice are real.
     let pipe = Pipe(); chat.process = Process(); chat.writer = pipe.fileHandleForWriting
@@ -7828,6 +7833,69 @@ func auditSolChat(_ root: String) {
 #endif
 
 @available(macOS 26, *)
+func auditPhoneTransitions(_ path: String) throws {
+    let root = URL(fileURLWithPath:path), index = root.appendingPathComponent("current.json")
+    let chat = VoiceConversation(cli:"/usr/bin/false", saveURL:index)
+    defer { chat.stop("Audit finished") }
+    func call(_ action: String, _ fields: [String:Any] = [:]) throws -> [String:Any] {
+        try chat.phone(JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:fields.merging(["action":action]) { _,new in new })))
+    }
+    let id = try call("state")["chat"] as! String
+    let desktop = ReviewAudio()
+    chat.connect(desktop)
+    chat.input.stringValue = "Unfinished desktop draft"
+    precondition(chat.addSelection(chat:nil,time:0,source:"Desktop",text:"Private draft reference") == 1)
+    precondition(try! call("state")["canSend"] as? Bool == true)
+    let pause = chat.pauseSession()!
+    let session = UUID().uuidString
+    let start: [String:Any] = ["chat":id,"session":session,"duplex":true]
+    precondition(try! call("start",start)["pending"] as? Bool == true)
+    let message = UUID().uuidString
+    let send = ["chat":id,"text":"Phone message","message":message]
+    precondition(try! call("send",send)["accepted"] as? String == message)
+    precondition(try! call("send",send)["accepted"] as? String == message)
+    precondition((try! call("state")["queue"] as! [[String:Any]]).count == 1)
+    precondition(chat.conversationHistory.isEmpty, "Dictation must keep its context until it resumes")
+    let queued = VoiceConversation(cli:chat.cli,saveURL:index)
+    let queuedState = try queued.phone(JSONDecoder().decode(PhoneRequest.self,from:Data(#"{"action":"state"}"#.utf8)))
+    precondition((queuedState["queue"] as! [[String:Any]]).count == 1, "The first message must survive a relaunch while waiting for dictation")
+    let wire = Pipe(); chat.process = Process(); chat.writer = wire.fileHandleForWriting
+    precondition(chat.resumeSession(pause))
+    precondition(chat.conversationHistory.last?["content"] == "Phone message")
+    precondition(chat.phase == .thinking && chat.audio === desktop)
+    precondition(chat.input.stringValue == "Unfinished desktop draft")
+    let notebook = try Data(contentsOf:root.appendingPathComponent(id + ".jsonl"))
+    let page = try JSONSerialization.jsonObject(with:notebook.split(separator:10).last!) as! [String:Any]
+    let checkpoint = page["added"] as! [String:Any]
+    precondition((checkpoint["selections"] as? [[String:Any]])?.first?["text"] as? String == "Private draft reference")
+    precondition(checkpoint["draftText"] as? String == "Unfinished desktop draft")
+    let turn = try call("state")["turn"] as! String
+    let ready = try call("start",start)
+    precondition(ready["duplex"] as? Bool == true && desktop.stopped)
+    let phone = chat.audio!
+    precondition(chat.phase == .thinking && chat.process != nil, "Taking the microphone must preserve the reply")
+    _ = try call("start",start)
+    precondition(chat.audio === phone, "Retrying a lost start response must preserve the live audio session")
+    for action in ["stop","mute","pause","interrupt","finish"] {
+        _ = try call(action,["chat":id,"session":UUID().uuidString])
+        precondition(chat.audio === phone)
+    }
+    precondition(try! call("exchange",["chat":id,"session":UUID().uuidString])["ended"] as? Bool == true)
+    _ = try call("finish",start)
+    _ = try call("allow",["chat":id,"text":"expired-approval"])
+    _ = try call("decline",["chat":id,"text":"expired-approval"])
+    precondition(try! call("model",["chat":id,"text":"gpt-6.2-sol"])["stale"] as? Bool == true)
+    _ = try call("stop",start)
+    precondition(chat.audio == nil && chat.phase == .thinking && chat.process != nil)
+    precondition(try! call("state")["turn"] as? String == turn)
+    _ = try call("stop",start)
+    precondition(try! call("exchange",start)["ended"] as? Bool == true)
+    precondition(try! call("send",send)["accepted"] as? String == message)
+    precondition(chat.conversationHistory.count == 1)
+    print("PASS phone handoff during reply, cancellable dictation wait, durable queue, preserved desktop draft, idempotent start/stop, stale controls and late approvals")
+}
+
+@available(macOS 26, *)
 func auditPhoneQueue(_ path: String) throws {
     let root = URL(fileURLWithPath: path), index = root.appendingPathComponent("current.json")
     var chat = VoiceConversation(cli: "/usr/bin/false", saveURL: index)
@@ -7933,7 +8001,8 @@ func auditPhoneQueue(_ path: String) throws {
     precondition(try! call("state")["chat"] as? String != target)
     precondition(try! call("send", payload)["accepted"] as? String == message)
     precondition(chat.conversationHistory.isEmpty)
-    precondition((try? call("send", ["chat":target,"text":"Wrong chat","message":UUID().uuidString])) == nil)
+    precondition(try! call("send", ["chat":target,"text":"Wrong chat","message":UUID().uuidString])["stale"] as? Bool == true)
+    precondition(chat.conversationHistory.isEmpty)
     print("PASS default phone/desktop follow-ups, distinct rapid-send receipts, partial replies and explicit queued sends: durable receipt, busy retries, relaunch, chat changes and mismatched IDs")
 }
 
@@ -8026,7 +8095,7 @@ func auditConversationModels(_ path: String) throws {
     precondition((try? restored.phone(request("model",["chat":id,"text":"invalid"]))) == nil)
     restored.state(.thinking,"Thinking…")
     precondition(choices.items.allSatisfy { !$0.isEnabled })
-    precondition((try? restored.phone(request("model",["chat":id,"text":"poe/Gemini-4-Neon"]))) == nil)
+    precondition(try! restored.phone(request("model",["chat":id,"text":"poe/Gemini-4-Neon"]))["stale"] as? Bool == true)
     restored.state(.idle,"Ready")
     let wire = Pipe(); restored.writer = wire.fileHandleForWriting; restored.process = Process()
     restored.respond("Continue this chat.")
@@ -8061,7 +8130,7 @@ func auditConversationModels(_ path: String) throws {
     precondition(previous.conversationHistory.count == 1)
     let folder = try sessions.select(nil,folder:root)
     precondition((try! folder.phone(request("state"))["models"] as! [[String:String]]).isEmpty)
-    precondition((try? folder.phone(request("model",["chat":try folder.phone(request("state"))["chat"]!,"text":"gpt-6.2-sol"]))) == nil)
+    precondition(try! folder.phone(request("model",["chat":try folder.phone(request("state"))["chat"]!,"text":"gpt-6.2-sol"]))["stale"] as? Bool == true)
     print("PASS model settings: default, saved empty chat, native menu, invalid/busy guards, inference payload, history, chat isolation and folder mode")
 }
 

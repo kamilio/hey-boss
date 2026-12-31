@@ -205,8 +205,7 @@ function outbox() {
       await navigator.locks.request('conversation-send',async()=>{
         // Wait for any in-flight send so cancelling cannot race its acknowledgement.
         if(item.chat && (item.remote || !localStorage.getItem(queuePrefix+item.id))) {
-          const result=await api('cancel_queued',{chat:item.chat,message:item.id});
-          if(result.cancelled===false)text($('notice'),'This message has already been sent.');
+          await api('cancel_queued',{chat:item.chat,message:item.id});
         } else {
           if(item.chat && connected && snapshot?.serverQueue) await api('cancel_queued',{chat:item.chat,message:item.id});
         }
@@ -241,7 +240,7 @@ async function flushQueue() {
           await api('upload',{chat:item.chat,file,data:data.slice(data.indexOf(',')+1)});
         }
         const result=await api('send',{chat:item.chat,text:item.text,message:item.id,files:(item.files || []).map(f=>f.id)});
-        if(result.accepted?.toLowerCase()!==item.id) throw Error('The Mac did not confirm this queued message. Update Hey Boss before retrying.');
+        if(result.accepted?.toLowerCase()!==item.id) continue;
         sent=true;waiting.delete(item.chat);
         localStorage.removeItem(queuePrefix+item.id);
         for(const file of item.files || [])await fileStore('delete',file.id);
@@ -304,6 +303,7 @@ function updateReply(row, html, streaming) {
   });
 }
 function notice(e, background = false) {
+  if(e.retryable)return;
   text($('notice'), background && !connected ? '' : e.message || String(e));
   $('notice').toggleAttribute('data-connection', background);
 }
@@ -718,7 +718,14 @@ async function switchConversation(action, fields={}) {
     if(cached){before=cached.before;rendered=null;renderState(cached.state,true);}
     if(offline)return;
     // Keep Mac selections in click order; superseded queued selections need no request.
-    const request=openingChat=openingChat.catch(()=>{}).then(()=>selection===chatSelection?api(action,fields):null);
+    const request=openingChat=openingChat.catch(()=>{}).then(async()=>{
+      while(selection===chatSelection) {
+        const result=await api(action,fields);
+        if(!result.pending)return result;
+        await new Promise(resolve=>setTimeout(resolve,500));
+      }
+      return null;
+    });
     const result=await request;
     if(selection!==chatSelection)return;
     if(result.chat && result.chat!==chat) {
@@ -846,6 +853,7 @@ async function pump(v) {
     const sentAt=performance.now();
     const r = await api('exchange',{session:v.id,generation:v.gen,played:v.played,received:v.received,playbackMilliseconds:1500,voiceStamp:snapshot?.voiceStamp ?? -1,
       ...packet});
+    if(r.ended) { await stop(v); await refresh(); return; }
     v.rtt=Math.round(performance.now()-sentAt);
     v.peak=Math.max(v.peak || 0,v.rtt);
     if(packet && r.input===packet.input && v.packet===packet) {
@@ -933,7 +941,7 @@ async function start() {
       else captureActive(v);
     };
     mic.port.onmessage = e => {
-      // Keep the first words locally while the Mac acknowledges this start.
+      // Capture stays muted while the Mac prepares the voice session.
       if ((voice !== v && starting !== v) || v.muted || v.closed) return;
       if(e.data.byteLength!==5120) {void stop(v).catch(()=>{});notice(Error('Voice updated. Reload this page and start voice again.'));return;}
       captureActive(v);
@@ -949,13 +957,21 @@ async function start() {
       drawMeter();
     };
     track.onmute=track.onunmute=()=>{if(!v.closed)connection();};
-    track.onended = () => { if (!v.closed) { stop(v).catch(()=>{}); notice(Error('Microphone disconnected.')); } };
+    track.onended = () => { if (!v.closed) void stop(v).catch(()=>{}); };
     await finishStop();
     if(v.closed)return;
     sessionStorage.setItem('conversation-voice',v.id);
-    const ready=await api('start',{session:v.id,chat:selected,duplex:true,keepRecording:true});
-    if(!ready.duplex || !ready.inputAcknowledged)throw Error('Update Hey Boss on your Mac to use this version of voice.');
+    let ready;
+    v.setMuted(true);
+    while(!v.closed) {
+      try { ready=await api('start',{session:v.id,chat:selected,duplex:true,keepRecording:true}); }
+      catch(e) { if(!e.retryable)throw e; ready={pending:true}; }
+      if(!ready.pending)break;
+      await new Promise(resolve=>setTimeout(resolve,500));
+    }
     if (v.closed) { stopping=v.id; await finishStop(); return; }
+    if(!ready.duplex || !ready.inputAcknowledged)throw Error('Update Hey Boss on your Mac to use this version of voice.');
+    v.setMuted(false);
     v.batch=ready.inputBytes>=30720 ? 6 : 3;
     voice = v; starting = null; captureActive(v); pump(v);
     button('end',true,'End voice');
