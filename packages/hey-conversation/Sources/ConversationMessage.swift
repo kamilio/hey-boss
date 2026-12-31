@@ -262,6 +262,9 @@ func conversationMarkdown(_ parsed: AttributedString, traits: UITraitCollection)
     var renderedItems: [Int: CGFloat] = [:]
     var style = paragraph
     for run in parsed.runs {
+        var text = String(parsed[run.range].characters)
+        if run.inlinePresentationIntent?.contains(.inlineHTML) == true,
+           text.range(of: #"^(?:</?pronounce\s*>)+$"#, options: [.regularExpression, .caseInsensitive]) != nil { continue }
         let components = run.presentationIntent?.components ?? []
         let block = components.first?.identity
         var list: Int?, ordinal: Int?, item: Int?, heading: Int?, column: Int?
@@ -347,7 +350,6 @@ func conversationMarkdown(_ parsed: AttributedString, traits: UITraitCollection)
         } else if let item, let gap = renderedItems[item] {
             attributes[conversationListMarkerGap] = gap
         }
-        var text = String(parsed[run.range].characters)
         if code && text.hasSuffix("\n") { text.removeLast() }
         result.append(NSAttributedString(string: text, attributes: attributes))
     }

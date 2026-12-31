@@ -4,6 +4,20 @@ import SwiftUI
 @testable import HeyConversation
 
 final class MarkdownTests: XCTestCase {
+    func testPronunciationMarkupKeepsThePracticePhraseAndLiteralExamples() throws {
+        let examples = [
+            ("Try <pronounce>**fresh** bread</pronounce>.", "Try fresh bread."),
+            ("<PRONOUNCE>fresh bread</PRONOUNCE>", "fresh bread"),
+            ("`<pronounce>code</pronounce>`", "<pronounce>code</pronounce>"),
+            ("&lt;pronounce&gt;example&lt;/pronounce&gt;", "<pronounce>example</pronounce>"),
+            ("```xml\n<pronounce>code</pronounce>\n```", "<pronounce>code</pronounce>"),
+        ]
+        for (source, expected) in examples {
+            let rendered = conversationMarkdown(try AttributedString(markdown: source), traits: UITraitCollection(preferredContentSizeCategory: .large))
+            XCTAssertEqual(rendered.string, expected)
+        }
+    }
+
     private func table(_ source: String) throws -> [[AttributedString]] {
         let blocks = conversationMarkdownBlocks(source)
         XCTAssertEqual(blocks.count, 1)
