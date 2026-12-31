@@ -34,7 +34,7 @@ extension ConversationUITests {
         do {
             app.buttons["startVoice"].tap()
             XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 15))
-            XCTAssertTrue(app.staticTexts["Listening"].waitForExistence(timeout: 10))
+            XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Listening")).firstMatch.waitForExistence(timeout: 10))
             var status = try await backgroundVoiceFixture()
             ownedSession = try XCTUnwrap(status["session"] as? String)
             var deadline = ContinuousClock.now.advanced(by: .seconds(8))
@@ -90,7 +90,7 @@ extension ConversationUITests {
             shot("background-07-home-recovered")
 
             app.activate()
-            XCTAssertTrue(app.staticTexts["Listening"].waitForExistence(timeout: 10))
+            XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Listening")).firstMatch.waitForExistence(timeout: 10))
             XCTAssertTrue(app.buttons["endVoice"].isHittable)
             XCTAssertFalse(app.buttons["startVoice"].exists)
             XCTAssertFalse(app.staticTexts["notice"].exists)
