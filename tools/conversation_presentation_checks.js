@@ -58,6 +58,16 @@ async (page,fixture={})=>{
       const image=await page.locator('#presentationImage').boundingBox();
       await page.locator('#presentationStage').dblclick({position:{x:30,y:30}});
       if((await page.locator('#presentationImage').boundingBox()).width<image.width*1.9)throw Error('Double tap must zoom the diagram for reading');
+      await page.evaluate(()=>{
+        const stage=$('presentationStage');
+        for(const [type,distance] of [['touchstart',200],['touchmove',1]]) {
+          const event=new Event(type,{bubbles:true,cancelable:true});
+          Object.defineProperty(event,'touches',{value:[{clientX:30,clientY:30},{clientX:30+distance,clientY:30}]});
+          stage.dispatchEvent(event);
+        }
+        stage.dispatchEvent(new Event('touchend'));
+      });
+      await check(()=>$('presentationImage').width<=$('presentationStage').clientWidth && $('presentationImage').height<=$('presentationStage').clientHeight,'Pinching must zoom out far enough to see the whole diagram');
       await page.getByRole('button',{name:'Show whole diagram',exact:true}).click();
       await check(()=>$('presentationStage').scrollWidth<=$('presentationStage').clientWidth+1 && $('presentationStage').scrollHeight<=$('presentationStage').clientHeight+1,'Fit must include the entire image');
       if(fixture.screenshots)await page.screenshot({path:fixture.screenshots+'/'+(fixture.browser || 'browser')+'-'+scheme+'-'+name+'-maximized.png'});

@@ -69,6 +69,12 @@ extension ConversationUITests {
             XCTAssertTrue(app.webViews.images[kind + " example"].waitForExistence(timeout: 10))
             XCTAssertTrue(app.buttons["endVoice"].isHittable)
             shot("media-" + kind.lowercased())
+            if kind == "Mermaid" {
+                app.webViews.firstMatch.pinch(withScale: 0.5, velocity: -1)
+                shot("media-pinch-out")
+                app.webViews.firstMatch.pinch(withScale: 2, velocity: 1)
+                shot("media-pinch-in")
+            }
         }
         XCUIDevice.shared.orientation = .landscapeLeft
         XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 5))
