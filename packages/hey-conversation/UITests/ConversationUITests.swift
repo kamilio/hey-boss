@@ -530,13 +530,21 @@ final class ConversationUITests: XCTestCase {
         _ = try pairFixture()
         let draft = (1...8).map { "Draft line \($0)." }.joined(separator: "\n")
         messageField.tap()
+        let keyboardVisible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let keyboard = self.app.keyboards.firstMatch
+            return keyboard.exists && keyboard.frame.height > 0 && keyboard.frame.minY > 0
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [keyboardVisible], timeout: 5), .completed,
+                       "Enable the Simulator software keyboard before checking draft rotation.")
         messageField.typeText(draft)
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertGreaterThan(app.keyboards.firstMatch.frame.height, 0, "Typing must retain the visible software keyboard.")
         shot("03-long-draft-keyboard")
         for (orientation, name) in [(UIDeviceOrientation.landscapeLeft, "04-draft-landscape"), (.portrait, "05-draft-portrait-return")] {
             XCUIDevice.shared.orientation = orientation
             let settled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-                (self.app.frame.width > self.app.frame.height) == (orientation == .landscapeLeft)
+                let keyboard = self.app.keyboards.firstMatch
+                return (self.app.frame.width > self.app.frame.height) == (orientation == .landscapeLeft) &&
+                    keyboard.exists && keyboard.frame.height > 0 && keyboard.frame.minY > 0
             }, object: nil)
             XCTAssertEqual(XCTWaiter.wait(for: [settled], timeout: 5), .completed)
             shot(name)

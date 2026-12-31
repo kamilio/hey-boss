@@ -59,10 +59,17 @@ extension ConversationUITests {
         let last = app.textViews["History message 80."].firstMatch
         XCTAssertTrue(last.waitForExistence(timeout: 10))
         messageField.tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        let keyboardVisible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let keyboard = self.app.keyboards.firstMatch
+            return keyboard.exists && keyboard.frame.height > 0 && keyboard.frame.minY > 0
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [keyboardVisible], timeout: 5), .completed,
+                       "Enable the Simulator software keyboard; an empty keyboard accessibility element does not exercise keyboard layout.")
         XCUIDevice.shared.orientation = .landscapeLeft
         let landscape = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            self.app.frame.width > self.app.frame.height && self.app.keyboards.firstMatch.exists
+            let keyboard = self.app.keyboards.firstMatch
+            return self.app.frame.width > self.app.frame.height && keyboard.exists &&
+                keyboard.frame.height > 0 && keyboard.frame.minY > 0
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [landscape], timeout: 5), .completed)
         let scroll = app.scrollViews.firstMatch
@@ -75,6 +82,7 @@ extension ConversationUITests {
         XCTAssertEqual(result, .completed, "The complete latest line must fit above the focused composer: line=\(last.frame), viewport=\(scroll.frame)")
         messageField.typeText("Keep this thought.")
         XCTAssertEqual(messageField.value as? String, "Keep this thought.")
+        XCTAssertGreaterThan(app.keyboards.firstMatch.frame.height, 0, "Typing must retain the visible software keyboard.")
         XCTAssertGreaterThanOrEqual(last.frame.minY, scroll.frame.minY - 1)
         XCTAssertLessThanOrEqual(last.frame.maxY, scroll.frame.maxY + 1)
         XCTAssertLessThanOrEqual(app.buttons["Send message"].frame.maxY, app.keyboards.firstMatch.frame.minY)
