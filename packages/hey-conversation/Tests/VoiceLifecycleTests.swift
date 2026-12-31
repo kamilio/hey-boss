@@ -20,6 +20,126 @@ final class VoiceLifecycleTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    @MainActor func testDelayedReadinessPreservesFirstCaptureAndRetriesExactlyOnce() async throws {
+        _ = try await fixture(["reset": true, "pendingStart": true])
+        let profile = try await fixtureProfile()
+        let store = ConversationStore()
+        await store.disconnect(); await store.connect(profile); store.foreground(false)
+        do {
+            // A restored chat may still be reconnecting when the user starts speaking.
+            store.connected = false
+            let tapped = ContinuousClock.now
+            store.startVoice()
+            let feedback = tapped.duration(to: .now)
+            XCTAssertTrue(store.voiceStarting)
+            XCTAssertLessThan(feedback, .milliseconds(50), "Local feedback must not await audio hardware or the server.")
+            var deadline = tapped.advanced(by: .seconds(10))
+            while (store.microphone?.queuedBytes ?? 0) == 0, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let capture = tapped.duration(to: .now)
+            let microphone = try XCTUnwrap(store.microphone)
+            XCTAssertTrue(store.captureRunning)
+            let first = try microphone.take()
+            XCTAssertFalse(first.0.isEmpty, "The first words must be retained while readiness is pending.")
+            try await Task.sleep(for: .milliseconds(300))
+            XCTAssertGreaterThan(microphone.queuedBytes, 0)
+            XCTAssertEqual(try microphone.take().0, first.0)
+            XCTAssertFalse(store.voiceOn)
+            let pending = try await fixture()
+            XCTAssertEqual(pending["inputBytes"] as? Int, 0)
+
+            let released = ContinuousClock.now
+            _ = try await fixture(["pendingStart": false, "lostInput": true, "partialInput": true])
+            deadline = released.advanced(by: .seconds(5))
+            var status = try await fixture()
+            while (!store.voiceOn || (status["inputRetries"] as? Int ?? 0) < 2), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10)); status = try await fixture()
+            }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            XCTAssertEqual(status["firstInput"] as? String, first.0.base64EncodedString())
+            XCTAssertGreaterThanOrEqual(status["inputRetries"] as? Int ?? 0, 2)
+            XCTAssertEqual(status["inputMismatches"] as? Int, 0)
+            XCTAssertGreaterThanOrEqual(status["inputBytes"] as? Int ?? 0, first.0.count)
+            print("Voice startup: local feedback \(feedback), first observed capture \(capture); ready/retried input after release \(released.duration(to: .now)). Capture target is 100 ms; simulator hardware timing is reported, not hidden.")
+        } catch {
+            _ = try? await fixture(["pendingStart": false])
+            await store.disconnect(); throw error
+        }
+        await store.disconnect()
+    }
+
+    @MainActor func testMuteDuringPendingStartDiscardsOnlyIntentionalCapture() async throws {
+        _ = try await fixture(["reset": true, "pendingStart": true])
+        let profile = try await fixtureProfile()
+        let store = ConversationStore()
+        await store.disconnect(); await store.connect(profile); store.foreground(false)
+        do {
+            store.startVoice()
+            var deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while !store.captureRunning, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            let microphone = try XCTUnwrap(store.microphone)
+            await store.action("mute")
+            XCTAssertEqual(store.snapshot?.muted, true)
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertTrue(try microphone.take().0.isEmpty)
+            XCTAssertEqual(microphone.queuedBytes, 0)
+            _ = try await fixture(["pendingStart": false])
+            deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while !store.voiceOn, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            XCTAssertEqual(store.snapshot?.muted, true, "Server readiness must not override intentional mute.")
+            let muted = try await fixture()
+            XCTAssertEqual(muted["inputBytes"] as? Int, 0)
+            await store.action("mute")
+            deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            var status = try await fixture()
+            while (status["inputBytes"] as? Int ?? 0) == 0, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertGreaterThan(status["inputBytes"] as? Int ?? 0, 0)
+            XCTAssertEqual(store.snapshot?.muted, false)
+        } catch {
+            _ = try? await fixture(["pendingStart": false])
+            await store.disconnect(); throw error
+        }
+        await store.disconnect()
+    }
+
+    @MainActor func testEndReturnsBeforeHeldStopReplyAndAudioTeardown() async throws {
+        _ = try await fixture(["reset": true])
+        let profile = try await fixtureProfile()
+        let store = ConversationStore()
+        await store.disconnect(); await store.connect(profile); store.foreground(false)
+        store.startVoice()
+        var deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while !store.voiceOn, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(store.voiceOn, store.notice)
+        _ = try await fixture(["deferLifecycle": true])
+        let tapped = ContinuousClock.now
+        let stopped = store.endVoice()
+        let feedback = tapped.duration(to: .now)
+        XCTAssertFalse(store.voiceOn)
+        XCTAssertFalse(store.voiceStarting)
+        XCTAssertFalse(store.captureRunning)
+        XCTAssertFalse(store.playbackRunning)
+        XCTAssertNil(store.microphone)
+        XCTAssertLessThan(feedback, .milliseconds(50))
+        var status = try await fixture()
+        deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while (status["pendingActions"] as? [Any])?.count != 1, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10)); status = try await fixture()
+        }
+        store.retryVoiceStop(); store.retryVoiceStop()
+        try await Task.sleep(for: .milliseconds(100))
+        status = try await fixture()
+        XCTAssertEqual((status["pendingActions"] as? [Any])?.count, 1, "Retries share the in-flight stop acknowledgement.")
+        print("Voice end: local feedback \(feedback), server acknowledgement still held.")
+        _ = try await fixture(["releaseActions": true])
+        await stopped.value
+        await store.disconnect()
+    }
+
     @MainActor func testRepairDuringAudioConstructionDoesNotLeaveVoiceStarting() async throws {
         _ = try await fixture(["reset": true])
         let profile = try await fixtureProfile()

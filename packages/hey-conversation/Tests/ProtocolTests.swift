@@ -25,7 +25,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(Set(requests).count, 1, "A pending start must keep the same session identity.")
         XCTAssertTrue(store.voiceStarting)
         XCTAssertFalse(store.voiceOn)
-        XCTAssertEqual(status["inputBytes"] as? Int, 0, "Waiting must not record or send audio.")
+        XCTAssertEqual(status["inputBytes"] as? Int, 0, "Captured speech waits locally until the server is ready.")
         XCTAssertTrue(store.notice.isEmpty, store.notice)
         await store.stopVoice()
         _ = try await fixture(["pendingStart": false])
@@ -1411,9 +1411,9 @@ extension ProtocolTests {
             deadline = ContinuousClock.now.advanced(by: .seconds(3))
             repeat {
                 try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
-            } while (store.reconnecting || (latest["input"] ?? 0) <= (before["input"] ?? 0)) && ContinuousClock.now < deadline
+            } while (store.reconnecting || (latest["request"] ?? 0) <= (before["request"] ?? 0)) && ContinuousClock.now < deadline
             let requests = try XCTUnwrap(status["playbackRequests"] as? [[String: Int]])
-            let recovered = try XCTUnwrap(requests.first { ($0["input"] ?? 0) > (before["input"] ?? 0) })
+            let recovered = try XCTUnwrap(requests.first { ($0["request"] ?? 0) > (before["request"] ?? 0) })
             XCTAssertGreaterThanOrEqual(recovered["received"] ?? -1, before["received"] ?? 0,
                                         "An outage must not roll back output already buffered on the iPhone.")
             XCTAssertGreaterThan(recovered["played"] ?? 0, before["played"] ?? 0,
