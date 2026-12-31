@@ -561,6 +561,7 @@ struct ConversationView: View {
                     .background(ConversationColors.surface, in: Capsule())
             }.foregroundStyle(ConversationColors.danger).accessibilityLabel("End voice").accessibilityIdentifier("endVoice")
         }.font(.body.weight(.medium)).buttonStyle(ConversationButtonStyle())
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var history: some View {

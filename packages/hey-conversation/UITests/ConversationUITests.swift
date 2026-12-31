@@ -492,9 +492,12 @@ final class ConversationUITests: XCTestCase {
         XCTAssertTrue(speaking.waitForExistence(timeout: 10), "Speaking must reflect local audio playback.")
         XCTAssertEqual(app.buttons["muteVoice"].frame.minX, muteFrame.minX, accuracy: 1)
         XCTAssertEqual(app.buttons["muteVoice"].frame.minY, muteFrame.minY, accuracy: 1)
+        XCTAssertEqual(app.buttons["muteVoice"].frame.height, muteFrame.height, accuracy: 1)
         XCTAssertEqual(app.buttons["endVoice"].frame.minX, endFrame.minX, accuracy: 1)
         XCTAssertEqual(app.buttons["endVoice"].frame.minY, endFrame.minY, accuracy: 1,
                        "Reply status changes must not move the primary voice controls.")
+        XCTAssertEqual(app.buttons["endVoice"].frame.height, endFrame.height, accuracy: 1,
+                       "A wrapped activity label must not compress the primary touch targets.")
         shot("03-local-reply-playback")
         XCTAssertGreaterThanOrEqual(voiceTitle.frame.minX, app.frame.minX)
         XCTAssertLessThanOrEqual(voiceTitle.frame.maxX, app.frame.maxX, "The voice activity symbol must remain fully visible.")
