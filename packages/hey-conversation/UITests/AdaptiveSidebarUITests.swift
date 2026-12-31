@@ -100,6 +100,8 @@ extension ConversationUITests {
         let firstID = try XCTUnwrap(rows.allElementsBoundByIndex.first(where: { $0.isSelected })).identifier
         XCTAssertEqual(app.buttons.matching(identifier: firstID).count, 1)
         app.buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["New chat"].waitForNonExistence(timeout: 5))
+        XCTAssertFalse(rows.firstMatch.exists, "The closed drawer must not expose offscreen chats to accessibility.")
         let field = messageField
         let firstDraft = "Draft in the first conversation."
         let secondDraft = "Draft in the second conversation."

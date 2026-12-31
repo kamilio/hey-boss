@@ -87,6 +87,7 @@ struct ConversationView: View {
     private var currentNotice: String { store.notice.isEmpty ? store.connectionNotice : store.notice }
 
     var body: some View {
+        let showChats = store.showChats
         ZStack(alignment: .leading) {
             ConversationColors.background.ignoresSafeArea()
                 .overlay { RadialGradient(colors: [ConversationColors.blueGlow, .clear], center: UnitPoint(x: 1, y: -0.18), startRadius: 0, endRadius: 650).ignoresSafeArea() }
@@ -107,9 +108,12 @@ struct ConversationView: View {
                         }
                     }
                 }.accessibilityHidden(store.showChats && !wide)
-                if store.showChats && !wide {
-                    Color.black.opacity(0.22).ignoresSafeArea()
+                if !wide {
+                    Color.black.opacity(showChats ? 0.22 : 0).ignoresSafeArea()
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: showChats)
                         .onTapGesture { store.showChats = false }.accessibilityLabel("Close chats")
+                        .allowsHitTesting(showChats).accessibilityHidden(!showChats)
+                    // Keep the drawer laid out while the keyboard dismisses.
                     history.frame(maxWidth: 360)
                         .background {
                             UnevenRoundedRectangle(bottomTrailingRadius: 28, topTrailingRadius: 28)
@@ -117,8 +121,12 @@ struct ConversationView: View {
                         }
                         .padding(.trailing, 44)
                         .ignoresSafeArea(.keyboard, edges: .bottom)
-                        .geometryGroup()
-                        .transition(.move(edge: .leading))
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.22)) { content in
+                            content.visualEffect { content, geometry in
+                                content.offset(x: showChats ? 0 : -geometry.size.width)
+                            }
+                        }
+                        .allowsHitTesting(showChats).accessibilityHidden(!showChats)
                         .simultaneousGesture(DragGesture().onEnded {
                             if $0.translation.width < -60 && abs($0.translation.width) > abs($0.translation.height) { store.showChats = false }
                         })
@@ -126,7 +134,6 @@ struct ConversationView: View {
                 }
             }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: store.showChats)
         .foregroundStyle(ConversationColors.text)
         .font(.system(size: messageSize))
         .sheet(isPresented: $store.showSettings) { settings }
