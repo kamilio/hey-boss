@@ -651,7 +651,10 @@ final class ConversationStore {
             }
             guard !Task.isCancelled, voiceStarting, audio == nil,
                   transport === currentTransport, selection == currentSelection else {
-                if starting == currentStart { starting = nil; voiceStarting = false }
+                if starting == currentStart {
+                    starting = nil; voiceStarting = false; microphoneMuted = false
+                    UIApplication.shared.isIdleTimerDisabled = false
+                }
                 await engine.stop(); return
             }
             engine.microphone.mute(microphoneMuted); audio = engine
@@ -661,6 +664,21 @@ final class ConversationStore {
                 guard !Task.isCancelled, audio === engine, voiceStarting, sessionID == nil,
                       transport === currentTransport, selection == currentSelection else { throw CancellationError() }
                 captureRunning = true
+                // Keep capture healthy even when creating the chat or starting
+                // the server takes longer than a route reconfiguration.
+                pumping = Task {
+                    do {
+                        while voiceStarting, audio === engine, !Task.isCancelled {
+                            _ = try await engine.recoverIfNeeded()
+                            try engine.microphone.checkCapacity()
+                            try await Task.sleep(for: .milliseconds(65))
+                        }
+                    } catch {
+                        guard !Task.isCancelled, audio === engine else { return }
+                        endVoice()
+                        notice = friendly(error)
+                    }
+                }
                 sessionID = id
                 UserDefaults.standard.set(["chat": chat, "session": id], forKey: "voiceStop")
                 var ready: [String: Any] = [:]
@@ -668,8 +686,6 @@ final class ConversationStore {
                 repeat {
                     guard !Task.isCancelled, audio === engine, sessionID == id,
                           transport === currentTransport, selection == currentSelection else { throw CancellationError() }
-                    _ = try await engine.recoverIfNeeded()
-                    _ = try engine.microphone.take() // Check the bounded capture backlog while waiting, retaining its first packet.
                     do {
                         try await ensureChat(chat)
                         guard !Task.isCancelled, audio === engine, sessionID == id,
@@ -700,6 +716,7 @@ final class ConversationStore {
                     serverMuted = target
                 }
                 voiceStarting = false; voiceOn = true; reconnecting = false
+                pumping?.cancel()
                 pumping = Task { await pump(engine, id: id, chat: chat, inputBytes: inputBytes) }
                 await refresh()
             } catch {
