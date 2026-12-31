@@ -106,15 +106,28 @@ struct ConversationView: View {
                             composer.layoutPriority(1)
                         }
                     }
+                }.accessibilityHidden(store.showChats && !wide)
+                if store.showChats && !wide {
+                    Color.black.opacity(0.22).ignoresSafeArea()
+                        .onTapGesture { store.showChats = false }.accessibilityLabel("Close chats")
+                    history.frame(maxWidth: 360)
+                        .background {
+                            UnevenRoundedRectangle(bottomTrailingRadius: 28, topTrailingRadius: 28)
+                                .fill(.regularMaterial).ignoresSafeArea(.container, edges: .vertical)
+                        }
+                        .padding(.trailing, 44)
+                        .transition(.move(edge: .leading))
+                        .simultaneousGesture(DragGesture().onEnded {
+                            if $0.translation.width < -60 && abs($0.translation.width) > abs($0.translation.height) { store.showChats = false }
+                        })
+                        .accessibilityAction(.escape) { store.showChats = false }
                 }
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: store.showChats)
         .foregroundStyle(ConversationColors.text)
         .font(.system(size: messageSize))
         .sheet(isPresented: $store.showSettings) { settings }
-        .sheet(isPresented: $store.showChats) {
-            history.presentationDetents([.large]).presentationDragIndicator(.visible)
-        }
         .onChange(of: wide) { _, wide in if wide { store.showChats = false } }
         .onChange(of: store.snapshot?.visuals?.last?.id) { _, _ in selectedVisual = nil }
         .onChange(of: voiceActive) { _, active in if active { minimizedVoice = false } }
@@ -536,7 +549,15 @@ struct ConversationView: View {
     }
 
     private var history: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                Text("Chats").font(.title2.bold()).lineLimit(1)
+                Spacer(minLength: 4)
+                icon("New chat", "square.and.pencil") { Task { await store.select(nil) } }
+                    .disabled(store.busy || !store.connected)
+                if !wide { icon("Done", "xmark") { store.showChats = false } }
+            }.padding(.leading, 20).padding(.trailing, 12).padding(.vertical, 8)
+                .accessibilityElement(children: .contain).accessibilityIdentifier("chatHeader")
             List {
                 if !currentNotice.isEmpty { notice(currentNotice) }
                 ForEach(store.chats) { chat in
@@ -556,20 +577,9 @@ struct ConversationView: View {
                             .fill(chat.id == store.saved.chat ? ConversationColors.accentSoft : .clear))
                 }
                 if store.chatNext != nil { Button("More chats") { Task { await store.history(more: true) } }.disabled(!store.connected) }
-            }.listStyle(.sidebar).refreshable { await store.history() }
-                .navigationTitle("Chats").navigationBarTitleDisplayMode(wide ? .inline : .large)
-                .toolbar {
-                    if !wide {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Done") { store.showChats = false }
-                        }
-                    }
-                    ToolbarItem(placement: .primaryAction) {
-                        Button { Task { await store.select(nil) } } label: {
-                            Label("New chat", systemImage: "square.and.pencil")
-                        }.disabled(store.busy || !store.connected)
-                    }
-                }
+            }.listStyle(.sidebar).scrollContentBackground(.hidden)
+                .contentMargins(.top, 8, for: .scrollContent).clipped()
+                .refreshable { await store.history() }
         }.font(.body).tint(ConversationColors.accent).accessibilityIdentifier("chatDrawer")
     }
 

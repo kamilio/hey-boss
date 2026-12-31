@@ -15,12 +15,14 @@ extension ConversationUITests {
             app.buttons["Chats"].tap()
             let first = app.buttons["Cloudflare Tunnel and Local App Delivery"]
             XCTAssertTrue(first.waitForExistence(timeout: 5))
-            let bar = app.navigationBars["Chats"]
+            let bar = app.descendants(matching: .any).matching(identifier: "chatHeader").firstMatch
+            let drawer = app.descendants(matching: .any).matching(identifier: "chatDrawer").firstMatch
+            XCTAssertLessThanOrEqual(drawer.frame.maxX, app.frame.maxX - 44, "Chats must open from the side with the conversation still exposed.")
             XCTAssertTrue(bar.exists)
             XCTAssertTrue(bar.buttons["Done"].isHittable)
             XCTAssertTrue(bar.buttons["New chat"].isHittable)
             XCTAssertGreaterThanOrEqual(first.frame.minY, bar.frame.maxY - 1,
-                                       "The first chat must start below the native navigation bar.")
+                                       "The first chat must start below the sidebar header.")
             shot(category.isEmpty ? "sidebar-03-native-list" : "sidebar-07-largest-text")
             let selected = app.buttons["Plan for today"]
             for _ in 0..<20 {
@@ -39,7 +41,12 @@ extension ConversationUITests {
             XCTAssertEqual(messageField.value as? String, draft)
             app.buttons["Chats"].tap()
             XCTAssertTrue(bar.buttons["Done"].waitForExistence(timeout: 5))
-            bar.swipeDown()
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
+            XCTAssertTrue(bar.waitForNonExistence(timeout: 5))
+            XCTAssertEqual(messageField.value as? String, draft)
+            app.buttons["Chats"].tap()
+            XCTAssertTrue(bar.buttons["Done"].waitForExistence(timeout: 5))
+            drawer.swipeLeft()
             XCTAssertTrue(bar.waitForNonExistence(timeout: 5))
             XCTAssertEqual(messageField.value as? String, draft)
             shot(category.isEmpty ? "sidebar-05-dismissed" : "sidebar-09-large-dismissed")
