@@ -9422,6 +9422,8 @@ private final class SVGTargetReader: NSObject, XMLParserDelegate {
 
     func measure(_ element: Element, transform parent: CGAffineTransform, inherited: [String: String]) -> (bounds: CGRect, targets: [Target]) {
         let a = element.attributes
+        // A zero-value Safe Bash slice has only a radius, even when its bounding box is nonempty.
+        if element.slice != nil, element.name == "path", a["d"]?.contains("A") != true { return (.null, []) }
         var style = inherited
         for key in ["fill", "stroke", "stroke-width", "font-size", "font-family", "font-weight", "text-anchor", "visibility"] {
             if let value = a[key] { style[key] = value }

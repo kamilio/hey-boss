@@ -8743,7 +8743,7 @@ func auditSlideNarration(_ path: String) throws {
     """#)
     precondition(routedTargets.count == 4 && routedTargets[0]["label"] as? String == "A → B: right" && routedTargets[1]["label"] as? String == "A → B: left", "Match the actual path, even when edge bounding boxes coincide")
     let pieTargets = svgSelection(#"""
-    <polygon class="mmdc-pie-slice" points="100,100 100,20 100,20" fill="blue"/>
+    <path class="mmdc-pie-slice" d="M 100 100 L 150 150 Z" fill="blue"/>
     <path class="mmdc-pie-slice" d="M 100 100 L 100 20 A 80 80 0 0 1 180 100 Z" fill="blue"/>
     <path class="mmdc-pie-slice" d="M 100 100 L 180 100 A 80 80 0 1 1 100 20 Z" fill="blue"/>
     <g class="mmdc-node" data-id="legend_2"><rect x="220" y="80" width="140" height="24"/><text x="225" y="98">Cats (60.0%)</text></g>
