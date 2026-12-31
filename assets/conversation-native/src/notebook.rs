@@ -102,8 +102,15 @@ impl Notebook {
         // At most the last batch can still be executing at a crash. Never replay it.
         let last = book.messages.iter().rposition(|m| m["role"] != "tool");
         if let Some(i) = last
+            && book.messages[i]["role"] == "assistant"
             && let Some(calls) = book.messages[i]["tool_calls"].as_array()
         {
+            for call in calls {
+                ensure!(
+                    call["id"].is_string() && call["function"]["name"].is_string(),
+                    "Invalid notebook tool call"
+                );
+            }
             let missing: Vec<_> = calls.iter().filter(|c| !book.messages[i+1..].iter().any(|r| r["toolCallId"] == c["id"]))
                 .map(|c| json!({"role":"tool","toolCallId":c["id"],"name":c["function"]["name"],"content":"Interrupted before the result was saved. The command may have run."})).collect();
             for result in missing {
@@ -138,4 +145,66 @@ fn write_line(file: &mut File, value: &Value) -> Result<()> {
     line.push(b'\n');
     file.write_all(&line)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_tool_turn_recovers_once_after_a_torn_result() -> Result<()> {
+        let dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+        let state = dir.path().join("chat.json");
+        let seed = json!([
+            {"role":"assistant","tool_calls":[
+                {"id":"one","function":{"name":"shell"}},
+                {"id":"two","function":{"name":"shell"}}
+            ]},
+            {"role":"tool","toolCallId":"one","name":"shell","content":"saved"}
+        ]);
+        let mut file = File::create(state.with_extension("jsonl"))?;
+        for message in seed.as_array().unwrap() {
+            write_line(&mut file, message)?;
+        }
+        file.write_all(b"{\"role\":\"tool\",\"toolCallId\":\"two\"")?;
+        drop(file);
+
+        let book = Notebook::open(&state, &Value::Null)?;
+        assert_eq!(book.messages.len(), 3);
+        assert_eq!(book.messages[1], seed[1]);
+        assert_eq!(book.messages[2]["toolCallId"], "two");
+        let recovered = book.messages.clone();
+        drop(book);
+        assert_eq!(Notebook::open(&state, &Value::Null)?.messages, recovered);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_batch_does_not_persist_recovery_results() -> Result<()> {
+        let dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+        let state = dir.path().join("chat.json");
+        let seed = json!([{"role":"assistant","tool_calls":[
+            {"id":"valid","function":{"name":"shell"}},
+            {"function":{"name":"shell"}}
+        ]}]);
+        assert!(Notebook::open(&state, &seed).is_err());
+        let contents = fs::read_to_string(state.with_extension("jsonl"))?;
+        assert_eq!(contents.lines().count(), 1);
+        assert_eq!(serde_json::from_str::<Value>(contents.trim())?, seed[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn user_tool_calls_do_not_generate_results() -> Result<()> {
+        let dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+        let state = dir.path().join("chat.json");
+        let seed = json!([{"role":"user","content":"hello","tool_calls":[
+            {"id":"one","function":{"name":"shell"}}
+        ]}]);
+        assert_eq!(
+            Notebook::open(&state, &seed)?.messages,
+            seed.as_array().unwrap().clone()
+        );
+        Ok(())
+    }
 }
