@@ -66,6 +66,21 @@ async fn output(mut stream: impl AsyncRead + Unpin) -> Result<String> {
     Ok(String::from_utf16_lossy(&tail.format()))
 }
 struct Group(i32);
+struct Completion {
+    cancelled: Option<Value>,
+    events: Option<mpsc::UnboundedSender<Value>>,
+}
+impl Drop for Completion {
+    fn drop(&mut self) {
+        if let Some(event) = self.cancelled.take() {
+            if let Some(events) = &self.events {
+                let _ = events.send(event);
+            } else {
+                let _ = emit(event);
+            }
+        }
+    }
+}
 impl Drop for Group {
     fn drop(&mut self) {
         unsafe {
@@ -80,6 +95,13 @@ async fn shell(cwd: &Path, login: &Path, args: &Value) -> Result<String> {
         .context("Missing description")?;
     let id = Uuid::new_v4().to_string();
     emit(json!({"ToolStarted":{"id":id,"input":args}}))?;
+    let mut cancelled = args.clone();
+    cancelled["exit_code"] = Value::Null;
+    cancelled["aggregatedOutput"] = json!("Command cancelled");
+    let mut completion = Completion {
+        cancelled: Some(json!({"ToolCompleted":{"id":id,"output":cancelled,"failed":true}})),
+        events: crate::EVENTS.try_with(Clone::clone).ok(),
+    };
     let mut exit_code = None;
     let result: Result<String> = async {
         let background = std::env::var_os("HEY_BOSS_JOB_RUN").is_some();
@@ -134,6 +156,7 @@ async fn shell(cwd: &Path, login: &Path, args: &Value) -> Result<String> {
         Ok(s) => s.clone(),
         Err(e) => e.to_string(),
     });
+    completion.cancelled = None;
     emit(json!({"ToolCompleted":{"id":id,"output":out,"failed":result.is_err()}}))?;
     result
 }
