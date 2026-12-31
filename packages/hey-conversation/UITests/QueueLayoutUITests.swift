@@ -9,7 +9,8 @@ extension ConversationUITests {
         defer { try? control(["offline": false]); app.terminate() }
         _ = try pairFixture()
         try control(["offline": true])
-        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
         let message = "Keep this queued message in exactly the same place when the connection returns, without changing its wrapping."
         messageField.tap(); messageField.typeText(message)
         app.buttons["Send message"].tap()

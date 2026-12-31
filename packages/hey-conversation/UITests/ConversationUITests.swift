@@ -63,7 +63,8 @@ final class ConversationUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Reconnecting"].exists)
 
         try control(["offline": true])
-        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
         messageField.tap(); messageField.typeText("Keep this safely until my Mac returns.")
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForExistence(timeout: 8))
@@ -71,7 +72,7 @@ final class ConversationUITests: XCTestCase {
         app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
         shot("calm-04-offline")
         app.buttons["Chats"].tap()
-        XCTAssertTrue(app.staticTexts["Chats will refresh when connected."].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Chats will refresh when connected."].exists)
         shot("calm-05-offline-chats")
         try control(["offline": false, "lost": true])
         XCTAssertTrue(app.buttons["Plan for today"].waitForExistence(timeout: 15))
@@ -195,7 +196,8 @@ final class ConversationUITests: XCTestCase {
         shot("08-muted")
         app.buttons["Unmute microphone"].tap()
         try control(["offline": true])
-        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
         shot("09-voice-reconnecting")
         try control(["offline": false])
         XCTAssertTrue(app.staticTexts["Listening"].waitForExistence(timeout: 15))
@@ -421,10 +423,10 @@ final class ConversationUITests: XCTestCase {
             XCTAssertLessThanOrEqual(control.frame.maxX, app.frame.maxX, name)
             XCTAssertGreaterThanOrEqual(control.frame.width, 44, name)
         }
-        let voiceTitle = app.staticTexts["Speaking"]
+        let voiceTitle = app.descendants(matching: .any).matching(identifier: "voiceTitle").firstMatch
         XCTAssertTrue(voiceTitle.isHittable)
         XCTAssertGreaterThanOrEqual(voiceTitle.frame.minX, app.frame.minX)
-        XCTAssertGreaterThanOrEqual(voiceTitle.frame.width, 50, "Speaking status must remain readable.")
+        XCTAssertGreaterThanOrEqual(voiceTitle.frame.width, 50, "Voice activity must remain visible.")
         XCTAssertFalse(app.buttons["Send message"].exists)
         app.buttons["Mute microphone"].tap()
         XCTAssertTrue(app.buttons["Unmute microphone"].waitForExistence(timeout: 5))

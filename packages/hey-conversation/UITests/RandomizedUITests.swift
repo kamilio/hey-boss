@@ -255,7 +255,8 @@ extension ConversationUITests {
         try randomDraft(firstDraft, context: "The first chat must own the draft before going offline.")
 
         try control(["offline": true])
-        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
         try replaceRandomDraft(queued)
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForExistence(timeout: 10))
@@ -338,7 +339,8 @@ extension ConversationUITests {
         try randomDraft(firstDraft, context: "The first chat's draft must survive navigation.")
 
         try control(["offline": true])
-        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
         try replaceRandomDraft(cancelled)
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForExistence(timeout: 10))
@@ -514,7 +516,8 @@ extension ConversationUITests {
                     XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), context)
                 case 7:
                     try control(["offline": true])
-                    XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10), context)
+                    XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10), context)
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
                     try replaceRandomDraft(text); drafts[current] = text
                     app.buttons["Send message"].tap()
                     drafts[current] = ""; messages[current, default: []].append(text)

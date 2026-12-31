@@ -130,9 +130,9 @@ final class ConversationStore {
     }
     var phase: String { voiceStarting ? "starting" : reconnecting ? "reconnecting" : voiceOn ? snapshot?.voice.phase ?? "listening" : "idle" }
     var voiceTitle: String {
-        if voiceStarting { return "Starting…" }
-        if reconnecting, connectionInterrupted { return "Reconnecting" }
-        if !voiceOn { return connected ? "Start voice" : "Connecting…" }
+        if voiceStarting { return "Voice" }
+        if reconnecting, connectionInterrupted { return "Voice unavailable" }
+        if !voiceOn { return "Start voice" }
         if snapshot?.muted == true { return "Muted" }
         return snapshot?.voice.message ?? "Listening"
     }

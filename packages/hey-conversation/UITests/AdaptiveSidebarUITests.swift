@@ -18,9 +18,11 @@ extension ConversationUITests {
         XCTAssertFalse(app.buttons["Chats"].exists)
         shot("sidebar-recovery-03-online")
         try control(["offline": true])
-        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
         app.terminate(); app.launch()
-        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
         shot("sidebar-recovery-04-offline-relaunch")
         try control(["offline": false])
         let recovered = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -150,7 +152,8 @@ extension ConversationUITests {
         defer { try? control(["offline": false]); app.terminate() }
         _ = try pairFixture()
         try control(["offline": true])
-        XCTAssertTrue(app.staticTexts["Reconnecting"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
         XCTAssertFalse(app.buttons["newConversation"].isEnabled)
         app.buttons["Chats"].tap()
         let newChat = app.buttons["New chat"]

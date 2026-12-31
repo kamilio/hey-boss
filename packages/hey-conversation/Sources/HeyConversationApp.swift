@@ -185,11 +185,11 @@ struct ConversationView: View {
                         pairing = nil
                     }
                 } label: {
-                    Text(store.busy ? "Connecting…" : "Connect").fontWeight(.semibold)
+                    Text("Connect").fontWeight(.semibold)
                         .frame(maxWidth: .infinity, minHeight: 44).foregroundStyle(.white)
                         .background(ConversationColors.primary, in: RoundedRectangle(cornerRadius: 9))
                 }.buttonStyle(ConversationButtonStyle()).disabled(profile.isEmpty || store.busy)
-                    .accessibilityLabel(store.busy ? "Connecting…" : "Connect")
+                    .accessibilityLabel("Connect")
                     .padding(.top, 14).accessibilityIdentifier("connect")
                 if !store.notice.isEmpty { notice(store.notice).padding(.top, 12) }
                 if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
@@ -451,7 +451,7 @@ struct ConversationView: View {
                     } else if visual == nil { Color.clear }
                 }
             }
-            VoiceIndicator(store: store)
+            if voiceActive { VoiceIndicator(store: store) }
         }.padding(.horizontal, 12).padding(.top, 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityElement(children: .contain)
@@ -515,7 +515,6 @@ struct ConversationView: View {
                     icon("Start voice", "waveform") { composerFocused = false; store.startVoice() }
                         .disabled(!store.connected || store.busy).accessibilityIdentifier("startVoice")
                     Spacer(minLength: 0)
-                    if store.connectionInterrupted { Text("Reconnecting").font(.footnote).foregroundStyle(ConversationColors.muted).accessibilityHint("Messages are saved on this iPhone and send automatically.") }
                 }
                 if store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false {
                     icon("Resume queued messages", "tray.and.arrow.up") { Task { await store.resumeQueue() } }.disabled(!store.connected || store.busy)
@@ -537,7 +536,6 @@ struct ConversationView: View {
         VStack(spacing: 0) {
             HStack { Text("Chats").font(.system(size: titleSize, weight: .semibold)); Spacer(); if !wide { Button { store.showChats = false } label: { Text("Done").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) } } }.frame(minHeight: 44).padding(.horizontal, 20)
             if !currentNotice.isEmpty { notice(currentNotice).padding(.horizontal, 20) }
-            else if store.connectionInterrupted { Text("Chats will refresh when connected.").font(.footnote).foregroundStyle(ConversationColors.muted).padding(.horizontal, 20) }
             Button { Task { await store.select(nil) } } label: { Label("New chat", systemImage: "plus").frame(maxWidth: .infinity, alignment: .leading).frame(minHeight: 44) }.padding(.horizontal, 20)
                 .buttonStyle(ConversationButtonStyle())
                 .disabled(store.busy || !store.connected)
@@ -586,7 +584,7 @@ struct ConversationView: View {
                     rowLayout {
                         Text("Connection").fixedSize(horizontal: false, vertical: true)
                         if !dynamicTypeSize.isAccessibilitySize { Spacer() }
-                        Text(store.connected ? store.transport?.route ?? "Wi-Fi" : "Reconnecting")
+                        Text(store.connected ? store.transport?.route ?? "Wi-Fi" : "Offline")
                             .fixedSize(horizontal: false, vertical: true)
                             .foregroundStyle(ConversationColors.muted).accessibilityIdentifier("connectionRoute")
                     }
@@ -715,10 +713,11 @@ private struct VoiceIndicator: View {
                 VoiceWaveform(microphone: microphone).id(ObjectIdentifier(microphone))
             }
             else { Image(systemName: store.snapshot?.muted == true ? "mic.slash" : store.phase == "speaking" ? "speaker.wave.2" : "waveform").frame(width: 54, height: 24).accessibilityHidden(true) }
-            Text(store.voiceTitle)
+            if store.snapshot?.muted == true { Text("Muted") }
         }.foregroundStyle(store.connectionInterrupted || store.snapshot?.muted == true ? ConversationColors.muted : ConversationColors.active)
             .font(.title3).multilineTextAlignment(.center)
-            .frame(minHeight: 44).padding(.horizontal, 6).accessibilityIdentifier("voiceTitle")
+            .frame(minHeight: 44).padding(.horizontal, 6)
+            .accessibilityElement(children: .ignore).accessibilityLabel(store.voiceTitle).accessibilityIdentifier("voiceTitle")
     }
 }
 
