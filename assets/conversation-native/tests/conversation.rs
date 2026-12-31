@@ -594,6 +594,8 @@ async fn login_shell_loads_interactive_startup_and_preserves_quoting() -> Result
         .call("shell", &json!({"command":"printf skill","description":""}))
         .await?;
     assert_eq!(silent, "skill");
+    let err = p.call("shell", &json!({"command":"PATH='' ; show deck.md","description":""})).await.unwrap_err();
+    assert!(err.to_string().contains("chat_bash"), "{err}");
     Ok(())
 }
 

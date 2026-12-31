@@ -32,6 +32,7 @@ struct Snapshot: Decodable {
     var messages: [Message]?
     var visuals: [ConversationVisual]?
     var slideState: ConversationSlideState?
+    var mediaHidden: Bool?
     var heading: String?
     var hint: String?
     var placeholder: String?

@@ -5,6 +5,20 @@ const root=path.resolve(__dirname,'..');
 const svg='<svg xmlns="http://www.w3.org/2000/svg" width="800" height="220" viewBox="0 0 800 220"><rect width="800" height="220" rx="18" fill="#f0f2f7"/><path d="M220 110H580" stroke="#4655b5" stroke-width="5"/><g font-family="sans-serif" font-size="28" text-anchor="middle"><rect x="40" y="65" width="220" height="90" rx="14" fill="#dfe4fa"/><rect x="540" y="65" width="220" height="90" rx="14" fill="#dfe4fa"/><text x="150" y="120">Message</text><text x="650" y="120">Reply</text></g></svg>';
 const payload={markdown:fs.readFileSync(path.join(root,'tests/fixtures/conversation-slides.md'),'utf8'),assets:{'diagram.svg':'data:image/svg+xml;base64,'+Buffer.from(svg).toString('base64')}};
 const encode=data=>Buffer.from(JSON.stringify(data)).toString('base64');
+const checkBox=async(page,selector,box)=>{
+  await page.waitForFunction(({selector,box})=>{
+    const image=document.querySelector(selector),overlay=document.querySelector('.media-highlight');
+    if(!image?.naturalWidth || !overlay || overlay.hidden)return false;
+    const bounds=image.getBoundingClientRect(),mark=overlay.getBoundingClientRect();
+    let width=bounds.width,height=bounds.height,left=bounds.left,top=bounds.top;
+    if(getComputedStyle(image).objectFit==='contain') {
+      const scale=Math.min(width/image.naturalWidth,height/image.naturalHeight);
+      left+=(width-image.naturalWidth*scale)/2;top+=(height-image.naturalHeight*scale)/2;
+      width=image.naturalWidth*scale;height=image.naturalHeight*scale;
+    }
+    return Math.abs(mark.left-left-width*box.x)<1 && Math.abs(mark.top-top-height*box.y)<1 && Math.abs(mark.width-width*box.w)<1 && Math.abs(mark.height-height*box.h)<1;
+  },{selector,box});
+};
 const html='<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/components.css"><link rel="stylesheet" href="/media.css"><style>body{margin:0;padding:12px;height:100dvh;box-sizing:border-box;display:flex}#media{flex:1}</style><section id="media"></section><script src="/media.js"></script><script>window.media=HeyBossMedia.mount(document.getElementById("media"));window.changes=[];window.addEventListener("slidechange",e=>changes.push(e.detail.index));</script>';
 const server=http.createServer((req,res)=>{
   if(req.url==='/'){res.setHeader('Content-Type','text/html');return res.end(html);}
@@ -48,6 +62,9 @@ const server=http.createServer((req,res)=>{
         await page.evaluate(()=>media.cue({point:'s2-e2'}));
         assert.deepEqual(await page.evaluate(()=>changes),[3,1]);
         assert.equal(await page.evaluate(async slides=>{await media.show({kind:'Slides',id:'deck',title:'Shared slides'},{slides});return document.querySelector('.slide-navigation [role=status]').textContent;},encode(payload)),'2 / 3');
+        const region={ref:'s2-e2',x:.1,y:.2,w:.3,h:.4};
+        await page.evaluate(box=>media.cue({clear:true,highlight:'node-a',point:'node-b',highlightBox:box,pointBox:{...box,x:.6}}),region);
+        assert.equal(await page.locator('.slide-highlight,.slide-point').count(),0,'Image regions must replace block cues');
         for(const [width,height] of [[1200,800],[390,844],[844,390],[320,568]]) {
           await page.setViewportSize({width,height});
           await page.evaluate(()=>media.setActive(true));
@@ -55,6 +72,8 @@ const server=http.createServer((req,res)=>{
             const stage=document.querySelector('#presentationStage').getBoundingClientRect(),canvas=document.querySelector('.slide-canvas').getBoundingClientRect(),nav=document.querySelector('.slide-navigation').getBoundingClientRect();
             return canvas.width>0 && canvas.left>=stage.left-1 && canvas.right<=stage.right+1 && canvas.top>=stage.top-1 && canvas.bottom<=nav.top+1 && nav.bottom<=innerHeight;
           }),true,`${name} ${width}×${height}: slide overflow`);
+          await checkBox(page,'[data-slide-ref="s2-e2"] img',region);
+          assert.equal(await page.locator('.media-point').evaluate(element=>getComputedStyle(element).pointerEvents),'none');
         }
         if(process.env.SLIDES_SCREENSHOT) {
           await page.setViewportSize({width:1200,height:800});await page.evaluate(()=>media.setActive(true));
@@ -74,6 +93,16 @@ const server=http.createServer((req,res)=>{
           const canvas=document.querySelector('.slide-canvas').getBoundingClientRect(),image=document.querySelector('.slide-page img').getBoundingClientRect();
           return canvas.height>canvas.width && image.height>canvas.height*.75 && image.bottom<=canvas.bottom;
         });
+        await page.evaluate(()=>media.cue({highlight:'node',highlightBox:{ref:'s1-e1',x:.1,y:.2,w:.3,h:.4}}));
+        await checkBox(page,'.slide-page img',{x:.1,y:.2,w:.3,h:.4});
+        // Cues received before the deck data must retain their target slide and region.
+        await page.evaluate(async slides=>{
+          await media.show({kind:'Slides',id:'pending'});
+          media.cue({index:2,highlight:'node',highlightBox:{ref:'s2-e2',x:.1,y:.2,w:.3,h:.4}});
+          await media.show({kind:'Slides',id:'pending'},{slides});
+        },encode(payload));
+        assert.equal(await page.locator('.slide-navigation [role=status]').textContent(),'2 / 3');
+        await checkBox(page,'[data-slide-ref="s2-e2"] img',region);
         // Author HTML, Markdown links and asset URLs cannot execute or request anything.
         const evilSvg='<svg xmlns="http://www.w3.org/2000/svg"><script>parent.pwned=1</script><image href="https://remote.invalid/svg"/><style>@import url(https://remote.invalid/css);</style></svg>';
         const evil={markdown:'# Safe\n\n<img src="https://remote.invalid/html" onerror="window.pwned=1">\n\n![remote](https://remote.invalid/image)\n\n[script](javascript:window.pwned=1)\n\n![SVG](svg)\n\n![mapped](bad)\n\n<iframe src="https://remote.invalid/frame"></iframe>',assets:{svg:'data:image/svg+xml;base64,'+Buffer.from(evilSvg).toString('base64'),bad:'https://remote.invalid/mapped'}};
@@ -82,18 +111,55 @@ const server=http.createServer((req,res)=>{
         assert.deepEqual(remote,[]);assert.equal(await page.evaluate(()=>window.pwned),undefined);
         assert.equal(await page.locator('#presentationSlides script,#presentationSlides iframe,#presentationSlides a').count(),0);
         const circuit='$ 1 0.000005 10 50 5 50\nv 64 160 64 64 0 1 40 5 0\nr 64 64 224 64 0 1000\nc 224 64 224 160 0 0.000001 0\nw 224 160 64 160 0\ng 64 160 64 192 0';
-        await page.evaluate(slides=>media.show({kind:'Slides',id:'circuit'},{slides}),encode({markdown:'# Circuit\n\n![RC circuit](rc.txt)',assets:{'rc.txt':'data:application/x-falstad;base64,'+Buffer.from(circuit).toString('base64')}}));
+        let releaseCircuit;
+        const circuitGate=new Promise(resolve=>releaseCircuit=resolve);
+        await page.route('**/circuits.js',async route=>{await circuitGate;await route.continue();});
+        await page.evaluate(slides=>{
+          window.pendingCircuit=media.show({kind:'Slides',id:'circuit'},{slides});
+          media.cue({highlight:'resistor',highlightBox:{ref:'s1-e2',component:1}});
+          media.cue({point:'capacitor',pointBox:{ref:'s1-e2',component:2}});
+        },encode({markdown:'# Circuit\n\n![RC circuit](rc.txt)',assets:{'rc.txt':'data:application/x-falstad;base64,'+Buffer.from(circuit).toString('base64')}}));
+        releaseCircuit();await page.evaluate(()=>pendingCircuit);
         await page.locator('.slide-circuit svg').waitFor();
+        assert.equal(await page.locator('.slide-highlight,.slide-point,.media-cue').count(),0,'Component cues must use circuit marks');
+        assert.equal(await page.locator('[data-element="1"] > [data-circuit-mark="highlight"]').count(),1);
+        assert.equal(await page.locator('[data-element="2"] > [data-circuit-mark="point"]').count(),1);
         assert.equal(await page.evaluate(()=>media.slideCount),1);
+        await page.evaluate(()=>media.cue({clear:true}));
+        assert.equal(await page.locator('[data-circuit-mark]').count(),0);
+        await page.evaluate(async falstad=>{
+          await media.show({kind:'Falstad',id:'standalone-circuit'});
+          media.cue({highlight:'source',point:'resistor',highlightBox:{ref:'s1-e1',component:0},pointBox:{ref:'s1-e1',component:1}});
+          await media.show({kind:'Falstad',id:'standalone-circuit'},{falstad});
+        },circuit);
+        assert.equal(await page.locator('#presentationCircuit [data-element="0"] > [data-circuit-mark="highlight"]').count(),1);
+        assert.equal(await page.locator('#presentationCircuit [data-element="1"] > [data-circuit-mark="point"]').count(),1);
+        await page.locator('#presentationCircuit').getByRole('button',{name:'Pause',exact:true}).click();
+        await page.locator('#presentationCircuit').getByRole('button',{name:'Play',exact:true}).waitFor();
         await page.evaluate(()=>media.clear());assert.equal(await page.evaluate(()=>media.slideCount),0);
         assert.equal(await page.locator('#presentationSlides').count(),0);
         await page.evaluate(async()=>{try{await media.show({kind:'Slides',id:'bad'},{slides:'invalid'});}catch{}});
         assert.equal(await page.locator('#presentationRetry').isVisible(),true);
-        await page.evaluate(src=>media.show({kind:'Image',id:'image'},{src}),payload.assets['diagram.svg']);
+        await page.evaluate(async src=>{
+          await media.show({kind:'Image',id:'image'});
+          media.cue({index:1,highlight:'node',highlightBox:{ref:'s1-e1',x:.1,y:.2,w:.3,h:.4},point:'s1-e1'});
+          await media.show({kind:'Image',id:'image'},{src});
+        },payload.assets['diagram.svg']);
         await page.waitForFunction(()=>document.querySelector('#presentationImage').naturalWidth>0);
         assert.equal(await page.locator('#presentationImage').isVisible(),true);
+        await checkBox(page,'#presentationImage',{x:.1,y:.2,w:.3,h:.4});
+        await page.locator('#presentationStage').dblclick({position:{x:30,y:30}});
+        await page.evaluate(()=>{document.querySelector('#presentationStage').scrollLeft=80;});
+        await checkBox(page,'#presentationImage',{x:.1,y:.2,w:.3,h:.4});
+        await page.getByRole('button',{name:'Read diagram',exact:true}).click();
+        await checkBox(page,'#presentationImage',{x:.1,y:.2,w:.3,h:.4});
+        await page.evaluate(()=>media.cue({highlight:'s1-e1',point:null}));
+        await checkBox(page,'#presentationImage',{x:0,y:0,w:1,h:1});
+        assert.equal(await page.locator('.media-point').count(),0);
+        await page.evaluate(()=>media.cue({clear:true}));
+        assert.equal(await page.locator('.media-cue').count(),0);
         assert.deepEqual(errors,[]);
-        console.log(name+': snapshots, offscreen rendering, references, synchronous cues, navigation, 4 layouts, SVG security, circuits and media cleanup passed');
+        console.log(name+': snapshots, references, early cues, image regions, zoom, navigation, 4 layouts, SVG security, circuits and cleanup passed');
       } finally {await browser.close();}
     }
   } finally {server.close();}

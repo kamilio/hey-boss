@@ -1,5 +1,15 @@
-Safe Bash in this chat’s persistent `/workspace`. Use attachment paths from the message. New workspace files become chat attachments. No Mac files or processes.
+Safe Bash in this chat’s persistent /workspace. Use attachment paths from the message. New files become attachments. No Mac access.
 
-- `render deck.md --slide 2` previews a PNG privately. Omit the slide number for the whole deck.
-- `show FILE [--slide N]` presents a deck, image, diagram or circuit. You can create and show a file in one command.
-- `show` reads the current view and element IDs. `hide` closes it. The viewer maintains `.presentation.json`. Leave it untouched.
+Run render, show and hide here. Example command:
+```sh
+cat > deck.md <<'EOF_DECK'
+# Latency
+---
+# Database
+Most requests wait here.
+EOF_DECK
+render deck.md
+```
+Check the private PNGs before calling `show deck.md` separately. Both return element IDs and accept `--slide 2`. For immediate display, end the command with `show deck.md` instead.
+
+`show FILE` also presents images, diagrams and circuits. Bare `show` inspects. `hide` closes. The viewer maintains .presentation.json.

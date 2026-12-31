@@ -8,12 +8,12 @@
 .conversation-media .icon-button { width: 44px; height: 44px }
 #presentationFit { padding-inline: 10px; font-size: 12px }
 #presentationStage { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; border-radius: 16px; background: white; color: #20242d }
-#presentationPaper { display: grid; place-items: center; min-width: 100%; min-height: 100%; width: max-content; padding: 12px }
+#presentationPaper { position: relative; display: grid; place-items: center; min-width: 100%; min-height: 100%; width: max-content; padding: 12px }
 #presentationImage { display: block; max-width: none; flex: none }
 #presentationImage:not([src]) { display: none }
 .conversation-media #presentationRetry { color: #20242d }
 
-#presentationCircuit { width: 100% }
+#presentationCircuit { position: relative; width: 100% }
 #presentationStage.has-slides { overflow: hidden; background: #e9e8e4; color-scheme: light }
 #presentationSlides { height: 100%; min-height: 0; display: flex; flex-direction: column; color: #172239 }
 #presentationSlides .slide-viewport { flex: 1; min-height: 0; position: relative; overflow: hidden }
@@ -51,6 +51,9 @@
 #presentationSlides [data-slide-ref] { position: relative; border-radius: 5px }
 #presentationSlides .slide-highlight { background: #eeecff; outline: 2px solid #9b94eb; outline-offset: 5px }
 #presentationSlides .slide-point::before { content: ""; position: absolute; left: -27px; top: .5em; width: 12px; height: 12px; border-radius: 50%; background: #4f46ce; box-shadow: 0 0 0 5px #4f46ce1a; pointer-events: none }
+.conversation-media .media-cue { position: absolute; pointer-events: none; border-radius: 5px }
+.conversation-media .media-highlight { outline: 2px solid #9b94eb; outline-offset: 3px; background: #9b94eb1a }
+.conversation-media .media-point::before { content: ""; position: absolute; left: -8px; top: 50%; transform: translate(-50%, -50%); width: 12px; height: 12px; border-radius: 50%; background: #4f46ce; box-shadow: 0 0 0 5px #4f46ce1a }
 #presentationSlides .slide-navigation { flex: none; min-height: 44px; display: flex; align-items: center; justify-content: center; gap: 18px; border-top: 1px solid #e5e3de; background: #faf9f5; font: 12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #6a7080; font-variant-numeric: tabular-nums }
 #presentationSlides .slide-navigation button { padding: 0; width: 48px; height: 44px; min-height: 44px; border: 0; border-radius: 8px; color: #4f46ce; font: 26px/1 system-ui; cursor: pointer }
 #presentationSlides .slide-navigation button:disabled { opacity: .25; cursor: default }

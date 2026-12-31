@@ -3,6 +3,7 @@ async page=>{
   page=await context.newPage();
   const chat='10000000-0000-4000-8000-000000000000',errors=[],moves=[];
   let state={id:'deck',index:1,serial:1},revision=1,images=0;
+  let visuals=[{id:'deck',kind:'Slides',at:0,title:'Slides example'}];
   const slides=Buffer.from(JSON.stringify({markdown:'# First slide\n\n- First step\n- Second step\n\n---\n\n# Next slide\n\nAnother idea.',assets:{}})).toString('base64');
   page.on('pageerror',error=>errors.push(error.message));
   await context.route('**/api',async route=>{
@@ -10,9 +11,13 @@ async page=>{
     if(request.action==='list')result.chats=[{id:chat,title:'Slides'}];
     if(request.action==='state'){
       Object.assign(result,{chat,revision,start:0,end:1,canSend:true,voice:{phase:'idle',message:'Ready'},slideState:state});
-      if(request.revision!==revision)Object.assign(result,{messages:[{speaker:'Hey Boss',text:'A short presentation.'}],tools:[],visuals:[{id:'deck',kind:'Slides',at:0,title:'Slides example'}]});
+      if(request.revision!==revision)Object.assign(result,{messages:[{speaker:'Hey Boss',text:'A short presentation.'}],tools:[],visuals});
     }
-    if(request.action==='image'){images++;result.slides=slides;}
+    if(request.action==='image'){
+      images++;
+      if(request.media==='diagram')result.svg=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="800" height="400"><rect width="800" height="400" fill="#eeecff"/></svg>').toString('base64');
+      else result.slides=slides;
+    }
     if(request.action==='slide')moves.push(request);
     await route.fulfill({json:result});
   });
@@ -43,7 +48,21 @@ async page=>{
     state={id:'deck',index:2,serial:4};await page.evaluate(()=>refresh());
     await page.waitForFunction(()=>document.querySelector('#presentationSlides [role=status]')?.textContent==='2 / 2');
     if(images!==1)throw Error('Slide cues refetched the deck');
+    visuals=[...visuals,{id:'diagram',kind:'Mermaid',at:0,title:'Diagram example'}];revision++;
+    state={id:'diagram',index:1,serial:5,highlight:'node-a',point:'node-b',highlightBox:{ref:'s1-e1',x:.1,y:.2,w:.3,h:.4},pointBox:{ref:'s1-e1',x:.6,y:.2,w:.3,h:.4}};
+    await page.evaluate(()=>refresh());
+    await page.locator('#presentationPaper .media-highlight').waitFor();
+    await page.locator('#presentationPaper .media-point').waitFor();
+    if(await page.locator('#presentationTitle').textContent()!=='Diagram example')throw Error('Standalone cue did not select its visual');
+    state={id:'diagram',index:1,serial:6,highlight:'s1-e1'};await page.evaluate(()=>refresh());
+    await page.waitForFunction(()=>{
+      const image=document.querySelector('#presentationImage').getBoundingClientRect(),mark=document.querySelector('.media-highlight')?.getBoundingClientRect();
+      return image.width>0 && Math.abs(image.width-mark?.width)<1 && !document.querySelector('.media-point');
+    });
+    state={id:'diagram',index:1,serial:7};await page.evaluate(()=>refresh());
+    if(await page.locator('.media-cue').count())throw Error('Standalone clear retained cue marks');
+    if(images!==2)throw Error('Standalone cues refetched the image');
     if(errors.length)throw Error(errors.join('\n'));
-    return 'Slides: native payload, cue serials, manual navigation transport, unchanged polling and hide/show passed';
+    return 'Slides and standalone media: cue boxes, cue serials, manual navigation, unchanged polling and hide/show passed';
   } finally {await context.close();}
 }

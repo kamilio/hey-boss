@@ -457,7 +457,7 @@ struct ConversationView: View {
         let visuals = store.snapshot?.visuals ?? []
         let visual = visuals.first { $0.id == selectedVisual }
             ?? visuals.first { $0.id == store.snapshot?.slideState?.id }
-            ?? visuals.last.flatMap { $0.kind == "Slides" ? nil : $0 }
+            ?? visuals.last.flatMap { store.snapshot?.mediaHidden == true || $0.kind == "Slides" ? nil : $0 }
         return VStack(spacing: 8) {
             if visuals.count > 1 {
                 Menu {

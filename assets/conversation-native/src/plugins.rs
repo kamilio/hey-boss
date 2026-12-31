@@ -114,6 +114,12 @@ async fn shell(cwd: &Path, login: &Path, args: &Value) -> Result<String> {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
+        if exit_code == Some(127) && ["show", "render", "hide"].iter().any(|name| {
+            e.lines().any(|line| line.ends_with(&format!("command not found: {name}"))
+                || line.ends_with(&format!("{name}: command not found")))
+        }) {
+            bail!("{combined}\n{}", include_str!("../../conversation-tools/shell-error.md").trim());
+        }
         ensure!(s.success(), "{s}: {combined}");
         Ok(if combined.is_empty() {
             "Command completed with no output".into()
@@ -238,32 +244,22 @@ impl Plugins<'_> {
                 Ok(json!(serde_json::to_string(&outputs)?))
             }
             "show_media" | "hide_media" => {
-                let mut data = if name == "hide_media" {
+                let data = if name == "hide_media" {
                     json!({})
                 } else {
                     media::prepare(args, self.cwd, self.home, self.resources, self.http).await?
                 };
-                let id = Uuid::new_v4().to_string();
-                data["id"] = json!(id);
-                emit(json!({"ConversationMedia":data.clone()}))?;
-                timeout(Duration::from_secs(15), async {
-                    while let Some(a) = self.acks.recv().await {
-                        if a["id"] == id {
-                            if let Some(e) = a["error"].as_str() {
-                                bail!("{e}");
-                            }
-                            return Ok(());
-                        }
-                    }
-                    bail!("Conversation closed")
-                })
-                .await
-                .context("Desktop did not acknowledge the image")??;
-                match crate::airplay::project(&data, self.home).await {
-                    Ok(Some(status)) => Ok(json!(format!("OK. AirPlay: {status}"))),
-                    Ok(None) => Ok(json!("OK")),
-                    Err(error) => Ok(json!(format!("Shown on screen. AirPlay failed: {error}"))),
+                let ack = self.present(data.clone()).await?;
+                let mut output = match crate::airplay::project(&data, self.home).await {
+                    Ok(Some(status)) => format!("OK. AirPlay: {status}"),
+                    Ok(None) => "OK".to_owned(),
+                    Err(error) => format!("Shown on screen. AirPlay failed: {error}"),
+                };
+                if let Some(snapshot) = ack["output"].as_str().filter(|_| name == "show_media") {
+                    output.push('\n');
+                    output.push_str(snapshot);
                 }
+                Ok(json!(output))
             }
             "inspect_window" => {
                 let target = field(args, "target")?;

@@ -89,6 +89,7 @@ fn airplay_child() {
         let (events, mut output) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let (ack, mut acks) = tokio::sync::mpsc::unbounded_channel();
         let screen_fails = mode == "screen-failure";
+        let selectors = mode == "off";
         let screen = tokio::spawn(async move {
             let event = output.recv().await.unwrap();
             let media = &event["ConversationMedia"];
@@ -96,6 +97,7 @@ fn airplay_child() {
                 assert!(String::from_utf8(STANDARD.decode(encoded).unwrap()).unwrap().contains("<svg"));
             }
             let mut reply = json!({"id":media["id"]});
+            if selectors { reply["output"] = json!("[s1-e1-t1] Input"); }
             if screen_fails { reply["error"] = json!("Screen failed"); }
             ack.send(reply).unwrap();
         });
@@ -106,6 +108,7 @@ fn airplay_child() {
         let result = EVENTS.scope(events, plugins.call(name, &json!({"svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"/>"}))).await;
         screen.await.unwrap();
         if screen_fails { assert!(result.is_err()); }
+        else if selectors { assert_eq!(result.unwrap(), json!("OK\n[s1-e1-t1] Input")); }
         else if mode == "failure" { assert!(result.unwrap().as_str().unwrap().contains("Shown on screen. AirPlay failed: TV disconnected")); }
         else if matches!(mode.as_str(), "on" | "hide") { assert_eq!(result.unwrap(), json!("OK. AirPlay: projecting")); }
         else { assert_eq!(result.unwrap(), json!("OK")); }
