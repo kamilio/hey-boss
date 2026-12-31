@@ -39,8 +39,10 @@ const server=http.createServer((req,res)=>{
         await page.goto(origin);
         // An offscreen WKWebView must resolve without animation frames or image loads.
         const snapshot=await page.evaluate(async slides=>{
+          const requestAnimationFrame=window.requestAnimationFrame;
           window.requestAnimationFrame=()=>0;document.querySelector('#media').hidden=true;
           const result=await media.show({kind:'Slides',id:'deck',title:'Shared slides'},{slides});
+          window.requestAnimationFrame=requestAnimationFrame;
           document.querySelector('#media').hidden=false;media.setActive(true);return result;
         },encode(payload));
         assert.match(snapshot,/Slide 1 of 3\n\[s1-e1\] Shared slides 🌍/);
@@ -158,6 +160,13 @@ const server=http.createServer((req,res)=>{
         assert.equal(await page.locator('.media-point').count(),0);
         await page.evaluate(()=>media.cue({clear:true}));
         assert.equal(await page.locator('.media-cue').count(),0);
+        await page.setViewportSize({width:390,height:844});
+        await page.evaluate(svg=>media.show({kind:'Mermaid',id:'portrait'},{svg}),Buffer.from(tall).toString('base64'));
+        await page.getByRole('button',{name:'Show whole diagram',exact:true}).click();
+        await page.waitForFunction(()=>{
+          const image=document.querySelector('#presentationImage').getBoundingClientRect(),stage=document.querySelector('#presentationStage').getBoundingClientRect();
+          return Math.abs(image.top-stage.top-12)<1 && Math.abs(image.width/image.height-320/600)<.001 && image.bottom<=stage.bottom;
+        });
         assert.deepEqual(errors,[]);
         console.log(name+': snapshots, references, early cues, image regions, zoom, navigation, 4 layouts, SVG security, circuits and cleanup passed');
       } finally {await browser.close();}

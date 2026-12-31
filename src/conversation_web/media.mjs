@@ -77,6 +77,7 @@ window.HeyBossMedia = {
       get('presentationFit').ariaLabel=fit?'Read diagram':'Show whole diagram';
       image.style.width=width*actual+'px';
       image.style.height=height*actual+'px';
+      image.style.alignSelf=visual?.kind==='Mermaid' && height>width && stage.clientHeight>stage.clientWidth?'start':'';
       layoutCues();
     }
     function failed() { get('presentationLoading').hidden=true;get('presentationRetry').hidden=false; }
