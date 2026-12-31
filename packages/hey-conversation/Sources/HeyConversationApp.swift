@@ -119,7 +119,6 @@ struct ConversationView: View {
                                         UnevenRoundedRectangle(bottomTrailingRadius: 28, topTrailingRadius: 28)
                                             .fill(.regularMaterial).ignoresSafeArea(.container, edges: .vertical)
                                     }
-                                    .transaction { $0.animation = nil }
                                     .transition(.move(edge: .leading))
                                     .simultaneousGesture(DragGesture().onEnded {
                                         if $0.translation.width < -60 && abs($0.translation.width) > abs($0.translation.height) { store.showChats = false }
