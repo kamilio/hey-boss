@@ -8,7 +8,7 @@
 .conversation-media .icon-button { width: 44px; height: 44px }
 #presentationFit { padding-inline: 10px; font-size: 12px }
 #presentationStage { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; border-radius: 16px; background: white; color: #20242d }
-#presentationPaper { display: grid; place-items: center; min-width: 100%; min-height: 100%; width: max-content; padding: 16px }
+#presentationPaper { display: grid; place-items: center; min-width: 100%; min-height: 100%; width: max-content; padding: 12px }
 #presentationImage { display: block; max-width: none; flex: none }
 #presentationImage:not([src]) { display: none }
 .conversation-media #presentationRetry { color: #20242d }
@@ -16,3 +16,12 @@
 #presentationCircuit { width: 100% }
 .native-media { margin: 0; padding: 0; height: 100dvh; background: transparent; display: flex }
 .native-media .conversation-media { flex: 1; height: 100%; border-radius: 18px }
+.native-media .conversation-media { border: 0; padding: 0; background: transparent; color: var(--text, #20242d) }
+.native-media .bar { padding: 0 4px 8px; gap: 12px }
+.native-media #presentationKind { display: none }
+.native-media #presentationTitle { font: 600 17px/22px -apple-system, sans-serif; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical }
+.native-media #presentationFit { border: 0; color: #4655b5; font: 500 15px/20px -apple-system, sans-serif; padding: 0 8px }
+@media (prefers-color-scheme: dark) {
+  .native-media .conversation-media { color: #eef0f5 }
+  .native-media #presentationFit { color: #b3bbff }
+}

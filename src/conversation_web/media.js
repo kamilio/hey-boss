@@ -5,21 +5,49 @@ window.HeyBossMedia = {
     root.innerHTML = `<div class="bar"><div><span id="presentationKind"></span><h2 id="presentationTitle"></h2></div><button class="button" id="presentationFit">Fit</button><button class="icon-button" id="hidePresentationMedia" aria-label="Hide media" title="Hide media">×</button></div>
       <div id="presentationStage" tabindex="0" aria-label="Diagram"><div id="presentationPaper"><img id="presentationImage" alt=""><span id="presentationLoading" role="status">Loading media…</span><button class="button" id="presentationRetry" hidden>Media unavailable · retry</button></div></div>`;
     const get=id=>root.querySelector('#'+id), image=get('presentationImage'), stage=get('presentationStage');
-    let visual, fit=true, circuit, active=true, source;
+    let visual, fit=false, circuit, active=true, source, zoom=1;
     function layout() {
       if(!image.naturalWidth || image.hidden || !stage.clientHeight)return;
       const size=visual?.kind==='Mermaid'?1.4:1, width=image.naturalWidth*size, height=image.naturalHeight*size;
-      const scale=Math.max(0,Math.min(1,(stage.clientWidth-32)/width,(stage.clientHeight-32)/height));
-      get('presentationFit').hidden=scale>=.9;
-      image.style.width=width*(fit || scale>=.9?scale:1)+'px';
-      image.style.height=height*(fit || scale>=.9?scale:1)+'px';
+      const scale=Math.max(0,Math.min(1,(stage.clientWidth-24)/width,(stage.clientHeight-24)/height));
+      // A tall diagram opens at reading width instead of shrinking every label to fit its height.
+      const reading=Math.min(1,(stage.clientWidth-24)/width);
+      const actual=(fit?scale:reading)*zoom;
+      get('presentationFit').hidden=false;
+      get('presentationFit').textContent=fit?'Read':'Show all';
+      get('presentationFit').ariaLabel=fit?'Read diagram':'Show whole diagram';
+      image.style.width=width*actual+'px';
+      image.style.height=height*actual+'px';
     }
     function failed() { get('presentationLoading').hidden=true;get('presentationRetry').hidden=false; }
     image.onload=()=>{get('presentationLoading').hidden=true;layout();};
     image.onerror=failed;
     get('presentationFit').onclick=()=>{
-      fit=!fit;get('presentationFit').textContent=fit?'Actual Size':'Fit';layout();stage.scrollTop=stage.scrollLeft=0;
+      fit=!fit;zoom=1;layout();stage.scrollTop=stage.scrollLeft=0;
     };
+    function magnify(factor, x, y) {
+      const oldWidth=image.getBoundingClientRect().width;
+      if(!oldWidth || image.hidden)return;
+      const bounds=stage.getBoundingClientRect(),left=x-bounds.left,top=y-bounds.top;
+      const anchorX=stage.scrollLeft+left,anchorY=stage.scrollTop+top;
+      zoom=Math.min(6,Math.max(1,zoom*factor));layout();
+      const ratio=image.getBoundingClientRect().width/oldWidth;
+      stage.scrollLeft=anchorX*ratio-left;stage.scrollTop=anchorY*ratio-top;
+    }
+    stage.ondblclick=event=>{if(circuit)return;event.preventDefault();magnify(zoom>1?1/zoom:2,event.clientX,event.clientY);};
+    let pinch;
+    stage.addEventListener('touchstart',event=>{
+      if(circuit || event.touches.length!==2)return;
+      pinch=Math.hypot(event.touches[0].clientX-event.touches[1].clientX,event.touches[0].clientY-event.touches[1].clientY);
+    },{passive:true});
+    stage.addEventListener('touchmove',event=>{
+      if(!pinch || event.touches.length!==2)return;
+      event.preventDefault();
+      const [a,b]=event.touches,distance=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);
+      magnify(distance/pinch,(a.clientX+b.clientX)/2,(a.clientY+b.clientY)/2);pinch=distance;
+    },{passive:false});
+    stage.addEventListener('touchend',()=>{pinch=null;},{passive:true});
+    stage.addEventListener('touchcancel',()=>{pinch=null;},{passive:true});
     get('presentationRetry').onclick=()=>{get('presentationRetry').hidden=true;get('presentationLoading').hidden=false;retry?.();};
     get('hidePresentationMedia').hidden=!hide;
     get('hidePresentationMedia').onclick=()=>hide?.();
@@ -33,8 +61,8 @@ window.HeyBossMedia = {
     return {
       show(next, data) {
         if(visual?.id!==next.id) {
-          clear();visual=next;fit=!next.kind || next.kind==='Image' || next.kind==='Mermaid';
-          get('presentationFit').textContent=fit?'Actual Size':'Fit';stage.scrollTop=stage.scrollLeft=0;
+          clear();visual=next;fit=next.kind==='Image';zoom=1;
+          stage.scrollTop=stage.scrollLeft=0;
         }
         get('presentationTitle').textContent=get('presentationTitle').title=next.title || 'Diagram';
         get('presentationKind').textContent=next.kind==='Image'?'IMAGE':(next.kind || 'Media').toUpperCase()+' / DIAGRAM';

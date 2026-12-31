@@ -54,9 +54,9 @@ async (page,fixture={})=>{
         await page.getByRole('button',{name:'Done',exact:true}).click();
       }
       const image=await page.locator('#presentationImage').boundingBox();
-      await page.getByRole('button',{name:'Actual Size',exact:true}).click();
-      await check(()=>$('presentationImage').width===1344 && $('presentationStage').scrollWidth>$('presentationStage').clientWidth,'Actual Size must preserve native Mermaid reading scale and allow panning');
-      await page.getByRole('button',{name:'Fit',exact:true}).click();
+      await page.locator('#presentationImage').dblclick();
+      if((await page.locator('#presentationImage').boundingBox()).width<image.width*1.9)throw Error('Double tap must zoom the diagram for reading');
+      await page.getByRole('button',{name:'Show whole diagram',exact:true}).click();
       await check(()=>$('presentationStage').scrollWidth<=$('presentationStage').clientWidth+1 && $('presentationStage').scrollHeight<=$('presentationStage').clientHeight+1,'Fit must include the entire image');
       if(fixture.screenshots)await page.screenshot({path:fixture.screenshots+'/'+(fixture.browser || 'browser')+'-'+scheme+'-'+name+'-maximized.png'});
       await page.getByRole('button',{name:'Minimize conversation',exact:true}).click();
@@ -114,7 +114,7 @@ async (page,fixture={})=>{
     await page.evaluate(()=>refresh());await page.locator('#presentationRetry').waitFor({state:'visible'});
     failImage=false;await page.locator('#presentationRetry').click();
     await page.waitForFunction(()=>$('presentationImage').naturalWidth>0 && $('presentationTitle').textContent==='Next highlighted step');
-    await check(()=>$('presentationFit').textContent==='Fit','Graphviz should start at actual size');
+    await check(()=>$('presentationFit').textContent==='Show all','Graphviz should start at reading width');
     await page.getByRole('button',{name:'Hide media',exact:true}).click();await page.evaluate(()=>refresh());
     await check(()=>$('presentationMedia').hidden,'Hidden media reappeared on polling');
     await page.getByRole('button',{name:'Minimize conversation',exact:true}).click();
