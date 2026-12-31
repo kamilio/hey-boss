@@ -317,8 +317,9 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]], [try XCTUnwrap(newReceipt["session"]): newReceipt])
         _ = try await fixture(["releaseActions": true, "failAction": true]); await newStop.value
         await store.refresh()
+        try await waitForConversation(store) { UserDefaults.standard.dictionary(forKey: "voiceStops") == nil }
         status = try await fixture()
-        let stops = try XCTUnwrap(status["actionRequests"] as? [[String: String]]).filter { $0["action"] == "stop" && $0["session"] == newReceipt["session"] }
+        let stops = try XCTUnwrap(status["actionRequests"] as? [[String: Any]]).filter { $0["action"] as? String == "stop" && $0["session"] as? String == newReceipt["session"] }
         XCTAssertEqual(stops.count, 2, "The newer stop receipt must survive and retry after its own failed reply")
         XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStops"))
         await store.disconnect()
@@ -364,8 +365,8 @@ final class ProtocolTests: XCTestCase {
         }
         XCTAssertNil(UserDefaults.standard.object(forKey: "voiceStops"))
         let status = try await fixture()
-        let stops = try XCTUnwrap(status["actionRequests"] as? [[String: String]]).filter { $0["action"] == "stop" }
-        XCTAssertEqual(Set(stops.compactMap { $0["session"] }), Set(receipts.keys))
+        let stops = try XCTUnwrap(status["actionRequests"] as? [[String: Any]]).filter { $0["action"] as? String == "stop" }
+        XCTAssertEqual(Set(stops.compactMap { $0["session"] as? String }), Set(receipts.keys))
         XCTAssertEqual(stops.count, 2, "Each recovered receipt is sent once, including the never-ready session.")
     }
     @MainActor func testLegacyStopMigrationKeepsOriginalMacAfterPairingChanges() async throws {
@@ -394,8 +395,8 @@ final class ProtocolTests: XCTestCase {
         }
         XCTAssertEqual(UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]], [oldSession: try XCTUnwrap(receipts[oldSession])])
         let status = try await fixture()
-        let stops = try XCTUnwrap(status["actionRequests"] as? [[String: String]]).filter { $0["action"] == "stop" }
-        XCTAssertEqual(stops.compactMap { $0["session"] }, [currentSession], "A new Mac must never receive the previous Mac's stop.")
+        let stops = try XCTUnwrap(status["actionRequests"] as? [[String: Any]]).filter { $0["action"] as? String == "stop" }
+        XCTAssertEqual(stops.compactMap { $0["session"] as? String }, [currentSession], "A new Mac must never receive the previous Mac's stop.")
         store.transport?.close()
         let relaunched = ConversationStore()
         XCTAssertEqual((UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]])?[oldSession], receipts[oldSession])
