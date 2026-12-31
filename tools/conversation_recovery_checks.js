@@ -138,7 +138,6 @@ async page => {
   await page.getByRole('button',{name:'Open image: Show preview'}).click();
   await page.getByRole('region',{name:'Live conversation'}).waitFor();
   await page.waitForFunction(()=>document.querySelector('#presentationImage').complete && document.querySelector('#presentationImage').naturalWidth>0);
-  await page.getByRole('button',{name:'Actual Size',exact:true}).click();
   if(!await page.evaluate(()=>$('presentationImage').width===$('presentationImage').naturalWidth && $('presentationImage').src.startsWith('data:image/svg+xml')))
     throw Error('Presentation did not preserve the original vector image at reading size');
   await page.locator('#presentationStage').hover();await page.mouse.wheel(200,0);
