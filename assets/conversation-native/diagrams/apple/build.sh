@@ -24,6 +24,7 @@ xcodebuild -create-xcframework \
 
 "$apple/check.sh"
 cp "$apple/ConversationDiagrams.swift" "$apple/README.md" "$sdk/"
+cp "$root/assets/poe-code-LICENSE" "$sdk/"
 mkdir -p "$sdk/Examples"
 cp "$apple/Examples/Render.swift" "$sdk/Examples/"
 rm -f "$apple/.build/ConversationDiagrams.zip"
