@@ -227,8 +227,7 @@ async fn cancelled_execution_preserves_completed_writes_before_reopening() -> Re
         http: &http,
         acks: &mut acks,
     };
-    let args =
-        json!({"command":"echo saved > saved.txt; show","description":"Wait for the viewer."});
+    let args = json!({"command":"echo saved > saved.txt; show; echo continued > cancelled.txt","description":"Wait for the viewer."});
     {
         let run = EVENTS.scope(events, chat.call(&args, &mut tools));
         tokio::pin!(run);
@@ -256,7 +255,7 @@ async fn cancelled_execution_preserves_completed_writes_before_reopening() -> Re
         tokio::task::spawn_blocking(move || ChatBash::open(&state)),
     )
     .await???;
-    let (result, _) = call(&mut chat, "cat saved.txt").await?;
+    let (result, _) = call(&mut chat, "cat saved.txt; test ! -e cancelled.txt").await?;
     assert_eq!(result[0]["text"], "saved\n");
     Ok(())
 }

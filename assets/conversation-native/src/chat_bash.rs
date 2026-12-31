@@ -172,18 +172,25 @@ impl ChatBash {
         refresh_state(self.shell.fs().as_ref(), &ack)?;
         let (requests, mut incoming) =
             channel::unbounded_channel::<(Value, mpsc::SyncSender<Result<Value, String>>)>();
+        let cancel = Cancel(CancellationToken::new());
         let mut shell = self.shell.clone();
         for name in ["show", "hide", "render"] {
             let requests = requests.clone();
+            let token = cancel.0.clone();
             shell.register_command(
                 name,
                 Arc::new(move |ctx| {
                     let request = display_request(ctx).map_err(|e| e.to_string())?;
                     let (reply, response) = mpsc::sync_channel(1);
-                    requests
-                        .send((request, reply))
-                        .map_err(|_| "Conversation closed".to_owned())?;
-                    let ack = response.recv().map_err(|e| e.to_string())??;
+                    requests.send((request, reply)).map_err(|_| {
+                        token.cancel();
+                        "Conversation closed".to_owned()
+                    })?;
+                    let ack = response.recv().map_err(|e| {
+                        // Stop the script before a dropped call can run its next command.
+                        token.cancel();
+                        e.to_string()
+                    })??;
                     refresh_state(ctx.fs, &ack).map_err(|e| e.to_string())?;
                     Ok(CommandResult {
                         stdout: format!("{}\n", ack["output"].as_str().unwrap_or("OK")),
@@ -199,7 +206,6 @@ impl ChatBash {
         let fs = self.fs.clone();
         let path = self.path.clone();
         let lock = self.lock.clone();
-        let cancel = Cancel(CancellationToken::new());
         let token = cancel.0.clone();
         let before: BTreeMap<_, _> = fs
             .export_entries()
