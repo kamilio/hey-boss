@@ -204,6 +204,9 @@ struct ConversationView: View {
         }.defaultScrollAnchor(.center, for: .alignment)
             .defaultScrollAnchor(profileFocused || !store.notice.isEmpty ? .bottom : nil, for: .sizeChanges)
             .scrollPosition($welcomeScrollPosition)
+            .onChange(of: profile.isEmpty) { _, empty in
+                if !empty { welcomeScrollPosition.scrollTo(edge: .bottom) }
+            }
             .onChange(of: store.notice, initial: true) { _, notice in
                 if !notice.isEmpty { welcomeScrollPosition.scrollTo(edge: .bottom) }
             }
