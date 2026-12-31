@@ -744,7 +744,7 @@ private struct VoiceIndicator: View {
     private var capturing: Bool { store.captureRunning && store.snapshot?.muted != true }
     private var title: String {
         if store.playbackRunning { return "Speaking" }
-        if store.voiceOn, store.snapshot?.voice.phase == "thinking" { return "Processing" }
+        if store.voiceOn, ["decoding", "thinking"].contains(store.snapshot?.voice.phase ?? "") { return "Processing" }
         if store.voiceOn, store.snapshot?.voice.phase == "speaking" { return "Preparing reply" }
         if capturing { return store.voiceOn && store.snapshot?.voice.phase == "recording" ? "Recording" : "Listening" }
         return ""
