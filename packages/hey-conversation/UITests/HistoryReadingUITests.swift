@@ -24,16 +24,19 @@ extension ConversationUITests {
 
         scroll.swipeDown()
         XCTAssertTrue(app.buttons["Back to latest"].waitForExistence(timeout: 5))
-        let reading = try XCTUnwrap(app.textViews.allElementsBoundByIndex.first {
-            $0.isHittable && $0.frame.minY >= scroll.frame.minY && $0.frame.maxY <= scroll.frame.maxY
-        })
+        // Appending a message changes accessibility traversal indices. Follow the same visible text.
+        let reading = app.links["A focused conversation"]
+        XCTAssertTrue(reading.isHittable)
+        XCTAssertGreaterThanOrEqual(reading.frame.minY, scroll.frame.minY)
+        XCTAssertLessThanOrEqual(reading.frame.maxY, scroll.frame.maxY)
+        shot("follow-latest-older-reading-before-reply")
         let readingY = reading.frame.minY
         try control(["toolReply": true])
         let reply = app.textViews["The checks are complete."].firstMatch
         XCTAssertTrue(reply.waitForExistence(timeout: 10))
+        shot("follow-latest-older-reading-held")
         XCTAssertEqual(reading.frame.minY, readingY, accuracy: 2, "An arriving message must not move a user reading older content.")
         XCTAssertTrue(app.buttons["Back to latest"].isHittable)
-        shot("follow-latest-older-reading-held")
         app.buttons["Back to latest"].tap()
         let returned = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             reply.isHittable && reply.frame.maxY <= scroll.frame.maxY && !self.app.buttons["Back to latest"].exists
