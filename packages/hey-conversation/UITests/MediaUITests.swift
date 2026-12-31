@@ -3,6 +3,7 @@ import XCTest
 extension ConversationUITests {
     @MainActor func testNativeSlidesNavigationAndCues() throws {
         continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
         _ = try pairFixture()
         defer { app.terminate() }
         try control(["slidesContent": true])
@@ -12,6 +13,7 @@ extension ConversationUITests {
         XCTAssertTrue(position.waitForExistence(timeout: 10))
         XCTAssertEqual(position.label, "1 / 2")
         XCTAssertFalse(app.webViews.firstMatch.exists, "Slide text and layout must render natively.")
+        XCTAssertGreaterThanOrEqual(app.staticTexts["First slide"].frame.height, 24, "Portrait slides must use readable text instead of shrinking a landscape canvas.")
         app.buttons["Next slide"].tap()
         XCTAssertEqual(position.label, "2 / 2")
         shot("slides-native-second")

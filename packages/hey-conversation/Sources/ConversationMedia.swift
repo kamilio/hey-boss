@@ -69,11 +69,14 @@ private struct ConversationSlides: View {
             Text(visual.title).font(.headline).lineLimit(1)
             if let deck, !deck.slides.isEmpty {
                 GeometryReader { geometry in
-                    let scale = min(geometry.size.width / 960, geometry.size.height / max(540, contentHeight))
+                    let width = deck.portraitSlides.contains(index - 1) ? 540 : min(960, max(540, geometry.size.width / max(1, geometry.size.height) * 960))
+                    let height = max(540, geometry.size.height * width / max(1, geometry.size.width))
+                    let scale = min(geometry.size.width / width, geometry.size.height / max(height, contentHeight))
                     VStack(alignment: .leading, spacing: 22) {
                         ForEach(Array(deck.slides[index - 1].enumerated()), id: \.offset) { offset, block in
                             let ref = "s\(index)-e\(offset + 1)"
-                            ConversationSlideBlock(block: block, assets: deck.assets, cover: deck.slides[index - 1].count == 1)
+                            ConversationSlideBlock(block: block, assets: deck.assets, cover: deck.slides[index - 1].count == 1,
+                                                   mediaHeight: max(230, height * (deck.slides[index - 1].count <= 2 ? 0.7 : 0.5)))
                                 .padding(4)
                                 .background(highlight == ref ? Color.indigo.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
                                 .overlay { if highlight == ref { RoundedRectangle(cornerRadius: 8).stroke(Color.indigo.opacity(0.6), lineWidth: 2) } }
@@ -83,7 +86,8 @@ private struct ConversationSlides: View {
                                 .accessibilityIdentifier(ref)
                         }
                     }
-                    .padding(.horizontal, 64).padding(.vertical, 48).frame(width: 960).fixedSize(horizontal: false, vertical: true).frame(minHeight: 540)
+                    .padding(.horizontal, width <= 540 ? 40 : 64).padding(.vertical, 48)
+                    .frame(width: width).fixedSize(horizontal: false, vertical: true).frame(minHeight: height)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
                     .foregroundStyle(Color(red: 23 / 255, green: 34 / 255, blue: 57 / 255))
                     .background(Color(red: 250 / 255, green: 249 / 255, blue: 245 / 255))
@@ -131,6 +135,7 @@ private struct ConversationSlideBlock: View {
     let block: ConversationSlideDeck.Block
     let assets: [String: String]
     let cover: Bool
+    let mediaHeight: CGFloat
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -159,9 +164,9 @@ private struct ConversationSlideBlock: View {
                         ConversationMediaWeb(visual: ConversationVisual(id: path, at: 0, title: part.text, kind: circuit ? "Falstad" : "SVG"),
                                              payload: circuit ? ["falstad": String(decoding: data, as: UTF8.self)] : ["svg": data.base64EncodedString()],
                                              active: scenePhase == .active, retry: {})
-                            .frame(height: 230)
+                            .frame(height: mediaHeight)
                     } else if let image = UIImage(data: data) {
-                        Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 230).accessibilityLabel(part.text)
+                        Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: mediaHeight).accessibilityLabel(part.text)
                     }
                 } else if part.image != nil {
                     Label(part.text.isEmpty ? "Image unavailable" : part.text, systemImage: "photo")
@@ -210,11 +215,27 @@ struct ConversationSlideDeck: Decodable {
     }
     let slides: [[Block]]
     let assets: [String: String]
+    let portraitSlides: Set<Int>
     enum CodingKeys: String, CodingKey { case markdown, assets }
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        assets = try values.decodeIfPresent([String: String].self, forKey: .assets) ?? [:]
-        slides = Self.parse(try values.decode(String.self, forKey: .markdown))
+        let assets = try values.decodeIfPresent([String: String].self, forKey: .assets) ?? [:]
+        let slides = Self.parse(try values.decode(String.self, forKey: .markdown))
+        self.assets = assets; self.slides = slides
+        portraitSlides = Set(slides.indices.filter { index in
+            let paths = slides[index].flatMap(\.parts).compactMap(\.image)
+            guard paths.count == 1, let path = paths.first,
+                  let source = assets[path] ?? assets[path.removingPercentEncoding ?? path] ?? (path.hasPrefix("data:image/") ? path : nil),
+                  let comma = source.firstIndex(of: ","),
+                  let data = source[..<comma].contains(";base64") ? Data(base64Encoded: String(source[source.index(after: comma)...])) : String(source[source.index(after: comma)...]).removingPercentEncoding?.data(using: .utf8) else { return false }
+            if let image = UIImage(data: data) { return image.size.height > image.size.width * 1.2 }
+            guard source.hasPrefix("data:image/svg+xml") else { return false }
+            let svg = String(decoding: data, as: UTF8.self) as NSString
+            let pattern = try! NSRegularExpression(pattern: #"\bviewBox\s*=\s*["']\s*[-\d.eE+]+[,\s]+[-\d.eE+]+[,\s]+([\d.eE+]+)[,\s]+([\d.eE+]+)"#)
+            guard let match = pattern.firstMatch(in: svg as String, range: NSRange(location: 0, length: svg.length)),
+                  let width = Double(svg.substring(with: match.range(at: 1))), let height = Double(svg.substring(with: match.range(at: 2))) else { return false }
+            return width > 0 && height > width * 1.2
+        })
     }
     static func parse(_ markdown: String) -> [[Block]] {
         var slides: [[Block]] = [], blocks: [Block] = [], lines: [String] = []

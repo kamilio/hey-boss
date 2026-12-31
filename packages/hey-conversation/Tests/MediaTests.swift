@@ -20,6 +20,13 @@ final class MediaTests: XCTestCase {
         XCTAssertEqual(deck.slides[1][1].parts.first?.image, "diagram.svg")
     }
 
+    func testPortraitImageChoosesNarrowCanvas() throws {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 900'></svg>"
+        let payload: [String: Any] = ["markdown": "# Portrait\n\n![Tall](tall.svg)\n\n---\n\n# Text", "assets": ["tall.svg": "data:image/svg+xml;base64," + Data(svg.utf8).base64EncodedString()]]
+        let deck = try JSONDecoder().decode(ConversationSlideDeck.self, from: JSONSerialization.data(withJSONObject: payload))
+        XCTAssertEqual(deck.portraitSlides, [0])
+    }
+
     @MainActor func testSlidesCuesArriveWithoutTranscriptRevisionAndDisappearWhenHidden() async throws {
         try await fixture(["reset": true, "slidesContent": true])
         let store = ConversationStore()
