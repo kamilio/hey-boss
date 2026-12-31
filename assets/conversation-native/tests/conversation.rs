@@ -11,7 +11,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UnixListener},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
 };
 fn scratch() -> tempfile::TempDir {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out");
@@ -77,6 +77,256 @@ async fn respond(s: &mut BufReader<tokio::net::TcpStream>, item: Value) -> Resul
     s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await?;
     Ok(())
 }
+#[tokio::test]
+async fn speech_and_shells_stream_in_parallel_once_before_finish_or_failure() -> Result<()> {
+    for model in ["gpt-6.2-sol", "poe/Gemini-4-Neon"] {
+        for failed in [false, true] {
+            let tmp = scratch();
+            let root = tmp.path();
+            fs::write(root.join("AGENTS.md"), "")?;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/v1/responses", listener.local_addr()?);
+            let chat = model == "poe/Gemini-4-Neon";
+            let (heard, ready) = oneshot::channel();
+            let release = root.join("release");
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await?;
+                let mut stream = BufReader::new(socket);
+                let request = read_request(&mut stream).await?;
+                assert!(request["tools"].as_array().unwrap().iter().any(|t| {
+                    if chat {
+                        t["function"]["name"] == "speak"
+                    } else {
+                        t["name"] == "speak"
+                    }
+                }));
+                let mut calls = vec![];
+                for (name, text) in [("one", "checking"), ("two", "still checking")] {
+                    let mut shell = tool(
+                        "shell",
+                        json!({
+                            "command":format!("echo run >> runs-{name}; touch started-{name}; while [ ! -e release ]; do sleep 0.01; done; echo finished-{name}"),
+                            "description":format!("Wait {name}")
+                        }),
+                    );
+                    shell["call_id"] = json!(format!("shell_{name}"));
+                    shell["id"] = json!(format!("shell_item_{name}"));
+                    let mut speak = tool("speak", json!({"text":text}));
+                    speak["call_id"] = json!(format!("speak_{name}"));
+                    speak["id"] = json!(format!("speak_item_{name}"));
+                    calls.extend([shell, speak]);
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await?;
+                for (index, call) in calls.iter().enumerate() {
+                    let arguments = call["arguments"].as_str().unwrap();
+                    let events = if chat {
+                        // The first speak call is incomplete until its second fragment.
+                        let split = if index == 1 {
+                            arguments.len() - 3
+                        } else {
+                            arguments.len()
+                        };
+                        let mut events = vec![
+                            json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                                "index":index,"id":call["call_id"],"function":{"name":call["name"],"arguments":&arguments[..split]}
+                            }]}}]}),
+                        ];
+                        if split < arguments.len() {
+                            events.push(json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                                "index":index,"function":{"arguments":&arguments[split..]}
+                            }]}}]}));
+                        }
+                        events
+                    } else {
+                        let mut added = call.clone();
+                        added["arguments"] = json!("");
+                        vec![
+                            json!({"type":"response.output_item.added","output_index":index,"item":added}),
+                            json!({"type":"response.function_call_arguments.delta","output_index":index,"item_id":call["id"],"delta":arguments}),
+                            json!({"type":"response.function_call_arguments.done","output_index":index,"item_id":call["id"],"arguments":arguments}),
+                            json!({"type":"response.output_item.done","output_index":index,"item":call}),
+                        ]
+                    };
+                    for event in events {
+                        stream
+                            .write_all(format!("data: {event}\r\n\r\n").as_bytes())
+                            .await?;
+                    }
+                }
+                // Both shell processes and both speech events must precede stream completion.
+                ready.await?;
+                let finish = match (chat, failed) {
+                    (true, true) => json!({"error":{"message":"fixture failure"}}),
+                    (true, false) => {
+                        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]})
+                    }
+                    (false, true) => {
+                        json!({"type":"response.failed","response":{"error":{"message":"fixture failure"}}})
+                    }
+                    (false, false) => {
+                        json!({"type":"response.completed","response":{"output":calls}})
+                    }
+                };
+                stream
+                    .write_all(format!("data: {finish}\r\n\r\n").as_bytes())
+                    .await?;
+                if chat && !failed {
+                    stream.write_all(b"data: [DONE]\r\n\r\n").await?;
+                }
+                stream.shutdown().await?;
+                fs::write(release, "")?;
+                if failed {
+                    return Ok::<_, anyhow::Error>(Value::Null);
+                }
+                let (socket, _) = listener.accept().await?;
+                let mut stream = BufReader::new(socket);
+                let request = read_request(&mut stream).await?;
+                if chat {
+                    let finish = json!({"choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}]});
+                    let body = format!("data: {finish}\n\ndata: [DONE]\n\n");
+                    stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
+                } else {
+                    respond(&mut stream, msg("Done.")).await?;
+                }
+                Ok(request)
+            });
+            let (_ack, mut acks) = mpsc::unbounded_channel();
+            let mut plugins = Plugins {
+                delegates: None,
+                focus: None,
+                home: root,
+                cwd: root,
+                login: Path::new("/bin/sh"),
+                resources: root,
+                http: &reqwest::Client::new(),
+                acks: &mut acks,
+            };
+            let state = root.join("session.json");
+            let request = json!({"turn":"Check the task.","model":model});
+            let (events, mut output) = mpsc::unbounded_channel();
+            let run = hey_boss_conversation::EVENTS
+                .scope(events, agent::run(&state, &url, &request, &mut plugins));
+            let observe = async {
+                let mut heard = Some(heard);
+                let mut speeches = 0;
+                let mut shells = 0;
+                let mut events = vec![];
+                while let Some(event) = output.recv().await {
+                    if event.get("Speak").is_some() {
+                        assert!(speeches < 2, "Speech was replayed");
+                        assert_eq!(
+                            event,
+                            json!({"Speak":{"text":["checking", "still checking"][speeches]}})
+                        );
+                        speeches += 1;
+                    }
+                    if event.get("ToolStarted").is_some() {
+                        shells += 1;
+                        assert!(shells <= 2, "Shell was replayed");
+                    }
+                    if heard.is_some() && speeches == 2 && shells == 2 {
+                        while !root.join("started-one").exists()
+                            || !root.join("started-two").exists()
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        assert!(!root.join("release").exists());
+                        heard.take().unwrap().send(()).unwrap();
+                    }
+                    events.push(event);
+                }
+                events
+            };
+            let (result, events) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, observe) })
+                    .await?;
+            if failed {
+                assert!(result.unwrap_err().to_string().contains("fixture failure"));
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| event["TurnCompleted"]["status"] != "Completed")
+                );
+            } else {
+                result?;
+                assert_eq!(events.last().unwrap()["TurnCompleted"]["output"], "Done.");
+            }
+            let next = server.await??;
+            assert_eq!(
+                events.iter().filter(|e| e.get("Speak").is_some()).count(),
+                2
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.get("ToolStarted").is_some())
+                    .count(),
+                2
+            );
+            for name in ["one", "two"] {
+                assert_eq!(
+                    fs::read_to_string(root.join(format!("runs-{name}")))?,
+                    "run\n"
+                );
+            }
+            if !failed {
+                let answer = events
+                    .iter()
+                    .position(|e| e["Message"]["text"] == "Done.")
+                    .unwrap();
+                assert!(
+                    events
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.get("Speak").is_some() || e.get("ToolStarted").is_some())
+                        .all(|(index, _)| index < answer)
+                );
+                let input = if chat {
+                    &next["messages"]
+                } else {
+                    &next["input"]
+                };
+                let replies: Vec<_> = input
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| {
+                        if chat {
+                            item["role"] == "tool"
+                        } else {
+                            item["type"] == "function_call_output"
+                        }
+                    })
+                    .collect();
+                assert_eq!(replies.len(), 4);
+                for (reply, id) in
+                    replies
+                        .iter()
+                        .zip(["shell_one", "speak_one", "shell_two", "speak_two"])
+                {
+                    assert_eq!(reply[if chat { "tool_call_id" } else { "call_id" }], id);
+                }
+                let content = if chat { "content" } else { "output" };
+                assert!(
+                    replies[0][content]
+                        .as_str()
+                        .unwrap()
+                        .contains("finished-one")
+                );
+                assert_eq!(replies[1][content], "Queued");
+                assert!(
+                    replies[2][content]
+                        .as_str()
+                        .unwrap()
+                        .contains("finished-two")
+                );
+                assert_eq!(replies[3][content], "Queued");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn yield_to_user_is_silent_and_the_next_turn_resumes() -> Result<()> {
     let tmp = scratch();
