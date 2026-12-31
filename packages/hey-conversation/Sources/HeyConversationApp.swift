@@ -787,16 +787,16 @@ struct VoiceWaveform: View {
                 Capsule().frame(width: 2, height: heights[index])
             }
         }.frame(width: 54, height: 24).accessibilityHidden(true)
-            .animation(reduceMotion ? nil : .linear(duration: 0.08), value: heights)
+            .animation(reduceMotion ? nil : .linear(duration: 0.032), value: heights)
             .task(id: scenePhase) {
                 heights = Array(repeating: 4, count: 11)
                 guard scenePhase == .active else { return }
                 while !Task.isCancelled {
                     let rms = microphone.level
-                    // Match Hey Talk's −60…−18 dBFS range and 80 ms scrolling history.
+                    // Follow local capture within a frame pair, over the −60…−18 dBFS range.
                     let height = rms > 0 ? 4 + 18 * min(1, max(0, (20 * log10(rms) + 60) / 42)) : 4
                     heights.removeFirst(); heights.append(height)
-                    do { try await Task.sleep(for: .milliseconds(80)) }
+                    do { try await Task.sleep(for: .milliseconds(32)) }
                     catch { return }
                 }
             }
