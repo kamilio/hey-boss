@@ -75,6 +75,8 @@ final class MediaTests: XCTestCase {
         try await fixture(["mediaContent": true])
         await store.refresh()
         await store.select(nil)
+        XCTAssertNil(store.snapshot?.visuals, "Local navigation must remove the previous diagram immediately.")
+        try await waitForConversation(store) { store.snapshot?.chat == store.saved.chat }
         XCTAssertEqual(store.snapshot?.visuals, [], "A new chat must never inherit the previous diagram.")
         await store.disconnect()
     }

@@ -52,6 +52,7 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
         await store.refresh()
         _ = try await fixture(["offline": true])
         await store.refresh()
+        store.busy = true // Keep upload behind the injected disk failure, even if a background poll recovers.
         store.draft = "Deliver this once even if saving its acknowledgement fails."
         await store.send()
         let pending = try XCTUnwrap(store.saved.outbox.first)
@@ -70,7 +71,8 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
             return
         } catch { }
 
-        await store.refresh()
+        store.busy = false
+        try await waitForConversation(store) { store.saved.outbox.isEmpty }
         store.foreground(false); store.transport?.close()
         XCTAssertTrue(store.saved.outbox.isEmpty, "The Mac accepted the pending message before the local write failed.")
         XCTAssertEqual(try Data(contentsOf: SavedConversation.url), original)
@@ -83,7 +85,7 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
         defer { restored.foreground(false); restored.transport?.close() }
         XCTAssertEqual(restored.saved.outbox.map(\.id), [pending.id])
         XCTAssertEqual(restored.draft, draft)
-        await restored.refresh()
+        try await waitForConversation(restored) { restored.saved.outbox.isEmpty }
         status = try await fixture()
         XCTAssertEqual(status["sendAttempts"] as? Int, 2, "Relaunch must reconcile the durable receipt with the Mac.")
         XCTAssertEqual(status["receiptChats"] as? [String: String], [pending.id: pending.chat])
@@ -122,8 +124,11 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
             let text = "Keep this accepted message visible without waiting for the older poll."
             store.draft = text
             await store.send()
+            XCTAssertEqual(store.saved.outbox.first?.text, text)
+            XCTAssertTrue(store.draft.isEmpty)
+            try await waitForConversation(store) { store.saved.outbox.isEmpty }
             status = try await fixture()
-            XCTAssertEqual(status["pendingIdleStates"] as? Int, 1, "The older transcript must still be held when the send finishes.")
+            XCTAssertEqual(status["pendingIdleStates"] as? Int, 1, "The older transcript must still be held after delivery is reconciled.")
             XCTAssertEqual(status["sendAttempts"] as? Int, 1)
             XCTAssertEqual(status["delivered"] as? Int, 1)
             XCTAssertTrue(store.saved.outbox.isEmpty, "The Mac acknowledged the message before its local queued bubble disappeared.")
@@ -159,7 +164,8 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
         _ = try await fixture(["offline": true])
         await store.refresh()
         let texts = ["First offline message.", "Second offline message."]
-        for text in texts { store.draft = text; await store.send() }
+        // Seed the durable offline queue so no send-triggered background refresh overlaps this one poll.
+        store.saved.outbox = texts.map { OutboxMessage(chat: chat, text: $0) }; store.persist()
         let pending = store.saved.outbox.map(\.id)
         XCTAssertEqual(pending.count, 2)
         let draft = "This draft must not join the recovered queue."
@@ -201,6 +207,7 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
             XCTAssertEqual(store.snapshot?.muted, true)
             let text = "Accept this text while the same session's mute is pending."
             store.draft = text; await store.send()
+            try await waitForConversation(store) { store.saved.outbox.isEmpty }
             XCTAssertTrue(store.saved.outbox.isEmpty)
             XCTAssertEqual(store.messages.filter { $0.speaker == "You" && $0.text == text }.count, 1)
 
@@ -226,6 +233,7 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
             await store.refresh()
             store.draft = "Keep voice ownership while changing this queue."
             await store.send()
+            try await waitForConversation(store) { store.saved.outbox.isEmpty && store.snapshot?.queue?.isEmpty == false }
             let queued = try XCTUnwrap(store.snapshot?.queue?.first)
             let chat = try XCTUnwrap(store.saved.chat)
             _ = try await fixture(["longApproval": true, "longHistory": true])
@@ -269,7 +277,7 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
         }
     }
 
-    @MainActor func testSendCompletionCannotTakeOwnershipFromPendingChatOpenOrRepair() async throws {
+    @MainActor func testSendAcknowledgementCannotTakeOwnershipFromNewerSelectionOrRepair() async throws {
         for repair in [false, true] {
             _ = try await fixture(["reset": true])
             let profile = try await fixtureProfile()
@@ -281,19 +289,22 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
             let first = try XCTUnwrap(store.saved.chat)
             await store.select(nil)
             let second = try XCTUnwrap(store.saved.chat)
+            try await waitForConversation(store) { store.snapshot?.chat == second }
             let secondDraft = "Keep the second chat's draft when the first send finishes."
             store.draft = secondDraft; store.persist()
             await store.select(first)
+            try await waitForConversation(store) { store.snapshot?.chat == first }
             let original = store.transport
             let text = "Finish this send while a newer operation owns the conversation."
             store.draft = text
-            var delays = ["holdSend": true]
-            delays[repair ? "verifyDelay" : "deferLifecycle"] = true
-            _ = try await fixture(delays)
-            var sendFinished = false
-            let sending = Task { await store.send(); sendFinished = true }
+            _ = try await fixture(["holdSend": true, "verifyDelay": repair])
+            let started = ContinuousClock.now
+            await store.send()
+            XCTAssertLessThan(started.duration(to: .now), .milliseconds(50))
+            XCTAssertTrue(store.draft.isEmpty)
+            let receipt = try XCTUnwrap(store.saved.outbox.first)
             var transition: Task<Void, Never>?
-            defer { sending.cancel(); transition?.cancel() }
+            defer { transition?.cancel() }
             do {
                 var status = try await fixture()
                 var deadline = ContinuousClock.now.advanced(by: .seconds(3))
@@ -304,47 +315,54 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
                 XCTAssertEqual((status["pendingActions"] as? [[String: Any]])?.first?["action"] as? String, "send")
                 let firstDraft = "A newer draft in the first chat stays separate from its accepted send."
                 store.draft = firstDraft; store.persist()
+                if !repair { _ = try await fixture(["deferIdleState": true]) }
                 transition = Task {
                     if repair { await store.connect(profile) }
                     else { await store.select(second) }
                 }
                 deadline = ContinuousClock.now.advanced(by: .seconds(3))
                 func transitionIsHeld(_ value: [String: Any]) -> Bool {
-                    if repair { return value["verifyingStates"] as? Int == 1 }
-                    return (value["pendingActions"] as? [[String: Any]])?.contains { $0["action"] as? String == "open" } == true
+                    repair ? value["verifyingStates"] as? Int == 1 : value["pendingIdleStates"] as? Int == 1
                 }
                 while !transitionIsHeld(status), ContinuousClock.now < deadline {
                     try await Task.sleep(for: .milliseconds(10)); status = try await fixture()
                 }
                 XCTAssertTrue(transitionIsHeld(status))
-                XCTAssertTrue(store.busy)
-                XCTAssertFalse(sendFinished, "The test must overlap the newer operation with the held send reply.")
-                _ = try await fixture(["deferIdleState": true, "releaseAction": true, "holdSend": false])
-                deadline = ContinuousClock.now.advanced(by: .seconds(3))
-                while !sendFinished && status["pendingIdleStates"] as? Int != 1, ContinuousClock.now < deadline {
-                    try await Task.sleep(for: .milliseconds(10)); status = try await fixture()
-                }
-                XCTAssertTrue(sendFinished || status["pendingIdleStates"] as? Int == 1,
-                              "Wait until the send finishes or its follow-up state is captured.")
-                XCTAssertTrue(store.saved.outbox.isEmpty)
-                XCTAssertTrue(store.busy, "Finishing the older send must not unlock the newer operation.")
+                XCTAssertEqual(store.busy, repair, "Only explicit re-pairing owns a remote busy operation.")
+                XCTAssertEqual(store.saved.chat, repair ? first : second)
+                XCTAssertEqual(store.draft, repair ? firstDraft : secondDraft)
+                XCTAssertEqual(store.saved.outbox.first?.id, receipt.id, "A held server reply keeps the durable receipt even though send completed locally.")
 
-                var release = ["deferIdleState": false]
-                release[repair ? "releaseVerifyingStates" : "releaseActions"] = true
-                _ = try await fixture(release)
+                status = try await fixture(["releaseAction": true, "holdSend": false])
+                XCTAssertFalse((status["pendingActions"] as? [[String: Any]])?.contains { $0["action"] as? String == "send" } ?? true)
+                if repair {
+                    // Wait for the old ACK to be consumed while verification remains held.
+                    try await waitForConversation(store) { store.saved.outbox.isEmpty }
+                    XCTAssertTrue(store.busy, "The send ACK must not unlock pending re-pairing.")
+                    XCTAssertTrue(store.transport === original)
+                    _ = try await fixture(["releaseVerifyingStates": true])
+                } else {
+                    XCTAssertEqual(store.saved.chat, second)
+                    XCTAssertEqual(store.draft, secondDraft)
+                    XCTAssertFalse(store.busy)
+                    _ = try await fixture(["releaseIdleState": true])
+                }
                 await transition?.value
                 let selected = repair ? first : second
                 let draft = repair ? firstDraft : secondDraft
+                try await waitForConversation(store) { store.snapshot?.chat == selected && !store.busy }
                 XCTAssertEqual(store.saved.chat, selected)
-                XCTAssertEqual(store.snapshot?.chat, selected, "The newer operation must obtain its own state despite the older send.")
                 XCTAssertEqual(store.draft, draft)
-                if repair { XCTAssertFalse(store.transport === original, "A send acknowledgement must not invalidate verified re-pairing.") }
-
-                _ = try await fixture(["releaseIdleState": true])
-                await sending.value
-                store.foreground(false)
-                XCTAssertEqual(store.saved.chat, selected, "The old send's state must not reverse the completed operation.")
-                XCTAssertEqual(store.snapshot?.chat, selected)
+                if repair { XCTAssertFalse(store.transport === original, "An old send must not invalidate verified re-pairing.") }
+                else {
+                    // Reconcile the old chat's receipt only after its replacement transcript is visible.
+                    await store.select(first)
+                    try await waitForConversation(store) { store.snapshot?.chat == first && store.saved.outbox.isEmpty }
+                    XCTAssertEqual(store.messages.filter { $0.phoneID == receipt.id }.count, 1)
+                    await store.select(second)
+                    try await waitForConversation(store) { store.snapshot?.chat == second }
+                }
+                XCTAssertEqual(store.saved.chat, selected, "The old send must not reverse completed navigation.")
                 XCTAssertEqual(store.draft, draft)
                 XCTAssertEqual(store.saved.drafts[first], firstDraft)
                 XCTAssertEqual(store.saved.drafts[second], secondDraft)
@@ -355,8 +373,7 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
                 XCTAssertEqual(status["delivered"] as? Int, 1)
             } catch {
                 _ = try? await fixture(["releaseIdleState": true, "releaseActions": true, "releaseVerifyingStates": true])
-                sending.cancel(); transition?.cancel()
-                await sending.value; await transition?.value
+                transition?.cancel(); await transition?.value
                 throw error
             }
         }
@@ -372,6 +389,7 @@ final class QueueRecoveryBoundaryTests: XCTestCase {
             await store.refresh()
             let text = "Keep the queue mutation newer than the held state reply."
             store.draft = text; await store.send()
+            try await waitForConversation(store) { store.saved.outbox.isEmpty && store.snapshot?.queue?.isEmpty == false }
             let queued = try XCTUnwrap(store.snapshot?.queue?.first)
             let chat = try XCTUnwrap(store.saved.chat)
             store.draft = "A separate draft must survive the old response."
