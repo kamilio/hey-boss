@@ -1032,7 +1032,7 @@ $('unlockVoice').onkeyup=()=>{if(Number($('unlockVoice').value)>=95)$('pocketLoc
 $('pocketLock').oncancel=e=>e.preventDefault();
 let presentationChat, presentationMedia, presentationLatest, presentationWord='';
 let presentationSlideState, presentationSlideSerial;
-let presentationMediaVersion=0, presentationSlidesReady=false;
+let presentationMediaVersion=0;
 const presentationView=window.HeyBossMedia.mount($('presentationMedia'), {
   retry:()=>void presentationMedia?.loadImage?.(),
   hide:()=>{selectPresentationMedia(null);$('maximize').focus({preventScroll:true});}
@@ -1082,19 +1082,19 @@ async function displayPresentationSlides(card) {
   const version=presentationMediaVersion;
   try {
     await presentationView.show(card.visual,{slides:card.slidesSource});
-    if(presentationMedia===card && version===presentationMediaVersion){presentationSlidesReady=true;cuePresentationSlides(snapshot?.slideState);}
+    if(presentationMedia===card && version===presentationMediaVersion)cuePresentationSlides(snapshot?.slideState);
   } catch {
     if(presentationMedia===card && version===presentationMediaVersion)presentationView.failed();
   }
 }
 function cuePresentationSlides(state) {
-  if(!state || state.id!==presentationMedia?.visual.id || !presentationSlidesReady || presentationSlideSerial===state.serial)return;
-  presentationView.cue({index:state.index,clear:true,highlight:state.highlight,point:state.point});
+  if(!state || state.id!==presentationMedia?.visual.id || presentationSlideSerial===state.serial)return;
+  presentationView.cue({index:state.index,clear:true,highlight:state.highlight,point:state.point,highlightBox:state.highlightBox,pointBox:state.pointBox});
   presentationSlideSerial=state.serial;
 }
 function selectPresentationMedia(card) {
   presentationView.clear();presentationMedia=card;$('presentationMedia').hidden=!card;
-  presentationSlideSerial=undefined;presentationSlidesReady=false;presentationMediaVersion++;
+  presentationSlideSerial=undefined;presentationMediaVersion++;
   if(!card)return;
   presentationView.show(card.visual);
   if(card.slidesSource!=null){void displayPresentationSlides(card);return;}

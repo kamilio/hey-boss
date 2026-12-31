@@ -46,6 +46,7 @@ window.HeyBossMedia = {
       <div id="presentationStage" tabindex="0" aria-label="Diagram"><div id="presentationPaper"><img id="presentationImage" alt=""><span id="presentationLoading" role="status" aria-label="Loading media"></span><button class="button" id="presentationRetry" hidden>Media unavailable · retry</button></div></div>`;
     const get=id=>root.querySelector('#'+id), image=get('presentationImage'), stage=get('presentationStage');
     let visual, fit=false, circuit, active=true, source, dimensions, zoom=1, deck;
+    let cues={}, boxes=[];
     function layout() {
       if(deck) {
         const viewport=deck.host.querySelector('.slide-viewport');
@@ -62,8 +63,9 @@ window.HeyBossMedia = {
         deck.canvas.style.transform=`translate(-50%, -50%) scale(${Math.max(0,scale)})`;
         const content=deck.pages[deck.index-1]?.firstElementChild;
         if(content)content.style.transform=`translateY(-50%) scale(${Math.min(1,(height-84)/(content.offsetHeight || height))})`;
-        return;
+        layoutCues();return;
       }
+      if(circuit){layoutCues();return;}
       if(!image.naturalWidth || image.hidden || !stage.clientHeight)return;
       const size=visual?.kind==='Mermaid'?1.4:1, width=(dimensions?.width || image.naturalWidth)*size, height=(dimensions?.height || image.naturalHeight)*size;
       const scale=Math.max(0,Math.min(1,(stage.clientWidth-24)/width,(stage.clientHeight-24)/height));
@@ -75,6 +77,7 @@ window.HeyBossMedia = {
       get('presentationFit').ariaLabel=fit?'Read diagram':'Show whole diagram';
       image.style.width=width*actual+'px';
       image.style.height=height*actual+'px';
+      layoutCues();
     }
     function failed() { get('presentationLoading').hidden=true;get('presentationRetry').hidden=false; }
     function readingOrigin() {
@@ -116,8 +119,51 @@ window.HeyBossMedia = {
     get('hidePresentationMedia').hidden=!hide;
     get('hidePresentationMedia').onclick=()=>hide?.();
     const observer=new ResizeObserver(layout);observer.observe(stage);
+    function layoutCues() {
+      for(const {element,target,box} of boxes) {
+        const bounds=target.getBoundingClientRect(),parent=element.parentElement,parentBounds=parent.getBoundingClientRect();
+        element.hidden=!bounds.width || !bounds.height || (target.tagName==='IMG' && !target.naturalWidth);
+        if(element.hidden)continue;
+        const scaleX=parentBounds.width/parent.offsetWidth,scaleY=parentBounds.height/parent.offsetHeight;
+        let width=bounds.width/scaleX,height=bounds.height/scaleY;
+        let left=(bounds.left-parentBounds.left)/scaleX-parent.clientLeft,top=(bounds.top-parentBounds.top)/scaleY-parent.clientTop;
+        // A slide image can fill its block while object-fit letterboxes the drawing.
+        if(target.tagName==='IMG' && getComputedStyle(target).objectFit==='contain') {
+          const scale=Math.min(width/target.naturalWidth,height/target.naturalHeight);
+          const drawnWidth=target.naturalWidth*scale,drawnHeight=target.naturalHeight*scale;
+          left+=(width-drawnWidth)/2;top+=(height-drawnHeight)/2;width=drawnWidth;height=drawnHeight;
+        }
+        element.style.left=left+(box?.x || 0)*width+'px';element.style.top=top+(box?.y || 0)*height+'px';
+        element.style.width=(box?.w ?? 1)*width+'px';element.style.height=(box?.h ?? 1)*height+'px';
+      }
+    }
+    function renderCues() {
+      for(const element of root.querySelectorAll('.slide-highlight,.slide-point'))element.classList.remove('slide-highlight','slide-point');
+      for(const {element} of boxes)element.remove();boxes=[];
+      const marks=new Map();
+      if(circuit)marks.set(circuit,{highlight:null,point:null});
+      for(const preview of deck?.circuits || [])marks.set(preview.instance,{highlight:null,point:null});
+      for(const name of ['highlight','point']) {
+        const box=cues[name+'Box'],ref=box?.ref || cues[name];
+        const block=deck?deck.refs.get(ref):ref==='s1-e1'?(circuit?get('presentationCircuit'):image):null;
+        if(!block || (deck && block.closest('.slide-page')!==deck.pages[deck.index-1]))continue;
+        if(box && Number.isInteger(box.component)) {
+          const instance=deck?deck.circuits.find(preview=>block.contains(preview.element))?.instance:circuit;
+          if(instance)marks.get(instance)[name]=box.component;
+          continue;
+        }
+        if(deck && !box){block.classList.add('slide-'+name);continue;}
+        const target=block.tagName==='IMG'?block:block.querySelector('img') || (!deck && circuit && !box?block:null);
+        if(!target)continue;
+        if(box && !['x','y','w','h'].every(key=>Number.isFinite(box[key])))continue;
+        const element=document.createElement('span');element.className='media-cue media-'+name;element.setAttribute('aria-hidden','true');
+        (deck || circuit?block:get('presentationPaper')).append(element);boxes.push({element,target,box});
+      }
+      for(const [instance,mark] of marks)instance.mark(mark);
+      layoutCues();
+    }
     function clearCues() {
-      for(const element of deck?.host.querySelectorAll('.slide-highlight,.slide-point') || [])element.classList.remove('slide-highlight','slide-point');
+      cues={};renderCues();
     }
     function navigate(index,manual=false) {
       if(!deck || !Number.isInteger(index) || index<1 || index>deck.pages.length || index===deck.index)return;
@@ -129,17 +175,16 @@ window.HeyBossMedia = {
       layout();
       if(manual)window.dispatchEvent(new CustomEvent('slidechange',{detail:{index}}));
     }
-    function cue({index,highlight,point,clear:reset}={}) {
-      if(!deck)return;
-      const target=deck.refs.get(highlight) || deck.refs.get(point);
-      navigate(index??(target?Number(target.dataset.slideRef.match(/^s(\d+)/)[1]):deck.index));
-      if(reset)clearCues();
-      for(const [ref,className] of [[highlight,'slide-highlight'],[point,'slide-point']]) {
-        if(ref===undefined)continue;
-        for(const element of deck.host.querySelectorAll('.'+className))element.classList.remove(className);
-        const element=deck.refs.get(ref);
-        if(element && element.closest('.slide-page')===deck.pages[deck.index-1])element.classList.add(className);
+    function cue({index,highlight,point,highlightBox,pointBox,clear:reset}={}) {
+      const ref=highlightBox?.ref || pointBox?.ref || highlight || point;
+      const next=index??(ref?Number(ref.match(/^s(\d+)/)?.[1]):deck?.index);
+      navigate(next);
+      if(reset)cues={};
+      cues.index=next;
+      for(const [name,value,box] of [['highlight',highlight,highlightBox],['point',point,pointBox]]) {
+        if(value!==undefined || box!==undefined){cues[name]=value;cues[name+'Box']=box;}
       }
+      renderCues();
     }
     stage.addEventListener('keydown',event=>{
       if(!deck || !active || event.altKey || event.ctrlKey || event.metaKey || event.target.closest('button,input,textarea,select,.slide-circuit'))return;
@@ -148,7 +193,7 @@ window.HeyBossMedia = {
     });
     async function showSlides(encoded) {
       if(deck && source===encoded)return deck.ready;
-      clear();
+      clear(true);
       const payload=JSON.parse(decode(encoded));
       if(typeof payload.markdown!=='string')throw Error('Slides need Markdown');
       const sources=slideSources(payload.markdown);
@@ -204,7 +249,7 @@ window.HeyBossMedia = {
       for(const page of pages)observer.observe(page.firstElementChild);
       for(const image of host.querySelectorAll('img'))image.onload=layout;
       current.previous.onclick=()=>navigate(current.index-1,true);current.next.onclick=()=>navigate(current.index+1,true);
-      navigate(1);layout();
+      const pending=cues;navigate(pending.index || 1);cues=pending;renderCues();layout();
       const text=snapshot.join('\n').trim();
       current.ready=(async()=>{
         if(host.querySelector('.slide-circuit')) {
@@ -213,16 +258,18 @@ window.HeyBossMedia = {
           pages.forEach((page,i)=>{
             for(const element of page.querySelectorAll('.slide-circuit')) {
               const instance=window.HeyBossCircuits.mount(element,embeds[Number(element.dataset.circuit)]);
-              instance.setActive(active && current.index===i+1);current.circuits.push({instance,index:i+1});
+              instance.setActive(active && current.index===i+1);current.circuits.push({instance,element,index:i+1});
             }
           });
-          layout();
+          renderCues();layout();
         }
         return text;
       })();
       return current.ready;
     }
-    function clear() {
+    function clear(keepCues=false) {
+      if(!keepCues)cues={};
+      for(const {element} of boxes)element.remove();boxes=[];
       for(const preview of deck?.circuits || [])preview.instance.dispose();
       for(const page of deck?.pages || [])observer.unobserve(page.firstElementChild);
       deck?.host.remove();deck=null;stage.classList.remove('has-slides');stage.ariaLabel='Diagram';
@@ -247,9 +294,12 @@ window.HeyBossMedia = {
           try{return await showSlides(data.slides);}catch(error){if(!deck || source===data.slides){clear();failed();}throw error;}
         } else if(data.falstad!=null) {
           if(source===data.falstad)return;
-          clear();image.hidden=true;get('presentationPaper').hidden=true;
+          clear(true);image.hidden=true;get('presentationPaper').hidden=true;
           const host=document.createElement('div');host.id='presentationCircuit';stage.append(host);
-          circuit=window.HeyBossCircuits.mount(host,data.falstad);circuit.setActive(active);source=data.falstad;
+          source=data.falstad;
+          await loadCircuits();
+          if(source!==data.falstad || get('presentationCircuit')!==host)return;
+          circuit=window.HeyBossCircuits.mount(host,data.falstad);circuit.setActive(active);renderCues();
         } else {
           const url=data.src || (data.svg?'data:image/svg+xml;base64,'+data.svg:data.png?'data:image/png;base64,'+data.png:null);
           if(!url){failed();return;}
