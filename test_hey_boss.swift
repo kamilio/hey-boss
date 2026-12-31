@@ -8490,6 +8490,36 @@ func auditSlideNarration(_ path: String) throws {
     let position = try phone(restored)["slideState"] as! [String:Any]
     precondition(position["index"] as? Int == 2 && position["highlight"] as? String == "s2-e2")
     restored.event(["ConversationMedia":["action":"hide","id":"hide"]])
-    precondition(try! phone(restored)["slideState"] == nil)
+    let hidden = try phone(restored)
+    precondition(hidden["slideState"] == nil && hidden["mediaHidden"] as? Bool == true)
+    // A cue can address an object inside an embed without selecting the entire slide block.
+    let drawing = #"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100" viewBox="0 0 200 100"><rect aria-label="Buffer" x="40" y="20" width="60" height="30"/></svg>"#
+    let embedded = try JSONSerialization.data(withJSONObject:[
+        "markdown":"# Buffering\n\n![Queue](queue.svg)",
+        "assets":["queue.svg":"data:image/svg+xml;base64," + Data(drawing.utf8).base64EncodedString()]
+    ] as [String:Any])
+    var diagram: [String:Any] = ["kind":"Slides","id":"embedded","title":"queue.md","data":embedded.base64EncodedString()]
+    diagram["targets"] = ConversationSlideView.targets(diagram)
+    restored.event(["ConversationMedia":diagram])
+    precondition(restored.slideContext.contains("[s1-e2-t1] Buffer"))
+    restored.event(["Message":["text":#"<highlight target="s1-e2-t1"/>Queue."#]])
+    let marked = try phone(restored)["slideState"] as! [String:Any]
+    let box = marked["highlightBox"] as! [String:Any]
+    precondition(box["ref"] as? String == "s1-e2" && box["x"] as? Double == 0.2)
+    let again = VoiceConversation(cli:restored.cli, saveURL:library)
+    let recovered = try phone(again)["slideState"] as! [String:Any]
+    precondition((recovered["highlightBox"] as? [String:Any])?["ref"] as? String == "s1-e2")
+    diagram = ["kind":"SVG","id":"standalone","title":"queue.svg","data":Data(drawing.utf8).base64EncodedString()]
+    again.event(["ConversationMedia":diagram])
+    precondition(again.slideContext.contains("[s1-e1-t1] Buffer"))
+    again.event(["Message":["text":#"<point target="s1-e1-t1"/>Here."#]])
+    let pointed = try phone(again)["slideState"] as! [String:Any]
+    precondition((pointed["pointBox"] as? [String:Any])?["ref"] as? String == "s1-e1")
+    again.event(["Message":["text":"<clear/>"]])
+    precondition((try! phone(again)["slideState"] as! [String:Any])["pointBox"] == nil)
+    let circuit = circuitTargets("$ 1 5e-6 10 50 5 50\nr 64 64 160 64 0 1000\nc 160 64 160 128 0 1e-6 0")
+    precondition(circuit.count == 2 && circuit[0]["component"] as? Int == 0)
+    precondition(circuit[1]["label"] as? String == "Capacitor 1 (1e-6 F)")
+    print("PASS visual selectors, embedded highlights, restore, standalone points, clear and circuit IDs")
     print("PASS private slide preview, manual navigation, generated attachments, reload and hide")
 }

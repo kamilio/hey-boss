@@ -436,7 +436,7 @@ struct ConversationView: View {
         let visuals = store.snapshot?.visuals ?? []
         let visual = visuals.first { $0.id == selectedVisual }
             ?? visuals.first { $0.id == store.snapshot?.slideState?.id }
-            ?? visuals.last.flatMap { $0.kind == "Slides" ? nil : $0 }
+            ?? visuals.last.flatMap { store.snapshot?.mediaHidden == true || $0.kind == "Slides" ? nil : $0 }
         let reply = store.messages.last?.speaker == "You" ? nil : store.messages.last(where: { $0.speaker == "Hey Boss" || $0.speaker == "Codex" })?.text
         let start = store.messages.last(where: { $0.speaker == "You" }).map { $0.id + 1 } ?? store.snapshot?.start ?? 0
         let tools = (store.snapshot?.tools ?? []).filter { $0.at >= start }

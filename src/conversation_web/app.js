@@ -1117,7 +1117,7 @@ function updatePresentation(s) {
   }
   const latest=$('messages').querySelector('.visual-card:last-of-type');
   if(latest?.key!==presentationLatest) {
-    presentationLatest=latest?.key;selectPresentationMedia(latest?.visual.kind==='Slides' && !s.slideState?null:latest);
+    presentationLatest=latest?.key;selectPresentationMedia((s.mediaHidden || latest?.visual.kind==='Slides') && !s.slideState?null:latest);
   }
   if(s.slideState?.id!==presentationSlideState?.id || s.slideState?.serial!==presentationSlideState?.serial) {
     if(s.slideState) {
