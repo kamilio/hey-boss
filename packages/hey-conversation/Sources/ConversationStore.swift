@@ -749,9 +749,7 @@ final class ConversationStore {
     }
     func friendly(_ error: Error) -> String {
         if retryableTransportError(error) { return "Couldn’t reach your Mac. Check that it’s awake and try again." }
-        if let failure = error as? ConversationError {
-            return failure.retryable ? "Couldn’t reach your Mac. Try again when connected." : failure.message
-        }
+        if let failure = error as? ConversationError { return failure.message }
         if error is DecodingError { return "Your Mac’s reply couldn’t be read. Try again." }
         let ns = error as NSError
         if ns.domain == NSURLErrorDomain {
