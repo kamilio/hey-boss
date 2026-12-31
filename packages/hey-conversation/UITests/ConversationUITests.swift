@@ -445,7 +445,16 @@ final class ConversationUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Resume queued messages"].waitForExistence(timeout: 10))
         app.buttons["startVoice"].tap()
         XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 15))
-        try control(["replyControls": true])
+        try control(["decoding": true])
+        let processing = app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Processing")).firstMatch
+        XCTAssertTrue(processing.waitForExistence(timeout: 10), "Speech decoding must not be reported as listening.")
+        app.buttons["Mute microphone"].tap()
+        XCTAssertTrue(app.buttons["Unmute microphone"].waitForExistence(timeout: 1))
+        XCTAssertTrue(processing.exists, "Mute must retain useful processing feedback.")
+        XCTAssertFalse(app.staticTexts["Muted"].exists)
+        shot("03-processing-while-muted")
+        app.buttons["Unmute microphone"].tap()
+        try control(["decoding": false, "replyControls": true])
         XCTAssertTrue(app.buttons["Stop reply"].waitForExistence(timeout: 10))
         shot("03-speaking-with-queue")
         for name in ["Pause reply", "Resume reply", "Speak now", "Reply controls"] {
