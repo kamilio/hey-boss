@@ -88,13 +88,12 @@ final class VoiceLifecycleTests: XCTestCase {
                 }
                 XCTAssertFalse(store.microphoneMuted, "Unmute captures immediately while awaiting confirmation.")
                 XCTAssertGreaterThan(microphone.queuedBytes, 0)
-                let accepted = status["inputAccepted"] as? Int
                 let first = try microphone.take()
                 XCTAssertFalse(first.0.isEmpty)
                 _ = try await fixture(["releaseActions": true])
                 await unmuting.value
                 status = try await fixture()
-                XCTAssertEqual(status["inputAccepted"] as? Int, accepted, "Rejected unmute must never flush PCM into the muted server's discard path.")
+                XCTAssertLessThan(status["inputAccepted"] as? Int ?? 0, first.1, "Rejected unmute must never flush PCM into the muted server's discard path.")
                 XCTAssertFalse(store.voiceOn)
                 XCTAssertFalse(store.captureRunning)
                 XCTAssertEqual(store.notice, "Your Mac couldn’t unmute the microphone. Start voice again.")
@@ -133,12 +132,11 @@ final class VoiceLifecycleTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(10)); status = try await fixture()
             }
             XCTAssertEqual((status["pendingActions"] as? [Any])?.count, 1)
-            let accepted = status["inputAccepted"] as? Int
             let first = try microphone.take()
             XCTAssertFalse(first.0.isEmpty)
             try await Task.sleep(for: .milliseconds(100))
             status = try await fixture()
-            XCTAssertEqual(status["inputAccepted"] as? Int, accepted)
+            XCTAssertLessThan(status["inputAccepted"] as? Int ?? 0, first.1, "Earlier in-flight capture may settle, but these new words must remain local.")
             XCTAssertEqual(try microphone.take().0, first.0)
             _ = try await fixture(["releaseActions": true])
             await toggling.value
