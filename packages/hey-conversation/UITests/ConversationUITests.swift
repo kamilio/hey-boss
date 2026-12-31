@@ -2,35 +2,65 @@ import XCTest
 import UIKit
 
 final class ConversationUITests: XCTestCase {
+    @MainActor func testVoiceCaptureControlsDuringPendingStart() throws {
+        continueAfterFailure = false
+        _ = try pairFixture()
+        defer { try? control(["pendingStart": false]); app.terminate() }
+        try control(["pendingStart": true])
+        app.buttons["startVoice"].tap()
+        XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["Mute microphone"].isEnabled)
+        let status = app.descendants(matching: .any).matching(identifier: "voiceTitle")
+        XCTAssertTrue(status.matching(NSPredicate(format: "label == %@", "Listening")).firstMatch.waitForExistence(timeout: 5), "Local capture must appear while the server start is held.")
+        XCTAssertEqual(app.buttons.matching(identifier: "muteVoice").count, 1)
+        XCTAssertEqual(app.buttons.matching(identifier: "endVoice").count, 1)
+        XCTAssertFalse(app.staticTexts["Connecting…"].exists)
+        XCTAssertFalse(app.staticTexts["Reconnecting"].exists)
+        XCTAssertFalse(app.activityIndicators.firstMatch.exists)
+        shot("pending-voice-capturing")
+        app.buttons["Mute microphone"].tap()
+        XCTAssertTrue(app.buttons["Unmute microphone"].waitForExistence(timeout: 1))
+        XCTAssertFalse(app.staticTexts["Muted"].exists)
+        XCTAssertFalse(status.firstMatch.exists, "Intentional mute has one control and no duplicate idle status.")
+        shot("pending-voice-muted")
+        app.buttons["Unmute microphone"].tap()
+        XCTAssertTrue(status.matching(NSPredicate(format: "label == %@", "Listening")).firstMatch.waitForExistence(timeout: 1))
+        app.buttons["endVoice"].tap()
+        XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 1), "End must finish locally while the server start is held.")
+        XCTAssertFalse(status.firstMatch.exists)
+        shot("pending-voice-ended")
+        try control(["pendingStart": false])
+        XCTAssertFalse(app.buttons["endVoice"].exists)
+    }
+
     @MainActor func testToolCallsDuringVoiceFlow() throws {
         continueAfterFailure = false
         _ = try pairFixture()
         app.buttons["startVoice"].tap()
         XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 15))
         try control(["toolActivity": true])
-        let presentation = app.descendants(matching: .any).matching(identifier: "voicePresentation").firstMatch
-        let running = presentation.buttons["Run checks · Running"]
+        let running = app.buttons["Run checks · Running"]
         XCTAssertTrue(running.waitForExistence(timeout: 10))
-        XCTAssertTrue(presentation.buttons["2 steps"].isHittable)
-        XCTAssertTrue(presentation.buttons["Read missing file · Failed"].isHittable)
-        XCTAssertFalse(presentation.staticTexts["cargo test\nChecking voice playback…"].exists)
+        XCTAssertTrue(app.buttons["2 steps"].isHittable)
+        XCTAssertTrue(app.buttons["Read missing file · Failed"].isHittable)
+        XCTAssertFalse(app.staticTexts["cargo test\nChecking voice playback…"].exists)
         running.tap()
-        XCTAssertTrue(presentation.staticTexts["cargo test\nChecking voice playback…"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["cargo test\nChecking voice playback…"].waitForExistence(timeout: 5))
         shot("tools-03-running-during-voice")
         // Polls omit tools when unchanged; expanding details must survive those polls.
         Thread.sleep(forTimeInterval: 2)
-        XCTAssertTrue(presentation.staticTexts["cargo test\nChecking voice playback…"].isHittable)
+        XCTAssertTrue(app.staticTexts["cargo test\nChecking voice playback…"].isHittable)
         running.tap()
-        presentation.buttons["Read missing file · Failed"].tap()
-        XCTAssertTrue(presentation.staticTexts["File not found"].waitForExistence(timeout: 5))
-        presentation.buttons["Read missing file · Failed"].tap()
+        app.buttons["Read missing file · Failed"].tap()
+        XCTAssertTrue(app.staticTexts["File not found"].waitForExistence(timeout: 5))
+        app.buttons["Read missing file · Failed"].tap()
         try control(["completeTools": true, "toolReply": true])
-        XCTAssertTrue(presentation.buttons["3 steps"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["3 steps"].waitForExistence(timeout: 10))
         XCTAssertFalse(running.exists)
-        presentation.buttons["3 steps"].tap()
-        let completed = presentation.staticTexts["Read settings\nVoice enabled\n\nCheck connection\nConnected\n\nRun checks\nAll checks passed"]
+        app.buttons["3 steps"].tap()
+        let completed = app.staticTexts["Read settings\nVoice enabled\n\nCheck connection\nConnected\n\nRun checks\nAll checks passed"]
         XCTAssertTrue(completed.waitForExistence(timeout: 5))
-        let reply = presentation.textViews["The checks are complete."].firstMatch
+        let reply = app.textViews["The checks are complete."].firstMatch
         XCTAssertTrue(reply.waitForExistence(timeout: 5))
         XCTAssertLessThan(completed.frame.minY, reply.frame.minY)
         XCTAssertTrue(app.buttons["endVoice"].isHittable)
@@ -65,7 +95,7 @@ final class ConversationUITests: XCTestCase {
 
         try control(["offline": true])
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
+        XCTAssertTrue(app.buttons["startVoice"].isEnabled, "Paired voice capture must not wait for a connection poll.")
         messageField.tap(); messageField.typeText("Keep this safely until my Mac returns.")
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForExistence(timeout: 8))
@@ -193,14 +223,16 @@ final class ConversationUITests: XCTestCase {
         shot("07-automatic-tunnel"); app.buttons["Done"].tap()
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Listening")).firstMatch.waitForExistence(timeout: 10))
         app.buttons["Mute microphone"].tap()
-        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Muted")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Unmute microphone"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Muted"].exists)
+        XCTAssertEqual(app.buttons.matching(identifier: "muteVoice").count, 1)
         shot("08-muted")
         app.buttons["Unmute microphone"].tap()
         try control(["offline": true])
-        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Voice unavailable")).firstMatch.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.buttons["Mute microphone"].isEnabled)
         XCTAssertTrue(app.buttons["endVoice"].isHittable)
         XCTAssertFalse(app.staticTexts["Reconnecting"].exists)
-        shot("09-voice-reconnecting")
+        shot("09-voice-offline")
         try control(["offline": false])
         XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Listening")).firstMatch.waitForExistence(timeout: 15))
         shot("10-voice-recovered")
@@ -371,29 +403,30 @@ final class ConversationUITests: XCTestCase {
         XCTAssertFalse(messageField.exists)
         XCTAssertFalse(app.buttons["startVoice"].exists)
         XCTAssertFalse(app.buttons["Send message"].exists)
-        let presentation = app.descendants(matching: .any).matching(identifier: "voicePresentation").firstMatch
-        XCTAssertGreaterThan(presentation.frame.height, app.frame.height * 0.6)
+        let transcript = app.scrollViews["conversationTranscript"]
+        XCTAssertGreaterThan(transcript.frame.height, app.frame.height * 0.6)
+        XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "mediaPresentation").firstMatch.exists)
         XCTAssertTrue(app.buttons["endVoice"].isHittable)
-        shot("voice-fullscreen-portrait")
+        shot("voice-transcript-portrait")
         try control(["longHistory": true])
-        XCTAssertTrue(presentation.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
-        XCTAssertFalse(presentation.textViews["History message 78."].exists)
-        XCTAssertFalse(app.textViews["History message 78."].isHittable)
-        shot("voice-fullscreen-current-reply")
+        XCTAssertTrue(app.textViews["History message 80."].firstMatch.waitForExistence(timeout: 10))
+        transcript.swipeDown()
+        XCTAssertTrue(app.textViews["History message 78."].isHittable, "Voice must leave earlier transcript readable.")
+        shot("voice-transcript-current-reply")
         app.buttons["Mute microphone"].tap()
-        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Muted")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Unmute microphone"].waitForExistence(timeout: 5))
         app.buttons["Unmute microphone"].tap()
         XCUIDevice.shared.orientation = .landscapeLeft
         let rotated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in self.app.frame.width > self.app.frame.height }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 5), .completed)
         XCTAssertTrue(app.buttons["endVoice"].isHittable)
         XCTAssertFalse(messageField.exists)
-        shot("voice-fullscreen-landscape")
+        shot("voice-transcript-landscape")
         app.buttons["endVoice"].tap()
         XCTAssertTrue(messageField.waitForExistence(timeout: 10))
         XCTAssertEqual(messageField.value as? String, draft)
         XCTAssertTrue(app.buttons["startVoice"].exists)
-        XCTAssertFalse(presentation.exists)
+        XCTAssertTrue(transcript.exists)
     }
 
     @MainActor func testDenseVoiceControlsLargeTextFlow() throws {
@@ -428,6 +461,7 @@ final class ConversationUITests: XCTestCase {
         }
         let voiceTitle = app.descendants(matching: .any).matching(identifier: "voiceTitle").firstMatch
         XCTAssertTrue(voiceTitle.isHittable)
+        XCTAssertEqual(voiceTitle.label, "Preparing reply", "Server speaking alone must not claim that audio is playing.")
         XCTAssertGreaterThanOrEqual(voiceTitle.frame.minX, app.frame.minX)
         XCTAssertLessThanOrEqual(voiceTitle.frame.maxX, app.frame.maxX, "The voice activity symbol must remain fully visible.")
         XCTAssertFalse(app.buttons["Send message"].exists)

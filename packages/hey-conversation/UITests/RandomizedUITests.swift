@@ -256,7 +256,7 @@ extension ConversationUITests {
 
         try control(["offline": true])
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
+        XCTAssertTrue(app.buttons["startVoice"].isEnabled, "Paired voice capture must not wait for a connection poll.")
         try replaceRandomDraft(queued)
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForExistence(timeout: 10))
@@ -267,9 +267,9 @@ extension ConversationUITests {
         let target = app.buttons["chat-\(second)"]
         XCTAssertTrue(target.waitForExistence(timeout: 5), "Use the history already loaded before going offline.")
         shot("offline-open-04-cached-drawer")
-        XCTAssertFalse(target.isEnabled, "Unavailable chats stay disabled while offline.")
+        XCTAssertTrue(target.isEnabled, "Paired chat navigation remains available offline.")
         app.buttons["Done"].tap()
-        try randomDraft(firstDraft, context: "A failed open must leave the original chat's draft selected.")
+        try randomDraft(firstDraft, context: "Closing the drawer must leave the original chat's draft selected.")
         XCTAssertTrue(app.staticTexts[queued].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Saved on iPhone"].exists)
         XCTAssertFalse(app.staticTexts["notice"].exists)
@@ -287,7 +287,7 @@ extension ConversationUITests {
         randomOnline()
         try await randomDelivered(queued, chat: first, context: "Recovery must deliver the original queued text exactly once in its original chat.")
         let recovered = try await randomFixtureState()
-        XCTAssertEqual(recovered["chat"] as? String, first, "The failed offline open must not become a deferred switch after reconnecting.")
+        XCTAssertEqual(recovered["chat"] as? String, first, "Opening the drawer must not switch the selected chat after reconnecting.")
 
         for (chat, draft, expected) in [(first, editedDraft, [queued]), (second, secondDraft, [String]())] {
             try await randomSelectChat(chat, context: "Verify each chat after recovery from the failed open.")
@@ -341,7 +341,7 @@ extension ConversationUITests {
 
         try control(["offline": true])
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
+        XCTAssertTrue(app.buttons["startVoice"].isEnabled, "Paired voice capture must not wait for a connection poll.")
         try replaceRandomDraft(cancelled)
         app.buttons["Send message"].tap()
         XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForExistence(timeout: 10))
@@ -518,7 +518,7 @@ extension ConversationUITests {
                 case 7:
                     try control(["offline": true])
                     XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10), context)
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
+        XCTAssertTrue(app.buttons["startVoice"].isEnabled, "Paired voice capture must not wait for a connection poll.")
                     try replaceRandomDraft(text); drafts[current] = text
                     app.buttons["Send message"].tap()
                     drafts[current] = ""; messages[current, default: []].append(text)
@@ -544,7 +544,7 @@ extension ConversationUITests {
                     XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 15), context)
                     XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Listening")).firstMatch.waitForExistence(timeout: 10), context)
                     app.buttons["Mute microphone"].tap()
-                    XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Muted")).firstMatch.waitForExistence(timeout: 5), context)
+                    XCTAssertTrue(app.buttons["Unmute microphone"].waitForExistence(timeout: 5), context)
                     shot("random-\(seed)-\(trace.count)-muted")
                     app.buttons["Unmute microphone"].tap()
                     XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Listening")).firstMatch.waitForExistence(timeout: 5), context)

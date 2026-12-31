@@ -72,10 +72,10 @@ extension ConversationUITests {
         shot("sidebar-recovery-03-online")
         try control(["offline": true])
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
+        XCTAssertTrue(app.buttons["startVoice"].isEnabled, "Paired voice capture must not wait for a connection poll.")
         app.terminate(); app.launch()
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
+        XCTAssertTrue(app.buttons["startVoice"].isEnabled, "Paired voice capture must not wait for a connection poll.")
         shot("sidebar-recovery-04-offline-relaunch")
         try control(["offline": false])
         let recovered = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -206,7 +206,7 @@ extension ConversationUITests {
         XCTAssertEqual(app.staticTexts.matching(identifier: message).count, 1)
     }
 
-    @MainActor func testOfflineDrawerDisablesNewChat() throws {
+    @MainActor func testOfflineDrawerKeepsNavigationAvailable() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
         app.launchArguments = []
@@ -214,12 +214,12 @@ extension ConversationUITests {
         _ = try pairFixture()
         try control(["offline": true])
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
-        XCTAssertFalse(app.buttons["newConversation"].isEnabled)
+        XCTAssertTrue(app.buttons["startVoice"].isEnabled, "Paired voice capture must not wait for a connection poll.")
+        XCTAssertTrue(app.buttons["newConversation"].isEnabled)
         app.buttons["Chats"].tap()
         let newChat = app.buttons["New chat"]
         XCTAssertTrue(newChat.waitForExistence(timeout: 5))
         shot("offline-drawer-03-new-chat")
-        XCTAssertFalse(newChat.isEnabled, "The drawer must disable new-chat creation while offline, matching the header.")
+        XCTAssertTrue(newChat.isEnabled, "The drawer must allow new chats immediately, matching the header.")
     }
 }

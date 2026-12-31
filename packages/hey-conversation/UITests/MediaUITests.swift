@@ -125,6 +125,10 @@ extension ConversationUITests {
         try control(["mediaContent": true])
         app.buttons["startVoice"].tap()
         XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 15))
+        XCTAssertFalse(app.webViews.firstMatch.exists, "Starting voice must keep the transcript visible.")
+        let card = app.buttons["Show media: Falstad example"]
+        XCTAssertTrue(card.waitForExistence(timeout: 10))
+        card.tap()
         let circuit = app.webViews.buttons["Pause"]
         XCTAssertTrue(circuit.waitForExistence(timeout: 15), "Falstad must mount the shared live circuit renderer.")
         circuit.tap()
