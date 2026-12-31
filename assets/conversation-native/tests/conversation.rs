@@ -69,7 +69,8 @@ async fn respond(s: &mut BufReader<tokio::net::TcpStream>, item: Value) -> Resul
     if let Some(text) = item["content"][0]["text"].as_str() {
         events.push(json!({"type":"response.output_text.delta","delta":text}));
     }
-    events.push(json!({"type":"response.completed","response":{"output":[item]}}));
+    let output = if item.is_array() { item } else { json!([item]) };
+    events.push(json!({"type":"response.completed","response":{"output":output}}));
     let body = events
         .iter()
         .map(|e| format!("data: {e}\r\n\r\n"))
@@ -216,7 +217,7 @@ async fn speech_and_shells_stream_in_parallel_once_before_finish_or_failure() ->
                         assert!(speeches < 2, "Speech was replayed");
                         assert_eq!(
                             event,
-                            json!({"Speak":{"text":["checking", "still checking"][speeches]}})
+                            json!({"Speak":{"text":(["checking", "still checking"][speeches])}})
                         );
                         speeches += 1;
                     }
@@ -348,7 +349,9 @@ async fn yield_to_user_is_silent_and_the_next_turn_resumes() -> Result<()> {
     fs::write(state.with_extension("files.json"), "unreadable workspace")?;
     // A long history must not trigger a compaction request before giving the mic back.
     let history = vec![json!({"role":"user","content":"x".repeat(60000)}); 4];
-    let (url, server) = mock(vec![tool("yield_to_user", json!({}))]).await?;
+    let mut after = tool("shell", json!({"command":"touch unexpected","description":"Skipped"}));
+    after["call_id"] = json!("after");
+    let (url, server) = mock(vec![json!([tool("yield_to_user", json!({})), after])]).await?;
     let (events, mut output) = mpsc::unbounded_channel();
     tokio::time::timeout(
         Duration::from_secs(5),
