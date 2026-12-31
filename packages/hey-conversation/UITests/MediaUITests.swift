@@ -103,8 +103,10 @@ extension ConversationUITests {
                     }
                     XCTAssertTrue(card.waitForExistence(timeout: 5))
                     XCTAssertTrue(card.isHittable, "The saved media card must be visible before opening it.")
-                    card.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-                    XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 5))
+                    card.tap()
+                    let opened = app.webViews.firstMatch.waitForExistence(timeout: 5)
+                    if !opened { shot("replay-\(index)-media-open-failed-\(end)") }
+                    XCTAssertTrue(opened)
                     let loaded = visual["kind"] as? String == "Falstad" ? "Pause" : visual["kind"] as? String == "Image" ? "Read diagram" : "Show whole diagram"
                     XCTAssertTrue(app.webViews.buttons[loaded].waitForExistence(timeout: 15))
                     XCTAssertFalse(app.staticTexts["Connecting…"].exists)
@@ -116,6 +118,9 @@ extension ConversationUITests {
                         shot("replay-\(index)-overview-\(end)")
                     }
                     app.buttons["maximizeConversation"].tap()
+                    let restored = app.buttons["startVoice"].waitForExistence(timeout: 5)
+                    if !restored { shot("replay-\(index)-media-close-failed-\(end)") }
+                    XCTAssertTrue(restored, "Closing media must restore the conversation controls.")
                 }
             }
         }
