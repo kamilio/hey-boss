@@ -58,7 +58,7 @@ extension ConversationUITests {
                 URLSession.shared.dataTask(with: request) { _, _, error in XCTAssertNil(error); applied.fulfill() }.resume()
                 wait(for: [applied], timeout: 5)
                 Thread.sleep(forTimeInterval: 1.1)
-                for title in ["Back to latest", "Latest messages"] where app.buttons[title].isHittable {
+                for title in ["Back to latest", "Latest messages"] where app.buttons[title].exists && app.buttons[title].isHittable {
                     app.buttons[title].tap()
                 }
                 XCTAssertTrue(app.buttons["startVoice"].isHittable)
