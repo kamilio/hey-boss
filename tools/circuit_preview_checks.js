@@ -23,7 +23,7 @@ const server=http.createServer((req,res)=>{
       res.setHeader('Content-Type','application/json');res.end(JSON.stringify(result));
     });return;
   }
-  const file=files[req.url] || (/^\/(app.js|transport.js|app.css|mic.js|icon.png|manifest.webmanifest)$/.test(req.url)?'src/conversation_web'+req.url:null)
+  const file=files[req.url] || (/^\/(app.js|media.js|media.css|transport.js|app.css|mic.js|icon.png|manifest.webmanifest)$/.test(req.url)?'src/conversation_web'+req.url:null)
     || (req.url.startsWith('/tunnel/')?'assets/conversation-tunnel/'+req.url.slice(8):null);
   if(!file||!fs.existsSync(path.join(root,file))){res.writeHead(404);res.end();return;}
   res.setHeader('Content-Type',req.url.endsWith('.js')?'text/javascript':req.url.endsWith('.css')?'text/css':req.url.endsWith('.png')?'image/png':'text/html');
