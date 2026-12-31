@@ -31,6 +31,7 @@ enum ConversationColors {
 @main
 struct HeyConversationApp: App {
     @State private var store = ConversationStore()
+    @State private var screenOrientation: String?
     @Environment(\.scenePhase) private var scenePhase
     var body: some Scene {
         WindowGroup {
@@ -40,6 +41,12 @@ struct HeyConversationApp: App {
             ConversationView(store: store)
                 .tint(ConversationColors.accent)
                 .task { store.startPolling() }
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in
+                    let orientation = store.screenOrientation
+                    guard screenOrientation != orientation else { return }
+                    screenOrientation = orientation
+                    Task { await store.refresh() }
+                }
                 .onChange(of: scenePhase) { _, phase in store.foreground(phase == .active) }
                 .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { notification in
                     if notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue { store.interrupted() }

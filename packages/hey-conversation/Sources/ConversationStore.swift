@@ -324,10 +324,22 @@ final class ConversationStore {
             notice = ""
         } catch { notice = friendly(error) }
     }
+    var screenOrientation: String? {
+        guard let scene = UIApplication.shared.connectedScenes.first(where: {
+            $0.session.role == .windowApplication &&
+                ($0.activationState == .foregroundActive || $0.activationState == .foregroundInactive)
+        }) as? UIWindowScene else { return nil }
+        switch scene.interfaceOrientation {
+        case .portrait, .portraitUpsideDown: return "portrait"
+        case .landscapeLeft, .landscapeRight: return "landscape"
+        default: return nil
+        }
+    }
     func call(_ action: String, _ fields: [String: Any] = [:]) async throws -> [String: Any] {
         guard let transport else { throw ConversationError("Connect to your Mac first.") }
         var request: [String: Any] = ["action": action]
         request["chat"] = saved.chat; request["session"] = sessionID
+        request["orientation"] = screenOrientation
         request.merge(fields) { _, new in new }
         return try await transport.api(request)
     }
