@@ -125,7 +125,11 @@ extension ConversationUITests {
         XCTAssertGreaterThanOrEqual(field.frame.minX, row.frame.maxX)
         XCTAssertLessThanOrEqual(field.frame.maxY, app.buttons["Send message"].frame.minY)
         XCTAssertLessThanOrEqual(app.buttons["Send message"].frame.maxY, app.keyboards.firstMatch.frame.minY)
-        XCTAssertTrue(app.buttons["Connection settings"].isHittable)
+        let settings = app.buttons["Connection settings"]
+        let reachable = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: settings)
+        let settled = XCTWaiter.wait(for: [reachable], timeout: 5)
+        if settled != .completed { print(app.debugDescription) }
+        XCTAssertEqual(settled, .completed, "Settings must remain reachable above the landscape keyboard.")
 
         XCUIDevice.shared.orientation = .portrait
         let portrait = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
