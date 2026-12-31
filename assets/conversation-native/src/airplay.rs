@@ -1,8 +1,19 @@
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{io::Read, path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
+
+/// Read fresh routing state so CLI changes are visible during a turn.
+/// hey-airplay projects a fixed 1920×1080 canvas; receiver dimensions aren't exposed.
+pub fn orientation(home: &Path) -> Option<&'static str> {
+    let thread = std::env::var("HEY_BOSS_CHAT_ID").ok()?;
+    let file = std::fs::File::open(home.join(".hey-boss/airplay/threads.json")).ok()?;
+    let config: Value =
+        serde_json::from_reader(std::io::BufReader::new(file.take(1024 * 1024))).ok()?;
+    config.get(&thread)?.as_object()?;
+    Some("landscape")
+}
 
 /// Runs after the normal screen acknowledgement. No process or network for disabled threads.
 pub async fn project(data: &Value, home: &Path) -> Result<Option<String>> {
