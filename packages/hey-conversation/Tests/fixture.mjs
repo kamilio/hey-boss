@@ -127,6 +127,11 @@ async function handler(req,res) {
       const replay=replays[input.replayChat],chat=chats.get(selected),end=input.replayEnd??replay.messages.length;
       chat.messages=replay.messages.slice(0,end);chat.visuals=replay.visuals.filter(v=>v.at<=end);chat.tools=replay.tools.filter(t=>t.at<=end);chat.media=replay.media;revision++;
     }
+    if(input.manyChats){
+      for(const title of ['Morning Routine','Dog Observation','Cloudflare Removal','Conversation Management','FileSystem and Redis','AWS Memcached Comparison','Morning Check-In','Feedback on T3','Aurora vs. Postgres','Agent Architecture Proposal','Proposal Gaps Discussion','PDF Bag Issue','Morning Routine Update','Database Changes for the Conversation Service','Email Draft for the Team','Cloudflare Tunnel and Local App Delivery']){
+        const id=crypto.randomUUID();chats.set(id,{id,title,messages:[],queue:[]});
+      }
+    }
     if(input.longHistory){chats.get(selected).messages=Array.from({length:80},(_,index)=>({speaker:index%2?'Hey Boss':'You',text:`History message ${index+1}.`}));revision++;}
     if('toolActivity'in input){
       chats.get(selected).tools=input.toolActivity?[
