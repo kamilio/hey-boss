@@ -36,8 +36,12 @@ extension ConversationUITests {
             XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 15))
             XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Listening")).firstMatch.waitForExistence(timeout: 10))
             var status = try await backgroundVoiceFixture()
-            ownedSession = try XCTUnwrap(status["session"] as? String)
             var deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while status["session"] as? String == nil, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(50)); status = try await backgroundVoiceFixture()
+            }
+            ownedSession = try XCTUnwrap(status["session"] as? String)
+            deadline = ContinuousClock.now.advanced(by: .seconds(8))
             while (lastBytes < 32000 || status["tunnels"] as? Int != 0), ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(50)); status = try await observe()
             }
@@ -110,6 +114,10 @@ extension ConversationUITests {
             app.buttons["endVoice"].tap()
             XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
             status = try await backgroundVoiceFixture()
+            deadline = ContinuousClock.now.advanced(by: .seconds(8))
+            while !(status["session"] is NSNull), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(50)); status = try await backgroundVoiceFixture()
+            }
             guard status["session"] is NSNull else {
                 XCTFail("The test-owned fixture session did not stop.")
                 throw NSError(domain: "BackgroundVoiceUITests", code: 1)

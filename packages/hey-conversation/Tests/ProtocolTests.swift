@@ -2,6 +2,23 @@ import XCTest
 @testable import HeyConversation
 
 final class ProtocolTests: XCTestCase {
+    private var previousCache: Data?
+
+    override func setUpWithError() throws {
+        if FileManager.default.fileExists(atPath: SavedConversation.url.path) {
+            previousCache = try Data(contentsOf: SavedConversation.url)
+        }
+        // Each fixture reset replaces its chats; no test may inherit a deleted selection.
+        try SavedConversation().save()
+    }
+
+    override func tearDownWithError() throws {
+        if let previousCache { try previousCache.write(to: SavedConversation.url, options: .atomic) }
+        else if FileManager.default.fileExists(atPath: SavedConversation.url.path) {
+            try FileManager.default.removeItem(at: SavedConversation.url)
+        }
+    }
+
     @MainActor func testSocketAbortNeverLeaksTheSystemErrorIntoTheComposer() {
         let store = ConversationStore()
         let error = NSError(domain: NSPOSIXErrorDomain, code: 53)
@@ -25,7 +42,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(Set(requests).count, 1, "A pending start must keep the same session identity.")
         XCTAssertTrue(store.voiceStarting)
         XCTAssertFalse(store.voiceOn)
-        XCTAssertEqual(status["inputBytes"] as? Int, 0, "Waiting must not record or send audio.")
+        XCTAssertEqual(status["inputBytes"] as? Int, 0, "Captured speech waits locally until the server is ready.")
         XCTAssertTrue(store.notice.isEmpty, store.notice)
         await store.stopVoice()
         _ = try await fixture(["pendingStart": false])
@@ -35,7 +52,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(store.notice.isEmpty, store.notice)
         status = try await fixture()
         XCTAssertEqual((status["startRequests"] as? [String])?.count, requests.count)
-        XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStop"))
+        XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStops"))
     }
 
     @MainActor func testVoiceStartRecoversLostReplyAndHandoffEndsQuietly() async throws {
@@ -57,7 +74,8 @@ final class ProtocolTests: XCTestCase {
         while store.voiceOn, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertFalse(store.voiceOn)
         XCTAssertTrue(store.notice.isEmpty, store.notice)
-        XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStop"))
+        try await waitForConversation(store) { UserDefaults.standard.dictionary(forKey: "voiceStops") == nil }
+        XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStops"))
     }
 
     @MainActor func testToolActivitySurvivesPollingAndFollowsTranscriptPages() async throws {
@@ -96,7 +114,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(store.snapshot?.tools?.map(\.at), [50, 80])
         await store.select(nil)
         XCTAssertTrue(store.messages.isEmpty)
-        XCTAssertEqual(store.snapshot?.tools?.count, 0, "Tools from the previous chat must not leak into a new chat.")
+        XCTAssertTrue(store.snapshot?.tools?.isEmpty ?? true, "Tools from the previous chat must not leak into a new chat.")
     }
 
     @MainActor func testConnectionGracePeriodAndRecoveryPreserveActionNotice() async throws {
@@ -151,10 +169,11 @@ final class ProtocolTests: XCTestCase {
         await store.stopVoice()
         XCTAssertFalse(store.voiceOn)
         XCTAssertTrue(store.notice.isEmpty, "Ending voice locally succeeds even while the Mac is unreachable.")
-        XCTAssertNotNil(UserDefaults.standard.dictionary(forKey: "voiceStop"))
+        XCTAssertNotNil(UserDefaults.standard.dictionary(forKey: "voiceStops"))
         _ = try await fixture(["offline": false])
         await store.refresh()
-        XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStop"), "The durable stop receipt still retries after recovery.")
+        try await waitForConversation(store) { UserDefaults.standard.dictionary(forKey: "voiceStops") == nil }
+        XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStops"), "The durable stop receipt still retries after recovery.")
     }
 
     @MainActor private func pairedTransport() async throws -> Transport {
@@ -290,7 +309,7 @@ final class ProtocolTests: XCTestCase {
         var deadline = Date().addingTimeInterval(5)
         while !store.voiceOn, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertTrue(store.voiceOn, store.notice)
-        let oldReceipt = try XCTUnwrap(UserDefaults.standard.dictionary(forKey: "voiceStop") as? [String: String])
+        let oldReceipt = try XCTUnwrap((UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]])?.values.first)
         _ = try await fixture(["deferLifecycle": true])
         let oldStop = Task { await store.stopVoice() }
         var status = try await fixture()
@@ -303,7 +322,7 @@ final class ProtocolTests: XCTestCase {
         deadline = Date().addingTimeInterval(10)
         while !store.voiceOn, Date() < deadline { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertTrue(store.voiceOn, store.notice)
-        let newReceipt = try XCTUnwrap(UserDefaults.standard.dictionary(forKey: "voiceStop") as? [String: String])
+        let newReceipt = try XCTUnwrap((UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]])?.values.first { $0["session"] != oldReceipt["session"] })
         XCTAssertNotEqual(newReceipt["session"], oldReceipt["session"])
         let newStop = Task { await store.stopVoice() }
         deadline = Date().addingTimeInterval(3)
@@ -313,14 +332,93 @@ final class ProtocolTests: XCTestCase {
         }
         XCTAssertEqual((status["pendingActions"] as? [Any])?.count, 2)
         _ = try await fixture(["releaseAction": true]); await oldStop.value
-        XCTAssertEqual(UserDefaults.standard.dictionary(forKey: "voiceStop") as? [String: String], newReceipt)
+        XCTAssertEqual(UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]], [try XCTUnwrap(newReceipt["session"]): newReceipt])
         _ = try await fixture(["releaseActions": true, "failAction": true]); await newStop.value
         await store.refresh()
+        try await waitForConversation(store) { UserDefaults.standard.dictionary(forKey: "voiceStops") == nil }
         status = try await fixture()
-        let stops = try XCTUnwrap(status["actionRequests"] as? [[String: String]]).filter { $0["action"] == "stop" && $0["session"] == newReceipt["session"] }
+        let stops = try XCTUnwrap(status["actionRequests"] as? [[String: Any]]).filter { $0["action"] as? String == "stop" && $0["session"] as? String == newReceipt["session"] }
         XCTAssertEqual(stops.count, 2, "The newer stop receipt must survive and retry after its own failed reply")
-        XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStop"))
+        XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStops"))
         await store.disconnect()
+    }
+    @MainActor func testOfflineStopsForDifferentChatsSurviveRelaunch() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport(); transport.close()
+        try SavedConversation().save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        await store.refresh(); store.startVoice()
+        var deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while store.voiceStarting, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(store.voiceOn, store.notice)
+        let first = try XCTUnwrap((UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]])?.values.first)
+        _ = try await fixture(["offline": true])
+        await store.stopVoice()
+        await store.select(nil)
+        XCTAssertNotEqual(store.saved.chat, first["chat"])
+        store.startVoice()
+        deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while !store.captureRunning, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(store.captureRunning)
+        XCTAssertTrue(store.voiceStarting, "The new chat stays local while the Mac is offline.")
+        let receipts = try XCTUnwrap(UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]])
+        XCTAssertEqual(receipts.count, 2, "Opening another mic must retain the first failed stop.")
+        let started = ContinuousClock.now
+        let ended = store.endVoice()
+        XCTAssertLessThan(ContinuousClock.now - started, .milliseconds(100))
+        XCTAssertFalse(store.captureRunning)
+        XCTAssertFalse(store.voiceStarting)
+        await ended.value
+        store.transport?.close()
+
+        let relaunched = ConversationStore()
+        defer { relaunched.foreground(false); relaunched.transport?.close() }
+        XCTAssertEqual(UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]], receipts)
+        _ = try await fixture(["offline": false])
+        await relaunched.refresh()
+        deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while UserDefaults.standard.object(forKey: "voiceStops") != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil(UserDefaults.standard.object(forKey: "voiceStops"))
+        let status = try await fixture()
+        let stops = try XCTUnwrap(status["actionRequests"] as? [[String: Any]]).filter { $0["action"] as? String == "stop" }
+        XCTAssertEqual(Set(stops.compactMap { $0["session"] as? String }), Set(receipts.keys))
+        XCTAssertEqual(stops.count, 2, "Each recovered receipt is sent once, including the never-ready session.")
+    }
+    @MainActor func testLegacyStopMigrationKeepsOriginalMacAfterPairingChanges() async throws {
+        _ = try await fixture(["reset": true])
+        let transport = try await pairedTransport()
+        let origin = transport.connection.storageID
+        transport.close()
+        let oldSession = UUID().uuidString, currentSession = UUID().uuidString
+        var saved = SavedConversation(); saved.origin = "previous-mac"; try saved.save()
+        UserDefaults.standard.set(["chat": UUID().uuidString, "session": oldSession], forKey: "voiceStop")
+        UserDefaults.standard.set([currentSession: ["chat": UUID().uuidString, "session": currentSession, "origin": origin]], forKey: "voiceStops")
+        defer {
+            UserDefaults.standard.removeObject(forKey: "voiceStops")
+            UserDefaults.standard.removeObject(forKey: "voiceStop")
+        }
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        XCTAssertNil(UserDefaults.standard.object(forKey: "voiceStop"))
+        let receipts = try XCTUnwrap(UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]])
+        XCTAssertEqual(receipts[oldSession]?["origin"], "previous-mac")
+        XCTAssertEqual(receipts.count, 2)
+        await store.refresh()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while (UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]])?[currentSession] != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]], [oldSession: try XCTUnwrap(receipts[oldSession])])
+        let status = try await fixture()
+        let stops = try XCTUnwrap(status["actionRequests"] as? [[String: Any]]).filter { $0["action"] as? String == "stop" }
+        XCTAssertEqual(stops.compactMap { $0["session"] as? String }, [currentSession], "A new Mac must never receive the previous Mac's stop.")
+        store.transport?.close()
+        let relaunched = ConversationStore()
+        XCTAssertEqual((UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]])?[oldSession], receipts[oldSession])
+        relaunched.transport?.close()
     }
     @MainActor func testMissingQueuedSendPreservesPendingIDsWithoutSending() async throws {
         _ = try await fixture(["reset": true])
@@ -330,10 +428,12 @@ final class ProtocolTests: XCTestCase {
         _ = try await fixture(["missingQueuedSend": true])
         store.draft = "Keep this until the Mac supports safe sends."
         await store.send()
+        try await waitForConversation(store) { store.notice.contains("Update Hey Boss") && store.snapshot?.queuedSend == nil }
         let first = try XCTUnwrap(store.saved.outbox.first)
         XCTAssertNil(store.snapshot?.queuedSend)
         store.draft = "Keep this second message too."
         await store.send()
+        try await waitForConversation(store) { store.notice.contains("Update Hey Boss") }
         let status = try await fixture()
         XCTAssertEqual(status["sendAttempts"] as? Int, 0)
         XCTAssertEqual(store.saved.outbox.first?.id, first.id)
@@ -354,11 +454,12 @@ final class ProtocolTests: XCTestCase {
         _ = try await fixture(["mismatchedChat": true])
         store.draft = "Only send this to its original conversation."
         await store.send()
+        try await waitForConversation(store) { !store.notice.isEmpty || !store.connectionNotice.isEmpty }
         let status = try await fixture()
         XCTAssertEqual(status["sendAttempts"] as? Int, 0)
         XCTAssertEqual(store.saved.outbox.count, 1)
         XCTAssertEqual(store.saved.outbox.first?.chat, chat)
-        XCTAssertTrue(store.notice.contains("Open the message’s chat"), store.notice)
+        XCTAssertTrue(store.notice.contains("Open the message’s chat") || store.connectionNotice.contains("different conversation"))
         await store.disconnect()
     }
     @MainActor func testRemovingLostAcknowledgementReconcilesServerQueueBeforeLocalDeletion() async throws {
@@ -367,6 +468,7 @@ final class ProtocolTests: XCTestCase {
         let store = ConversationStore(); await store.refresh()
         store.draft = "Remove the accepted message whose reply was lost."
         await store.send()
+        try await waitForConversation(store) { !store.connected }
         let pending = try XCTUnwrap(store.saved.outbox.first)
         store.foreground(false)
         let relaunched = ConversationStore()
@@ -377,7 +479,10 @@ final class ProtocolTests: XCTestCase {
         await store.removeQueued(pending.id, chat: pending.chat)
         XCTAssertEqual(store.saved.outbox.first?.id, pending.id, "Offline cancellation must not silently discard an uncertain server receipt")
         _ = try await fixture(["offline": false])
-        await store.refresh()
+        try await waitForConversation(store) {
+            store.connected && !store.saved.outbox.contains { $0.id == pending.id }
+                && store.snapshot?.queue?.contains { $0.id == pending.id } == true
+        }
         await store.removeQueued(pending.id, chat: pending.chat)
         XCTAssertTrue(store.saved.outbox.isEmpty)
         let saved = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
@@ -422,6 +527,7 @@ final class ProtocolTests: XCTestCase {
         let store = ConversationStore(); await store.refresh()
         store.draft = "Resume this paused message."
         await store.send()
+        try await waitForConversation(store) { store.saved.outbox.isEmpty }
         let chat = try XCTUnwrap(store.saved.chat)
         XCTAssertTrue(store.saved.outbox.isEmpty)
         XCTAssertEqual(store.snapshot?.queue?.count, 1)
@@ -473,6 +579,7 @@ final class ProtocolTests: XCTestCase {
         await store.refresh()
         store.draft = "This confirmed message survives an offline launch."
         await store.send()
+        try await waitForConversation(store) { store.saved.outbox.isEmpty }
         XCTAssertTrue(store.saved.outbox.isEmpty)
         let chat = try XCTUnwrap(store.saved.chat)
         XCTAssertTrue(store.messages.contains { $0.text == "This confirmed message survives an offline launch." })
@@ -492,7 +599,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(relaunched.notice.isEmpty, relaunched.notice)
         XCTAssertTrue(relaunched.messages.contains { $0.text == "This confirmed message survives an offline launch." })
         _ = try await fixture(["offline": false])
-        await relaunched.refresh(); await relaunched.refresh()
+        try await waitForConversation(relaunched) { relaunched.saved.outbox.isEmpty }
         XCTAssertTrue(relaunched.saved.outbox.isEmpty)
         XCTAssertEqual(relaunched.messages.filter { $0.text == "Send when the connection returns." }.count, 1)
         await relaunched.select(nil)
@@ -825,6 +932,7 @@ final class ProtocolTests: XCTestCase {
             let leaving = Date()
             store.draft = "Keep this message when Wi-Fi drops."
             await store.send()
+            try await waitForConversation(store) { store.saved.outbox.isEmpty }
             let remoteDeadline = Date().addingTimeInterval(5)
             while (store.transport?.route != "Private tunnel" || store.reconnecting || !store.saved.outbox.isEmpty), Date() < remoteDeadline {
                 try await Task.sleep(for: .milliseconds(50))
@@ -1162,6 +1270,7 @@ final class ProtocolTests: XCTestCase {
             let store = ConversationStore(); await store.refresh()
             store.draft = "Disconnect while the queue action is pending."
             await store.send()
+            try await waitForConversation(store) { store.saved.outbox.isEmpty }
             let row = try XCTUnwrap(store.snapshot?.queue?.first), chat = try XCTUnwrap(store.saved.chat)
             _ = try await fixture(["deferActions": true])
             let action = Task {
@@ -1203,12 +1312,20 @@ final class ProtocolTests: XCTestCase {
     }
     @MainActor func testExpiredVoiceReceiptDoesNotBlockReconnection() async throws {
         let transport = try await pairedTransport()
+        var saved = SavedConversation(); saved.origin = transport.connection.storageID; try saved.save()
         transport.close()
-        UserDefaults.standard.set(["chat": "11111111-1111-4111-8111-111111111111", "session": UUID().uuidString], forKey: "voiceStop")
+        let id = UUID().uuidString
+        UserDefaults.standard.set(["chat": "11111111-1111-4111-8111-111111111111", "session": id], forKey: "voiceStop")
         let store = ConversationStore()
+        XCTAssertNotNil((UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]])?[id])
         await store.refresh()
         XCTAssertTrue(store.connected, store.notice)
         XCTAssertNil(UserDefaults.standard.object(forKey: "voiceStop"))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while (UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]])?[id] != nil, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNil((UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]])?[id])
         store.transport?.close()
     }
     @MainActor func testNativeWireGuardTLSAndExpiredCertificate() async throws {
@@ -1369,17 +1486,19 @@ final class ProtocolTests: XCTestCase {
         _ = try await fixture(["offline": false])
         await store.disconnect()
     }
-    @MainActor func testChangedChatLeavesEarlierPageAndFetchesItsLatestMessages() async throws {
+    @MainActor func testMismatchedStateCannotRedirectSelectionOrReplaceCachedMessages() async throws {
         _ = try await fixture(["reset": true, "longHistory": true])
         let transport = try await pairedTransport(); transport.close()
         let store = ConversationStore(); await store.refresh()
         await store.page(before: 50)
         XCTAssertEqual(store.messages.first?.text, "History message 21.")
+        let chat = store.saved.chat
         _ = try await fixture(["mismatchedChat": true])
         await store.refresh()
-        XCTAssertNil(store.before)
-        XCTAssertEqual(store.saved.chat, "22222222-2222-4222-8222-222222222222")
-        XCTAssertEqual(store.messages.map(\.id), Array(50..<80))
+        XCTAssertEqual(store.before, 50)
+        XCTAssertEqual(store.saved.chat, chat)
+        XCTAssertFalse(store.connectionNotice.isEmpty)
+        XCTAssertEqual(store.messages.map(\.id), Array(20..<50))
         XCTAssertEqual(store.saved.messages?.last?.text, "History message 80.")
         await store.disconnect()
     }
@@ -1411,9 +1530,9 @@ extension ProtocolTests {
             deadline = ContinuousClock.now.advanced(by: .seconds(3))
             repeat {
                 try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
-            } while (store.reconnecting || (latest["input"] ?? 0) <= (before["input"] ?? 0)) && ContinuousClock.now < deadline
+            } while (store.reconnecting || (latest["request"] ?? 0) <= (before["request"] ?? 0)) && ContinuousClock.now < deadline
             let requests = try XCTUnwrap(status["playbackRequests"] as? [[String: Int]])
-            let recovered = try XCTUnwrap(requests.first { ($0["input"] ?? 0) > (before["input"] ?? 0) })
+            let recovered = try XCTUnwrap(requests.first { ($0["request"] ?? 0) > (before["request"] ?? 0) })
             XCTAssertGreaterThanOrEqual(recovered["received"] ?? -1, before["received"] ?? 0,
                                         "An outage must not roll back output already buffered on the iPhone.")
             XCTAssertGreaterThan(recovered["played"] ?? 0, before["played"] ?? 0,
@@ -1530,7 +1649,7 @@ extension ProtocolTests {
 }
 
 extension ProtocolTests {
-    @MainActor func testChatSwitchKeepsTranscriptAndDraftUntilReplacementArrives() async throws {
+    @MainActor func testChatSwitchShowsDestinationDraftAndTranscriptBeforeReply() async throws {
         _ = try await fixture(["reset": true])
         let transport = try await pairedTransport(); transport.close()
         try SavedConversation().save()
@@ -1541,8 +1660,8 @@ extension ProtocolTests {
         await store.select(nil)
         store.draft = "Keep this visible during the switch."
         await store.send()
+        try await waitForConversation(store) { store.saved.outbox.isEmpty }
         let second = store.saved.chat
-        let transcript = store.messages.compactMap(\.text)
         store.draft = "Unsent draft"
         _ = try await fixture(["deferIdleState": true])
         let switching = Task { await store.select(first) }
@@ -1554,12 +1673,14 @@ extension ProtocolTests {
             }
             let status = try await fixture()
             XCTAssertEqual(status["pendingIdleStates"] as? Int, 1)
-            XCTAssertEqual(store.saved.chat, second)
-            XCTAssertEqual(store.snapshot?.chat, second)
-            XCTAssertEqual(store.messages.compactMap(\.text), transcript)
-            XCTAssertEqual(store.draft, "Unsent draft")
+            XCTAssertEqual(store.saved.chat, first)
+            XCTAssertNil(store.snapshot)
+            XCTAssertTrue(store.messages.isEmpty)
+            XCTAssertTrue(store.draft.isEmpty)
+            XCTAssertEqual(store.saved.drafts[try XCTUnwrap(second)], "Unsent draft")
             _ = try await fixture(["releaseIdleState": true])
             await switching.value
+            try await waitForConversation(store) { store.snapshot?.chat == first }
             XCTAssertEqual(store.saved.chat, first)
             XCTAssertEqual(store.snapshot?.chat, first)
             XCTAssertTrue(store.messages.isEmpty)
@@ -1607,7 +1728,7 @@ extension ProtocolTests {
                 XCTAssertTrue(store.draft.isEmpty)
                 _ = try await fixture(["releaseIdleState": true, "offline": false])
                 await sending.value
-                await store.refresh()
+                try await waitForConversation(store) { store.saved.outbox.isEmpty }
                 XCTAssertTrue(store.saved.outbox.isEmpty)
                 XCTAssertEqual(store.messages.filter { $0.text == "Keep my message on screen." }.count, 1)
                 let status = try await fixture()
@@ -1621,7 +1742,7 @@ extension ProtocolTests {
 }
 
 extension ProtocolTests {
-    @MainActor func testChatSwitchRetriesItsDestinationAfterConnectionReturns() async throws {
+    @MainActor func testOfflineChatSwitchKeepsItsDestinationAfterConnectionReturns() async throws {
         _ = try await fixture(["reset": true])
         let transport = try await pairedTransport(); transport.close()
         try SavedConversation().save()
@@ -1631,29 +1752,21 @@ extension ProtocolTests {
         let first = try XCTUnwrap(store.saved.chat)
         store.draft = "First chat draft"
         await store.select(nil)
-        let second = store.saved.chat
+        let second = try XCTUnwrap(store.saved.chat)
+        try await waitForConversation(store) { store.snapshot?.chat == second }
+        _ = try await fixture(["offline": true])
+        await store.refresh()
+        XCTAssertFalse(store.connected)
         store.showChats = true
-        _ = try await fixture(["deferLifecycle": true])
-        let switching = Task { await store.select(first) }
-        defer { switching.cancel() }
-        do {
-            for _ in 0..<150 {
-                if (try await fixture()["pendingActions"] as? [Any])?.count == 1 { break }
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            _ = try await fixture(["offline": true, "releaseActions": true])
-            await switching.value
-            XCTAssertEqual(store.saved.chat, second)
-            XCTAssertTrue(store.showChats)
-            XCTAssertFalse(store.connected)
-            _ = try await fixture(["offline": false])
-            await store.refresh()
-            XCTAssertEqual(store.saved.chat, first, "Recovery must finish the requested switch, not silently reopen the previous chat.")
-            XCTAssertEqual(store.draft, "First chat draft")
-            XCTAssertFalse(store.showChats)
-        } catch {
-            _ = try? await fixture(["releaseActions": true, "offline": false])
-            throw error
-        }
+        let started = ContinuousClock.now
+        await store.select(first)
+        XCTAssertLessThan(started.duration(to: .now), .milliseconds(50))
+        XCTAssertEqual(store.saved.chat, first)
+        XCTAssertEqual(store.draft, "First chat draft")
+        XCTAssertFalse(store.showChats)
+        _ = try await fixture(["offline": false])
+        try await waitForConversation(store) { store.snapshot?.chat == first && store.connected }
+        XCTAssertEqual(store.saved.chat, first)
+        XCTAssertEqual(store.draft, "First chat draft")
     }
 }

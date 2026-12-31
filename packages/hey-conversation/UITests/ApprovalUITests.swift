@@ -76,7 +76,9 @@ extension ConversationUITests {
         XCTAssertEqual(messageField.value as? String, draft)
         app.buttons["startVoice"].tap()
         XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 10))
-        _ = try approvalFixture(["longApproval": true])
+        let status = try approvalFixture(["longApproval": true])
+        let approval = try XCTUnwrap(status["approval"] as? [String: String])
+        let text = try XCTUnwrap(approval["text"])
         XCTAssertTrue(app.buttons["Allow once"].waitForExistence(timeout: 10))
         approvalControlsRemainAccessible()
         XCTAssertTrue(app.buttons["endVoice"].isHittable)
@@ -86,7 +88,33 @@ extension ConversationUITests {
         XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 5), .completed)
         approvalControlsRemainAccessible()
         XCTAssertTrue(app.buttons["endVoice"].isHittable)
+        XCTAssertTrue(app.buttons["muteVoice"].isHittable)
+        let details = app.scrollViews["approvalDetails"]
+        let content = app.staticTexts.matching(NSPredicate(format: "label == %@", text)).firstMatch
+        let font = UIFont.preferredFont(forTextStyle: .footnote,
+                                        compatibleWith: UITraitCollection(preferredContentSizeCategory: .accessibilityExtraExtraExtraLarge))
+        let command = try XCTUnwrap(text.range(of: "git diff \\"))
+        // Measure the exact first command line, not only the approval heading or action buttons.
+        let commandPrefix = String(text[..<command.upperBound]) as NSString
+        let commandVisible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let viewport = details.frame.intersection(self.app.frame)
+            guard content.exists, content.frame.width > 0, viewport.height >= ceil(font.lineHeight * 2) else { return false }
+            let commandBottom = commandPrefix.boundingRect(
+                with: CGSize(width: content.frame.width, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font], context: nil).height
+            return content.frame.minY >= viewport.minY - 1 && content.frame.minY + ceil(commandBottom) <= viewport.maxY + 1
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [commandVisible], timeout: 5), .completed,
+                       "The actual git diff command must be readable in landscape while voice and largest text are active.")
         shot("approval-voice-05-landscape")
+        for _ in 0..<30 where content.frame.maxY > details.frame.maxY + 1 { details.swipeUp() }
+        XCTAssertLessThanOrEqual(content.frame.maxY, details.frame.maxY + 1)
+        XCTAssertGreaterThanOrEqual(content.frame.maxY - font.lineHeight, details.frame.minY,
+                                   "The final line of command details must also remain reachable while voice is active.")
+        approvalControlsRemainAccessible()
+        XCTAssertTrue(app.buttons["muteVoice"].isHittable)
+        XCTAssertTrue(app.buttons["endVoice"].isHittable)
+        shot("approval-voice-05a-landscape-details-end")
         app.buttons["endVoice"].tap()
         XCTAssertTrue(app.buttons["endVoice"].waitForNonExistence(timeout: 10))
         XCTAssertTrue(app.buttons["Allow once"].isHittable)

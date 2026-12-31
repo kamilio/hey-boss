@@ -86,4 +86,59 @@ final class PersistenceTests: XCTestCase {
         XCTAssertTrue(reset.drafts.isEmpty)
         XCTAssertTrue(store.notice.isEmpty, "Explicitly confirmed disconnect must allow a clean connection afterward.")
     }
+
+    @MainActor func testOfflineNavigationAndSendPersistBeforeReturning() async throws {
+        let first = UUID().uuidString, second = UUID().uuidString
+        var cache = SavedConversation()
+        cache.chat = first
+        cache.chats = [Chat(id: first, title: "First"), Chat(id: second, title: "Second")]
+        cache.transcripts = [first: [Message(speaker: "You", text: "First transcript")],
+                             second: [Message(speaker: "You", text: "Second transcript")]]
+        cache.drafts = [first: "First draft", second: "Second draft"]
+        try cache.save()
+        let store = ConversationStore()
+        defer { store.foreground(false); store.transport?.close() }
+        XCTAssertEqual(store.chats.map(\.id), [first, second])
+        XCTAssertEqual(store.messages.first?.text, "First transcript")
+        store.busy = true // An unrelated remote action must not lock local navigation.
+        store.showChats = true
+        var started = ContinuousClock.now
+        await store.select(second)
+        XCTAssertLessThan(started.duration(to: .now), .milliseconds(50))
+        XCTAssertEqual(store.saved.chat, second)
+        XCTAssertEqual(store.messages.first?.text, "Second transcript")
+        XCTAssertEqual(store.draft, "Second draft")
+        XCTAssertFalse(store.showChats)
+        started = .now
+        await store.select(nil)
+        XCTAssertLessThan(started.duration(to: .now), .milliseconds(50))
+        let created = try XCTUnwrap(store.saved.chat)
+        XCTAssertNotNil(UUID(uuidString: created))
+        XCTAssertTrue(store.messages.isEmpty)
+        XCTAssertTrue(store.draft.isEmpty)
+        store.draft = "Send this only to the new chat"
+        started = .now
+        await store.send()
+        XCTAssertLessThan(started.duration(to: .now), .milliseconds(50))
+        XCTAssertTrue(store.draft.isEmpty)
+        let message = try XCTUnwrap(store.saved.outbox.first)
+        XCTAssertEqual(message.chat, created)
+        let disk = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
+        XCTAssertEqual(disk.pendingChats, [created])
+        XCTAssertEqual(disk.outbox.map(\.id), [message.id])
+        XCTAssertEqual(disk.drafts, [first: "First draft", second: "Second draft"])
+
+        let relaunched = ConversationStore()
+        defer { relaunched.foreground(false); relaunched.transport?.close() }
+        XCTAssertEqual(relaunched.saved.chat, created)
+        XCTAssertEqual(relaunched.chats.first?.id, created)
+        XCTAssertEqual(relaunched.saved.outbox.map(\.id), [message.id])
+        await relaunched.select(first)
+        XCTAssertEqual(relaunched.messages.first?.text, "First transcript")
+        XCTAssertEqual(relaunched.draft, "First draft")
+        await relaunched.select(second)
+        XCTAssertEqual(relaunched.messages.first?.text, "Second transcript")
+        XCTAssertEqual(relaunched.draft, "Second draft")
+        XCTAssertEqual(relaunched.saved.outbox.first?.chat, created)
+    }
 }

@@ -383,6 +383,12 @@ func audit() {
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_TRANSITIONS"] {
         app.finishLaunching(); try! auditPhoneTransitions(root); return
     }
+    if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_MUTED_INTERRUPTION"] {
+        app.finishLaunching(); try! auditMutedInterruption(root); return
+    }
+    if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_ENDED_PHONE_SESSION"] {
+        app.finishLaunching(); try! auditEndedPhoneSession(root); return
+    }
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_QUEUE"] {
         app.finishLaunching(); try! auditPhoneQueue(root); return
     }
@@ -5852,6 +5858,155 @@ import FoundationModels
 }
 
 @available(macOS 26, *)
+func auditEndedPhoneSession(_ path: String) throws {
+    let root = URL(fileURLWithPath:path), saveURL = root.appendingPathComponent("current.json")
+    let chat = VoiceConversation(cli:"/usr/bin/false", saveURL:saveURL)
+    let sessions = VoiceConversation.Sessions(chat), ended = UUID(), missingChat = UUID()
+    func request(_ action: String, _ session: UUID, chat: UUID? = nil) throws -> PhoneRequest {
+        var fields = ["action":action, "session":session.uuidString]
+        fields["chat"] = chat?.uuidString
+        return try JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:fields))
+    }
+    // A stop can beat its start, even before the requested chat reaches the Mac.
+    _ = try sessions.phone(request("stop", ended, chat:missingChat))
+    let rejected = try sessions.phone(request("start", ended, chat:missingChat))
+    precondition(rejected["ended"] as? Bool == true && chat.audio == nil)
+    _ = try sessions.phone(request("stop", ended))
+    let stored = try JSONSerialization.jsonObject(with:Data(contentsOf:saveURL)) as! [String:Any]
+    precondition((stored["endedPhoneSessions"] as? [String]) == [ended.uuidString])
+    let restored = VoiceConversation(cli:chat.cli, saveURL:saveURL)
+    let relaunched = VoiceConversation.Sessions(restored)
+    let afterRestart = try relaunched.phone(request("start", ended, chat:missingChat))
+    precondition(afterRestart["ended"] as? Bool == true && restored.audio == nil,
+                 "A delayed Start must not resurrect an ended session after daemon restart")
+    let direct = try restored.phone(request("start", ended))
+    precondition(direct["ended"] as? Bool == true)
+
+    let next = UUID(), audio = ReviewAudio()
+    audio.phoneSession = next; restored.audio = audio
+    restored.state(.listening,"Listening")
+    let state = try restored.phone(JSONDecoder().decode(PhoneRequest.self, from:Data(#"{"action":"state"}"#.utf8)))
+    let chatID = UUID(uuidString:state["chat"] as! String)!
+    _ = try relaunched.phone(request("stop", ended))
+    precondition(restored.audio === audio && !audio.stopped, "An old stop must leave a newer session alone")
+    let accepted = try relaunched.phone(request("start", next, chat:chatID))
+    precondition(accepted["inputAcknowledged"] as? Bool == true)
+    _ = try relaunched.phone(request("stop", next, chat:chatID))
+    precondition(audio.stopped && restored.audio == nil)
+    let stoppedAgain = try relaunched.phone(request("start", next, chat:chatID))
+    precondition(stoppedAgain["ended"] as? Bool == true)
+
+    let failedURL = root.appending(path:"failed/current.json")
+    let failed = VoiceConversation(cli:chat.cli, saveURL:failedURL), unsaved = UUID()
+    try FileManager.default.createDirectory(at:failedURL, withIntermediateDirectories:true)
+    do {
+        _ = try failed.phone(request("stop", unsaved))
+        preconditionFailure("Stop must not acknowledge a failed durable write")
+    } catch { }
+    let held = try failed.phone(request("start", unsaved))
+    precondition(held["ended"] as? Bool == true)
+    try FileManager.default.removeItem(at:failedURL)
+    _ = try failed.phone(request("stop", unsaved))
+    let recovered = VoiceConversation(cli:chat.cli, saveURL:failedURL)
+    let retried = try recovered.phone(request("start", unsaved))
+    precondition(retried["ended"] as? Bool == true)
+    print("PASS stop-before-start survives restart, rejects late starts, isolates newer sessions, and retries failed durable writes")
+}
+
+@available(macOS 26, *)
+func auditMutedInterruption(_ path: String) throws {
+    let root = URL(fileURLWithPath: path)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let detector = root.appendingPathComponent("detector")
+    try Data("#!/bin/sh\nexec /bin/cat >/dev/null\n".utf8).write(to: detector)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: detector.path)
+    let chat = VoiceConversation(cli: detector.path, saveURL: root.appendingPathComponent("current.json"))
+    let audio = ReviewAudio(), session = UUID()
+    audio.phoneSession = session
+    _ = try audio.listen(cli: detector.path)
+    chat.audio = audio // Synthetic detector and PCM only; no microphone, speech model or agent.
+    defer { chat.stop("Finished") }
+    func exchange() throws -> [String: Any] {
+        try audio.exchange(JSONDecoder().decode(PhoneRequest.self, from: Data("{\"action\":\"exchange\",\"session\":\"\(session)\"}".utf8)))
+    }
+    let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
+    let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1200)!
+    pcm.frameLength = 1200
+    pcm.floatChannelData![0].update(repeating: 0.25, count: 1200)
+    audio.auditPhonePlayback(pcm)
+    chat.state(.thinking, "Thinking…")
+    chat.receive(.began)
+    let opening = Data(repeating: 17, count: 640)
+    chat.receive(.pcm(opening))
+    precondition(chat.phase == .recording && chat.recording == opening)
+    let held = try exchange()
+    precondition(held["paused"] as? Bool == true)
+    chat.setListeningPaused(true)
+    precondition(audio.inputMuted && chat.recording == nil && chat.phase == .thinking,
+                 "Mute must leave the held reply free to continue without sending the interruption")
+    let resumed = try exchange()
+    precondition(resumed["paused"] as? Bool == false && (resumed["pcm"] as? String)?.isEmpty == false,
+                 "Reply PCM must still reach the muted phone")
+    chat.setListeningPaused(true)
+    chat.receive(.pcm(opening)); chat.receive(.ended)
+    precondition(audio.inputMuted && chat.recording == nil && chat.rows.isEmpty)
+    chat.toggleMute()
+    precondition(!audio.inputMuted)
+    chat.receive(.began); chat.receive(.pcm(opening))
+    precondition(chat.recording == opening, "Unmuting must allow a fresh interruption")
+    chat.setListeningPaused(true)
+    chat.state(.listening, "Listening"); chat.setListeningPaused(false)
+    chat.receive(.began); chat.receive(.pcm(opening))
+    chat.setListeningPaused(true)
+    precondition(chat.phase == .recording && chat.recording == opening && audio.inputMuted,
+                 "Ordinary unfinished dictation retains its existing pause behavior")
+    chat.setListeningPaused(false); chat.receive(.pcm(opening))
+    precondition(chat.recording == opening + opening)
+    let state = try chat.phone(JSONDecoder().decode(PhoneRequest.self, from:Data(#"{"action":"state"}"#.utf8)))
+    func mute(_ value: Bool?) throws {
+        var fields: [String: Any] = ["action":"mute", "chat":state["chat"]!, "session":session.uuidString]
+        fields["muted"] = value
+        let response = try chat.phone(JSONDecoder().decode(PhoneRequest.self, from: JSONSerialization.data(withJSONObject: fields)))
+        precondition(response["muted"] as? Bool == audio.inputMuted)
+    }
+    try mute(true); try mute(true)
+    precondition(audio.inputMuted, "Retrying an explicit mute must never unmute capture")
+    try mute(false); try mute(false)
+    precondition(!audio.inputMuted, "Retrying an explicit unmute must keep capture enabled")
+    try mute(nil)
+    precondition(audio.inputMuted, "Existing clients retain the toggle protocol")
+
+    try mute(false)
+    chat.state(.thinking, "Thinking…")
+    chat.event(["Approval":["id":"synthetic-approval", "payload":["params":["command":"synthetic audit"]]]])
+    let approval = chat.approvalSheet
+    precondition(approval != nil)
+    audio.auditPhonePlayback(pcm)
+    chat.receive(.began); chat.receive(.pcm(opening))
+    precondition(chat.phase == .recording && chat.recording == opening && (try! exchange())["paused"] as? Bool == true)
+    try mute(true); try mute(true)
+    precondition(audio.inputMuted && chat.recording == nil && chat.phase == .thinking,
+                 "An approval must not reject microphone mute or strand the interrupted reply")
+    let approvedMute = try chat.phone(JSONDecoder().decode(PhoneRequest.self, from:Data(#"{"action":"state"}"#.utf8)))
+    precondition(approvedMute["muted"] as? Bool == true && approvedMute["canPause"] as? Bool == false,
+                 "Refreshing while approval blocks playback controls must retain microphone mute")
+    precondition((approvedMute["approval"] as? [String:Any])?["id"] as? String == "synthetic-approval")
+    let approvalReply = try exchange()
+    precondition(approvalReply["paused"] as? Bool == false && (approvalReply["pcm"] as? String)?.isEmpty == false)
+    chat.receive(.began); chat.receive(.pcm(opening)); chat.receive(.ended)
+    precondition(chat.recording == nil && chat.approvalSheet === approval)
+    chat.state(.listening, "Listening")
+    try mute(false); try mute(false)
+    chat.receive(.began); chat.receive(.pcm(opening))
+    try mute(true)
+    precondition(audio.inputMuted && chat.phase == .recording && chat.recording == opening && chat.voiceStatus["listeningPaused"] as? Bool == true,
+                 "Approval-visible mute must preserve ordinary unfinished dictation")
+    try mute(false); chat.receive(.pcm(opening))
+    precondition(!audio.inputMuted && chat.recording == opening + opening && chat.approvalSheet === approval)
+    print("PASS mute remains independent of approval, releases held reply PCM, survives refresh/replay, and preserves paused dictation")
+}
+
+@available(macOS 26, *)
 func auditDictationHandoff(_ root: String) {
     let url = URL(fileURLWithPath: root).appendingPathComponent("current.json")
     try! FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -6215,7 +6370,9 @@ func auditParallelChats(_ path: String) throws {
     }
     desktop.input.stringValue = "Keep the Mac draft"
     precondition(desktop.beginSession()); desktop.state(.thinking,"Desktop reply")
-    let a = try call("new")["chat"] as! String, b = try call("new")["chat"] as! String
+    let requested = UUID().uuidString
+    let a = try call("new", ["message":requested])["chat"] as! String, b = try call("new")["chat"] as! String
+    precondition(a == requested && (try! call("new", ["message":requested])["chat"] as? String) == a)
     precondition(a != b && sessions.current === desktop && desktop.input.stringValue == "Keep the Mac draft")
     _ = try call("send",["chat":a,"message":UUID().uuidString,"text":"First phone conversation"])
     _ = try call("send",["chat":b,"message":UUID().uuidString,"text":"Second phone conversation"])
@@ -6258,6 +6415,43 @@ func auditParallelChats(_ path: String) throws {
     _ = try call("stop",["chat":b,"session":voiceA.phoneSession!.uuidString])
     precondition(first.audio == nil && second.audio == nil)
     precondition(try! call("state",["chat":a])["chat"] as? String == a)
+    let original = try call("state", ["chat":a])["messages"] as! [[String:Any]]
+    _ = try call("new", ["message":a])
+    let retried = try call("state", ["chat":a])["messages"] as! [[String:Any]]
+    precondition(NSArray(array:retried).isEqual(to:original), "Retrying new must keep the live conversation")
+    let restored = VoiceConversation(cli:desktop.cli, saveURL:URL(fileURLWithPath:path).appendingPathComponent("current.json"))
+    let reopened = VoiceConversation.Sessions(restored)
+    _ = try reopened.phone(request("new", ["message":a]))
+    let afterRestart = try reopened.phone(request("state", ["chat":a]))["messages"] as! [[String:Any]]
+    precondition(NSArray(array:afterRestart).isEqual(to:original), "Retrying new after a daemon restart must preserve saved messages")
+
+    let root = URL(fileURLWithPath:path), orphan = root.appendingPathComponent("orphan")
+    try FileManager.default.createDirectory(at: orphan, withIntermediateDirectories: true)
+    try FileManager.default.copyItem(at:root.appendingPathComponent(a + ".jsonl"), to:orphan.appendingPathComponent(a + ".jsonl"))
+    let orphaned = VoiceConversation.Sessions(VoiceConversation(cli:desktop.cli, saveURL:orphan.appendingPathComponent("current.json")))
+    _ = try orphaned.phone(request("new", ["message":a]))
+    let recovered = try orphaned.phone(request("state", ["chat":a]))["messages"] as! [[String:Any]]
+    precondition(NSArray(array:recovered).isEqual(to:original), "A transcript written before its index must survive creation retry")
+
+    let failedIndex = root.appendingPathComponent("failed/current.json"), failedID = UUID().uuidString
+    let retrying = VoiceConversation.Sessions(VoiceConversation(cli:desktop.cli, saveURL:failedIndex))
+    try FileManager.default.createDirectory(at:failedIndex, withIntermediateDirectories:true)
+    do { _ = try retrying.phone(request("new", ["message":failedID])); preconditionFailure("Creation acknowledged a failed index write") }
+    catch {}
+    let list = try JSONDecoder().decode(Request.self, from: Data(#"{"command":"chat_list","sync":false}"#.utf8))
+    var pair = [Int32](repeating:0,count:2)
+    precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+    let client = FileHandle(fileDescriptor:pair[0], closeOnDealloc:true)
+    retrying.current.handleChat(list, Reply(pair[1]))
+    let failedList = (try JSONSerialization.jsonObject(with:client.readToEnd()!) as! [String:Any])["chats"] as! [[String:Any]]
+    precondition(!failedList.contains { $0["id"] as? String == failedID }, "Failed creation must roll back its in-memory index")
+    let notebook = failedIndex.deletingLastPathComponent().appendingPathComponent(failedID + ".jsonl")
+    let recorded = try Data(contentsOf:notebook)
+    try FileManager.default.removeItem(at:failedIndex)
+    _ = try retrying.phone(request("new", ["message":failedID]))
+    let persisted = try JSONSerialization.jsonObject(with:Data(contentsOf:failedIndex)) as! [String:Any]
+    precondition((persisted["chats"] as! [[String:Any]]).filter { $0["id"] as? String == failedID }.count == 1)
+    precondition(try! Data(contentsOf:notebook).starts(with:recorded), "Retry must retain the notebook saved before the index failed")
     print("PASS independent phone chats, simultaneous replies/voice, isolated approvals and desktop selection")
 }
 

@@ -72,10 +72,10 @@ extension ConversationUITests {
         shot("sidebar-recovery-03-online")
         try control(["offline": true])
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
+        XCTAssertTrue(app.buttons["startVoice"].isEnabled, "Paired voice capture must not wait for a connection poll.")
         app.terminate(); app.launch()
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
+        XCTAssertTrue(app.buttons["startVoice"].isEnabled, "Paired voice capture must not wait for a connection poll.")
         shot("sidebar-recovery-04-offline-relaunch")
         try control(["offline": false])
         let recovered = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -100,6 +100,8 @@ extension ConversationUITests {
         let firstID = try XCTUnwrap(rows.allElementsBoundByIndex.first(where: { $0.isSelected })).identifier
         XCTAssertEqual(app.buttons.matching(identifier: firstID).count, 1)
         app.buttons["Done"].tap()
+        XCTAssertTrue(app.buttons["New chat"].waitForNonExistence(timeout: 5))
+        XCTAssertFalse(rows.firstMatch.exists, "The closed drawer must not expose offscreen chats to accessibility.")
         let field = messageField
         let firstDraft = "Draft in the first conversation."
         let secondDraft = "Draft in the second conversation."
@@ -111,9 +113,19 @@ extension ConversationUITests {
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [created], timeout: 5), .completed)
         field.tap(); field.typeText(secondDraft)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        let headerTop = app.buttons["Chats"].frame.minY
+        shot("selected-chat-02-keyboard-before-drawer")
         app.buttons["Chats"].tap()
         let first = app.buttons[firstID]
         XCTAssertTrue(first.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        for control in [app.buttons["New chat"], app.buttons["Done"]] {
+            XCTAssertTrue(control.isHittable)
+            XCTAssertGreaterThanOrEqual(control.frame.minY, headerTop,
+                                       "Opening chats from the keyboard must keep its controls below the status bar.")
+        }
+        shot("selected-chat-02a-drawer-after-keyboard")
         let secondID = try XCTUnwrap(rows.allElementsBoundByIndex.first(where: { $0.isSelected })).identifier
         XCTAssertNotEqual(secondID, firstID)
         XCTAssertEqual(app.buttons.matching(identifier: secondID).count, 1)
@@ -206,7 +218,7 @@ extension ConversationUITests {
         XCTAssertEqual(app.staticTexts.matching(identifier: message).count, 1)
     }
 
-    @MainActor func testOfflineDrawerDisablesNewChat() throws {
+    @MainActor func testOfflineDrawerKeepsNavigationAvailable() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
         app.launchArguments = []
@@ -214,12 +226,12 @@ extension ConversationUITests {
         _ = try pairFixture()
         try control(["offline": true])
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 10))
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["startVoice"])], timeout: 12), .completed)
-        XCTAssertFalse(app.buttons["newConversation"].isEnabled)
+        XCTAssertTrue(app.buttons["startVoice"].isEnabled, "Paired voice capture must not wait for a connection poll.")
+        XCTAssertTrue(app.buttons["newConversation"].isEnabled)
         app.buttons["Chats"].tap()
         let newChat = app.buttons["New chat"]
         XCTAssertTrue(newChat.waitForExistence(timeout: 5))
         shot("offline-drawer-03-new-chat")
-        XCTAssertFalse(newChat.isEnabled, "The drawer must disable new-chat creation while offline, matching the header.")
+        XCTAssertTrue(newChat.isEnabled, "The drawer must allow new chats immediately, matching the header.")
     }
 }

@@ -2,6 +2,22 @@ import XCTest
 @testable import HeyConversation
 
 final class TransportRoutingTests: XCTestCase {
+    @MainActor func testClosingDuringLocalProbeCannotCreateTaskOnInvalidatedSession() async throws {
+        _ = try await fixture(["reset": true])
+        let connection = try Connection.profile(await fixtureProfile())
+        for _ in 0..<50 {
+            let transport = Transport(connection)
+            let request = Task { try? await transport.api(["action": "state"]) }
+            await Task.yield()
+            transport.close()
+            _ = await request.value
+            do {
+                _ = try await transport.api(["action": "state"])
+                XCTFail("Closed transports must reject requests before creating a URLSession task.")
+            } catch is CancellationError { }
+        }
+    }
+
     private func fixture(_ fields: [String: Bool] = [:]) async throws -> [String: Any] {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/control")!)
         request.httpMethod = "POST"

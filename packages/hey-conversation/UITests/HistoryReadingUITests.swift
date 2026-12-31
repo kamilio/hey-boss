@@ -2,6 +2,53 @@ import XCTest
 import UIKit
 
 extension ConversationUITests {
+    @MainActor func testReplyGrowthFollowsLatestWithoutMovingOlderReading() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = []
+        defer { app.terminate() }
+        _ = try pairFixture()
+        try control(["streamingSelection": true])
+        XCTAssertTrue(app.textViews["Ready for a focused conversation."].waitForExistence(timeout: 10))
+        // Replace the same message with rich content: its native blocks settle after the revision arrives.
+        try control(["richContent": true])
+        let scroll = app.scrollViews["conversationTranscript"]
+        let last = app.links.matching(NSPredicate(format: "label == %@", "complete")).firstMatch
+        XCTAssertTrue(last.waitForExistence(timeout: 10))
+        let followed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            last.isHittable && last.frame.minY >= scroll.frame.minY && last.frame.maxY <= scroll.frame.maxY
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [followed], timeout: 5), .completed, "Late row sizing must keep the final line visible.")
+        XCTAssertFalse(app.buttons["Back to latest"].exists)
+        shot("follow-latest-rich-growth")
+
+        scroll.swipeDown()
+        XCTAssertTrue(app.buttons["Back to latest"].waitForExistence(timeout: 5))
+        // UIKit exposes this linked heading as a TextView; traversal indices change when a reply arrives.
+        let headings = app.textViews.matching(NSPredicate(format: "label == %@", "A focused conversation"))
+        let reading = headings.firstMatch
+        XCTAssertTrue(reading.waitForExistence(timeout: 5))
+        XCTAssertEqual(headings.count, 1, "Track one exact heading across the appended reply.")
+        XCTAssertGreaterThan(reading.frame.width, 0)
+        XCTAssertGreaterThan(reading.frame.height, 0)
+        XCTAssertGreaterThanOrEqual(reading.frame.minY, scroll.frame.minY)
+        XCTAssertLessThanOrEqual(reading.frame.maxY, scroll.frame.maxY)
+        shot("follow-latest-older-reading-before-reply")
+        let readingY = reading.frame.minY
+        try control(["toolReply": true])
+        let reply = app.textViews["The checks are complete."].firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 10))
+        shot("follow-latest-older-reading-held")
+        XCTAssertEqual(reading.frame.minY, readingY, accuracy: 2, "An arriving message must not move a user reading older content.")
+        XCTAssertTrue(app.buttons["Back to latest"].isHittable)
+        app.buttons["Back to latest"].tap()
+        let returned = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            reply.isHittable && reply.frame.maxY <= scroll.frame.maxY && !self.app.buttons["Back to latest"].exists
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [returned], timeout: 5), .completed)
+        shot("follow-latest-returned")
+    }
+
     @MainActor func testLandscapeKeyboardKeepsLatestLineVisible() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
@@ -12,10 +59,17 @@ extension ConversationUITests {
         let last = app.textViews["History message 80."].firstMatch
         XCTAssertTrue(last.waitForExistence(timeout: 10))
         messageField.tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        let keyboardVisible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            let keyboard = self.app.keyboards.firstMatch
+            return keyboard.exists && keyboard.frame.height > 0 && keyboard.frame.minY > 0
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [keyboardVisible], timeout: 5), .completed,
+                       "Enable the Simulator software keyboard; an empty keyboard accessibility element does not exercise keyboard layout.")
         XCUIDevice.shared.orientation = .landscapeLeft
         let landscape = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            self.app.frame.width > self.app.frame.height && self.app.keyboards.firstMatch.exists
+            let keyboard = self.app.keyboards.firstMatch
+            return self.app.frame.width > self.app.frame.height && keyboard.exists &&
+                keyboard.frame.height > 0 && keyboard.frame.minY > 0
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [landscape], timeout: 5), .completed)
         let scroll = app.scrollViews.firstMatch
@@ -28,6 +82,7 @@ extension ConversationUITests {
         XCTAssertEqual(result, .completed, "The complete latest line must fit above the focused composer: line=\(last.frame), viewport=\(scroll.frame)")
         messageField.typeText("Keep this thought.")
         XCTAssertEqual(messageField.value as? String, "Keep this thought.")
+        XCTAssertGreaterThan(app.keyboards.firstMatch.frame.height, 0, "Typing must retain the visible software keyboard.")
         XCTAssertGreaterThanOrEqual(last.frame.minY, scroll.frame.minY - 1)
         XCTAssertLessThanOrEqual(last.frame.maxY, scroll.frame.maxY + 1)
         XCTAssertLessThanOrEqual(app.buttons["Send message"].frame.maxY, app.keyboards.firstMatch.frame.minY)

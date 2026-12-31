@@ -70,9 +70,9 @@ struct ConversationView: View {
     @FocusState private var profileFocused: Bool
     @State private var welcomeScrollPosition = ScrollPosition()
     @State private var presentingMedia = false
-    @State private var minimizedVoice = false
     @State private var selectedVisual: String?
     @State private var atLatestMessage = true
+    @State private var latestVisible = true
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var visibleQueuedMessages = Set<String>()
     @ScaledMetric(relativeTo: .body) private var messageSize = 16.0
@@ -83,10 +83,11 @@ struct ConversationView: View {
     }
     private var wide: Bool { sizeClass == .regular }
     private var voiceActive: Bool { store.voiceOn || store.voiceStarting }
-    private var presenting: Bool { store.snapshot?.approval == nil && (presentingMedia || (voiceActive && !minimizedVoice)) }
+    private var presenting: Bool { store.snapshot?.approval == nil && presentingMedia }
     private var currentNotice: String { store.notice.isEmpty ? store.connectionNotice : store.notice }
 
     var body: some View {
+        let showChats = store.showChats
         ZStack(alignment: .leading) {
             ConversationColors.background.ignoresSafeArea()
                 .overlay { RadialGradient(colors: [ConversationColors.blueGlow, .clear], center: UnitPoint(x: 1, y: -0.18), startRadius: 0, endRadius: 650).ignoresSafeArea() }
@@ -100,46 +101,56 @@ struct ConversationView: View {
                         ZStack {
                             timeline.opacity(presenting ? 0 : 1)
                                 .allowsHitTesting(!presenting).accessibilityHidden(presenting)
-                            if presenting { voicePresentation.transition(.opacity) }
+                            if presenting { mediaPresentation.transition(.opacity) }
                         }.animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: presenting)
                         if !presenting || voiceActive || (store.snapshot?.visuals?.isEmpty ?? true) {
                             composer.layoutPriority(1)
                         }
                     }
                 }.accessibilityHidden(store.showChats && !wide)
-                if store.showChats && !wide {
-                    Color.black.opacity(0.22).ignoresSafeArea()
-                        .onTapGesture { store.showChats = false }.accessibilityLabel("Close chats")
-                    history.frame(maxWidth: 360)
-                        .background {
-                            UnevenRoundedRectangle(bottomTrailingRadius: 28, topTrailingRadius: 28)
-                                .fill(.regularMaterial).ignoresSafeArea(.container, edges: .vertical)
+                if !wide {
+                    GeometryReader { geometry in
+                        ZStack(alignment: .leading) {
+                            if showChats {
+                                Color.black.opacity(0.22).ignoresSafeArea()
+                                    .onTapGesture { store.showChats = false }.accessibilityLabel("Close chats")
+                                history.frame(width: min(360, geometry.size.width - 44), height: geometry.size.height)
+                                    .background {
+                                        UnevenRoundedRectangle(bottomTrailingRadius: 28, topTrailingRadius: 28)
+                                            .fill(.regularMaterial).ignoresSafeArea(.container, edges: .vertical)
+                                    }
+                                    .geometryGroup()
+                                    .transition(.move(edge: .leading))
+                                    .simultaneousGesture(DragGesture().onEnded {
+                                        if $0.translation.width < -60 && abs($0.translation.width) > abs($0.translation.height) { store.showChats = false }
+                                    })
+                                    .accessibilityAction(.escape) { store.showChats = false }
+                            }
                         }
-                        .padding(.trailing, 44)
-                        .transition(.move(edge: .leading))
-                        .simultaneousGesture(DragGesture().onEnded {
-                            if $0.translation.width < -60 && abs($0.translation.width) > abs($0.translation.height) { store.showChats = false }
-                        })
-                        .accessibilityAction(.escape) { store.showChats = false }
+                        .frame(width: geometry.size.width, height: geometry.size.height, alignment: .leading)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: showChats)
+                    }.ignoresSafeArea(.keyboard, edges: .bottom)
+                        .allowsHitTesting(showChats)
                 }
             }
         }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: store.showChats)
         .foregroundStyle(ConversationColors.text)
         .font(.system(size: messageSize))
         .sheet(isPresented: $store.showSettings) { settings }
         .onChange(of: wide) { _, wide in if wide { store.showChats = false } }
         .onChange(of: store.snapshot?.visuals?.last?.id) { _, _ in selectedVisual = nil }
         .onChange(of: store.snapshot?.slideState) { previous, next in
+            if next == nil, let previous, selectedVisual == nil || selectedVisual == previous.id {
+                presentingMedia = false
+            }
             if next != nil || selectedVisual == previous?.id { selectedVisual = nil }
         }
-        .onChange(of: voiceActive) { _, active in if active { minimizedVoice = false } }
         .quickLookPreview($previewURL)
         .onChange(of: previewURL) { oldURL, _ in
             if let oldURL { try? FileManager.default.removeItem(at: oldURL.deletingLastPathComponent()) }
         }
         .onChange(of: store.saved.chat) { _, _ in
-            presentingMedia = false; minimizedVoice = false; selectedVisual = nil
+            presentingMedia = false; selectedVisual = nil
             download?.cancel(); previewURL = nil
         }
         .onChange(of: store.transport.map { ObjectIdentifier($0) }) { _, _ in
@@ -156,8 +167,8 @@ struct ConversationView: View {
                 pairing = nil
             }
         }
-        .task(id: (wide || store.showChats) && store.connected) {
-            if (wide || store.showChats) && store.connected { await store.history() }
+        .task(id: [wide || store.showChats, store.connected]) {
+            if (wide || store.showChats) && store.transport != nil { await store.history() }
         }
     }
 
@@ -241,14 +252,14 @@ struct ConversationView: View {
                 Text("Conversations").font(.system(size: titleSize, weight: .semibold)).lineLimit(1)
             }
             Spacer(minLength: 0)
-            icon(presenting ? "Minimize conversation" : "Maximize conversation", presenting ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
-                composerFocused = false
-                if presenting { presentingMedia = false; minimizedVoice = true }
-                else { presentingMedia = true; minimizedVoice = false }
-            }.accessibilityIdentifier("maximizeConversation").disabled(store.snapshot?.approval != nil)
+            if !(store.snapshot?.visuals?.isEmpty ?? true) {
+                icon(presenting ? "Back to conversation" : "Show media", presenting ? "text.bubble" : "photo") {
+                    composerFocused = false; presentingMedia.toggle()
+                }.accessibilityIdentifier("maximizeConversation").disabled(store.snapshot?.approval != nil)
+            }
             if !wide { icon("Chats", "sidebar.left") { composerFocused = false; store.showChats = true } }
             icon("New conversation", "square.and.pencil") { composerFocused = false; Task { await store.select(nil) } }
-                .accessibilityIdentifier("newConversation").disabled(store.busy || !store.connected)
+                .accessibilityIdentifier("newConversation")
             icon("Connection settings", "ellipsis") { composerFocused = false; store.showSettings = true }
         }.padding(.horizontal, 12)
             .background(ConversationColors.header)
@@ -264,7 +275,7 @@ struct ConversationView: View {
                         if let start = store.snapshot?.start, start > 0 {
                             Button("Earlier messages") { Task { await store.page(before: start) } }
                                 .font(.footnote).frame(maxWidth: .infinity, minHeight: 44)
-                                .disabled(store.busy || !store.connected)
+                                .disabled(store.busy)
                         }
                         if store.snapshot != nil && store.messages.isEmpty && tools.isEmpty && (store.snapshot?.visuals?.isEmpty ?? true) && store.draft.isEmpty && store.saved.outbox.filter({ $0.chat == store.saved.chat }).isEmpty && (store.snapshot?.queue?.isEmpty ?? true) && store.snapshot?.approval == nil && !store.voiceOn && !store.voiceStarting && !composerFocused {
                             VStack(spacing: 12) {
@@ -359,6 +370,7 @@ struct ConversationView: View {
                         .padding(.bottom, store.before == nil ? 0 : 60)
                         .frame(maxWidth: 768).frame(maxWidth: .infinity)
                 }.scrollDismissesKeyboard(.interactively)
+                    .accessibilityIdentifier("conversationTranscript")
                     .scrollPosition($scrollPosition)
                     .defaultScrollAnchor(.bottom, for: .initialOffset)
                     .defaultScrollAnchor(store.before == nil && atLatestMessage ? .bottom : nil, for: .sizeChanges)
@@ -367,6 +379,15 @@ struct ConversationView: View {
                         else if phase == .idle, old != .animating {
                             atLatestMessage = context.geometry.contentSize.height - context.geometry.visibleRect.maxY < 80
                         }
+                    }
+                    .onScrollGeometryChange(for: Bool.self) { geometry in
+                        geometry.contentSize.height - geometry.visibleRect.maxY <= 24
+                    } action: { _, visible in
+                        latestVisible = visible
+                    }
+                    .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, _ in
+                        // Native text and diagrams can finish sizing after the snapshot changes.
+                        if store.before == nil, atLatestMessage { scrollPosition.scrollTo(edge: .bottom) }
                     }
                     .onAppear { scrollPosition.scrollTo(edge: .bottom) }
                     .onChange(of: geometry.size) { _, _ in
@@ -385,7 +406,7 @@ struct ConversationView: View {
                     }
                     .onChange(of: store.saved.chat) { _, _ in atLatestMessage = true; scrollPosition.scrollTo(edge: .bottom) }
                     .overlay(alignment: .bottom) {
-                        if store.before != nil || !atLatestMessage {
+                        if store.before != nil || !latestVisible {
                             Button {
                                 atLatestMessage = true
                                 if store.before != nil { Task { await store.page(before: nil) } }
@@ -393,7 +414,7 @@ struct ConversationView: View {
                             } label: {
                                 Image(systemName: "arrow.down").font(.system(size: 18, weight: .semibold)).frame(width: 44, height: 44)
                             }.accessibilityLabel(store.before == nil ? "Back to latest" : "Latest messages")
-                                .disabled(store.before != nil && (store.busy || !store.connected))
+                                .disabled(store.before != nil && store.busy)
                                 .background(ConversationColors.solid, in: Circle()).padding(8)
                         }
                     }
@@ -432,14 +453,11 @@ struct ConversationView: View {
         }
     }
 
-    private var voicePresentation: some View {
+    private var mediaPresentation: some View {
         let visuals = store.snapshot?.visuals ?? []
         let visual = visuals.first { $0.id == selectedVisual }
             ?? visuals.first { $0.id == store.snapshot?.slideState?.id }
             ?? visuals.last.flatMap { store.snapshot?.mediaHidden == true || $0.kind == "Slides" ? nil : $0 }
-        let reply = store.messages.last?.speaker == "You" ? nil : store.messages.last(where: { $0.speaker == "Hey Boss" || $0.speaker == "Codex" })?.text
-        let start = store.messages.last(where: { $0.speaker == "You" }).map { $0.id + 1 } ?? store.snapshot?.start ?? 0
-        let tools = (store.snapshot?.tools ?? []).filter { $0.at >= start }
         return VStack(spacing: 8) {
             if visuals.count > 1 {
                 Menu {
@@ -449,59 +467,47 @@ struct ConversationView: View {
                 } label: { Label("Media", systemImage: "square.stack").frame(minHeight: 44) }
                     .accessibilityIdentifier("selectMedia")
             }
-            GeometryReader { geometry in
-                let horizontal = geometry.size.width > geometry.size.height
-                let layout = horizontal ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))
-                layout {
-                    if let visual, let chat = store.saved.chat, let transport = store.transport {
-                        ConversationMedia(visual: visual, slideState: store.snapshot?.slideState, chat: chat, transport: transport)
-                            .id(chat + "/" + visual.id)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    if (voiceActive || visual == nil) && (reply?.isEmpty == false || !tools.isEmpty) {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 12) {
-                                if !tools.isEmpty { ConversationTools(tools: tools).id(start) }
-                                if let reply, !reply.isEmpty { ConversationMessage(text: reply) }
-                            }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                        }.defaultScrollAnchor(.bottom, for: .sizeChanges)
-                            .frame(maxWidth: horizontal && visual != nil ? geometry.size.width * 0.36 : .infinity,
-                                   maxHeight: !horizontal && visual != nil ? geometry.size.height * 0.28 : .infinity)
-                            .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
-                            .clipShape(RoundedRectangle(cornerRadius: 18))
-                    } else if visual == nil { Color.clear }
-                }
+            if let visual, let chat = store.saved.chat, let transport = store.transport {
+                ConversationMedia(visual: visual, slideState: store.snapshot?.slideState, chat: chat, transport: transport)
+                    .id(chat + "/" + visual.id)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if voiceActive { VoiceIndicator(store: store) }
         }.padding(.horizontal, 12).padding(.top, 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("voicePresentation")
-            .task { if voiceActive, store.before != nil { await store.page(before: nil) } }
+            .accessibilityIdentifier("mediaPresentation")
     }
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let approval = store.snapshot?.approval {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if !currentNotice.isEmpty { notice(currentNotice) }
-                        Text(approval.text).font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                let sideBySide = voiceActive && verticalSizeClass == .compact
+                let layout = sideBySide ? AnyLayout(HStackLayout(alignment: .top, spacing: 16)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                layout {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !currentNotice.isEmpty { notice(currentNotice) }
+                            Text(approval.text).font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }.frame(minHeight: approvalMinimumHeight, maxHeight: .infinity)
+                        .accessibilityIdentifier("approvalDetails")
+                    VStack(spacing: 4) {
+                        let actions = dynamicTypeSize.isAccessibilitySize && (verticalSizeClass != .compact || sideBySide) ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout())
+                        actions {
+                            Button { Task { await store.action("decline", ["text": approval.id]) } } label: {
+                                Text("Decline").fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, minHeight: 44).contentShape(Rectangle())
+                            }
+                            if !dynamicTypeSize.isAccessibilitySize { Spacer() }
+                            Button { Task { await store.action("allow", ["text": approval.id]) } } label: {
+                                Text("Allow once").fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil)
+                            }.buttonStyle(.borderedProminent).controlSize(.large).tint(ConversationColors.primary).foregroundStyle(.white)
+                        }.disabled(store.busy)
+                        if voiceActive { Divider(); voiceButtons }
                     }
-                }.frame(minHeight: approvalMinimumHeight, maxHeight: .infinity)
-                let actions = dynamicTypeSize.isAccessibilitySize && verticalSizeClass != .compact ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout())
-                actions {
-                    Button { Task { await store.action("decline", ["text": approval.id]) } } label: {
-                        Text("Decline").fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, minHeight: 44).contentShape(Rectangle())
-                    }
-                    if !dynamicTypeSize.isAccessibilitySize { Spacer() }
-                    Button { Task { await store.action("allow", ["text": approval.id]) } } label: {
-                        Text("Allow once").fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil)
-                    }.buttonStyle(.borderedProminent).controlSize(.large).tint(ConversationColors.primary).foregroundStyle(.white)
-                }.disabled(store.busy)
-                if store.voiceOn || store.voiceStarting { Divider(); composerControls }
+                    .frame(maxWidth: sideBySide ? 320 : .infinity)
+                }
             } else {
                 if !currentNotice.isEmpty { notice(currentNotice) }
                 if !voiceActive {
@@ -520,37 +526,62 @@ struct ConversationView: View {
     }
 
     private var composerControls: some View {
-            HStack(spacing: 0) {
-                if store.voiceOn || store.voiceStarting {
-                    Spacer(minLength: 0)
-                    icon(store.snapshot?.muted == true ? "Unmute microphone" : "Mute microphone", store.snapshot?.muted == true ? "mic.slash" : "mic") { Task { await store.action("mute") } }
-                        .foregroundStyle(ConversationColors.muted).disabled(store.voiceStarting)
-                    if store.phase == "recording" {
-                        icon("Send voice message", "arrow.up") { Task { await store.action("finish") } }
+        VStack(spacing: 4) {
+            if !voiceActive || store.phase == "recording" || store.snapshot?.canCancel == true || (store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false) {
+                HStack(spacing: 8) {
+                    if !voiceActive {
+                        icon("Start voice", "waveform") { composerFocused = false; store.startVoice() }
+                            .accessibilityIdentifier("startVoice")
+                    }
+                    if voiceActive && store.phase == "recording" {
+                        Button { Task { await store.action("finish") } } label: {
+                            Text("Send voice").padding(.horizontal, 8).frame(minHeight: 44)
+                        }.accessibilityLabel("Send voice message")
                     }
                     if store.snapshot?.canCancel == true {
-                        icon("Stop reply", "stop") { Task { await store.action("cancel") } }
+                        Button { Task { await store.action("cancel") } } label: {
+                            Text("Stop reply").padding(.horizontal, 8).frame(minHeight: 44)
+                        }
                     }
-                    icon("End voice", "xmark") { Task { await store.stopVoice() } }.accessibilityIdentifier("endVoice")
-                } else {
-                    icon("Start voice", "waveform") { composerFocused = false; store.startVoice() }
-                        .disabled(!store.connected || store.busy).accessibilityIdentifier("startVoice")
                     Spacer(minLength: 0)
-                }
-                if store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false {
-                    icon("Resume queued messages", "tray.and.arrow.up") { Task { await store.resumeQueue() } }.disabled(!store.connected || store.busy)
-                }
-                if !voiceActive && store.snapshot?.canCancel == true {
-                    icon("Stop reply", "stop") { Task { await store.action("cancel") } }
-                }
-                if !voiceActive {
-                  Button { Task { await store.send() } } label: {
-                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 27)).frame(width: 44, height: 44)
-                }.buttonStyle(ConversationButtonStyle()).foregroundStyle(ConversationColors.text)
-                    .disabled(store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.saved.chat == nil).accessibilityLabel("Send message")
-                }
-                if voiceActive { Spacer(minLength: 0) }
-            }.foregroundStyle(ConversationColors.muted).padding(.horizontal, -6)
+                    if store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false {
+                        icon("Resume queued messages", "tray.and.arrow.up") { Task { await store.resumeQueue() } }.disabled(store.busy)
+                    }
+                    if !voiceActive {
+                        Button { Task { await store.send() } } label: {
+                            Image(systemName: "arrow.up.circle.fill").font(.system(size: 27)).frame(width: 44, height: 44)
+                        }.foregroundStyle(ConversationColors.text)
+                            .disabled(store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.saved.chat == nil).accessibilityLabel("Send message")
+                    }
+                }.buttonStyle(ConversationButtonStyle()).foregroundStyle(ConversationColors.muted)
+            }
+            if voiceActive {
+                let horizontal = verticalSizeClass == .compact && !dynamicTypeSize.isAccessibilitySize
+                let layout = horizontal ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 4))
+                layout {
+                    VoiceIndicator(store: store).frame(minHeight: 32)
+                    if horizontal { Spacer(minLength: 0) }
+                    voiceButtons
+                }.frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    private var voiceButtons: some View {
+        let layout = dynamicTypeSize >= .accessibility3 && verticalSizeClass != .compact ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
+            Button { Task { await store.action("mute") } } label: {
+                Text(store.microphoneMuted ? "Unmute" : "Mute")
+                    .fixedSize().padding(.horizontal, 16).frame(minWidth: 88, minHeight: 44)
+                    .background(ConversationColors.accentSoft, in: Capsule())
+            }.accessibilityLabel(store.microphoneMuted ? "Unmute microphone" : "Mute microphone")
+                .accessibilityIdentifier("muteVoice")
+            Button { store.endVoice() } label: {
+                Text("End").fixedSize().padding(.horizontal, 16).frame(minWidth: 80, minHeight: 44)
+                    .background(ConversationColors.surface, in: Capsule())
+            }.foregroundStyle(ConversationColors.danger).accessibilityLabel("End voice").accessibilityIdentifier("endVoice")
+        }.font(.body.weight(.medium)).buttonStyle(ConversationButtonStyle())
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var history: some View {
@@ -559,7 +590,6 @@ struct ConversationView: View {
                 Text("Chats").font(.title2.bold()).lineLimit(1).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 icon("New chat", "square.and.pencil") { Task { await store.select(nil) } }
-                    .disabled(store.busy || !store.connected)
                 if !wide { icon("Done", "xmark") { store.showChats = false } }
             }.padding(.leading, 20).padding(.trailing, 12).padding(.vertical, 8)
             List {
@@ -575,12 +605,12 @@ struct ConversationView: View {
                                     .foregroundStyle(ConversationColors.accent).accessibilityHidden(true)
                             }
                         }.padding(.vertical, 4).foregroundStyle(.primary)
-                    }.disabled(store.busy || !store.connected).accessibilityIdentifier("chat-\(chat.id)")
+                    }.accessibilityIdentifier("chat-\(chat.id)")
                         .accessibilityAddTraits(chat.id == store.saved.chat ? .isSelected : [])
                         .listRowBackground(RoundedRectangle(cornerRadius: 10)
                             .fill(chat.id == store.saved.chat ? ConversationColors.accentSoft : .clear))
                 }
-                if store.chatNext != nil { Button("More chats") { Task { await store.history(more: true) } }.disabled(!store.connected) }
+                if store.chatNext != nil { Button("More chats") { Task { await store.history(more: true) } }.disabled(store.busy) }
             }.listStyle(.sidebar).scrollContentBackground(.hidden)
                 .contentMargins(.top, 8, for: .scrollContent).clipped()
                 .refreshable { await store.history() }
@@ -635,10 +665,29 @@ struct ConversationView: View {
             }.font(.system(size: messageSize)).scrollContentBackground(.hidden).background(ConversationColors.background)
                 .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { store.showSettings = false } } }
-                .confirmationDialog("Disconnect?", isPresented: $forget, titleVisibility: .visible) {
-                    Button("Cancel", role: .cancel) { }
-                    Button("Disconnect", role: .destructive) { Task { await store.disconnect() } }
-                } message: { Text("This removes the saved connection and unsent messages from this iPhone.") }
+                .sheet(isPresented: $forget) {
+                    VStack(spacing: 20) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text("Disconnect?").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                                Text("This removes the saved connection and unsent messages from this iPhone.")
+                            }.fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
+                        }.accessibilityIdentifier("disconnectWarningScroll")
+                        let actions = verticalSizeClass == .compact ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 12))
+                        actions {
+                            Button(role: .cancel) { forget = false } label: {
+                                Text("Cancel").fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, minHeight: 44)
+                            }.buttonStyle(.bordered)
+                            Button(role: .destructive) { forget = false; Task { await store.disconnect() } } label: {
+                                Text("Disconnect").fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, minHeight: 44)
+                            }.buttonStyle(.borderedProminent).tint(ConversationColors.danger)
+                        }.font(.body.weight(.semibold))
+                            .fixedSize(horizontal: false, vertical: true).layoutPriority(1)
+                    }.font(.body).padding(20).background(ConversationColors.background)
+                        .accessibilityElement(children: .contain).accessibilityIdentifier("disconnectConfirmation")
+                        .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
+                        .presentationDragIndicator(.visible)
+                }
         }.presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large]).presentationDragIndicator(.visible)
             .sheet(isPresented: $updatingConnection) {
                 NavigationStack {
@@ -738,18 +787,27 @@ private struct ConversationButtonStyle: ButtonStyle {
 
 private struct VoiceIndicator: View {
     var store: ConversationStore
+    private var capturing: Bool { store.captureRunning && !store.microphoneMuted }
+    private var title: String {
+        if store.playbackRunning { return "Speaking" }
+        if store.voiceOn, ["decoding", "thinking"].contains(store.snapshot?.voice.phase ?? "") { return "Processing" }
+        if store.voiceOn, store.snapshot?.voice.phase == "speaking" { return "Preparing reply" }
+        if capturing { return store.voiceOn && store.snapshot?.voice.phase == "recording" ? "Recording" : "Listening" }
+        return ""
+    }
     var body: some View {
-        HStack(spacing: 6) {
-            if !store.voiceStarting, store.voiceOn, ["listening", "recording"].contains(store.snapshot?.voice.phase ?? "listening"), store.snapshot?.muted != true,
-                    store.snapshot?.voice.listeningPaused != true, let microphone = store.microphone {
-                VoiceWaveform(microphone: microphone).id(ObjectIdentifier(microphone))
-            }
-            else { Image(systemName: store.snapshot?.muted == true ? "mic.slash" : store.phase == "speaking" ? "speaker.wave.2" : "waveform").frame(width: 54, height: 24).accessibilityHidden(true) }
-            if store.snapshot?.muted == true { Text("Muted") }
-        }.foregroundStyle(store.connectionInterrupted || store.snapshot?.muted == true ? ConversationColors.muted : ConversationColors.active)
-            .font(.title3).multilineTextAlignment(.center)
-            .frame(minHeight: 44).padding(.horizontal, 6)
-            .accessibilityElement(children: .ignore).accessibilityLabel(store.voiceTitle).accessibilityIdentifier("voiceTitle")
+        if !title.isEmpty {
+            HStack(spacing: 8) {
+                if capturing, let microphone = store.microphone {
+                    VoiceWaveform(microphone: microphone).id(ObjectIdentifier(microphone))
+                } else if store.playbackRunning {
+                    Image(systemName: "speaker.wave.2").accessibilityHidden(true)
+                }
+                Text(title).fixedSize(horizontal: false, vertical: true)
+            }.foregroundStyle(ConversationColors.active).font(.callout)
+                .frame(minHeight: 32)
+                .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityIdentifier("voiceTitle")
+        }
     }
 }
 
@@ -765,16 +823,16 @@ struct VoiceWaveform: View {
                 Capsule().frame(width: 2, height: heights[index])
             }
         }.frame(width: 54, height: 24).accessibilityHidden(true)
-            .animation(reduceMotion ? nil : .linear(duration: 0.08), value: heights)
+            .animation(reduceMotion ? nil : .linear(duration: 0.032), value: heights)
             .task(id: scenePhase) {
                 heights = Array(repeating: 4, count: 11)
                 guard scenePhase == .active else { return }
                 while !Task.isCancelled {
                     let rms = microphone.level
-                    // Match Hey Talk's −60…−18 dBFS range and 80 ms scrolling history.
+                    // Follow local capture within a frame pair, over the −60…−18 dBFS range.
                     let height = rms > 0 ? 4 + 18 * min(1, max(0, (20 * log10(rms) + 60) / 42)) : 4
                     heights.removeFirst(); heights.append(height)
-                    do { try await Task.sleep(for: .milliseconds(80)) }
+                    do { try await Task.sleep(for: .milliseconds(32)) }
                     catch { return }
                 }
             }

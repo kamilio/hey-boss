@@ -24,6 +24,10 @@ extension ConversationUITests {
         try control(["slideCue": NSNull()])
         let hidden = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !position.exists }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 10), .completed)
+        XCTAssertTrue(messageField.waitForExistence(timeout: 5), "Ending the presentation must restore the conversation.")
+        card.tap()
+        XCTAssertTrue(position.waitForExistence(timeout: 5), "The saved slide card must remain available for manual review.")
+        shot("slides-native-reopened")
     }
 
     @MainActor func testMediaReadingWithLargeText() throws {
@@ -99,8 +103,10 @@ extension ConversationUITests {
                     }
                     XCTAssertTrue(card.waitForExistence(timeout: 5))
                     XCTAssertTrue(card.isHittable, "The saved media card must be visible before opening it.")
-                    card.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-                    XCTAssertTrue(app.webViews.firstMatch.waitForExistence(timeout: 5))
+                    card.tap()
+                    let opened = app.webViews.firstMatch.waitForExistence(timeout: 5)
+                    if !opened { shot("replay-\(index)-media-open-failed-\(end)") }
+                    XCTAssertTrue(opened)
                     let loaded = visual["kind"] as? String == "Falstad" ? "Pause" : visual["kind"] as? String == "Image" ? "Read diagram" : "Show whole diagram"
                     XCTAssertTrue(app.webViews.buttons[loaded].waitForExistence(timeout: 15))
                     XCTAssertFalse(app.staticTexts["Connecting…"].exists)
@@ -112,6 +118,9 @@ extension ConversationUITests {
                         shot("replay-\(index)-overview-\(end)")
                     }
                     app.buttons["maximizeConversation"].tap()
+                    let restored = app.buttons["startVoice"].waitForExistence(timeout: 5)
+                    if !restored { shot("replay-\(index)-media-close-failed-\(end)") }
+                    XCTAssertTrue(restored, "Closing media must restore the conversation controls.")
                 }
             }
         }
@@ -125,6 +134,10 @@ extension ConversationUITests {
         try control(["mediaContent": true])
         app.buttons["startVoice"].tap()
         XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 15))
+        XCTAssertFalse(app.webViews.firstMatch.exists, "Starting voice must keep the transcript visible.")
+        let card = app.buttons["Show media: Falstad example"]
+        XCTAssertTrue(card.waitForExistence(timeout: 10))
+        card.tap()
         let circuit = app.webViews.buttons["Pause"]
         XCTAssertTrue(circuit.waitForExistence(timeout: 15), "Falstad must mount the shared live circuit renderer.")
         circuit.tap()

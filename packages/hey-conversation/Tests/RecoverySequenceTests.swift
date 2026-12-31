@@ -1,6 +1,15 @@
 import XCTest
 @testable import HeyConversation
 
+@MainActor func waitForConversation(_ store: ConversationStore, until condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+    while !condition(), ContinuousClock.now < deadline {
+        await store.refresh()
+        if !condition() { try await Task.sleep(for: .milliseconds(20)) }
+    }
+    XCTAssertTrue(condition(), "Conversation did not reconcile: \(store.notice) \(store.connectionNotice)")
+}
+
 final class RecoverySequenceTests: XCTestCase {
     private struct Random: RandomNumberGenerator {
         var state: UInt64
@@ -35,7 +44,9 @@ final class RecoverySequenceTests: XCTestCase {
         let second = try XCTUnwrap(store.saved.chat)
         store.draft = "Show this chat without waiting for the previous chat."
         await store.send()
+        try await waitForConversation(store) { store.saved.outbox.isEmpty }
         await store.select(first)
+        try await waitForConversation(store) { store.snapshot?.chat == first }
 
         _ = try await fixture(["deferIdleState": true])
         let olderRead = Task { await store.refresh() }
@@ -49,7 +60,7 @@ final class RecoverySequenceTests: XCTestCase {
         // Leave the old response held, while allowing the newly selected chat's state to reply.
         _ = try await fixture(["deferIdleState": false])
         await store.select(second)
-        let loadedChat = store.snapshot?.chat
+        let loadedChat = store.saved.chat
         let loadedMessages = store.messages.compactMap(\.text)
         status = try await fixture()
         _ = try await fixture(["releaseIdleState": true])
@@ -58,11 +69,11 @@ final class RecoverySequenceTests: XCTestCase {
         XCTAssertEqual(status["pendingIdleStates"] as? Int, 1, "The previous request must still be waiting during selection.")
         XCTAssertEqual(loadedChat, second, "An unrelated old state request must not leave the selected chat blank.")
         XCTAssertTrue(loadedMessages.contains("Show this chat without waiting for the previous chat."))
-        XCTAssertEqual(store.snapshot?.chat, second, "The late old response must not restore the previous chat.")
+        XCTAssertEqual(store.saved.chat, second, "The late old response must not restore the previous chat.")
         XCTAssertEqual(store.messages.compactMap(\.text), loadedMessages)
     }
 
-    @MainActor func testSelectingChatDiscardsStateRequestedWhileOpenWaits() async throws {
+    @MainActor func testRapidSelectionsAndDraftsIgnoreHeldReplies() async throws {
         _ = try await fixture(["reset": true])
         let connection = try Connection.profile(await fixtureProfile())
         try connection.save(); try SavedConversation().save()
@@ -70,57 +81,98 @@ final class RecoverySequenceTests: XCTestCase {
         defer { store.foreground(false); store.transport?.close() }
         await store.refresh()
         let first = try XCTUnwrap(store.saved.chat)
-        let firstDraft = "Keep the first chat's draft after opening it."
-        store.draft = firstDraft
+        store.draft = "First draft"
         await store.select(nil)
         let second = try XCTUnwrap(store.saved.chat)
-        XCTAssertNotEqual(first, second)
-        let secondDraft = "Keep the second chat's draft when its late state arrives."
-        store.draft = secondDraft; store.persist()
-
-        _ = try await fixture(["deferLifecycle": true])
-        let selecting = Task { await store.select(first) }
-        var olderRead: Task<Void, Never>?
-        defer { selecting.cancel(); olderRead?.cancel() }
+        try await waitForConversation(store) { store.snapshot?.chat == second }
+        store.draft = "Second draft"
+        _ = try await fixture(["deferIdleState": true])
+        let oldPoll = Task { await store.refresh() }
+        defer { oldPoll.cancel() }
         do {
             var status = try await fixture()
-            var deadline = ContinuousClock.now.advanced(by: .seconds(3))
-            while (status["pendingActions"] as? [Any])?.count != 1, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
-            }
-            XCTAssertEqual((status["pendingActions"] as? [Any])?.count, 1)
-            XCTAssertEqual((status["pendingActions"] as? [[String: Any]])?.first?["action"] as? String, "open")
-            XCTAssertEqual(store.saved.chat, second)
-
-            // The selection has advanced, but the held open has not replaced the old chat yet.
-            _ = try await fixture(["deferIdleState": true])
-            olderRead = Task { await store.refresh() }
-            status = try await fixture()
-            deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
             while status["pendingIdleStates"] as? Int != 1, ContinuousClock.now < deadline {
                 try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
             }
             XCTAssertEqual(status["pendingIdleStates"] as? Int, 1)
-            _ = try await fixture(["deferIdleState": false])
-            _ = try await fixture(["releaseActions": true])
-            await selecting.value
-            status = try await fixture()
-            XCTAssertEqual(status["pendingIdleStates"] as? Int, 1, "The old chat's state must remain held until selection finishes.")
-            XCTAssertEqual(store.saved.chat, first)
-            XCTAssertEqual(store.snapshot?.chat, first, "Opening a chat must fetch its state despite a poll started while open waited.")
-            XCTAssertEqual(store.draft, firstDraft)
-
+            for selected in [first, second, first] {
+                let started = ContinuousClock.now
+                await store.select(selected)
+                XCTAssertLessThan(started.duration(to: .now), .milliseconds(50))
+                XCTAssertEqual(store.saved.chat, selected)
+                XCTAssertEqual(store.draft, selected == first ? "First draft" : "Second draft")
+                XCTAssertFalse(store.busy)
+            }
+            store.draft = "Typed in first while replies wait"
+            let started = ContinuousClock.now
+            await store.send()
+            XCTAssertLessThan(started.duration(to: .now), .milliseconds(50))
+            XCTAssertTrue(store.draft.isEmpty)
+            XCTAssertEqual(store.saved.outbox.first?.chat, first)
+            XCTAssertEqual(store.saved.drafts[second], "Second draft")
             _ = try await fixture(["releaseIdleState": true])
-            await olderRead?.value
-            XCTAssertEqual(store.saved.chat, first, "A poll started while open waited must not restore the old chat.")
-            XCTAssertEqual(store.snapshot?.chat, first)
-            XCTAssertEqual(store.draft, firstDraft)
-            XCTAssertEqual(store.saved.drafts[first], firstDraft)
-            XCTAssertEqual(store.saved.drafts[second], secondDraft)
+            await oldPoll.value
+            try await waitForConversation(store) { store.saved.outbox.isEmpty && store.snapshot?.chat == first }
+            XCTAssertEqual(store.saved.chat, first)
+            XCTAssertEqual(store.messages.filter { $0.text == "Typed in first while replies wait" }.count, 1)
+            XCTAssertEqual(store.saved.drafts[second], "Second draft")
         } catch {
-            _ = try? await fixture(["releaseActions": true, "releaseIdleState": true])
-            selecting.cancel(); olderRead?.cancel()
-            await selecting.value; await olderRead?.value
+            _ = try? await fixture(["releaseIdleState": true])
+            throw error
+        }
+    }
+
+    @MainActor func testHeldNewReplyRelaunchAndSendUseOneChatAndOneReceipt() async throws {
+        _ = try await fixture(["reset": true, "deferLifecycle": true])
+        let connection = try Connection.profile(await fixtureProfile())
+        try connection.save(); try SavedConversation().save()
+        let store = ConversationStore()
+        await store.refresh()
+        var relaunched: ConversationStore?
+        defer {
+            store.foreground(false); store.transport?.close()
+            relaunched?.foreground(false); relaunched?.transport?.close()
+        }
+        do {
+            let started = ContinuousClock.now
+            await store.select(nil)
+            XCTAssertLessThan(started.duration(to: .now), .milliseconds(50))
+            let chat = try XCTUnwrap(store.saved.chat)
+            var status = try await fixture()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while (status["pendingActions"] as? [[String: Any]])?.contains(where: { $0["action"] as? String == "new" }) != true,
+                  ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+            }
+            XCTAssertEqual(store.saved.pendingChats, [chat])
+            store.draft = "Exactly once after a lost creation reply"
+            await store.send()
+            let id = try XCTUnwrap(store.saved.outbox.first?.id)
+            store.foreground(false); store.transport?.close()
+            _ = try await fixture(["offline": true, "releaseActions": true])
+            let restored = ConversationStore(); relaunched = restored
+            XCTAssertEqual(restored.saved.chat, chat)
+            XCTAssertEqual(restored.chats.first?.id, chat)
+            XCTAssertEqual(restored.saved.pendingChats, [chat])
+            XCTAssertEqual(restored.saved.outbox.first?.id, id)
+            XCTAssertTrue(restored.draft.isEmpty)
+            _ = try await fixture(["offline": false, "lostQueued": true])
+            await restored.refresh()
+            XCTAssertEqual(restored.saved.chat, chat)
+            XCTAssertEqual(restored.saved.outbox.first?.id, id)
+            _ = try await fixture(["offline": false])
+            try await waitForConversation(restored) { restored.saved.outbox.isEmpty }
+            XCTAssertTrue(restored.saved.pendingChats.isEmpty)
+            let listed = try await restored.call("list")
+            XCTAssertEqual((listed["chats"] as? [[String: Any]])?.filter { $0["id"] as? String == chat }.count, 1)
+            XCTAssertEqual(restored.messages.filter { $0.phoneID == id }.count, 1)
+            status = try await fixture()
+            XCTAssertEqual(status["receipts"] as? Int, 1)
+            XCTAssertEqual((status["receiptChats"] as? [String: String])?[id], chat)
+            XCTAssertEqual(status["delivered"] as? Int, 1)
+        } catch {
+            _ = try? await fixture(["offline": false, "releaseActions": true])
             throw error
         }
     }
@@ -183,6 +235,7 @@ final class RecoverySequenceTests: XCTestCase {
         for _ in 0..<2 {
             await store.select(nil)
             chats.append(try XCTUnwrap(store.saved.chat))
+            try await waitForConversation(store) { store.snapshot?.chat == store.saved.chat }
         }
         XCTAssertEqual(Set(chats).count, 3)
 
@@ -211,13 +264,26 @@ final class RecoverySequenceTests: XCTestCase {
                     let item = try XCTUnwrap(store.saved.outbox.first { $0.text == text }, context)
                     submitted[item.id] = (chat, text); drafts[chat] = nil
                 case 2:
-                    _ = try await fixture(["offline": false, "lost": false, "delayedSend": false])
+                    _ = try await fixture(["offline": false, "lost": false, "lostQueued": false, "delayedSend": false])
                     await store.refresh()
+                    try await waitForConversation(store) { store.connected && store.snapshot?.chat == chat }
+                    let beforeLoss = try await fixture()
+                    let attempts = try XCTUnwrap(beforeLoss["sendAttempts"] as? Int)
                     _ = try await fixture(["lostQueued": true])
                     store.draft = text; drafts[chat] = text
                     await store.send()
                     let item = try XCTUnwrap(store.saved.outbox.first { $0.text == text }, context)
                     submitted[item.id] = (chat, text); drafts[chat] = nil
+                    var status = try await fixture()
+                    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+                    while (status["offline"] as? Bool != true || (status["sendAttempts"] as? Int ?? 0) <= attempts || store.connected),
+                          ContinuousClock.now < deadline {
+                        await store.refresh()
+                        try await Task.sleep(for: .milliseconds(20)); status = try await fixture()
+                    }
+                    XCTAssertEqual(status["offline"] as? Bool, true, context)
+                    XCTAssertGreaterThan(status["sendAttempts"] as? Int ?? 0, attempts, "The lost-reply injection must be consumed before the next operation. \(context)")
+                    XCTAssertFalse(store.connected, context)
                 case 3:
                     _ = try await fixture(["offline": false, "lost": true, "delayedSend": true])
                     await store.refresh()
@@ -242,11 +308,17 @@ final class RecoverySequenceTests: XCTestCase {
                     await store.resumeQueue()
                     _ = try await fixture(["holdQueue": true, "queuePaused": true])
                 case 7:
-                    _ = try await fixture(["offline": false])
+                    _ = try await fixture(["offline": false, "lost": false, "lostQueued": false, "delayedSend": false])
                     await store.refresh()
+                    try await waitForConversation(store) {
+                        store.connected && store.snapshot?.chat == chat && !store.saved.outbox.contains { $0.chat == chat }
+                    }
                     if let item = store.snapshot?.queue?.randomElement(using: &random) {
                         XCTAssertNotNil(submitted[item.id], context)
                         await store.removeQueued(item.id, chat: chat)
+                        let status = try await fixture()
+                        XCTAssertEqual((status["cancelRequests"] as? [[String: String]])?.last, ["chat": chat, "message": item.id], context)
+                        XCTAssertFalse((status["queued"] as? [[String: Any]])?.contains { $0["id"] as? String == item.id } ?? true, context)
                         XCTAssertFalse(store.snapshot?.queue?.contains { $0.id == item.id } ?? false, context)
                         removed.insert(item.id)
                     }
@@ -270,10 +342,10 @@ final class RecoverySequenceTests: XCTestCase {
 
         _ = try await fixture(["offline": false, "lost": false, "lostQueued": false, "delayedSend": false])
         await store.refresh(); await store.refresh()
-        XCTAssertTrue(store.saved.outbox.isEmpty, "seed=\(seed): \(store.notice)")
         var received: [String: [String]] = [:]
         for chat in chats {
             await store.select(chat)
+            try await waitForConversation(store) { store.snapshot?.chat == chat && !store.saved.outbox.contains { $0.chat == chat } }
             _ = try await fixture(["queuePaused": true])
             await store.refresh(); await store.resumeQueue()
             var before: Int?
@@ -287,6 +359,7 @@ final class RecoverySequenceTests: XCTestCase {
             } while before != nil
         }
         let status = try await fixture()
+        XCTAssertTrue(store.saved.outbox.isEmpty, "seed=\(seed): \(store.notice)")
         let receipts = try XCTUnwrap(status["receiptChats"] as? [String: String])
         XCTAssertEqual(Set(receipts.keys), Set(submitted.keys), "seed=\(seed): retries changed message identity")
         for (id, original) in submitted {

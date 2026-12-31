@@ -107,18 +107,15 @@ extension ConversationUITests {
         for _ in 0..<3 where !disconnect.isHittable { app.swipeUp() }
         XCTAssertTrue(disconnect.isHittable)
         disconnect.tap()
-        let alert = app.sheets.firstMatch
-        XCTAssertTrue(alert.waitForExistence(timeout: 5))
-        let body = alert.staticTexts["This removes the saved connection and unsent messages from this iPhone."]
+        let confirmation = app.descendants(matching: .any).matching(identifier: "disconnectConfirmation").firstMatch
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        let body = confirmation.staticTexts["This removes the saved connection and unsent messages from this iPhone."]
         XCTAssertTrue(body.exists)
-        shot("disconnect-large-03-alert")
-        for _ in 0..<2 {
-            if alert.scrollViews.firstMatch.exists { alert.scrollViews.firstMatch.swipeUp() }
-            else { body.swipeUp() }
-        }
-        shot("disconnect-large-04-scrolled-alert")
-        alert.buttons["Cancel"].tap()
-        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        shot("disconnect-large-03-confirmation")
+        confirmation.scrollViews["disconnectWarningScroll"].swipeUp()
+        shot("disconnect-large-04-scrolled-confirmation")
+        confirmation.buttons["Cancel"].tap()
+        XCTAssertTrue(confirmation.waitForNonExistence(timeout: 5))
         app.buttons["Done"].tap()
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["startVoice"].isEnabled)
@@ -145,40 +142,52 @@ extension ConversationUITests {
         for _ in 0..<4 where !disconnect.isHittable { app.swipeUp() }
         XCTAssertTrue(disconnect.isHittable)
         disconnect.tap()
-        let alert = app.sheets.firstMatch
-        XCTAssertTrue(alert.waitForExistence(timeout: 5))
-        let title = alert.staticTexts["Disconnect?"]
-        let confirm = alert.buttons["Disconnect"]
-        let cancel = alert.buttons["Cancel"]
-        let body = alert.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "unsent")).firstMatch
-        shot("disconnect-large-landscape-03-alert")
+        let confirmation = app.descendants(matching: .any).matching(identifier: "disconnectConfirmation").firstMatch
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 5))
+        let title = confirmation.staticTexts["Disconnect?"]
+        let confirm = confirmation.buttons["Disconnect"]
+        let cancel = confirmation.buttons["Cancel"]
+        let body = confirmation.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "unsent")).firstMatch
+        let scroll = confirmation.scrollViews["disconnectWarningScroll"]
+        shot("disconnect-large-landscape-03-confirmation")
         XCTAssertTrue(title.exists)
         XCTAssertTrue(body.exists)
         XCTAssertTrue(confirm.isHittable)
         XCTAssertTrue(cancel.isHittable)
+        XCTAssertEqual(confirm.label, "Disconnect")
+        XCTAssertEqual(cancel.label, "Cancel")
         for action in [confirm, cancel] {
-            XCTAssertFalse(title.frame.intersects(action.frame), "The alert title must not overlap either action.")
+            XCTAssertGreaterThanOrEqual(action.frame.height, 44)
+            XCTAssertTrue(confirmation.frame.intersection(app.frame).contains(action.frame),
+                          "Each complete native action must fit in the visible confirmation.")
+            XCTAssertFalse(scroll.frame.intersects(action.frame), "The warning viewport must not overlap either action.")
         }
+        XCTAssertFalse(confirm.frame.intersects(cancel.frame))
         XCTAssertGreaterThan(body.frame.height, 0)
         var startVisible = false, endVisible = false
-        let scroll = alert.scrollViews.firstMatch
+        XCTAssertTrue(scroll.exists)
+        XCTAssertTrue(scroll.frame.intersection(app.frame).contains(title.frame), "The full confirmation title must be readable.")
         for _ in 0..<12 {
-            let actionTop = min(confirm.frame.minY, cancel.frame.minY)
-            let readingTop = max(alert.frame.minY, title.frame.maxY)
-            var viewport = CGRect(x: alert.frame.minX, y: readingTop,
-                                  width: alert.frame.width, height: max(0, actionTop - readingTop))
-            if scroll.exists { viewport = viewport.intersection(scroll.frame) }
+            let viewport = scroll.frame.intersection(app.frame)
             let frame = body.frame
             startVisible = startVisible || (frame.minY >= viewport.minY - 1 && frame.minY < viewport.maxY)
             endVisible = endVisible || (frame.maxY <= viewport.maxY + 1 && frame.maxY > viewport.minY)
             if startVisible && endVisible { break }
-            if scroll.exists { scroll.swipeUp() } else { body.swipeUp() }
+            scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75))
+                .press(forDuration: 0.01, thenDragTo: scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)),
+                       withVelocity: .slow, thenHoldForDuration: 0.1)
         }
-        shot("disconnect-large-landscape-04-scrolled-alert")
+        shot("disconnect-large-landscape-04-scrolled-confirmation")
         XCTAssertTrue(startVisible, "The beginning of the warning must be readable above the actions.")
         XCTAssertTrue(endVisible, "Native scrolling must reveal the end of the warning above the actions.")
+        try app.performAccessibilityAudit(for: .textClipped) { issue in
+            guard let element = issue.element else { return false }
+            // The warning scrolls; the two action labels must fit without clipped glyphs.
+            return !["Disconnect", "Cancel"].contains(element.label) &&
+                ![confirm, cancel].contains { $0.frame.intersects(element.frame) }
+        }
         cancel.tap()
-        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(confirmation.waitForNonExistence(timeout: 5))
         app.buttons["Done"].tap()
         XCTAssertTrue(app.buttons["startVoice"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["startVoice"].isEnabled)

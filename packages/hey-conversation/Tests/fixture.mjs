@@ -20,14 +20,14 @@ let holdRemoteInput=false, pendingStart=false, lostStart=false;
 const startRequests=[];
 const remoteInputReplies=[];
 const inputPackets=new Map();
-let outputSent=0, maxPlaybackLead=0;
+let outputSent=0, maxPlaybackLead=0, exchangeRequests=0;
 const playbackRequests=[];
 let missingQueuedSend=false, mismatchedChat=false, holdQueue=false, queuePaused=false, lostQueued=false, delayedSend=false;
 const delivered=new Set(), cancelRequests=[], resumeRequests=[];
 let deferIdleState=false, verifyDelay=false;
 const verifyingReplies=[];
 let deferActions=false, deferLifecycle=false, holdSend=false;
-let replyControls=false;
+let replyControls=false, decoding=false, silentPlayback=false, rejectMute=false, legacyMuteAck=false;
 let approval=null;
 const approvalDecisions=[];
 const attachmentData=readFileSync(resolve(root,'Tests/attachment.md'));
@@ -89,7 +89,12 @@ async function handler(req,res) {
     if('deferActions'in input)deferActions=input.deferActions;
     if('deferLifecycle'in input)deferLifecycle=input.deferLifecycle;
     if('holdSend'in input)holdSend=input.holdSend;
-    if(input.reset){replyControls=false;pendingStart=false;lostStart=false;startRequests.length=0;}
+    if(input.reset){replyControls=false;decoding=false;silentPlayback=false;pendingStart=false;lostStart=false;startRequests.length=0;}
+    if('decoding'in input){decoding=input.decoding;revision++;}
+    if('silentPlayback'in input){silentPlayback=input.silentPlayback;played=0;outputSent=0;}
+    if(input.reset){rejectMute=false;legacyMuteAck=false;}
+    if('rejectMute'in input)rejectMute=input.rejectMute;
+    if('legacyMuteAck'in input)legacyMuteAck=input.legacyMuteAck;
     if('pendingStart'in input)pendingStart=input.pendingStart;
     if('lostStart'in input)lostStart=input.lostStart;
     if(input.endVoice)session=null;
@@ -103,7 +108,7 @@ async function handler(req,res) {
     // Each reset starts an independent test scenario, including rate-limit state.
     if(input.reset)await resetBridge();
     if(input.reset){offline=false;remote=false;lost=false;delayedMute=false;localDown=false;localHang=false;leaveAfterSend=false;sendAttempts=0;bridgeOpens=0;session=null;muted=false;paused=false;receipts.clear();selected='11111111-1111-4111-8111-111111111111';chats.clear();chats.set(selected,{id:selected,title:'Plan for today',messages:[],queue:[]});revision++;}
-    if(input.reset){outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;}
+    if(input.reset){outputSent=0;maxPlaybackLead=0;exchangeRequests=0;playbackRequests.length=0;}
     if(input.reset){inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;lostInput=false;leaveAfterInput=false;partialInput=false;noInputAcknowledgements=false;noDuplex=false;slowInput=false;blockedInput=false;inputPackets.clear();}
     if(input.reset||input.releaseVerifyingStates){verifyDelay=false;for(const release of verifyingReplies.splice(0))release();}
     if('verifyDelay'in input)verifyDelay=input.verifyDelay;
@@ -157,7 +162,7 @@ async function handler(req,res) {
     if(input.appendStreamingTableSelection){chats.get(selected).messages[0].text=readFileSync(resolve(root,'Tests/streaming-table-selection.md'),'utf8');revision++;}
     if(input.attachmentContent){chats.get(selected).messages=[{speaker:'You',text:'',files:[attachmentFile]}];revision++;}
     if(input.queuedAttachment){chats.get(selected).messages=[];chats.get(selected).queue=[{id:'88888888-8888-4888-8888-888888888888',text:'',files:[attachmentFile]}];revision++;}
-    return json({startRequests,offline,remote,localDown,receipts:receipts.size,receiptChats:Object.fromEntries(receipts),sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingRemoteInput:remoteInputReplies.length,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,approval,approvalDecisions,attachmentRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
+    return json({firstInput:inputPackets.values().next().value?.toString('base64'),startRequests,offline,remote,localDown,receipts:receipts.size,receiptChats:Object.fromEntries(receipts),sendAttempts,session,played,tunnels:bridgeSockets.size,bridgeOpens,inputAccepted,inputBytes,inputRetries,inputMismatches,pendingRemoteInput:remoteInputReplies.length,maxPlaybackLead,playbackRequests,pendingIdleStates:idleResponses.length,verifyingStates:verifyingReplies.length,pendingActions:pendingActions.map(({action,session})=>({action,session})),actionRequests,cancelRequests,resumeRequests,approval,approvalDecisions,attachmentRequests,delivered:delivered.size,queued:[...chats.values()].flatMap(chat=>chat.queue||[])});
   }
   if(req.url==='/health')return json({local:!remote,enrollment:true},offline?503:200);
   if(req.url==='/test-profile' && req.socket.localPort===4787) {
@@ -219,6 +224,7 @@ async function handler(req,res) {
       if(p.revision!==revision)state.visuals=(chat.visuals||[]).filter(visual=>visual.at>=start&&visual.at<=end);
       if(p.revision!==revision)state.tools=(chat.tools||[]).filter(tool=>tool.at>=start&&tool.at<=end);
       if(replyControls&&session)Object.assign(state,{voice:{phase:'speaking',message:'Speaking',interrupt:true},canCancel:true,turn:'fixture-turn',interruptLabel:'Speak now'});
+      if(decoding&&session)state.voice={phase:'decoding',message:'Transcribing'};
       if(deferIdleState&&!session){idleResponses.push(()=>reply(state));return;}
       return reply(state);
     }
@@ -249,7 +255,10 @@ async function handler(req,res) {
       resumeRequests.push({chat:p.chat});queuePaused=false;holdQueue=false;
       for(const item of chat.queue||[])deliver(chat,item.text,item.id);chat.queue=[];revision++;
       return reply({chat:chat.id});
-    case 'new': selected=crypto.randomUUID();chats.set(selected,{id:selected,title:'New conversation',messages:[]});revision++;return reply({chat:selected});
+    case 'new':
+      selected=p.message||crypto.randomUUID();
+      if(!chats.has(selected)){chats.set(selected,{id:selected,title:'New conversation',messages:[]});revision++;}
+      return reply({chat:selected});
     case 'open':selected=p.chat;revision++;return reply({chat:selected});
     case 'start':
       startRequests.push(p.session);
@@ -258,14 +267,17 @@ async function handler(req,res) {
       session=p.session;muted=false;paused=false;played=0;outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();if(lostStart){lostStart=false;res.destroy();return;}return reply({chat:chat.id,duplex:p.duplex===true&&!noDuplex,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
     case 'stop':
       if(session===p.session)session=null;return reply({});
-    case 'mute':muted=!muted;if(delayedMute)await new Promise(resolve=>setTimeout(resolve,600));return reply({});
+    case 'mute':
+      if(!rejectMute)muted=!legacyMuteAck&&typeof p.muted==='boolean'?p.muted:!muted;
+      if(delayedMute)await new Promise(resolve=>setTimeout(resolve,600));
+      return reply(legacyMuteAck?{}:{muted});
     case 'pause':paused=!paused;return reply({});
     case 'cancel':
       if(!replyControls||p.message!=='fixture-turn')return json({status:'error',error:'Reply has ended.'});
       replyControls=false;paused=false;queuePaused=true;revision++;return reply({chat:chat.id});
     case 'exchange':
       if(session!==p.session)return reply({ended:true});
-      playbackRequests.push({input:p.input||0,generation:p.generation,played:p.played,received:p.received,window:p.playbackMilliseconds??500});
+      playbackRequests.push({request:++exchangeRequests,input:p.input||0,generation:p.generation,played:p.played,received:p.received,window:p.playbackMilliseconds??500});
       if(playbackRequests.length>32)playbackRequests.shift();
       if(p.pcm){
         if(slowInput)await new Promise(resolve=>setTimeout(resolve,350));
@@ -286,6 +298,7 @@ async function handler(req,res) {
         if(lostInput&&inputAccepted===p.input){lostInput=false;res.destroy();return;}
         if(leaveAfterInput&&inputAccepted===p.input&&req.socket.localPort===8443){leaveAfterInput=false;localDown=true;for(const socket of localSockets)socket.destroy();return;}
       }
+      if(silentPlayback)return reply({generation:2,paused:false,volume:1,input:inputAccepted});
       if(p.generation===1)played=Math.max(played,Math.min(outputSent,p.played??0));
       if(paused)return reply({generation:1,paused,volume:0.1,input:inputAccepted});
       // Match the audited daemon contract: first500ms, later750ms, total500–1500ms.

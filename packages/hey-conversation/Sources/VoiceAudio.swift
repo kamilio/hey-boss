@@ -6,7 +6,7 @@ final class MicrophoneBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var data = Data()
     private var muted = false
-    private var overflow = false
+    private var overflow: ConversationError?
     private var sequence = 0
     private var pending: Data?
     private var playback = [Int16]()
@@ -22,8 +22,10 @@ final class MicrophoneBuffer: @unchecked Sendable {
         appendLocked(bytes)
     }
     private func appendLocked(_ bytes: Data) {
-        guard !muted, !overflow else { return }
-        if data.count + (pending?.count ?? 0) + bytes.count > 7_680_000 { overflow = true; rms = 0 }
+        guard !muted, overflow == nil else { return }
+        if data.count + (pending?.count ?? 0) + bytes.count > 7_680_000 {
+            overflow = ConversationError("Voice stopped while offline. Some speech couldn’t be sent. Start voice when connected."); rms = 0
+        }
         else { data.append(bytes) }
     }
     func setHeadphones(_ value: Bool) {
@@ -39,7 +41,7 @@ final class MicrophoneBuffer: @unchecked Sendable {
     }
     func capture(_ samples: UnsafeBufferPointer<Int16>) {
         lock.lock(); defer { lock.unlock() }
-        guard !muted, !overflow else { return }
+        guard !muted, overflow == nil else { return }
         var stereo = [Int16](repeating: 0, count: samples.count * 2)
         var sum = 0.0
         for i in samples.indices {
@@ -52,12 +54,12 @@ final class MicrophoneBuffer: @unchecked Sendable {
         for i in 0..<used { stereo[2 * i + 1] = playback[i].littleEndian }
         playback.removeFirst(used)
         stereo.withUnsafeBytes { appendLocked(Data($0)) }
-        rms = !overflow && !samples.isEmpty ? sqrt(sum / Double(samples.count)) : 0
+        rms = overflow == nil && !samples.isEmpty ? sqrt(sum / Double(samples.count)) : 0
         capturedAt = .now
     }
     func take(maxBytes: Int = 16384) throws -> (Data, Int) {
         lock.lock(); defer { lock.unlock() }
-        if overflow { throw ConversationError("Voice stopped while offline. Some speech couldn’t be sent. Start voice when connected.") }
+        if let overflow { throw overflow }
         if let pending { return (pending, sequence) }
         let count = min(data.count, max(4, min(maxBytes, 32768)) / 4 * 4)
         guard count > 0 else { return (Data(), sequence) }
@@ -78,9 +80,13 @@ final class MicrophoneBuffer: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return data.count
     }
+    func checkCapacity() throws {
+        lock.lock(); defer { lock.unlock() }
+        if let overflow { throw overflow }
+    }
     func mute(_ value: Bool) {
         lock.lock(); defer { lock.unlock() }
-        muted = value; if value { data.removeAll(keepingCapacity: true); pending = nil; overflow = false; rms = 0; playback.removeAll(keepingCapacity: true) }
+        muted = value; if value { data.removeAll(keepingCapacity: true); pending = nil; overflow = nil; rms = 0; playback.removeAll(keepingCapacity: true) }
     }
 }
 
@@ -112,10 +118,20 @@ final class VoiceAudio {
     private(set) var received = 0
     private var tapped = false
     private var stopped = false
+    private let playbackChanged: (@MainActor @Sendable (Bool) -> Void)?
     var position: (generation: Int, played: Int, received: Int) { (generation, played, received) }
 
+    init(playbackChanged: (@MainActor @Sendable (Bool) -> Void)? = nil) {
+        self.playbackChanged = playbackChanged
+    }
+    private func reportPlayback(_ playing: Bool) {
+        guard let playbackChanged else { return }
+        Task { @MainActor in playbackChanged(playing) }
+    }
     func start() async throws {
-        guard await AVAudioApplication.requestRecordPermission() else { throw ConversationError("Allow microphone access in Settings to start voice.") }
+        if AVAudioApplication.shared.recordPermission != .granted {
+            guard await AVAudioApplication.requestRecordPermission() else { throw ConversationError("Allow microphone access in Settings to start voice.") }
+        }
         try Task.checkCancellation()
         guard !stopped else { throw CancellationError() }
         if let previous = Self.sessionOwner, previous !== self { previous.stop() }
@@ -180,6 +196,7 @@ final class VoiceAudio {
         // Route reconfiguration can stop AVAudioEngine without ending the call.
         // Rebuild the capture converter for its current hardware format.
         epoch += 1; player.stop(); received = played
+        reportPlayback(false)
         try configureInput()
         engine.prepare(); try engine.start(); player.play()
         return true
@@ -191,6 +208,7 @@ final class VoiceAudio {
         let paused = response["paused"] as? Bool ?? false
         if generation != next || paused {
             epoch += 1; player.stop()
+            reportPlayback(false)
             received = generation == next ? played : 0; played = received; generation = next
             if !paused { player.play() }
         }
@@ -226,15 +244,18 @@ final class VoiceAudio {
                 guard let self, !self.stopped, Self.sessionOwner === self,
                       self.epoch == scheduledEpoch, self.engine.isRunning else { return }
                 self.played = max(self.played, end)
+                if self.played == self.received { self.reportPlayback(false) }
             }
         }
         received = end
         if !player.isPlaying { player.play() }
+        reportPlayback(true)
     }
     func stop() {
         microphone.mute(true)
         guard !stopped else { return }
         stopped = true; epoch += 1; player.stop()
+        reportPlayback(false)
         if tapped { engine.inputNode.removeTap(onBus: 0); engine.mainMixerNode.removeTap(onBus: 0); tapped = false }
         engine.stop()
         if Self.sessionOwner === self {

@@ -1,7 +1,7 @@
 import SwiftUI
 import AVFoundation
 
-struct Chat: Decodable, Identifiable {
+struct Chat: Codable, Identifiable {
     let id: String
     let title: String
     var phase: String?
@@ -67,6 +67,9 @@ struct SavedConversation: Codable {
     var drafts: [String: String] = [:]
     var outbox: [OutboxMessage] = []
     var messages: [Message]?
+    var chats: [Chat] = []
+    var transcripts: [String: [Message]] = [:]
+    var pendingChats: [String] = []
     static var url: URL { URL.documentsDirectory.appendingPathComponent("conversations.json") }
     func save() throws {
         try JSONEncoder().encode(self).write(to: Self.url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
@@ -83,6 +86,10 @@ extension SavedConversation {
         outbox = try values.decode([OutboxMessage].self, forKey: .outbox)
         // The transcript is replaceable; drafts and unsent messages are not.
         messages = try? values.decodeIfPresent([Message].self, forKey: .messages)
+        chats = (try? values.decode([Chat].self, forKey: .chats)) ?? []
+        transcripts = (try? values.decode([String: [Message]].self, forKey: .transcripts)) ?? [:]
+        pendingChats = try values.decodeIfPresent([String].self, forKey: .pendingChats) ?? []
+        if let chat, transcripts[chat] == nil { transcripts[chat] = messages }
     }
 }
 
@@ -97,6 +104,9 @@ final class ConversationStore {
     var busy = false
     var voiceStarting = false
     var voiceOn = false
+    private(set) var captureRunning = false
+    private(set) var playbackRunning = false
+    private(set) var microphoneMuted = false
     var reconnecting = false { didSet { updateConnectionStatus() } }
     private(set) var connectionInterrupted = false
     private var connectionDelay: Task<Void, Never>?
@@ -116,10 +126,11 @@ final class ConversationStore {
     private var sessionID: String?
     private var sending: Task<Void, Never>?
     private var acknowledged = Set<String>()
-    private var openingChat: String?
+    private var navigating: Task<Void, Never>?
     private var refreshing: (id: UUID, selection: Int, session: String?)?
     private var selection = 0
-    private var stopReceipt: [String: String]?
+    private var stopReceipts = [String: [String: String]]()
+    private var stopping = [String: Task<Void, Error>]()
     private var pendingMute: Bool?
     private var pendingSave: Task<Void, Never>?
     private var cacheReadable = true
@@ -143,7 +154,8 @@ final class ConversationStore {
             do {
                 let cache = try JSONDecoder().decode(SavedConversation.self, from: Data(contentsOf: SavedConversation.url))
                 saved = cache
-                messages = (cache.chat == nil ? [] : cache.messages ?? []).enumerated().map { index, message in
+                chats = cache.chats
+                messages = (cache.chat.flatMap { cache.transcripts[$0] } ?? []).enumerated().map { index, message in
                     var message = message; message.id = index; return message
                 }
             } catch {
@@ -151,18 +163,29 @@ final class ConversationStore {
                 notice = "Saved messages could not be opened. The original file has been kept."
             }
         }
+        stopReceipts = UserDefaults.standard.dictionary(forKey: "voiceStops") as? [String: [String: String]] ?? [:]
         do {
             pairingCommand = try Connection.pairingCommand()
             if let origin = try Connection.storageID(forSavedOrigin: saved.origin), origin != saved.origin {
                 saved.origin = origin; persist()
             }
-            if let connection = try Connection.load() {
-                transport = Transport(connection)
-                if ![connection.origin.absoluteString, connection.storageID].contains(saved.origin) {
-                    saved = SavedConversation(); saved.origin = connection.storageID; messages = []
+            let connection = try Connection.load()
+            if var receipt = UserDefaults.standard.dictionary(forKey: "voiceStop") as? [String: String],
+               let id = receipt["session"] {
+                let origin = saved.origin.isEmpty ? connection?.storageID : saved.origin
+                if let origin, !origin.isEmpty {
+                    receipt["origin"] = origin
+                    if stopReceipts[id] == nil { stopReceipts[id] = receipt }
+                    saveVoiceStops()
+                    UserDefaults.standard.removeObject(forKey: "voiceStop")
                 }
             }
-            stopReceipt = UserDefaults.standard.dictionary(forKey: "voiceStop") as? [String: String]
+            if let connection {
+                transport = Transport(connection)
+                if ![connection.origin.absoluteString, connection.storageID].contains(saved.origin) {
+                    saved = SavedConversation(); saved.origin = connection.storageID; messages = []; chats = []
+                }
+            }
         } catch { notice = error.localizedDescription }
     }
     func persist() {
@@ -210,6 +233,7 @@ final class ConversationStore {
         if active { startPolling() }
         else {
             persist()
+            navigating?.cancel(); navigating = nil
             if !voiceOn && !voiceStarting { polling?.cancel(); polling = nil }
         }
     }
@@ -240,9 +264,9 @@ final class ConversationStore {
                 try save(saved)
                 try connection.save()
             } catch { candidate.close(); throw error }
-            selection += 1; openingChat = nil
+            selection += 1; navigating?.cancel(); navigating = nil
             transport?.close(); transport = candidate
-            if !sameMac { saved = SavedConversation(); messages = [] }
+            if !sameMac { saved = SavedConversation(); messages = []; chats = [] }
             saved.origin = connection.storageID; persist()
             snapshot = nil; before = nil; renderedBefore = nil
             await refresh(); startPolling()
@@ -285,10 +309,10 @@ final class ConversationStore {
         // Keep any legacy cache migration durable before replacing the credential.
         try save(saved)
         try connection.save()
-        selection += 1; openingChat = nil
+        selection += 1; navigating?.cancel(); navigating = nil
         polling?.cancel(); polling = nil
         transport?.close(); transport = Transport(connection)
-        if !sameMac { saved = SavedConversation(); messages = [] }
+        if !sameMac { saved = SavedConversation(); messages = []; chats = [] }
         saved.origin = connection.storageID; persist()
         connected = false; snapshot = nil; before = nil; renderedBefore = nil
     }
@@ -311,27 +335,24 @@ final class ConversationStore {
         guard transport != nil, !voiceStarting,
               refreshing?.selection != selection || refreshing?.session != sessionID else { return }
         let currentSelection = selection, requestedSession = sessionID, wasVoiceOn = voiceOn
-        let requestedChat = openingChat, requestedBefore = openingChat == nil ? before : nil
+        let requestedChat = saved.chat, requestedBefore = before
         let refreshID = UUID()
         refreshing = (refreshID, currentSelection, requestedSession)
         defer {
             if refreshing?.id == refreshID { refreshing = nil }
         }
         do {
-            try await finishStop()
+            retryVoiceStop()
+            if let requestedChat { try await ensureChat(requestedChat) }
             guard refreshing?.id == refreshID, currentSelection == selection, requestedSession == sessionID, !Task.isCancelled else { return }
             var fields: [String: Any] = [:]
             fields["chat"] = requestedChat
             fields["before"] = requestedBefore
-            if requestedChat == nil, renderedBefore == requestedBefore, let revision = snapshot?.revision { fields["revision"] = revision }
-            var value: [String: Any]
-            do { value = try await call("state", fields) }
-            catch where error.localizedDescription == "Chat not found." { value = try await call("state", ["chat": NSNull()]) }
-            if requestedBefore != nil, let chat = value["chat"] as? String, chat != saved.chat {
-                value = try await call("state", ["chat": chat])
-            }
+            if snapshot?.chat == requestedChat, renderedBefore == requestedBefore, let revision = snapshot?.revision { fields["revision"] = revision }
+            let value = try await call("state", fields)
             guard refreshing?.id == refreshID, currentSelection == selection, requestedSession == sessionID, !Task.isCancelled else { return }
             var next = try JSONDecoder().decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: value))
+            guard requestedChat == nil || next.chat == requestedChat else { throw ConversationError("Your Mac returned a different conversation. Try again.") }
             if snapshot?.chat == next.chat {
                 // These fields are omitted when the conversation revision is unchanged.
                 next.heading = next.heading ?? snapshot?.heading
@@ -340,22 +361,35 @@ final class ConversationStore {
                 next.visuals = next.visuals ?? snapshot?.visuals
                 if next.messages == nil { next.tools = snapshot?.tools }
             }
-            if let pendingMute { next.muted = pendingMute }
-            if requestedChat != nil { before = nil; openingChat = nil; showChats = false }
+            if pendingMute != nil || microphoneMuted { next.muted = microphoneMuted }
+            else if voiceOn {
+                microphoneMuted = next.muted
+                audio?.microphone.mute(next.muted)
+            }
             let changedChat = saved.chat != next.chat
             if changedChat { saved.chat = next.chat; saved.messages = nil; messages = []; before = nil }
+            if !chats.contains(where: { $0.id == next.chat }) {
+                chats.insert(Chat(id: next.chat, title: next.heading ?? "New chat"), at: 0)
+                saved.chats = chats
+            }
             if let incoming = next.messages {
                 messages = incoming.enumerated().map { index, message in
                     var result = message; result.id = next.start + index
                     return result
                 }
                 // Reading older pages must not replace the latest offline transcript.
-                if before == nil { saved.messages = Array(messages.suffix(30)); saveSoon() }
+                if before == nil {
+                    saved.messages = Array(messages.suffix(30))
+                    saved.transcripts[next.chat] = saved.messages
+                    saveSoon()
+                }
             }
             // Keep optimistic messages until their replacement transcript is on screen.
-            if changedChat || !acknowledged.isEmpty {
-                saved.outbox.removeAll { acknowledged.contains($0.id) }
-                acknowledged.removeAll()
+            let visibleReceipts = Set(messages.compactMap(\.phoneID) + (next.queue ?? []).map(\.id))
+            let delivered = Set(saved.outbox.filter { $0.chat == next.chat && acknowledged.contains($0.id) && visibleReceipts.contains($0.id) }.map(\.id))
+            if changedChat || !delivered.isEmpty {
+                saved.outbox.removeAll { delivered.contains($0.id) }
+                acknowledged.subtract(delivered)
                 persist()
             }
             snapshot = next
@@ -377,8 +411,9 @@ final class ConversationStore {
         guard !busy, connected, before != self.before, before.map({ $0 > 0 }) ?? true else { return }
         busy = true; defer { busy = false }
         refreshing = nil; self.before = before
+        let currentSelection = selection
         await refresh()
-        self.before = renderedBefore
+        if selection == currentSelection { self.before = renderedBefore }
     }
     func history(more: Bool = false) async {
         let currentTransport = transport, currentSelection = selection
@@ -386,7 +421,9 @@ final class ConversationStore {
             let result = try await call("list", more ? ["after": chatNext ?? ""] : [:])
             guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
             let loaded = try JSONDecoder().decode([Chat].self, from: JSONSerialization.data(withJSONObject: result["chats"] ?? []))
-            chats = more ? chats + loaded.filter { item in !chats.contains { $0.id == item.id } } : loaded
+            let local = chats.filter { item in saved.pendingChats.contains(item.id) && !loaded.contains(where: { $0.id == item.id }) }
+            chats = more ? chats + loaded.filter { item in !chats.contains { $0.id == item.id } } : local + loaded
+            saved.chats = chats; saveSoon()
             chatNext = result["next"] as? String
         } catch {
             if transport === currentTransport, selection == currentSelection, !Task.isCancelled {
@@ -396,52 +433,61 @@ final class ConversationStore {
         }
     }
     func select(_ chat: String?) async {
-        guard !busy else { return }; busy = true; defer { busy = false }
-        persist()
-        selection += 1; openingChat = nil
-        let currentTransport = transport, currentSelection = selection
-        await stopVoice()
-        guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
+        let id = chat ?? UUID().uuidString
+        var next = saved
+        next.chat = id; next.messages = next.transcripts[id]
+        if chat == nil {
+            next.pendingChats.append(id)
+            next.chats.insert(Chat(id: id, title: "New chat"), at: 0)
+        }
         do {
-            let result = try await call(chat == nil ? "new" : "open", chat.map { ["chat": $0] } ?? [:])
-            guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
-            refreshing = nil // Discard polls started before the newly opened chat was known.
-            guard let id = result["chat"] as? String else { throw ConversationError("Your Mac returned an invalid conversation.") }
-            openingChat = id; notice = ""
+            try save(next)
+        } catch { notice = "Could not save this conversation on your iPhone. Try again."; return }
+        _ = endVoice()
+        selection += 1; navigating?.cancel(); refreshing = nil
+        pendingSave?.cancel(); pendingSave = nil
+        saved = next; chats = next.chats
+        messages = (next.messages ?? []).enumerated().map { index, message in
+            var message = message; message.id = index; return message
+        }
+        snapshot = nil; before = nil; renderedBefore = nil; showChats = false; notice = ""
+        guard transport != nil else { return }
+        let currentTransport = transport, currentSelection = selection
+        navigating = Task {
             await refresh()
             guard transport === currentTransport, selection == currentSelection, !Task.isCancelled else { return }
             await history()
-        } catch {
-            if transport === currentTransport, selection == currentSelection, !Task.isCancelled {
-                if retryableTransportError(error) { connected = false; openingChat = chat }
-                else { notice = friendly(error) }
-            }
         }
+    }
+    func ensureChat(_ chat: String) async throws {
+        guard saved.pendingChats.contains(chat) else { return }
+        let currentTransport = transport
+        let result = try await call("new", ["chat": chat, "message": chat, "session": NSNull()])
+        try Task.checkCancellation()
+        guard transport === currentTransport else { throw CancellationError() }
+        guard result["chat"] as? String == chat else { throw ConversationError("Update Hey Boss on your Mac to create this saved conversation.") }
+        var next = saved; next.pendingChats.removeAll { $0 == chat }
+        try save(next); saved = next
     }
     func send() async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let chat = saved.chat, !text.isEmpty else { return }
-        let currentTransport = transport, currentSelection = selection
         let item = OutboxMessage(chat: chat, text: text)
         var next = saved; next.outbox.append(item); next.drafts[chat] = nil
         do {
             try save(next); saved = next; pendingSave?.cancel(); pendingSave = nil
-            notice = ""; await flush()
-            if !busy, transport === currentTransport, selection == currentSelection, !Task.isCancelled,
-               saved.outbox.contains(where: { $0.id == item.id }) { await refresh() }
+            notice = ""
+            Task { await flush(); await refresh() }
         }
         catch { notice = "Could not save your message. It is still in the composer." }
     }
     private func flush() async {
         guard connected, !busy, sending == nil, !saved.outbox.isEmpty, let currentTransport = transport else { return }
-        guard snapshot?.queuedSend == true else {
-            notice = "Update Hey Boss on your Mac to send saved messages."
-            return
-        }
         let task = Task {
             for item in saved.outbox where item.error == nil && !acknowledged.contains(item.id) {
                 if busy || Task.isCancelled { break }
                 do {
+                    try await ensureChat(item.chat)
                     let state = try await call("state", ["chat": item.chat])
                     guard transport === currentTransport, !Task.isCancelled else { break }
                     guard state["chat"] as? String == item.chat else {
@@ -458,8 +504,7 @@ final class ConversationStore {
                     let result = try await call("send", ["chat": item.chat, "message": item.id, "text": item.text])
                     guard transport === currentTransport, !Task.isCancelled else { break }
                     guard (result["accepted"] as? String)?.lowercased() == item.id.lowercased() else { break }
-                    if item.chat == saved.chat { acknowledged.insert(item.id) }
-                    else { saved.outbox.removeAll { $0.id == item.id }; persist() }
+                    acknowledged.insert(item.id)
                     notice = ""
                     if !busy, selection == currentSelection {
                         refreshing = nil // Discard polls captured before this acknowledgement.
@@ -558,20 +603,41 @@ final class ConversationStore {
         if action == "pause", snapshot?.canPause != true { return }
         if action == "finish", phase != "recording" { return }
         if action == "mute" {
-            guard pendingMute == nil, voiceOn, let engine = audio, let id = requestedSession else { return }
-            let muted = !(snapshot?.muted ?? false)
-            pendingMute = muted
-            snapshot?.muted = muted
-            // Stop capture on touch, without waiting for a network round trip.
-            if muted { engine.microphone.mute(true) }
-            defer { if sessionID == id, audio === engine { pendingMute = nil } }
+            guard voiceOn || voiceStarting else { return }
+            var serverMuted = microphoneMuted
+            microphoneMuted.toggle()
+            snapshot?.muted = microphoneMuted
+            // Mute drops capture immediately; unmute buffers until the Mac confirms.
+            audio?.microphone.mute(microphoneMuted)
+            guard !voiceStarting, pendingMute == nil, let engine = audio, let id = requestedSession else { return }
             do {
-                _ = try await call(action, fields)
-                guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
+                while serverMuted != microphoneMuted {
+                    let target = microphoneMuted
+                    pendingMute = target
+                    fields["muted"] = target
+                    var result = try await call(action, fields)
+                    guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
+                    if result["muted"] == nil {
+                        // Older Macs return no mute receipt. Keep PCM buffered
+                        // until their state confirms whether capture is allowed.
+                        result = try await call("state", ["session": id])
+                    }
+                    guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
+                    guard let confirmed = result["muted"] as? Bool else { throw ConversationError("Your Mac couldn’t confirm the microphone change. Start voice again.") }
+                    if confirmed != target, confirmed != microphoneMuted {
+                        if microphoneMuted {
+                            pendingMute = nil; refreshing = nil
+                            notice = "Your microphone is muted on this iPhone. Your Mac hasn’t confirmed the change."
+                            return
+                        }
+                        throw ConversationError("Your Mac couldn’t unmute the microphone. Start voice again.")
+                    }
+                    serverMuted = confirmed
+                }
+                pendingMute = nil
+                refreshing = nil // Discard state captured before the confirmed mute change.
                 notice = ""
                 await refresh()
-                guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
-                engine.microphone.mute(muted)
             } catch {
                 guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
                 await stopVoice()
@@ -596,50 +662,102 @@ final class ConversationStore {
         }
     }
     func startVoice() {
-        guard connected, !voiceOn, !voiceStarting, let chat = saved.chat else { return }
-        let currentTransport = transport, currentSelection = selection
+        guard let currentTransport = transport, !voiceOn, !voiceStarting, let chat = saved.chat else { return }
+        let currentSelection = selection
         voiceStarting = true; notice = ""
+        microphoneMuted = false; snapshot?.muted = false
+        UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+        UIApplication.shared.isIdleTimerDisabled = true
+        retryVoiceStop()
         starting = Task {
             guard !Task.isCancelled else { return }
             let currentStart = starting
-            let engine = await VoiceAudio()
+            let engine = await VoiceAudio { [weak self] playing in
+                guard let self, self.starting == currentStart else { return }
+                self.playbackRunning = playing
+            }
             guard !Task.isCancelled, voiceStarting, audio == nil,
                   transport === currentTransport, selection == currentSelection else {
-                if starting == currentStart { starting = nil; voiceStarting = false }
+                if starting == currentStart {
+                    starting = nil; voiceStarting = false; microphoneMuted = false
+                    UIApplication.shared.isIdleTimerDisabled = false
+                }
                 await engine.stop(); return
             }
-            engine.microphone.mute(true); audio = engine
+            engine.microphone.mute(microphoneMuted); audio = engine
             let id = UUID().uuidString
             do {
                 try await engine.start()
                 guard !Task.isCancelled, audio === engine, voiceStarting, sessionID == nil,
                       transport === currentTransport, selection == currentSelection else { throw CancellationError() }
-                try await finishStop()
-                guard !Task.isCancelled, audio === engine, voiceStarting, sessionID == nil,
-                      transport === currentTransport, selection == currentSelection else { throw CancellationError() }
+                captureRunning = true
+                // Keep capture healthy even when creating the chat or starting
+                // the server takes longer than a route reconfiguration.
+                pumping = Task {
+                    do {
+                        while voiceStarting, audio === engine, !Task.isCancelled {
+                            _ = try await engine.recoverIfNeeded()
+                            try engine.microphone.checkCapacity()
+                            try await Task.sleep(for: .milliseconds(65))
+                        }
+                    } catch {
+                        guard !Task.isCancelled, audio === engine else { return }
+                        endVoice()
+                        notice = friendly(error)
+                    }
+                }
                 sessionID = id
-                UserDefaults.standard.set(["chat": chat, "session": id], forKey: "voiceStop")
+                // Save before Start; a crash can leave an accepted session on the Mac.
+                stopReceipts[id] = ["chat": chat, "session": id, "origin": currentTransport.connection.storageID]
+                saveVoiceStops()
                 var ready: [String: Any] = [:]
+                var retryMilliseconds = 65
                 repeat {
                     guard !Task.isCancelled, audio === engine, sessionID == id,
                           transport === currentTransport, selection == currentSelection else { throw CancellationError() }
-                    do { ready = try await call("start", ["chat": chat, "duplex": true]) }
+                    do {
+                        try await ensureChat(chat)
+                        guard !Task.isCancelled, audio === engine, sessionID == id,
+                              transport === currentTransport, selection == currentSelection else { throw CancellationError() }
+                        ready = try await call("start", ["chat": chat, "session": id, "duplex": true])
+                        retryMilliseconds = 65
+                    }
                     catch {
                         guard retryableTransportError(error) else { throw error }
                         ready = ["pending": true]
+                        retryMilliseconds = min(max(250, retryMilliseconds * 2), 2000)
                     }
-                    if ready["pending"] as? Bool == true { try await Task.sleep(for: .milliseconds(500)) }
+                    if ready["pending"] as? Bool == true { try await Task.sleep(for: .milliseconds(retryMilliseconds)) }
                 } while ready["pending"] as? Bool == true
                 guard !Task.isCancelled, audio === engine, sessionID == id,
                       transport === currentTransport, selection == currentSelection else { throw CancellationError() }
+                if ready["ended"] as? Bool == true { throw CancellationError() }
                 guard ready["duplex"] as? Bool == true, ready["inputAcknowledged"] as? Bool == true else { throw ConversationError("Update Hey Boss on your Mac to start voice.") }
                 let inputBytes = min(32768, max(4, ready["inputBytes"] as? Int ?? 16384)) / 4 * 4
                 try Task.checkCancellation()
                 snapshot?.voice = Snapshot.Voice(phase: "listening", message: "Listening", interrupt: false, listeningPaused: false)
-                snapshot?.muted = false; snapshot?.paused = false; snapshot?.canPause = false; snapshot?.interruptLabel = nil
-                engine.microphone.mute(false); voiceStarting = false; voiceOn = true; reconnecting = false
-                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-                UIApplication.shared.isIdleTimerDisabled = true
+                snapshot?.paused = false; snapshot?.canPause = false; snapshot?.interruptLabel = nil
+                var serverMuted = false
+                while serverMuted != microphoneMuted {
+                    let target = microphoneMuted
+                    var result = try await call("mute", ["chat": chat, "session": id, "muted": target])
+                    guard !Task.isCancelled, audio === engine, sessionID == id,
+                          transport === currentTransport, selection == currentSelection else { throw CancellationError() }
+                    if result["muted"] == nil { result = try await call("state", ["chat": chat, "session": id]) }
+                    guard !Task.isCancelled, audio === engine, sessionID == id,
+                          transport === currentTransport, selection == currentSelection else { throw CancellationError() }
+                    guard let confirmed = result["muted"] as? Bool else { throw ConversationError("Your Mac couldn’t confirm the microphone change. Start voice again.") }
+                    if confirmed != target, confirmed != microphoneMuted {
+                        if microphoneMuted {
+                            notice = "Your microphone is muted on this iPhone. Your Mac hasn’t confirmed the change."
+                            break
+                        }
+                        throw ConversationError("Your Mac couldn’t unmute the microphone. Start voice again.")
+                    }
+                    serverMuted = confirmed
+                }
+                voiceStarting = false; voiceOn = true; reconnecting = false
+                pumping?.cancel()
                 pumping = Task { await pump(engine, id: id, chat: chat, inputBytes: inputBytes) }
                 await refresh()
             } catch {
@@ -660,7 +778,9 @@ final class ConversationStore {
                 guard !Task.isCancelled, sessionID == id, audio === engine else { return }
                 let position = await engine.position
                 guard !Task.isCancelled, sessionID == id, audio === engine else { return }
-                let (pcm, input) = try engine.microphone.take(maxBytes: inputBytes)
+                // A muted server acknowledges and discards PCM. Keep the first
+                // unmuted words local until the control request is confirmed.
+                let (pcm, input) = try pendingMute == nil ? engine.microphone.take(maxBytes: inputBytes) : (Data(), 0)
                 var fields: [String: Any] = ["chat": chat, "session": id, "generation": position.generation, "played": position.played, "received": position.received, "playbackMilliseconds": 1500]
                 if !pcm.isEmpty { fields["pcm"] = pcm.base64EncodedString(); fields["input"] = input }
                 let response = try await call("exchange", fields)
@@ -677,7 +797,7 @@ final class ConversationStore {
                     try await engine.playback(response)
                     guard !Task.isCancelled, sessionID == id, audio === engine else { return }
                 }
-                engine.microphone.mute(pendingMute != nil || snapshot?.muted == true)
+                engine.microphone.mute(microphoneMuted)
                 reconnecting = false; connected = true
                 retryMilliseconds = 250
                 // Pace blocked input too; network time is part of the interval.
@@ -697,46 +817,68 @@ final class ConversationStore {
             }
         }
     }
-    func stopVoice() async {
+    @discardableResult func endVoice() -> Task<Void, Never> {
         let engine = audio, id = sessionID
-        let receipt = id.map { ["chat": saved.chat ?? "", "session": $0] }
+        let receipt = id.flatMap { stopReceipts[$0] }
         let currentTransport = transport, currentSelection = selection
         starting?.cancel(); starting = nil; pumping?.cancel(); pumping = nil
         pendingMute = nil
         engine?.microphone.mute(true)
         audio = nil; sessionID = nil; voiceStarting = false; voiceOn = false; reconnecting = false
+        captureRunning = false; playbackRunning = false; microphoneMuted = false
         UIApplication.shared.isIdleTimerDisabled = false
-        if let receipt { stopReceipt = receipt }
-        async let stopped: Void? = engine?.stop()
-        guard let receipt else { _ = await stopped; return }
-        do { try await finishStop() }
-        catch {
-            if stopReceipt == receipt, sessionID == nil, !voiceStarting, transport === currentTransport, selection == currentSelection {
-                if !retryableTransportError(error) { notice = friendly(error) }
+        return Task {
+            async let stopped: Void? = engine?.stop()
+            if let receipt, let currentTransport {
+                do { try await finishStop(receipt, using: currentTransport) }
+                catch {
+                    if id.flatMap({ stopReceipts[$0] }) == receipt, sessionID == nil, !voiceStarting, transport === currentTransport, selection == currentSelection {
+                        if !retryableTransportError(error) { notice = friendly(error) }
+                    }
+                }
             }
+            _ = await stopped
         }
-        _ = await stopped
     }
-    private func finishStop() async throws {
-        guard let receipt = stopReceipt else { return }
-        do { _ = try await call("stop", receipt) }
-        catch where ["Voice session ended.", "Chat not found."].contains(error.localizedDescription) { }
-        guard stopReceipt == receipt else { return }
-        stopReceipt = nil
-        if UserDefaults.standard.dictionary(forKey: "voiceStop") as? [String: String] == receipt {
-            UserDefaults.standard.removeObject(forKey: "voiceStop")
+    func stopVoice() async { await endVoice().value }
+    private func saveVoiceStops() {
+        if stopReceipts.isEmpty { UserDefaults.standard.removeObject(forKey: "voiceStops") }
+        else { UserDefaults.standard.set(stopReceipts, forKey: "voiceStops") }
+    }
+    func retryVoiceStop() {
+        guard let transport else { return }
+        // The live session's receipt is for crash recovery, not a pending End.
+        for (id, receipt) in stopReceipts where id != sessionID && receipt["origin"] == transport.connection.storageID {
+            Task { try? await finishStop(receipt, using: transport) }
         }
+    }
+    private func finishStop(_ receipt: [String: String], using currentTransport: Transport) async throws {
+        guard let id = receipt["session"], stopReceipts[id] == receipt,
+              receipt["origin"] == currentTransport.connection.storageID else { return }
+        let task: Task<Void, Error>
+        if let pending = stopping[id] { task = pending }
+        else {
+            task = Task {
+                var fields: [String: Any] = ["session": id]
+                fields["chat"] = receipt["chat"]
+                fields["action"] = "stop"
+                do { _ = try await currentTransport.api(fields) }
+                catch where ["Voice session ended.", "Chat not found."].contains(error.localizedDescription) { }
+            }
+            stopping[id] = task
+        }
+        defer { if stopping[id] == task { stopping[id] = nil } }
+        try await task.value
+        guard stopReceipts[id] == receipt else { return }
+        stopReceipts[id] = nil
+        saveVoiceStops()
     }
     func interrupted() {
         guard voiceOn || voiceStarting else { return }
-        let currentTransport = transport, currentSelection = selection, requestedSession = sessionID
-        Task {
-            guard voiceOn || voiceStarting, transport === currentTransport, selection == currentSelection, sessionID == requestedSession else { return }
-            await stopVoice()
-        }
+        endVoice()
     }
     func disconnect() async {
-        selection += 1; openingChat = nil
+        selection += 1; navigating?.cancel(); navigating = nil
         let currentTransport = transport, currentSelection = selection
         sending?.cancel()
         await stopVoice()

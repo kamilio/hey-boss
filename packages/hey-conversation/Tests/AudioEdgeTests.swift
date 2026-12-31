@@ -5,6 +5,37 @@ import Darwin
 @testable import HeyConversation
 
 final class AudioEdgeTests: XCTestCase {
+    @MainActor func testPlaybackStatusEndsWhenLocalBuffersFinishOrArePaused() async throws {
+        var playing = false
+        let audio = await VoiceAudio { playing = $0 }
+        do {
+            try await audio.start()
+            var deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while audio.microphone.queuedBytes == 0, ContinuousClock.now < deadline {
+                _ = try await audio.recoverIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertGreaterThan(audio.microphone.queuedBytes, 0)
+            let pcm = Data(repeating: 0, count: 24000).base64EncodedString()
+            try await audio.playback(["generation": 1, "offset": 0, "rate": 24000.0, "pcm": pcm])
+            deadline = ContinuousClock.now.advanced(by: .seconds(1))
+            while !playing, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertTrue(playing, "Speaking begins when local output is scheduled and the player is running.")
+            deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while playing, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertFalse(playing, "A drained local queue must stop showing Speaking without another server response.")
+            let position = await audio.position
+            XCTAssertEqual(position.played, 12000)
+            try await audio.playback(["generation": 1, "offset": 12000, "rate": 24000.0, "pcm": pcm])
+            try await audio.playback(["generation": 1, "paused": true])
+            try await Task.sleep(for: .milliseconds(20))
+            XCTAssertFalse(playing, "Discarded reply buffers must clear local playback status.")
+        } catch {
+            await audio.stop(); throw error
+        }
+        await audio.stop()
+    }
+
     func testDuplexCapturePreservesUserSpeechAndRenderedReferenceAcrossRetries() throws {
         let microphone = MicrophoneBuffer()
         [Int16(100), -200].withUnsafeBufferPointer { microphone.bufferPlayback($0) }

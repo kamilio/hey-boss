@@ -59,7 +59,7 @@ struct PhoneRequest: Codable {
     let compactTools: Bool?
     let toolID: String?
     let preferSVG: Bool?
-    let duplex, keepRecording: Bool?
+    let duplex, keepRecording, muted: Bool?
     let file: ConversationFile?
     let data: String?
     let files: [UUID]?
@@ -10433,6 +10433,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     private final class Library: Codable {
         var speechVoice: String? { didSet { dirty = true } }
         var speechVoices: [String: String]? { didSet { dirty = true } }
+        var endedPhoneSessions: Set<UUID>? { didSet { dirty = true } }
         var selected = UUID() { didSet { dirty = true } }
         var draftDirectory: URL?
         var draftSelections: [Selection]?
@@ -10448,7 +10449,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             }
         }
         var dirty = true
-        enum CodingKeys: String, CodingKey { case selected, draftDirectory, draftSelections, draftCapture, draftText, chats, speechVoice, speechVoices }
+        enum CodingKeys: String, CodingKey { case selected, draftDirectory, draftSelections, draftCapture, draftText, chats, speechVoice, speechVoices, endedPhoneSessions }
     }
     private var library = Library()
     private var chatID: UUID?
@@ -10483,27 +10484,39 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return chats.values.allSatisfy { $0.save() }
         }
         func phone(_ request: PhoneRequest) throws -> [String:Any] {
+            if request.action == "start", let session = request.session,
+               current.library.endedPhoneSessions?.contains(session) == true { return ["ended":true] }
             let source = request.session.flatMap { id in chats.values.first { $0.audio?.phoneSession == id } }
-            if request.action == "exchange" || request.action == "stop" {
-                guard let source else { return request.action == "exchange" ? ["ended":true] : [:] }
+            if request.action == "stop" { return try (source ?? current).phone(request) }
+            if request.action == "exchange" {
+                guard let source else { return ["ended":true] }
                 return try source.phone(request)
             }
             let fresh = request.action == "new"
-            let id = fresh ? UUID() : request.chat ?? current.selected
+            let id = fresh ? request.message ?? UUID() : request.chat ?? current.selected
+            let creating = fresh && !current.library.chats.contains(where: { $0.id == id })
             let target: VoiceConversation
             if let existing = chats[id] { target = existing }
             else {
                 guard fresh || current.library.chats.contains(where: { $0.id == id && $0.archived != true }) else { throw StorageError(description:"Chat not found.") }
                 target = VoiceConversation(cli:current.cli, saveURL:current.saveURL, chat:id)
-                if fresh {
-                    target.restoreError = nil; target.clearTurns(); target.input.stringValue = ""
-                    target.directory = nil; target.selections = []; target.pendingCapture = nil; target.refreshScope()
+                if creating {
+                    let legacy = target.chatURL(id), notebook = legacy.deletingPathExtension().appendingPathExtension("jsonl")
+                    if FileManager.default.fileExists(atPath: legacy.path) || FileManager.default.fileExists(atPath: notebook.path) {
+                        let loaded = try target.readChat(id); target.checkpoint = loaded; target.apply(loaded.saved)
+                    } else {
+                        target.restoreError = nil; target.clearTurns(); target.input.stringValue = ""
+                        target.directory = nil; target.selections = []; target.pendingCapture = nil; target.refreshScope()
+                    }
                 }
                 guard target.restoreError == nil else { throw StorageError(description:target.restoreError!) }
                 target.library = current.library; target.sessions = self; chats[id] = target
-                if fresh {
+                if creating {
                     target.library.chats.insert(Chat(id:id,title:"New chat",workspace:target.modelName,updated:Date()), at:0)
-                    guard target.save() else { chats.removeValue(forKey:id); throw StorageError(description:target.status.stringValue) }
+                    guard target.save() else {
+                        target.library.chats.removeAll { $0.id == id }; chats.removeValue(forKey:id)
+                        throw StorageError(description:target.status.stringValue)
+                    }
                 }
             }
             if fresh || request.action == "open" {
@@ -11442,6 +11455,8 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             applySlideCue(["index":index])
             return [:]
         }
+        if p.action == "start", let session = p.session,
+           library.endedPhoneSessions?.contains(session) == true { return ["ended":true] }
         if p.action == "model", p.chat == selected, let model = p.text {
             guard canSelectModel else { return ["chat":selected.uuidString, "stale":true] }
             try selectModel(model)
@@ -11554,7 +11569,15 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
             return result
         }
         if p.action == "stop" {
+            guard let session = p.session else { throw StorageError(description:"Missing voice session.") }
             if owns { voiceFailed("Voice off") }
+            if let restoreError { throw StorageError(description:restoreError) }
+            // End can arrive before an in-flight Start. Retain its UUID across
+            // daemon restarts, and acknowledge only after the rejection is saved.
+            if library.endedPhoneSessions == nil { library.endedPhoneSessions = [] }
+            library.endedPhoneSessions?.insert(session)
+            try FileManager.default.createDirectory(at: saveURL.deletingLastPathComponent(), withIntermediateDirectories:true, attributes:[.posixPermissions:0o700])
+            try writeLibrary()
             return [:]
         }
         if p.action == "allow" || p.action == "decline" {
@@ -11652,7 +11675,9 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         default:
             guard owns, pauseID == nil, terminal == nil else { return ["chat":selected.uuidString, "stale":true] }
             switch p.action {
-            case "mute": toggleMute()
+            case "mute":
+                if p.muted == nil || p.muted != micMuted { toggleMute() }
+                return ["chat":selected.uuidString, "muted":micMuted]
             case "pause": togglePlayback()
             case "interrupt": listenForNextTurn()
             case "finish": if phase == .recording { endRecording("manual") }
@@ -11965,7 +11990,7 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
         return result
     }
     private var canPauseListening: Bool {
-        pauseID == nil && approvalSheet == nil && audio?.stopped == false && (phase == .listening || phase == .recording)
+        pauseID == nil && audio?.stopped == false && (phase == .listening || phase == .recording)
     }
     private var canPausePlayback: Bool {
         pauseID == nil && approvalSheet == nil && audio?.stopped == false && answering
@@ -11973,7 +11998,17 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     func setListeningPaused(_ paused: Bool, source: String = "Hey Boss") {
         guard canPauseListening, micMuted != paused else { return }
         audio?.muteInput(paused)
-        state(phase, phase == .recording ? "Recording" : "Listening")
+        if paused && heldReply {
+            // Muting abandons an unfinished interruption, not the assistant's reply.
+            // No more microphone frames will arrive to end it on their own.
+            discardPendingSpeech()
+            do { try audio?.resetInput(cli: cli) }
+            catch { voiceFailed("Microphone stream interrupted."); return }
+            heldReply = false
+            audio?.resume()
+            state(reading ? .speaking : .thinking, reading ? "Speaking" : "Thinking…")
+            playNext()
+        } else { state(phase, phase == .recording ? "Recording" : "Listening") }
         showControlToast?(source, paused ? "Listening paused" : "Listening resumed", paused ? "pause.fill" : "play.fill", muteMic)
     }
     private func publishVoiceStatus() {
