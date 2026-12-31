@@ -8,6 +8,10 @@ git diff \
      packages/hey-conversation/Sources/VoiceAudio.swift \
      packages/hey-conversation/Sources/Connection.swift \
      packages/hey-conversation/Sources/NativeTunnel.swift \
+     packages/hey-conversation/Tests/MarkdownTests.swift \
+     packages/hey-conversation/Tests/RecoverySequenceTests.swift \
+     packages/hey-conversation/Tests/VoiceLifecycleTests.swift \
+     packages/hey-conversation/Tests/TranscriptContractTests.swift \
      packages/hey-conversation/Tests/ProtocolTests.swift
 
 Working directory
