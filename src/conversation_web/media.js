@@ -32,14 +32,14 @@ window.HeyBossMedia = {
       fit=!fit;zoom=1;layout();readingOrigin();
     };
     function magnify(factor, x, y) {
-      const oldWidth=image.getBoundingClientRect().width;
-      if(!oldWidth || image.hidden)return;
-      const bounds=stage.getBoundingClientRect(),left=x-bounds.left,top=y-bounds.top;
-      const anchorX=stage.scrollLeft+left,anchorY=stage.scrollTop+top;
-      const minimum=Math.min(1,(stage.clientWidth-24)/oldWidth*zoom,(stage.clientHeight-24)/image.getBoundingClientRect().height*zoom);
+      const before=image.getBoundingClientRect();
+      if(!before.width || image.hidden)return;
+      const anchorX=(x-before.left)/before.width,anchorY=(y-before.top)/before.height;
+      const minimum=Math.min(1,(stage.clientWidth-24)/before.width*zoom,(stage.clientHeight-24)/before.height*zoom);
       zoom=Math.min(6,Math.max(minimum,zoom*factor));layout();
-      const ratio=image.getBoundingClientRect().width/oldWidth;
-      stage.scrollLeft=anchorX*ratio-left;stage.scrollTop=anchorY*ratio-top;
+      const after=image.getBoundingClientRect();
+      stage.scrollLeft+=after.left+anchorX*after.width-x;
+      stage.scrollTop+=after.top+anchorY*after.height-y;
     }
     stage.ondblclick=event=>{if(circuit)return;event.preventDefault();magnify(zoom>1?1/zoom:2,event.clientX,event.clientY);};
     let pinch;

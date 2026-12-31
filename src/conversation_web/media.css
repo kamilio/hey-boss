@@ -17,9 +17,10 @@
 .native-media { margin: 0; padding: 0; height: 100dvh; background: transparent; display: flex }
 .native-media .conversation-media { flex: 1; height: 100%; border-radius: 18px }
 .native-media .conversation-media { border: 0; padding: 0; background: transparent; color: var(--text, #20242d) }
-.native-media .bar { padding: 0 4px 8px; gap: 12px }
+.native-media .bar { padding: 0 4px 8px; gap: 12px; flex-wrap: wrap }
+.native-media .bar > div { flex-basis: 200px }
 .native-media #presentationKind { display: none }
-.native-media #presentationTitle { font: -apple-system-headline; line-height: 1.3; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical }
+.native-media #presentationTitle { font: -apple-system-headline; line-height: 1.3; white-space: normal; text-overflow: clip; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical }
 .native-media #presentationFit { border: 0; background: transparent; color: #4655b5; font: -apple-system-subheadline; padding: 0 8px }
 @media (prefers-color-scheme: dark) {
   .native-media .conversation-media { color: #eef0f5 }

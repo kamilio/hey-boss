@@ -23,6 +23,10 @@ extension ConversationUITests {
         XCTAssertTrue(app.webViews.buttons["Read diagram"].isHittable)
         shot("media-large-overview")
         XCUIDevice.shared.orientation = .landscapeLeft
+        let landscape = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.app.frame.width > self.app.frame.height && self.app.webViews.firstMatch.frame.width > self.app.webViews.firstMatch.frame.height
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [landscape], timeout: 5), .completed)
         XCTAssertTrue(app.buttons["maximizeConversation"].isHittable)
         shot("media-large-landscape")
         app.buttons["maximizeConversation"].tap()
