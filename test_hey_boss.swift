@@ -6410,7 +6410,12 @@ func auditParallelChats(_ path: String) throws {
     try FileManager.default.createDirectory(at:failedIndex, withIntermediateDirectories:true)
     do { _ = try retrying.phone(request("new", ["message":failedID])); preconditionFailure("Creation acknowledged a failed index write") }
     catch {}
-    let failedList = try retrying.phone(request("list"))["chats"] as! [[String:Any]]
+    let list = try JSONDecoder().decode(Request.self, from: Data(#"{"command":"chat_list","sync":false}"#.utf8))
+    var pair = [Int32](repeating:0,count:2)
+    precondition(socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0)
+    let client = FileHandle(fileDescriptor:pair[0], closeOnDealloc:true)
+    retrying.current.handleChat(list, Reply(pair[1]))
+    let failedList = (try JSONSerialization.jsonObject(with:client.readToEnd()!) as! [String:Any])["chats"] as! [[String:Any]]
     precondition(!failedList.contains { $0["id"] as? String == failedID }, "Failed creation must roll back its in-memory index")
     let notebook = failedIndex.deletingLastPathComponent().appendingPathComponent(failedID + ".jsonl")
     let recorded = try Data(contentsOf:notebook)
