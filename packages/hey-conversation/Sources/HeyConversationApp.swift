@@ -469,25 +469,33 @@ struct ConversationView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let approval = store.snapshot?.approval {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if !currentNotice.isEmpty { notice(currentNotice) }
-                        Text(approval.text).font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                let sideBySide = voiceActive && verticalSizeClass == .compact
+                let layout = sideBySide ? AnyLayout(HStackLayout(alignment: .top, spacing: 16)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                layout {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !currentNotice.isEmpty { notice(currentNotice) }
+                            Text(approval.text).font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }.frame(minHeight: approvalMinimumHeight, maxHeight: .infinity)
+                        .accessibilityIdentifier("approvalDetails")
+                    VStack(spacing: 4) {
+                        let actions = dynamicTypeSize.isAccessibilitySize && (verticalSizeClass != .compact || sideBySide) ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout())
+                        actions {
+                            Button { Task { await store.action("decline", ["text": approval.id]) } } label: {
+                                Text("Decline").fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, minHeight: 44).contentShape(Rectangle())
+                            }
+                            if !dynamicTypeSize.isAccessibilitySize { Spacer() }
+                            Button { Task { await store.action("allow", ["text": approval.id]) } } label: {
+                                Text("Allow once").fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil)
+                            }.buttonStyle(.borderedProminent).controlSize(.large).tint(ConversationColors.primary).foregroundStyle(.white)
+                        }.disabled(store.busy)
+                        if voiceActive { Divider(); voiceButtons }
                     }
-                }.frame(minHeight: approvalMinimumHeight, maxHeight: .infinity)
-                let actions = dynamicTypeSize.isAccessibilitySize && verticalSizeClass != .compact ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout())
-                actions {
-                    Button { Task { await store.action("decline", ["text": approval.id]) } } label: {
-                        Text("Decline").fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil, minHeight: 44).contentShape(Rectangle())
-                    }
-                    if !dynamicTypeSize.isAccessibilitySize { Spacer() }
-                    Button { Task { await store.action("allow", ["text": approval.id]) } } label: {
-                        Text("Allow once").fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : nil)
-                    }.buttonStyle(.borderedProminent).controlSize(.large).tint(ConversationColors.primary).foregroundStyle(.white)
-                }.disabled(store.busy)
-                if store.voiceOn || store.voiceStarting { Divider(); composerControls }
+                    .frame(maxWidth: sideBySide ? 320 : .infinity)
+                }
             } else {
                 if !currentNotice.isEmpty { notice(currentNotice) }
                 if !voiceActive {
