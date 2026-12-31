@@ -120,10 +120,12 @@ extension ConversationUITests {
         XCTAssertTrue(app.buttons["endVoice"].waitForExistence(timeout: 5))
         shot("media-landscape")
         XCUIDevice.shared.orientation = .portrait
+        let portrait = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in self.app.frame.height > self.app.frame.width }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [portrait], timeout: 5), .completed)
         app.buttons["maximizeConversation"].tap()
         XCTAssertTrue(app.buttons["Show media: Falstad example"].waitForExistence(timeout: 5))
         try control(["failMedia": true])
-        app.buttons["Show media: Mermaid example"].tap()
+        app.buttons["media-media-0"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         let retry = app.webViews.buttons["Media unavailable · retry"]
         XCTAssertTrue(retry.waitForExistence(timeout: 10))
         try control(["failMedia": false])
