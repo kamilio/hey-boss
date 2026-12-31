@@ -9191,37 +9191,19 @@ func svgTargets(_ data: Data) -> [[String: Any]] {
     parser.externalEntityResolvingPolicy = .never
     parser.delegate = reader
     guard parser.parse(), let root = reader.root, root.name == "svg" else { return [] }
-    if let metadata = reader.metadata, let decoded = Data(base64Encoded: metadata.trimmingCharacters(in: .whitespacesAndNewlines)),
-       let rows = try? JSONSerialization.jsonObject(with: decoded) as? [[String: Any]], rows.count <= 2_000 {
-        var valid = [[String: Any]]()
-        for row in rows {
-            guard Set(row.keys) == Set(["x", "y", "w", "h", "label"]),
-                  let label = row["label"] as? String, !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  label.count <= 512 else { break }
-            let numbers = ["x", "y", "w", "h"].compactMap { key -> Double? in
-                guard let n = row[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return nil }
-                return n.doubleValue
-            }
-            guard numbers.count == 4 else { break }
-            let x = numbers[0], y = numbers[1], w = numbers[2], h = numbers[3]
-            guard x >= 0, y >= 0, w > 0, h > 0, x + w <= 1.000001, y + h <= 1.000001 else { break }
-            valid.append(["x":x, "y":y, "w":w, "h":h, "label":label])
-        }
-        if !valid.isEmpty, valid.count == rows.count { return valid }
-    }
     let vb = SVGTargetReader.numbers(root.attributes["viewBox"] ?? "")
     let viewport: CGRect
     if vb.count == 4 { viewport = CGRect(x: vb[0], y: vb[1], width: vb[2], height: vb[3]) }
     else { viewport = CGRect(x: 0, y: 0, width: SVGTargetReader.number(root.attributes["width"]), height: SVGTargetReader.number(root.attributes["height"])) }
     guard viewport.width > 0, viewport.height > 0, viewport.width.isFinite, viewport.height.isFinite else { return [] }
-    let result = reader.measure(root, transform: .identity, inherited: [:]).targets
+    let result = reader.targets(reader.measure(root, transform: .identity, inherited: [:]).targets)
     return result.prefix(2_000).compactMap { target in
-        let rect = target.0.intersection(viewport)
+        let rect = target.bounds.intersection(viewport)
         guard !rect.isNull, rect.width > 0, rect.height > 0 else { return nil }
         return ["x": Double((rect.minX - viewport.minX) / viewport.width),
                 "y": Double((rect.minY - viewport.minY) / viewport.height),
                 "w": Double(rect.width / viewport.width), "h": Double(rect.height / viewport.height),
-                "label": String(target.1.prefix(512))]
+                "label": String(target.label.prefix(512))]
     }
 }
 
@@ -9230,14 +9212,20 @@ private final class SVGTargetReader: NSObject, XMLParserDelegate {
         let name: String
         let attributes: [String: String]
         var children = [Element]()
-        var text = ""
-        init(_ name: String, _ attributes: [String: String]) { self.name = name; self.attributes = attributes }
+        let classes: Set<String>
+        init(_ name: String, _ attributes: [String: String]) {
+            self.name = name; self.attributes = attributes
+            classes = Set((attributes["class"] ?? "").split(whereSeparator: \.isWhitespace).map(String.init))
+        }
         var content = ""
+        var path: CGPath?
+        var slice: Int?
     }
+    typealias Target = (element: Element, bounds: CGRect, label: String)
     var root: Element?
-    var metadata: String?
     private var stack = [Element]()
     private var count = 0
+    private var slices = 0
     private static let transforms = try! NSRegularExpression(pattern: #"([A-Za-z]+)\s*\(([^)]*)\)"#)
     private static let numeric = try! NSRegularExpression(pattern: #"[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?"#)
     static func numbers(_ text: String) -> [Double] {
@@ -9251,19 +9239,163 @@ private final class SVGTargetReader: NSObject, XMLParserDelegate {
         count += 1
         guard count <= 20_000, stack.count < 128 else { parser.abortParsing(); return }
         let element = Element(name.components(separatedBy: ":").last ?? name, attributes)
+        // Zero-valued slices still occupy a legend entry even when they have no bounds.
+        if element.classes.contains("mmdc-pie-slice") { element.slice = slices; slices += 1 }
         if let parent = stack.last { parent.children.append(element) } else { root = element }
         stack.append(element)
     }
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        stack.last?.text += string
         for element in stack where ["text", "tspan", "title", "desc"].contains(element.name) { element.content += string }
     }
     func parser(_ parser: XMLParser, foundCDATA data: Data) { self.parser(parser, foundCharacters:String(data:data, encoding:.utf8) ?? "") }
     func parser(_ parser: XMLParser, didEndElement name: String, namespaceURI: String?, qualifiedName: String?) {
-        guard let element = stack.popLast() else { return }
-        if element.name == "metadata", element.attributes["id"] == "hey-targets" { metadata = element.text }
+        _ = stack.popLast()
     }
     func parser(_ parser: XMLParser, resolveExternalEntityName name: String, systemID: String?) -> Data? { nil }
+
+    // Nearest geometry searches prune whole branches instead of comparing every edge to every node.
+    private final class GeometryIndex {
+        let bounds: CGRect
+        let indices: [Int]
+        let left: GeometryIndex?
+        let right: GeometryIndex?
+        init(_ boxes: [CGRect], _ indices: [Int]) {
+            bounds = indices.reduce(CGRect.null) { $0.union(boxes[$1]) }
+            if indices.count <= 8 {
+                self.indices = indices; left = nil; right = nil
+            } else {
+                let horizontal = bounds.width >= bounds.height
+                let sorted = indices.sorted { horizontal ? boxes[$0].midX < boxes[$1].midX : boxes[$0].midY < boxes[$1].midY }
+                let middle = sorted.count / 2
+                self.indices = []
+                left = GeometryIndex(boxes, Array(sorted[..<middle]))
+                right = GeometryIndex(boxes, Array(sorted[middle...]))
+            }
+        }
+        static func distance(_ point: CGPoint, _ box: CGRect) -> CGFloat {
+            let dx = max(box.minX - point.x, 0, point.x - box.maxX)
+            let dy = max(box.minY - point.y, 0, point.y - box.maxY)
+            return dx*dx + dy*dy
+        }
+        func nearest(_ point: CGPoint, distance: (Int) -> CGFloat) -> Int? {
+            var best: Int?, limit = CGFloat.infinity
+            func visit(_ branch: GeometryIndex) {
+                guard !branch.bounds.isNull, Self.distance(point, branch.bounds) <= limit else { return }
+                for index in branch.indices {
+                    let value = distance(index)
+                    if value < limit || (value == limit && index < (best ?? Int.max)) { best = index; limit = value }
+                }
+                if let left = branch.left, let right = branch.right {
+                    if Self.distance(point, left.bounds) <= Self.distance(point, right.bounds) { visit(left); visit(right) }
+                    else { visit(right); visit(left) }
+                }
+            }
+            visit(self)
+            return best
+        }
+    }
+
+    func targets(_ measured: [Target]) -> [Target] {
+        guard measured.contains(where: { !$0.element.classes.isDisjoint(with: ["mmdc-node", "mmdc-edge", "mmdc-group", "mmdc-note", "mmdc-pie-slice"]) }) else { return measured }
+        var result = measured
+        let nodes = result.indices.filter { result[$0].element.classes.contains("mmdc-node") }
+        let edges = result.indices.filter { result[$0].element.classes.contains("mmdc-edge") }
+        let pills = result.indices.filter { result[$0].element.classes.contains("mmdc-label-pill") }
+        var byID = [String: Int](), counts = [String: Int](), consumed = Set<Int>()
+        for index in nodes {
+            let id = result[index].element.attributes["data-id"] ?? ""
+            if !id.isEmpty { byID[id] = index }
+        }
+        // Gantt bars have their text in a separate label_<task id> group.
+        for index in nodes {
+            let id = result[index].element.attributes["data-id"] ?? ""
+            if let label = byID["label_" + id], let schedule = byID["schedule_" + id] {
+                result[index].label = result[label].label + ": " + result[schedule].label
+                result[index].bounds = result[index].bounds.union(result[label].bounds).union(result[schedule].bounds)
+                consumed.formUnion([label, schedule])
+            }
+            if !id.hasSuffix("__footer") { counts[result[index].label, default: 0] += 1 }
+        }
+        for index in nodes where counts[result[index].label, default: 0] > 1 {
+            if let id = result[index].element.attributes["data-id"], !id.isEmpty { result[index].label += " (\(id))" }
+        }
+        for index in nodes {
+            if let id = result[index].element.attributes["data-id"], id.hasSuffix("__footer"), let header = byID[String(id.dropLast(8))] {
+                result[index].label = result[header].label + " (footer)"
+            }
+        }
+        for index in result.indices where result[index].element.classes.contains("mmdc-pie-slice") {
+            if let slice = result[index].element.slice, let legend = byID["legend_\(slice)"] { result[index].label = "Slice: " + result[legend].label }
+        }
+        let nodeBoxes = nodes.map { result[$0].bounds }
+        let nodeIndex = GeometryIndex(nodeBoxes, Array(nodeBoxes.indices))
+        func nearbyNode(_ point: CGPoint) -> String? {
+            guard let match = nodeIndex.nearest(point, distance: { GeometryIndex.distance(point, nodeBoxes[$0]) }) else { return nil }
+            let node = result[nodes[match]]
+            // Sequence participants appear at both ends of their lifeline.
+            if let id = node.element.attributes["data-id"], id.hasSuffix("__footer"), let header = byID[String(id.dropLast(8))] {
+                return result[header].label
+            }
+            return node.label
+        }
+        var segments = [(start: CGPoint, end: CGPoint, edge: Int)]()
+        for index in edges {
+            guard let path = result[index].element.children.first(where: { $0.path != nil })?.path else { continue }
+            let firstSegment = segments.count
+            var point = CGPoint.zero, start = CGPoint.zero
+            func line(_ end: CGPoint) { segments.append((point, end, index)); point = end }
+            path.applyWithBlock { item in
+                let p = item.pointee.points
+                switch item.pointee.type {
+                case .moveToPoint: point = p[0]; start = point
+                case .addLineToPoint: line(p[0])
+                case .addQuadCurveToPoint:
+                    let from = point
+                    for step in 1...8 {
+                        let t = CGFloat(step)/8, u = 1-t
+                        line(CGPoint(x:u*u*from.x+2*u*t*p[0].x+t*t*p[1].x, y:u*u*from.y+2*u*t*p[0].y+t*t*p[1].y))
+                    }
+                case .addCurveToPoint:
+                    let from = point
+                    for step in 1...8 {
+                        let t = CGFloat(step)/8, u = 1-t
+                        line(CGPoint(x:u*u*u*from.x+3*u*u*t*p[0].x+3*u*t*t*p[1].x+t*t*t*p[2].x,
+                                     y:u*u*u*from.y+3*u*u*t*p[0].y+3*u*t*t*p[1].y+t*t*t*p[2].y))
+                    }
+                case .closeSubpath: line(start)
+                @unknown default: break
+                }
+            }
+            let id = result[index].element.attributes["data-id"] ?? "arrow"
+            if segments.count > firstSegment, let from = nearbyNode(segments[firstSegment].start), let to = nearbyNode(point) {
+                result[index].label = "\(from) → \(to)"
+            } else { result[index].label = id }
+        }
+        let segmentBoxes = segments.map { CGRect(x:min($0.start.x,$0.end.x), y:min($0.start.y,$0.end.y), width:abs($0.end.x-$0.start.x), height:abs($0.end.y-$0.start.y)) }
+        let edgeIndex = GeometryIndex(segmentBoxes, Array(segmentBoxes.indices))
+        for index in pills {
+            let point = CGPoint(x:result[index].bounds.midX, y:result[index].bounds.midY)
+            let match = edgeIndex.nearest(point) { i in
+                let segment = segments[i], dx = segment.end.x-segment.start.x, dy = segment.end.y-segment.start.y
+                let length = dx*dx + dy*dy
+                let t = length > 0 ? max(0, min(1, ((point.x-segment.start.x)*dx + (point.y-segment.start.y)*dy)/length)) : 0
+                let x = point.x-segment.start.x-t*dx, y = point.y-segment.start.y-t*dy
+                return x*x + y*y
+            }
+            if let match {
+                let edge = segments[match].edge
+                result[edge].label += ": " + result[index].label
+                result[edge].bounds = result[edge].bounds.union(result[index].bounds)
+            }
+        }
+        counts.removeAll(keepingCapacity: true)
+        for index in edges { counts[result[index].label, default: 0] += 1 }
+        for index in edges where counts[result[index].label, default: 0] > 1 {
+            if let id = result[index].element.attributes["data-id"] { result[index].label += " (\(id))" }
+        }
+        // Keep one target per semantic object, omitting the canvas and its decorative primitives.
+        return result.indices.filter { !consumed.contains($0) && !result[$0].element.classes.isDisjoint(with: ["mmdc-node", "mmdc-edge", "mmdc-group", "mmdc-note", "mmdc-pie-slice"]) }.map { result[$0] }
+    }
 
     // Apply local SVG transforms before the inherited transform (SVG's column-vector order).
     private func transform(_ source: String) -> CGAffineTransform {
@@ -9288,7 +9420,7 @@ private final class SVGTargetReader: NSObject, XMLParserDelegate {
         return result
     }
 
-    func measure(_ element: Element, transform parent: CGAffineTransform, inherited: [String: String]) -> (bounds: CGRect, targets: [(CGRect, String)]) {
+    func measure(_ element: Element, transform parent: CGAffineTransform, inherited: [String: String]) -> (bounds: CGRect, targets: [Target]) {
         let a = element.attributes
         var style = inherited
         for key in ["fill", "stroke", "stroke-width", "font-size", "font-family", "font-weight", "text-anchor", "visibility"] {
@@ -9304,11 +9436,12 @@ private final class SVGTargetReader: NSObject, XMLParserDelegate {
         var t = transform(a["transform"] ?? "").concatenating(parent)
         guard [t.a,t.b,t.c,t.d,t.tx,t.ty].allSatisfy({ $0.isFinite && abs($0) <= 1e12 }) else { return (.null, []) }
         var bounds = CGRect.null
-        var targets = [(CGRect, String)]()
+        var targets = [Target]()
         let path = CGMutablePath()
         func n(_ key: String, _ fallback: Double = 0) -> Double { Self.number(a[key], fallback) }
         let visible = style["visibility"] != "hidden" && style["visibility"] != "collapse"
-        let painted = style["fill"] != "none" || (style["stroke"] != nil && style["stroke"] != "none")
+        let stroked = !["none", "transparent"].contains(style["stroke"] ?? "none") && Self.number(style["stroke-width"], 1) > 0
+        let painted = !["none", "transparent"].contains(style["fill"] ?? "black") || stroked
         if visible && painted {
             switch element.name {
             case "rect", "image":
@@ -9316,7 +9449,7 @@ private final class SVGTargetReader: NSObject, XMLParserDelegate {
             case "circle", "ellipse":
                 let rx = element.name == "circle" ? n("r") : n("rx"), ry = element.name == "circle" ? n("r") : n("ry")
                 if rx > 0 && ry > 0 { path.addEllipse(in:CGRect(x:n("cx")-rx, y:n("cy")-ry, width:2*rx, height:2*ry)) }
-            case "line" where style["stroke"] != nil && style["stroke"] != "none": path.move(to:CGPoint(x:n("x1"), y:n("y1"))); path.addLine(to:CGPoint(x:n("x2"), y:n("y2")))
+            case "line" where stroked: path.move(to:CGPoint(x:n("x1"), y:n("y1"))); path.addLine(to:CGPoint(x:n("x2"), y:n("y2")))
             case "polyline", "polygon":
                 let points = Self.numbers(a["points"] ?? "")
                 for i in stride(from:0, to:points.count - points.count % 2, by:2) {
@@ -9329,16 +9462,19 @@ private final class SVGTargetReader: NSObject, XMLParserDelegate {
                 let text = element.content.trimmingCharacters(in:.whitespacesAndNewlines)
                 let size = max(1, min(1_000, Self.number(style["font-size"], 16)))
                 let font = NSFont(name:style["font-family"] ?? "Helvetica", size:size) ?? NSFont.systemFont(ofSize:size)
-                let width = (text as NSString).size(withAttributes:[.font:font]).width
+                let width = a["textLength"] == nil ? (text as NSString).size(withAttributes:[.font:font]).width : n("textLength")
                 let anchor = style["text-anchor"] ?? "start"
                 let x = n("x") + n("dx") - (anchor == "middle" ? width/2 : anchor == "end" ? width : 0)
                 if !text.isEmpty { path.addRect(CGRect(x:x, y:n("y") + n("dy") - font.ascender, width:width, height:font.ascender-font.descender)) }
             default: break
             }
         }
-        if !path.isEmpty, let transformed = path.copy(using:&t) { bounds = transformed.boundingBoxOfPath }
+        if !path.isEmpty, let transformed = path.copy(using:&t) {
+            bounds = transformed.boundingBoxOfPath
+            if element.name == "path" { element.path = transformed }
+        }
         // Give horizontal and vertical strokes a selectable area as well.
-        if !bounds.isNull, style["stroke"] != nil, style["stroke"] != "none" {
+        if !bounds.isNull, stroked {
             let padding = max(0.5, Self.number(style["stroke-width"], 1) * max(hypot(t.a,t.b), hypot(t.c,t.d)) / 2)
             bounds = bounds.insetBy(dx:-padding, dy:-padding)
         }
@@ -9351,26 +9487,26 @@ private final class SVGTargetReader: NSObject, XMLParserDelegate {
         }
         let title = element.children.first { $0.name == "title" }?.content ?? ""
         let texts = element.children.filter { $0.name == "text" }.map(\.content).joined(separator:" ")
-        let label = [a["aria-label"] ?? "", texts, title, a["id"] ?? ""].first { !$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty } ?? ""
-        let classes = Set((a["class"] ?? "").split(separator:" ").map(String.init))
-        let semantic = !classes.isDisjoint(with:["node", "edge", "cluster"])
+        let label = [a["aria-label"] ?? "", texts, title, a["id"] ?? a["data-id"] ?? ""].first { !$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty } ?? ""
+        let classes = element.classes
+        let semantic = !classes.isDisjoint(with:["node", "edge", "cluster", "mmdc-node", "mmdc-edge", "mmdc-group", "mmdc-note", "mmdc-label-pill"])
         let namedGroup = element.name == "g" && !classes.contains("graph") && (!label.isEmpty || semantic)
         let isShape = ["rect", "circle", "ellipse", "line", "polyline", "polygon", "path", "text", "image"].contains(element.name)
         if !bounds.isNull, bounds.width > 0, bounds.height > 0, namedGroup || isShape {
             let name = element.name == "text" ? element.content : label.isEmpty ? element.name : label
-            targets = [(bounds, name.trimmingCharacters(in:.whitespacesAndNewlines))]
+            targets = [(element, bounds, name.trimmingCharacters(in:.whitespacesAndNewlines))]
         }
         // Graphviz's graph-level rectangle is a background, not a target.
         if classes.contains("graph") {
-            targets.removeAll { $0.1 == "rect" && $0.0.contains(bounds.insetBy(dx:1, dy:1)) }
+            targets.removeAll { ["rect", "polygon"].contains($0.element.name) && $0.bounds.contains(bounds.insetBy(dx:1, dy:1)) }
         }
         return (bounds, targets)
     }
 
+    private static let pathTokens = try! NSRegularExpression(pattern:#"[A-Za-z]|[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?"#)
     private static func path(_ source: String) -> CGPath? {
         guard source.utf8.count <= 200_000 else { return nil }
-        let regex = try! NSRegularExpression(pattern:#"[A-Za-z]|[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?"#)
-        let tokens = regex.matches(in:source, range:NSRange(source.startIndex..., in:source)).map { String(source[Range($0.range, in:source)!]) }
+        let tokens = pathTokens.matches(in:source, range:NSRange(source.startIndex..., in:source)).map { String(source[Range($0.range, in:source)!]) }
         let path = CGMutablePath()
         var i = 0, command = "", previous = ""
         var point = CGPoint.zero, start = CGPoint.zero, control = CGPoint.zero

@@ -8517,6 +8517,75 @@ func auditSlideNarration(_ path: String) throws {
     precondition((pointed["pointBox"] as? [String:Any])?["ref"] as? String == "s1-e1")
     again.event(["Message":["text":"<clear/>"]])
     precondition((try! phone(again)["slideState"] as! [String:Any])["pointBox"] == nil)
+    // Safe Bash mmdc groups are targets; primitives, canvas and label pills are not extra targets.
+    func svgSelection(_ body: String) -> [[String: Any]] {
+        svgTargets(Data((#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 300">"# + body + "</svg>").utf8))
+    }
+    let flowTargets = svgSelection(#"""
+    <rect width="600" height="300" fill="white"/>
+    <g class="mmdc-group" data-id="cluster"><rect x="15" y="15" width="570" height="200" fill="gray"/><text x="25" y="32">Cluster</text></g>
+    <g class="mmdc-edge" data-id="edge_1"><path d="M 76 80 L 76 114 Q 76 124 86 124 L 483 124 Q 493 124 493 114 L 493 86.8" fill="none" stroke="gray"/><g transform="translate(493,80) rotate(-90)"><path d="M 0 0 L 9 3.5 L 0 7 L 2.2 3.5 Z" transform="translate(-9,-3.5)"/></g></g>
+    <g class="mmdc-edge" data-id="edge_2"><path d="M 120 56 L 234.2 56" fill="none" stroke="gray"/><g transform="translate(241,56)"><path d="M 0 0 L 9 3.5 L 0 7 L 2.2 3.5 Z" transform="translate(-9,-3.5)"/></g></g>
+    <g class="mmdc-edge" data-id="edge_3"><path d="M 329 56 L 442.2 56" fill="none" stroke="gray"/><g transform="translate(449,56)"><path d="M 0 0 L 9 3.5 L 0 7 L 2.2 3.5 Z" transform="translate(-9,-3.5)"/></g></g>
+    <g class="mmdc-node" data-id="A"><rect x="32" y="32" width="88" height="48"/><text x="76" y="60" text-anchor="middle">Same</text></g>
+    <g class="mmdc-node" data-id="B"><rect x="449" y="32" width="88" height="48"/><text x="493" y="60" text-anchor="middle">Same</text></g>
+    <g class="mmdc-node" data-id="C"><rect x="241" y="32" width="88" height="48"/><text x="285" y="60" text-anchor="middle">Other</text></g>
+    <g class="mmdc-label-pill"><rect x="474" y="91" width="39" height="23"/><text x="494" y="106" text-anchor="middle">yes</text></g>
+    <g class="mmdc-label-pill"><rect x="160" y="42" width="40" height="23"/><text x="180" y="57" text-anchor="middle">next</text></g>
+    """#)
+    precondition(Set(flowTargets.compactMap { $0["label"] as? String }) == ["Cluster", "Same (A)", "Same (B)", "Other", "Same (A) → Same (B): yes", "Same (A) → Other: next", "Other → Same (B)"])
+    precondition(flowTargets.count == 7)
+    let arrow = flowTargets.first { $0["label"] as? String == "Same (A) → Other: next" }!
+    precondition((arrow["x"] as! Double) + (arrow["w"] as! Double) >= 241.0/600, "Include the transformed arrowhead")
+    let same = flowTargets.first { $0["label"] as? String == "Same (B)" }!
+    precondition(same["x"] as! Double == 449.0/600 && same["w"] as! Double == 88.0/600)
+    let routedTargets = svgSelection(#"""
+    <g class="mmdc-edge" data-id="right"><path d="M 100 80 L 300 80 L 300 250" fill="none" stroke="gray"/></g>
+    <g class="mmdc-edge" data-id="left"><path d="M 100 80 L 100 250 L 300 250" fill="none" stroke="gray"/></g>
+    <g class="mmdc-node" data-id="A"><rect x="80" y="40" width="40" height="40"/><text x="100" y="65">A</text></g>
+    <g class="mmdc-node" data-id="B"><rect x="280" y="250" width="40" height="40"/><text x="300" y="275">B</text></g>
+    <g class="mmdc-label-pill"><rect x="80" y="170" width="40" height="24"/><text x="100" y="187">left</text></g>
+    <g class="mmdc-label-pill"><rect x="280" y="140" width="40" height="24"/><text x="300" y="157">right</text></g>
+    """#)
+    precondition(routedTargets.count == 4 && routedTargets[0]["label"] as? String == "A → B: right" && routedTargets[1]["label"] as? String == "A → B: left", "Match the actual path, even when edge bounding boxes coincide")
+    let pieTargets = svgSelection(#"""
+    <polygon class="mmdc-pie-slice" points="100,100 100,20 100,20" fill="blue"/>
+    <path class="mmdc-pie-slice" d="M 100 100 L 100 20 A 80 80 0 0 1 180 100 Z" fill="blue"/>
+    <path class="mmdc-pie-slice" d="M 100 100 L 180 100 A 80 80 0 1 1 100 20 Z" fill="blue"/>
+    <g class="mmdc-node" data-id="legend_2"><rect x="220" y="80" width="140" height="24"/><text x="225" y="98">Cats (60.0%)</text></g>
+    <g class="mmdc-node" data-id="legend_1"><rect x="220" y="40" width="140" height="24"/><text x="225" y="58">Dogs (40.0%)</text></g>
+    <g class="mmdc-node" data-id="legend_0"><text x="225" y="138">Zero (0.0%)</text></g>
+    """#)
+    precondition(pieTargets.count == 5 && pieTargets[0]["label"] as? String == "Slice: Dogs (40.0%)" && pieTargets[1]["label"] as? String == "Slice: Cats (60.0%)")
+    let ganttTargets = svgSelection(#"""
+    <g class="mmdc-node" data-id="label_a1"><rect x="32" y="128" width="120" height="24" fill="transparent" stroke="transparent"/><text x="32" y="145" textLength="41.32">Design</text></g>
+    <g class="mmdc-node" data-id="a1"><rect x="184" y="128" width="257" height="24" fill="blue"/></g>
+    <g class="mmdc-node" data-id="schedule_a1"><rect x="184" y="176" width="400" height="24" fill="transparent" stroke="transparent"/><text x="184" y="193" textLength="169.25">2026-01-01 → 2026-01-04</text></g>
+    """#)
+    precondition(ganttTargets.count == 1 && ganttTargets[0]["label"] as? String == "Design: 2026-01-01 → 2026-01-04")
+    precondition(ganttTargets[0]["w"] as! Double == 409.0/600, "Transparent layout rectangles must not enlarge the task")
+    let sequenceTargets = svgSelection(#"""
+    <g class="mmdc-note" data-id="note_1"><rect x="360" y="90" width="150" height="40"/><text x="380" y="115">Remember</text></g>
+    <g class="mmdc-edge" data-id="seq_msg_1"><path d="M 86 138 L 243.2 138" fill="none" stroke="gray"/></g>
+    <g class="mmdc-edge" data-id="seq_msg_2"><path d="M 250 190 L 92.8 190" fill="none" stroke="gray"/></g>
+    <g class="mmdc-node" data-id="Alice"><rect x="32" y="32" width="108" height="44"/><text x="86" y="56" text-anchor="middle">Same</text></g>
+    <g class="mmdc-node" data-id="Alice__footer"><rect x="32" y="224" width="108" height="44"/><text x="86" y="248" text-anchor="middle">Same</text></g>
+    <g class="mmdc-node" data-id="Bob"><rect x="196" y="32" width="108" height="44"/><text x="250" y="56" text-anchor="middle">Same</text></g>
+    <g class="mmdc-node" data-id="Bob__footer"><rect x="196" y="224" width="108" height="44"/><text x="250" y="248" text-anchor="middle">Same</text></g>
+    <g class="mmdc-label-pill"><rect x="144" y="108" width="48" height="24"/><text x="168" y="124" text-anchor="middle">Hello</text></g>
+    <g class="mmdc-label-pill"><rect x="144" y="160" width="48" height="24"/><text x="168" y="176" text-anchor="middle">Reply</text></g>
+    """#)
+    precondition(sequenceTargets.count == 7 && sequenceTargets[0]["label"] as? String == "Remember" && sequenceTargets[1]["label"] as? String == "Same (Alice) → Same (Bob): Hello" && sequenceTargets[2]["label"] as? String == "Same (Bob) → Same (Alice): Reply")
+    let graphvizTargets = svgSelection(#"""
+    <g class="graph" transform="translate(10,100)"><title>G</title><polygon fill="white" points="-4,4 -4,-94 204,-94 204,4"/>
+    <g class="node"><title>a</title><ellipse cx="30" cy="-60" rx="25" ry="15"/><text x="30" y="-56" text-anchor="middle">Start</text></g>
+    <g class="edge"><title>a-&gt;b</title><path d="M 55 -60 L 140 -60" stroke="black" fill="none"/><polygon points="140,-64 150,-60 140,-56"/></g></g>
+    """#)
+    precondition(graphvizTargets.count == 2 && graphvizTargets[0]["label"] as? String == "Start" && graphvizTargets[1]["label"] as? String == "a->b")
+    let staleMetadata = try JSONSerialization.data(withJSONObject:[["x":0,"y":0,"w":1,"h":1,"label":"Obsolete"]]).base64EncodedString()
+    let legacyTargets = svgSelection("<metadata id=\"hey-targets\">\(staleMetadata)</metadata>" + #"<g transform="translate(40,20)"><rect aria-label="Actual shape" width="60" height="30"/></g>"#)
+    precondition(legacyTargets.count == 1 && legacyTargets[0]["label"] as? String == "Actual shape" && legacyTargets[0]["x"] as! Double == 40.0/600)
+    print("PASS mmdc grouped nodes, arrows, duplicate labels, pie legends, Gantt tasks, sequence messages and generic SVG/Graphviz")
     let circuit = circuitTargets("$ 1 5e-6 10 50 5 50\nr 64 64 160 64 0 1000\nc 160 64 160 128 0 1e-6 0")
     precondition(circuit.count == 2 && circuit[0]["component"] as? Int == 0)
     precondition(circuit[1]["label"] as? String == "Capacitor 1 (1e-6 F)")
