@@ -432,6 +432,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNil(store.snapshot?.queuedSend)
         store.draft = "Keep this second message too."
         await store.send()
+        try await waitForConversation(store) { store.notice.contains("Update Hey Boss") }
         let status = try await fixture()
         XCTAssertEqual(status["sendAttempts"] as? Int, 0)
         XCTAssertEqual(store.saved.outbox.first?.id, first.id)
