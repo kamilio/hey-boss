@@ -748,6 +748,7 @@ final class ConversationStore {
         } catch { notice = friendly(error) }
     }
     func friendly(_ error: Error) -> String {
+        if retryableTransportError(error) { return "Couldn’t reach your Mac. Check that it’s awake and try again." }
         if let failure = error as? ConversationError {
             return failure.retryable ? "Couldn’t reach your Mac. Try again when connected." : failure.message
         }
@@ -762,6 +763,10 @@ final class ConversationStore {
     }
     private func retryableTransportError(_ error: Error) -> Bool {
         if let failure = error as? ConversationError { return failure.retryable }
+        if let failure = error as? POSIXError {
+            return [.ECONNABORTED, .ECONNRESET, .ECONNREFUSED, .ENETDOWN, .ENETRESET,
+                    .ENETUNREACH, .EHOSTDOWN, .EHOSTUNREACH, .ETIMEDOUT, .EPIPE].contains(failure.code)
+        }
         let failure = error as NSError
         return failure.domain == NSURLErrorDomain && [NSURLErrorCancelled, NSURLErrorTimedOut,
             NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost,
