@@ -426,7 +426,7 @@ final class ConversationUITests: XCTestCase {
         let voiceTitle = app.descendants(matching: .any).matching(identifier: "voiceTitle").firstMatch
         XCTAssertTrue(voiceTitle.isHittable)
         XCTAssertGreaterThanOrEqual(voiceTitle.frame.minX, app.frame.minX)
-        XCTAssertGreaterThanOrEqual(voiceTitle.frame.width, 50, "Voice activity must remain visible.")
+        XCTAssertLessThanOrEqual(voiceTitle.frame.maxX, app.frame.maxX, "The voice activity symbol must remain fully visible.")
         XCTAssertFalse(app.buttons["Send message"].exists)
         app.buttons["Mute microphone"].tap()
         XCTAssertTrue(app.buttons["Unmute microphone"].waitForExistence(timeout: 5))
