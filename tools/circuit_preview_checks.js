@@ -40,7 +40,7 @@ const server=http.createServer((req,res)=>{
       page.on('pageerror',e=>errors.push(e.message));
       await page.addInitScript(()=>{window.violations=[];document.addEventListener('securitypolicyviolation',e=>window.violations.push({directive:e.violatedDirective,file:e.sourceFile,line:e.lineNumber,sample:e.sample}));});
       await page.goto(origin);
-      const card=page.locator('.visual-card'),svg=card.locator('svg');await svg.waitFor();
+      const card=page.locator('.visual-card'),svg=card.locator('svg[role=img]');await svg.waitFor();
       assert.equal(await card.locator('pre').textContent(),source);
       const frame=()=>svg.evaluate(el=>el.outerHTML);
       const first=await frame();await page.waitForTimeout(180);assert.notEqual(await frame(),first,'Live circuit must advance');
@@ -56,16 +56,16 @@ const server=http.createServer((req,res)=>{
         assert(box.width>100,`Rendered circuit is visible: ${name}/${colorScheme}/${width}`);
       }
       await page.getByRole('button',{name:'Maximize conversation',exact:true}).click();
-      await page.locator('#presentationCircuit').locator('svg').waitFor();
+      await page.locator('#presentationCircuit').locator('svg[role=img]').waitFor();
       const inline=await frame();await page.waitForTimeout(180);assert.equal(await frame(),inline,'Hidden transcript pauses');
       await page.getByRole('button',{name:'Minimize conversation',exact:true}).click();
-      await page.reload();await card.locator('svg').waitFor();
+      await page.reload();await card.locator('svg[role=img]').waitFor();
       assert.equal(await card.locator('pre').textContent(),source,'Reload restores circuit source');
       await page.evaluate(source=>showFile({name:'filter.circuit',type:'text/plain'},'data:text/plain;base64,'+btoa(source)),source);
-      await page.getByRole('dialog',{name:'filter.circuit'}).locator('svg').waitFor();
+      await page.getByRole('dialog',{name:'filter.circuit'}).locator('svg[role=img]').waitFor();
       await page.getByRole('button',{name:'Close circuit',exact:true}).click();
       await page.evaluate(source=>showFile({name:'555.falstad',type:'text/plain'},'data:text/plain;base64,'+btoa(source)),timer);
-      const timerSVG=page.getByRole('dialog',{name:'555.falstad'}).locator('svg');await timerSVG.waitFor();
+      const timerSVG=page.getByRole('dialog',{name:'555.falstad'}).locator('svg[role=img]');await timerSVG.waitFor();
       const timerFrame=await timerSVG.evaluate(el=>el.outerHTML);
       await page.waitForTimeout(180);assert.notEqual(await timerSVG.evaluate(el=>el.outerHTML),timerFrame,'555 fixture animates');
       await page.getByRole('button',{name:'Close circuit',exact:true}).click();
@@ -76,7 +76,7 @@ const server=http.createServer((req,res)=>{
         const pre=document.createElement('pre');pre.append(code);
         await HeyBossArtifacts.renderMarkdown(article,pre.outerHTML);
       },source);
-      const documentPreview=page.locator('#circuit-document .circuit-preview');await documentPreview.locator('svg').waitFor({state:'attached'});
+      const documentPreview=page.locator('#circuit-document .circuit-preview');await documentPreview.locator('svg[role=img]').waitFor({state:'attached'});
       await page.evaluate(()=>{
         const article=document.getElementById('circuit-document');window.originalCircuit=article.firstChild;
         HeyBossHTML.update(article,article.querySelector('pre').outerHTML+'<p>Updated text</p>');
