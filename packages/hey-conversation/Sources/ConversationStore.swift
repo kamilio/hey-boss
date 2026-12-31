@@ -743,7 +743,8 @@ final class ConversationStore {
                     guard !Task.isCancelled, audio === engine, sessionID == id,
                           transport === currentTransport, selection == currentSelection else { throw CancellationError() }
                     if result["muted"] == nil { result = try await call("state", ["chat": chat, "session": id]) }
-                    guard !Task.isCancelled, audio === engine, sessionID == id else { throw CancellationError() }
+                    guard !Task.isCancelled, audio === engine, sessionID == id,
+                          transport === currentTransport, selection == currentSelection else { throw CancellationError() }
                     guard let confirmed = result["muted"] as? Bool else { throw ConversationError("Your Mac couldn’t confirm the microphone change. Start voice again.") }
                     if confirmed != target, confirmed != microphoneMuted {
                         if microphoneMuted {
