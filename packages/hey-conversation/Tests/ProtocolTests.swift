@@ -154,6 +154,7 @@ final class ProtocolTests: XCTestCase {
         XCTAssertNotNil(UserDefaults.standard.dictionary(forKey: "voiceStops"))
         _ = try await fixture(["offline": false])
         await store.refresh()
+        try await waitForConversation(store) { UserDefaults.standard.dictionary(forKey: "voiceStops") == nil }
         XCTAssertNil(UserDefaults.standard.dictionary(forKey: "voiceStops"), "The durable stop receipt still retries after recovery.")
     }
 
