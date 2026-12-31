@@ -186,25 +186,25 @@ struct ConversationView: View {
                 .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(ConversationColors.line) }
                 .padding(20).frame(maxWidth: .infinity)
         }.safeAreaInset(edge: .bottom, spacing: 0) {
-                Button {
-                    profileFocused = false
-                    let input = profile
-                    profile = ""
-                    pairing = Task {
-                        await store.connect(input)
-                        guard !Task.isCancelled else { return }
-                        if store.transport != nil && store.notice.isEmpty { profile = ""; updatingConnection = false }
-                        pairing = nil
-                    }
-                } label: {
-                    Text("Connect").fontWeight(.semibold)
-                        .frame(maxWidth: .infinity, minHeight: 44).foregroundStyle(.white)
-                        .background(ConversationColors.primary, in: RoundedRectangle(cornerRadius: 9))
-                }.buttonStyle(ConversationButtonStyle()).disabled(profile.isEmpty || store.busy)
-                    .accessibilityLabel("Connect")
-                    .accessibilityIdentifier("connect")
-                    .padding(.horizontal, 40).padding(.vertical, 12).frame(maxWidth: 480)
-                    .frame(maxWidth: .infinity)
+            Button {
+                profileFocused = false
+                let input = profile
+                profile = ""
+                pairing = Task {
+                    await store.connect(input)
+                    guard !Task.isCancelled else { return }
+                    if store.transport != nil && store.notice.isEmpty { profile = ""; updatingConnection = false }
+                    pairing = nil
+                }
+            } label: {
+                Text("Connect").fontWeight(.semibold)
+                    .frame(maxWidth: .infinity, minHeight: 44).foregroundStyle(.white)
+                    .background(ConversationColors.primary, in: RoundedRectangle(cornerRadius: 9))
+            }.buttonStyle(ConversationButtonStyle()).disabled(profile.isEmpty || store.busy)
+                .accessibilityLabel("Connect")
+                .accessibilityIdentifier("connect")
+                .padding(.horizontal, 40).padding(.vertical, 12).frame(maxWidth: 480)
+                .frame(maxWidth: .infinity).background(ConversationColors.background)
         }
             .defaultScrollAnchor(.center, for: .alignment)
             .defaultScrollAnchor(profileFocused || !store.notice.isEmpty ? .bottom : nil, for: .sizeChanges)
