@@ -22,7 +22,8 @@ var resolvedAgentRevision: String?
 func agentRevision() throws -> String {
     if let revision = resolvedAgentRevision { return revision }
     let lock = try String(contentsOf: root.appendingPathComponent("assets/conversation-native/Cargo.lock"), encoding: .utf8)
-    let upstream = lock.components(separatedBy: .newlines).first { $0.hasPrefix("source = \"git+https://github.com/poe-platform/poe-code?rev=") }
+    let agent = lock.components(separatedBy: "[[package]]").first { $0.contains("\nname = \"poe-agent-rust\"\n") }
+    let upstream = agent?.components(separatedBy: .newlines).first { $0.hasPrefix("source = \"git+https://github.com/poe-platform/poe-code?rev=") }
     let revision = String(upstream?.split(separator: "#").last?.dropLast() ?? "")
     require(revision.count == 40 && revision.allSatisfy { $0.isHexDigit }, "Cargo.lock must pin Nova Agent’s GitHub revision")
     resolvedAgentRevision = revision; return revision
@@ -31,14 +32,17 @@ func desktopBuild() throws -> String {
     var hash = SHA256()
     // CLI changes must not rewrite the app. Include every desktop packaging input.
     let rust = "assets/conversation-native"
-    var inputs = ["assets/hey-t3.mjs", "hey_boss_daemon.swift", "package_hey_boss.swift", "Cargo.toml", "assets/hey-boss.icns", "assets/chats.icns", "assets/package-smart-turn.sh", "assets/smart-turn-LICENSE", "assets/onnxruntime-LICENSE", "assets/mermaid-LICENSE", "assets/poe-code-LICENSE", "assets/signing-identity.sha1", rust + "/Cargo.toml", rust + "/Cargo.lock"]
+    var inputs = ["assets/hey-t3.mjs", "hey_boss_daemon.swift", "package_hey_boss.swift", "Cargo.toml", "assets/hey-boss.icns", "assets/chats.icns", "assets/package-smart-turn.sh", "assets/smart-turn-LICENSE", "assets/onnxruntime-LICENSE", "assets/poe-code-LICENSE", "assets/signing-identity.sha1", rust + "/Cargo.toml", rust + "/Cargo.lock"]
     inputs += ["Core.swift", "Transport.swift", "Transcription.swift"].map { "packages/hey-talk/Sources/TalkCore/" + $0 }
     for folder in ["assets", "assets/conversation-tools"] {
         inputs += try files.contentsOfDirectory(atPath: root.appendingPathComponent(folder).path)
             .filter { $0.hasSuffix(".md") }.map { folder + "/" + $0 }
     }
-    inputs += try files.subpathsOfDirectory(atPath: root.appendingPathComponent(rust + "/src").path)
-        .filter { $0.hasSuffix(".rs") }.map { rust + "/src/" + $0 }
+    inputs.append(rust + "/diagrams/Cargo.toml")
+    for folder in [rust + "/src", rust + "/diagrams/src"] {
+        inputs += try files.subpathsOfDirectory(atPath: root.appendingPathComponent(folder).path)
+            .filter { $0.hasSuffix(".rs") }.map { folder + "/" + $0 }
+    }
     for name in inputs.sorted() {
         hash.update(data: Data(name.utf8)); hash.update(data: Data([0]))
         hash.update(data: try Data(contentsOf: root.appendingPathComponent(name)))
@@ -186,11 +190,11 @@ prepareTurn.arguments = [root.appendingPathComponent("assets/package-smart-turn.
 try prepareTurn.run(); prepareTurn.waitUntilExit()
 require(prepareTurn.terminationStatus == 0, "Could not package the local turn detector")
 try sign(contents.appendingPathComponent("Frameworks/libonnxruntime.dylib"), identifier: "local.hey-boss.onnxruntime")
-for name in ["poe-code-LICENSE", "mermaid-LICENSE", "smart-turn-LICENSE", "onnxruntime-LICENSE"] {
+for name in ["poe-code-LICENSE", "smart-turn-LICENSE", "onnxruntime-LICENSE"] {
 
     try Data(contentsOf: root.appendingPathComponent("assets/" + name)).write(to: resources.appendingPathComponent(name), options: .atomic)
 }
-for name in ["node", "mmdr", "poe-agent.mjs", "viz.mjs", "conversation-agent.mjs", "conversation-media.mjs", "conversation-dot.mjs", "poe-agent-revision", "conversation-tools", "conversation-visuals.md"] {
+for name in ["node", "mmdr", "mermaid-LICENSE", "poe-agent.mjs", "viz.mjs", "conversation-agent.mjs", "conversation-media.mjs", "conversation-dot.mjs", "poe-agent-revision", "conversation-tools", "conversation-visuals.md"] {
     let old = resources.appendingPathComponent(name)
     if files.fileExists(atPath: old.path) { try files.removeItem(at: old) }
 }

@@ -405,7 +405,7 @@ async fn media_formats_and_desktop_window_socket() -> Result<()> {
     fs::write(cwd.join("map.mmd"), "flowchart LR\n A-->B")?;
     for (source, kind, payload) in [
         (json!({"file":"map.dot"}), "Graphviz", "Publish"),
-        (json!({"file":"map.mmd"}), "Mermaid", "<svg"),
+        (json!({"file":"map.mmd"}), "Mermaid", "mmdc-node"),
         (
             json!({"mermaid":"sequenceDiagram\n Alice->>Bob: Hello"}),
             "Mermaid",

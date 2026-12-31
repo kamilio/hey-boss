@@ -1,0 +1,16 @@
+[package]
+name = "conversation-diagrams"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+diagram-renderer-rust = { git = "https://github.com/poe-platform/poe-code", rev = "8783c5e094b86601288d61cae692db31d96ee1c0" }
+
+[profile.release]
+strip = "debuginfo"

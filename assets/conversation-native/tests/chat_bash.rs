@@ -144,6 +144,15 @@ async fn media_reads_live_edits_bundles_diagrams_and_returns_persisted_images() 
     assert!(markdown.contains("data:image/png;base64,YQ=="));
     let assets = bundle["assets"].as_object().unwrap();
     assert_eq!(assets.len(), 5);
+    let inline = assets
+        .iter()
+        .find(|(path, _)| path.ends_with(".mermaid"))
+        .unwrap()
+        .1
+        .as_str()
+        .unwrap();
+    let svg = STANDARD.decode(inline.strip_prefix("data:image/svg+xml;base64,").unwrap())?;
+    assert!(String::from_utf8(svg)?.contains(r#"class="mmdc-node" data-id="A""#));
     assert!(
         assets["graph.dot"]
             .as_str()
