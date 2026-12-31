@@ -13,7 +13,7 @@ extension ConversationUITests {
     private func randomFixtureState(chat: String? = nil) async throws -> [String: Any] {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/api")!)
         request.httpMethod = "POST"
-        request.setValue("https://localhost:4788", forHTTPHeaderField: "Origin")
+        request.setValue("https://127.0.0.1:4788", forHTTPHeaderField: "Origin")
         request.setValue("Bearer fixture-token", forHTTPHeaderField: "Authorization")
         var body: [String: Any] = ["action": "state"]
         body["chat"] = chat

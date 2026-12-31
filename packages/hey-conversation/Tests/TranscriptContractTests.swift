@@ -5,7 +5,7 @@ final class TranscriptContractTests: XCTestCase {
     private func fixture(_ path: String, _ fields: [String: Any]) async throws -> [String: Any] {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787" + path)!)
         request.httpMethod = "POST"
-        request.setValue("https://localhost:4788", forHTTPHeaderField: "Origin")
+        request.setValue("https://127.0.0.1:4788", forHTTPHeaderField: "Origin")
         request.setValue("Bearer fixture-token", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONSerialization.data(withJSONObject: fields)
         let (data, response) = try await URLSession.shared.data(for: request)

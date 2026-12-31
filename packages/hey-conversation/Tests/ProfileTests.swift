@@ -244,8 +244,8 @@ final class ProfileTests: XCTestCase {
         await store.connect(text)
         XCTAssertTrue(store.connected, store.notice)
         let accepted = try XCTUnwrap(Connection.load())
-        XCTAssertEqual(accepted.origin.absoluteString, "https://localhost:4788")
-        XCTAssertEqual(accepted.localOrigin?.absoluteString, "https://localhost:8443")
+        XCTAssertEqual(accepted.origin.absoluteString, "https://127.0.0.1:4788")
+        XCTAssertEqual(accepted.localOrigin?.absoluteString, "https://127.0.0.1:8443")
         var profile = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
         profile["token"] = "rejected-token"
         await store.connect(try encoded(profile))
@@ -421,7 +421,7 @@ final class ProfileTests: XCTestCase {
         XCTAssertTrue(try Connection.identity().publicKey.rawRepresentation == identity)
         await store.connect(text) // Only the isolated localhost fixture is contacted.
         XCTAssertTrue(store.connected, store.notice)
-        XCTAssertEqual(try Connection.load()?.origin.absoluteString, "https://localhost:4788")
+        XCTAssertEqual(try Connection.load()?.origin.absoluteString, "https://127.0.0.1:4788")
         XCTAssertEqual(store.saved.outbox.map(\.id), [message.id])
         XCTAssertEqual(store.saved.drafts[chat], "Keep the draft.")
         await store.disconnect()
