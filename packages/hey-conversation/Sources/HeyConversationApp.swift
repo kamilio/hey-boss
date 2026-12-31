@@ -152,40 +152,55 @@ struct ConversationView: View {
     }
 
     private var welcome: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                Image("Brand").resizable().accessibilityHidden(true).frame(width: 36, height: 36)
-                    .clipShape(RoundedRectangle(cornerRadius: 9)).padding(.bottom, 16)
-                Text(updatingConnection ? "Update connection" : "Connect to your Mac").font(.system(size: titleSize, weight: .semibold)).padding(.bottom, 16)
-                    .accessibilityIdentifier("pairingTitle")
-                    .contextMenu {
-                        Button("Copy pairing command") { UIPasteboard.general.string = store.pairingCommand }
-                            .accessibilityIdentifier("copyPairingCommand")
-                        Button("Create new pairing identity") {
-                            store.replacePairingIdentity()
-                            if store.notice.isEmpty { profile = ""; UIPasteboard.general.string = store.pairingCommand }
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Image("Brand").resizable().accessibilityHidden(true).frame(width: 36, height: 36)
+                        .clipShape(RoundedRectangle(cornerRadius: 9)).padding(.bottom, 16)
+                    Text(updatingConnection ? "Update connection" : "Connect to your Mac").font(.system(size: titleSize, weight: .semibold)).padding(.bottom, 16)
+                        .accessibilityIdentifier("pairingTitle")
+                        .contextMenu {
+                            Button("Copy pairing command") { UIPasteboard.general.string = store.pairingCommand }
+                                .accessibilityIdentifier("copyPairingCommand")
+                            Button("Create new pairing identity") {
+                                store.replacePairingIdentity()
+                                if store.notice.isEmpty { profile = ""; UIPasteboard.general.string = store.pairingCommand }
+                            }
+                                .disabled(store.busy || store.voiceOn || store.voiceStarting)
                         }
-                            .disabled(store.busy || store.voiceOn || store.voiceStarting)
+                    Text("Open the pairing link from your Mac on this iPhone, or paste it below. Stay on the same Wi-Fi while pairing.")
+                        .font(.footnote).foregroundStyle(ConversationColors.muted).padding(.bottom, 20)
+                    Text("Pairing link or code").font(.footnote.weight(.semibold)).padding(.bottom, 8)
+                    SecureField("Pairing link or code", text: $profile, prompt: Text("Paste link or 8-character code").foregroundStyle(ConversationColors.muted))
+                        .font(.system(size: messageSize)).autocorrectionDisabled().textInputAutocapitalization(.never)
+                        .focused($profileFocused)
+                        .padding(.horizontal, 12).frame(minHeight: 46)
+                        .background(ConversationColors.input, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ConversationColors.line) }
+                        .accessibilityIdentifier("connectionProfile")
+                    if !store.notice.isEmpty { notice(store.notice).padding(.top, 12) }
+                    if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+                        Text("Build \(build)").font(.caption).foregroundStyle(ConversationColors.muted).padding(.top, 16)
                     }
-                Text("Open the pairing link from your Mac on this iPhone, or paste it below. Stay on the same Wi-Fi while pairing.")
-                    .font(.footnote).foregroundStyle(ConversationColors.muted).padding(.bottom, 20)
-                Text("Pairing link or code").font(.footnote.weight(.semibold)).padding(.bottom, 8)
-                SecureField("Pairing link or code", text: $profile, prompt: Text("Paste link or 8-character code").foregroundStyle(ConversationColors.muted))
-                    .font(.system(size: messageSize)).autocorrectionDisabled().textInputAutocapitalization(.never)
-                    .focused($profileFocused)
-                    .padding(.horizontal, 12).frame(minHeight: 46)
-                    .background(ConversationColors.input, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ConversationColors.line) }
-                    .accessibilityIdentifier("connectionProfile")
-                if !store.notice.isEmpty { notice(store.notice).padding(.top, 12) }
-                if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
-                    Text("Build \(build)").font(.caption).foregroundStyle(ConversationColors.muted).padding(.top, 16)
+                }.padding(20).frame(maxWidth: 400)
+                    .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
+                    .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(ConversationColors.line) }
+                    .padding(20).frame(maxWidth: .infinity)
+            }
+                .defaultScrollAnchor(.center, for: .alignment)
+                .defaultScrollAnchor(profileFocused || !store.notice.isEmpty ? .bottom : nil, for: .sizeChanges)
+                .scrollPosition($welcomeScrollPosition)
+                .onChange(of: store.notice, initial: true) { _, notice in
+                    if !notice.isEmpty { welcomeScrollPosition.scrollTo(edge: .bottom) }
                 }
-            }.padding(20).frame(maxWidth: 400)
-                .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
-                .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(ConversationColors.line) }
-                .padding(20).frame(maxWidth: .infinity)
-        }.safeAreaInset(edge: .bottom, spacing: 0) {
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                    if profileFocused { welcomeScrollPosition.scrollTo(edge: .bottom) }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+                    if !store.notice.isEmpty { welcomeScrollPosition.scrollTo(edge: .bottom) }
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .clipped()
             Button {
                 profileFocused = false
                 let input = profile
@@ -204,23 +219,8 @@ struct ConversationView: View {
                 .accessibilityLabel("Connect")
                 .accessibilityIdentifier("connect")
                 .padding(.horizontal, 40).padding(.vertical, 12).frame(maxWidth: 480)
-                .frame(maxWidth: .infinity).background(ConversationColors.background)
-        }
-            .defaultScrollAnchor(.center, for: .alignment)
-            .defaultScrollAnchor(profileFocused || !store.notice.isEmpty ? .bottom : nil, for: .sizeChanges)
-            .scrollPosition($welcomeScrollPosition)
-            .onChange(of: store.notice, initial: true) { _, notice in
-                if !notice.isEmpty { welcomeScrollPosition.scrollTo(edge: .bottom) }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
-                if profileFocused { welcomeScrollPosition.scrollTo(edge: .bottom) }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
-                if !store.notice.isEmpty { welcomeScrollPosition.scrollTo(edge: .bottom) }
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .font(.system(size: messageSize)).foregroundStyle(ConversationColors.text)
-            .clipped()
+                .frame(maxWidth: .infinity)
+        }.font(.system(size: messageSize)).foregroundStyle(ConversationColors.text)
     }
 
     private var header: some View {
