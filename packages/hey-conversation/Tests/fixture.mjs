@@ -9,7 +9,7 @@ import {mediaControl,mediaReply} from './media-fixture.mjs';
 
 const root=resolve(import.meta.dirname,'..'), build=resolve(root,'.build/fixture');
 const replays=process.env.CONVERSATION_REPLAY?JSON.parse(readFileSync(process.env.CONVERSATION_REPLAY,'utf8')):[];
-const origin='https://localhost:4788';
+const origin='https://127.0.0.1:4788';
 let offline=false, remote=false, lost=false, delayedMute=false, revision=1, selected='11111111-1111-4111-8111-111111111111', session=null, muted=false, paused=false, played=0;
 let localDown=false, localHang=false, leaveAfterSend=false, sendAttempts=0, bridgeOpens=0;
 const localSockets=new Set(), bridgeSockets=new Set();
@@ -167,7 +167,7 @@ async function handler(req,res) {
       if(key.length!==32 || key.toString('base64')!==public_key)return json({},400);
       const enrolled=await fetch(peerConfig.control_url,{method:'POST',body:JSON.stringify({public_key,address:'10.254.254.2'})});
       if(!enrolled.ok)return json({},503);
-      const profile={public_key,bridge_url:'wss://localhost:4788/tunnel',router_public_key:peerConfig.router_public_key,tunnel_address:'10.254.254.2',backend_url:'https://backend.internal:8443/',backend_address:'10.254.254.1',ca_certificate:peerConfig.ca_certificate,token:'fixture-token',local_url:'https://localhost:8443'};
+      const profile={public_key,bridge_url:'wss://127.0.0.1:4788/tunnel',router_public_key:peerConfig.router_public_key,tunnel_address:'10.254.254.2',backend_url:'https://backend.internal:8443/',backend_address:'10.254.254.1',ca_certificate:peerConfig.ca_certificate,token:'fixture-token',local_url:'https://127.0.0.1:8443'};
       if(input.copyToSimulator)execFileSync('xcrun',['simctl','pbcopy',process.env.CONVERSATION_SIMULATOR||'booted'],{input:JSON.stringify(profile)});
       return json(profile);
     } catch(error) {
