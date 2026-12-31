@@ -228,7 +228,7 @@ extension ConversationUITests {
         shot("max-text-rotation-05-responsive-portrait-return")
     }
 
-    @MainActor func testFailedOfflineChatOpenKeepsDraftAndQueueOwnership() async throws {
+    @MainActor func testOfflineChatDrawerKeepsDraftAndQueueOwnership() async throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
         app.launchArguments = []
@@ -267,11 +267,12 @@ extension ConversationUITests {
         let target = app.buttons["chat-\(second)"]
         XCTAssertTrue(target.waitForExistence(timeout: 5), "Use the history already loaded before going offline.")
         shot("offline-open-04-cached-drawer")
-        target.tap()
+        XCTAssertFalse(target.isEnabled, "Unavailable chats stay disabled while offline.")
+        app.buttons["Done"].tap()
         try randomDraft(firstDraft, context: "A failed open must leave the original chat's draft selected.")
         XCTAssertTrue(app.staticTexts[queued].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Saved on iPhone"].exists)
-        XCTAssertTrue(app.staticTexts["notice"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.staticTexts["notice"].exists)
         shot("offline-open-05-failed-switch")
 
         try replaceRandomDraft(editedDraft)
