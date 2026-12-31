@@ -177,6 +177,15 @@ struct ConversationView: View {
                     .background(ConversationColors.input, in: RoundedRectangle(cornerRadius: 8))
                     .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(ConversationColors.line) }
                     .accessibilityIdentifier("connectionProfile")
+                if !store.notice.isEmpty { notice(store.notice).padding(.top, 12) }
+                if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+                    Text("Build \(build)").font(.caption).foregroundStyle(ConversationColors.muted).padding(.top, 16)
+                }
+            }.padding(20).frame(maxWidth: 400)
+                .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
+                .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(ConversationColors.line) }
+                .padding(20).frame(maxWidth: .infinity)
+        }.safeAreaInset(edge: .bottom, spacing: 0) {
                 Button {
                     profileFocused = false
                     let input = profile
@@ -193,21 +202,13 @@ struct ConversationView: View {
                         .background(ConversationColors.primary, in: RoundedRectangle(cornerRadius: 9))
                 }.buttonStyle(ConversationButtonStyle()).disabled(profile.isEmpty || store.busy)
                     .accessibilityLabel("Connect")
-                    .padding(.top, 14).accessibilityIdentifier("connect")
-                if !store.notice.isEmpty { notice(store.notice).padding(.top, 12) }
-                if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
-                    Text("Build \(build)").font(.caption).foregroundStyle(ConversationColors.muted).padding(.top, 16)
-                }
-            }.padding(20).frame(maxWidth: 400)
-                .background(ConversationColors.surface, in: RoundedRectangle(cornerRadius: 18))
-                .overlay { RoundedRectangle(cornerRadius: 18).strokeBorder(ConversationColors.line) }
-                .padding(20).frame(maxWidth: .infinity)
-        }.defaultScrollAnchor(.center, for: .alignment)
+                    .accessibilityIdentifier("connect")
+                    .padding(.horizontal, 40).padding(.vertical, 12).frame(maxWidth: 480)
+                    .frame(maxWidth: .infinity)
+        }
+            .defaultScrollAnchor(.center, for: .alignment)
             .defaultScrollAnchor(profileFocused || !store.notice.isEmpty ? .bottom : nil, for: .sizeChanges)
             .scrollPosition($welcomeScrollPosition)
-            .onChange(of: profile) { _, value in
-                if !value.isEmpty { welcomeScrollPosition.scrollTo(edge: .bottom) }
-            }
             .onChange(of: store.notice, initial: true) { _, notice in
                 if !notice.isEmpty { welcomeScrollPosition.scrollTo(edge: .bottom) }
             }
