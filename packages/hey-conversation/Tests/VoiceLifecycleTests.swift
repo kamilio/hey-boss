@@ -20,6 +20,144 @@ final class VoiceLifecycleTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    @MainActor func testRejectedMuteCannotReopenCaptureThroughAcknowledgementOrPoll() async throws {
+        for legacy in [false, true] {
+            _ = try await fixture(["reset": true, "legacyMuteAck": legacy])
+            let profile = try await fixtureProfile()
+            let store = ConversationStore()
+            await store.disconnect(); await store.connect(profile); store.foreground(false)
+            do {
+                store.startVoice()
+                var deadline = ContinuousClock.now.advanced(by: .seconds(10))
+                while !store.voiceOn, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertTrue(store.voiceOn, store.notice)
+                let microphone = try XCTUnwrap(store.microphone)
+                _ = try await fixture(["rejectMute": true, "deferActions": true])
+                let muting = Task { await store.action("mute") }
+                var status = try await fixture()
+                deadline = ContinuousClock.now.advanced(by: .seconds(3))
+                while (status["pendingActions"] as? [Any])?.count != 1, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10)); status = try await fixture()
+                }
+                XCTAssertEqual((status["pendingActions"] as? [Any])?.count, 1)
+                await store.refresh()
+                XCTAssertTrue(store.microphoneMuted)
+                _ = try await fixture(["releaseActions": true])
+                await muting.value
+                XCTAssertTrue(store.voiceOn, "A rejected remote mute must retain local privacy without ending playback.")
+                XCTAssertTrue(store.microphoneMuted)
+                XCTAssertFalse(store.notice.isEmpty)
+                let remote = try await store.call("state")
+                XCTAssertEqual(remote["muted"] as? Bool, false, "The regression requires an actually contradictory server state.")
+                for _ in 0..<2 {
+                    await store.refresh()
+                    try await Task.sleep(for: .milliseconds(100))
+                    XCTAssertTrue(store.microphoneMuted, "Neither an explicit receipt nor a legacy poll may undo intentional mute.")
+                    XCTAssertEqual(store.snapshot?.muted, true)
+                    XCTAssertTrue(try microphone.take().0.isEmpty)
+                    XCTAssertEqual(microphone.queuedBytes, 0)
+                }
+            } catch {
+                _ = try? await fixture(["releaseActions": true])
+                await store.disconnect(); throw error
+            }
+            await store.disconnect()
+        }
+    }
+
+    @MainActor func testRejectedUnmuteDoesNotSendBufferedSpeechToMutedServer() async throws {
+        for legacy in [false, true] {
+            _ = try await fixture(["reset": true, "legacyMuteAck": legacy])
+            let profile = try await fixtureProfile()
+            let store = ConversationStore()
+            await store.disconnect(); await store.connect(profile); store.foreground(false)
+            do {
+                store.startVoice()
+                var deadline = ContinuousClock.now.advanced(by: .seconds(10))
+                while !store.voiceOn, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertTrue(store.voiceOn, store.notice)
+                await store.action("mute")
+                XCTAssertTrue(store.microphoneMuted)
+                let microphone = try XCTUnwrap(store.microphone)
+                _ = try await fixture(["rejectMute": true, "deferActions": true])
+                let unmuting = Task { await store.action("mute") }
+                var status = try await fixture()
+                deadline = ContinuousClock.now.advanced(by: .seconds(3))
+                while (status["pendingActions"] as? [Any])?.count != 1 || microphone.queuedBytes == 0, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(10)); status = try await fixture()
+                }
+                XCTAssertFalse(store.microphoneMuted, "Unmute captures immediately while awaiting confirmation.")
+                XCTAssertGreaterThan(microphone.queuedBytes, 0)
+                let accepted = status["inputAccepted"] as? Int
+                let first = try microphone.take()
+                XCTAssertFalse(first.0.isEmpty)
+                _ = try await fixture(["releaseActions": true])
+                await unmuting.value
+                status = try await fixture()
+                XCTAssertEqual(status["inputAccepted"] as? Int, accepted, "Rejected unmute must never flush PCM into the muted server's discard path.")
+                XCTAssertFalse(store.voiceOn)
+                XCTAssertFalse(store.captureRunning)
+                XCTAssertEqual(store.notice, "Your Mac couldn’t unmute the microphone. Start voice again.")
+            } catch {
+                _ = try? await fixture(["releaseActions": true])
+                await store.disconnect(); throw error
+            }
+            await store.disconnect()
+        }
+    }
+
+    @MainActor func testUnmuteDuringHeldMuteWaitsForItsOwnConfirmation() async throws {
+        _ = try await fixture(["reset": true])
+        let profile = try await fixtureProfile()
+        let store = ConversationStore()
+        await store.disconnect(); await store.connect(profile); store.foreground(false)
+        do {
+            store.startVoice()
+            var deadline = ContinuousClock.now.advanced(by: .seconds(10))
+            while !store.voiceOn, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(store.voiceOn, store.notice)
+            let microphone = try XCTUnwrap(store.microphone)
+            _ = try await fixture(["deferActions": true])
+            let toggling = Task { await store.action("mute") }
+            var status = try await fixture()
+            deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while (status["pendingActions"] as? [Any])?.count != 1, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10)); status = try await fixture()
+            }
+            await store.action("mute")
+            XCTAssertFalse(store.microphoneMuted)
+            _ = try await fixture(["releaseAction": true])
+            status = try await fixture()
+            deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while (status["pendingActions"] as? [Any])?.count != 1 || microphone.queuedBytes == 0, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10)); status = try await fixture()
+            }
+            XCTAssertEqual((status["pendingActions"] as? [Any])?.count, 1)
+            let accepted = status["inputAccepted"] as? Int
+            let first = try microphone.take()
+            XCTAssertFalse(first.0.isEmpty)
+            try await Task.sleep(for: .milliseconds(100))
+            status = try await fixture()
+            XCTAssertEqual(status["inputAccepted"] as? Int, accepted)
+            XCTAssertEqual(try microphone.take().0, first.0)
+            _ = try await fixture(["releaseActions": true])
+            await toggling.value
+            deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            repeat {
+                try await Task.sleep(for: .milliseconds(10)); status = try await fixture()
+            } while (status["inputAccepted"] as? Int ?? 0) < first.1 && ContinuousClock.now < deadline
+            XCTAssertGreaterThanOrEqual(status["inputAccepted"] as? Int ?? 0, first.1)
+            XCTAssertEqual(status["inputMismatches"] as? Int, 0)
+            XCTAssertFalse(store.microphoneMuted)
+            XCTAssertEqual(store.snapshot?.muted, false)
+            XCTAssertTrue(store.voiceOn, store.notice)
+        } catch {
+            _ = try? await fixture(["releaseActions": true])
+            await store.disconnect(); throw error
+        }
+        await store.disconnect()
+    }
+
     @MainActor func testDelayedReadinessPreservesFirstCaptureAndRetriesExactlyOnce() async throws {
         _ = try await fixture(["reset": true, "pendingStart": true])
         let profile = try await fixtureProfile()
