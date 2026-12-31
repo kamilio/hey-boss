@@ -14,6 +14,9 @@ func audit() {
     setbuf(stdout, nil)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
+    if let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SYNTHESIS_INTERRUPTION"] {
+        app.finishLaunching(); try! auditSynthesisInterruption(path); return
+    }
     if #available(macOS 26, *), let path = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_SLIDES"] {
         Task { @MainActor in try! await auditPresentation(path); exit(0) }
         app.run(); return
@@ -5514,7 +5517,11 @@ func auditSpokenReview(_ id: String) {
     // for the next. This excludes pauses recorded in the narrator's own audio.
     for useSystemVoice in [false, true] {
         let probe = SpokenReview(editor); editor.review = probe
-        if useSystemVoice { probe.audio.readerVoice = nil }
+        if useSystemVoice {
+            probe.audio.readerVoice = nil
+            ReaderVoice.auditExecutable = root.appendingPathComponent("missing-audit-speech-worker")
+        }
+        defer { ReaderVoice.auditExecutable = nil }
         probe.audio.engine.attach(probe.audio.player)
         probe.audio.engine.connect(probe.audio.player, to: probe.audio.engine.mainMixerNode, format: nil)
         probe.audio.engine.mainMixerNode.outputVolume = 0
@@ -7948,6 +7955,175 @@ func auditConversationAgent(_ root: String) {
     if ProcessInfo.processInfo.environment["HEY_BOSS_AGENT_INSPECT"] == "1" {
         resumed.show(); withExtendedLifetime(resumed) { NSApp.run() }
     }
+}
+
+func auditSynthesisInterruption(_ path: String) throws {
+    let files = FileManager.default, root = URL(fileURLWithPath:path)
+    try files.createDirectory(at:root, withIntermediateDirectories:true)
+    let executable = root.appendingPathComponent("speech-worker"), gate = root.appendingPathComponent("gate")
+    let blocked = root.appendingPathComponent("blocked"), queued = root.appendingPathComponent("queued")
+    precondition(mkfifo(gate.path, 0o600) == 0)
+    let gateFD = open(gate.path, O_RDWR | O_NONBLOCK)
+    precondition(gateFD >= 0)
+    defer {
+        ReaderVoice.auditExecutable = nil; ReaderVoice.auditDelivery = nil
+        close(gateFD)
+        try? files.removeItem(at:root)
+    }
+    let samples = [Float](repeating:0.25, count:2400)
+    var pcm = Data("{\"rate\":24000,\"count\":2400}\n".utf8)
+    samples.withUnsafeBytes { pcm.append(contentsOf:$0) }
+    try pcm.write(to:root.appendingPathComponent("audio"))
+    try Data("{\"tokens\":[\"replacement\",\"reply\"],\"timestamps\":[0,0.05]}\n".utf8)
+        .write(to:root.appendingPathComponent("timing"))
+    // A FIFO holds synthesis indefinitely: fast replacement cannot pass by waiting it out.
+    try #"""
+    #!/bin/sh
+    cd "${0%/*}" || exit 1
+    printf '%s\n' '{"ready":true,"engine":"audit","voice":"audit"}'
+    while IFS= read -r request; do
+        case "$request" in
+            *Failure*) printf '%s\n' 'invalid'; exit 1 ;;
+            *Queued*) : > queued ;;
+            *Blocked*) printf '%s\n' "$$" > blocked; IFS= read -r release < gate ;;
+            *Alignment*) cat audio; printf '%s\n' "$$" > blocked; IFS= read -r release < gate; cat timing; continue ;;
+        esac
+        cat audio timing
+    done
+    """#.write(to:executable, atomically:true, encoding:.utf8)
+    try files.setAttributes([.posixPermissions:0o700], ofItemAtPath:executable.path)
+    ReaderVoice.auditExecutable = executable
+    func wait(_ message: String, _ ready: () -> Bool) {
+        let end = ProcessInfo.processInfo.systemUptime + 2
+        while !ready() && ProcessInfo.processInfo.systemUptime < end {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.005))
+        }
+        precondition(ready(), message)
+    }
+    func packet(_ audio: ReviewAudio, _ fields: [String:Any] = [:]) -> [String:Any] {
+        var body = fields; body["action"] = "exchange"
+        return try! audio.exchange(JSONDecoder().decode(PhoneRequest.self, from:JSONSerialization.data(withJSONObject:body)))
+    }
+    func received(_ audio: ReviewAudio) -> [String:Any] {
+        var result: [String:Any] = [:]
+        wait("Replacement speech waited behind cancelled synthesis") {
+            result = packet(audio)
+            return result["pcm"] != nil
+        }
+        let bytes = Data(base64Encoded:result["pcm"] as! String)!
+        precondition(result["offset"] as? Int == 0 && result["rate"] as? Int == 24000 && bytes.count == 4800)
+        precondition(bytes.withUnsafeBytes { $0.bindMemory(to:Int16.self).allSatisfy { $0 == 8191 } }, "Unexpected or stale PCM")
+        return result
+    }
+    func finish(_ audio: ReviewAudio, _ result: [String:Any]) {
+        _ = packet(audio, ["generation":result["generation"]!, "played":2400, "received":2400])
+    }
+
+    // Cancel a request already executing and another waiting on the same serial queue.
+    let voice = ReaderVoice()!
+    defer { voice.stop() }
+    var callbacks = 0
+    voice.generate("Blocked reply.", audio:{ _, _, _ in callbacks += 1 }, timing:{ _ in callbacks += 1 })
+    wait("Synthetic worker never began synthesis") { files.fileExists(atPath:blocked.path) }
+    voice.generate("Queued stale reply.", audio:{ _, _, _ in callbacks += 1 }, timing:{ _ in callbacks += 1 })
+    precondition(voice.auditPending == 2)
+    precondition(voice.cancel() && voice.auditStopped)
+    wait("Cancellation did not terminate the worker and drain queued synthesis") { voice.auditPID == nil && voice.auditPending == 0 }
+    precondition(callbacks == 0 && !files.fileExists(atPath:queued.path), "Cancelled work delivered callbacks or reached the worker")
+    voice.generate("Queued after stop.", audio:{ _, _, _ in preconditionFailure("Stopped reader delivered audio") }, timing:{ _ in preconditionFailure("Stopped reader delivered timing") })
+    precondition(voice.auditPending == 0)
+    try files.removeItem(at:blocked)
+
+    let broken = ReaderVoice()!
+    defer { broken.stop() }
+    var failures = 0
+    for text in ["Failure reply.", "Queued after failure."] {
+        broken.generate(text, audio:{ buffer, _, final in
+            precondition(buffer == nil && final); failures += 1
+        }, timing:{ _ in preconditionFailure("Broken worker returned timings") })
+    }
+    wait("A backend failure stranded queued synthesis without a fallback") { failures == 2 && broken.auditPending == 0 && broken.auditPID == nil }
+
+    // Results can be queued on the main run loop after the helper becomes idle.
+    let warm = ReaderVoice()!
+    defer { warm.stop() }
+    var delayed: [() -> Void] = []
+    ReaderVoice.auditDelivery = { delayed.append($0) }
+    warm.generate("Old reply.", audio:{ _, _, _ in callbacks += 1 }, timing:{ _ in callbacks += 1 })
+    wait("Did not capture both late PCM and alignment callbacks") { delayed.count == 2 && warm.auditPending == 0 }
+    let warmPID = warm.auditPID
+    precondition(!warm.cancel() && warm.auditPID == warmPID && !warm.auditStopped, "Cancelling idle speech must preserve the warm helper")
+    ReaderVoice.auditDelivery = nil
+    delayed.forEach { $0() }; delayed.removeAll()
+    precondition(callbacks == 0, "Late audio or word timings survived cancellation")
+    warm.generate("Replacement reply.", audio:{ buffer, _, final in
+        precondition(buffer?.frameLength == 2400 && final); callbacks += 1
+    }, timing:{ _ in callbacks += 1 })
+    wait("Warm helper could not synthesize after cancellation") { callbacks == 2 && warm.auditPending == 0 }
+    precondition(warm.auditPID == warmPID)
+
+    // Exercise the shared desktop/phone passage owner, including prefetch and alignment.
+    for mode in ["stop", "replace", "prefetch", "alignment", "voice"] {
+        let audio = ReviewAudio(); audio.phoneSession = UUID()
+        defer { audio.stop() }
+        audio.failed = { preconditionFailure($0) }
+        var staleFinishes = 0, finishes = 0, highlights = 0
+        let text = mode == "prefetch" ? "Opening reply." : mode == "alignment" ? "Alignment reply." : "Blocked reply."
+        audio.speak(text, following:mode == "prefetch" ? [("Blocked prefetch.", false)] : [],
+                    highlight:{ _ in preconditionFailure("Cancelled passage highlighted a word") }, finished:{ staleFinishes += 1 })
+        wait("\(mode): worker did not reach the blocked synthesis/alignment") { files.fileExists(atPath:blocked.path) }
+        let old = audio.readerVoice!
+        precondition(old.auditPending > 0)
+        let generation = packet(audio)["generation"] as! Int
+        let started = ProcessInfo.processInfo.systemUptime
+        if mode == "voice" { audio.prepareVoice("replacement-voice") }
+        else if mode != "replace" { audio.stopPlayback() }
+        audio.speak("Replacement reply.", voice:mode == "voice" ? "replacement-voice" : nil,
+                    highlight:{ _ in highlights += 1 }, finished:{ finishes += 1 })
+        let result = received(audio)
+        precondition(ProcessInfo.processInfo.systemUptime - started < 2, "\(mode): replacement synthesis exceeded two seconds")
+        wait("\(mode): obsolete helper remained alive") { old.auditPID == nil && old.auditPending == 0 }
+        precondition(result["generation"] as? Int != generation)
+        _ = packet(audio, ["generation":generation, "played":2400, "received":2400])
+        precondition(finishes == 0 && highlights == 0, "An old playback acknowledgement advanced the new reply")
+        finish(audio, result)
+        precondition(staleFinishes == 0 && finishes == 1 && highlights > 0)
+        finish(audio, result)
+        precondition(finishes == 1, "Replacement completion was delivered twice")
+        precondition(!audio.engine.isRunning && !audio.player.isPlaying)
+        try files.removeItem(at:blocked)
+        print("PASS synthesis interruption \(mode): replacement \(Int((ProcessInfo.processInfo.systemUptime - started) * 1000)) ms")
+    }
+
+    let audio = ReviewAudio(); audio.phoneSession = UUID()
+    defer { audio.stop() }
+    audio.failed = { preconditionFailure($0) }
+    var finishes = 0
+    ReaderVoice.auditDelivery = { delayed.append($0) }
+    audio.speak("Old reply.", highlight:{ _ in preconditionFailure("Late highlight") }, finished:{ preconditionFailure("Late completion") })
+    wait("Old passage callbacks were not captured") { delayed.count == 2 && audio.readerVoice?.auditPending == 0 }
+    audio.stopPlayback()
+    ReaderVoice.auditDelivery = nil
+    audio.speak("Replacement reply.", highlight:{ _ in }, finished:{ finishes += 1 })
+    let replacement = received(audio)
+    delayed.forEach { $0() }; delayed.removeAll()
+    precondition(packet(audio)["pcm"] as? String == replacement["pcm"] as? String, "Late synthesis changed the replacement audio")
+    finish(audio, replacement)
+    precondition(finishes == 1)
+
+    // Pausing is reversible and must leave the pending helper alive for resume.
+    audio.speak("Blocked paused reply.", highlight:{ _ in }, finished:{ finishes += 1 })
+    wait("Paused fixture did not start") { files.fileExists(atPath:blocked.path) }
+    let paused = audio.readerVoice!, pid = paused.auditPID
+    audio.pause()
+    precondition(!paused.auditStopped && paused.auditPending == 1 && paused.auditPID == pid && packet(audio)["paused"] as? Bool == true)
+    precondition(Darwin.write(gateFD, "\n", 1) == 1)
+    wait("Paused synthesis could not finish") { paused.auditPending == 0 }
+    precondition(finishes == 1 && paused.auditPID == pid)
+    audio.resume()
+    finish(audio, received(audio))
+    precondition(finishes == 2 && !paused.auditStopped)
+    print("PASS synthesis cancellation: queued work, late PCM/timing, warm reuse, stale acknowledgements, exactly-once completion and pause/resume")
 }
 
 @available(macOS 26, *)

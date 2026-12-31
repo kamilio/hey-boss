@@ -4,6 +4,7 @@ set -eu
 root=$(mktemp -d "$PWD/.conversation-test.XXXXXX")
 trap 'rm -rf "$root"' EXIT
 export HEY_PRONOUNCE_TEST_HOME="$root"
+HEY_BOSS_AUDIT_SYNTHESIS_INTERRUPTION="$root/synthesis-interruption" "$2"
 HEY_BOSS_CLI_PATH="$1" HEY_BOSS_AUDIT_SPEECH="$root/speech" "$2"
 HEY_BOSS_AUDIT_SPEAK="$root/speak" "$2"
 HEY_BOSS_AUDIT_SLIDE_NARRATION="$root/slide-narration" "$2"
