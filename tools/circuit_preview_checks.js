@@ -66,6 +66,8 @@ const server=http.createServer((req,res)=>{
       await page.getByRole('button',{name:'Close circuit',exact:true}).click();
       await page.evaluate(source=>showFile({name:'555.falstad',type:'text/plain'},'data:text/plain;base64,'+btoa(source)),timer);
       const timerSVG=page.getByRole('dialog',{name:'555.falstad'}).locator('svg[role=img]');await timerSVG.waitFor();
+      assert(await timerSVG.locator('svg').count()>0,'The timer fixture includes scope plots');
+      assert(await timerSVG.locator('svg').evaluateAll(plots=>plots.every(plot=>Math.abs(parseFloat(getComputedStyle(plot).width)-Number(plot.getAttribute('width')))<1)),'Fitting the circuit must preserve embedded scope widths');
       const timerFrame=await timerSVG.evaluate(el=>el.outerHTML);
       await page.waitForTimeout(180);assert.notEqual(await timerSVG.evaluate(el=>el.outerHTML),timerFrame,'555 fixture animates');
       await page.getByRole('button',{name:'Close circuit',exact:true}).click();
