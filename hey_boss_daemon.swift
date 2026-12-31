@@ -13265,7 +13265,10 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
                 }
             }
         case "ConversationMedia":
-            guard !discardingReply else { return }
+            guard !discardingReply else {
+                try? write(["mediaResult": ["id": id, "error": "Reply cancelled"]])
+                return
+            }
             if data["action"] as? String == "render" {
                 Task { @MainActor [weak self, weak process] in
                     guard let self else { return }
