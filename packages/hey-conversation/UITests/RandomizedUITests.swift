@@ -10,7 +10,7 @@ extension ConversationUITests {
         }
     }
 
-    private func randomFixtureState(chat: String? = nil) async throws -> [String: Any] {
+    private func randomFixtureState(chat: String) async throws -> [String: Any] {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:4787/api")!)
         request.httpMethod = "POST"
         request.setValue("https://127.0.0.1:4788", forHTTPHeaderField: "Origin")
@@ -26,18 +26,43 @@ extension ConversationUITests {
         return value
     }
 
-    @MainActor private func randomSelectChat(_ chat: String, context: String) async throws {
-        if app.buttons["Chats"].exists { app.buttons["Chats"].tap() }
+    @MainActor private func randomSelectedChat() throws -> String {
+        let drawer = app.buttons["Chats"].exists
+        if drawer { app.buttons["Chats"].tap() }
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "chat-"))
+        let selected = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            rows.allElementsBoundByIndex.filter { $0.isSelected }.count == 1
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed)
+        let row = try XCTUnwrap(rows.allElementsBoundByIndex.first(where: { $0.isSelected }))
+        let chat = String(row.identifier.dropFirst("chat-".count))
+        if drawer {
+            app.buttons["Done"].tap()
+            XCTAssertTrue(messageField.waitForExistence(timeout: 5))
+        }
+        return chat
+    }
+
+    @MainActor private func randomSelectChat(_ chat: String, context: String) {
+        let drawer = app.buttons["Chats"].exists
+        if drawer { app.buttons["Chats"].tap() }
         let row = app.buttons["chat-\(chat)"]
         XCTAssertTrue(row.waitForExistence(timeout: 5), context)
         row.tap()
-        var selected = try await randomFixtureState()["chat"] as? String
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
-        while selected != chat, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(20))
-            selected = try await randomFixtureState()["chat"] as? String
+        if drawer {
+            XCTAssertTrue(app.buttons["Chats"].waitForExistence(timeout: 5), context)
+            app.buttons["Chats"].tap()
         }
-        XCTAssertEqual(selected, chat, context)
+        let selected = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            row.exists && row.isSelected
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 5), .completed, context)
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "chat-"))
+        XCTAssertEqual(rows.allElementsBoundByIndex.filter { $0.isSelected }.count, 1, context)
+        if drawer {
+            app.buttons["Done"].tap()
+            XCTAssertTrue(messageField.waitForExistence(timeout: 5), context)
+        }
     }
 
     private func randomDelivered(_ text: String, chat: String, context: String) async throws {
@@ -141,8 +166,7 @@ extension ConversationUITests {
             app.launchArguments = []
         }
         _ = try pairFixture()
-        let state = try await randomFixtureState()
-        let chat = try XCTUnwrap(state["chat"] as? String)
+        let chat = try randomSelectedChat()
         let text = "Seed 48271, step 5, message for chat 0."
         try replaceRandomDraft(text)
         app.buttons["Send message"].tap()
@@ -238,20 +262,18 @@ extension ConversationUITests {
             app.terminate()
         }
         _ = try pairFixture()
-        let initial = try await randomFixtureState()
-        let first = try XCTUnwrap(initial["chat"] as? String)
-        let firstDraft = "First chat draft.\nKeep it here if opening another chat fails."
+        let first = try randomSelectedChat()
+        let firstDraft = "First chat draft.\nKeep it here while opening another chat offline."
         let secondDraft = "Second chat draft.\nKeep this separate from the offline message."
-        let editedDraft = "Edited in the first chat after the failed switch.\nStill unsent."
+        let editedDraft = "Edited in the first chat after switching offline.\nStill unsent."
         let queued = "This offline message belongs only to the first chat."
         try replaceRandomDraft(firstDraft)
         app.buttons["newConversation"].tap()
         try randomDraft("", context: "Create the second chat without moving the first chat's draft.")
-        let created = try await randomFixtureState()
-        let second = try XCTUnwrap(created["chat"] as? String)
+        let second = try randomSelectedChat()
         XCTAssertNotEqual(first, second)
         try replaceRandomDraft(secondDraft)
-        try await randomSelectChat(first, context: "Prime both history rows before the network fails.")
+        randomSelectChat(first, context: "Prime both history rows before the network fails.")
         try randomDraft(firstDraft, context: "The first chat must own the draft before going offline.")
 
         try control(["offline": true])
@@ -268,17 +290,24 @@ extension ConversationUITests {
         XCTAssertTrue(target.waitForExistence(timeout: 5), "Use the history already loaded before going offline.")
         shot("offline-open-04-cached-drawer")
         XCTAssertTrue(target.isEnabled, "Paired chat navigation remains available offline.")
-        app.buttons["Done"].tap()
-        try randomDraft(firstDraft, context: "Closing the drawer must leave the original chat's draft selected.")
+        target.tap()
+        try randomDraft(secondDraft, context: "Offline navigation must restore the second chat's exact draft.")
+        XCTAssertEqual(try randomSelectedChat(), second)
+        XCTAssertFalse(app.staticTexts[queued].exists, "The first chat's saved message must not appear in the second chat.")
+        XCTAssertFalse(app.staticTexts["Saved on iPhone"].exists)
+        shot("offline-open-05-second-chat")
+
+        randomSelectChat(first, context: "Return to the first chat while still offline.")
+        try randomDraft(firstDraft, context: "Offline navigation must preserve the first chat's exact draft.")
         XCTAssertTrue(app.staticTexts[queued].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["Saved on iPhone"].exists)
         XCTAssertFalse(app.staticTexts["notice"].exists)
-        shot("offline-open-05-failed-switch")
+        shot("offline-open-05a-returned-first-chat")
 
         try replaceRandomDraft(editedDraft)
         app.buttons["Connection settings"].tap(); app.buttons["Done"].tap()
         XCUIDevice.shared.press(.home); app.terminate(); app.launch()
-        try randomDraft(editedDraft, context: "Offline relaunch must keep edits in the original chat after the failed open.")
+        try randomDraft(editedDraft, context: "Offline relaunch must keep edits in the selected first chat after switching away and back.")
         XCTAssertTrue(app.staticTexts[queued].waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["Saved on iPhone"].exists)
         shot("offline-open-06-offline-relaunch")
@@ -286,12 +315,11 @@ extension ConversationUITests {
         XCTAssertTrue(app.staticTexts["Saved on iPhone"].waitForNonExistence(timeout: 20))
         randomOnline()
         try await randomDelivered(queued, chat: first, context: "Recovery must deliver the original queued text exactly once in its original chat.")
-        let recovered = try await randomFixtureState()
-        XCTAssertEqual(recovered["chat"] as? String, first, "Opening the drawer must not switch the selected chat after reconnecting.")
+        XCTAssertEqual(try randomSelectedChat(), first, "Reconnecting must preserve the locally selected first chat.")
 
         for (chat, draft, expected) in [(first, editedDraft, [queued]), (second, secondDraft, [String]())] {
-            try await randomSelectChat(chat, context: "Verify each chat after recovery from the failed open.")
-            try randomDraft(draft, context: "The failed open and retry must preserve exact per-chat draft contents.")
+            randomSelectChat(chat, context: "Verify each chat after offline navigation and recovery.")
+            try randomDraft(draft, context: "Offline navigation and retry must preserve exact per-chat draft contents.")
             let state = try await randomFixtureState(chat: chat)
             let messages = try XCTUnwrap(state["messages"] as? [[String: Any]])
                 .filter { $0["speaker"] as? String == "You" }.compactMap { $0["text"] as? String }
@@ -323,8 +351,7 @@ extension ConversationUITests {
             app.terminate()
         }
         _ = try pairFixture()
-        let initial = try await randomFixtureState()
-        let first = try XCTUnwrap(initial["chat"] as? String)
+        let first = try randomSelectedChat()
         let firstDraft = "First chat draft.\nKeep this separate from its queued message."
         let secondDraft = "Second chat draft.\nDo not send this when resuming the queue."
         let cancelled = "Cancel only the first chat's queued message."
@@ -332,11 +359,10 @@ extension ConversationUITests {
         try replaceRandomDraft(firstDraft)
         app.buttons["newConversation"].tap()
         try randomDraft("", context: "Creating the second chat must leave the first draft in its chat.")
-        let created = try await randomFixtureState()
-        let second = try XCTUnwrap(created["chat"] as? String)
+        let second = try randomSelectedChat()
         XCTAssertNotEqual(first, second)
         try replaceRandomDraft(secondDraft)
-        try await randomSelectChat(first, context: "Return to the first chat before going offline.")
+        randomSelectChat(first, context: "Return to the first chat before going offline.")
         try randomDraft(firstDraft, context: "The first chat's draft must survive navigation.")
 
         try control(["offline": true])
@@ -358,7 +384,7 @@ extension ConversationUITests {
         try control(["offline": false, "holdQueue": true, "queuePaused": true, "lost": true])
         XCTAssertTrue(app.staticTexts["Queued · paused"].waitForExistence(timeout: 20))
         randomOnline()
-        try await randomSelectChat(second, context: "The first chat's pending queue must not take over the second chat.")
+        randomSelectChat(second, context: "The first chat's pending queue must not take over the second chat.")
         try randomDraft(secondDraft, context: "The second draft must survive the first chat's offline recovery.")
         XCTAssertFalse(app.staticTexts[cancelled].exists)
         try replaceRandomDraft(delivered)
@@ -373,7 +399,7 @@ extension ConversationUITests {
         XCTAssertTrue(app.staticTexts[delivered].waitForExistence(timeout: 10))
         XCTAssertFalse(app.staticTexts[cancelled].exists)
 
-        try await randomSelectChat(first, context: "Remove only the first chat's queued message after relaunch.")
+        randomSelectChat(first, context: "Remove only the first chat's queued message after relaunch.")
         try randomDraft(firstDraft, context: "Cancellation must leave the first draft intact.")
         XCTAssertTrue(app.staticTexts[cancelled].waitForExistence(timeout: 10))
         app.staticTexts[cancelled].press(forDuration: 1)
@@ -383,7 +409,7 @@ extension ConversationUITests {
         XCTAssertTrue(app.staticTexts[cancelled].waitForNonExistence(timeout: 10))
         try randomDraft(firstDraft, context: "Removing queued text must not remove the separate composer draft.")
 
-        try await randomSelectChat(second, context: "Resume only the second chat's queued message.")
+        randomSelectChat(second, context: "Resume only the second chat's queued message.")
         try randomDraft(secondDraft, context: "Resuming the queue must not send or clear the composer draft.")
         XCTAssertTrue(app.buttons["Resume queued messages"].waitForExistence(timeout: 10))
         app.buttons["Resume queued messages"].tap()
@@ -394,7 +420,7 @@ extension ConversationUITests {
         XCUIDevice.shared.press(.home); app.terminate(); app.launch()
         randomOnline()
         for (chat, draft, expected) in [(first, firstDraft, [String]()), (second, secondDraft, [delivered])] {
-            try await randomSelectChat(chat, context: "Check final chat ownership after another relaunch.")
+            randomSelectChat(chat, context: "Check final chat ownership after another relaunch.")
             try randomDraft(draft, context: "Each chat must keep its own unsent draft.")
             let state = try await randomFixtureState(chat: chat)
             let messages = try XCTUnwrap(state["messages"] as? [[String: Any]])
@@ -450,8 +476,7 @@ extension ConversationUITests {
             try? control(["reset": true])
         }
         _ = try pairFixture()
-        let initial = try await randomFixtureState()
-        var current = try XCTUnwrap(initial["chat"] as? String)
+        var current = try randomSelectedChat()
         var chats = [current], drafts = [String: String](), messages = [String: [String]]()
         var random = FlowRandom(state: seed)
         var trace = [Int]()
@@ -477,7 +502,7 @@ extension ConversationUITests {
                     try await randomDelivered(text, chat: current, context: context)
                 case 2:
                     let target = chats[Int(random.next() % UInt64(chats.count))]
-                    try await randomSelectChat(target, context: context); current = target
+                    randomSelectChat(target, context: context); current = target
                     try randomDraft(drafts[current] ?? "", context: context)
                 case 3:
                     // A nonempty old draft makes completion of the new-chat switch observable.
@@ -487,8 +512,7 @@ extension ConversationUITests {
                     }
                     app.buttons["newConversation"].tap()
                     try randomDraft("", context: context)
-                    let state = try await randomFixtureState()
-                    let created = try XCTUnwrap(state["chat"] as? String)
+                    let created = try randomSelectedChat()
                     XCTAssertFalse(chats.contains(created), context)
                     current = created; chats.append(created); drafts[created] = ""
                 case 4:
@@ -558,7 +582,7 @@ extension ConversationUITests {
         }
 
         for chat in chats {
-            try await randomSelectChat(chat, context: "Seed \(seed): revisit each chat's saved draft.")
+            randomSelectChat(chat, context: "Seed \(seed): revisit each chat's saved draft.")
             try randomDraft(drafts[chat] ?? "", context: "Seed \(seed): retain the draft in its original chat \(chat).")
             let state = try await randomFixtureState(chat: chat)
             let received = try XCTUnwrap(state["messages"] as? [[String: Any]])
