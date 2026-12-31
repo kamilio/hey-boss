@@ -517,11 +517,14 @@ struct ConversationView: View {
                             .accessibilityIdentifier("startVoice")
                     }
                     if voiceActive && store.phase == "recording" {
-                        Button("Send voice") { Task { await store.action("finish") } }
-                            .frame(minHeight: 44).accessibilityLabel("Send voice message")
+                        Button { Task { await store.action("finish") } } label: {
+                            Text("Send voice").padding(.horizontal, 8).frame(minHeight: 44)
+                        }.accessibilityLabel("Send voice message")
                     }
                     if store.snapshot?.canCancel == true {
-                        Button("Stop reply") { Task { await store.action("cancel") } }.frame(minHeight: 44)
+                        Button { Task { await store.action("cancel") } } label: {
+                            Text("Stop reply").padding(.horizontal, 8).frame(minHeight: 44)
+                        }
                     }
                     Spacer(minLength: 0)
                     if store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false {
