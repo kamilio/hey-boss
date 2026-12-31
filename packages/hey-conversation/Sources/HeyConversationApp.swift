@@ -82,7 +82,7 @@ struct ConversationView: View {
     }
     private var wide: Bool { sizeClass == .regular }
     private var voiceActive: Bool { store.voiceOn || store.voiceStarting }
-    private var presenting: Bool { presentingMedia || (voiceActive && !minimizedVoice) }
+    private var presenting: Bool { store.snapshot?.approval == nil && (presentingMedia || (voiceActive && !minimizedVoice)) }
     private var currentNotice: String { store.notice.isEmpty ? store.connectionNotice : store.notice }
 
     var body: some View {
@@ -101,7 +101,7 @@ struct ConversationView: View {
                                 .allowsHitTesting(!presenting).accessibilityHidden(presenting)
                             if presenting { voicePresentation.transition(.opacity) }
                         }.animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: presenting)
-                        if !presentingMedia || voiceActive || (store.snapshot?.visuals?.isEmpty ?? true) {
+                        if !presenting || voiceActive || (store.snapshot?.visuals?.isEmpty ?? true) {
                             composer.layoutPriority(1)
                         }
                     }
@@ -233,7 +233,7 @@ struct ConversationView: View {
                 composerFocused = false
                 if presenting { presentingMedia = false; minimizedVoice = true }
                 else { presentingMedia = true; minimizedVoice = false }
-            }.accessibilityIdentifier("maximizeConversation")
+            }.accessibilityIdentifier("maximizeConversation").disabled(store.snapshot?.approval != nil)
             if !wide { icon("Chats", "sidebar.left") { composerFocused = false; store.showChats = true } }
             icon("New conversation", "square.and.pencil") { composerFocused = false; Task { await store.select(nil) } }
                 .accessibilityIdentifier("newConversation").disabled(store.busy || !store.connected)
