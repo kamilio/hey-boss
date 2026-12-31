@@ -89,8 +89,10 @@ window.HeyBossMedia = {
             dimensions=null;
             const svg=data.svg || (url.startsWith('data:image/svg+xml;base64,')?url.slice(26):null);
             if(svg) {
-              const bounds=new DOMParser().parseFromString(atob(svg),'image/svg+xml').documentElement.viewBox?.baseVal;
-              if(bounds?.width>0 && bounds.height>0)dimensions={width:bounds.width,height:bounds.height};
+              try {
+                const bounds=new DOMParser().parseFromString(atob(svg),'image/svg+xml').documentElement.viewBox?.baseVal;
+                if(bounds?.width>0 && bounds.height>0)dimensions={width:bounds.width,height:bounds.height};
+              } catch { failed();return; }
             }
             get('presentationLoading').hidden=false;image.src=url;
           }
