@@ -383,6 +383,9 @@ func audit() {
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_TRANSITIONS"] {
         app.finishLaunching(); try! auditPhoneTransitions(root); return
     }
+    if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_MUTED_INTERRUPTION"] {
+        app.finishLaunching(); try! auditMutedInterruption(root); return
+    }
     if #available(macOS 26, *), let root = ProcessInfo.processInfo.environment["HEY_BOSS_AUDIT_PHONE_QUEUE"] {
         app.finishLaunching(); try! auditPhoneQueue(root); return
     }
@@ -5849,6 +5852,58 @@ import FoundationModels
     precondition(chat.historyList.numberOfRows == 1)
     chat.stop("Voice off")
     print("PASS: Escape discarded the hidden recording; New Chat cleared context and kept history")
+}
+
+@available(macOS 26, *)
+func auditMutedInterruption(_ path: String) throws {
+    let root = URL(fileURLWithPath: path)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let detector = root.appendingPathComponent("detector")
+    try Data("#!/bin/sh\nexec /bin/cat >/dev/null\n".utf8).write(to: detector)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: detector.path)
+    let chat = VoiceConversation(cli: detector.path, saveURL: root.appendingPathComponent("current.json"))
+    let audio = ReviewAudio(), session = UUID()
+    audio.phoneSession = session
+    _ = try audio.listen(cli: detector.path)
+    chat.audio = audio // Synthetic detector and PCM only; no microphone, speech model or agent.
+    defer { chat.stop("Finished") }
+    func exchange() throws -> [String: Any] {
+        try audio.exchange(JSONDecoder().decode(PhoneRequest.self, from: Data("{\"action\":\"exchange\",\"session\":\"\(session)\"}".utf8)))
+    }
+    let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
+    let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1200)!
+    pcm.frameLength = 1200
+    pcm.floatChannelData![0].update(repeating: 0.25, count: 1200)
+    audio.auditPhonePlayback(pcm)
+    chat.state(.thinking, "Thinking…")
+    chat.receive(.began)
+    let opening = Data(repeating: 17, count: 640)
+    chat.receive(.pcm(opening))
+    precondition(chat.phase == .recording && chat.recording == opening)
+    let held = try exchange()
+    precondition(held["paused"] as? Bool == true)
+    chat.setListeningPaused(true)
+    precondition(audio.inputMuted && chat.recording == nil && chat.phase == .thinking,
+                 "Mute must leave the held reply free to continue without sending the interruption")
+    let resumed = try exchange()
+    precondition(resumed["paused"] as? Bool == false && (resumed["pcm"] as? String)?.isEmpty == false,
+                 "Reply PCM must still reach the muted phone")
+    chat.setListeningPaused(true)
+    chat.receive(.pcm(opening)); chat.receive(.ended)
+    precondition(audio.inputMuted && chat.recording == nil && chat.rows.isEmpty)
+    chat.toggleMute()
+    precondition(!audio.inputMuted)
+    chat.receive(.began); chat.receive(.pcm(opening))
+    precondition(chat.recording == opening, "Unmuting must allow a fresh interruption")
+    chat.setListeningPaused(true)
+    chat.state(.listening, "Listening"); chat.setListeningPaused(false)
+    chat.receive(.began); chat.receive(.pcm(opening))
+    chat.setListeningPaused(true)
+    precondition(chat.phase == .recording && chat.recording == opening && audio.inputMuted,
+                 "Ordinary unfinished dictation retains its existing pause behavior")
+    chat.setListeningPaused(false); chat.receive(.pcm(opening))
+    precondition(chat.recording == opening + opening)
+    print("PASS muted interruption releases reply PCM, keeps mic muted, accepts a fresh interruption, and preserves paused dictation")
 }
 
 @available(macOS 26, *)

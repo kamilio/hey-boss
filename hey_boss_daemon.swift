@@ -11353,7 +11353,17 @@ final class VoiceConversation: NSObject, NSWindowDelegate, NSToolbarDelegate, NS
     func setListeningPaused(_ paused: Bool, source: String = "Hey Boss") {
         guard canPauseListening, micMuted != paused else { return }
         audio?.muteInput(paused)
-        state(phase, phase == .recording ? "Recording" : "Listening")
+        if paused && heldReply {
+            // Muting abandons an unfinished interruption, not the assistant's reply.
+            // No more microphone frames will arrive to end it on their own.
+            discardPendingSpeech()
+            do { try audio?.resetInput(cli: cli) }
+            catch { voiceFailed("Microphone stream interrupted."); return }
+            heldReply = false
+            audio?.resume()
+            state(reading ? .speaking : .thinking, reading ? "Speaking" : "Thinking…")
+            playNext()
+        } else { state(phase, phase == .recording ? "Recording" : "Listening") }
         showControlToast?(source, paused ? "Listening paused" : "Listening resumed", paused ? "pause.fill" : "play.fill", muteMic)
     }
     private func publishVoiceStatus() {
