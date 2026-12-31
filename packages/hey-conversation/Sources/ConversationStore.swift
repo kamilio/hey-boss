@@ -105,6 +105,7 @@ final class ConversationStore {
     var voiceOn = false
     private(set) var captureRunning = false
     private(set) var playbackRunning = false
+    private(set) var microphoneMuted = false
     var reconnecting = false { didSet { updateConnectionStatus() } }
     private(set) var connectionInterrupted = false
     private var connectionDelay: Task<Void, Never>?
@@ -348,7 +349,11 @@ final class ConversationStore {
                 next.visuals = next.visuals ?? snapshot?.visuals
                 if next.messages == nil { next.tools = snapshot?.tools }
             }
-            if let pendingMute { next.muted = pendingMute }
+            if pendingMute != nil { next.muted = microphoneMuted }
+            else if voiceOn {
+                microphoneMuted = next.muted
+                audio?.microphone.mute(next.muted)
+            }
             let changedChat = saved.chat != next.chat
             if changedChat { saved.chat = next.chat; saved.messages = nil; messages = []; before = nil }
             if !chats.contains(where: { $0.id == next.chat }) {
@@ -586,25 +591,26 @@ final class ConversationStore {
         if action == "pause", snapshot?.canPause != true { return }
         if action == "finish", phase != "recording" { return }
         if action == "mute" {
-            if voiceStarting {
-                snapshot?.muted.toggle()
-                audio?.microphone.mute(snapshot?.muted == true)
-                return
-            }
-            guard pendingMute == nil, voiceOn, let engine = audio, let id = requestedSession else { return }
-            let muted = !(snapshot?.muted ?? false)
-            pendingMute = muted
-            snapshot?.muted = muted
-            // Stop capture on touch, without waiting for a network round trip.
-            if muted { engine.microphone.mute(true) }
-            defer { if sessionID == id, audio === engine { pendingMute = nil } }
+            guard voiceOn || voiceStarting else { return }
+            var serverMuted = microphoneMuted
+            microphoneMuted.toggle()
+            snapshot?.muted = microphoneMuted
+            // Mute drops capture immediately; unmute buffers until the Mac confirms.
+            audio?.microphone.mute(microphoneMuted)
+            guard !voiceStarting, pendingMute == nil, let engine = audio, let id = requestedSession else { return }
             do {
-                _ = try await call(action, fields)
-                guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
+                while serverMuted != microphoneMuted {
+                    let target = microphoneMuted
+                    pendingMute = target
+                    fields["muted"] = target
+                    _ = try await call(action, fields)
+                    guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
+                    serverMuted = target
+                }
+                pendingMute = nil
+                refreshing = nil // Discard state captured before the confirmed mute change.
                 notice = ""
                 await refresh()
-                guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
-                engine.microphone.mute(muted)
             } catch {
                 guard sessionID == id, audio === engine, selection == currentSelection, transport === currentTransport, !Task.isCancelled else { return }
                 await stopVoice()
@@ -632,7 +638,7 @@ final class ConversationStore {
         guard transport != nil, !voiceOn, !voiceStarting, let chat = saved.chat else { return }
         let currentTransport = transport, currentSelection = selection
         voiceStarting = true; notice = ""
-        snapshot?.muted = false
+        microphoneMuted = false; snapshot?.muted = false
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
         UIApplication.shared.isIdleTimerDisabled = true
         retryVoiceStop()
@@ -648,7 +654,7 @@ final class ConversationStore {
                 if starting == currentStart { starting = nil; voiceStarting = false }
                 await engine.stop(); return
             }
-            engine.microphone.mute(snapshot?.muted == true); audio = engine
+            engine.microphone.mute(microphoneMuted); audio = engine
             let id = UUID().uuidString
             do {
                 try await engine.start()
@@ -665,6 +671,9 @@ final class ConversationStore {
                     _ = try await engine.recoverIfNeeded()
                     _ = try engine.microphone.take() // Check the bounded capture backlog while waiting, retaining its first packet.
                     do {
+                        try await ensureChat(chat)
+                        guard !Task.isCancelled, audio === engine, sessionID == id,
+                              transport === currentTransport, selection == currentSelection else { throw CancellationError() }
                         ready = try await call("start", ["chat": chat, "session": id, "duplex": true])
                         retryMilliseconds = 65
                     }
@@ -683,10 +692,11 @@ final class ConversationStore {
                 snapshot?.voice = Snapshot.Voice(phase: "listening", message: "Listening", interrupt: false, listeningPaused: false)
                 snapshot?.paused = false; snapshot?.canPause = false; snapshot?.interruptLabel = nil
                 var serverMuted = false
-                while serverMuted != (snapshot?.muted == true) {
-                    _ = try await call("mute", ["chat": chat, "session": id])
+                while serverMuted != microphoneMuted {
+                    let target = microphoneMuted
+                    _ = try await call("mute", ["chat": chat, "session": id, "muted": target])
                     guard !Task.isCancelled, audio === engine, sessionID == id else { throw CancellationError() }
-                    serverMuted.toggle()
+                    serverMuted = target
                 }
                 voiceStarting = false; voiceOn = true; reconnecting = false
                 pumping = Task { await pump(engine, id: id, chat: chat, inputBytes: inputBytes) }
@@ -709,7 +719,9 @@ final class ConversationStore {
                 guard !Task.isCancelled, sessionID == id, audio === engine else { return }
                 let position = await engine.position
                 guard !Task.isCancelled, sessionID == id, audio === engine else { return }
-                let (pcm, input) = try engine.microphone.take(maxBytes: inputBytes)
+                // A muted server acknowledges and discards PCM. Keep the first
+                // unmuted words local until the control request is confirmed.
+                let (pcm, input) = try pendingMute == nil ? engine.microphone.take(maxBytes: inputBytes) : (Data(), 0)
                 var fields: [String: Any] = ["chat": chat, "session": id, "generation": position.generation, "played": position.played, "received": position.received, "playbackMilliseconds": 1500]
                 if !pcm.isEmpty { fields["pcm"] = pcm.base64EncodedString(); fields["input"] = input }
                 let response = try await call("exchange", fields)
@@ -726,7 +738,7 @@ final class ConversationStore {
                     try await engine.playback(response)
                     guard !Task.isCancelled, sessionID == id, audio === engine else { return }
                 }
-                engine.microphone.mute(pendingMute != nil || snapshot?.muted == true)
+                engine.microphone.mute(microphoneMuted)
                 reconnecting = false; connected = true
                 retryMilliseconds = 250
                 // Pace blocked input too; network time is part of the interval.
@@ -754,7 +766,7 @@ final class ConversationStore {
         pendingMute = nil
         engine?.microphone.mute(true)
         audio = nil; sessionID = nil; voiceStarting = false; voiceOn = false; reconnecting = false
-        captureRunning = false; playbackRunning = false
+        captureRunning = false; playbackRunning = false; microphoneMuted = false
         UIApplication.shared.isIdleTimerDisabled = false
         if let receipt { stopReceipt = receipt }
         return Task {

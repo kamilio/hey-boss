@@ -27,7 +27,7 @@ const delivered=new Set(), cancelRequests=[], resumeRequests=[];
 let deferIdleState=false, verifyDelay=false;
 const verifyingReplies=[];
 let deferActions=false, deferLifecycle=false, holdSend=false;
-let replyControls=false;
+let replyControls=false, decoding=false, silentPlayback=false;
 let approval=null;
 const approvalDecisions=[];
 const attachmentData=readFileSync(resolve(root,'Tests/attachment.md'));
@@ -89,7 +89,9 @@ async function handler(req,res) {
     if('deferActions'in input)deferActions=input.deferActions;
     if('deferLifecycle'in input)deferLifecycle=input.deferLifecycle;
     if('holdSend'in input)holdSend=input.holdSend;
-    if(input.reset){replyControls=false;pendingStart=false;lostStart=false;startRequests.length=0;}
+    if(input.reset){replyControls=false;decoding=false;silentPlayback=false;pendingStart=false;lostStart=false;startRequests.length=0;}
+    if('decoding'in input){decoding=input.decoding;revision++;}
+    if('silentPlayback'in input){silentPlayback=input.silentPlayback;played=0;outputSent=0;}
     if('pendingStart'in input)pendingStart=input.pendingStart;
     if('lostStart'in input)lostStart=input.lostStart;
     if(input.endVoice)session=null;
@@ -219,6 +221,7 @@ async function handler(req,res) {
       if(p.revision!==revision)state.visuals=(chat.visuals||[]).filter(visual=>visual.at>=start&&visual.at<=end);
       if(p.revision!==revision)state.tools=(chat.tools||[]).filter(tool=>tool.at>=start&&tool.at<=end);
       if(replyControls&&session)Object.assign(state,{voice:{phase:'speaking',message:'Speaking',interrupt:true},canCancel:true,turn:'fixture-turn',interruptLabel:'Speak now'});
+      if(decoding&&session)state.voice={phase:'decoding',message:'Transcribing'};
       if(deferIdleState&&!session){idleResponses.push(()=>reply(state));return;}
       return reply(state);
     }
@@ -261,7 +264,7 @@ async function handler(req,res) {
       session=p.session;muted=false;paused=false;played=0;outputSent=0;maxPlaybackLead=0;playbackRequests.length=0;inputSequence=0;inputAccepted=0;inputOffset=0;inputBytes=0;inputRetries=0;inputMismatches=0;inputPackets.clear();if(lostStart){lostStart=false;res.destroy();return;}return reply({chat:chat.id,duplex:p.duplex===true&&!noDuplex,inputAcknowledged:!noInputAcknowledgements,inputBytes:32768});
     case 'stop':
       if(session===p.session)session=null;return reply({});
-    case 'mute':muted=!muted;if(delayedMute)await new Promise(resolve=>setTimeout(resolve,600));return reply({});
+    case 'mute':muted=typeof p.muted==='boolean'?p.muted:!muted;if(delayedMute)await new Promise(resolve=>setTimeout(resolve,600));return reply({});
     case 'pause':paused=!paused;return reply({});
     case 'cancel':
       if(!replyControls||p.message!=='fixture-turn')return json({status:'error',error:'Reply has ended.'});
@@ -289,6 +292,7 @@ async function handler(req,res) {
         if(lostInput&&inputAccepted===p.input){lostInput=false;res.destroy();return;}
         if(leaveAfterInput&&inputAccepted===p.input&&req.socket.localPort===8443){leaveAfterInput=false;localDown=true;for(const socket of localSockets)socket.destroy();return;}
       }
+      if(silentPlayback)return reply({generation:2,paused:false,volume:1,input:inputAccepted});
       if(p.generation===1)played=Math.max(played,Math.min(outputSent,p.played??0));
       if(paused)return reply({generation:1,paused,volume:0.1,input:inputAccepted});
       // Match the audited daemon contract: first500ms, later750ms, total500–1500ms.
