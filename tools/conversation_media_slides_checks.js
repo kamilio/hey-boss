@@ -1,0 +1,93 @@
+// Shared renderer checks: local fixture, real WebKit/Chromium, no conversation server.
+const assert=require('node:assert/strict'),fs=require('node:fs'),http=require('node:http'),path=require('node:path');
+const {webkit,chromium}=require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
+const root=path.resolve(__dirname,'..');
+const svg='<svg xmlns="http://www.w3.org/2000/svg" width="800" height="220" viewBox="0 0 800 220"><rect width="800" height="220" rx="18" fill="#f0f2f7"/><path d="M220 110H580" stroke="#4655b5" stroke-width="5"/><g font-family="sans-serif" font-size="28" text-anchor="middle"><rect x="40" y="65" width="220" height="90" rx="14" fill="#dfe4fa"/><rect x="540" y="65" width="220" height="90" rx="14" fill="#dfe4fa"/><text x="150" y="120">Message</text><text x="650" y="120">Reply</text></g></svg>';
+const payload={markdown:fs.readFileSync(path.join(root,'tests/fixtures/conversation-slides.md'),'utf8'),assets:{'diagram.svg':'data:image/svg+xml;base64,'+Buffer.from(svg).toString('base64')}};
+const encode=data=>Buffer.from(JSON.stringify(data)).toString('base64');
+const html='<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/components.css"><link rel="stylesheet" href="/media.css"><style>body{margin:0;padding:12px;height:100dvh;box-sizing:border-box;display:flex}#media{flex:1}</style><section id="media"></section><script src="/media.js"></script><script>window.media=HeyBossMedia.mount(document.getElementById("media"));window.changes=[];window.addEventListener("slidechange",e=>changes.push(e.detail.index));</script>';
+const server=http.createServer((req,res)=>{
+  if(req.url==='/'){res.setHeader('Content-Type','text/html');return res.end(html);}
+  const file={'/media.js':'src/conversation_web/media.js','/media.css':'src/conversation_web/media.css','/components.css':'src/issues/web/components.css','/circuits.js':'assets/circuit-preview/circuits.js'}[req.url];
+  if(!file){res.writeHead(404);return res.end();}
+  res.setHeader('Content-Type',file.endsWith('.css')?'text/css':'text/javascript');res.end(fs.readFileSync(path.join(root,file)));
+});
+(async()=>{
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const origin='http://127.0.0.1:'+server.address().port;
+  try {
+    for(const [name,type] of [['webkit',webkit],['chromium',chromium]]) {
+      const browser=await type.launch(name==='chromium'?{channel:'chrome'}:{});
+      try {
+        const page=await browser.newPage({viewport:{width:1200,height:800}}),errors=[],remote=[];
+        page.on('pageerror',error=>errors.push(error.message));
+        await page.route('**/*',route=>{if(!route.request().url().startsWith(origin)){remote.push(route.request().url());return route.abort();}return route.continue();});
+        await page.goto(origin);
+        // An offscreen WKWebView must resolve without animation frames or image loads.
+        const snapshot=await page.evaluate(async slides=>{
+          window.requestAnimationFrame=()=>0;document.querySelector('#media').hidden=true;
+          const result=await media.show({kind:'Slides',id:'deck',title:'Shared slides'},{slides});
+          document.querySelector('#media').hidden=false;media.setActive(true);return result;
+        },encode(payload));
+        assert.match(snapshot,/Slide 1 of 3\n\[s1-e1\] Shared slides 🌍/);
+        assert.match(snapshot,/\[s1-e4\] Stable references for narration/);
+        assert.match(snapshot,/Notes: Read café and 🌍/);
+        assert.match(snapshot,/\[s2-e2\] Message flows to reply/);
+        assert.match(snapshot,/\[s3-e2\] --- Notes: this is code, not speaker notes/);
+        assert.equal(await page.evaluate(()=>media.slideCount),3);
+        const cue=await page.evaluate(()=>{
+          media.cue({index:2,clear:true,highlight:'s2-e3',point:'s2-e2'});
+          return {highlight:document.querySelector('.slide-highlight').dataset.slideRef,point:document.querySelector('.slide-point').dataset.slideRef,changes,hidden:document.querySelector('[data-slide-ref="s2-e3"]').closest('section').hidden};
+        });
+        assert.deepEqual(cue,{highlight:'s2-e3',point:'s2-e2',changes:[],hidden:false});
+        await page.getByRole('button',{name:'Next slide',exact:true}).click();
+        assert.equal(await page.evaluate(()=>changes.at(-1)),3);
+        assert.equal(await page.locator('.slide-highlight,.slide-point').count(),0);
+        await page.locator('#presentationStage').focus();await page.keyboard.press('Home');
+        assert.equal(await page.evaluate(()=>changes.at(-1)),1);
+        await page.evaluate(()=>media.cue({point:'s2-e2'}));
+        assert.deepEqual(await page.evaluate(()=>changes),[3,1]);
+        assert.equal(await page.evaluate(async slides=>{await media.show({kind:'Slides',id:'deck',title:'Shared slides'},{slides});return document.querySelector('.slide-navigation [role=status]').textContent;},encode(payload)),'2 / 3');
+        for(const [width,height] of [[1200,800],[390,844],[844,390],[320,568]]) {
+          await page.setViewportSize({width,height});
+          await page.evaluate(()=>media.setActive(true));
+          assert.equal(await page.evaluate(()=>{
+            const stage=document.querySelector('#presentationStage').getBoundingClientRect(),canvas=document.querySelector('.slide-canvas').getBoundingClientRect(),nav=document.querySelector('.slide-navigation').getBoundingClientRect();
+            return canvas.width>0 && canvas.left>=stage.left-1 && canvas.right<=stage.right+1 && canvas.top>=stage.top-1 && canvas.bottom<=nav.top+1 && nav.bottom<=innerHeight;
+          }),true,`${name} ${width}×${height}: slide overflow`);
+        }
+        if(process.env.SLIDES_SCREENSHOT) {
+          await page.setViewportSize({width:1200,height:800});await page.evaluate(()=>media.setActive(true));
+          await page.screenshot({path:process.env.SLIDES_SCREENSHOT+'-'+name+'.png'});
+          await page.setViewportSize({width:390,height:844});await page.evaluate(()=>media.setActive(true));
+          await page.screenshot({path:process.env.SLIDES_SCREENSHOT+'-'+name+'-phone.png'});
+        }
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'dense'},{slides}),encode({markdown:'# Everything fits\n\n'+Array.from({length:24},(_,i)=>'- Item '+i+' has enough text to check the complete content.').join('\n')}));
+        assert.equal(await page.evaluate(()=>{
+          const canvas=document.querySelector('.slide-canvas').getBoundingClientRect(),content=document.querySelector('.slide-content').getBoundingClientRect();
+          return content.top>=canvas.top && content.bottom<=canvas.bottom && content.left>=canvas.left && content.right<=canvas.right;
+        }),true,name+': dense content clipped');
+        // Author HTML, Markdown links and asset URLs cannot execute or request anything.
+        const evilSvg='<svg xmlns="http://www.w3.org/2000/svg"><script>parent.pwned=1</script><image href="https://remote.invalid/svg"/><style>@import url(https://remote.invalid/css);</style></svg>';
+        const evil={markdown:'# Safe\n\n<img src="https://remote.invalid/html" onerror="window.pwned=1">\n\n![remote](https://remote.invalid/image)\n\n[script](javascript:window.pwned=1)\n\n![SVG](svg)\n\n![mapped](bad)\n\n<iframe src="https://remote.invalid/frame"></iframe>',assets:{svg:'data:image/svg+xml;base64,'+Buffer.from(evilSvg).toString('base64'),bad:'https://remote.invalid/mapped'}};
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'untrusted'},{slides}),encode(evil));
+        await page.waitForTimeout(100);
+        assert.deepEqual(remote,[]);assert.equal(await page.evaluate(()=>window.pwned),undefined);
+        assert.equal(await page.locator('#presentationSlides script,#presentationSlides iframe,#presentationSlides a').count(),0);
+        const circuit='$ 1 0.000005 10 50 5 50\nv 64 160 64 64 0 1 40 5 0\nr 64 64 224 64 0 1000\nc 224 64 224 160 0 0.000001 0\nw 224 160 64 160 0\ng 64 160 64 192 0';
+        await page.evaluate(slides=>media.show({kind:'Slides',id:'circuit'},{slides}),encode({markdown:'# Circuit\n\n![RC circuit](rc.txt)',assets:{'rc.txt':'data:application/x-falstad;base64,'+Buffer.from(circuit).toString('base64')}}));
+        await page.locator('.slide-circuit svg').waitFor();
+        assert.equal(await page.evaluate(()=>media.slideCount),1);
+        await page.evaluate(()=>media.clear());assert.equal(await page.evaluate(()=>media.slideCount),0);
+        assert.equal(await page.locator('#presentationSlides').count(),0);
+        await page.evaluate(async()=>{try{await media.show({kind:'Slides',id:'bad'},{slides:'invalid'});}catch{}});
+        assert.equal(await page.locator('#presentationRetry').isVisible(),true);
+        await page.evaluate(src=>media.show({kind:'Image',id:'image'},{src}),payload.assets['diagram.svg']);
+        await page.waitForFunction(()=>document.querySelector('#presentationImage').naturalWidth>0);
+        assert.equal(await page.locator('#presentationImage').isVisible(),true);
+        assert.deepEqual(errors,[]);
+        console.log(name+': snapshots, offscreen rendering, references, synchronous cues, navigation, 4 layouts, SVG security, circuits and media cleanup passed');
+      } finally {await browser.close();}
+    }
+  } finally {server.close();}
+})().catch(error=>{console.error(error);process.exitCode=1;});

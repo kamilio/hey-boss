@@ -3,13 +3,14 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "cargo run --quiet --locked"
+    "build": "node build-media.mjs && cargo run --quiet --locked"
   },
   "devDependencies": {
     "@codemirror/commands": "6.11.1",
     "@codemirror/state": "6.7.5",
     "@codemirror/view": "6.43.12",
     "esbuild": "0.25.12",
+    "marked": "16.4.2",
     "mermaid": "11.17.2"
   }
 }

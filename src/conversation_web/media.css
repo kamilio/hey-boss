@@ -14,6 +14,46 @@
 .conversation-media #presentationRetry { color: #20242d }
 
 #presentationCircuit { width: 100% }
+#presentationStage.has-slides { overflow: hidden; background: #e9e8e4; color-scheme: light }
+#presentationSlides { height: 100%; min-height: 0; display: flex; flex-direction: column; color: #172239 }
+#presentationSlides .slide-viewport { flex: 1; min-height: 0; position: relative; overflow: hidden }
+#presentationSlides .slide-canvas { position: absolute; width: 960px; height: 540px; left: 50%; top: 50%; transform-origin: center; background: #faf9f5; box-shadow: 0 4px 24px #17223912 }
+#presentationSlides .slide-page { box-sizing: border-box; position: absolute; inset: 0; overflow: hidden; font: 26px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow-wrap: anywhere }
+#presentationSlides .slide-content { position: absolute; width: 832px; left: 64px; top: 50%; transform-origin: center }
+#presentationSlides .slide-page[hidden] { display: none }
+#presentationSlides .slide-content > :first-child { margin-top: 0 }
+#presentationSlides .slide-content > :last-child { margin-bottom: 0 }
+#presentationSlides .slide-content > :is(h1,h2,h3):first-child::before { content: ""; display: block; width: 42px; height: 4px; border-radius: 2px; margin-bottom: 20px; background: #4f46ce }
+#presentationSlides .slide-content > h1:only-child { font-size: 64px; line-height: 1.05; letter-spacing: -.04em }
+#presentationSlides h1, #presentationSlides h2, #presentationSlides h3, #presentationSlides h4, #presentationSlides h5, #presentationSlides h6 { font-weight: 700; line-height: 1.15; letter-spacing: -.025em; margin: 0 0 24px }
+#presentationSlides h1 { font-size: 44px }
+#presentationSlides h2 { font-size: 36px }
+#presentationSlides h3 { font-size: 30px }
+#presentationSlides h4, #presentationSlides h5, #presentationSlides h6 { font-size: 26px }
+#presentationSlides p, #presentationSlides ul, #presentationSlides ol, #presentationSlides pre, #presentationSlides blockquote, #presentationSlides table { margin: 0 0 20px }
+#presentationSlides ul, #presentationSlides ol { padding-left: 34px }
+#presentationSlides li { padding-left: 4px; margin: 0 0 10px }
+#presentationSlides li > p { margin-bottom: 8px }
+#presentationSlides img { display: inline-block; max-width: 100%; max-height: 330px; object-fit: contain; vertical-align: middle }
+#presentationSlides p:has(> img:only-child), #presentationSlides p:has(> .slide-circuit:only-child) { text-align: center }
+#presentationSlides p > img:only-child { display: block; margin: auto }
+#presentationSlides blockquote { border-left: 3px solid #9b94eb; padding: 10px 24px; color: #4e5870; background: #efedf6 }
+#presentationSlides blockquote > :last-child { margin-bottom: 0 }
+#presentationSlides code { font: .78em/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; background: #eeedf3; border-radius: 5px; padding: 2px 5px }
+#presentationSlides pre { padding: 18px 22px; background: #eeedf3; border: 1px solid #e1dfeb; border-radius: 10px; overflow: auto; white-space: pre-wrap; text-align: left }
+#presentationSlides pre code { padding: 0; background: transparent }
+#presentationSlides table { width: 100%; border-collapse: collapse; font-size: .85em }
+#presentationSlides th, #presentationSlides td { text-align: left; padding: 10px 14px; border-bottom: 1px solid #dfe3ed }
+#presentationSlides th { background: #eeedf3; font-weight: 600 }
+#presentationSlides .slide-missing { color: #737c90; font-style: italic }
+#presentationSlides .slide-circuit { display: block; width: 100%; text-align: left }
+#presentationSlides [data-slide-ref] { position: relative; border-radius: 5px }
+#presentationSlides .slide-highlight { background: #eeecff; outline: 2px solid #9b94eb; outline-offset: 5px }
+#presentationSlides .slide-point::before { content: ""; position: absolute; left: -27px; top: .5em; width: 12px; height: 12px; border-radius: 50%; background: #4f46ce; box-shadow: 0 0 0 5px #4f46ce1a; pointer-events: none }
+#presentationSlides .slide-navigation { flex: none; min-height: 44px; display: flex; align-items: center; justify-content: center; gap: 18px; border-top: 1px solid #e5e3de; background: #faf9f5; font: 12px/1.2 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #6a7080; font-variant-numeric: tabular-nums }
+#presentationSlides .slide-navigation button { padding: 0; width: 48px; height: 44px; min-height: 44px; border: 0; border-radius: 8px; color: #4f46ce; font: 26px/1 system-ui; cursor: pointer }
+#presentationSlides .slide-navigation button:disabled { opacity: .25; cursor: default }
+#presentationSlides .slide-navigation button:focus-visible { outline: 2px solid #4f46ce; outline-offset: -4px }
 .native-media { margin: 0; padding: 0; height: 100dvh; background: transparent; display: flex }
 .native-media .conversation-media { flex: 1; height: 100%; border-radius: 18px }
 .native-media .conversation-media { border: 0; padding: 0; background: transparent; color: var(--text, #20242d) }
