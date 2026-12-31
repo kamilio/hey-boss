@@ -111,9 +111,19 @@ extension ConversationUITests {
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [created], timeout: 5), .completed)
         field.tap(); field.typeText(secondDraft)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        let headerTop = app.buttons["Chats"].frame.minY
+        shot("selected-chat-02-keyboard-before-drawer")
         app.buttons["Chats"].tap()
         let first = app.buttons[firstID]
         XCTAssertTrue(first.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        for control in [app.buttons["New chat"], app.buttons["Done"]] {
+            XCTAssertTrue(control.isHittable)
+            XCTAssertGreaterThanOrEqual(control.frame.minY, headerTop,
+                                       "Opening chats from the keyboard must keep its controls below the status bar.")
+        }
+        shot("selected-chat-02a-drawer-after-keyboard")
         let secondID = try XCTUnwrap(rows.allElementsBoundByIndex.first(where: { $0.isSelected })).identifier
         XCTAssertNotEqual(secondID, firstID)
         XCTAssertEqual(app.buttons.matching(identifier: secondID).count, 1)

@@ -116,6 +116,7 @@ struct ConversationView: View {
                                 .fill(.regularMaterial).ignoresSafeArea(.container, edges: .vertical)
                         }
                         .padding(.trailing, 44)
+                        .ignoresSafeArea(.keyboard, edges: .bottom)
                         .geometryGroup()
                         .transition(.move(edge: .leading))
                         .simultaneousGesture(DragGesture().onEnded {
