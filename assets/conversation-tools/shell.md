@@ -1,1 +1,1 @@
-Run a shell command. Give description a short visual label; it is never spoken. Leave it empty when reading skills or their references.
+Run a command on the Mac for local files, apps, skills or installed tools. Use `chat_bash` for chat attachments and slides. Give description a short visual label. Leave it empty when reading skills or references.

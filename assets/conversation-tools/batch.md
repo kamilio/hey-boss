@@ -1,1 +1,1 @@
-Run independent shell commands concurrently.
+Run independent Mac shell commands concurrently.
