@@ -484,7 +484,7 @@ final class ConversationUITests: XCTestCase {
         try control(["tableContent": true])
         let table = app.scrollViews["messageTable"]
         func cell(_ value: String) -> XCUIElement {
-            table.staticTexts[value]
+            table.textViews[value]
         }
         XCTAssertTrue(table.waitForExistence(timeout: 10))
         shot("03-table-leading-columns")

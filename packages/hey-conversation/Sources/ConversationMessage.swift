@@ -107,7 +107,7 @@ private struct ConversationTable: View {
                 ForEach(rows.indices, id: \.self) { row in
                     HStack(alignment: .top, spacing: 0) {
                         ForEach(rows[row].indices, id: \.self) { column in
-                            ConversationTableText(text: rows[row][column])
+                            ConversationText(text: rows[row][column])
                                 .frame(width: max(1, columnWidth - 24), alignment: .leading)
                                 .padding(12).frame(maxHeight: .infinity, alignment: .topLeading)
                                 .background(row == 0 ? ConversationColors.accentSoft : .clear)
@@ -119,28 +119,6 @@ private struct ConversationTable: View {
         }.fixedSize(horizontal: false, vertical: true)
             .onGeometryChange(for: Double.self) { $0.size.width } action: { availableWidth = $0 }
             .accessibilityIdentifier("messageTable")
-    }
-}
-
-private struct ConversationTableText: View {
-    let text: AttributedString
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-
-    var body: some View {
-        let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(dynamicTypeSize))
-        let rendered = conversationMarkdown(text, traits: traits)
-        let paragraph = rendered.length > 0 ? rendered.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle : nil
-        let alignment: TextAlignment = paragraph?.alignment == .center ? .center : (paragraph?.alignment == .right ? .trailing : .leading)
-        var formatted = AttributedString(rendered)
-        let links = formatted.runs.filter { $0.link != nil }.map(\.range)
-        for range in links {
-            formatted[range].foregroundColor = ConversationColors.accent
-            formatted[range].underlineStyle = Text.LineStyle(pattern: .solid)
-        }
-        return Text(formatted).textSelection(.enabled)
-            .lineSpacing(paragraph?.lineSpacing ?? 4)
-            .multilineTextAlignment(alignment)
-            .frame(maxWidth: .infinity, alignment: alignment == .center ? .center : (alignment == .trailing ? .trailing : .leading))
     }
 }
 
