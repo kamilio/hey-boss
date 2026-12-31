@@ -72,6 +72,7 @@ struct ConversationView: View {
     @State private var presentingMedia = false
     @State private var selectedVisual: String?
     @State private var atLatestMessage = true
+    @State private var latestVisible = true
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var visibleQueuedMessages = Set<String>()
     @ScaledMetric(relativeTo: .body) private var messageSize = 16.0
@@ -367,6 +368,15 @@ struct ConversationView: View {
                             atLatestMessage = context.geometry.contentSize.height - context.geometry.visibleRect.maxY < 80
                         }
                     }
+                    .onScrollGeometryChange(for: Bool.self) { geometry in
+                        geometry.contentSize.height - geometry.visibleRect.maxY <= 24
+                    } action: { _, visible in
+                        latestVisible = visible
+                    }
+                    .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, _ in
+                        // Native text and diagrams can finish sizing after the snapshot changes.
+                        if store.before == nil, atLatestMessage { scrollPosition.scrollTo(edge: .bottom) }
+                    }
                     .onAppear { scrollPosition.scrollTo(edge: .bottom) }
                     .onChange(of: geometry.size) { _, _ in
                         if store.before == nil, atLatestMessage { scrollPosition.scrollTo(edge: .bottom) }
@@ -384,7 +394,7 @@ struct ConversationView: View {
                     }
                     .onChange(of: store.saved.chat) { _, _ in atLatestMessage = true; scrollPosition.scrollTo(edge: .bottom) }
                     .overlay(alignment: .bottom) {
-                        if store.before != nil || !atLatestMessage {
+                        if store.before != nil || !latestVisible {
                             Button {
                                 atLatestMessage = true
                                 if store.before != nil { Task { await store.page(before: nil) } }

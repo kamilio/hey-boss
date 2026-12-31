@@ -2,6 +2,46 @@ import XCTest
 import UIKit
 
 extension ConversationUITests {
+    @MainActor func testReplyGrowthFollowsLatestWithoutMovingOlderReading() throws {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        app.launchArguments = []
+        defer { app.terminate() }
+        _ = try pairFixture()
+        try control(["streamingSelection": true])
+        XCTAssertTrue(app.textViews["Ready for a focused conversation."].waitForExistence(timeout: 10))
+        // Replace the same message with rich content: its native blocks settle after the revision arrives.
+        try control(["richContent": true])
+        let scroll = app.scrollViews["conversationTranscript"]
+        let last = app.links.matching(NSPredicate(format: "label == %@", "complete")).firstMatch
+        XCTAssertTrue(last.waitForExistence(timeout: 10))
+        let followed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            last.isHittable && last.frame.minY >= scroll.frame.minY && last.frame.maxY <= scroll.frame.maxY
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [followed], timeout: 5), .completed, "Late row sizing must keep the final line visible.")
+        XCTAssertFalse(app.buttons["Back to latest"].exists)
+        shot("follow-latest-rich-growth")
+
+        scroll.swipeDown()
+        XCTAssertTrue(app.buttons["Back to latest"].waitForExistence(timeout: 5))
+        let reading = try XCTUnwrap(app.textViews.allElementsBoundByIndex.first {
+            $0.isHittable && $0.frame.minY >= scroll.frame.minY && $0.frame.maxY <= scroll.frame.maxY
+        })
+        let readingY = reading.frame.minY
+        try control(["toolReply": true])
+        let reply = app.textViews["The checks are complete."].firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 10))
+        XCTAssertEqual(reading.frame.minY, readingY, accuracy: 2, "An arriving message must not move a user reading older content.")
+        XCTAssertTrue(app.buttons["Back to latest"].isHittable)
+        shot("follow-latest-older-reading-held")
+        app.buttons["Back to latest"].tap()
+        let returned = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            reply.isHittable && reply.frame.maxY <= scroll.frame.maxY && !self.app.buttons["Back to latest"].exists
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [returned], timeout: 5), .completed)
+        shot("follow-latest-returned")
+    }
+
     @MainActor func testLandscapeKeyboardKeepsLatestLineVisible() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait
