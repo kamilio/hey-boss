@@ -507,19 +507,6 @@ struct ConversationView: View {
 
     private var composerControls: some View {
         VStack(spacing: 4) {
-            if voiceActive {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 16) {
-                        VoiceIndicator(store: store)
-                        Spacer(minLength: 0)
-                        voiceButtons
-                    }
-                    VStack(spacing: 4) {
-                        VoiceIndicator(store: store)
-                        voiceButtons
-                    }
-                }
-            }
             if !voiceActive || store.phase == "recording" || store.snapshot?.canCancel == true || (store.snapshot?.queuePaused == true && store.snapshot?.queue?.isEmpty == false) {
                 HStack(spacing: 8) {
                     if !voiceActive {
@@ -547,6 +534,15 @@ struct ConversationView: View {
                             .disabled(store.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.saved.chat == nil).accessibilityLabel("Send message")
                     }
                 }.buttonStyle(ConversationButtonStyle()).foregroundStyle(ConversationColors.muted)
+            }
+            if voiceActive {
+                let horizontal = verticalSizeClass == .compact && !dynamicTypeSize.isAccessibilitySize
+                let layout = horizontal ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(spacing: 4))
+                layout {
+                    VoiceIndicator(store: store).frame(minHeight: 32)
+                    if horizontal { Spacer(minLength: 0) }
+                    voiceButtons
+                }.frame(maxWidth: .infinity)
             }
         }
     }

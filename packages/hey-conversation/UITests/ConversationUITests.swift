@@ -485,9 +485,16 @@ final class ConversationUITests: XCTestCase {
         let voiceTitle = app.descendants(matching: .any).matching(identifier: "voiceTitle").firstMatch
         XCTAssertTrue(voiceTitle.isHittable)
         XCTAssertEqual(voiceTitle.label, "Preparing reply", "Server speaking alone must not claim that audio is playing.")
+        let muteFrame = app.buttons["muteVoice"].frame
+        let endFrame = app.buttons["endVoice"].frame
         try control(["silentPlayback": false])
         let speaking = app.descendants(matching: .any).matching(identifier: "voiceTitle").matching(NSPredicate(format: "label == %@", "Speaking")).firstMatch
         XCTAssertTrue(speaking.waitForExistence(timeout: 10), "Speaking must reflect local audio playback.")
+        XCTAssertEqual(app.buttons["muteVoice"].frame.minX, muteFrame.minX, accuracy: 1)
+        XCTAssertEqual(app.buttons["muteVoice"].frame.minY, muteFrame.minY, accuracy: 1)
+        XCTAssertEqual(app.buttons["endVoice"].frame.minX, endFrame.minX, accuracy: 1)
+        XCTAssertEqual(app.buttons["endVoice"].frame.minY, endFrame.minY, accuracy: 1,
+                       "Reply status changes must not move the primary voice controls.")
         shot("03-local-reply-playback")
         XCTAssertGreaterThanOrEqual(voiceTitle.frame.minX, app.frame.minX)
         XCTAssertLessThanOrEqual(voiceTitle.frame.maxX, app.frame.maxX, "The voice activity symbol must remain fully visible.")
